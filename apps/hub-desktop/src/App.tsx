@@ -97,7 +97,7 @@ export function App() {
                   ? "Monitoring · Usage · Performance · Diagnostics"
                   : "Settings · Low-Resource & Gateway"}
           </div>
-          {toast ? <div className="toast">{toast}</div> : <span className="mono">v{health?.version ?? "0.1.0"}</span>}
+          {toast ? <div className="toast">{toast}</div> : <span className="mono">v{health?.version ?? "1.0.0"}</span>}
         </header>
 
         <div className="page-scroll">

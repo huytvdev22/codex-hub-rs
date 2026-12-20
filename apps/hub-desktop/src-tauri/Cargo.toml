@@ -15,6 +15,10 @@ strip = true
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
+[features]
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]
+
 [dependencies]
 adapter-ai-studio = { path = "../../../crates/adapters/adapter-ai-studio" }
 adapter-chatgpt = { path = "../../../crates/adapters/adapter-chatgpt" }

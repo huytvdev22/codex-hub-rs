@@ -104,13 +104,28 @@ export async function getApiBaseUrl(): Promise<string> {
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const base = await getApiBaseUrl();
-  const res = await fetch(`${base}${path}`, {
-    ...init,
-    headers: {
-      "content-type": "application/json",
-      ...(init?.headers ?? {}),
-    },
-  });
+  let res: Response | null = null;
+  let lastErr: unknown = null;
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    try {
+      res = await fetch(`${base}${path}`, {
+        ...init,
+        headers: {
+          "content-type": "application/json",
+          ...(init?.headers ?? {}),
+        },
+      });
+      break;
+    } catch (err) {
+      lastErr = err;
+      if (attempt < 2) {
+        await new Promise((resolve) => setTimeout(resolve, 150));
+      }
+    }
+  }
+  if (!res) {
+    throw lastErr instanceof Error ? lastErr : new Error("Không kết nối được Gateway cục bộ");
+  }
   const text = await res.text();
   const data = text ? JSON.parse(text) : null;
   if (!res.ok) {
