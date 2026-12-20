@@ -10,12 +10,14 @@ Phiên bản **Rust thế hệ mới** của **Codex Hub** — cổng chuyển t
 - **Đăng nhập bền vững:** Dùng trình duyệt thật với `--user-data-dir` riêng từng profile — không cần giải mã cookie Keychain/DPAPI, tránh lỗi `window.chrome` rỗng / `Sec-CH-UA` / DBSC.
 - **Mở rộng đa adapter bằng Capability Traits:** Bắt đầu gọn với `adapter-gemini` (MVP 1), sẵn khung mở rộng cho ChatGPT, Claude, AI Studio (kèm TTS song song), Duck.ai, M365 Copilot và Assistant/Telegram in-process.
 
-## Trạng thái hiện tại: **Chặng 2 — Rust CDP & Multi-Profile Browser Host**
+## Trạng thái hiện tại: **Chặng 3 — MVP 1 Gemini End-to-End (Sẵn sàng test thật!)**
 - [x] **Chặng 1:** Workspace, CI/CD, tài liệu chuẩn, `hub-core`, `hub-protocol` (Golden Parity Tests), `BrowserLocator`, `codex-hub doctor/info`.
-- [x] **Chặng 2:**
-  - [x] `hub-cdp`: CDP client thuần Tokio (`CdpConnection`, `CdpPageSession`), `VerifiedCdpClick` an toàn mức `document`, `HumanInteractionDriver` (Bézier/jitter/prompt dài), `GenerationNetworkTracker`, clipboard salvage cô lập OS, đính kèm tệp in-memory & chặn download.
-  - [x] `hub-browser-host`: `ManagedChromeHost` (`BrowserSurfaceHost`, `HeadlessNew` ↔ `Headed`), `ProfileStore`, `LimitStore`, `ProfileFailoverCoordinator`, `FreshSurfacePool` + `RamGuard` (`LowResourceConfig`), tự tải *Chrome for Testing* đa nền tảng.
-  - [x] `hub-cli`: `codex-hub profiles` (`list`/`add`/`login`/`pause`/`resume`/`remove`), `codex-hub browser install`, và `codex-hub cdp-smoke [--json]`.
+- [x] **Chặng 2:** `hub-cdp` (Tokio CDP, `VerifiedCdpClick`, `HumanInteractionDriver`, `GenerationNetworkTracker`, clipboard salvage, in-memory upload/download), `hub-browser-host` (`ManagedChromeHost`, `ProfileStore`, `LimitStore`, `ProfileFailoverCoordinator`, `FreshSurfacePool`, `RamGuard`, *Chrome for Testing* downloader), `codex-hub profiles/browser/cdp-smoke`.
+- [x] **Chặng 3:**
+  - [x] `adapter-gemini`: Dual-UI (Angular/Quill & React Base UI/Lexical), nhãn EN/VI, 0-click Capability Picker, Thinking hover, Model Discovery, Usage Limit parser, DOM Observer + Clipboard salvage.
+  - [x] `hub-turn-engine`: `WebTurnEngine`, `ModelCatalogStore`, `ConversationRegistry` (Adaptive Re-Anchor), failover, protocol retry, cancel/drain, telemetry (`performance.jsonl`, `response-parse.jsonl`, `turn-traces/`).
+  - [x] `hub-api`: Axum + Utoipa **OpenAPI 3.0.3** (`/openapi.json`, `/docs`), tương thích OpenAI Responses API SSE (`output_text.delta`, `function_call`, `custom_tool_call` `apply_patch`, `compaction`, `heartbeat`).
+  - [x] `hub-cli`: `codex-hub serve` và `codex-hub gemini-check`.
 
 ## Tài liệu quan trọng
 - [AGENTS.md](./AGENTS.md) — Quy tắc bắt buộc cho AI Agent & cộng tác viên.
@@ -43,13 +45,30 @@ cargo run -p hub-cli -- info
 cargo run -p hub-cli -- cdp-smoke
 cargo run -p hub-cli -- cdp-smoke --json
 
-# Quản lý profile trình duyệt cô lập (chuẩn bị đăng nhập Gemini cho Chặng 3)
-cargo run -p hub-cli -- profiles add gemini main --name "Tài khoản chính"
+# 1. Đăng nhập tài khoản Gemini thật (tự mở Chrome thật tại gemini.google.com/app)
 cargo run -p hub-cli -- profiles login gemini main
+
+# 2. Kiểm tra nhanh model discovery, hạn mức và gửi 1 prompt thử
+cargo run -p hub-cli -- gemini-check --refresh-models --check-limits
+cargo run -p hub-cli -- gemini-check --prompt "Xin chào, trả lời ngắn gọn 1 câu."
+
+# 3. Khởi chạy HTTP/SSE Gateway (mặc định http://127.0.0.1:17841, Swagger tại /docs)
+cargo run -p hub-cli -- serve
+
+# 4. (Ở terminal khác) Test trực tiếp với Codex CLI
+codex exec \
+  -c 'model_provider="codex-hub"' \
+  -c 'model_providers.codex-hub.name="Codex Hub"' \
+  -c 'model_providers.codex-hub.base_url="http://127.0.0.1:17841/v1"' \
+  -c 'model_providers.codex-hub.wire_api="responses"' \
+  -m gemini/auto "Xin chào, bạn kiểm tra giúp mình xem đang ở thư mục nào nhé."
+
+# Quản lý thêm profile / tạm dừng / xóa
+cargo run -p hub-cli -- profiles add gemini work --name "Tài khoản công việc"
 cargo run -p hub-cli -- profiles list
-cargo run -p hub-cli -- profiles pause gemini main
-cargo run -p hub-cli -- profiles resume gemini main
-cargo run -p hub-cli -- profiles remove gemini main
+cargo run -p hub-cli -- profiles pause gemini work
+cargo run -p hub-cli -- profiles resume gemini work
+cargo run -p hub-cli -- profiles remove gemini work
 
 # Tải Chrome for Testing dự phòng nếu máy chưa cài Chrome/Edge
 cargo run -p hub-cli -- browser install

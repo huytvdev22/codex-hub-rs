@@ -1,0 +1,1047 @@
+//! `WebTurnEngine`: điều phối lượt chạy Web AI (Retained Tab, Adaptive Re-Anchor,
+//! Profile Failover, Protocol Retry, Cancel/Drain, SSE Heartbeat & Telemetry).
+
+use crate::catalog::ModelCatalogStore;
+use crate::conversation::{ConversationRegistry, RecordConversationTurn};
+use crate::telemetry::{
+    preview_text, unix_now_ms, PerformanceMetricsBreakdown, ResponseParseLogRecord, TelemetryStore,
+    TurnTraceRecord,
+};
+use hub_browser_host::{
+    LimitStatus, LimitStore, ProfileFailoverCoordinator, ProfileLimitRecord, QuotaFailureContext,
+};
+use hub_core::{
+    BrowserSurfaceHost, BrowserWindowMode, DiscoveredModel, HubError, ModelDiscoveryProvider,
+    NormalizedCodexRequest, ProfileUsageSnapshot, ProviderId, SurfaceAcquireRequest,
+    UsageLimitProvider, WebProtocolErrorCode, WebTextTurnInput, WebTextTurnProvider,
+};
+use hub_protocol::{
+    count_tokens, should_inject_bridge_refresh, PromptCompileInput, StrictResponseParser,
+    StrictWebResponseResult, StrictWebToolCall, WebPromptCompiler,
+};
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::sync::{mpsc, watch};
+use uuid::Uuid;
+
+/// Ước lượng token đầu vào/ra bằng `tiktoken-rs` (`o200k_base`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TokenUsageEstimate {
+    pub input_tokens: usize,
+    pub output_tokens: usize,
+    pub total_tokens: usize,
+}
+
+/// Sự kiện tiến trình phát ra cho SSE Gateway trong khi chờ Web AI.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TurnStatusEvent {
+    Started {
+        turn_id: String,
+        provider: ProviderId,
+        profile_id: String,
+    },
+    Heartbeat {
+        elapsed_ms: u64,
+    },
+    ProfileFailover {
+        from: String,
+        to: String,
+        reason: String,
+    },
+    ProtocolRetry {
+        attempt: u8,
+        code: WebProtocolErrorCode,
+    },
+}
+
+/// Đầu vào thực thi một turn.
+#[derive(Debug, Clone)]
+pub struct TurnExecutionRequest {
+    pub turn_id: String,
+    pub normalized: NormalizedCodexRequest,
+    pub explicit_profile_id: Option<String>,
+    pub reasoning_effort: Option<String>,
+    pub retain_surface: bool,
+    pub raw_passthrough: bool,
+}
+
+/// Kết quả hoàn tất một turn.
+#[derive(Debug, Clone)]
+pub enum TurnOutcome {
+    FinalAnswer {
+        turn_id: String,
+        model: String,
+        provider: ProviderId,
+        profile_id: String,
+        conversation_id: Option<String>,
+        content: String,
+        extraction_source: String,
+        usage: TokenUsageEstimate,
+        breakdown: PerformanceMetricsBreakdown,
+    },
+    ToolCalls {
+        turn_id: String,
+        model: String,
+        provider: ProviderId,
+        profile_id: String,
+        conversation_id: Option<String>,
+        calls: Vec<StrictWebToolCall>,
+        commentary: Option<String>,
+        extraction_source: String,
+        usage: TokenUsageEstimate,
+        breakdown: PerformanceMetricsBreakdown,
+    },
+}
+
+/// Cấu hình mặc định của `WebTurnEngine`.
+#[derive(Debug, Clone)]
+pub struct TurnEngineConfig {
+    pub window_mode: BrowserWindowMode,
+    pub heartbeat_interval_ms: u64,
+    pub max_failover_hops: usize,
+    pub max_protocol_retries: u8,
+    pub is_windows_shell: bool,
+}
+
+impl Default for TurnEngineConfig {
+    fn default() -> Self {
+        Self {
+            window_mode: BrowserWindowMode::HeadlessNew,
+            heartbeat_interval_ms: 5_000,
+            max_failover_hops: 4,
+            max_protocol_retries: 1,
+            is_windows_shell: cfg!(windows),
+        }
+    }
+}
+
+struct ActiveTurnGuard {
+    turn_id: String,
+    turns: Arc<Mutex<HashMap<String, watch::Sender<bool>>>>,
+}
+
+impl Drop for ActiveTurnGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.turns.lock() {
+            map.remove(&self.turn_id);
+        }
+    }
+}
+
+/// Bộ điều phối turn dùng chung cho mọi Web Adapter.
+pub struct WebTurnEngine {
+    host: Arc<dyn BrowserSurfaceHost>,
+    failover: ProfileFailoverCoordinator,
+    limits: LimitStore,
+    catalog: ModelCatalogStore,
+    telemetry: TelemetryStore,
+    conversations: ConversationRegistry,
+    config: TurnEngineConfig,
+    draining: AtomicBool,
+    active_turns: Arc<Mutex<HashMap<String, watch::Sender<bool>>>>,
+    text_providers: Mutex<HashMap<ProviderId, Arc<dyn WebTextTurnProvider>>>,
+    model_providers: Mutex<HashMap<ProviderId, Arc<dyn ModelDiscoveryProvider>>>,
+    limit_providers: Mutex<HashMap<ProviderId, Arc<dyn UsageLimitProvider>>>,
+}
+
+impl WebTurnEngine {
+    pub fn new(
+        host: Arc<dyn BrowserSurfaceHost>,
+        failover: ProfileFailoverCoordinator,
+        limits: LimitStore,
+        catalog: ModelCatalogStore,
+        telemetry: TelemetryStore,
+        config: TurnEngineConfig,
+    ) -> Self {
+        Self {
+            host,
+            failover,
+            limits,
+            catalog,
+            telemetry,
+            conversations: ConversationRegistry::new(),
+            config,
+            draining: AtomicBool::new(false),
+            active_turns: Arc::new(Mutex::new(HashMap::new())),
+            text_providers: Mutex::new(HashMap::new()),
+            model_providers: Mutex::new(HashMap::new()),
+            limit_providers: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn catalog(&self) -> &ModelCatalogStore {
+        &self.catalog
+    }
+
+    pub fn limits(&self) -> &LimitStore {
+        &self.limits
+    }
+
+    pub fn telemetry(&self) -> &TelemetryStore {
+        &self.telemetry
+    }
+
+    pub fn register_text_provider(&self, provider: Arc<dyn WebTextTurnProvider>) {
+        if let Ok(mut map) = self.text_providers.lock() {
+            map.insert(provider.provider_id(), provider);
+        }
+    }
+
+    pub fn register_model_discovery(
+        &self,
+        provider_id: ProviderId,
+        provider: Arc<dyn ModelDiscoveryProvider>,
+    ) {
+        if let Ok(mut map) = self.model_providers.lock() {
+            map.insert(provider_id, provider);
+        }
+    }
+
+    pub fn register_usage_limit(
+        &self,
+        provider_id: ProviderId,
+        provider: Arc<dyn UsageLimitProvider>,
+    ) {
+        if let Ok(mut map) = self.limit_providers.lock() {
+            map.insert(provider_id, provider);
+        }
+    }
+
+    pub fn is_draining(&self) -> bool {
+        self.draining.load(Ordering::Acquire)
+    }
+
+    pub fn drain(&self) {
+        self.draining.store(true, Ordering::Release);
+    }
+
+    pub fn resume(&self) {
+        self.draining.store(false, Ordering::Release);
+    }
+
+    pub fn active_turn_ids(&self) -> Vec<String> {
+        self.active_turns
+            .lock()
+            .map(|m| m.keys().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    pub fn cancel_turn(&self, turn_id: &str) -> bool {
+        let sender = self
+            .active_turns
+            .lock()
+            .ok()
+            .and_then(|m| m.get(turn_id).cloned());
+        if let Some(tx) = sender {
+            let _ = tx.send(true);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn cancel_all_turns(&self) -> usize {
+        let senders: Vec<watch::Sender<bool>> = self
+            .active_turns
+            .lock()
+            .map(|m| m.values().cloned().collect())
+            .unwrap_or_default();
+        let count = senders.len();
+        for tx in senders {
+            let _ = tx.send(true);
+        }
+        count
+    }
+
+    /// Quét danh sách model thật từ giao diện của `provider` và lưu vào `ModelCatalogStore`.
+    pub async fn refresh_models(
+        &self,
+        provider: ProviderId,
+        profile_id: Option<&str>,
+    ) -> Result<Vec<DiscoveredModel>, HubError> {
+        let discovery = self
+            .model_providers
+            .lock()
+            .ok()
+            .and_then(|m| m.get(&provider).cloned())
+            .ok_or_else(|| {
+                HubError::InvalidRequest(format!(
+                    "Provider '{provider}' chưa hỗ trợ refresh models"
+                ))
+            })?;
+
+        let selected_profile = self.pick_profile(provider, "auto", profile_id, None)?;
+        let surface = self
+            .host
+            .acquire_surface(SurfaceAcquireRequest {
+                provider,
+                profile_id: selected_profile,
+                conversation_key: None,
+                existing_conversation_id: None,
+                mode: self.config.window_mode,
+            })
+            .await?;
+
+        let res = discovery.discover_models(&surface).await;
+        let _ = self.host.release_surface(&surface.surface_id, false).await;
+        let discovered = res?;
+        self.catalog
+            .replace_provider_models(provider, &discovered)?;
+        Ok(discovered)
+    }
+
+    /// Kiểm tra hạn mức thực tế từ giao diện của `provider` và lưu vào `LimitStore`.
+    pub async fn refresh_limits(
+        &self,
+        provider: ProviderId,
+        profile_id: Option<&str>,
+    ) -> Result<ProfileUsageSnapshot, HubError> {
+        let checker = self
+            .limit_providers
+            .lock()
+            .ok()
+            .and_then(|m| m.get(&provider).cloned())
+            .ok_or_else(|| {
+                HubError::InvalidRequest(format!("Provider '{provider}' chưa hỗ trợ check limits"))
+            })?;
+
+        let selected_profile = self.pick_profile(provider, "auto", profile_id, None)?;
+        let surface = self
+            .host
+            .acquire_surface(SurfaceAcquireRequest {
+                provider,
+                profile_id: selected_profile.clone(),
+                conversation_key: None,
+                existing_conversation_id: None,
+                mode: self.config.window_mode,
+            })
+            .await?;
+
+        let res = checker.check_usage_limit(&surface).await;
+        let _ = self.host.release_surface(&surface.surface_id, false).await;
+        let snap = res?;
+
+        let record = ProfileLimitRecord {
+            provider,
+            profile_id: selected_profile,
+            status: if snap.exhausted {
+                LimitStatus::Exhausted
+            } else {
+                LimitStatus::Ok
+            },
+            plan_name: snap.plan_name.clone(),
+            reset_at_ms: None,
+            summary: snap.summary.clone(),
+            checked_at_ms: unix_now_ms(),
+            model_cooldowns: Default::default(),
+        };
+        self.limits.upsert_record(record)?;
+        Ok(snap)
+    }
+
+    /// Thực thi một turn đầy đủ kèm Failover, Adaptive Re-Anchor, Protocol Retry & Telemetry.
+    pub async fn execute_turn(
+        &self,
+        req: TurnExecutionRequest,
+        status_tx: Option<mpsc::Sender<TurnStatusEvent>>,
+    ) -> Result<TurnOutcome, HubError> {
+        if self.is_draining() {
+            return Err(HubError::Upstream(
+                "Gateway đang ở chế độ drain, tạm ngừng nhận turn mới".to_string(),
+            ));
+        }
+
+        let turn_start = Instant::now();
+        let (cancel_tx, mut cancel_rx) = watch::channel(false);
+        {
+            let mut map = self
+                .active_turns
+                .lock()
+                .map_err(|_| HubError::Internal("Mutex active_turns bị poison".into()))?;
+            map.insert(req.turn_id.clone(), cancel_tx);
+        }
+        let _turn_guard = ActiveTurnGuard {
+            turn_id: req.turn_id.clone(),
+            turns: Arc::clone(&self.active_turns),
+        };
+
+        let (provider, model_slug) = ProviderId::from_model_identifier(&req.normalized.model);
+        if !self.catalog.is_provider_enabled(provider)? {
+            return Err(HubError::InvalidRequest(format!(
+                "Provider '{provider}' đang bị tắt trong cấu hình models."
+            )));
+        }
+
+        let adapter = self
+            .text_providers
+            .lock()
+            .ok()
+            .and_then(|m| m.get(&provider).cloned())
+            .ok_or_else(|| {
+                HubError::InvalidRequest(format!(
+                    "Provider '{provider}' chưa được đăng ký adapter trong phiên hiện tại."
+                ))
+            })?;
+
+        let catalog_entry =
+            self.catalog
+                .get_model(&format!("{}/{}", provider.as_slug(), model_slug))?;
+        let effective_effort = req
+            .reasoning_effort
+            .clone()
+            .or_else(|| catalog_entry.and_then(|e| e.reasoning_override));
+
+        let conv_key = req
+            .normalized
+            .thread_id
+            .clone()
+            .filter(|s| !s.trim().is_empty());
+        let prev_conv = conv_key.as_deref().and_then(|k| self.conversations.get(k));
+
+        let mut profile_id = self.pick_profile(
+            provider,
+            &model_slug,
+            req.explicit_profile_id.as_deref(),
+            prev_conv.as_ref().map(|c| c.profile_id.as_str()),
+        )?;
+
+        let mut excluded_profiles = HashSet::new();
+        let max_hops = self.config.max_failover_hops.max(1);
+
+        for _hop in 0..max_hops {
+            let _inflight = self
+                .failover
+                .acquire_in_flight(provider, &profile_id, &model_slug);
+
+            if let Some(tx) = &status_tx {
+                let _ = tx
+                    .send(TurnStatusEvent::Started {
+                        turn_id: req.turn_id.clone(),
+                        provider,
+                        profile_id: profile_id.clone(),
+                    })
+                    .await;
+            }
+
+            let existing_conv_id = prev_conv
+                .as_ref()
+                .filter(|c| c.provider == provider && c.profile_id == profile_id)
+                .and_then(|c| c.remote_conversation_id.clone());
+
+            let surface = match self
+                .host
+                .acquire_surface(SurfaceAcquireRequest {
+                    provider,
+                    profile_id: profile_id.clone(),
+                    conversation_key: conv_key.clone(),
+                    existing_conversation_id: existing_conv_id.clone(),
+                    mode: self.config.window_mode,
+                })
+                .await
+            {
+                Ok(s) => s,
+                Err(err) => return Err(err),
+            };
+
+            let include_refresh = prev_conv.as_ref().is_some_and(|c| {
+                should_inject_bridge_refresh(
+                    c.turns_since_refresh,
+                    c.tokens_since_refresh,
+                    c.last_turn_had_protocol_warning,
+                )
+            });
+
+            let (mut current_prompt, docs, fallback_prompt) = if req.raw_passthrough {
+                let raw_text = req
+                    .normalized
+                    .latest_user_instruction
+                    .clone()
+                    .unwrap_or_default();
+                (raw_text, Vec::new(), None)
+            } else {
+                let mut compile_input =
+                    PromptCompileInput::new(&req.normalized, existing_conv_id.is_none());
+                compile_input.is_windows_shell = self.config.is_windows_shell;
+                compile_input.include_bridge_refresh = include_refresh;
+                let compiled = WebPromptCompiler::compile(&compile_input);
+                (
+                    compiled.final_prompt,
+                    compiled.document_attachments,
+                    compiled.fallback_prompt_without_documents,
+                )
+            };
+
+            let input_tokens = count_tokens(&current_prompt);
+            let mut active_conv_id = existing_conv_id;
+            let mut proto_attempt = 0u8;
+            let failover_next: Option<String>;
+
+            loop {
+                let turn_input = WebTextTurnInput {
+                    prompt: current_prompt.clone(),
+                    model_slug: model_slug.clone(),
+                    reasoning_effort: effective_effort.clone(),
+                    conversation_key: conv_key.clone(),
+                    existing_conversation_id: active_conv_id.clone(),
+                    documents: if proto_attempt == 0 {
+                        docs.clone()
+                    } else {
+                        Vec::new()
+                    },
+                    fallback_prompt_without_documents: if proto_attempt == 0 {
+                        fallback_prompt.clone()
+                    } else {
+                        None
+                    },
+                };
+
+                let heartbeat_ms = self.config.heartbeat_interval_ms.max(200);
+                let run_fut = adapter.run_text_turn(&surface, turn_input);
+                tokio::pin!(run_fut);
+                let mut hb_interval = tokio::time::interval(Duration::from_millis(heartbeat_ms));
+                hb_interval.tick().await;
+
+                let turn_res = loop {
+                    tokio::select! {
+                        res = &mut run_fut => break res,
+                        _ = hb_interval.tick() => {
+                            if let Some(tx) = &status_tx {
+                                let _ = tx.send(TurnStatusEvent::Heartbeat {
+                                    elapsed_ms: turn_start.elapsed().as_millis() as u64,
+                                }).await;
+                            }
+                        }
+                        changed = cancel_rx.changed() => {
+                            if changed.is_ok() && *cancel_rx.borrow() {
+                                let _ = self.host.release_surface(&surface.surface_id, false).await;
+                                return Err(HubError::Upstream("Lượt chạy đã bị hủy theo yêu cầu".into()));
+                            }
+                        }
+                    }
+                };
+
+                let output = match turn_res {
+                    Ok(out) => out,
+                    Err(err @ HubError::QuotaExhausted { .. }) => {
+                        let _ = self.host.release_surface(&surface.surface_id, false).await;
+                        excluded_profiles.insert(profile_id.clone());
+                        let decision = self.failover.handle_quota_failure(QuotaFailureContext {
+                            provider,
+                            failed_profile_id: &profile_id,
+                            model_slug: &model_slug,
+                            reset_at_ms: None,
+                            summary: &err.to_string(),
+                            excluded_ids: &excluded_profiles,
+                            now_ms: unix_now_ms(),
+                        })?;
+                        if let Some(next_id) = decision.next_profile_id {
+                            if let Some(tx) = &status_tx {
+                                let _ = tx
+                                    .send(TurnStatusEvent::ProfileFailover {
+                                        from: profile_id.clone(),
+                                        to: next_id.clone(),
+                                        reason: "quota_exhausted".into(),
+                                    })
+                                    .await;
+                            }
+                            failover_next = Some(next_id);
+                            break;
+                        }
+                        return Err(err);
+                    }
+                    Err(err @ HubError::AuthRequired { .. }) => {
+                        let _ = self.host.release_surface(&surface.surface_id, false).await;
+                        excluded_profiles.insert(profile_id.clone());
+                        let decision = self.failover.handle_auth_failure(
+                            provider,
+                            &profile_id,
+                            &model_slug,
+                            &err.to_string(),
+                            &excluded_profiles,
+                            unix_now_ms(),
+                        )?;
+                        if let Some(next_id) = decision.next_profile_id {
+                            if let Some(tx) = &status_tx {
+                                let _ = tx
+                                    .send(TurnStatusEvent::ProfileFailover {
+                                        from: profile_id.clone(),
+                                        to: next_id.clone(),
+                                        reason: "auth_required".into(),
+                                    })
+                                    .await;
+                            }
+                            failover_next = Some(next_id);
+                            break;
+                        }
+                        return Err(err);
+                    }
+                    Err(err) => {
+                        let _ = self.host.release_surface(&surface.surface_id, false).await;
+                        return Err(err);
+                    }
+                };
+
+                if output.conversation_id.is_some() {
+                    active_conv_id = output.conversation_id.clone();
+                }
+
+                let parsed = if req.raw_passthrough {
+                    StrictWebResponseResult::FinalAnswer {
+                        content: output.raw_response.clone(),
+                        raw_response: output.raw_response.clone(),
+                        has_envelope: false,
+                    }
+                } else {
+                    StrictResponseParser::parse_with_options(
+                        &output.raw_response,
+                        req.normalized.collaboration_mode,
+                        req.normalized.structured_json_output,
+                    )
+                };
+
+                match parsed {
+                    StrictWebResponseResult::FinalAnswer { content, .. } => {
+                        let output_tokens = count_tokens(&content);
+                        let usage = TokenUsageEstimate {
+                            input_tokens,
+                            output_tokens,
+                            total_tokens: input_tokens + output_tokens,
+                        };
+                        let breakdown = PerformanceMetricsBreakdown {
+                            acquire_ms: surface.acquire_ms,
+                            cdp_connect_ms: 0,
+                            model_select_ms: 0,
+                            time_to_submit_ms: 0,
+                            total_turn_ms: turn_start.elapsed().as_millis() as u64,
+                        };
+                        self.record_success(
+                            &req.turn_id,
+                            provider,
+                            &profile_id,
+                            &model_slug,
+                            &breakdown,
+                            &output.extraction_source,
+                            &output.raw_response,
+                        );
+                        if let Some(k) = &conv_key {
+                            self.conversations.record_turn(RecordConversationTurn {
+                                key: k,
+                                provider,
+                                profile_id: &profile_id,
+                                remote_conversation_id: active_conv_id.clone(),
+                                injected_refresh: include_refresh,
+                                turn_tokens: usage.total_tokens,
+                                had_protocol_warning: proto_attempt > 0,
+                            });
+                        }
+                        let _ = self
+                            .host
+                            .release_surface(&surface.surface_id, req.retain_surface)
+                            .await;
+                        return Ok(TurnOutcome::FinalAnswer {
+                            turn_id: req.turn_id,
+                            model: req.normalized.model,
+                            provider,
+                            profile_id,
+                            conversation_id: active_conv_id,
+                            content,
+                            extraction_source: output.extraction_source,
+                            usage,
+                            breakdown,
+                        });
+                    }
+                    StrictWebResponseResult::ToolCalls {
+                        calls, commentary, ..
+                    } => {
+                        let output_tokens = count_tokens(&output.raw_response);
+                        let usage = TokenUsageEstimate {
+                            input_tokens,
+                            output_tokens,
+                            total_tokens: input_tokens + output_tokens,
+                        };
+                        let breakdown = PerformanceMetricsBreakdown {
+                            acquire_ms: surface.acquire_ms,
+                            cdp_connect_ms: 0,
+                            model_select_ms: 0,
+                            time_to_submit_ms: 0,
+                            total_turn_ms: turn_start.elapsed().as_millis() as u64,
+                        };
+                        self.record_success(
+                            &req.turn_id,
+                            provider,
+                            &profile_id,
+                            &model_slug,
+                            &breakdown,
+                            &output.extraction_source,
+                            &output.raw_response,
+                        );
+                        if let Some(k) = &conv_key {
+                            self.conversations.record_turn(RecordConversationTurn {
+                                key: k,
+                                provider,
+                                profile_id: &profile_id,
+                                remote_conversation_id: active_conv_id.clone(),
+                                injected_refresh: include_refresh,
+                                turn_tokens: usage.total_tokens,
+                                had_protocol_warning: proto_attempt > 0,
+                            });
+                        }
+                        let _ = self
+                            .host
+                            .release_surface(&surface.surface_id, req.retain_surface)
+                            .await;
+                        return Ok(TurnOutcome::ToolCalls {
+                            turn_id: req.turn_id,
+                            model: req.normalized.model,
+                            provider,
+                            profile_id,
+                            conversation_id: active_conv_id,
+                            calls,
+                            commentary,
+                            extraction_source: output.extraction_source,
+                            usage,
+                            breakdown,
+                        });
+                    }
+                    StrictWebResponseResult::ProtocolError { code, message, .. } => {
+                        let _ = self
+                            .telemetry
+                            .append_response_parse(&ResponseParseLogRecord {
+                                id: format!("rp_{}", Uuid::new_v4()),
+                                timestamp_ms: unix_now_ms(),
+                                provider,
+                                profile_id: profile_id.clone(),
+                                model_slug: model_slug.clone(),
+                                status: "protocol_error".into(),
+                                error_code: Some(code),
+                                raw_response_preview: preview_text(&output.raw_response, 400),
+                                raw_response_chars: output.raw_response.chars().count(),
+                            });
+
+                        if proto_attempt < self.config.max_protocol_retries {
+                            proto_attempt += 1;
+                            if let Some(tx) = &status_tx {
+                                let _ = tx
+                                    .send(TurnStatusEvent::ProtocolRetry {
+                                        attempt: proto_attempt,
+                                        code,
+                                    })
+                                    .await;
+                            }
+                            current_prompt = format!(
+                                "Phản hồi vừa rồi bị lỗi định dạng `{code:?}` ({message}). Bạn vui lòng gửi lại đúng 1 khối `<webResponse>...</webResponse>` bọc trong ```` ```markdown ```` (không kèm lời dẫn ngoài envelope, không trộn tool_call và câu trả lời cuối)."
+                            );
+                            continue;
+                        }
+
+                        let _ = self
+                            .host
+                            .release_surface(&surface.surface_id, req.retain_surface)
+                            .await;
+                        return Err(HubError::Protocol { code, message });
+                    }
+                }
+            }
+
+            if let Some(next_id) = failover_next {
+                profile_id = next_id;
+                continue;
+            }
+            break;
+        }
+
+        Err(HubError::Upstream(
+            "Không hoàn tất được lượt chạy sau khi đã thử hết profile dự phòng".to_string(),
+        ))
+    }
+
+    fn pick_profile(
+        &self,
+        provider: ProviderId,
+        model_slug: &str,
+        explicit_profile_id: Option<&str>,
+        sticky_profile_id: Option<&str>,
+    ) -> Result<String, HubError> {
+        let resolution = self.failover.resolve_initial_profile(
+            provider,
+            model_slug,
+            explicit_profile_id,
+            sticky_profile_id,
+            unix_now_ms(),
+        )?;
+        resolution.profile_id.ok_or_else(|| HubError::AuthRequired {
+            provider,
+            profile_id: "none".to_string(),
+            message: format!(
+                "Chưa có profile {provider} khả dụng (chưa đăng nhập, đang Paused hoặc đang cooldown). Hãy chạy: codex-hub profiles login {} main",
+                provider.as_slug()
+            ),
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_success(
+        &self,
+        trace_id: &str,
+        provider: ProviderId,
+        profile_id: &str,
+        model_slug: &str,
+        breakdown: &PerformanceMetricsBreakdown,
+        extraction_source: &str,
+        raw_response: &str,
+    ) {
+        let trace = TurnTraceRecord {
+            trace_id: trace_id.to_string(),
+            provider,
+            profile_id: profile_id.to_string(),
+            model_slug: model_slug.to_string(),
+            breakdown: breakdown.clone(),
+            extraction_source: Some(extraction_source.to_string()),
+        };
+        let _ = self.telemetry.append_performance(&trace);
+        let _ = self.telemetry.write_turn_trace(&trace);
+        let _ = self
+            .telemetry
+            .append_response_parse(&ResponseParseLogRecord {
+                id: format!("rp_{}", Uuid::new_v4()),
+                timestamp_ms: unix_now_ms(),
+                provider,
+                profile_id: profile_id.to_string(),
+                model_slug: model_slug.to_string(),
+                status: "ok".into(),
+                error_code: None,
+                raw_response_preview: preview_text(raw_response, 400),
+                raw_response_chars: raw_response.chars().count(),
+            });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use async_trait::async_trait;
+    use hub_browser_host::{FailoverSettings, ProfileStore};
+    use hub_core::{AcquiredSurfaceDescriptor, WebTextTurnOutput};
+    use serde_json::json;
+    use std::fs;
+    use std::sync::atomic::AtomicUsize;
+
+    struct DummyHost;
+    #[async_trait]
+    impl BrowserSurfaceHost for DummyHost {
+        async fn acquire_surface(
+            &self,
+            req: SurfaceAcquireRequest,
+        ) -> Result<AcquiredSurfaceDescriptor, HubError> {
+            Ok(AcquiredSurfaceDescriptor {
+                surface_id: format!("surf-{}", req.profile_id),
+                provider: req.provider,
+                profile_id: req.profile_id,
+                cdp_ws_url: "ws://127.0.0.1:1/devtools/page/1".into(),
+                target_url: "about:blank".into(),
+                reused: false,
+                acquire_ms: 5,
+            })
+        }
+        async fn release_surface(&self, _surface_id: &str, _retain: bool) -> Result<(), HubError> {
+            Ok(())
+        }
+        async fn set_window_mode(
+            &self,
+            _provider: ProviderId,
+            _profile_id: &str,
+            _mode: BrowserWindowMode,
+        ) -> Result<(), HubError> {
+            Ok(())
+        }
+    }
+
+    struct QuotaThenOkAdapter {
+        calls: AtomicUsize,
+    }
+    #[async_trait]
+    impl WebTextTurnProvider for QuotaThenOkAdapter {
+        fn provider_id(&self) -> ProviderId {
+            ProviderId::Gemini
+        }
+        fn origin_url(&self) -> &'static str {
+            "https://gemini.google.com"
+        }
+        async fn run_text_turn(
+            &self,
+            surface: &AcquiredSurfaceDescriptor,
+            _input: WebTextTurnInput,
+        ) -> Result<WebTextTurnOutput, HubError> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                return Err(HubError::QuotaExhausted {
+                    provider: ProviderId::Gemini,
+                    profile_id: surface.profile_id.clone(),
+                    reset_at: Some("18:00".into()),
+                    message: "Limit reached".into(),
+                });
+            }
+            Ok(WebTextTurnOutput {
+                raw_response: "<webResponse>Thành công trên profile dự phòng!</webResponse>".into(),
+                conversation_id: Some("conv123456".into()),
+                extraction_source: "clipboard-copy".into(),
+                elapsed_ms: 12,
+            })
+        }
+    }
+
+    struct RetryProtocolAdapter {
+        calls: AtomicUsize,
+    }
+    #[async_trait]
+    impl WebTextTurnProvider for RetryProtocolAdapter {
+        fn provider_id(&self) -> ProviderId {
+            ProviderId::Gemini
+        }
+        fn origin_url(&self) -> &'static str {
+            "https://gemini.google.com"
+        }
+        async fn run_text_turn(
+            &self,
+            _surface: &AcquiredSurfaceDescriptor,
+            _input: WebTextTurnInput,
+        ) -> Result<WebTextTurnOutput, HubError> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            let raw = if n == 0 {
+                "<tool_call>{bad json</tool_call>"
+            } else {
+                "<webResponse><tool_call>{\"name\":\"shell_command\",\"arguments\":{\"command\":\"ls\"}}</tool_call></webResponse>"
+            };
+            Ok(WebTextTurnOutput {
+                raw_response: raw.into(),
+                conversation_id: Some("conv999999".into()),
+                extraction_source: "dom-markdown".into(),
+                elapsed_ms: 8,
+            })
+        }
+    }
+
+    fn build_engine(tmp: &std::path::Path, adapter: Arc<dyn WebTextTurnProvider>) -> WebTurnEngine {
+        let profiles = ProfileStore::new(tmp);
+        profiles
+            .create_profile(ProviderId::Gemini, "p1", None)
+            .expect("p1");
+        profiles
+            .create_profile(ProviderId::Gemini, "p2", None)
+            .expect("p2");
+        let limits = LimitStore::new(tmp);
+        let failover =
+            ProfileFailoverCoordinator::new(profiles, limits.clone(), FailoverSettings::default());
+        let engine = WebTurnEngine::new(
+            Arc::new(DummyHost),
+            failover,
+            limits,
+            ModelCatalogStore::new(tmp),
+            TelemetryStore::new(tmp),
+            TurnEngineConfig {
+                heartbeat_interval_ms: 200,
+                ..TurnEngineConfig::default()
+            },
+        );
+        engine.register_text_provider(adapter);
+        engine
+    }
+
+    #[tokio::test]
+    async fn fails_over_on_quota_and_writes_telemetry_logs() {
+        let tmp = std::env::temp_dir().join(format!("codex-hub-eng-fo-{}", Uuid::new_v4()));
+        let engine = build_engine(
+            &tmp,
+            Arc::new(QuotaThenOkAdapter {
+                calls: AtomicUsize::new(0),
+            }),
+        );
+
+        let normalized = hub_protocol::CodexPayloadNormalizer::normalize(&json!({
+            "model": "gemini/auto",
+            "input": "Chào bạn!"
+        }))
+        .expect("normalize");
+
+        let out = engine
+            .execute_turn(
+                TurnExecutionRequest {
+                    turn_id: "t-fo-1".into(),
+                    normalized,
+                    explicit_profile_id: None,
+                    reasoning_effort: None,
+                    retain_surface: true,
+                    raw_passthrough: false,
+                },
+                None,
+            )
+            .await
+            .expect("turn ok");
+
+        match out {
+            TurnOutcome::FinalAnswer {
+                profile_id,
+                content,
+                ..
+            } => {
+                assert_eq!(profile_id, "p2");
+                assert!(content.contains("dự phòng"));
+            }
+            _ => panic!("kỳ vọng FinalAnswer"),
+        }
+
+        assert!(engine.telemetry().performance_log_path().is_file());
+        assert!(engine.telemetry().response_parse_log_path().is_file());
+        assert!(engine
+            .telemetry()
+            .turn_traces_dir()
+            .join("t-fo-1.json")
+            .is_file());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn retries_once_on_protocol_error_and_parses_tool_calls() {
+        let tmp = std::env::temp_dir().join(format!("codex-hub-eng-pr-{}", Uuid::new_v4()));
+        let engine = build_engine(
+            &tmp,
+            Arc::new(RetryProtocolAdapter {
+                calls: AtomicUsize::new(0),
+            }),
+        );
+
+        let normalized = hub_protocol::CodexPayloadNormalizer::normalize(&json!({
+            "model": "gemini/auto",
+            "input": "Liệt kê file"
+        }))
+        .expect("normalize");
+
+        let out = engine
+            .execute_turn(
+                TurnExecutionRequest {
+                    turn_id: "t-pr-1".into(),
+                    normalized,
+                    explicit_profile_id: Some("p1".into()),
+                    reasoning_effort: None,
+                    retain_surface: true,
+                    raw_passthrough: false,
+                },
+                None,
+            )
+            .await
+            .expect("turn ok");
+
+        match out {
+            TurnOutcome::ToolCalls { calls, .. } => {
+                assert_eq!(calls.len(), 1);
+                assert_eq!(calls[0].name, "shell_command");
+            }
+            _ => panic!("kỳ vọng ToolCalls"),
+        }
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}

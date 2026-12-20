@@ -20,6 +20,7 @@ authors = ["HUYTV <huytvdev22@gmail.com>"]
 [workspace.dependencies]
 anyhow = "1"
 async-trait = "0.1"
+axum = "0.8"
 base64 = "0.22"
 clap = { version = "4", features = ["derive"] }
 dirs = "7"
@@ -33,8 +34,12 @@ sysinfo = { version = "0.33", default-features = false, features = ["system"] }
 thiserror = "2"
 tiktoken-rs = "0.12"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "process", "sync", "time", "io-util", "signal", "fs"] }
+tokio-stream = "0.1"
 tokio-tungstenite = "0.26"
+tower = { version = "0.5", features = ["util"] }
+tower-http = { version = "0.6", features = ["cors", "trace"] }
 tracing = "0.1"
+utoipa = { version = "5", features = ["axum_extras"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 zip = { version = "2", default-features = false, features = ["deflate"] }
 
@@ -43,5 +48,6 @@ hub-core = { path = "crates/hub-core" }
 hub-protocol = { path = "crates/hub-protocol" }
 hub-cdp = { path = "crates/hub-cdp" }
 hub-browser-host = { path = "crates/hub-browser-host" }
+hub-turn-engine = { path = "crates/hub-turn-engine" }
 hub-api = { path = "crates/hub-api" }
 adapter-gemini = { path = "crates/adapters/adapter-gemini" }

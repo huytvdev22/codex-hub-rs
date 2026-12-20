@@ -1,23 +1,38 @@
 //! Adapter đầu tiên (MVP 1): Google Gemini Web (`gemini.google.com`).
-//! Hỗ trợ Dual-UI (Angular/Quill cũ & React Base UI/Lexical mới) và nhãn song ngữ EN/VI.
-//! Luồng điều khiển CDP đầy đủ sẽ được hiện thực hóa ở Chặng 3.
+//! Hỗ trợ Dual-UI (Angular/Quill cũ & React Base UI/Lexical mới), nhãn song ngữ EN/VI,
+//! 0-click Capability Picker, Thinking hover, Model Discovery, Usage Limit checker & Clipboard salvage.
+
+pub mod capability;
+pub mod model_discovery;
+pub mod observer;
+pub mod selectors;
+pub mod url;
+pub mod usage_limit;
 
 use async_trait::async_trait;
+use capability::{GeminiCapabilityPicker, GeminiCapabilityTarget, GeminiThinkingEffort};
+use hub_cdp::{
+    attach_in_memory_files, block_downloads, install_clipboard_salvage, CdpPageSession,
+    CdpSessionConfig, FileAttachMode, GenerationNetworkTracker, HumanInteractionDriver,
+    HumanInteractionProfileName, InMemoryFile, InsertTextOptions,
+};
 use hub_core::{
-    AcquiredSurfaceDescriptor, HubError, ProviderId, WebTextTurnInput, WebTextTurnOutput,
+    AcquiredSurfaceDescriptor, DiscoveredModel, HubError, ModelDiscoveryProvider,
+    ProfileUsageSnapshot, ProviderId, UsageLimitProvider, WebTextTurnInput, WebTextTurnOutput,
     WebTextTurnProvider,
 };
+use model_discovery::discover_models_on_session;
+use observer::{capture_response_baseline, observe_gemini_response};
+use selectors::{GEMINI_COMPOSER, GEMINI_DOCUMENT_FILE_INPUT, GEMINI_SEND_BUTTON};
+use std::time::{Duration, Instant};
+use url::{
+    build_gemini_conversation_url, detect_gemini_signed_out_dom,
+    dismiss_discovery_dialog_if_visible, is_gemini_auth_url, read_current_url,
+    wait_for_gemini_conversation_id, GEMINI_HOME_URL, GEMINI_ORIGIN, GEMINI_USAGE_URL,
+};
+use usage_limit::check_usage_limit_on_session;
 
-pub const GEMINI_ORIGIN: &str = "https://gemini.google.com";
-pub const GEMINI_HOME_URL: &str = "https://gemini.google.com/app";
 pub const GEMINI_DEFAULT_AUTO_MODEL: &str = "gemini/auto";
-
-/// Selector kép cho ô nhập liệu Gemini Web (Quill cũ + Lexical/Base UI mới).
-pub const GEMINI_COMPOSER_SELECTORS: &[&str] = &[
-    "rich-textarea .ql-editor[contenteditable='true']",
-    "div[contenteditable='true'][data-lexical-editor='true']",
-    "div[role='textbox'][contenteditable='true']",
-];
 
 /// Kiểm tra request mạng có phải luồng sinh câu trả lời `StreamGenerate` của Gemini hay không.
 pub fn is_gemini_generation_request(url: &str, method: &str) -> bool {
@@ -28,13 +43,67 @@ pub fn is_gemini_generation_request(url: &str, method: &str) -> bool {
     lower.contains("bardfrontendservice/streamgenerate") || lower.contains("/streamgenerate")
 }
 
+/// Cấu hình cho `GeminiAdapter`.
+#[derive(Debug, Clone)]
+pub struct GeminiAdapterConfig {
+    pub idle_timeout_ms: u64,
+    pub hard_timeout_ms: u64,
+    pub interaction_profile: HumanInteractionProfileName,
+    pub use_temporary_chat_when_ephemeral: bool,
+    pub custom_base_url: Option<String>,
+}
+
+impl Default for GeminiAdapterConfig {
+    fn default() -> Self {
+        Self {
+            idle_timeout_ms: 180_000,
+            hard_timeout_ms: 360_000,
+            interaction_profile: HumanInteractionProfileName::Balanced,
+            use_temporary_chat_when_ephemeral: false,
+            custom_base_url: None,
+        }
+    }
+}
+
 /// Struct chính của Gemini Web Adapter.
-#[derive(Debug, Default)]
-pub struct GeminiAdapter;
+#[derive(Debug, Clone, Default)]
+pub struct GeminiAdapter {
+    config: GeminiAdapterConfig,
+}
 
 impl GeminiAdapter {
     pub fn new() -> Self {
-        Self
+        Self::default()
+    }
+
+    pub fn with_config(config: GeminiAdapterConfig) -> Self {
+        Self { config }
+    }
+
+    pub fn config(&self) -> &GeminiAdapterConfig {
+        &self.config
+    }
+
+    fn base_origin(&self) -> String {
+        self.config
+            .custom_base_url
+            .as_deref()
+            .map(|s| s.trim_end_matches('/').to_string())
+            .unwrap_or_else(|| GEMINI_ORIGIN.to_string())
+    }
+
+    fn home_url(&self) -> String {
+        match &self.config.custom_base_url {
+            Some(base) => format!("{}/app", base.trim_end_matches('/')),
+            None => GEMINI_HOME_URL.to_string(),
+        }
+    }
+
+    fn usage_url(&self) -> String {
+        match &self.config.custom_base_url {
+            Some(base) => format!("{}/usage", base.trim_end_matches('/')),
+            None => GEMINI_USAGE_URL.to_string(),
+        }
     }
 }
 
@@ -50,19 +119,271 @@ impl WebTextTurnProvider for GeminiAdapter {
 
     async fn run_text_turn(
         &self,
-        _surface: &AcquiredSurfaceDescriptor,
-        _input: WebTextTurnInput,
+        surface: &AcquiredSurfaceDescriptor,
+        input: WebTextTurnInput,
     ) -> Result<WebTextTurnOutput, HubError> {
-        Err(HubError::Upstream(
-            "adapter-gemini sẽ được kết nối CDP đầy đủ ở Chặng 3 (xem docs/plans/ROADMAP.md)."
-                .to_string(),
-        ))
+        let turn_start = Instant::now();
+        let session =
+            CdpPageSession::connect(&surface.cdp_ws_url, CdpSessionConfig::default()).await?;
+        session.enable_domains(true, true, true, true).await?;
+        let _ = block_downloads(&session, Duration::from_secs(2)).await;
+
+        let target_url = match input.existing_conversation_id.as_deref() {
+            Some(cid) => build_gemini_conversation_url(&self.base_origin(), cid)
+                .unwrap_or_else(|| self.home_url()),
+            None => self.home_url(),
+        };
+
+        let cur_url = read_current_url(&session).await.unwrap_or_default();
+        if cur_url != target_url {
+            session
+                .navigate(&target_url, Duration::from_secs(20))
+                .await?;
+        }
+
+        let _ = install_clipboard_salvage(
+            &session,
+            Some(&self.base_origin()),
+            true,
+            Duration::from_secs(2),
+        )
+        .await;
+
+        wait_for_composer(&session, Duration::from_secs(12)).await?;
+        let after_url = read_current_url(&session).await.unwrap_or_default();
+        if is_gemini_auth_url(&after_url)
+            || detect_gemini_signed_out_dom(&session)
+                .await
+                .unwrap_or(false)
+        {
+            return Err(HubError::AuthRequired {
+                provider: ProviderId::Gemini,
+                profile_id: surface.profile_id.clone(),
+                message: "Chưa đăng nhập Gemini. Hãy chạy `codex-hub profiles login gemini main`."
+                    .to_string(),
+            });
+        }
+
+        let _ = dismiss_discovery_dialog_if_visible(&session).await;
+
+        let driver = HumanInteractionDriver::new(self.config.interaction_profile);
+        if self.config.use_temporary_chat_when_ephemeral && input.existing_conversation_id.is_none()
+        {
+            let _ = GeminiCapabilityPicker::ensure_temporary_chat(&session, &driver).await;
+        }
+
+        let target_cap = GeminiCapabilityTarget {
+            model_slug: input.model_slug.clone(),
+            reasoning_effort: GeminiThinkingEffort::parse(input.reasoning_effort.as_deref()),
+        };
+        let _ = GeminiCapabilityPicker::ensure_capability(
+            &session,
+            &driver,
+            &target_cap,
+            &surface.profile_id,
+        )
+        .await?;
+
+        // Đính kèm tệp in-memory nếu có (`conversation-history.txt`...).
+        let mut prompt_to_send = input.prompt.clone();
+        if !input.documents.is_empty() {
+            let files: Vec<InMemoryFile> = input.documents.iter().map(InMemoryFile::from).collect();
+            let attached = attach_in_memory_files(
+                &session,
+                GEMINI_DOCUMENT_FILE_INPUT,
+                &files,
+                FileAttachMode::DataTransfer,
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap_or(0);
+            if attached == 0 {
+                if let Some(fallback) = input.fallback_prompt_without_documents {
+                    prompt_to_send = fallback;
+                }
+            }
+        }
+
+        let baseline = capture_response_baseline(&session).await?;
+        let tracker = GenerationNetworkTracker::start(
+            session.subscribe_events(),
+            session.session_id().map(ToOwned::to_owned),
+            vec!["StreamGenerate".to_string(), "streamgenerate".to_string()],
+        );
+
+        driver
+            .insert_text(
+                &session,
+                GEMINI_COMPOSER,
+                &prompt_to_send,
+                InsertTextOptions::default(),
+                Duration::from_secs(8),
+            )
+            .await?;
+
+        submit_prompt(&session, &driver).await?;
+
+        let observed = observe_gemini_response(
+            &session,
+            &baseline,
+            &tracker,
+            Duration::from_millis(self.config.idle_timeout_ms.max(1_000)),
+            Duration::from_millis(self.config.hard_timeout_ms.max(2_000)),
+            &surface.profile_id,
+        )
+        .await?;
+
+        let conversation_id = input
+            .existing_conversation_id
+            .or(wait_for_gemini_conversation_id(&session, Duration::from_secs(2)).await);
+
+        Ok(WebTextTurnOutput {
+            raw_response: observed.raw_response,
+            conversation_id,
+            extraction_source: observed.extraction_source,
+            elapsed_ms: turn_start.elapsed().as_millis() as u64,
+        })
     }
+}
+
+#[async_trait]
+impl ModelDiscoveryProvider for GeminiAdapter {
+    async fn discover_models(
+        &self,
+        surface: &AcquiredSurfaceDescriptor,
+    ) -> Result<Vec<DiscoveredModel>, HubError> {
+        let session =
+            CdpPageSession::connect(&surface.cdp_ws_url, CdpSessionConfig::default()).await?;
+        session.enable_domains(true, true, false, false).await?;
+        discover_models_on_session(&session, &self.home_url(), &surface.profile_id).await
+    }
+}
+
+#[async_trait]
+impl UsageLimitProvider for GeminiAdapter {
+    async fn check_usage_limit(
+        &self,
+        surface: &AcquiredSurfaceDescriptor,
+    ) -> Result<ProfileUsageSnapshot, HubError> {
+        let session =
+            CdpPageSession::connect(&surface.cdp_ws_url, CdpSessionConfig::default()).await?;
+        session.enable_domains(true, true, false, false).await?;
+        check_usage_limit_on_session(&session, &self.usage_url(), &surface.profile_id).await
+    }
+}
+
+async fn wait_for_composer(session: &CdpPageSession, timeout: Duration) -> Result<(), HubError> {
+    let sel_json = serde_json::to_string(GEMINI_COMPOSER)
+        .map_err(|e| HubError::Internal(format!("Serialize composer lỗi: {e}")))?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        let found: bool = session
+            .eval_read_state(&format!(
+                "(() => {{ const el = document.querySelector({sel_json}); if (!el) return false; const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; }})()"
+            ))
+            .await
+            .unwrap_or(false);
+        if found {
+            return Ok(());
+        }
+        if detect_gemini_signed_out_dom(session).await.unwrap_or(false) {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(HubError::BrowserIdleTimeout {
+                elapsed_ms: timeout.as_millis() as u64,
+                message: "Không tìm thấy khung nhập liệu Gemini Web sau khi tải trang".to_string(),
+            });
+        }
+        tokio::time::sleep(Duration::from_millis(120)).await;
+    }
+}
+
+async fn submit_prompt(
+    session: &CdpPageSession,
+    driver: &HumanInteractionDriver,
+) -> Result<(), HubError> {
+    if driver
+        .click_selector(session, GEMINI_SEND_BUTTON, Duration::from_secs(3))
+        .await
+        .is_ok()
+    {
+        return Ok(());
+    }
+    session
+        .dispatch_key_event(
+            "keyDown",
+            "Enter",
+            "Enter",
+            Some(13),
+            Some("\r"),
+            Duration::from_secs(1),
+        )
+        .await?;
+    session
+        .dispatch_key_event(
+            "keyUp",
+            "Enter",
+            "Enter",
+            Some(13),
+            None,
+            Duration::from_secs(1),
+        )
+        .await?;
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hub_browser_host::{select_best_browser, ManagedChromeHost, ManagedChromeHostConfig};
+    use hub_core::{BrowserSurfaceHost, BrowserWindowMode, HubConfig, SurfaceAcquireRequest};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use uuid::Uuid;
+
+    async fn read_full_http_request(sock: &mut tokio::net::TcpStream) -> String {
+        let mut data = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let header_end = loop {
+            match tokio::time::timeout(Duration::from_secs(2), sock.read(&mut chunk)).await {
+                Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break None,
+                Ok(Ok(n)) => {
+                    data.extend_from_slice(&chunk[..n]);
+                    if let Some(pos) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break Some(pos + 4);
+                    }
+                    if data.len() > 64 * 1024 {
+                        break None;
+                    }
+                }
+            }
+        };
+
+        let Some(h_end) = header_end else {
+            return String::from_utf8_lossy(&data).to_string();
+        };
+        let headers = String::from_utf8_lossy(&data[..h_end]).to_string();
+        let content_length = headers
+            .lines()
+            .find_map(|line| {
+                let (k, v) = line.split_once(':')?;
+                if k.trim().eq_ignore_ascii_case("content-length") {
+                    v.trim().parse::<usize>().ok()
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(0);
+
+        while data.len().saturating_sub(h_end) < content_length {
+            match tokio::time::timeout(Duration::from_secs(2), sock.read(&mut chunk)).await {
+                Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
+                Ok(Ok(n)) => data.extend_from_slice(&chunk[..n]),
+            }
+        }
+        headers
+    }
 
     #[test]
     fn detects_gemini_stream_generate_requests() {
@@ -74,5 +395,193 @@ mod tests {
             "https://gemini.google.com/_/BardChatUi/data/assistant.lamda.BardFrontendService/StreamGenerate",
             "GET"
         ));
+    }
+
+    #[tokio::test]
+    async fn live_mock_gemini_dual_ui_end_to_end() {
+        let tmp = std::env::temp_dir().join(format!("codex-hub-gem-mock-{}", Uuid::new_v4()));
+        if select_best_browser(&tmp).is_none() {
+            return;
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let base_url = format!("http://127.0.0.1:{port}");
+
+        let app_html = r#"<!doctype html>
+<html lang="vi"><head><meta charset="utf-8"><title>Gemini Mock</title></head>
+<body>
+  <button data-test-id="bard-mode-menu-button" type="button">
+    <span data-test-id="logo-pill-label-container">
+      <span class="picker-primary-text">Auto</span>
+    </span>
+  </button>
+  <div id="menu-host"></div>
+  <div id="messages"></div>
+  <rich-textarea><div class="ql-editor" contenteditable="true" role="textbox" style="width:320px;height:60px;border:1px solid #999;"></div></rich-textarea>
+  <button aria-label="Send message" class="send-button" type="button">Send</button>
+  <script>
+    const picker = document.querySelector('button[data-test-id="bard-mode-menu-button"]');
+    picker.addEventListener('click', () => {
+      const host = document.getElementById('menu-host');
+      host.innerHTML = `
+        <gem-menu data-test-id="gem-mode-menu" role="menu" data-visible="true">
+          <gem-menu-item role="menuitemradio" data-mode-id="auto" aria-checked="true">
+            <span class="label">Tự động</span><span class="sublabel">Thích ứng với nhu cầu</span>
+          </gem-menu-item>
+          <gem-menu-item role="menuitemradio" data-mode-id="neon" aria-checked="false">
+            <span class="label">Neon</span><span class="sublabel">Suy luận sâu</span>
+          </gem-menu-item>
+          <gem-menu-item value="thinking_level" role="menuitem" aria-haspopup="menu">Thinking</gem-menu-item>
+        </gem-menu>`;
+      host.querySelectorAll('gem-menu-item[role="menuitemradio"]').forEach(item => {
+        item.addEventListener('click', () => {
+          document.querySelector('.picker-primary-text').textContent = item.querySelector('.label').textContent;
+          host.innerHTML = '';
+        });
+      });
+    });
+
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') {
+        document.getElementById('menu-host').innerHTML = '';
+      }
+    });
+
+    document.querySelector('.send-button').addEventListener('click', async () => {
+      const editor = document.querySelector('.ql-editor');
+      const prompt = editor.innerText || editor.textContent || '';
+      await fetch('/_/BardChatUi/data/assistant.lamda.BardFrontendService/StreamGenerate', { method: 'POST', body: prompt });
+      const msgBox = document.getElementById('messages');
+      const resp = document.createElement('model-response');
+      resp.innerHTML = `
+        <message-content>
+          <div class="markdown-main-panel">
+            <p>Phản hồi giả lập cho: ${prompt.slice(0, 40)}</p>
+          </div>
+        </message-content>
+        <copy-button><button aria-label="Copy response" type="button">Copy</button></copy-button>`;
+      resp.querySelector('copy-button button').addEventListener('click', () => {
+        navigator.clipboard.writeText('<webResponse>Xin chào từ Mock Gemini!</webResponse>');
+      });
+      msgBox.appendChild(resp);
+      history.replaceState({}, '', '/app/mockconv123456');
+    });
+  </script>
+</body></html>"#;
+
+        let usage_html = r#"<!doctype html>
+<html><head><meta charset="utf-8"><title>Gemini Usage Mock</title></head>
+<body>
+  <section data-usage-island-root>
+    <h1>Usage</h1><span>PRO</span>
+    <ul>
+      <li data-testid="current-usage"><strong>Current usage</strong><strong>25% used</strong><span>Resets at 19:00</span></li>
+    </ul>
+  </section>
+</body></html>"#;
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let app = app_html.to_string();
+                let usage = usage_html.to_string();
+                tokio::spawn(async move {
+                    let req_head = read_full_http_request(&mut sock).await;
+                    let line = req_head.lines().next().unwrap_or("");
+                    let (ctype, body) = if line.contains("StreamGenerate") {
+                        tokio::time::sleep(Duration::from_millis(120)).await;
+                        ("application/json", r#"{"ok":true}"#.to_string())
+                    } else if line.starts_with("GET /usage") {
+                        ("text/html; charset=utf-8", usage)
+                    } else {
+                        ("text/html; charset=utf-8", app)
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        let host = ManagedChromeHost::new(ManagedChromeHostConfig::new(&tmp, HubConfig::default()));
+        host.profiles()
+            .create_profile(ProviderId::Gemini, "mock", Some("Mock"))
+            .expect("profile");
+        let surface = host
+            .acquire_surface(SurfaceAcquireRequest {
+                provider: ProviderId::Gemini,
+                profile_id: "mock".into(),
+                conversation_key: Some("c1".into()),
+                existing_conversation_id: None,
+                mode: BrowserWindowMode::HeadlessNew,
+            })
+            .await
+            .expect("surface");
+
+        let adapter = GeminiAdapter::with_config(GeminiAdapterConfig {
+            idle_timeout_ms: 10_000,
+            hard_timeout_ms: 20_000,
+            interaction_profile: HumanInteractionProfileName::Instant,
+            use_temporary_chat_when_ephemeral: false,
+            custom_base_url: Some(base_url),
+        });
+
+        // 1. Model Discovery (đóng tab sau khi quét giống WebTurnEngine::refresh_models).
+        let models = adapter.discover_models(&surface).await.expect("models");
+        assert_eq!(models[0].slug, "auto");
+        assert_eq!(models[0].priority, 0);
+        assert!(models.iter().any(|m| m.slug == "suy-lu-n-s-u"
+            || m.display_name.contains("Suy luận sâu")
+            || m.remote_model_id.as_deref() == Some("neon")));
+        host.release_surface(&surface.surface_id, false)
+            .await
+            .expect("release discovery surface");
+
+        let surface = host
+            .acquire_surface(SurfaceAcquireRequest {
+                provider: ProviderId::Gemini,
+                profile_id: "mock".into(),
+                conversation_key: Some("c1".into()),
+                existing_conversation_id: None,
+                mode: BrowserWindowMode::HeadlessNew,
+            })
+            .await
+            .expect("turn surface");
+
+        // 2. Run Text Turn (0-click Auto fast-path + StreamGenerate + Clipboard salvage).
+        let out = adapter
+            .run_text_turn(
+                &surface,
+                WebTextTurnInput {
+                    prompt: "Chào bạn!".into(),
+                    model_slug: "auto".into(),
+                    reasoning_effort: None,
+                    conversation_key: Some("c1".into()),
+                    existing_conversation_id: None,
+                    documents: vec![],
+                    fallback_prompt_without_documents: None,
+                },
+            )
+            .await
+            .expect("run turn");
+        assert_eq!(out.extraction_source, "clipboard-copy");
+        assert!(out.raw_response.contains("Xin chào từ Mock Gemini!"));
+        assert_eq!(out.conversation_id.as_deref(), Some("mockconv123456"));
+
+        // 3. Usage Limit Check.
+        let usage = adapter.check_usage_limit(&surface).await.expect("usage");
+        assert_eq!(usage.plan_name.as_deref(), Some("Gemini Pro"));
+        assert!(!usage.exhausted);
+        assert!(usage.summary.contains("25% used"));
+
+        host.shutdown().await;
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

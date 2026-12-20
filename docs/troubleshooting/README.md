@@ -5,4 +5,4 @@
 
 | ID | Vấn đề / Lỗi | Crate / Adapter | Trạng thái | File chi tiết |
 | :--- | :--- | :--- | :--- | :--- |
-| — | *(Chưa có sự cố nào được ghi nhận ở Chặng 1)* | — | — | — |
+| `001` | Chrome 159 `HeadlessNew`: `Input.dispatchMouseEvent` khựng 5s khi mở WS CDP thứ 2 lên cùng tab | `hub-cdp` / `adapter-gemini` | ⏳ Chờ User Test & Confirm | [001-cdp-reconnect-input-stall.md](./001-cdp-reconnect-input-stall.md) |

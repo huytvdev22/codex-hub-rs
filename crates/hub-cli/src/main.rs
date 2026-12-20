@@ -1,11 +1,14 @@
 //! CLI `codex-hub`: chẩn đoán (`doctor`), quản lý đa profile (`profiles`),
 //! cài đặt *Chrome for Testing* (`browser install`) và kiểm thử CDP thực tế (`cdp-smoke`).
 
+use adapter_gemini::GeminiAdapter;
 use anyhow::{bail, Context};
 use clap::{Parser, Subcommand};
+use hub_api::{serve_api, ApiAppState, ApiServerConfig};
 use hub_browser_host::{
     default_login_url, detect_available_browsers, download_chrome_for_testing, CftPlatform,
-    DetectedBrowser, ManagedChromeHost, ManagedChromeHostConfig, ProfileMeta, ProfileStore,
+    DetectedBrowser, FailoverSettings, LimitStore, ManagedChromeHost, ManagedChromeHostConfig,
+    ProfileFailoverCoordinator, ProfileMeta, ProfileStore,
 };
 use hub_cdp::{
     attach_in_memory_files, block_downloads, install_clipboard_salvage, read_salvaged_clipboard,
@@ -17,13 +20,19 @@ use hub_core::{
     ensure_private_dir, resolve_hub_home, BrowserSurfaceHost, BrowserWindowMode, HubConfig,
     ProviderId, SurfaceAcquireRequest,
 };
-use hub_protocol::count_tokens;
+use hub_protocol::{count_tokens, CodexPayloadNormalizer};
+use hub_turn_engine::{
+    ModelCatalogStore, TelemetryStore, TurnEngineConfig, TurnExecutionRequest, TurnOutcome,
+    WebTurnEngine,
+};
 use serde::Serialize;
 use std::net::TcpListener;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener as AsyncTcpListener;
+use tokio::sync::watch;
 use uuid::Uuid;
 
 #[derive(Debug, Parser)]
@@ -65,6 +74,39 @@ enum Commands {
         /// Giới hạn thời gian tổng của smoke test (giây).
         #[arg(long, default_value_t = 30)]
         timeout_sec: u64,
+    },
+    /// Khởi chạy HTTP/SSE Gateway (`hub-api`) phục vụ Codex CLI và Swagger UI.
+    Serve {
+        /// Địa chỉ IP bind (mặc định đọc từ config.json, thường là 127.0.0.1).
+        #[arg(long)]
+        host: Option<String>,
+        /// Cổng HTTP bind (mặc định đọc từ config.json, thường là 17841).
+        #[arg(long)]
+        port: Option<u16>,
+        /// Chạy Chrome ở chế độ Headed (hiện cửa sổ) để dễ gỡ lỗi trực tiếp.
+        #[arg(long)]
+        headed: bool,
+    },
+    /// Kiểm tra nhanh phiên Gemini thật (quét model, đọc limit hoặc gửi 1 prompt thử).
+    GeminiCheck {
+        /// Chỉ định profile_id cụ thể (mặc định chọn profile Gemini đầu tiên đang Active).
+        #[arg(long)]
+        profile: Option<String>,
+        /// Quét danh sách model thực tế trên giao diện Gemini.
+        #[arg(long)]
+        refresh_models: bool,
+        /// Kiểm tra hạn mức sử dụng tại gemini.google.com/usage.
+        #[arg(long)]
+        check_limits: bool,
+        /// Gửi 1 prompt thử nghiệm qua Gemini Web.
+        #[arg(long)]
+        prompt: Option<String>,
+        /// Hiện cửa sổ Chrome thật khi kiểm tra.
+        #[arg(long)]
+        headed: bool,
+        /// Xuất kết quả dạng JSON.
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -174,7 +216,251 @@ async fn main() -> anyhow::Result<()> {
         Commands::Profiles { action } => run_profiles(action).await,
         Commands::Browser { action } => run_browser(action).await,
         Commands::CdpSmoke { json, timeout_sec } => run_cdp_smoke(json, timeout_sec).await,
+        Commands::Serve { host, port, headed } => run_serve(host, port, headed).await,
+        Commands::GeminiCheck {
+            profile,
+            refresh_models,
+            check_limits,
+            prompt,
+            headed,
+            json,
+        } => run_gemini_check(profile, refresh_models, check_limits, prompt, headed, json).await,
     }
+}
+
+fn build_gemini_runtime(
+    hub_home: &std::path::Path,
+    hub_config: HubConfig,
+    headed: bool,
+) -> (Arc<ManagedChromeHost>, Arc<WebTurnEngine>) {
+    let host = Arc::new(ManagedChromeHost::new(ManagedChromeHostConfig::new(
+        hub_home, hub_config,
+    )));
+    let profiles = ProfileStore::new(hub_home);
+    let limits = LimitStore::new(hub_home);
+    let failover =
+        ProfileFailoverCoordinator::new(profiles, limits.clone(), FailoverSettings::default());
+    let engine = Arc::new(WebTurnEngine::new(
+        host.clone(),
+        failover,
+        limits,
+        ModelCatalogStore::new(hub_home),
+        TelemetryStore::new(hub_home),
+        TurnEngineConfig {
+            window_mode: if headed {
+                BrowserWindowMode::Headed
+            } else {
+                BrowserWindowMode::HeadlessNew
+            },
+            ..TurnEngineConfig::default()
+        },
+    ));
+    let gemini = Arc::new(GeminiAdapter::new());
+    engine.register_text_provider(gemini.clone());
+    engine.register_model_discovery(ProviderId::Gemini, gemini.clone());
+    engine.register_usage_limit(ProviderId::Gemini, gemini);
+    (host, engine)
+}
+
+async fn run_serve(
+    host_override: Option<String>,
+    port_override: Option<u16>,
+    headed: bool,
+) -> anyhow::Result<()> {
+    let hub_home = resolve_hub_home();
+    ensure_private_dir(&hub_home)?;
+    let config = HubConfig::load_or_default(&hub_home)?;
+    let api_cfg = ApiServerConfig {
+        host: host_override.unwrap_or_else(|| config.host.clone()),
+        port: port_override.unwrap_or(config.port),
+    };
+
+    let (chrome_host, engine) = build_gemini_runtime(&hub_home, config, headed);
+    let gemini_profiles = chrome_host
+        .profiles()
+        .list_profiles(Some(ProviderId::Gemini))?
+        .into_iter()
+        .filter(|p| !p.disabled)
+        .count();
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let signal_tx = shutdown_tx.clone();
+    tokio::spawn(async move {
+        let _ = tokio::signal::ctrl_c().await;
+        let _ = signal_tx.send(true);
+    });
+
+    println!(
+        "Codex Hub Gateway v{} đang chạy:",
+        env!("CARGO_PKG_VERSION")
+    );
+    println!(
+        "  API Endpoint   : http://{}:{}",
+        api_cfg.host, api_cfg.port
+    );
+    println!(
+        "  Swagger UI     : http://{}:{}{}",
+        api_cfg.host,
+        api_cfg.port,
+        hub_api::ROUTE_SWAGGER_UI
+    );
+    println!(
+        "  OpenAPI 3.0.3  : http://{}:{}{}",
+        api_cfg.host,
+        api_cfg.port,
+        hub_api::ROUTE_OPENAPI_JSON
+    );
+    println!(
+        "  Chế độ Chrome  : {}",
+        if headed { "Headed" } else { "HeadlessNew" }
+    );
+    println!("  Profile Gemini : {gemini_profiles} đang hoạt động");
+    if gemini_profiles == 0 {
+        println!(
+            "  Lưu ý: Chưa có profile Gemini nào. Chạy `codex-hub profiles login gemini main` trước khi gửi request."
+        );
+    }
+    println!(
+        "  Test Codex CLI : codex exec -c 'model_provider=\"codex-hub\"' -c 'model_providers.codex-hub.name=\"Codex Hub\"' -c 'model_providers.codex-hub.base_url=\"http://{}:{}/v1\"' -c 'model_providers.codex-hub.wire_api=\"responses\"' -m gemini/auto \"Xin chào\"",
+        api_cfg.host, api_cfg.port
+    );
+    println!("Nhấn Ctrl+C hoặc gọi POST /admin/shutdown để tắt an toàn.");
+
+    let res = serve_api(
+        &api_cfg,
+        ApiAppState {
+            engine,
+            shutdown_tx: Some(shutdown_tx),
+        },
+        shutdown_rx,
+    )
+    .await;
+
+    chrome_host.shutdown().await;
+    res?;
+    Ok(())
+}
+
+async fn run_gemini_check(
+    profile: Option<String>,
+    refresh_models: bool,
+    check_limits: bool,
+    prompt: Option<String>,
+    headed: bool,
+    as_json: bool,
+) -> anyhow::Result<()> {
+    let hub_home = resolve_hub_home();
+    ensure_private_dir(&hub_home)?;
+    let config = HubConfig::load_or_default(&hub_home)?;
+    let (chrome_host, engine) = build_gemini_runtime(&hub_home, config, headed);
+
+    let do_models = refresh_models || (!refresh_models && !check_limits && prompt.is_none());
+    let mut report = serde_json::json!({
+        "ok": true,
+        "provider": "gemini",
+        "profile": profile,
+    });
+
+    let run_res: anyhow::Result<()> = async {
+        if do_models {
+            let models = engine
+                .refresh_models(ProviderId::Gemini, profile.as_deref())
+                .await?;
+            report["models"] = serde_json::to_value(&models)?;
+        }
+        if check_limits {
+            let usage = engine
+                .refresh_limits(ProviderId::Gemini, profile.as_deref())
+                .await?;
+            report["limits"] = serde_json::to_value(&usage)?;
+        }
+        if let Some(prompt_text) = prompt {
+            let normalized = CodexPayloadNormalizer::normalize(&serde_json::json!({
+                "model": "gemini/auto",
+                "input": prompt_text
+            }))?;
+            let outcome = engine
+                .execute_turn(
+                    TurnExecutionRequest {
+                        turn_id: format!("check_{}", Uuid::new_v4()),
+                        normalized,
+                        explicit_profile_id: profile.clone(),
+                        reasoning_effort: None,
+                        retain_surface: false,
+                        raw_passthrough: true,
+                    },
+                    None,
+                )
+                .await?;
+            match outcome {
+                TurnOutcome::FinalAnswer {
+                    profile_id,
+                    content,
+                    extraction_source,
+                    breakdown,
+                    ..
+                } => {
+                    report["promptResult"] = serde_json::json!({
+                        "profileId": profile_id,
+                        "extractionSource": extraction_source,
+                        "totalTurnMs": breakdown.total_turn_ms,
+                        "content": content,
+                    });
+                }
+                TurnOutcome::ToolCalls { calls, .. } => {
+                    report["promptResult"] = serde_json::json!({
+                        "toolCalls": calls,
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+    .await;
+
+    chrome_host.shutdown().await;
+    if let Err(err) = run_res {
+        if as_json {
+            report["ok"] = serde_json::json!(false);
+            report["error"] = serde_json::json!(err.to_string());
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            std::process::exit(1);
+        }
+        return Err(err);
+    }
+
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!("Gemini Check: OK");
+        if let Some(models) = report.get("models").and_then(|v| v.as_array()) {
+            println!("  Model khám phá ({}):", models.len());
+            for m in models {
+                println!(
+                    "    - gemini/{} | {}",
+                    m["slug"].as_str().unwrap_or("?"),
+                    m["displayName"].as_str().unwrap_or("?")
+                );
+            }
+        }
+        if let Some(lim) = report.get("limits") {
+            println!(
+                "  Hạn mức: {} | exhausted={} | {}",
+                lim["planName"].as_str().unwrap_or("unknown"),
+                lim["exhausted"],
+                lim["summary"].as_str().unwrap_or("")
+            );
+        }
+        if let Some(pr) = report.get("promptResult") {
+            println!(
+                "  Phản hồi ({}, {}ms): {}",
+                pr["extractionSource"].as_str().unwrap_or("?"),
+                pr["totalTurnMs"].as_u64().unwrap_or(0),
+                pr["content"].as_str().unwrap_or("")
+            );
+        }
+    }
+    Ok(())
 }
 
 fn parse_provider_arg(raw: &str) -> anyhow::Result<ProviderId> {

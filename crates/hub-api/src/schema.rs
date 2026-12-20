@@ -1,0 +1,191 @@
+//! Định nghĩa OpenAPI DTO (`utoipa::ToSchema`) và ánh xạ lỗi `HubError` -> HTTP.
+
+use axum::http::StatusCode;
+use hub_core::HubError;
+use hub_turn_engine::ModelCatalogEntry;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use utoipa::ToSchema;
+
+/// Cấu trúc lỗi thống nhất tương thích OpenAI (`DESIGN.md` mục 5).
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct OpenAiErrorBody {
+    pub message: String,
+    #[serde(rename = "type")]
+    pub error_type: String,
+    pub code: String,
+    pub retryable: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct OpenAiErrorEnvelope {
+    pub error: OpenAiErrorBody,
+}
+
+/// Ánh xạ trực tiếp `HubError` sang HTTP status và envelope chuẩn.
+pub fn hub_error_to_http(err: &HubError) -> (StatusCode, OpenAiErrorEnvelope) {
+    let status =
+        StatusCode::from_u16(err.http_status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    let code = match err {
+        HubError::AuthRequired { .. } => "auth_required",
+        HubError::QuotaExhausted { .. } => "quota_exhausted",
+        HubError::SafeguardBlocked { .. } => "safeguard_blocked",
+        HubError::Protocol { .. } => "protocol_error",
+        HubError::BrowserNotFound { .. } => "browser_not_found",
+        HubError::BrowserIdleTimeout { .. } => "browser_idle_timeout",
+        HubError::BrowserHardTimeout { .. } => "browser_hard_timeout",
+        HubError::InvalidRequest(_) => "invalid_request",
+        HubError::Upstream(_) => "upstream_error",
+        HubError::Io(_) => "io_error",
+        HubError::Internal(_) => "internal_error",
+    };
+
+    (
+        status,
+        OpenAiErrorEnvelope {
+            error: OpenAiErrorBody {
+                message: err.to_string(),
+                error_type: err.openai_error_type().to_string(),
+                code: code.to_string(),
+                retryable: err.is_retryable(),
+            },
+        },
+    )
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct HealthzResponse {
+    pub ok: bool,
+    pub status: String,
+    pub draining: bool,
+    pub active_turns: usize,
+    pub version: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ModelObject {
+    pub id: String,
+    pub object: String,
+    pub owned_by: String,
+    pub display_name: String,
+    pub priority: u32,
+    pub supports_reasoning: bool,
+    pub enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_override: Option<String>,
+}
+
+impl From<ModelCatalogEntry> for ModelObject {
+    fn from(entry: ModelCatalogEntry) -> Self {
+        Self {
+            id: entry.id,
+            object: "model".to_string(),
+            owned_by: entry.provider.as_slug().to_string(),
+            display_name: entry.display_name,
+            priority: entry.priority,
+            supports_reasoning: entry.supports_reasoning,
+            enabled: entry.enabled,
+            reasoning_override: entry.reasoning_override,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ModelsListResponse {
+    pub object: String,
+    pub data: Vec<ModelObject>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ResponseUsage {
+    pub input_tokens: usize,
+    pub output_tokens: usize,
+    pub total_tokens: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ResponseObject {
+    pub id: String,
+    pub object: String,
+    pub created_at: u64,
+    pub status: String,
+    pub model: String,
+    pub output: Vec<Value>,
+    pub usage: ResponseUsage,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct LimitItemDto {
+    pub provider: String,
+    pub profile_id: String,
+    pub status: String,
+    pub plan_name: Option<String>,
+    pub reset_at_ms: Option<u64>,
+    pub summary: String,
+    pub checked_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct LimitsListResponse {
+    pub object: String,
+    pub data: Vec<LimitItemDto>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AdminActionResponse {
+    pub ok: bool,
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub count: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct CancelTurnRequest {
+    pub turn_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelOverrideRequest {
+    pub model_id: String,
+    pub enabled: Option<bool>,
+    pub reasoning_override: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderToggleRequest {
+    pub provider: String,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RefreshTargetRequest {
+    pub provider: Option<String>,
+    pub profile_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ResponsesCreateRequest {
+    pub model: Option<String>,
+    pub stream: Option<bool>,
+    pub input: Option<Value>,
+    pub instructions: Option<String>,
+    pub tools: Option<Vec<Value>>,
+    pub metadata: Option<Value>,
+    pub reasoning: Option<Value>,
+    pub text: Option<Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct V2ResponsesRequest {
+    pub model: Option<String>,
+    pub prompt: Option<String>,
+    pub input: Option<Value>,
+    pub conversation_id: Option<String>,
+    pub profile_id: Option<String>,
+}
