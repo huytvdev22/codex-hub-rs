@@ -1,6 +1,6 @@
 # 003 — Màn hình trắng trên `hub-desktop` bản release (thiếu `custom-protocol`)
 
-> **Trạng thái:** ⏳ Chờ User Test & Confirm  
+> **Trạng thái:** ✅ Đã Confirm  
 > **Crate:** `apps/hub-desktop/src-tauri`
 
 ## ⚡ TL;DR

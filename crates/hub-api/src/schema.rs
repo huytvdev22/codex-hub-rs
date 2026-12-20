@@ -198,8 +198,10 @@ pub struct ProfileItemDto {
     pub display_name: String,
     pub disabled: bool,
     pub auth_status: String,
-    /// Trạng thái hiển thị: `ready`, `signed_out`, `cooldown`, `paused`.
+    /// Trạng thái hiển thị: `ready`, `signing_in`, `signed_out`, `cooldown`, `paused`.
     pub status: String,
+    #[serde(default)]
+    pub login_in_progress: bool,
     pub reset_at_ms: Option<u64>,
     pub last_used_at_ms: Option<u64>,
 }

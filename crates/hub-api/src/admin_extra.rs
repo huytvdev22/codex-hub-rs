@@ -27,6 +27,8 @@ pub const ROUTE_ADMIN_PROFILE_PAUSE: &str = "/admin/profiles/{provider}/{profile
 pub const ROUTE_ADMIN_PROFILE_RESUME: &str = "/admin/profiles/{provider}/{profile_id}/resume";
 pub const ROUTE_ADMIN_PROFILE_DELETE: &str = "/admin/profiles/{provider}/{profile_id}";
 pub const ROUTE_ADMIN_PROFILE_LOGIN: &str = "/admin/profiles/{provider}/{profile_id}/login";
+pub const ROUTE_ADMIN_PROFILE_LOGIN_COMPLETE: &str =
+    "/admin/profiles/{provider}/{profile_id}/login-complete";
 pub const ROUTE_ADMIN_PROFILE_WINDOW_MODE: &str =
     "/admin/profiles/{provider}/{profile_id}/window-mode";
 pub const ROUTE_ADMIN_PERFORMANCE: &str = "/admin/performance";
@@ -76,7 +78,13 @@ pub async fn admin_list_profiles(State(state): State<ApiAppState>) -> Response {
             .as_ref()
             .and_then(|r| r.reset_at_ms)
             .filter(|&ts| ts > now_ms);
-        let status = if p.disabled {
+        let login_in_progress = match &state.chrome_host {
+            Some(host) => host.is_login_in_progress(p.provider, &p.id).await,
+            None => false,
+        };
+        let status = if login_in_progress {
+            "signing_in"
+        } else if p.disabled {
             "paused"
         } else if p.auth_status == ProfileAuthStatus::SignedOut
             || lim
@@ -100,6 +108,7 @@ pub async fn admin_list_profiles(State(state): State<ApiAppState>) -> Response {
             disabled: p.disabled,
             auth_status: format!("{:?}", p.auth_status).to_lowercase(),
             status: status.to_string(),
+            login_in_progress,
             reset_at_ms,
             last_used_at_ms: p.last_used_at_ms,
         });
@@ -134,6 +143,7 @@ pub async fn admin_create_profile(
             disabled: meta.disabled,
             auth_status: format!("{:?}", meta.auth_status).to_lowercase(),
             status: "ready".to_string(),
+            login_in_progress: false,
             reset_at_ms: None,
             last_used_at_ms: meta.last_used_at_ms,
         })
@@ -250,23 +260,52 @@ pub async fn admin_login_profile(
         });
     };
     let url = default_login_url(provider);
-    match host.launch_headed_login(provider, &profile_id, url).await {
-        Ok(mut child) => {
-            let store = ProfileStore::new(&state.hub_home);
-            let pid_clone = profile_id.clone();
-            tokio::spawn(async move {
-                let _ = child.wait().await;
-                let _ = store.touch_last_used(provider, &pid_clone);
-            });
-            Json(AdminActionResponse {
-                ok: true,
-                message: format!("Đã mở cửa sổ Chrome đăng nhập cho '{provider}/{profile_id}'."),
-                count: None,
-            })
-            .into_response()
-        }
+    match host.start_managed_login(provider, &profile_id, url).await {
+        Ok(()) => Json(AdminActionResponse {
+            ok: true,
+            message: format!(
+                "Đã mở Chrome đăng nhập cho '{provider}/{profile_id}'. Đăng nhập xong hãy bấm 'Hoàn tất & Đóng Chrome' (hoặc đóng Chrome bằng Cmd+Q)."
+            ),
+            count: None,
+        })
+        .into_response(),
         Err(err) => error_response(&err),
     }
+}
+
+#[utoipa::path(
+    post,
+    path = "/admin/profiles/{provider}/{profile_id}/login-complete",
+    params(("provider" = String, Path), ("profile_id" = String, Path)),
+    responses((status = 200, body = AdminActionResponse), (status = 400, body = OpenAiErrorEnvelope))
+)]
+pub async fn admin_complete_login_profile(
+    State(state): State<ApiAppState>,
+    Path((provider_raw, profile_id)): Path<(String, String)>,
+) -> Response {
+    let provider = match parse_provider(&provider_raw) {
+        Ok(p) => p,
+        Err(err) => return error_response(&err),
+    };
+    if let Some(host) = &state.chrome_host {
+        if let Err(err) = host.complete_managed_login(provider, &profile_id).await {
+            return error_response(&err);
+        }
+    } else {
+        let store = ProfileStore::new(&state.hub_home);
+        let _ = store.set_auth_status(provider, &profile_id, ProfileAuthStatus::SignedIn);
+        let _ = store.touch_last_used(provider, &profile_id);
+    }
+    let _ = state
+        .engine
+        .limits()
+        .clear_auth_signed_out(provider, &profile_id, unix_now_ms());
+    Json(AdminActionResponse {
+        ok: true,
+        message: "Đã đóng cửa sổ Chrome đăng nhập và lưu phiên thành công.".to_string(),
+        count: None,
+    })
+    .into_response()
 }
 
 #[utoipa::path(

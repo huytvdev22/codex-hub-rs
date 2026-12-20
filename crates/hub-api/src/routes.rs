@@ -3,8 +3,8 @@
 use crate::admin_extra::{
     self, ROUTE_ADMIN_BROWSERS, ROUTE_ADMIN_BROWSERS_INSTALL, ROUTE_ADMIN_DIAGNOSTICS,
     ROUTE_ADMIN_PERFORMANCE, ROUTE_ADMIN_PROFILES, ROUTE_ADMIN_PROFILE_DELETE,
-    ROUTE_ADMIN_PROFILE_LOGIN, ROUTE_ADMIN_PROFILE_PAUSE, ROUTE_ADMIN_PROFILE_RESUME,
-    ROUTE_ADMIN_PROFILE_WINDOW_MODE, ROUTE_ADMIN_SETTINGS,
+    ROUTE_ADMIN_PROFILE_LOGIN, ROUTE_ADMIN_PROFILE_LOGIN_COMPLETE, ROUTE_ADMIN_PROFILE_PAUSE,
+    ROUTE_ADMIN_PROFILE_RESUME, ROUTE_ADMIN_PROFILE_WINDOW_MODE, ROUTE_ADMIN_SETTINGS,
 };
 use crate::media::{self, ROUTE_V1BETA_TTS};
 use crate::parity_routes::{
@@ -104,6 +104,7 @@ pub const REGISTERED_API_ROUTES: &[(&str, &str)] = &[
     ("post", ROUTE_ADMIN_PROFILE_RESUME),
     ("delete", ROUTE_ADMIN_PROFILE_DELETE),
     ("post", ROUTE_ADMIN_PROFILE_LOGIN),
+    ("post", ROUTE_ADMIN_PROFILE_LOGIN_COMPLETE),
     ("put", ROUTE_ADMIN_PROFILE_WINDOW_MODE),
     ("get", ROUTE_ADMIN_PERFORMANCE),
     ("get", ROUTE_ADMIN_DIAGNOSTICS),
@@ -164,6 +165,7 @@ pub const REGISTERED_API_ROUTES: &[(&str, &str)] = &[
         admin_extra::admin_resume_profile,
         admin_extra::admin_delete_profile,
         admin_extra::admin_login_profile,
+        admin_extra::admin_complete_login_profile,
         admin_extra::admin_set_window_mode,
         admin_extra::admin_get_performance,
         admin_extra::admin_get_diagnostics,

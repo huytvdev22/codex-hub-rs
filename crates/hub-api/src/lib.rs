@@ -24,8 +24,8 @@ use tower_http::cors::{Any, CorsLayer};
 pub use admin_extra::{
     ROUTE_ADMIN_BROWSERS, ROUTE_ADMIN_BROWSERS_INSTALL, ROUTE_ADMIN_DIAGNOSTICS,
     ROUTE_ADMIN_PERFORMANCE, ROUTE_ADMIN_PROFILES, ROUTE_ADMIN_PROFILE_DELETE,
-    ROUTE_ADMIN_PROFILE_LOGIN, ROUTE_ADMIN_PROFILE_PAUSE, ROUTE_ADMIN_PROFILE_RESUME,
-    ROUTE_ADMIN_PROFILE_WINDOW_MODE, ROUTE_ADMIN_SETTINGS,
+    ROUTE_ADMIN_PROFILE_LOGIN, ROUTE_ADMIN_PROFILE_LOGIN_COMPLETE, ROUTE_ADMIN_PROFILE_PAUSE,
+    ROUTE_ADMIN_PROFILE_RESUME, ROUTE_ADMIN_PROFILE_WINDOW_MODE, ROUTE_ADMIN_SETTINGS,
 };
 pub use media::ROUTE_V1BETA_TTS;
 pub use parity_routes::{
@@ -151,6 +151,10 @@ pub fn build_router(state: ApiAppState) -> Router {
         .route(
             ROUTE_ADMIN_PROFILE_LOGIN,
             post(admin_extra::admin_login_profile),
+        )
+        .route(
+            ROUTE_ADMIN_PROFILE_LOGIN_COMPLETE,
+            post(admin_extra::admin_complete_login_profile),
         )
         .route(
             ROUTE_ADMIN_PROFILE_WINDOW_MODE,

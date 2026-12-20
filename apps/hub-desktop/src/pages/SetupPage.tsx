@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import {
   AlertTriangle,
+  CheckCircle2,
   Download,
   Eye,
   EyeOff,
@@ -48,6 +49,13 @@ export function SetupPage({ notify }: { notify: (msg: string) => void }) {
     void load();
   }, []);
 
+  const hasLoginInProgress = profiles.some((p) => p.loginInProgress);
+  useEffect(() => {
+    if (!hasLoginInProgress) return;
+    const timer = window.setInterval(() => void load(), 2500);
+    return () => window.clearInterval(timer);
+  }, [hasLoginInProgress]);
+
   const visibleProfiles = profiles.filter((p) => p.provider === selectedProvider);
 
   const runAction = async (key: string, fn: () => Promise<unknown>, okMsg: string) => {
@@ -77,6 +85,7 @@ export function SetupPage({ notify }: { notify: (msg: string) => void }) {
   };
 
   const statusLabel = (p: ProfileItem) => {
+    if (p.loginInProgress || p.status === "signing_in") return "Signing in...";
     if (p.status === "paused") return "Paused";
     if (p.status === "signed_out") return "Signed out";
     if (p.status === "cooldown") {
@@ -192,23 +201,67 @@ export function SetupPage({ notify }: { notify: (msg: string) => void }) {
                           {key}
                         </div>
                       </div>
-                      <span className={`badge ${p.status}`}>{statusLabel(p)}</span>
+                      <span
+                        className={`badge ${p.loginInProgress ? "cooldown" : p.status}`}
+                      >
+                        {statusLabel(p)}
+                      </span>
                     </div>
 
-                    <div className="row">
-                      <button
-                        className="btn primary"
-                        disabled={busy === `login:${key}`}
-                        onClick={() =>
-                          void runAction(
-                            `login:${key}`,
-                            () => hubApi.loginProfile(p.provider, p.id),
-                            `Đã mở Chrome đăng nhập cho ${key}`,
-                          )
-                        }
+                    {p.loginInProgress && (
+                      <div
+                        style={{
+                          fontSize: 12,
+                          color: "var(--color-text-secondary)",
+                          background: "var(--color-surface-elevated)",
+                          border: "1px solid var(--color-border)",
+                          borderRadius: 8,
+                          padding: "8px 10px",
+                        }}
                       >
-                        <LogIn size={13} /> Sign in
-                      </button>
+                        Đang mở Chrome đăng nhập — đăng nhập xong hãy bấm{" "}
+                        <strong>Hoàn tất &amp; Đóng Chrome</strong> bên dưới (hoặc đóng Chrome bằng
+                        Cmd+Q).
+                      </div>
+                    )}
+
+                    <div className="row">
+                      {p.loginInProgress ? (
+                        <button
+                          className="btn primary"
+                          disabled={busy === `login-done:${key}`}
+                          onClick={() =>
+                            void runAction(
+                              `login-done:${key}`,
+                              async () => {
+                                await hubApi.completeLogin(p.provider, p.id);
+                                try {
+                                  await hubApi.refreshModels(p.provider, p.id);
+                                } catch {
+                                  // Bỏ qua lỗi fetch model nhẹ để không làm hỏng bước lưu phiên.
+                                }
+                              },
+                              `Đã đóng Chrome đăng nhập và cập nhật trạng thái sẵn sàng cho ${key}.`,
+                            )
+                          }
+                        >
+                          <CheckCircle2 size={13} /> Hoàn tất &amp; Đóng Chrome
+                        </button>
+                      ) : (
+                        <button
+                          className="btn primary"
+                          disabled={busy === `login:${key}`}
+                          onClick={() =>
+                            void runAction(
+                              `login:${key}`,
+                              () => hubApi.loginProfile(p.provider, p.id),
+                              `Đã mở Chrome đăng nhập cho ${key}. Xong hãy bấm 'Hoàn tất & Đóng Chrome'.`,
+                            )
+                          }
+                        >
+                          <LogIn size={13} /> Sign in
+                        </button>
+                      )}
 
                       <button
                         className="btn"

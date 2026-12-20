@@ -5,7 +5,7 @@ use crate::locator::select_best_browser;
 use crate::pool::{
     FreshSurfaceEntry, FreshSurfaceIdentity, FreshSurfacePool, DEFAULT_FRESH_POOL_TTL_MS,
 };
-use crate::profile::{unix_now_ms, ProfileStore};
+use crate::profile::{unix_now_ms, ProfileAuthStatus, ProfileStore};
 use crate::ram_guard::{MemoryProbe, RamGuard};
 use async_trait::async_trait;
 use hub_cdp::CdpConnection;
@@ -111,6 +111,8 @@ pub struct ManagedChromeHost {
     profiles: ProfileStore,
     ram_guard: RamGuard,
     state: Mutex<HostState>,
+    /// Các cửa sổ Chrome `Headed` đang mở chờ người dùng đăng nhập thủ công.
+    login_processes: Mutex<HashMap<ProfileKey, Child>>,
     /// Khóa theo từng profile để serialize khởi chạy / chuyển mode mà không chặn profile khác.
     profile_locks: Mutex<HashMap<ProfileKey, Arc<Mutex<()>>>>,
 }
@@ -133,6 +135,7 @@ impl ManagedChromeHost {
                 surface_owner: HashMap::new(),
                 pool,
             }),
+            login_processes: Mutex::new(HashMap::new()),
             profile_locks: Mutex::new(HashMap::new()),
         }
     }
@@ -207,8 +210,103 @@ impl ManagedChromeHost {
             .map_err(|e| HubError::Upstream(format!("Không mở được trình duyệt đăng nhập: {e}")))
     }
 
+    /// Mở cửa sổ Chrome đăng nhập được host theo dõi để UI biết trạng thái & đóng an toàn sau khi xong.
+    pub async fn start_managed_login(
+        &self,
+        provider: ProviderId,
+        profile_id: &str,
+        url: &str,
+    ) -> Result<(), HubError> {
+        let _ = self.complete_managed_login(provider, profile_id).await;
+        let child = self.launch_headed_login(provider, profile_id, url).await?;
+        let key = ProfileKey::new(provider, profile_id);
+        let mut logins = self.login_processes.lock().await;
+        logins.insert(key, child);
+        Ok(())
+    }
+
+    /// Kiểm tra xem cửa sổ Chrome đăng nhập của profile có còn đang mở hay không.
+    /// Nếu user đã tự đóng Chrome (`Cmd+Q`), tự gỡ tiến trình, đánh dấu `Authenticated` và trả về `false`.
+    pub async fn is_login_in_progress(&self, provider: ProviderId, profile_id: &str) -> bool {
+        let key = ProfileKey::new(provider, profile_id);
+        let exited = {
+            let mut logins = self.login_processes.lock().await;
+            let Some(child) = logins.get_mut(&key) else {
+                return false;
+            };
+            match child.try_wait() {
+                Ok(None) => false,
+                Ok(Some(_)) | Err(_) => {
+                    logins.remove(&key);
+                    true
+                }
+            }
+        };
+        if exited {
+            let _ =
+                self.profiles
+                    .set_auth_status(provider, profile_id, ProfileAuthStatus::SignedIn);
+            let _ = self.profiles.touch_last_used(provider, profile_id);
+            return false;
+        }
+        true
+    }
+
+    /// Đóng êm ái cửa sổ Chrome đăng nhập (`SIGTERM` trên Unix để flush cookie/SQLite) và đánh dấu đã đăng nhập.
+    pub async fn complete_managed_login(
+        &self,
+        provider: ProviderId,
+        profile_id: &str,
+    ) -> Result<bool, HubError> {
+        let key = ProfileKey::new(provider, profile_id);
+        let child_opt = {
+            let mut logins = self.login_processes.lock().await;
+            logins.remove(&key)
+        };
+        let was_running = if let Some(mut child) = child_opt {
+            if matches!(child.try_wait(), Ok(None)) {
+                #[cfg(unix)]
+                if let Some(pid) = child.id() {
+                    let _ = Command::new("kill")
+                        .arg("-TERM")
+                        .arg(pid.to_string())
+                        .status()
+                        .await;
+                }
+                let wait_res =
+                    tokio::time::timeout(Duration::from_millis(2_500), child.wait()).await;
+                if wait_res.is_err() {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                }
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        if self.profiles.get_profile(provider, profile_id)?.is_some() {
+            let _ =
+                self.profiles
+                    .set_auth_status(provider, profile_id, ProfileAuthStatus::SignedIn);
+            let _ = self.profiles.touch_last_used(provider, profile_id);
+        }
+        Ok(was_running)
+    }
+
     /// Đóng êm ái toàn bộ tiến trình Chrome do host quản lý.
     pub async fn shutdown(&self) {
+        let login_keys: Vec<ProfileKey> = {
+            let logins = self.login_processes.lock().await;
+            logins.keys().cloned().collect()
+        };
+        for key in login_keys {
+            let _ = self
+                .complete_managed_login(key.provider, &key.profile_id)
+                .await;
+        }
         let keys: Vec<ProfileKey> = {
             let guard = self.state.lock().await;
             guard.processes.keys().cloned().collect()
@@ -222,6 +320,7 @@ impl ManagedChromeHost {
 
     /// Đóng êm ái 1 profile cụ thể (dùng khi Pause hoặc trước khi xóa).
     pub async fn stop_profile(&self, provider: ProviderId, profile_id: &str) {
+        let _ = self.complete_managed_login(provider, profile_id).await;
         let key = ProfileKey::new(provider, profile_id);
         let p_lock = self.lock_for_profile(&key).await;
         let _guard = p_lock.lock().await;
@@ -254,6 +353,15 @@ impl ManagedChromeHost {
                 "Profile '{}' của {} đang tạm dừng (Paused). Hãy Resume trước khi chạy.",
                 key.profile_id, key.provider
             )));
+        }
+        if self
+            .is_login_in_progress(key.provider, &key.profile_id)
+            .await
+        {
+            return Err(HubError::InvalidRequest(
+                "Cửa sổ Chrome đăng nhập đang mở — hãy hoàn tất đăng nhập rồi bấm 'Hoàn tất & Đóng Chrome' (hoặc đóng Chrome bằng Cmd+Q) trước."
+                    .to_string(),
+            ));
         }
 
         let needs_restart = {
@@ -868,5 +976,21 @@ mod tests {
             parse_devtools_active_port(active).as_deref(),
             Some("ws://127.0.0.1:55555/devtools/browser/xyz-999")
         );
+    }
+
+    #[tokio::test]
+    async fn managed_login_state_handles_idle_profile() {
+        let tmp = std::env::temp_dir().join(format!("codex-hub-login-st-{}", uuid::Uuid::new_v4()));
+        let host = ManagedChromeHost::new(ManagedChromeHostConfig::new(&tmp, HubConfig::default()));
+        host.profiles()
+            .create_profile(ProviderId::Gemini, "main", Some("Main"))
+            .expect("profile");
+        assert!(!host.is_login_in_progress(ProviderId::Gemini, "main").await);
+        let was_running = host
+            .complete_managed_login(ProviderId::Gemini, "main")
+            .await
+            .expect("complete");
+        assert!(!was_running);
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -14,7 +14,8 @@ export interface ProfileItem {
   displayName: string;
   disabled: boolean;
   authStatus: string;
-  status: "ready" | "signed_out" | "cooldown" | "paused" | string;
+  status: "ready" | "signing_in" | "signed_out" | "cooldown" | "paused" | string;
+  loginInProgress?: boolean;
   resetAtMs: number | null;
   lastUsedAtMs: number | null;
 }
@@ -159,6 +160,13 @@ export const hubApi = {
     request<{ ok: boolean; message: string }>(`/admin/profiles/${provider}/${profileId}/login`, {
       method: "POST",
     }),
+  completeLogin: (provider: string, profileId: string) =>
+    request<{ ok: boolean; message: string }>(
+      `/admin/profiles/${provider}/${profileId}/login-complete`,
+      {
+        method: "POST",
+      },
+    ),
   setWindowMode: (provider: string, profileId: string, mode: "headless-new" | "headed") =>
     request<{ ok: boolean; message: string }>(
       `/admin/profiles/${provider}/${profileId}/window-mode`,
