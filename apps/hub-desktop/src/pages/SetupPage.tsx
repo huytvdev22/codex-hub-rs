@@ -126,10 +126,16 @@ export function SetupPage({
     setNewName("");
   };
 
+  const isSignedIn = (p: ProfileItem) =>
+    (p.authStatus === "signed_in" || p.authStatus === "signedin") &&
+    p.status !== "signed_out" &&
+    p.status !== "needs_sign_in";
+
   const statusLabel = (p: ProfileItem) => {
     if (p.loginInProgress || p.status === "signing_in") return "Signing in...";
     if (p.status === "paused") return "Paused";
     if (p.status === "signed_out") return "Signed out";
+    if (p.status === "needs_sign_in") return t("setup.statusNeedsSignIn");
     if (p.status === "cooldown") {
       if (p.resetAtMs) {
         const d = new Date(p.resetAtMs);
@@ -181,7 +187,9 @@ export function SetupPage({
             {t("setup.providers")}
           </div>
           {PROVIDERS.map((prov) => {
-            const count = profiles.filter((p) => p.provider === prov.id && !p.disabled).length;
+            const count = profiles.filter(
+              (p) => p.provider === prov.id && !p.disabled && p.status === "ready",
+            ).length;
             return (
               <button
                 key={prov.id}
@@ -238,7 +246,9 @@ export function SetupPage({
                         </div>
                       </div>
                       <span
-                        className={`badge ${p.loginInProgress ? "cooldown" : p.status}`}
+                        className={`badge ${
+                          p.loginInProgress || p.status === "needs_sign_in" ? "cooldown" : p.status
+                        }`}
                       >
                         {statusLabel(p)}
                       </span>
@@ -304,7 +314,7 @@ export function SetupPage({
                         >
                           <CheckCircle2 size={13} /> {t("setup.finishCloseChrome")}
                         </button>
-                      ) : (
+                      ) : !isSignedIn(p) ? (
                         <button
                           className="btn primary"
                           disabled={busy === `login:${key}`}
@@ -318,7 +328,21 @@ export function SetupPage({
                         >
                           <LogIn size={13} /> {t("setup.signIn")}
                         </button>
-                      )}
+                      ) : p.sessionRefreshDue ? (
+                        <button
+                          className="btn primary"
+                          disabled={busy === `login:${key}`}
+                          onClick={() =>
+                            void runAction(
+                              `login:${key}`,
+                              () => hubApi.loginProfile(p.provider, p.id),
+                              `Đã mở Chrome đăng nhập cho ${key}. Xong hãy bấm 'Hoàn tất & Đóng Chrome'.`,
+                            )
+                          }
+                        >
+                          <LogIn size={13} /> {t("setup.signInAgain")}
+                        </button>
+                      ) : null}
 
                       <button
                         className="btn"

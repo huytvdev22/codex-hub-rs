@@ -202,7 +202,7 @@ pub struct ProfileItemDto {
     pub display_name: String,
     pub disabled: bool,
     pub auth_status: String,
-    /// Trạng thái hiển thị: `ready`, `signing_in`, `signed_out`, `cooldown`, `paused`.
+    /// Trạng thái hiển thị: `ready`, `needs_sign_in`, `signing_in`, `signed_out`, `cooldown`, `paused`.
     pub status: String,
     #[serde(default)]
     pub login_in_progress: bool,

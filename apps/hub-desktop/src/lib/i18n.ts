@@ -35,6 +35,8 @@ const MESSAGES = {
     "setup.sessionDue": "Đến hạn làm mới phiên (48h)",
     "setup.snooze48h": "Nhắc sau 48h",
     "setup.signInAgain": "Đăng nhập lại",
+    "setup.statusNeedsSignIn": "Chưa đăng nhập",
+    "setup.statusSignedIn": "Đã đăng nhập",
     "setup.noBrowserBanner":
       "Chưa tìm thấy Chrome / Edge / Brave / Chromium trên máy. Tải Chrome for Testing portable vào ~/.codex-hub/browser/.",
     "setup.installing": "Đang tải...",
@@ -166,6 +168,8 @@ const MESSAGES = {
     "setup.sessionDue": "Session refresh due (48h)",
     "setup.snooze48h": "Snooze 48h",
     "setup.signInAgain": "Sign in again",
+    "setup.statusNeedsSignIn": "Not signed in",
+    "setup.statusSignedIn": "Signed in",
     "setup.noBrowserBanner":
       "No Chrome / Edge / Brave / Chromium found on this machine. Download portable Chrome for Testing into ~/.codex-hub/browser/.",
     "setup.installing": "Downloading...",

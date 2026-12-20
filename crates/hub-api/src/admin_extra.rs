@@ -47,6 +47,14 @@ fn parse_provider(raw: &str) -> Result<ProviderId, HubError> {
         .ok_or_else(|| HubError::InvalidRequest(format!("Provider '{raw}' không hợp lệ")))
 }
 
+fn auth_status_slug(status: ProfileAuthStatus) -> &'static str {
+    match status {
+        ProfileAuthStatus::Unknown => "unknown",
+        ProfileAuthStatus::SignedIn => "signed_in",
+        ProfileAuthStatus::SignedOut => "signed_out",
+    }
+}
+
 fn unix_now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -98,6 +106,8 @@ pub async fn admin_list_profiles(State(state): State<ApiAppState>) -> Response {
                 .is_some_and(|r| r.status == LimitStatus::Exhausted && r.reset_at_ms.is_some())
         {
             "cooldown"
+        } else if p.auth_status == ProfileAuthStatus::Unknown && p.provider != ProviderId::DuckAi {
+            "needs_sign_in"
         } else {
             "ready"
         };
@@ -107,7 +117,7 @@ pub async fn admin_list_profiles(State(state): State<ApiAppState>) -> Response {
             provider: p.provider.as_slug().to_string(),
             display_name: p.display_name,
             disabled: p.disabled,
-            auth_status: format!("{:?}", p.auth_status).to_lowercase(),
+            auth_status: auth_status_slug(p.auth_status).to_string(),
             status: status.to_string(),
             login_in_progress,
             reset_at_ms,
@@ -139,20 +149,27 @@ pub async fn admin_create_profile(
     };
     let store = ProfileStore::new(&state.hub_home);
     match store.create_profile(provider, &req.profile_id, req.display_name.as_deref()) {
-        Ok(meta) => Json(ProfileItemDto {
-            id: meta.id,
-            provider: meta.provider.as_slug().to_string(),
-            display_name: meta.display_name,
-            disabled: meta.disabled,
-            auth_status: format!("{:?}", meta.auth_status).to_lowercase(),
-            status: "ready".to_string(),
-            login_in_progress: false,
-            reset_at_ms: None,
-            last_used_at_ms: meta.last_used_at_ms,
-            session_refresh_reminder_at_ms: meta.session_refresh_reminder_at_ms,
-            session_refresh_due: false,
-        })
-        .into_response(),
+        Ok(meta) => {
+            let status = if meta.provider == ProviderId::DuckAi {
+                "ready"
+            } else {
+                "needs_sign_in"
+            };
+            Json(ProfileItemDto {
+                id: meta.id,
+                provider: meta.provider.as_slug().to_string(),
+                display_name: meta.display_name,
+                disabled: meta.disabled,
+                auth_status: auth_status_slug(meta.auth_status).to_string(),
+                status: status.to_string(),
+                login_in_progress: false,
+                reset_at_ms: None,
+                last_used_at_ms: meta.last_used_at_ms,
+                session_refresh_reminder_at_ms: meta.session_refresh_reminder_at_ms,
+                session_refresh_due: false,
+            })
+            .into_response()
+        }
         Err(err) => error_response(&err),
     }
 }
