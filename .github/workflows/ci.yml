@@ -50,3 +50,28 @@ jobs:
           SMOKE_HOME="${RUNNER_TEMP}/codex-hub-smoke"
           CODEX_HUB_HOME="$SMOKE_HOME" cargo run -p hub-cli -- doctor --json
           rm -rf "$SMOKE_HOME"
+
+  desktop-check:
+    name: Desktop Check (Tauri v2 + React 19)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Build React Frontend
+        working-directory: apps/hub-desktop
+        run: |
+          npm ci
+          npm run build
+
+      - name: Check & Clippy src-tauri
+        run: |
+          cargo fmt --manifest-path apps/hub-desktop/src-tauri/Cargo.toml -- --check
+          CARGO_BUILD_JOBS=4 cargo clippy --manifest-path apps/hub-desktop/src-tauri/Cargo.toml --all-targets -- -D warnings

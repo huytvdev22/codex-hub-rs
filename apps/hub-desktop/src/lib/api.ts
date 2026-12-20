@@ -191,4 +191,79 @@ export const hubApi = {
   installBrowser: () => request<DetectedBrowser>("/admin/browsers/install", { method: "POST" }),
   drain: () => request<{ ok: boolean; message: string }>("/admin/drain", { method: "POST" }),
   resume: () => request<{ ok: boolean; message: string }>("/admin/resume", { method: "POST" }),
+  exportProfiles: (password: string, provider?: string) =>
+    request<{
+      ok: boolean;
+      profileCount: number;
+      fileCount: number;
+      filename: string;
+      b64Bundle: string;
+    }>("/admin/profiles/export", {
+      method: "POST",
+      body: JSON.stringify({ password, provider: provider ?? null, profileId: null }),
+    }),
+  importProfiles: (password: string, b64Bundle: string, overwrite = false) =>
+    request<{
+      ok: boolean;
+      importedProfiles: string[];
+      skippedProfiles: string[];
+      filesWritten: number;
+    }>("/admin/profiles/import", {
+      method: "POST",
+      body: JSON.stringify({ password, b64Bundle, overwrite }),
+    }),
+  getAssistant: () =>
+    request<{
+      enabled: boolean;
+      defaultModel: string;
+      personaPrompt: string | null;
+      maxHistoryTurns: number;
+    }>("/admin/assistant"),
+  saveAssistant: (cfg: {
+    enabled: boolean;
+    defaultModel: string;
+    personaPrompt: string | null;
+    maxHistoryTurns: number;
+  }) =>
+    request<{
+      enabled: boolean;
+      defaultModel: string;
+      personaPrompt: string | null;
+      maxHistoryTurns: number;
+    }>("/admin/assistant", {
+      method: "PUT",
+      body: JSON.stringify(cfg),
+    }),
+  getTelegram: () =>
+    request<{
+      running: boolean;
+      enabled: boolean;
+      hasBotToken: boolean;
+      allowedChatIds: number[];
+      defaultModel: string | null;
+      processedMessages: number;
+      lastError: string | null;
+    }>("/admin/telegram"),
+  saveTelegram: (cfg: {
+    enabled: boolean;
+    botToken?: string | null;
+    allowedChatIds: number[];
+    defaultModel?: string | null;
+  }) =>
+    request<{
+      running: boolean;
+      enabled: boolean;
+      hasBotToken: boolean;
+      allowedChatIds: number[];
+      defaultModel: string | null;
+      processedMessages: number;
+      lastError: string | null;
+    }>("/admin/telegram", {
+      method: "PUT",
+      body: JSON.stringify(cfg),
+    }),
+  startTelegram: () =>
+    request<{ ok: boolean; message: string }>("/admin/telegram/start", { method: "POST" }),
+  stopTelegram: () =>
+    request<{ ok: boolean; message: string }>("/admin/telegram/stop", { method: "POST" }),
 };

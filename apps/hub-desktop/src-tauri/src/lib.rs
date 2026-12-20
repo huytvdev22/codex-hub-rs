@@ -7,11 +7,13 @@ use adapter_duck_ai::DuckAiAdapter;
 use adapter_gemini::GeminiAdapter;
 use adapter_m365::M365CopilotAdapter;
 use hub_api::{serve_api, ApiAppState, ApiServerConfig};
+use hub_assistant::AssistantService;
 use hub_browser_host::{
     FailoverSettings, LimitStore, ManagedChromeHost, ManagedChromeHostConfig,
     ProfileFailoverCoordinator, ProfileStore,
 };
 use hub_core::{ensure_private_dir, resolve_hub_home, BrowserWindowMode, HubConfig, ProviderId};
+use hub_telegram::TelegramBridge;
 use hub_turn_engine::{ModelCatalogStore, TelemetryStore, TurnEngineConfig, WebTurnEngine};
 use serde::Serialize;
 use std::sync::Arc;
@@ -31,6 +33,7 @@ pub struct GatewayInfo {
 struct DesktopRuntimeState {
     info: GatewayInfo,
     chrome_host: Arc<ManagedChromeHost>,
+    telegram: Arc<TelegramBridge>,
     shutdown_tx: watch::Sender<bool>,
 }
 
@@ -103,20 +106,32 @@ pub fn run() {
         hub_home: hub_home.display().to_string(),
     };
 
+    let assistant = Arc::new(AssistantService::new(&hub_home, engine.clone()));
+    let telegram = Arc::new(TelegramBridge::new(&hub_home, assistant.clone()));
+    if let Ok(tg_cfg) = telegram.get_config() {
+        if tg_cfg.enabled && !tg_cfg.bot_token.trim().is_empty() {
+            let _ = telegram.start();
+        }
+    }
+
     let app_state = ApiAppState {
         hub_home: hub_home.clone(),
         engine,
+        assistant,
+        telegram: telegram.clone(),
         chrome_host: Some(chrome_host.clone()),
         shutdown_tx: Some(shutdown_tx.clone()),
     };
 
     let server_host = chrome_host.clone();
+    let server_tg = telegram.clone();
     std::thread::spawn(move || {
         let Ok(rt) = tokio::runtime::Runtime::new() else {
             return;
         };
         rt.block_on(async move {
             let _ = serve_api(&api_cfg, app_state, shutdown_rx).await;
+            server_tg.stop();
             server_host.shutdown().await;
         });
     });
@@ -124,6 +139,7 @@ pub fn run() {
     let runtime_state = DesktopRuntimeState {
         info,
         chrome_host,
+        telegram,
         shutdown_tx,
     };
 
@@ -147,6 +163,7 @@ pub fn run() {
                     }
                     "quit" => {
                         if let Some(st) = app_handle.try_state::<DesktopRuntimeState>() {
+                            st.telegram.stop();
                             let _ = st.shutdown_tx.send(true);
                             let ch = st.chrome_host.clone();
                             let _ =
@@ -174,6 +191,7 @@ pub fn run() {
         built.run(|app_handle, event| {
             if let tauri::RunEvent::ExitRequested { .. } = event {
                 if let Some(st) = app_handle.try_state::<DesktopRuntimeState>() {
+                    st.telegram.stop();
                     let _ = st.shutdown_tx.send(true);
                     let ch = st.chrome_host.clone();
                     let _ = tokio::runtime::Runtime::new().map(|rt| rt.block_on(ch.shutdown()));

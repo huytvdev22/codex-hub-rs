@@ -13,16 +13,24 @@ members = [
     "crates/adapters/adapter-duck-ai",
     "crates/adapters/adapter-m365",
     "crates/hub-api",
+    "crates/hub-assistant",
+    "crates/hub-telegram",
     "crates/hub-cli",
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "1.0.0"
 edition = "2021"
 license = "MIT"
 authors = ["HUYTV <huytvdev22@gmail.com>"]
 
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+
 [workspace.dependencies]
+aes-gcm = "0.10"
 anyhow = "1"
 async-trait = "0.1"
 axum = { version = "0.8", features = ["multipart"] }
@@ -30,11 +38,15 @@ base64 = "0.22"
 clap = { version = "4", features = ["derive"] }
 dirs = "7"
 futures-util = "0.3"
+hmac = "0.12"
 htmd = "0.8"
+pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
+rand = "0.8"
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
 sysinfo = { version = "0.33", default-features = false, features = ["system"] }
 thiserror = "2"
 tiktoken-rs = "0.12"
@@ -55,6 +67,8 @@ hub-cdp = { path = "crates/hub-cdp" }
 hub-browser-host = { path = "crates/hub-browser-host" }
 hub-turn-engine = { path = "crates/hub-turn-engine" }
 hub-api = { path = "crates/hub-api" }
+hub-assistant = { path = "crates/hub-assistant" }
+hub-telegram = { path = "crates/hub-telegram" }
 adapter-gemini = { path = "crates/adapters/adapter-gemini" }
 adapter-chatgpt = { path = "crates/adapters/adapter-chatgpt" }
 adapter-claude = { path = "crates/adapters/adapter-claude" }

@@ -2,14 +2,17 @@
 
 pub mod admin_extra;
 pub mod media;
+pub mod parity_routes;
 pub mod routes;
 pub mod schema;
 pub mod sse;
 
 use axum::routing::{delete, get, post, put};
 use axum::Router;
+use hub_assistant::AssistantService;
 use hub_browser_host::ManagedChromeHost;
 use hub_core::{HubError, DEFAULT_API_PORT};
+use hub_telegram::TelegramBridge;
 use hub_turn_engine::WebTurnEngine;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -25,6 +28,12 @@ pub use admin_extra::{
     ROUTE_ADMIN_PROFILE_WINDOW_MODE, ROUTE_ADMIN_SETTINGS,
 };
 pub use media::ROUTE_V1BETA_TTS;
+pub use parity_routes::{
+    ROUTE_ADMIN_ASSISTANT, ROUTE_ADMIN_PROFILES_EXPORT, ROUTE_ADMIN_PROFILES_IMPORT,
+    ROUTE_ADMIN_TELEGRAM, ROUTE_ADMIN_TELEGRAM_START, ROUTE_ADMIN_TELEGRAM_STOP,
+    ROUTE_ASSISTANT_IMAGES_EDIT, ROUTE_ASSISTANT_IMAGES_GEN, ROUTE_ASSISTANT_MODELS,
+    ROUTE_ASSISTANT_RESPONSES, ROUTE_ASSISTANT_RESPONSES_COMPACT,
+};
 pub use routes::{
     build_openapi_3_0_3_json, ApiDoc, REGISTERED_API_ROUTES, ROUTE_ADMIN_CANCEL_TURN,
     ROUTE_ADMIN_CANCEL_TURNS, ROUTE_ADMIN_DRAIN, ROUTE_ADMIN_INTERRUPT_TURN, ROUTE_ADMIN_LIMITS,
@@ -62,6 +71,8 @@ impl Default for ApiServerConfig {
 pub struct ApiAppState {
     pub hub_home: PathBuf,
     pub engine: Arc<WebTurnEngine>,
+    pub assistant: Arc<AssistantService>,
+    pub telegram: Arc<TelegramBridge>,
     pub chrome_host: Option<Arc<ManagedChromeHost>>,
     pub shutdown_tx: Option<watch::Sender<bool>>,
 }
@@ -161,6 +172,50 @@ pub fn build_router(state: ApiAppState) -> Router {
         .route(
             ROUTE_ADMIN_BROWSERS_INSTALL,
             post(admin_extra::admin_install_browser),
+        )
+        .route(
+            ROUTE_ADMIN_PROFILES_EXPORT,
+            post(parity_routes::admin_export_profiles),
+        )
+        .route(
+            ROUTE_ADMIN_PROFILES_IMPORT,
+            post(parity_routes::admin_import_profiles),
+        )
+        .route(
+            ROUTE_ASSISTANT_MODELS,
+            get(parity_routes::assistant_list_models),
+        )
+        .route(
+            ROUTE_ASSISTANT_RESPONSES,
+            post(parity_routes::assistant_create_response),
+        )
+        .route(
+            ROUTE_ASSISTANT_RESPONSES_COMPACT,
+            post(parity_routes::assistant_compact_response),
+        )
+        .route(
+            ROUTE_ASSISTANT_IMAGES_GEN,
+            post(parity_routes::assistant_image_generation),
+        )
+        .route(
+            ROUTE_ASSISTANT_IMAGES_EDIT,
+            post(parity_routes::assistant_image_edit),
+        )
+        .route(
+            ROUTE_ADMIN_ASSISTANT,
+            get(parity_routes::admin_get_assistant).put(parity_routes::admin_update_assistant),
+        )
+        .route(
+            ROUTE_ADMIN_TELEGRAM,
+            get(parity_routes::admin_get_telegram).put(parity_routes::admin_update_telegram),
+        )
+        .route(
+            ROUTE_ADMIN_TELEGRAM_START,
+            post(parity_routes::admin_start_telegram),
+        )
+        .route(
+            ROUTE_ADMIN_TELEGRAM_STOP,
+            post(parity_routes::admin_stop_telegram),
         )
         .layer(cors)
         .with_state(state)
@@ -325,9 +380,13 @@ mod tests {
         engine.register_image_provider(ProviderId::Gemini, fg);
         engine.register_speech_provider(ProviderId::AiStudio, Arc::new(FakeAiStudio));
         let (tx, _rx) = watch::channel(false);
+        let assistant = Arc::new(AssistantService::new(tmp, engine.clone()));
+        let telegram = Arc::new(TelegramBridge::new(tmp, assistant.clone()));
         build_router(ApiAppState {
             hub_home: tmp.to_path_buf(),
             engine,
+            assistant,
+            telegram,
             chrome_host: None,
             shutdown_tx: Some(tx),
         })

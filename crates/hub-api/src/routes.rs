@@ -7,6 +7,14 @@ use crate::admin_extra::{
     ROUTE_ADMIN_PROFILE_WINDOW_MODE, ROUTE_ADMIN_SETTINGS,
 };
 use crate::media::{self, ROUTE_V1BETA_TTS};
+use crate::parity_routes::{
+    self, AssistantConfigDto, ExportProfilesRequest, ExportProfilesResponse, ImportProfilesRequest,
+    ImportProfilesResponse, TelegramConfigUpdateRequest, TelegramStatusDto, ROUTE_ADMIN_ASSISTANT,
+    ROUTE_ADMIN_PROFILES_EXPORT, ROUTE_ADMIN_PROFILES_IMPORT, ROUTE_ADMIN_TELEGRAM,
+    ROUTE_ADMIN_TELEGRAM_START, ROUTE_ADMIN_TELEGRAM_STOP, ROUTE_ASSISTANT_IMAGES_EDIT,
+    ROUTE_ASSISTANT_IMAGES_GEN, ROUTE_ASSISTANT_MODELS, ROUTE_ASSISTANT_RESPONSES,
+    ROUTE_ASSISTANT_RESPONSES_COMPACT,
+};
 use crate::schema::{
     hub_error_to_http, AdminActionResponse, BrowsersListResponse, CancelTurnRequest,
     CreateProfileRequest, DetectedBrowserDto, DiagnosticEntryDto, DiagnosticsListResponse,
@@ -103,6 +111,19 @@ pub const REGISTERED_API_ROUTES: &[(&str, &str)] = &[
     ("put", ROUTE_ADMIN_SETTINGS),
     ("get", ROUTE_ADMIN_BROWSERS),
     ("post", ROUTE_ADMIN_BROWSERS_INSTALL),
+    ("post", ROUTE_ADMIN_PROFILES_EXPORT),
+    ("post", ROUTE_ADMIN_PROFILES_IMPORT),
+    ("get", ROUTE_ASSISTANT_MODELS),
+    ("post", ROUTE_ASSISTANT_RESPONSES),
+    ("post", ROUTE_ASSISTANT_RESPONSES_COMPACT),
+    ("post", ROUTE_ASSISTANT_IMAGES_GEN),
+    ("post", ROUTE_ASSISTANT_IMAGES_EDIT),
+    ("get", ROUTE_ADMIN_ASSISTANT),
+    ("put", ROUTE_ADMIN_ASSISTANT),
+    ("get", ROUTE_ADMIN_TELEGRAM),
+    ("put", ROUTE_ADMIN_TELEGRAM),
+    ("post", ROUTE_ADMIN_TELEGRAM_START),
+    ("post", ROUTE_ADMIN_TELEGRAM_STOP),
 ];
 
 /// OpenAPI 3.0.3 Document duy nhất của `codex-hub-rs`.
@@ -110,8 +131,8 @@ pub const REGISTERED_API_ROUTES: &[(&str, &str)] = &[
 #[openapi(
     info(
         title = "Codex Hub API (Rust)",
-        version = "0.1.0",
-        description = "Cổng chuyển tiếp OpenAI Responses API cục bộ điều khiển các Web AI (Gemini Web MVP 1)."
+        version = "1.0.0",
+        description = "Cổng chuyển tiếp OpenAI Responses API cục bộ điều khiển 6 Web AI adapters, Image API, AI Studio TTS song song, Assistant & Telegram in-process."
     ),
     paths(
         healthz,
@@ -150,6 +171,19 @@ pub const REGISTERED_API_ROUTES: &[(&str, &str)] = &[
         admin_extra::admin_update_settings,
         admin_extra::admin_list_browsers,
         admin_extra::admin_install_browser,
+        parity_routes::admin_export_profiles,
+        parity_routes::admin_import_profiles,
+        parity_routes::assistant_list_models,
+        parity_routes::assistant_create_response,
+        parity_routes::assistant_compact_response,
+        parity_routes::assistant_image_generation,
+        parity_routes::assistant_image_edit,
+        parity_routes::admin_get_assistant,
+        parity_routes::admin_update_assistant,
+        parity_routes::admin_get_telegram,
+        parity_routes::admin_update_telegram,
+        parity_routes::admin_start_telegram,
+        parity_routes::admin_stop_telegram,
     ),
     components(schemas(
         OpenAiErrorBody,
@@ -187,6 +221,13 @@ pub const REGISTERED_API_ROUTES: &[(&str, &str)] = &[
         ImagesResponse,
         GeminiTtsRequest,
         GeminiTtsResponse,
+        ExportProfilesRequest,
+        ExportProfilesResponse,
+        ImportProfilesRequest,
+        ImportProfilesResponse,
+        AssistantConfigDto,
+        TelegramStatusDto,
+        TelegramConfigUpdateRequest,
     ))
 )]
 pub struct ApiDoc;

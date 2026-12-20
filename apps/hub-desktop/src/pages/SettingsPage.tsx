@@ -5,13 +5,37 @@ import { HealthzResponse, hubApi, HubSettings } from "../lib/api";
 export function SettingsPage({ notify }: { notify: (msg: string) => void }) {
   const [settings, setSettings] = useState<HubSettings | null>(null);
   const [health, setHealth] = useState<HealthzResponse | null>(null);
+  const [asstModel, setAsstModel] = useState("gemini/auto");
+  const [asstPersona, setAsstPersona] = useState("");
+  const [tgEnabled, setTgEnabled] = useState(false);
+  const [tgRunning, setTgRunning] = useState(false);
+  const [tgHasToken, setTgHasToken] = useState(false);
+  const [tgTokenInput, setTgTokenInput] = useState("");
+  const [tgChats, setTgChats] = useState("");
+  const [tgModel, setTgModel] = useState("gemini/auto");
+  const [tgProcessed, setTgProcessed] = useState(0);
+  const [tgError, setTgError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
 
   const load = async () => {
     try {
-      const [s, h] = await Promise.all([hubApi.getSettings(), hubApi.healthz()]);
+      const [s, h, a, t] = await Promise.all([
+        hubApi.getSettings(),
+        hubApi.healthz(),
+        hubApi.getAssistant(),
+        hubApi.getTelegram(),
+      ]);
       setSettings(s);
       setHealth(h);
+      setAsstModel(a.defaultModel);
+      setAsstPersona(a.personaPrompt ?? "");
+      setTgEnabled(t.enabled);
+      setTgRunning(t.running);
+      setTgHasToken(t.hasBotToken);
+      setTgChats(t.allowedChatIds.join(", "));
+      setTgModel(t.defaultModel ?? "gemini/auto");
+      setTgProcessed(t.processedMessages);
+      setTgError(t.lastError);
     } catch (e) {
       notify(`Lỗi tải settings: ${(e as Error).message}`);
     }
@@ -192,6 +216,131 @@ export function SettingsPage({ notify }: { notify: (msg: string) => void }) {
         <div className="row" style={{ justifyContent: "flex-end" }}>
           <button className="btn primary" disabled={saving} onClick={() => void handleSave()}>
             <Save size={14} /> {saving ? "Đang lưu..." : "Lưu cấu hình"}
+          </button>
+        </div>
+      </div>
+
+      <div className="card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+        <div className="between">
+          <div>
+            <div style={{ fontWeight: 600 }}>In-Process Assistant &amp; Telegram Bridge</div>
+            <div style={{ fontSize: 12, color: "var(--color-text-tertiary)" }}>
+              Chạy cùng tiến trình gateway (không daemon mồ côi). Token lưu bảo mật quyền 0600.
+            </div>
+          </div>
+          <span className={`badge ${tgRunning ? "ready" : "paused"}`}>
+            {tgRunning ? `Running · ${tgProcessed} msg` : "Stopped"}
+          </span>
+        </div>
+
+        <div className="row">
+          <label style={{ display: "flex", flexDirection: "column", gap: 4, flex: 1 }}>
+            <span style={{ fontSize: 12, color: "var(--color-text-secondary)" }}>
+              Assistant Default Model
+            </span>
+            <input
+              className="input"
+              value={asstModel}
+              onChange={(e) => setAsstModel(e.target.value)}
+            />
+          </label>
+          <label style={{ display: "flex", flexDirection: "column", gap: 4, flex: 2 }}>
+            <span style={{ fontSize: 12, color: "var(--color-text-secondary)" }}>
+              Persona / Instructions (tùy chọn)
+            </span>
+            <input
+              className="input"
+              value={asstPersona}
+              onChange={(e) => setAsstPersona(e.target.value)}
+              placeholder="Ví dụ: Trả lời ngắn gọn bằng Tiếng Việt."
+            />
+          </label>
+        </div>
+
+        <label className="between">
+          <span style={{ fontSize: 13 }}>Bật tự khởi động Telegram Bridge</span>
+          <input
+            type="checkbox"
+            checked={tgEnabled}
+            onChange={(e) => setTgEnabled(e.target.checked)}
+          />
+        </label>
+
+        <div className="row">
+          <label style={{ display: "flex", flexDirection: "column", gap: 4, flex: 1 }}>
+            <span style={{ fontSize: 12, color: "var(--color-text-secondary)" }}>
+              Bot Token {tgHasToken ? "(đã lưu — bỏ trống để giữ nguyên)" : ""}
+            </span>
+            <input
+              className="input"
+              type="password"
+              value={tgTokenInput}
+              onChange={(e) => setTgTokenInput(e.target.value)}
+              placeholder="123456:ABC..."
+            />
+          </label>
+          <label style={{ display: "flex", flexDirection: "column", gap: 4, flex: 1 }}>
+            <span style={{ fontSize: 12, color: "var(--color-text-secondary)" }}>
+              Allowed Chat IDs (cách nhau dấu phẩy)
+            </span>
+            <input
+              className="input"
+              value={tgChats}
+              onChange={(e) => setTgChats(e.target.value)}
+              placeholder="1681666674"
+            />
+          </label>
+        </div>
+
+        {tgError && (
+          <div style={{ fontSize: 12, color: "var(--color-danger)" }}>Lỗi gần nhất: {tgError}</div>
+        )}
+
+        <div className="row" style={{ justifyContent: "flex-end" }}>
+          <button
+            className="btn"
+            onClick={async () => {
+              try {
+                if (tgRunning) await hubApi.stopTelegram();
+                else await hubApi.startTelegram();
+                await load();
+                notify(tgRunning ? "Đã dừng Telegram Bridge." : "Đã bật Telegram Bridge.");
+              } catch (e) {
+                notify(`Lỗi Telegram: ${(e as Error).message}`);
+              }
+            }}
+          >
+            {tgRunning ? "Stop Telegram" : "Start Telegram"}
+          </button>
+          <button
+            className="btn primary"
+            onClick={async () => {
+              try {
+                await hubApi.saveAssistant({
+                  enabled: true,
+                  defaultModel: asstModel.trim() || "gemini/auto",
+                  personaPrompt: asstPersona.trim() || null,
+                  maxHistoryTurns: 20,
+                });
+                const ids = tgChats
+                  .split(",")
+                  .map((s) => Number(s.trim()))
+                  .filter((n) => Number.isFinite(n) && n !== 0);
+                await hubApi.saveTelegram({
+                  enabled: tgEnabled,
+                  botToken: tgTokenInput.trim() || null,
+                  allowedChatIds: ids,
+                  defaultModel: tgModel.trim() || null,
+                });
+                setTgTokenInput("");
+                await load();
+                notify("Đã lưu cấu hình Assistant & Telegram.");
+              } catch (e) {
+                notify(`Lỗi lưu: ${(e as Error).message}`);
+              }
+            }}
+          >
+            <Save size={14} /> Lưu Assistant &amp; Telegram
           </button>
         </div>
       </div>

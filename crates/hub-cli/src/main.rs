@@ -10,9 +10,11 @@ use adapter_m365::M365CopilotAdapter;
 use anyhow::{bail, Context};
 use clap::{Parser, Subcommand};
 use hub_api::{serve_api, ApiAppState, ApiServerConfig};
+use hub_assistant::AssistantService;
 use hub_browser_host::{
-    default_login_url, detect_available_browsers, download_chrome_for_testing, CftPlatform,
-    DetectedBrowser, FailoverSettings, LimitStore, ManagedChromeHost, ManagedChromeHostConfig,
+    default_login_url, detect_available_browsers, download_chrome_for_testing,
+    export_profiles_bundle_to_file, import_profiles_bundle, CftPlatform, DetectedBrowser,
+    FailoverSettings, LimitStore, ManagedChromeHost, ManagedChromeHostConfig,
     ProfileFailoverCoordinator, ProfileMeta, ProfileStore,
 };
 use hub_cdp::{
@@ -26,6 +28,7 @@ use hub_core::{
     ProviderId, SurfaceAcquireRequest,
 };
 use hub_protocol::{count_tokens, CodexPayloadNormalizer};
+use hub_telegram::TelegramBridge;
 use hub_turn_engine::{
     ModelCatalogStore, TelemetryStore, TurnEngineConfig, TurnExecutionRequest, TurnOutcome,
     WebTurnEngine,
@@ -161,6 +164,33 @@ enum ProfileCommands {
     Remove {
         provider: String,
         profile_id: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Xuất các profile ra tệp `.codexprofiles` mã hóa AES-256-GCM.
+    Export {
+        output: PathBuf,
+        /// Mật khẩu mã hóa (tối thiểu 4 ký tự).
+        #[arg(long)]
+        password: String,
+        /// Lọc theo provider (tùy chọn).
+        #[arg(long)]
+        provider: Option<String>,
+        /// Lọc theo profile_id (tùy chọn).
+        #[arg(long)]
+        profile: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Nhập các profile từ tệp `.codexprofiles` đã mã hóa.
+    Import {
+        input: PathBuf,
+        /// Mật khẩu giải mã.
+        #[arg(long)]
+        password: String,
+        /// Ghi đè profile trùng ID nếu đã tồn tại.
+        #[arg(long)]
+        overwrite: bool,
         #[arg(long)]
         json: bool,
     },
@@ -355,11 +385,25 @@ async fn run_serve(
     );
     println!("Nhấn Ctrl+C hoặc gọi POST /admin/shutdown để tắt an toàn.");
 
+    let assistant = Arc::new(AssistantService::new(&hub_home, engine.clone()));
+    let telegram = Arc::new(TelegramBridge::new(&hub_home, assistant.clone()));
+    if let Ok(tg_cfg) = telegram.get_config() {
+        if tg_cfg.enabled && !tg_cfg.bot_token.trim().is_empty() {
+            if let Err(e) = telegram.start() {
+                eprintln!("Cảnh báo: không thể tự khởi động Telegram Bridge: {e}");
+            } else {
+                println!("  Telegram Bridge: đang chạy in-process");
+            }
+        }
+    }
+
     let res = serve_api(
         &api_cfg,
         ApiAppState {
             hub_home,
             engine,
+            assistant,
+            telegram: telegram.clone(),
             chrome_host: Some(chrome_host.clone()),
             shutdown_tx: Some(shutdown_tx),
         },
@@ -367,6 +411,7 @@ async fn run_serve(
     )
     .await;
 
+    telegram.stop();
     chrome_host.shutdown().await;
     res?;
     Ok(())
@@ -772,6 +817,63 @@ async fn run_profiles(action: ProfileCommands) -> anyhow::Result<()> {
                     "Không tìm thấy profile '{}/{}'.",
                     prov.as_slug(),
                     profile_id
+                );
+            }
+            Ok(())
+        }
+        ProfileCommands::Export {
+            output,
+            password,
+            provider,
+            profile,
+            json,
+        } => {
+            let filter_prov = match provider {
+                Some(raw) => Some(parse_provider_arg(&raw)?),
+                None => None,
+            };
+            let (profile_count, file_count, byte_len) = export_profiles_bundle_to_file(
+                &hub_home,
+                &output,
+                filter_prov,
+                profile.as_deref(),
+                &password,
+            )?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "ok": true,
+                        "output": output,
+                        "profileCount": profile_count,
+                        "fileCount": file_count,
+                        "bytes": byte_len,
+                    }))?
+                );
+            } else {
+                println!(
+                    "Đã xuất {profile_count} profile ({file_count} tệp, {byte_len} bytes) ra '{}'.",
+                    output.display()
+                );
+            }
+            Ok(())
+        }
+        ProfileCommands::Import {
+            input,
+            password,
+            overwrite,
+            json,
+        } => {
+            let raw = std::fs::read(&input)?;
+            let summary = import_profiles_bundle(&hub_home, &raw, &password, overwrite)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&summary)?);
+            } else {
+                println!(
+                    "Đã nhập {} profile ({} bỏ qua, {} tệp).",
+                    summary.imported_profiles.len(),
+                    summary.skipped_profiles.len(),
+                    summary.files_written
                 );
             }
             Ok(())

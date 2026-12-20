@@ -13,8 +13,8 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  build:
-    name: Build Release (${{ matrix.target }})
+  build-cli:
+    name: Build CLI (${{ matrix.target }})
     timeout-minutes: 25
     strategy:
       fail-fast: false
@@ -55,10 +55,10 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          key: release-${{ matrix.target }}
+          key: release-cli-${{ matrix.target }}
 
       - name: Build release binary
-        run: cargo build --release --locked -p hub-cli --target ${{ matrix.target }}
+        run: cargo build --release -p hub-cli --target ${{ matrix.target }}
 
       - name: Package release archive (Unix)
         if: runner.os != 'Windows'
@@ -80,12 +80,75 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: release-${{ matrix.target }}
+          name: release-cli-${{ matrix.target }}
           path: dist/${{ matrix.asset }}
+
+  build-desktop:
+    name: Build Desktop (${{ matrix.target }})
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            target: aarch64-apple-darwin
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux Tauri dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "apps/hub-desktop/src-tauri -> target"
+          key: release-desktop-${{ matrix.target }}
+
+      - name: Install frontend dependencies
+        working-directory: apps/hub-desktop
+        run: npm ci
+
+      - name: Build Tauri v2 Desktop installer
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          projectPath: apps/hub-desktop
+          args: --target ${{ matrix.target }}
+          includeDebug: false
+          uploadUpdaterJson: false
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-desktop-${{ matrix.target }}
+          path: |
+            apps/hub-desktop/src-tauri/target/${{ matrix.target }}/release/bundle/dmg/*.dmg
+            apps/hub-desktop/src-tauri/target/${{ matrix.target }}/release/bundle/msi/*.msi
+            apps/hub-desktop/src-tauri/target/${{ matrix.target }}/release/bundle/nsis/*.exe
+            apps/hub-desktop/src-tauri/target/${{ matrix.target }}/release/bundle/appimage/*.AppImage
+            apps/hub-desktop/src-tauri/target/${{ matrix.target }}/release/bundle/deb/*.deb
+          if-no-files-found: warn
 
   publish:
     name: Publish GitHub Release
-    needs: [build]
+    needs: [build-cli, build-desktop]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
@@ -102,9 +165,8 @@ jobs:
           sha256sum * > SHA256SUMS
           cat SHA256SUMS
 
-      # Ghi chú: Ở Chặng 4 sẽ tích hợp thêm `tauri-apps/tauri-action` để đóng gói
-      # bộ cài Desktop (.dmg, NSIS .exe/.msi, .AppImage/.deb) song song CLI binary.
       - uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
+          body_path: docs/releases/v1.0.0.md
           files: release-assets/*

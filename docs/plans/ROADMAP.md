@@ -9,7 +9,7 @@ Mục tiêu: Xây dựng mới từ đầu một **Single-Binary Native Rust** n
 | **3** | **MVP 1 — Gemini End-to-End** | `hub-turn-engine` (retained tab, SSE heartbeat 300s–360s, adaptive re-anchor, branch `history.txt`, turn trace) + `adapter-gemini` (Dual-UI Quill + Base UI/Lexical, EN/VI, 0-click Capability Picker, Thinking hover, Model Discovery, Limit parser) + `hub-api` (Axum + Utoipa OpenAPI 3.0.3) + test E2E thật bằng `codex exec` | ✅ Hoàn tất (sẵn sàng test thật với Gemini & `codex exec`) |
 | **4** | **Desktop Control Center (Tauri v2)** | `apps/hub-desktop` (React 19 + Design Tokens từ `DESIGN.md`: Setup multi-profile, Models, Monitoring Usage/Performance/Diagnostics, Settings, System Tray, Auto-Updater) + benchmark đối chiếu bản Electron+Bun cũ | ✅ Hoàn tất |
 | **5** | **Multi-Adapter Expansion** | Gemini Image (`ImageGenerationProvider`) + 5 adapters độc lập: `adapter-chatgpt`, `adapter-claude`, `adapter-ai-studio` (+ parallel `SpeechSynthesisProvider`), `adapter-duck-ai`, `adapter-m365` | ✅ Hoàn tất |
-| **6** | **Final v1.0 Full Parity** | `hub-assistant` & `hub-telegram` chạy in-process, Export/Import `.codexprofiles` mã hóa, bộ cài Release đa nền tảng (`.dmg`, NSIS `.exe`/`.msi`, `.AppImage`/`.deb`) | ⏳ Chưa bắt đầu |
+| **6** | **Final v1.0 Full Parity** | `hub-assistant` & `hub-telegram` chạy in-process, Export/Import `.codexprofiles` mã hóa, bộ cài Release đa nền tảng (`.dmg`, NSIS `.exe`/`.msi`, `.AppImage`/`.deb`) | ✅ Hoàn tất |
 
 ## Ghi chú về khả năng song song hóa (`/swarm`)
 - **Chặng 1 → Chặng 3:** Khuyến nghị phát triển **đơn tuyến** để khóa chặt `Trait`, `lifetime` và `Send + Sync` xuyên các tầng mà không lãng phí RAM/SSD trên máy Mac M1 16GB.

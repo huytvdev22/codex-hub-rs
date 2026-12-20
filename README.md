@@ -1,26 +1,36 @@
-# codex-hub-rs
+# codex-hub-rs (v1.0.0 — Full Parity)
 
-Phiên bản **Rust thế hệ mới** của **Codex Hub** — cổng chuyển tiếp OpenAI Responses API cục bộ điều khiển các Web AI (mở đầu với **Gemini Web**) thông qua **Rust CDP** và **Managed Chrome/Edge Multi-Profile**, hướng tới **1 binary native duy nhất (~15 MB)** kết hợp **Tauri v2 Control Center**.
+Phiên bản **Rust thế hệ mới** của **Codex Hub** — cổng chuyển tiếp OpenAI Responses API cục bộ điều khiển **6 Web AI adapters**, **Image API**, **AI Studio Parallel TTS**, **Desktop Tauri v2 Control Center**, và **Assistant / Telegram in-process** thông qua **Rust CDP** và **Managed Chrome/Edge Multi-Profile**.
 
 > **Lưu ý:** Dự án này hoàn toàn tách biệt với bản Electron/Bun cũ (`../codex-chatgpt-web`) và sử dụng thư mục dữ liệu riêng **`~/.codex-hub`** (hoặc `CODEX_HUB_HOME`).
 
 ## Ưu điểm kiến trúc mới
-- **Đa nền tảng đầy đủ:** macOS (`x64`/`ARM64`), Windows (`x64`/`ARM64`), Linux (`x64`/`ARM64`).
-- **Không phụ thuộc `playwright-core` hay Bun runtime:** Nói chuyện thẳng với Chrome/Edge/Brave/Chromium qua Rust CDP WebSocket.
-- **Đăng nhập bền vững:** Dùng trình duyệt thật với `--user-data-dir` riêng từng profile — không cần giải mã cookie Keychain/DPAPI, tránh lỗi `window.chrome` rỗng / `Sec-CH-UA` / DBSC.
-- **Mở rộng đa adapter bằng Capability Traits:** Bắt đầu gọn với `adapter-gemini` (MVP 1), sẵn khung mở rộng cho ChatGPT, Claude, AI Studio (kèm TTS song song), Duck.ai, M365 Copilot và Assistant/Telegram in-process.
+- **Đa nền tảng đầy đủ:** macOS (`ARM64`/`x64`), Windows (`x64`), Linux (`x64`) — CLI & Desktop Tauri v2 installers (`.dmg`, NSIS `.exe`/`.msi`, `.AppImage`/`.deb`).
+- **Không phụ thuộc `playwright-core` hay Bun runtime:** Giao tiếp trực tiếp với Chrome/Edge/Brave/Chromium qua Rust CDP WebSocket thuần Tokio.
+- **Đăng nhập bền vững:** Dùng trình duyệt thật với `--user-data-dir` riêng từng profile — hỗ trợ sao lưu/khôi phục gói **`.codexprofiles` mã hóa AES-256-GCM + PBKDF2-HMAC-SHA256**.
+- **6 Web AI Adapters độc lập bằng Capability Traits:**
+  - `adapter-gemini` — Text + Dual-UI EN/VI + Model Discovery + Usage Limits + **`ImageGenerationProvider`**
+  - `adapter-chatgpt` — Text + Discovery + Limits + Cloudflare/Auth guard
+  - `adapter-claude` — Text + Discovery + Limits + Cloudflare/Auth guard
+  - `adapter-ai-studio` — Text + Fast DOM Insert + **`SpeechSynthesisProvider` song song (`SpeechSlotPool`)**
+  - `adapter-duck-ai` — Text + Discovery + Quota guard
+  - `adapter-m365` — Text + Discovery + Quota guard EN/VI
+- **In-Process Assistant & Telegram Bridge:** Chạy cùng tiến trình gateway (không sinh daemon mồ côi), ẩn tuyệt đối `bot_token`, quyền file `0600`.
 
-## Trạng thái hiện tại: **Chặng 4 — Desktop Control Center (Tauri v2 + React 19)**
-- [x] **Chặng 1:** Workspace, CI/CD, tài liệu chuẩn, `hub-core`, `hub-protocol` (Golden Parity Tests), `BrowserLocator`, `codex-hub doctor/info`.
-- [x] **Chặng 2:** `hub-cdp` (Tokio CDP, `VerifiedCdpClick`, `HumanInteractionDriver`, `GenerationNetworkTracker`, clipboard salvage, in-memory upload/download), `hub-browser-host` (`ManagedChromeHost`, `ProfileStore`, `LimitStore`, `ProfileFailoverCoordinator`, `FreshSurfacePool`, `RamGuard`, *Chrome for Testing* downloader), `codex-hub profiles/browser/cdp-smoke`.
-- [x] **Chặng 3:** `adapter-gemini` (Dual-UI EN/VI, 0-click Capability Picker, Model Discovery `auto`/`helium`/`neon`, Usage Limit, cached CDP session), `hub-turn-engine`, `hub-api` (Axum + Utoipa OpenAPI `3.0.3`), `codex-hub serve/gemini-check` — **đã test E2E thật với Gemini Pro & `codex exec` v0.171.0 (2 turns / 25s)**.
-- [x] **Chặng 4:** `apps/hub-desktop` (Tauri v2 + React 19 + Design Tokens `DESIGN.md`: Setup multi-profile, Models, Monitoring Usage/Performance/Diagnostics, Settings, System Tray) — binary release **`24 MB`** (`codex-hub` CLI **`17 MB`**).
+## Tiến độ hoàn thành: **6/6 Chặng (v1.0.0 Full Parity)**
+- [x] **Chặng 1:** Foundation & Protocol Core (`hub-core`, `hub-protocol`, `BrowserLocator`, `codex-hub doctor/info`).
+- [x] **Chặng 2:** `hub-cdp` & `hub-browser-host` (`ManagedChromeHost`, `FreshSurfacePool`, `RamGuard`, *Chrome for Testing* downloader, `profiles`/`cdp-smoke`).
+- [x] **Chặng 3:** MVP 1 Gemini End-to-End (`adapter-gemini`, `hub-turn-engine`, `hub-api` OpenAPI `3.0.3`, `serve`/`gemini-check`).
+- [x] **Chặng 4:** Desktop Control Center (`apps/hub-desktop`, Tauri v2 + React 19 + Design Tokens `DESIGN.md`).
+- [x] **Chặng 5:** Multi-Adapter Expansion (Gemini Image `/v1/images/*`, 5 adapter mới, AI Studio Parallel TTS `/v1beta/models/*`).
+- [x] **Chặng 6:** Final v1.0 Full Parity (`.codexprofiles` mã hóa AES-256-GCM, `hub-assistant`, `hub-telegram` in-process, Release CI/CD đa nền tảng).
 
 ## Tài liệu quan trọng
 - [AGENTS.md](./AGENTS.md) — Quy tắc bắt buộc cho AI Agent & cộng tác viên.
 - [ARCHITECTURE.md](./ARCHITECTURE.md) — Kiến trúc tổng thể, sơ đồ Mermaid, HTTP API contract.
 - [DESIGN.md](./DESIGN.md) — Design Tokens, bố cục Desktop Tauri v2, CLI UX.
-- [docs/plans/ROADMAP.md](./docs/plans/ROADMAP.md) — Lộ trình 6 chặng từ MVP 1 tới v1.0.
+- [docs/plans/ROADMAP.md](./docs/plans/ROADMAP.md) — Lộ trình 6 chặng (6/6 hoàn tất).
+- [docs/releases/v1.0.0.md](./docs/releases/v1.0.0.md) — Release Notes v1.0.0.
 - [docs/troubleshooting/README.md](./docs/troubleshooting/README.md) — Tra cứu lỗi nhanh.
 
 ## Bắt đầu nhanh
@@ -32,48 +42,24 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 
 # Kiểm tra môi trường máy hiện tại & trình duyệt Chromium khả dụng
-cargo run -p hub-cli -- doctor
-cargo run -p hub-cli -- doctor --json
+codex-hub doctor --json
+codex-hub info
+codex-hub cdp-smoke --json
 
-# Xem thông tin kiến trúc & lộ trình
-cargo run -p hub-cli -- info
+# Đăng nhập & kiểm tra Gemini thật
+codex-hub profiles login gemini main
+codex-hub gemini-check --refresh-models --check-limits
 
-# Chạy smoke test CDP thực tế (HeadlessNew, tự dọn sạch Chrome)
-cargo run -p hub-cli -- cdp-smoke
-cargo run -p hub-cli -- cdp-smoke --json
+# Sao lưu / khôi phục đa profile mã hóa AES-256-GCM
+codex-hub profiles export backup.codexprofiles --password "mat-khau-manh"
+codex-hub profiles import backup.codexprofiles --password "mat-khau-manh"
 
-# 1. Đăng nhập tài khoản Gemini thật (tự mở Chrome thật tại gemini.google.com/app)
-cargo run -p hub-cli -- profiles login gemini main
+# Khởi chạy HTTP/SSE Gateway (mặc định http://127.0.0.1:17841, Swagger tại /docs)
+codex-hub serve
 
-# 2. Kiểm tra nhanh model discovery, hạn mức và gửi 1 prompt thử
-cargo run -p hub-cli -- gemini-check --refresh-models --check-limits
-cargo run -p hub-cli -- gemini-check --prompt "Xin chào, trả lời ngắn gọn 1 câu."
-
-# 3. Khởi chạy HTTP/SSE Gateway (mặc định http://127.0.0.1:17841, Swagger tại /docs)
-cargo run -p hub-cli -- serve
-
-# 4. (Ở terminal khác) Test trực tiếp với Codex CLI
-codex exec \
-  -c 'model_provider="codex-hub"' \
-  -c 'model_providers.codex-hub.name="Codex Hub"' \
-  -c 'model_providers.codex-hub.base_url="http://127.0.0.1:17841/v1"' \
-  -c 'model_providers.codex-hub.wire_api="responses"' \
-  -m gemini/auto "Xin chào, bạn kiểm tra giúp mình xem đang ở thư mục nào nhé."
-
-# Quản lý thêm profile / tạm dừng / xóa
-cargo run -p hub-cli -- profiles add gemini work --name "Tài khoản công việc"
-cargo run -p hub-cli -- profiles list
-cargo run -p hub-cli -- profiles pause gemini work
-cargo run -p hub-cli -- profiles resume gemini work
-cargo run -p hub-cli -- profiles remove gemini work
-
-# Chạy Desktop Control Center (Tauri v2)
+# Build Desktop Control Center (Tauri v2)
 cd apps/hub-desktop && npm install && npm run build
-# Mở app đã build release:
-./src-tauri/target/release/hub-desktop
-
-# Tải Chrome for Testing dự phòng nếu máy chưa cài Chrome/Edge
-cargo run -p hub-cli -- browser install
+CARGO_BUILD_JOBS=4 cargo build --release --manifest-path src-tauri/Cargo.toml
 ```
 
 ## Bản quyền

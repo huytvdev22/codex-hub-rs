@@ -30,6 +30,8 @@ export function SetupPage({ notify }: { notify: (msg: string) => void }) {
   const [confirmDelete, setConfirmDelete] = useState<string | null>(null);
   const [newId, setNewId] = useState("");
   const [newName, setNewName] = useState("");
+  const [bundlePass, setBundlePass] = useState("");
+  const [overwriteImport, setOverwriteImport] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
 
   const load = async () => {
@@ -285,6 +287,92 @@ export function SetupPage({ notify }: { notify: (msg: string) => void }) {
               })}
             </div>
           )}
+        </div>
+      </div>
+
+      <div className="card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+        <div>
+          <div style={{ fontWeight: 600 }}>Backup &amp; Restore `.codexprofiles` (AES-256-GCM)</div>
+          <div style={{ fontSize: 12, color: "var(--color-text-tertiary)" }}>
+            Đóng gói mã hóa toàn bộ profile (tự bỏ qua Cache/LOCK) hoặc khôi phục sang máy mới.
+          </div>
+        </div>
+        <div className="row" style={{ flexWrap: "wrap", gap: 8 }}>
+          <input
+            className="input"
+            type="password"
+            placeholder="Mật khẩu mã hóa (≥ 4 ký tự)"
+            value={bundlePass}
+            onChange={(e) => setBundlePass(e.target.value)}
+            style={{ width: 240 }}
+          />
+          <label className="row" style={{ fontSize: 12, gap: 6 }}>
+            <input
+              type="checkbox"
+              checked={overwriteImport}
+              onChange={(e) => setOverwriteImport(e.target.checked)}
+            />
+            Ghi đè nếu trùng ID
+          </label>
+          <button
+            className="btn"
+            disabled={bundlePass.trim().length < 4 || busy === "export"}
+            onClick={async () => {
+              setBusy("export");
+              try {
+                const res = await hubApi.exportProfiles(bundlePass);
+                const bin = Uint8Array.from(atob(res.b64Bundle), (c) => c.charCodeAt(0));
+                const blob = new Blob([bin], { type: "application/octet-stream" });
+                const url = URL.createObjectURL(blob);
+                const a = document.createElement("a");
+                a.href = url;
+                a.download = res.filename;
+                a.click();
+                URL.revokeObjectURL(url);
+                notify(`Đã xuất ${res.profileCount} profile (${res.fileCount} tệp).`);
+              } catch (e) {
+                notify(`Lỗi export: ${(e as Error).message}`);
+              } finally {
+                setBusy(null);
+              }
+            }}
+          >
+            <Download size={13} /> Export .codexprofiles
+          </button>
+          <label className="btn" style={{ cursor: "pointer" }}>
+            Import .codexprofiles
+            <input
+              type="file"
+              accept=".codexprofiles"
+              style={{ display: "none" }}
+              onChange={async (e) => {
+                const file = e.target.files?.[0];
+                e.target.value = "";
+                if (!file) return;
+                if (bundlePass.trim().length < 4) {
+                  notify("Hãy nhập mật khẩu giải mã trước khi chọn tệp.");
+                  return;
+                }
+                setBusy("import");
+                try {
+                  const buf = new Uint8Array(await file.arrayBuffer());
+                  let bin = "";
+                  for (let i = 0; i < buf.length; i += 1) {
+                    bin += String.fromCharCode(buf[i]);
+                  }
+                  const res = await hubApi.importProfiles(bundlePass, btoa(bin), overwriteImport);
+                  notify(
+                    `Đã nhập ${res.importedProfiles.length} profile (${res.skippedProfiles.length} bỏ qua).`,
+                  );
+                  await load();
+                } catch (err) {
+                  notify(`Lỗi import: ${(err as Error).message}`);
+                } finally {
+                  setBusy(null);
+                }
+              }}
+            />
+          </label>
         </div>
       </div>
     </div>

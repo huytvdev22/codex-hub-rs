@@ -1,6 +1,7 @@
 //! Quản lý trình duyệt Chromium đa profile, `ManagedChromeHost`, `FreshSurfacePool`,
 //! `ProfileFailoverCoordinator`, `LimitStore` và tự tải *Chrome for Testing*.
 
+pub mod bundle;
 pub mod downloader;
 pub mod failover;
 pub mod host;
@@ -9,6 +10,11 @@ pub mod locator;
 pub mod pool;
 pub mod profile;
 pub mod ram_guard;
+
+pub use bundle::{
+    export_profiles_bundle, export_profiles_bundle_to_file, import_profiles_bundle,
+    BundleExportResult, BundleImportSummary, BundleManifest, BundleManifestEntry,
+};
 
 pub use downloader::{
     download_chrome_for_testing, extract_zip_safely, parse_cft_stable_download, CftDownloadInfo,
