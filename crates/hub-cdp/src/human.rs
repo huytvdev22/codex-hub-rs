@@ -1,0 +1,861 @@
+//! Driver tương tác mô phỏng thao tác người dùng trên CDP (quỹ đạo Bézier, jitter, chèn prompt dài an toàn).
+
+use crate::session::{CdpPageSession, MouseEventInput};
+use crate::verified_click::{
+    build_click_point_probe_js, ClickPoint, VerifiedCdpClick, VerifiedClickOutcome,
+    VerifiedClickState,
+};
+use crate::VerifiedClickPolicy;
+use hub_core::HubError;
+use serde::{Deserialize, Serialize};
+use std::future::Future;
+use std::sync::Mutex;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+const DEFAULT_MAX_KEYBOARD_INSERT_CHARS: usize = 2_000;
+const DEFAULT_MAX_KEYBOARD_INSERT_LINES: usize = 40;
+const DEFAULT_SHORT_TYPE_MAX_NEWLINES: usize = 3;
+const LONG_PROMPT_CHUNK_CHARS: usize = 8_192;
+
+/// Hồ sơ nhịp tương tác người dùng.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum HumanInteractionProfileName {
+    Strict,
+    #[default]
+    Balanced,
+    Instant,
+}
+
+/// Cấu hình thông số cho từng hồ sơ tương tác.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HumanInteractionProfileConfig {
+    pub delay_scale: f64,
+    pub mouse_curve_steps: (u32, u32),
+    pub mouse_step_delay_ms: (u64, u64),
+    pub pre_click_pause_ms: (u64, u64),
+    pub typing_char_delay_ms: (u64, u64),
+    pub punctuation_pause_ms: (u64, u64),
+    pub short_type_threshold: usize,
+    pub max_keyboard_insert_chars: usize,
+    pub max_keyboard_insert_lines: usize,
+}
+
+impl HumanInteractionProfileConfig {
+    pub fn from_name(name: HumanInteractionProfileName) -> Self {
+        match name {
+            HumanInteractionProfileName::Strict => Self {
+                delay_scale: 1.0,
+                mouse_curve_steps: (7, 12),
+                mouse_step_delay_ms: (10, 22),
+                pre_click_pause_ms: (120, 260),
+                typing_char_delay_ms: (28, 72),
+                punctuation_pause_ms: (45, 110),
+                short_type_threshold: 120,
+                max_keyboard_insert_chars: DEFAULT_MAX_KEYBOARD_INSERT_CHARS,
+                max_keyboard_insert_lines: DEFAULT_MAX_KEYBOARD_INSERT_LINES,
+            },
+            HumanInteractionProfileName::Balanced => Self {
+                delay_scale: 0.5,
+                mouse_curve_steps: (2, 4),
+                mouse_step_delay_ms: (5, 10),
+                pre_click_pause_ms: (40, 80),
+                typing_char_delay_ms: (12, 28),
+                punctuation_pause_ms: (20, 45),
+                short_type_threshold: 60,
+                max_keyboard_insert_chars: DEFAULT_MAX_KEYBOARD_INSERT_CHARS,
+                max_keyboard_insert_lines: DEFAULT_MAX_KEYBOARD_INSERT_LINES,
+            },
+            HumanInteractionProfileName::Instant => Self {
+                delay_scale: 0.0,
+                mouse_curve_steps: (0, 0),
+                mouse_step_delay_ms: (0, 0),
+                pre_click_pause_ms: (0, 0),
+                typing_char_delay_ms: (0, 0),
+                punctuation_pause_ms: (0, 0),
+                short_type_threshold: 0,
+                max_keyboard_insert_chars: DEFAULT_MAX_KEYBOARD_INSERT_CHARS,
+                max_keyboard_insert_lines: DEFAULT_MAX_KEYBOARD_INSERT_LINES,
+            },
+        }
+    }
+}
+
+/// Chiến lược chèn văn bản vào ô nhập liệu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PromptInsertMode {
+    /// Tự chọn: gõ từng ký tự cho text ngắn, hybrid cho text vừa, bulk chunked cho prompt dài.
+    #[default]
+    Auto,
+    /// Luôn gõ từng chunk nhỏ 1–2 ký tự.
+    TypeOnly,
+    /// Head 6 ký tự + `Input.insertText` + tail 4 ký tự.
+    PasteHybrid,
+    /// Chèn nhanh theo từng khối lớn (an toàn cho prompt 10KB–100KB, không đụng clipboard OS).
+    BulkInsert,
+}
+
+/// Tùy chọn cho `HumanInteractionDriver::insert_text`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InsertTextOptions {
+    pub mode: PromptInsertMode,
+    pub clear_existing: bool,
+    pub verify_value: bool,
+    pub chunk_chars: usize,
+}
+
+impl Default for InsertTextOptions {
+    fn default() -> Self {
+        Self {
+            mode: PromptInsertMode::Auto,
+            clear_existing: true,
+            verify_value: true,
+            chunk_chars: LONG_PROMPT_CHUNK_CHARS,
+        }
+    }
+}
+
+/// PRNG nhẹ `SplitMix64` nội bộ để tránh phụ thuộc crate `rand`.
+#[derive(Debug, Clone)]
+pub struct SplitMix64 {
+    state: u64,
+}
+
+impl SplitMix64 {
+    pub fn new(seed: u64) -> Self {
+        Self { state: seed }
+    }
+
+    pub fn from_clock() -> Self {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0x9E37_79B9_7F4A_7C15);
+        Self::new(nanos ^ u64::from(std::process::id()).rotate_left(17))
+    }
+
+    pub fn next_f64(&mut self) -> f64 {
+        self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        ((z >> 11) as f64) / ((1u64 << 53) as f64)
+    }
+}
+
+/// Lấy mẫu độ trễ theo phân phối tam giác tập trung quanh trung vị.
+pub fn sample_triangular_delay<F: FnMut() -> f64>(min_ms: u64, max_ms: u64, mut rng: F) -> u64 {
+    if min_ms >= max_ms {
+        return min_ms;
+    }
+    let u = ((rng() + rng()) / 2.0).clamp(0.0, 1.0);
+    (min_ms as f64 + u * (max_ms - min_ms) as f64).round() as u64
+}
+
+/// Tính offset có jitter tự nhiên quanh tâm bounding box, kẹp chặt trong `[20%, 80%]`.
+pub fn compute_jittered_target_offset<F: FnMut() -> f64>(
+    width: f64,
+    height: f64,
+    mut rng: F,
+) -> ClickPoint {
+    let safe_w = width.max(1.0);
+    let safe_h = height.max(1.0);
+    let max_jx = (safe_w * 0.22).min(12.0);
+    let max_jy = (safe_h * 0.22).min(8.0);
+    let raw_x = safe_w / 2.0 + (rng() * 2.0 - 1.0) * max_jx;
+    let raw_y = safe_h / 2.0 + (rng() * 2.0 - 1.0) * max_jy;
+    ClickPoint {
+        x: raw_x.clamp(safe_w * 0.2, safe_w * 0.8),
+        y: raw_y.clamp(safe_h * 0.2, safe_h * 0.8),
+    }
+}
+
+/// Sinh quỹ đạo chuột Bézier bậc hai với ease-out ở cuối hành trình; điểm cuối trùng khít `end`.
+pub fn compute_quadratic_bezier_points<F: FnMut() -> f64>(
+    start: ClickPoint,
+    end: ClickPoint,
+    steps: u32,
+    mut rng: F,
+) -> Vec<ClickPoint> {
+    let count = steps.max(1);
+    if count == 1 {
+        return vec![end];
+    }
+
+    let dx = end.x - start.x;
+    let dy = end.y - start.y;
+    let dist = dx.hypot(dy);
+    let mid_x = (start.x + end.x) / 2.0;
+    let mid_y = (start.y + end.y) / 2.0;
+
+    let (ctrl_x, ctrl_y) = if dist > 1.0 {
+        let perp_x = -dy / dist;
+        let perp_y = dx / dist;
+        let sign = if rng() >= 0.5 { 1.0 } else { -1.0 };
+        let curve_scale = 0.08 + rng() * 0.12;
+        let offset = sign * (dist * curve_scale).min(45.0);
+        (
+            (mid_x + perp_x * offset).max(0.0),
+            (mid_y + perp_y * offset).max(0.0),
+        )
+    } else {
+        (mid_x, mid_y)
+    };
+
+    let mut points = Vec::with_capacity(count as usize);
+    for i in 1..=count {
+        if i == count {
+            points.push(end);
+            continue;
+        }
+        let linear_t = (i as f64) / (count as f64);
+        let t = 1.0 - (1.0 - linear_t) * (1.0 - linear_t);
+        let inv = 1.0 - t;
+        let x = inv * inv * start.x + 2.0 * inv * t * ctrl_x + t * t * end.x;
+        let y = inv * inv * start.y + 2.0 * inv * t * ctrl_y + t * t * end.y;
+        points.push(ClickPoint {
+            x: (x * 10.0).round() / 10.0,
+            y: (y * 10.0).round() / 10.0,
+        });
+    }
+    points
+}
+
+#[derive(Debug, Deserialize)]
+struct ElementBox {
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+}
+
+/// Driver tương tác người dùng trên `CdpPageSession`.
+pub struct HumanInteractionDriver {
+    profile: HumanInteractionProfileConfig,
+    rng: Mutex<SplitMix64>,
+    last_cursor: Mutex<Option<ClickPoint>>,
+}
+
+impl HumanInteractionDriver {
+    pub fn new(profile: HumanInteractionProfileName) -> Self {
+        Self::with_config(
+            HumanInteractionProfileConfig::from_name(profile),
+            SplitMix64::from_clock(),
+        )
+    }
+
+    pub fn with_config(profile: HumanInteractionProfileConfig, rng: SplitMix64) -> Self {
+        Self {
+            profile,
+            rng: Mutex::new(rng),
+            last_cursor: Mutex::new(None),
+        }
+    }
+
+    pub fn profile(&self) -> HumanInteractionProfileConfig {
+        self.profile
+    }
+
+    fn next_rand(&self) -> f64 {
+        match self.rng.lock() {
+            Ok(mut g) => g.next_f64(),
+            Err(p) => p.into_inner().next_f64(),
+        }
+    }
+
+    async fn wait_raw(&self, min_ms: u64, max_ms: u64) {
+        if self.profile.delay_scale <= 0.0 {
+            return;
+        }
+        let duration = sample_triangular_delay(min_ms, max_ms, || self.next_rand());
+        if duration > 0 {
+            tokio::time::sleep(Duration::from_millis(duration)).await;
+        }
+    }
+
+    pub async fn pause(&self, min_ms: u64, max_ms: u64) {
+        if self.profile.delay_scale <= 0.0 {
+            return;
+        }
+        let scaled_min = ((min_ms as f64) * self.profile.delay_scale)
+            .round()
+            .max(0.0) as u64;
+        let scaled_max = ((max_ms as f64) * self.profile.delay_scale)
+            .round()
+            .max(scaled_min as f64) as u64;
+        self.wait_raw(scaled_min, scaled_max).await;
+    }
+
+    /// Cuộn và lấy bounding box của phần tử ở mức `document` (kèm timeout ngắn).
+    async fn scroll_and_read_box(
+        &self,
+        session: &CdpPageSession,
+        selector: &str,
+        timeout: Duration,
+    ) -> Result<Option<ElementBox>, HubError> {
+        let sel = serde_json::to_string(selector)
+            .map_err(|e| HubError::Internal(format!("Serialize selector lỗi: {e}")))?;
+        let js = format!(
+            r#"(() => {{
+  const el = document.querySelector({sel});
+  if (!el || !el.isConnected) return null;
+  if (typeof el.scrollIntoView === 'function') {{
+    el.scrollIntoView({{ block: 'center', inline: 'center', behavior: 'instant' }});
+  }}
+  const rect = el.getBoundingClientRect();
+  if (rect.width <= 0 || rect.height <= 0) return null;
+  return {{ x: rect.left, y: rect.top, width: rect.width, height: rect.height }};
+}})()"#
+        );
+        session.eval_json(&js, timeout).await
+    }
+
+    /// Di chuyển chuột theo đường cong Bézier tới phần tử và hover có timeout.
+    pub async fn hover_selector(
+        &self,
+        session: &CdpPageSession,
+        selector: &str,
+        timeout: Duration,
+    ) -> Result<Option<ClickPoint>, HubError> {
+        let Some(el_box) = self.scroll_and_read_box(session, selector, timeout).await? else {
+            return Ok(None);
+        };
+        let offset =
+            compute_jittered_target_offset(el_box.width, el_box.height, || self.next_rand());
+        let target = ClickPoint {
+            x: el_box.x + offset.x,
+            y: el_box.y + offset.y,
+        };
+
+        let (_, max_steps) = self.profile.mouse_curve_steps;
+        if max_steps > 0 {
+            let start = {
+                let prev = self.last_cursor.lock().ok().and_then(|g| *g);
+                prev.unwrap_or_else(|| ClickPoint {
+                    x: (target.x
+                        + if self.next_rand() >= 0.5 { 1.0 } else { -1.0 }
+                            * (40.0 + self.next_rand() * 90.0))
+                        .max(2.0),
+                    y: (target.y
+                        + if self.next_rand() >= 0.5 { 1.0 } else { -1.0 }
+                            * (40.0 + self.next_rand() * 90.0))
+                        .max(2.0),
+                })
+            };
+            let steps = sample_triangular_delay(
+                u64::from(self.profile.mouse_curve_steps.0),
+                u64::from(max_steps),
+                || self.next_rand(),
+            ) as u32;
+            let points = compute_quadratic_bezier_points(start, target, steps, || self.next_rand());
+            let (min_step_delay, max_step_delay) = self.profile.mouse_step_delay_ms;
+            for (idx, pt) in points.iter().enumerate() {
+                session
+                    .dispatch_mouse_event(
+                        MouseEventInput {
+                            event_type: "mouseMoved",
+                            x: pt.x,
+                            y: pt.y,
+                            button: "none",
+                            buttons: 0,
+                            click_count: 0,
+                        },
+                        timeout,
+                    )
+                    .await?;
+                if idx + 1 < points.len() && max_step_delay > 0 {
+                    self.wait_raw(min_step_delay, max_step_delay).await;
+                }
+            }
+        } else {
+            session
+                .dispatch_mouse_event(
+                    MouseEventInput {
+                        event_type: "mouseMoved",
+                        x: target.x,
+                        y: target.y,
+                        button: "none",
+                        buttons: 0,
+                        click_count: 0,
+                    },
+                    timeout,
+                )
+                .await?;
+        }
+
+        if let Ok(mut g) = self.last_cursor.lock() {
+            *g = Some(target);
+        }
+        Ok(Some(offset))
+    }
+
+    /// Focus an toàn vào ô nhập liệu (scroll + click tọa độ hoặc `el.focus()` dự phòng).
+    pub async fn focus_selector(
+        &self,
+        session: &CdpPageSession,
+        selector: &str,
+        timeout: Duration,
+    ) -> Result<(), HubError> {
+        let sel = serde_json::to_string(selector)
+            .map_err(|e| HubError::Internal(format!("Serialize selector lỗi: {e}")))?;
+        let offset = self.hover_selector(session, selector, timeout).await?;
+        let probe_js =
+            build_click_point_probe_js(&format!("document.querySelector({sel})"), offset);
+        let point: Option<ClickPoint> = session.eval_json(&probe_js, timeout).await.unwrap_or(None);
+        if let Some(coords) = point {
+            let press = session
+                .dispatch_mouse_event(
+                    MouseEventInput {
+                        event_type: "mousePressed",
+                        x: coords.x,
+                        y: coords.y,
+                        button: "left",
+                        buttons: 1,
+                        click_count: 1,
+                    },
+                    timeout,
+                )
+                .await;
+            let _ = session
+                .dispatch_mouse_event(
+                    MouseEventInput {
+                        event_type: "mouseReleased",
+                        x: coords.x,
+                        y: coords.y,
+                        button: "left",
+                        buttons: 0,
+                        click_count: 1,
+                    },
+                    Duration::from_millis(500),
+                )
+                .await;
+            press?;
+        }
+
+        let focus_js = format!(
+            r#"(() => {{
+  const el = document.querySelector({sel});
+  if (!el) return false;
+  if (document.activeElement !== el && typeof el.focus === 'function') {{
+    el.focus({{ preventScroll: true }});
+  }}
+  return true;
+}})()"#
+        );
+        let focused: bool = session.eval_json(&focus_js, timeout).await?;
+        if !focused {
+            return Err(HubError::Upstream(format!(
+                "Không tìm thấy phần tử để focus: {selector}"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Click phần tử trực tiếp bằng chuột CDP (kèm hover + jitter + đảm bảo `mouseReleased`).
+    pub async fn click_selector(
+        &self,
+        session: &CdpPageSession,
+        selector: &str,
+        timeout: Duration,
+    ) -> Result<(), HubError> {
+        let sel = serde_json::to_string(selector)
+            .map_err(|e| HubError::Internal(format!("Serialize selector lỗi: {e}")))?;
+        let offset = self.hover_selector(session, selector, timeout).await?;
+        if self.profile.pre_click_pause_ms.1 > 0 {
+            self.wait_raw(
+                self.profile.pre_click_pause_ms.0,
+                self.profile.pre_click_pause_ms.1,
+            )
+            .await;
+        }
+        let probe_js =
+            build_click_point_probe_js(&format!("document.querySelector({sel})"), offset);
+        let point: Option<ClickPoint> = session.eval_json(&probe_js, timeout).await?;
+        let Some(coords) = point else {
+            return Err(HubError::Upstream(format!(
+                "Không thể click an toàn vào {selector} (ẩn, disabled hoặc bị che)"
+            )));
+        };
+
+        let press_res = session
+            .dispatch_mouse_event(
+                MouseEventInput {
+                    event_type: "mousePressed",
+                    x: coords.x,
+                    y: coords.y,
+                    button: "left",
+                    buttons: 1,
+                    click_count: 1,
+                },
+                timeout,
+            )
+            .await;
+        let release_res = session
+            .dispatch_mouse_event(
+                MouseEventInput {
+                    event_type: "mouseReleased",
+                    x: coords.x,
+                    y: coords.y,
+                    button: "left",
+                    buttons: 0,
+                    click_count: 1,
+                },
+                Duration::from_millis(500),
+            )
+            .await;
+        press_res?;
+        release_res?;
+        Ok(())
+    }
+
+    /// Click phần tử có kiểm chứng post-condition qua `VerifiedCdpClick`.
+    pub async fn click_selector_verified<F, Fut>(
+        &self,
+        session: &CdpPageSession,
+        selector: &str,
+        policy: &VerifiedClickPolicy,
+        read_state: F,
+    ) -> Result<VerifiedClickOutcome, HubError>
+    where
+        F: FnMut() -> Fut,
+        Fut: Future<Output = Result<VerifiedClickState, HubError>>,
+    {
+        let timeout = Duration::from_millis(policy.post_condition_timeout_ms.max(500));
+        let offset = self
+            .hover_selector(session, selector, timeout)
+            .await
+            .ok()
+            .flatten();
+        if self.profile.pre_click_pause_ms.1 > 0 {
+            self.wait_raw(
+                self.profile.pre_click_pause_ms.0,
+                self.profile.pre_click_pause_ms.1,
+            )
+            .await;
+        }
+        VerifiedCdpClick::click_selector(session, selector, offset, policy, read_state).await
+    }
+
+    /// Nhập văn bản an toàn vào `<textarea>`, `<input>` hoặc `contenteditable` (kể cả prompt dài 10KB–100KB).
+    /// Tuyệt đối không đụng clipboard hệ thống của user.
+    pub async fn insert_text(
+        &self,
+        session: &CdpPageSession,
+        selector: &str,
+        text: &str,
+        options: InsertTextOptions,
+        timeout: Duration,
+    ) -> Result<(), HubError> {
+        self.focus_selector(session, selector, timeout).await?;
+
+        if options.clear_existing {
+            self.clear_selector_value(session, selector, timeout)
+                .await?;
+        }
+
+        if text.is_empty() {
+            return Ok(());
+        }
+
+        let char_count = text.chars().count();
+        let newline_count = count_newlines_up_to(text, self.profile.max_keyboard_insert_lines);
+        let strategy = match options.mode {
+            PromptInsertMode::Auto => {
+                if char_count <= self.profile.short_type_threshold
+                    && newline_count <= DEFAULT_SHORT_TYPE_MAX_NEWLINES
+                    && self.profile.short_type_threshold > 0
+                {
+                    PromptInsertMode::TypeOnly
+                } else if char_count <= self.profile.max_keyboard_insert_chars
+                    && newline_count < self.profile.max_keyboard_insert_lines
+                {
+                    PromptInsertMode::PasteHybrid
+                } else {
+                    PromptInsertMode::BulkInsert
+                }
+            }
+            other => other,
+        };
+
+        match strategy {
+            PromptInsertMode::TypeOnly => {
+                self.type_chunked(session, text, timeout).await?;
+            }
+            PromptInsertMode::PasteHybrid => {
+                let chars: Vec<char> = text.chars().collect();
+                let head: String = chars.iter().take(6).collect();
+                let middle: String = if chars.len() > 10 {
+                    chars[6..chars.len() - 4].iter().collect()
+                } else {
+                    String::new()
+                };
+                let tail: String = if chars.len() > 6 {
+                    chars[chars.len().saturating_sub(4).max(6)..]
+                        .iter()
+                        .collect()
+                } else {
+                    String::new()
+                };
+
+                self.type_chunked(session, &head, timeout).await?;
+                if !middle.is_empty() {
+                    self.pause(60, 140).await;
+                    session.insert_text_raw(&middle, timeout).await?;
+                    self.pause(50, 120).await;
+                }
+                if !tail.is_empty() {
+                    self.type_chunked(session, &tail, timeout).await?;
+                }
+            }
+            PromptInsertMode::BulkInsert | PromptInsertMode::Auto => {
+                let chunk_size = options.chunk_chars.max(512);
+                self.insert_text_bulk(session, text, chunk_size, timeout)
+                    .await?;
+            }
+        }
+
+        if options.verify_value {
+            let current = self.read_selector_text(session, selector, timeout).await?;
+            let normalized_expected = normalize_line_endings(text);
+            let normalized_actual = normalize_line_endings(&current);
+            if normalized_actual != normalized_expected {
+                // Fallback an toàn cho contenteditable / textarea đặc biệt: gán trực tiếp qua JS setter + dispatch event.
+                self.assign_value_fallback(session, selector, text, timeout)
+                    .await?;
+                let retried = self.read_selector_text(session, selector, timeout).await?;
+                if normalize_line_endings(&retried) != normalized_expected {
+                    return Err(HubError::Upstream(format!(
+                        "Nội dung sau khi nhập vào {selector} không khớp (độ dài thực {} / kỳ vọng {})",
+                        retried.chars().count(),
+                        char_count
+                    )));
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Đánh thức vòng paint khi tab nền bị trình duyệt throttle.
+    pub async fn wake_up_background_page(
+        &self,
+        session: &CdpPageSession,
+        timeout: Duration,
+    ) -> Result<(), HubError> {
+        let js = r#"new Promise(resolve => {
+  if (typeof requestAnimationFrame === 'function') {
+    requestAnimationFrame(() => requestAnimationFrame(() => resolve(true)));
+  } else {
+    setTimeout(() => resolve(true), 32);
+  }
+})"#;
+        let _: bool = session.eval_json(js, timeout).await?;
+        Ok(())
+    }
+
+    async fn type_chunked(
+        &self,
+        session: &CdpPageSession,
+        text: &str,
+        timeout: Duration,
+    ) -> Result<(), HubError> {
+        let chars: Vec<char> = text.chars().collect();
+        let (min_char, max_char) = self.profile.typing_char_delay_ms;
+        let (min_punct, max_punct) = self.profile.punctuation_pause_ms;
+
+        let mut idx = 0;
+        while idx < chars.len() {
+            let chunk_len = if idx + 1 < chars.len() && self.next_rand() < 0.35 {
+                2
+            } else {
+                1
+            };
+            let piece: String = chars[idx..idx + chunk_len].iter().collect();
+            idx += chunk_len;
+
+            session.insert_text_raw(&piece, timeout).await?;
+
+            if idx < chars.len() {
+                let ends_punct = piece
+                    .chars()
+                    .last()
+                    .is_some_and(|c| matches!(c, '.' | ',' | '!' | '?' | ':' | ';' | '\n'));
+                if ends_punct && max_punct > 0 {
+                    self.wait_raw(min_char + min_punct, max_char + max_punct)
+                        .await;
+                } else if max_char > 0 {
+                    self.wait_raw(min_char, max_char).await;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn insert_text_bulk(
+        &self,
+        session: &CdpPageSession,
+        text: &str,
+        chunk_chars: usize,
+        timeout: Duration,
+    ) -> Result<(), HubError> {
+        let mut buf = String::new();
+        let mut count = 0usize;
+        for ch in text.chars() {
+            buf.push(ch);
+            count += 1;
+            if count >= chunk_chars {
+                session.insert_text_raw(&buf, timeout).await?;
+                buf.clear();
+                count = 0;
+            }
+        }
+        if !buf.is_empty() {
+            session.insert_text_raw(&buf, timeout).await?;
+        }
+        Ok(())
+    }
+
+    async fn clear_selector_value(
+        &self,
+        session: &CdpPageSession,
+        selector: &str,
+        timeout: Duration,
+    ) -> Result<(), HubError> {
+        let sel = serde_json::to_string(selector)
+            .map_err(|e| HubError::Internal(format!("Serialize selector lỗi: {e}")))?;
+        let js = format!(
+            r#"(() => {{
+  const el = document.querySelector({sel});
+  if (!el) return false;
+  if ('value' in el && (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT')) {{
+    el.value = '';
+    el.dispatchEvent(new Event('input', {{ bubbles: true }}));
+    el.dispatchEvent(new Event('change', {{ bubbles: true }}));
+    return true;
+  }}
+  if (el.isContentEditable) {{
+    el.textContent = '';
+    el.dispatchEvent(new InputEvent('input', {{ bubbles: true, inputType: 'deleteContentBackward' }}));
+    return true;
+  }}
+  return false;
+}})()"#
+        );
+        let _: bool = session.eval_json(&js, timeout).await?;
+        Ok(())
+    }
+
+    async fn read_selector_text(
+        &self,
+        session: &CdpPageSession,
+        selector: &str,
+        timeout: Duration,
+    ) -> Result<String, HubError> {
+        let sel = serde_json::to_string(selector)
+            .map_err(|e| HubError::Internal(format!("Serialize selector lỗi: {e}")))?;
+        let js = format!(
+            r#"(() => {{
+  const el = document.querySelector({sel});
+  if (!el) return '';
+  if ('value' in el && (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT')) return String(el.value ?? '');
+  return String(el.innerText ?? el.textContent ?? '');
+}})()"#
+        );
+        session.eval_json(&js, timeout).await
+    }
+
+    async fn assign_value_fallback(
+        &self,
+        session: &CdpPageSession,
+        selector: &str,
+        text: &str,
+        timeout: Duration,
+    ) -> Result<(), HubError> {
+        let sel = serde_json::to_string(selector)
+            .map_err(|e| HubError::Internal(format!("Serialize selector lỗi: {e}")))?;
+        let text_json = serde_json::to_string(text)
+            .map_err(|e| HubError::Internal(format!("Serialize text lỗi: {e}")))?;
+        let js = format!(
+            r#"(() => {{
+  const el = document.querySelector({sel});
+  if (!el) return false;
+  const val = {text_json};
+  if ('value' in el && (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT')) {{
+    const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+    const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+    if (setter) setter.call(el, val);
+    else el.value = val;
+    el.dispatchEvent(new Event('input', {{ bubbles: true }}));
+    el.dispatchEvent(new Event('change', {{ bubbles: true }}));
+    return true;
+  }}
+  if (el.isContentEditable) {{
+    el.focus();
+    el.textContent = val;
+    el.dispatchEvent(new InputEvent('input', {{ bubbles: true, inputType: 'insertFromPaste', data: val }}));
+    return true;
+  }}
+  return false;
+}})()"#
+        );
+        let _: bool = session.eval_json(&js, timeout).await?;
+        Ok(())
+    }
+}
+
+fn count_newlines_up_to(text: &str, limit: usize) -> usize {
+    let mut count = 0;
+    for b in text.bytes() {
+        if b == b'\n' {
+            count += 1;
+            if count >= limit {
+                return count;
+            }
+        }
+    }
+    count
+}
+
+fn normalize_line_endings(text: &str) -> String {
+    text.replace("\r\n", "\n").replace('\r', "\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn triangular_delay_stays_within_bounds() {
+        let mut rng = SplitMix64::new(42);
+        for _ in 0..100 {
+            let v = sample_triangular_delay(20, 80, || rng.next_f64());
+            assert!((20..=80).contains(&v));
+        }
+        assert_eq!(sample_triangular_delay(50, 50, || 0.5), 50);
+    }
+
+    #[test]
+    fn jittered_offset_clamps_to_safe_inner_box() {
+        let p_low = compute_jittered_target_offset(100.0, 40.0, || 0.0);
+        let p_high = compute_jittered_target_offset(100.0, 40.0, || 1.0);
+        assert!(p_low.x >= 20.0 && p_low.y >= 8.0);
+        assert!(p_high.x <= 80.0 && p_high.y <= 32.0);
+    }
+
+    #[test]
+    fn bezier_curve_ends_precisely_at_target() {
+        let start = ClickPoint { x: 10.0, y: 20.0 };
+        let end = ClickPoint { x: 250.0, y: 140.0 };
+        let mut rng = SplitMix64::new(99);
+        let pts = compute_quadratic_bezier_points(start, end, 6, || rng.next_f64());
+        assert_eq!(pts.len(), 6);
+        assert_eq!(pts.last().copied(), Some(end));
+    }
+
+    #[test]
+    fn counts_newlines_with_early_exit() {
+        assert_eq!(count_newlines_up_to("a\nb\nc\nd\ne", 3), 3);
+        assert_eq!(count_newlines_up_to("no-newline", 10), 0);
+    }
+}

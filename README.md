@@ -10,13 +10,12 @@ Phiên bản **Rust thế hệ mới** của **Codex Hub** — cổng chuyển t
 - **Đăng nhập bền vững:** Dùng trình duyệt thật với `--user-data-dir` riêng từng profile — không cần giải mã cookie Keychain/DPAPI, tránh lỗi `window.chrome` rỗng / `Sec-CH-UA` / DBSC.
 - **Mở rộng đa adapter bằng Capability Traits:** Bắt đầu gọn với `adapter-gemini` (MVP 1), sẵn khung mở rộng cho ChatGPT, Claude, AI Studio (kèm TTS song song), Duck.ai, M365 Copilot và Assistant/Telegram in-process.
 
-## Trạng thái hiện tại: **Chặng 1 — Dựng móng & Lõi giao thức**
-- [x] Khởi tạo Cargo Workspace, Git, GitHub Actions CI/CD đa nền tảng.
-- [x] Tài liệu chuẩn: [AGENTS.md](./AGENTS.md), [ARCHITECTURE.md](./ARCHITECTURE.md), [DESIGN.md](./DESIGN.md), [ROADMAP](./docs/plans/ROADMAP.md).
-- [x] `hub-core`: Config, `HubError` taxonomy, Canonical models, Capability Traits.
-- [x] `hub-protocol`: Codex Normalizer (bảo toàn trailing tool results & `call_summary`), Prompt Compiler (*"mình – bạn"*), Strict `<webResponse>` Parser, `tiktoken-rs`, `htmd` & Golden Parity Tests.
-- [x] `hub-browser-host`: `BrowserLocator` đa nền tảng (macOS/Windows/Linux).
-- [x] `hub-cli`: `codex-hub doctor [--json]` và `codex-hub info`.
+## Trạng thái hiện tại: **Chặng 2 — Rust CDP & Multi-Profile Browser Host**
+- [x] **Chặng 1:** Workspace, CI/CD, tài liệu chuẩn, `hub-core`, `hub-protocol` (Golden Parity Tests), `BrowserLocator`, `codex-hub doctor/info`.
+- [x] **Chặng 2:**
+  - [x] `hub-cdp`: CDP client thuần Tokio (`CdpConnection`, `CdpPageSession`), `VerifiedCdpClick` an toàn mức `document`, `HumanInteractionDriver` (Bézier/jitter/prompt dài), `GenerationNetworkTracker`, clipboard salvage cô lập OS, đính kèm tệp in-memory & chặn download.
+  - [x] `hub-browser-host`: `ManagedChromeHost` (`BrowserSurfaceHost`, `HeadlessNew` ↔ `Headed`), `ProfileStore`, `LimitStore`, `ProfileFailoverCoordinator`, `FreshSurfacePool` + `RamGuard` (`LowResourceConfig`), tự tải *Chrome for Testing* đa nền tảng.
+  - [x] `hub-cli`: `codex-hub profiles` (`list`/`add`/`login`/`pause`/`resume`/`remove`), `codex-hub browser install`, và `codex-hub cdp-smoke [--json]`.
 
 ## Tài liệu quan trọng
 - [AGENTS.md](./AGENTS.md) — Quy tắc bắt buộc cho AI Agent & cộng tác viên.
@@ -39,6 +38,21 @@ cargo run -p hub-cli -- doctor --json
 
 # Xem thông tin kiến trúc & lộ trình
 cargo run -p hub-cli -- info
+
+# Chạy smoke test CDP thực tế (HeadlessNew, tự dọn sạch Chrome)
+cargo run -p hub-cli -- cdp-smoke
+cargo run -p hub-cli -- cdp-smoke --json
+
+# Quản lý profile trình duyệt cô lập (chuẩn bị đăng nhập Gemini cho Chặng 3)
+cargo run -p hub-cli -- profiles add gemini main --name "Tài khoản chính"
+cargo run -p hub-cli -- profiles login gemini main
+cargo run -p hub-cli -- profiles list
+cargo run -p hub-cli -- profiles pause gemini main
+cargo run -p hub-cli -- profiles resume gemini main
+cargo run -p hub-cli -- profiles remove gemini main
+
+# Tải Chrome for Testing dự phòng nếu máy chưa cài Chrome/Edge
+cargo run -p hub-cli -- browser install
 ```
 
 ## Bản quyền

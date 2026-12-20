@@ -65,6 +65,11 @@ pub fn detect_available_browsers(hub_home: &Path) -> Vec<DetectedBrowser> {
     found
 }
 
+/// Chọn trình duyệt tốt nhất hiện có (ưu tiên `ManagedChromeForTesting`, rồi Chrome, Edge, Brave, Chromium).
+pub fn select_best_browser(hub_home: &Path) -> Option<DetectedBrowser> {
+    detect_available_browsers(hub_home).into_iter().next()
+}
+
 fn candidate_browser_paths(hub_home: &Path) -> Vec<(BrowserKind, PathBuf)> {
     let mut list = Vec::new();
 

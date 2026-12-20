@@ -1,0 +1,872 @@
+//! `ManagedChromeHost`: quản lý tiến trình Chrome/Edge/Brave/Chromium cô lập theo từng profile,
+//! hỗ trợ chuyển đổi nóng `HeadlessNew` ↔ `Headed`, `FreshSurfacePool` và `RamGuard`.
+
+use crate::locator::select_best_browser;
+use crate::pool::{
+    FreshSurfaceEntry, FreshSurfaceIdentity, FreshSurfacePool, DEFAULT_FRESH_POOL_TTL_MS,
+};
+use crate::profile::{unix_now_ms, ProfileStore};
+use crate::ram_guard::{MemoryProbe, RamGuard};
+use async_trait::async_trait;
+use hub_cdp::CdpConnection;
+use hub_core::{
+    AcquiredSurfaceDescriptor, BrowserSurfaceHost, BrowserWindowMode, HubConfig, HubError,
+    ProviderId, SurfaceAcquireRequest,
+};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::process::{Child, Command};
+use tokio::sync::{mpsc, Mutex};
+
+const LAUNCH_TIMEOUT: Duration = Duration::from_secs(15);
+const CDP_CMD_TIMEOUT: Duration = Duration::from_secs(10);
+const GRACEFUL_CLOSE_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Cấu hình khởi tạo `ManagedChromeHost`.
+#[derive(Clone)]
+pub struct ManagedChromeHostConfig {
+    pub hub_home: PathBuf,
+    pub hub_config: HubConfig,
+    pub browser_override: Option<PathBuf>,
+    pub memory_probe: Option<Arc<dyn MemoryProbe>>,
+    pub fresh_pool_ttl_ms: u64,
+}
+
+impl ManagedChromeHostConfig {
+    pub fn new(hub_home: impl Into<PathBuf>, hub_config: HubConfig) -> Self {
+        Self {
+            hub_home: hub_home.into(),
+            hub_config,
+            browser_override: None,
+            memory_probe: None,
+            fresh_pool_ttl_ms: DEFAULT_FRESH_POOL_TTL_MS,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct ProfileKey {
+    provider: ProviderId,
+    profile_id: String,
+}
+
+impl ProfileKey {
+    fn new(provider: ProviderId, profile_id: &str) -> Self {
+        Self {
+            provider,
+            profile_id: profile_id.trim().to_ascii_lowercase(),
+        }
+    }
+}
+
+struct TargetMeta {
+    target_id: String,
+    conversation_key: Option<String>,
+    in_use: bool,
+    last_used_at_ms: u64,
+}
+
+struct ProfileProcess {
+    child: Child,
+    pid: Option<u32>,
+    mode: BrowserWindowMode,
+    debug_port: u16,
+    cdp: Arc<CdpConnection>,
+    targets: HashMap<String, TargetMeta>,
+    retained_by_conv: HashMap<String, String>,
+}
+
+impl ProfileProcess {
+    fn is_alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None)) && !self.cdp.is_closed()
+    }
+
+    fn total_target_count(&self) -> usize {
+        self.targets.len()
+    }
+
+    fn oldest_idle_retained_target(&self) -> Option<String> {
+        self.targets
+            .values()
+            .filter(|t| !t.in_use)
+            .min_by_key(|t| t.last_used_at_ms)
+            .map(|t| t.target_id.clone())
+    }
+}
+
+struct HostState {
+    processes: HashMap<ProfileKey, ProfileProcess>,
+    surface_owner: HashMap<String, ProfileKey>,
+    pool: FreshSurfacePool,
+}
+
+/// Quản lý trình duyệt nhân Chromium bên ngoài qua Rust CDP WebSocket.
+pub struct ManagedChromeHost {
+    config: ManagedChromeHostConfig,
+    profiles: ProfileStore,
+    ram_guard: RamGuard,
+    state: Mutex<HostState>,
+    /// Khóa theo từng profile để serialize khởi chạy / chuyển mode mà không chặn profile khác.
+    profile_locks: Mutex<HashMap<ProfileKey, Arc<Mutex<()>>>>,
+}
+
+impl ManagedChromeHost {
+    pub fn new(config: ManagedChromeHostConfig) -> Self {
+        let profiles = ProfileStore::new(&config.hub_home);
+        let ram_guard = match &config.memory_probe {
+            Some(probe) => RamGuard::new(config.hub_config.low_resource.clone(), Arc::clone(probe)),
+            None => RamGuard::system_default(config.hub_config.low_resource.clone()),
+        };
+        let pool = FreshSurfacePool::new(ram_guard.clone(), config.fresh_pool_ttl_ms);
+
+        Self {
+            config,
+            profiles,
+            ram_guard,
+            state: Mutex::new(HostState {
+                processes: HashMap::new(),
+                surface_owner: HashMap::new(),
+                pool,
+            }),
+            profile_locks: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn profiles(&self) -> &ProfileStore {
+        &self.profiles
+    }
+
+    pub fn ram_guard(&self) -> &RamGuard {
+        &self.ram_guard
+    }
+
+    /// Trả về danh sách PID Chrome đang do host quản lý (hữu ích cho smoke test/giám sát).
+    pub async fn active_process_pids(&self) -> Vec<u32> {
+        let guard = self.state.lock().await;
+        guard.processes.values().filter_map(|p| p.pid).collect()
+    }
+
+    /// Dò binary trình duyệt thực thi (ưu tiên `browser_override`, rồi `select_best_browser`).
+    pub fn resolve_browser_executable(&self) -> Result<PathBuf, HubError> {
+        if let Some(override_path) = &self.config.browser_override {
+            if override_path.is_file() {
+                return Ok(override_path.clone());
+            }
+            return Err(HubError::BrowserNotFound {
+                message: format!(
+                    "Không tìm thấy binary trình duyệt chỉ định: {}",
+                    override_path.display()
+                ),
+            });
+        }
+        select_best_browser(&self.config.hub_home)
+            .map(|b| b.executable_path)
+            .ok_or_else(|| HubError::BrowserNotFound {
+                message: "Chưa tìm thấy Chrome/Edge/Brave/Chromium. Hãy chạy `codex-hub browser install` để tải Chrome for Testing.".to_string(),
+            })
+    }
+
+    /// Mở cửa sổ Chrome `Headed` trỏ thẳng tới `url` trên `user-data/` cô lập để user đăng nhập.
+    /// Trả về handle `Child` để caller chờ user đóng cửa sổ xong và flush session.
+    pub async fn launch_headed_login(
+        &self,
+        provider: ProviderId,
+        profile_id: &str,
+        url: &str,
+    ) -> Result<Child, HubError> {
+        let key = ProfileKey::new(provider, profile_id);
+        let p_lock = self.lock_for_profile(&key).await;
+        let _guard = p_lock.lock().await;
+
+        // Đảm bảo không có tiến trình nền đang giữ SingletonLock của cùng profile.
+        self.stop_profile_internal(&key).await;
+
+        self.profiles.ensure_profile(provider, profile_id, None)?;
+        let user_data_dir = self.profiles.user_data_dir(provider, profile_id)?;
+        let browser_exe = self.resolve_browser_executable()?;
+
+        let mut cmd = Command::new(&browser_exe);
+        cmd.arg(format!("--user-data-dir={}", user_data_dir.display()))
+            .arg("--no-first-run")
+            .arg("--no-default-browser-check")
+            .arg("--new-window")
+            .arg(url)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+
+        #[cfg(target_os = "linux")]
+        cmd.arg("--password-store=basic");
+
+        cmd.spawn()
+            .map_err(|e| HubError::Upstream(format!("Không mở được trình duyệt đăng nhập: {e}")))
+    }
+
+    /// Đóng êm ái toàn bộ tiến trình Chrome do host quản lý.
+    pub async fn shutdown(&self) {
+        let keys: Vec<ProfileKey> = {
+            let guard = self.state.lock().await;
+            guard.processes.keys().cloned().collect()
+        };
+        for key in keys {
+            let p_lock = self.lock_for_profile(&key).await;
+            let _guard = p_lock.lock().await;
+            self.stop_profile_internal(&key).await;
+        }
+    }
+
+    /// Đóng êm ái 1 profile cụ thể (dùng khi Pause hoặc trước khi xóa).
+    pub async fn stop_profile(&self, provider: ProviderId, profile_id: &str) {
+        let key = ProfileKey::new(provider, profile_id);
+        let p_lock = self.lock_for_profile(&key).await;
+        let _guard = p_lock.lock().await;
+        self.stop_profile_internal(&key).await;
+    }
+
+    async fn lock_for_profile(&self, key: &ProfileKey) -> Arc<Mutex<()>> {
+        let mut map = self.profile_locks.lock().await;
+        map.entry(key.clone())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    }
+
+    async fn ensure_profile_process(
+        &self,
+        key: &ProfileKey,
+        mode: BrowserWindowMode,
+    ) -> Result<(), HubError> {
+        let meta = self
+            .profiles
+            .get_profile(key.provider, &key.profile_id)?
+            .ok_or_else(|| {
+                HubError::InvalidRequest(format!(
+                    "Không tìm thấy profile '{}' của {}",
+                    key.profile_id, key.provider
+                ))
+            })?;
+        if meta.disabled {
+            return Err(HubError::InvalidRequest(format!(
+                "Profile '{}' của {} đang tạm dừng (Paused). Hãy Resume trước khi chạy.",
+                key.profile_id, key.provider
+            )));
+        }
+
+        let needs_restart = {
+            let mut st = self.state.lock().await;
+            match st.processes.get_mut(key) {
+                Some(proc) => !(proc.is_alive() && proc.mode == mode),
+                None => true,
+            }
+        };
+
+        if !needs_restart {
+            return Ok(());
+        }
+
+        self.stop_profile_internal(key).await;
+
+        let user_data_dir = self.profiles.user_data_dir(key.provider, &key.profile_id)?;
+        hub_core::ensure_private_dir(&user_data_dir)?;
+        let browser_exe = self.resolve_browser_executable()?;
+
+        let (child, ws_url, debug_port) = spawn_chrome_with_cdp(
+            &browser_exe,
+            &user_data_dir,
+            mode,
+            self.config.hub_config.mute_browser_audio,
+        )
+        .await?;
+
+        let pid = child.id();
+        let cdp = match CdpConnection::connect(&ws_url, CDP_CMD_TIMEOUT).await {
+            Ok(conn) => Arc::new(conn),
+            Err(err) => {
+                let mut child = child;
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                return Err(err);
+            }
+        };
+
+        // Chặn tải xuống ngầm ở mức Browser ngay khi khởi tạo (best-effort).
+        let _ = cdp
+            .send_command(
+                "Browser.setDownloadBehavior",
+                json!({
+                    "behavior": "deny",
+                    "eventsEnabled": true,
+                }),
+                None,
+                Duration::from_millis(1_500),
+            )
+            .await;
+
+        let mut st = self.state.lock().await;
+        st.processes.insert(
+            key.clone(),
+            ProfileProcess {
+                child,
+                pid,
+                mode,
+                debug_port,
+                cdp,
+                targets: HashMap::new(),
+                retained_by_conv: HashMap::new(),
+            },
+        );
+        Ok(())
+    }
+
+    async fn stop_profile_internal(&self, key: &ProfileKey) {
+        let removed = {
+            let mut st = self.state.lock().await;
+            let evicted = st.pool.invalidate_profile(key.provider, &key.profile_id);
+            for sid in evicted {
+                st.surface_owner.remove(&sid);
+            }
+            let proc = st.processes.remove(key);
+            if let Some(p) = &proc {
+                for tid in p.targets.keys() {
+                    st.surface_owner.remove(tid);
+                }
+            }
+            proc
+        };
+
+        let Some(mut proc) = removed else {
+            return;
+        };
+
+        // Yêu cầu Chrome đóng êm ái qua CDP để flush cookie/session xuống đĩa.
+        let _ = proc
+            .cdp
+            .send_command("Browser.close", json!({}), None, Duration::from_secs(2))
+            .await;
+        proc.cdp.close();
+
+        let exited_gracefully = tokio::time::timeout(GRACEFUL_CLOSE_TIMEOUT, proc.child.wait())
+            .await
+            .is_ok();
+        if !exited_gracefully {
+            let _ = proc.child.kill().await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), proc.child.wait()).await;
+        }
+
+        // Chờ ngắn để Chrome nhả SingletonLock trước khi có thể relaunch trên cùng user-data-dir.
+        if let Ok(user_data) = self.profiles.user_data_dir(key.provider, &key.profile_id) {
+            let lock_file = user_data.join("SingletonLock");
+            let wait_deadline = Instant::now() + Duration::from_secs(1);
+            while lock_file.exists() && Instant::now() < wait_deadline {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+    }
+
+    async fn close_target_raw(cdp: &CdpConnection, target_id: &str) {
+        let _ = cdp
+            .send_command(
+                "Target.closeTarget",
+                json!({ "targetId": target_id }),
+                None,
+                Duration::from_secs(2),
+            )
+            .await;
+    }
+
+    async fn target_exists(cdp: &CdpConnection, target_id: &str) -> bool {
+        let Ok(res) = cdp
+            .send_command(
+                "Target.getTargets",
+                json!({}),
+                None,
+                Duration::from_millis(1_500),
+            )
+            .await
+        else {
+            return false;
+        };
+        res.get("targetInfos")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| {
+                arr.iter()
+                    .any(|item| item.get("targetId").and_then(Value::as_str) == Some(target_id))
+            })
+    }
+
+    fn total_tabs_all(st: &HostState) -> usize {
+        st.processes
+            .values()
+            .map(ProfileProcess::total_target_count)
+            .sum()
+    }
+}
+
+impl Drop for ManagedChromeHost {
+    fn drop(&mut self) {
+        if let Ok(mut st) = self.state.try_lock() {
+            for (_, mut proc) in st.processes.drain() {
+                proc.cdp.close();
+                let _ = proc.child.start_kill();
+            }
+        }
+    }
+}
+
+#[async_trait]
+impl BrowserSurfaceHost for ManagedChromeHost {
+    async fn acquire_surface(
+        &self,
+        req: SurfaceAcquireRequest,
+    ) -> Result<AcquiredSurfaceDescriptor, HubError> {
+        let start = Instant::now();
+        let key = ProfileKey::new(req.provider, &req.profile_id);
+        let p_lock = self.lock_for_profile(&key).await;
+        let _guard = p_lock.lock().await;
+
+        self.ensure_profile_process(&key, req.mode).await?;
+        let now_ms = unix_now_ms();
+
+        // 1. Thử tái sử dụng retained tab gắn với `conversation_key`.
+        let candidate_retained = {
+            let st = self.state.lock().await;
+            let proc = st.processes.get(&key);
+            match (proc, req.conversation_key.as_deref()) {
+                (Some(p), Some(conv_key)) => p
+                    .retained_by_conv
+                    .get(conv_key)
+                    .cloned()
+                    .map(|tid| (tid, p.debug_port, Arc::clone(&p.cdp))),
+                _ => None,
+            }
+        };
+
+        if let Some((tid, port, cdp)) = candidate_retained {
+            if Self::target_exists(&cdp, &tid).await {
+                let mut st = self.state.lock().await;
+                if let Some(proc) = st.processes.get_mut(&key) {
+                    if let Some(meta) = proc.targets.get_mut(&tid) {
+                        meta.in_use = true;
+                        meta.last_used_at_ms = now_ms;
+                        let _ = self.profiles.touch_last_used(key.provider, &key.profile_id);
+                        return Ok(AcquiredSurfaceDescriptor {
+                            surface_id: tid.clone(),
+                            provider: req.provider,
+                            profile_id: key.profile_id,
+                            cdp_ws_url: format!("ws://127.0.0.1:{port}/devtools/page/{tid}"),
+                            target_url: "about:blank".to_string(),
+                            reused: true,
+                            acquire_ms: start.elapsed().as_millis() as u64,
+                        });
+                    }
+                }
+            } else {
+                let mut st = self.state.lock().await;
+                if let Some(proc) = st.processes.get_mut(&key) {
+                    proc.targets.remove(&tid);
+                    if let Some(conv_key) = &req.conversation_key {
+                        proc.retained_by_conv.remove(conv_key);
+                    }
+                }
+                st.surface_owner.remove(&tid);
+            }
+        }
+
+        // 2. Thử lấy tab rảnh từ `FreshSurfacePool`.
+        let pool_id = FreshSurfaceIdentity::text_chat(req.provider, &key.profile_id, "about:blank");
+        let (claimed, to_close) = {
+            let mut st = self.state.lock().await;
+            let mut close_list = Vec::new();
+            let claimed = match st.pool.claim(&pool_id, now_ms) {
+                Some((entry, expired)) => {
+                    close_list.extend(expired);
+                    Some(entry)
+                }
+                None => {
+                    close_list.extend(st.pool.reap_expired(now_ms));
+                    None
+                }
+            };
+            close_list.extend(st.pool.enforce_limits());
+            let mut close_pairs = Vec::new();
+            for sid in close_list {
+                if let Some(owner) = st.surface_owner.remove(&sid) {
+                    if let Some(proc) = st.processes.get_mut(&owner) {
+                        proc.targets.remove(&sid);
+                        close_pairs.push((Arc::clone(&proc.cdp), sid));
+                    }
+                }
+            }
+            (claimed, close_pairs)
+        };
+        for (cdp, sid) in to_close {
+            Self::close_target_raw(&cdp, &sid).await;
+        }
+
+        if let Some(entry) = claimed {
+            let mut st = self.state.lock().await;
+            if let Some(proc) = st.processes.get_mut(&key) {
+                if let Some(meta) = proc.targets.get_mut(&entry.surface_id) {
+                    meta.in_use = true;
+                    meta.conversation_key = req.conversation_key.clone();
+                    meta.last_used_at_ms = now_ms;
+                    if let Some(conv) = &req.conversation_key {
+                        proc.retained_by_conv
+                            .insert(conv.clone(), entry.surface_id.clone());
+                    }
+                    let _ = self.profiles.touch_last_used(key.provider, &key.profile_id);
+                    return Ok(AcquiredSurfaceDescriptor {
+                        surface_id: entry.surface_id,
+                        provider: req.provider,
+                        profile_id: key.profile_id,
+                        cdp_ws_url: entry.cdp_ws_url,
+                        target_url: entry.target_url,
+                        reused: true,
+                        acquire_ms: start.elapsed().as_millis() as u64,
+                    });
+                }
+            }
+        }
+
+        // 3. Mở tab mới (kiểm tra `RamGuard` & evict tab idle nếu chạm trần).
+        let (cdp, port) = {
+            let mut st = self.state.lock().await;
+            let total_tabs = Self::total_tabs_all(&st);
+            if !self.ram_guard.can_open_new_tab(total_tabs) {
+                // Evict tab idle cũ nhất trong pool trước.
+                if let Some(evicted_id) = st.pool.evict_oldest_available() {
+                    if let Some(owner) = st.surface_owner.remove(&evicted_id) {
+                        if let Some(proc) = st.processes.get_mut(&owner) {
+                            proc.targets.remove(&evicted_id);
+                            let cdp_clone = Arc::clone(&proc.cdp);
+                            drop(st);
+                            Self::close_target_raw(&cdp_clone, &evicted_id).await;
+                            let st_again = self.state.lock().await;
+                            let proc = st_again.processes.get(&key).ok_or_else(|| {
+                                HubError::Internal("Tiến trình trình duyệt biến mất bất ngờ".into())
+                            })?;
+                            (Arc::clone(&proc.cdp), proc.debug_port)
+                        } else {
+                            return Err(HubError::Upstream(
+                                "Đã chạm trần tab của LowResourceConfig".into(),
+                            ));
+                        }
+                    } else {
+                        return Err(HubError::Upstream(
+                            "Đã chạm trần tab của LowResourceConfig".into(),
+                        ));
+                    }
+                } else {
+                    // Tìm tab retained đang idle để evict.
+                    let victim = st.processes.iter().find_map(|(k, p)| {
+                        p.oldest_idle_retained_target().map(|tid| (k.clone(), tid))
+                    });
+                    if let Some((vk, tid)) = victim {
+                        let cdp_victim = if let Some(vp) = st.processes.get_mut(&vk) {
+                            vp.targets.remove(&tid);
+                            vp.retained_by_conv.retain(|_, v| v != &tid);
+                            Some(Arc::clone(&vp.cdp))
+                        } else {
+                            None
+                        };
+                        st.surface_owner.remove(&tid);
+                        drop(st);
+                        if let Some(cv) = cdp_victim {
+                            Self::close_target_raw(&cv, &tid).await;
+                        }
+                        let st_again = self.state.lock().await;
+                        let proc = st_again.processes.get(&key).ok_or_else(|| {
+                            HubError::Internal("Tiến trình trình duyệt biến mất bất ngờ".into())
+                        })?;
+                        (Arc::clone(&proc.cdp), proc.debug_port)
+                    } else {
+                        return Err(HubError::Upstream(
+                            "Đã chạm trần tab hoạt động tối đa theo cấu hình LowResourceConfig"
+                                .into(),
+                        ));
+                    }
+                }
+            } else {
+                let proc = st.processes.get(&key).ok_or_else(|| {
+                    HubError::Internal("Tiến trình trình duyệt chưa được khởi tạo".into())
+                })?;
+                (Arc::clone(&proc.cdp), proc.debug_port)
+            }
+        };
+
+        let created = cdp
+            .send_command(
+                "Target.createTarget",
+                json!({ "url": "about:blank" }),
+                None,
+                CDP_CMD_TIMEOUT,
+            )
+            .await?;
+        let target_id = created
+            .get("targetId")
+            .and_then(Value::as_str)
+            .ok_or_else(|| HubError::Upstream("Target.createTarget thiếu targetId".into()))?
+            .to_string();
+
+        let ws_url = format!("ws://127.0.0.1:{port}/devtools/page/{target_id}");
+
+        let mut st = self.state.lock().await;
+        if let Some(proc) = st.processes.get_mut(&key) {
+            proc.targets.insert(
+                target_id.clone(),
+                TargetMeta {
+                    target_id: target_id.clone(),
+                    conversation_key: req.conversation_key.clone(),
+                    in_use: true,
+                    last_used_at_ms: now_ms,
+                },
+            );
+            if let Some(conv) = &req.conversation_key {
+                proc.retained_by_conv
+                    .insert(conv.clone(), target_id.clone());
+            }
+        }
+        st.surface_owner.insert(target_id.clone(), key.clone());
+        let _ = self.profiles.touch_last_used(key.provider, &key.profile_id);
+
+        Ok(AcquiredSurfaceDescriptor {
+            surface_id: target_id,
+            provider: req.provider,
+            profile_id: key.profile_id,
+            cdp_ws_url: ws_url,
+            target_url: "about:blank".to_string(),
+            reused: false,
+            acquire_ms: start.elapsed().as_millis() as u64,
+        })
+    }
+
+    async fn release_surface(&self, surface_id: &str, retain: bool) -> Result<(), HubError> {
+        let now_ms = unix_now_ms();
+        let to_close = {
+            let mut st = self.state.lock().await;
+            let Some(owner) = st.surface_owner.get(surface_id).cloned() else {
+                return Ok(());
+            };
+            let total_tabs = Self::total_tabs_all(&st);
+
+            let (cdp, port, conv_key) = {
+                let Some(proc) = st.processes.get_mut(&owner) else {
+                    st.surface_owner.remove(surface_id);
+                    return Ok(());
+                };
+                let conv = if let Some(meta) = proc.targets.get_mut(surface_id) {
+                    meta.in_use = false;
+                    meta.last_used_at_ms = now_ms;
+                    meta.conversation_key.clone()
+                } else {
+                    None
+                };
+                (Arc::clone(&proc.cdp), proc.debug_port, conv)
+            };
+
+            if retain {
+                if conv_key.is_none() {
+                    let entry = FreshSurfaceEntry {
+                        surface_id: surface_id.to_string(),
+                        cdp_ws_url: format!("ws://127.0.0.1:{port}/devtools/page/{surface_id}"),
+                        target_url: "about:blank".to_string(),
+                        identity: FreshSurfaceIdentity::text_chat(
+                            owner.provider,
+                            &owner.profile_id,
+                            "about:blank",
+                        ),
+                        published_at_ms: now_ms,
+                        expires_at_ms: now_ms,
+                    };
+                    if st
+                        .pool
+                        .offer_ready(entry, total_tabs.saturating_sub(1), now_ms)
+                    {
+                        None
+                    } else {
+                        if let Some(proc) = st.processes.get_mut(&owner) {
+                            proc.targets.remove(surface_id);
+                        }
+                        st.surface_owner.remove(surface_id);
+                        Some((cdp, surface_id.to_string()))
+                    }
+                } else {
+                    None
+                }
+            } else {
+                if let Some(proc) = st.processes.get_mut(&owner) {
+                    proc.targets.remove(surface_id);
+                    if let Some(conv) = &conv_key {
+                        proc.retained_by_conv.remove(conv);
+                    }
+                }
+                st.surface_owner.remove(surface_id);
+                Some((cdp, surface_id.to_string()))
+            }
+        };
+
+        if let Some((cdp, sid)) = to_close {
+            Self::close_target_raw(&cdp, &sid).await;
+        }
+        Ok(())
+    }
+
+    async fn set_window_mode(
+        &self,
+        provider: ProviderId,
+        profile_id: &str,
+        mode: BrowserWindowMode,
+    ) -> Result<(), HubError> {
+        let key = ProfileKey::new(provider, profile_id);
+        let p_lock = self.lock_for_profile(&key).await;
+        let _guard = p_lock.lock().await;
+        self.ensure_profile_process(&key, mode).await
+    }
+}
+
+/// Khởi chạy Chrome với `--remote-debugging-port=0` và đợi lấy `ws://127.0.0.1:<port>/devtools/browser/...`.
+async fn spawn_chrome_with_cdp(
+    browser_exe: &Path,
+    user_data_dir: &Path,
+    mode: BrowserWindowMode,
+    mute_audio: bool,
+) -> Result<(Child, String, u16), HubError> {
+    // Xóa file DevToolsActivePort cũ nếu còn sót từ lần crash trước.
+    let active_port_file = user_data_dir.join("DevToolsActivePort");
+    let _ = std::fs::remove_file(&active_port_file);
+
+    let mut cmd = Command::new(browser_exe);
+    cmd.arg(format!("--user-data-dir={}", user_data_dir.display()))
+        .arg("--remote-debugging-port=0")
+        .arg("--no-first-run")
+        .arg("--no-default-browser-check")
+        .arg("--disable-background-timer-throttling")
+        .arg("--disable-backgrounding-occluded-windows")
+        .arg("--disable-renderer-backgrounding")
+        .arg("--disable-features=Translate,BackForwardCache")
+        .arg("about:blank")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+
+    #[cfg(target_os = "linux")]
+    cmd.arg("--password-store=basic");
+
+    if mode == BrowserWindowMode::HeadlessNew {
+        cmd.arg("--headless=new").arg("--window-size=1440,900");
+        if mute_audio {
+            cmd.arg("--mute-audio");
+        }
+    }
+
+    let mut child = cmd.spawn().map_err(|e| {
+        HubError::Upstream(format!(
+            "Không khởi chạy được trình duyệt ({}): {e}",
+            browser_exe.display()
+        ))
+    })?;
+
+    let (ws_tx, mut ws_rx) = mpsc::channel::<String>(1);
+    if let Some(stderr) = child.stderr.take() {
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(stderr).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                if let Some(url) = extract_devtools_ws_from_stderr(&line) {
+                    let _ = ws_tx.send(url).await;
+                }
+            }
+        });
+    }
+
+    let deadline = Instant::now() + LAUNCH_TIMEOUT;
+    let ws_url = loop {
+        if let Ok(Some(status)) = child.try_wait() {
+            return Err(HubError::Upstream(format!(
+                "Trình duyệt thoát sớm khi khởi chạy (status: {status})"
+            )));
+        }
+
+        if let Ok(url) = ws_rx.try_recv() {
+            break url;
+        }
+
+        if let Ok(content) = tokio::fs::read_to_string(&active_port_file).await {
+            if let Some(url) = parse_devtools_active_port(&content) {
+                break url;
+            }
+        }
+
+        if Instant::now() >= deadline {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            return Err(HubError::BrowserIdleTimeout {
+                elapsed_ms: LAUNCH_TIMEOUT.as_millis() as u64,
+                message: "Quá thời gian chờ Chrome mở cổng CDP remote debugging".to_string(),
+            });
+        }
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+
+    let debug_port = parse_port_from_ws_url(&ws_url).ok_or_else(|| {
+        HubError::Upstream(format!("Không trích xuất được port từ CDP URL: {ws_url}"))
+    })?;
+
+    Ok((child, ws_url, debug_port))
+}
+
+fn extract_devtools_ws_from_stderr(line: &str) -> Option<String> {
+    let marker = "DevTools listening on ";
+    let idx = line.find(marker)?;
+    let url = line[idx + marker.len()..].trim();
+    if url.starts_with("ws://") {
+        Some(url.to_string())
+    } else {
+        None
+    }
+}
+
+fn parse_devtools_active_port(content: &str) -> Option<String> {
+    let mut lines = content.lines();
+    let port: u16 = lines.next()?.trim().parse().ok()?;
+    let path = lines.next()?.trim();
+    if path.is_empty() {
+        return None;
+    }
+    let normalized = if path.starts_with('/') {
+        path.to_string()
+    } else {
+        format!("/{path}")
+    };
+    Some(format!("ws://127.0.0.1:{port}{normalized}"))
+}
+
+fn parse_port_from_ws_url(ws_url: &str) -> Option<u16> {
+    let rest = ws_url.strip_prefix("ws://")?;
+    let host_port = rest.split('/').next()?;
+    let port_str = host_port.rsplit(':').next()?;
+    port_str.parse::<u16>().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_stderr_and_active_port_urls() {
+        let stderr = "DevTools listening on ws://127.0.0.1:54321/devtools/browser/abc-123";
+        let url = extract_devtools_ws_from_stderr(stderr).expect("url");
+        assert_eq!(url, "ws://127.0.0.1:54321/devtools/browser/abc-123");
+        assert_eq!(parse_port_from_ws_url(&url), Some(54321));
+
+        let active = "55555\n/devtools/browser/xyz-999\n";
+        assert_eq!(
+            parse_devtools_active_port(active).as_deref(),
+            Some("ws://127.0.0.1:55555/devtools/browser/xyz-999")
+        );
+    }
+}

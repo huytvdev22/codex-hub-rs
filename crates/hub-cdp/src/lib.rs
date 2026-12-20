@@ -1,6 +1,31 @@
-//! Khung kết nối Chrome DevTools Protocol (CDP) thuần Rust (sẽ hiện thực hóa đầy đủ ở Chặng 2).
+//! Lớp Chrome DevTools Protocol (CDP) thuần Rust trên Tokio.
+
+pub mod clipboard;
+pub mod connection;
+pub mod downloads;
+pub mod files;
+pub mod human;
+pub mod network;
+pub mod session;
+pub mod verified_click;
 
 use serde::{Deserialize, Serialize};
+
+pub use clipboard::{clear_salvaged_clipboard, install_clipboard_salvage, read_salvaged_clipboard};
+pub use connection::{CdpConnection, CdpEvent};
+pub use downloads::{allow_downloads_to, block_downloads};
+pub use files::{attach_in_memory_files, FileAttachMode, InMemoryFile};
+pub use human::{
+    compute_jittered_target_offset, compute_quadratic_bezier_points, sample_triangular_delay,
+    HumanInteractionDriver, HumanInteractionProfileConfig, HumanInteractionProfileName,
+    InsertTextOptions, PromptInsertMode, SplitMix64,
+};
+pub use network::{GenerationNetworkTracker, NetworkTrackerSnapshot};
+pub use session::{CdpPageSession, MouseEventInput};
+pub use verified_click::{
+    build_click_point_probe_js, ClickPoint, VerifiedCdpClick, VerifiedClickOutcome,
+    VerifiedClickState,
+};
 
 /// Cấu hình kết nối tới WebSocket CDP của trình duyệt.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -22,7 +47,7 @@ impl Default for CdpSessionConfig {
     }
 }
 
-/// Kiểm tra nhanh cấu hình click fallback an toàn ở mức document.
+/// Chính sách kiểm tra post-condition an toàn ở mức `document`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VerifiedClickPolicy {
