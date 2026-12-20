@@ -1,0 +1,114 @@
+---
+name: codex-hub-e2e-qa
+description: >-
+  Runbook và script Node.js kiểm thử toàn diện `codex-hub-rs` (API smoke test,
+  đo RAM/CPU thực tế tách riêng Rust / WebKit / Chrome / defunct, kiểm thử UI
+  Tauri v2 bằng cua-driver, và benchmark Codex CLI đơn/đa tab). Dùng khi cần
+  nghiệm thu bản release mới, điều tra trùng cổng 17841, kiểm tra rò rỉ RAM,
+  hoặc đối chiếu trước/sau tối ưu hiệu năng.
+---
+
+# `codex-hub-e2e-qa` — Quy Trình Kiểm Thử & Đo Hiệu Năng `codex-hub-rs`
+
+> Quy ước môi trường: máy dùng **Node.js** (không có Python). Mọi lệnh `qa-probe.mjs` đều chỉ đọc token `~/.codex-hub/control-token` trong bộ nhớ — **tuyệt đối không in token ra log**.
+
+## 0. Preflight — Kiểm tra cổng `17841` & tiến trình mồ côi
+
+Luôn kiểm tra trước khi chạy test hoặc mở `hub-desktop`:
+
+```sh
+lsof -nP -iTCP:17841 -sTCP:LISTEN || echo "PORT_17841_FREE"
+ps -axo pid,ppid,%cpu,rss,etime,command | grep -E "hub-desktop|codex-chatgpt-web/src/cli\.ts (serve|assistant)|Google Chrome.*\.codex-hub" | grep -v grep || echo "CLEAN"
+```
+
+- Nếu thấy `bun ... cli.ts serve` / `assistant serve` (`PPID = 1`) từ bản Electron cũ hoặc Chrome `.codex-hub` cũ còn sống mồ côi → **báo rõ PID**, chỉ `kill` sau khi xác nhận không còn dùng bản cũ.
+- Khi cần chạy song song với Electron, đổi `port` tạm trong `~/.codex-hub/config.json` (ví dụ `17941`), mặc định phát hành vẫn giữ `17841`.
+
+## 1. Smoke Test HTTP API & OpenAPI (Read-only)
+
+Chạy script có sẵn:
+
+```sh
+node .agents/skills/codex-hub-e2e-qa/scripts/qa-probe.mjs api
+```
+
+Các tiêu chí **PASS** bắt buộc:
+- `GET /healthz` → `200`, `status: "running"`, `activeTurns: 0`, `httpActiveTurns: 0`.
+- `GET /openapi.json` → `200`, `openapi: "3.0.3"`, kiểm tra số `paths`.
+- `GET /v1/models` → `200`, model đầu danh sách là `gemini/auto`.
+- `GET /v1/limits` → `200`; nếu Google trả `"About this page"` / *unusual traffic* thì **`status` bắt buộc là `"blocked"` / `"unavailable"`** (tuyệt đối không báo giả `"ok"`).
+- `GET /clients/assistant/v1/responses` → **`426`**.
+- `GET /admin/storage` → **`401`** khi thiếu Bearer token, **`200`** khi có token.
+- `GET /admin/updater/settings` → `repo` mặc định là **`huytvdev22/codex-hub-rs`**.
+- `GET /admin/diagnostics` → mọi bản ghi mới đều có `category` (`response` / `protocol` / ...), không để `null`.
+
+## 2. Đo RAM / CPU Thực Tế (Tách chuẩn từng tầng)
+
+Script tự tách: `hub-desktop` Rust, `WebKit` UI Admin (khớp thời gian `etime`), cây Chrome `.codex-hub` (đếm `renderers`, `heavyRenderers > 150MB`, `defunct`), và **tự loại bỏ `cargo`/`rustc`/`ChatGPT.app`** để không đo nhầm:
+
+```sh
+# Chụp 1 lần
+node .agents/skills/codex-hub-e2e-qa/scripts/qa-probe.mjs ram
+
+# Lấy mẫu liên tục mỗi 2 giây trong 20 giây (phù hợp khi đang chạy turn thật)
+node .agents/skills/codex-hub-e2e-qa/scripts/qa-probe.mjs sample 10 2000
+```
+
+Mốc tham chiếu thực tế trên Mac M1 16GB (`ed4270a`):
+- **Idle (có Chrome rỗi, không tính WebKit):** `~615–740 MB` · CPU `~0%`.
+- **1 tab Gemini thật nóng (không tính WebKit):** `~1.22 GB` *(ẩn Tray)* / `~1.35 GB` *(mở UI)* · CPU `~1.3%`.
+- **So sánh Electron cũ (1 tab Gemini):** `~1.29 GB` · CPU `23.5%–24.7%`.
+- **3 tab song song trên 1 profile:** đỉnh `~2.20 GB`, nhưng dễ kích hoạt `google.com/sorry`!
+
+## 3. Kiểm Thử UI Desktop Tauri v2 bằng `cua-driver`
+
+Đọc skill `cua-driver` trước khi thao tác. Checklist kiểm tra nhanh:
+1. `list_windows` → tìm `hub-desktop (pid ...) "Codex Hub"`.
+2. **Setup:**
+   - Verify `Gateway: Đang chạy`, số profile `Ready`, banner đỏ `Trùng cổng` nếu test port conflict.
+   - Đổi ngôn ngữ `VI → EN → VI`: kiểm tra dịch đủ cả nội dung bên trong từng card (`Add profile`, `Save settings`, `Clear Cache (Keep Cookies)`...).
+   - **Auto-Switch & Load Balance:** bật 1 công tắc → `Lưu cấu hình` → xác minh `~/.codex-hub/failover-settings.json` có quyền `0600`, sau đó trả lại giá trị gốc.
+   - **Storage & Clear Cache:** dọn cache phải giữ nguyên cookie/session (`cacheBytes → 0`, gọi 1 turn vẫn `HTTP 200`).
+3. **Monitoring:**
+   - **Usage:** tách `Chat`/`Image`/`TTS`; badge Limits phải là `blocked` (đỏ) khi gặp *unusual traffic*.
+   - **Performance:** tách rõ `Process CPU` và `System CPU`; test `Start Session` → chạy 1 lượt ngắn → `Stop Session`.
+   - **Diagnostics:** kiểm tra cột `CATEGORY`, bấm 1 dòng `rp_...` mở panel `Raw Response` vs `Extracted` và nút `Mở file trace`.
+4. **Ecosystem / Assistant / Settings:**
+   - Ecosystem đọc đủ MCP server từ `~/.codex/config.toml`.
+   - Assistant hiện đủ Overview, Telegram Pairing, Threads, Audit.
+   - Settings hiện đúng `GitHub Repo = huytvdev22/codex-hub-rs`.
+5. Xác nhận toast thông báo tự tắt sau ~4s hoặc ngay khi đổi tab.
+
+## 4. Test `codex exec` Đơn / Đa Tab / Tạo Web App
+
+> **Quan trọng với `codex-cli 0.171.0`:**
+> - **Không dùng** `--full-auto` (cờ cũ, lỗi `unexpected argument`). Dùng **`--sandbox read-only`** (hỏi đáp) hoặc **`--sandbox workspace-write`** (tạo/sửa file).
+> - Ghi chú known issue: `codex-cli 0.171.0` hiện thử WebSocket `GET /v1/responses` (nhận `426`, reconnect `5/5`) trước khi fallback sang HTTP SSE.
+> - **Luật an toàn anti-bot:** Nếu gặp `google.com/sorry` / *unusual traffic / CAPTCHA* → **DỪNG NGAY**, không retry lặp và tuyệt đối không tìm cách giải/bypass; báo user tự xác minh trong **Setup → Show Browser** (hoặc đổi mạng/IP).
+
+### 4.1. Smoke test đơn (`gemini/auto` hoặc `gemini/helium`)
+```sh
+codex exec -m gemini/auto --skip-git-repo-check --sandbox read-only "Chỉ trả lời đúng 1 dòng tiếng Việt: OK."
+codex exec -m gemini/helium --skip-git-repo-check --sandbox read-only "Chỉ trả lời đúng 1 dòng tiếng Việt: OK."
+```
+*(Nếu `gemini/helium` báo `Không tìm thấy nút Mode Picker`, kiểm tra vòng lặp chờ hydrate `bard-mode-menu-button` trong `crates/adapters/adapter-gemini/src/capability.rs`.)*
+
+### 4.2. Benchmark đa tab song song (mặc định an toàn: `2` tab; stress test: `3` tab)
+```sh
+# Mặc định 2 tab song song (giảm nguy cơ Google rate-limit)
+node .agents/skills/codex-hub-e2e-qa/scripts/qa-probe.mjs bench-parallel --tabs 2 --model gemini/auto
+```
+Sau mỗi lần stress test có tab bị timeout hoặc kill `SIGTERM`:
+1. Kiểm tra `GET /healthz` xem `activeTurns` / `httpActiveTurns` có bị treo không.
+2. Nếu còn treo, gọi `POST /admin/cancel-turns` kèm Bearer token để dọn sạch.
+
+### 4.3. Test end-to-end tạo trang web hoàn chỉnh
+Chạy trong thư mục scratch tách biệt (không chạm workspace chính):
+```sh
+codex exec -m gemini/auto --skip-git-repo-check --sandbox workspace-write \
+  "Tạo landing page tiếng Việt gồm đúng 3 file index.html, styles.css, app.js (không framework, không CDN ngoài), có dark/light toggle, bộ lọc menu và giỏ hàng VNĐ. Xong chạy node --check app.js và tóm tắt ngắn."
+```
+Tiêu chí kiểm chứng:
+- Đủ 3 file `index.html`, `styles.css`, `app.js` khác rỗng.
+- `node --check app.js` thoát `0`.
+- Không còn `activeTurns` treo, `defunct: 0`.
