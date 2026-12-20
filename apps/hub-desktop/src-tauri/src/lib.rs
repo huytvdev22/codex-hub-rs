@@ -144,11 +144,6 @@ pub fn run() {
 
     let assistant = Arc::new(AssistantService::new(&hub_home, engine.clone()));
     let telegram = Arc::new(TelegramBridge::new(&hub_home, assistant.clone()));
-    if let Ok(tg_cfg) = telegram.get_config() {
-        if tg_cfg.enabled && !tg_cfg.bot_token.trim().is_empty() {
-            let _ = telegram.start();
-        }
-    }
 
     let app_state = ApiAppState {
         hub_home: hub_home.clone(),
@@ -197,6 +192,13 @@ pub fn run() {
                     let host = api_cfg.host.clone();
                     let port = api_cfg.port;
                     rt.block_on(async move {
+                        if let Ok(tg_cfg) = server_tg.get_config() {
+                            if tg_cfg.enabled && !tg_cfg.bot_token.trim().is_empty() {
+                                if let Err(err) = server_tg.start() {
+                                    eprintln!("[codex-hub-desktop] Không khởi chạy được TelegramBridge: {err}");
+                                }
+                            }
+                        }
                         if let Err(err) = serve_api(&api_cfg, app_state, shutdown_rx).await {
                             let lower = err.to_string().to_ascii_lowercase();
                             let msg = if lower.contains("address already in use")

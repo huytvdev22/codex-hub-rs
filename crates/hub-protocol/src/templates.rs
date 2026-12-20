@@ -53,12 +53,37 @@ pub fn build_bridge_refresh_card() -> &'static str {
     "Nhắc nhẹ: Cầu nối cục bộ vẫn đang bật sẵn (không giới hạn số lượt). Bạn cứ bọc phản hồi trong 1 codeblock Markdown chứa đúng 1 cặp `<webResponse>...</webResponse>` và gửi `<tool_call>` / `<custom_tool_call name=\"apply_patch\">` nếu cần thao tác thêm."
 }
 
+/// Bootstrap giao thức trò chuyện văn bản thuần (KHÔNG có tool executor — dùng cho Assistant/Telegram).
+/// Tuyệt đối không nhắc tới `<tool_call>`, `exec_command` hay `apply_patch` để tránh model tự bịa lệnh.
+pub fn build_text_only_chat_protocol() -> String {
+    "Lưu ý:\n\
+Phiên trò chuyện này chỉ hỗ trợ trả lời văn bản trực tiếp (hiện chưa gắn công cụ thực thi lệnh cục bộ trên máy). Bạn cứ trả lời tự nhiên bằng tiếng Việt theo đúng thông tin môi trường được cung cấp (nếu có), đừng xuất thẻ lệnh hay cố chạy shell. Nếu mình nhờ thao tác trực tiếp trên máy (ví dụ chụp ảnh màn hình, chạy lệnh, đọc file), bạn cứ nói thẳng là phiên chat này chưa thực thi được và gợi ý cách tự làm ngắn gọn phù hợp hệ điều hành của mình nếu hữu ích.\n\
+\n\
+Mọi câu trả lời phải nằm trong đúng 1 codeblock 4-backtick ````markdown chứa đúng 1 cặp `<webResponse>...</webResponse>` với thẻ mở/đóng trên dòng riêng:\n\
+````markdown\n\
+<webResponse>\n\
+Nội dung trả lời Markdown tự nhiên của bạn ở đây.\n\
+</webResponse>\n\
+````\n\
+Không viết thêm ký tự nào bên ngoài codeblock bọc này."
+        .to_string()
+}
+
+/// Thẻ nhắc định dạng nhẹ khi hội thoại văn bản thuần kéo dài.
+pub fn build_text_only_bridge_refresh_card() -> &'static str {
+    "Nhắc nhẹ: Phiên này chỉ trò chuyện văn bản trực tiếp (chưa có công cụ chạy lệnh cục bộ). Bạn cứ bọc toàn bộ câu trả lời trong đúng 1 codeblock ````markdown chứa 1 cặp `<webResponse>...</webResponse>` nhé."
+}
+
 /// Nhắc ngắn sau khi gửi `<tool_result>`.
 pub const TOOL_REMINDER_PROMPT: &str = "Kết quả chạy lệnh lượt trước (mã thoát `0` hoặc output trống = thành công). Tiếp tục gọi lệnh (sửa file mỗi lượt 1 file) hoặc tổng kết Markdown (kèm link [tên_file](đường_dẫn)) nếu đã xong.";
 
 /// Neo ngắn giữ định dạng đầu ra.
 pub const SHORT_OUTPUT_FORMAT_ANCHOR: &str =
     "Trả lời trong 1 codeblock Markdown chứa đúng 1 cặp `<webResponse>...</webResponse>`.";
+
+/// Neo ngắn giữ định dạng đầu ra cho chế độ trò chuyện văn bản thuần.
+pub const TEXT_ONLY_OUTPUT_FORMAT_ANCHOR: &str =
+    "Trả lời tự nhiên trong 1 codeblock ````markdown chứa đúng 1 cặp `<webResponse>...</webResponse>` (phiên chat văn bản, không dùng thẻ lệnh).";
 
 /// Chỉ dẫn chế độ Plan Mode.
 pub const PLAN_MODE_PROMPT: &str = "[MÌNH ĐANG BẬT CHẾ ĐỘ LẬP KẾ HOẠCH - PLAN MODE]\n\
@@ -77,7 +102,47 @@ pub fn build_format_retry_prompt(
     message: &str,
     structured_json_output: bool,
 ) -> String {
+    build_format_retry_prompt_with_mode(code, message, structured_json_output, true)
+}
+
+/// Tạo prompt retry định dạng có phân biệt chế độ có tool executor hay chỉ chat văn bản thuần.
+pub fn build_format_retry_prompt_with_mode(
+    code: hub_core::WebProtocolErrorCode,
+    message: &str,
+    structured_json_output: bool,
+    has_tool_executor: bool,
+) -> String {
     use hub_core::WebProtocolErrorCode as C;
+    if !has_tool_executor {
+        return match code {
+            C::InvalidJsonSchemaOutput => format!(
+                "Phản hồi vừa rồi chưa đúng định dạng JSON hợp lệ ({message}). Bạn vui lòng gửi lại DUY NHẤT 1 codeblock ```json ... ``` chứa JSON hợp lệ, không kèm lời giải thích hay thẻ XML."
+            ),
+            C::CannedRefusal => {
+                if structured_json_output {
+                    "Dựa trên dữ liệu mình vừa gửi ở lượt trước, bạn giúp mình xuất đúng 1 đối tượng JSON hợp lệ trong khối ```json ... ``` nhé.".to_string()
+                } else {
+                    "Bạn tiếp tục trả lời yêu cầu mình vừa gửi ở trên bằng tiếng Việt tự nhiên trong đúng 1 codeblock ````markdown chứa cặp thẻ `<webResponse>...</webResponse>` nhé (phiên này chỉ trò chuyện văn bản, không dùng thẻ lệnh).".to_string()
+                }
+            }
+            C::MissingTransportFence => format!(
+                "Phản hồi vừa rồi bị lỗi định dạng `{code:?}` ({message}). Bạn vui lòng gửi lại trọn vẹn câu trả lời văn bản vừa rồi được bọc trong ĐÚNG 1 codeblock 4-backtick:\n\
+````markdown\n\
+<webResponse>\n\
+... nội dung trả lời Markdown tự nhiên (không dùng thẻ lệnh) ...\n\
+</webResponse>\n\
+````\n\
+Không viết bất kỳ ký tự nào bên ngoài transport wrapper."
+            ),
+            C::MissingResponseEnvelope => format!(
+                "Phản hồi vừa rồi bị lỗi `{code:?}` ({message}). Bạn vui lòng phát lại toàn bộ câu trả lời văn bản trong đúng 1 cặp `<webResponse>...</webResponse>` bọc bởi ````markdown ... ```` (không đặt lời dẫn bên ngoài và không dùng thẻ lệnh)."
+            ),
+            _ => format!(
+                "Phản hồi vừa rồi bị lỗi định dạng `{code:?}` ({message}). Bạn vui lòng gửi lại câu trả lời văn bản trong đúng 1 khối `<webResponse>...</webResponse>` bọc trong ````markdown (không kèm lời dẫn ngoài envelope, không dùng thẻ lệnh)."
+            ),
+        };
+    }
+
     match code {
         C::CannedRefusal => {
             if structured_json_output {

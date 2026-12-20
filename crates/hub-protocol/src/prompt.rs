@@ -2,8 +2,9 @@
 //! Adaptive Re-Anchor (#223) và đóng gói `conversation-history.txt` khi Branch chat mới (#222).
 
 use crate::templates::{
-    build_bridge_refresh_card, build_unified_tool_protocol_with_catalog, PLAN_MODE_PROMPT,
-    SHORT_OUTPUT_FORMAT_ANCHOR, TOOL_REMINDER_PROMPT,
+    build_bridge_refresh_card, build_text_only_bridge_refresh_card, build_text_only_chat_protocol,
+    build_unified_tool_protocol_with_catalog, PLAN_MODE_PROMPT, SHORT_OUTPUT_FORMAT_ANCHOR,
+    TEXT_ONLY_OUTPUT_FORMAT_ANCHOR, TOOL_REMINDER_PROMPT,
 };
 use hub_core::{
     CollaborationMode, NormalizedCodexRequest, NormalizedDocumentAttachment,
@@ -42,6 +43,8 @@ pub struct PromptCompileInput<'a> {
     pub is_new_conversation: bool,
     pub is_windows_shell: bool,
     pub include_bridge_refresh: bool,
+    /// `true` khi client có tool executor (ví dụ Codex CLI); `false` cho chat văn bản thuần (Assistant/Telegram).
+    pub has_tool_executor: bool,
     pub max_prompt_chars: usize,
     pub history_attach_threshold_chars: usize,
     pub skills: Vec<SkillCatalogEntry>,
@@ -54,6 +57,7 @@ impl<'a> PromptCompileInput<'a> {
             is_new_conversation,
             is_windows_shell: false,
             include_bridge_refresh: false,
+            has_tool_executor: true,
             max_prompt_chars: DEFAULT_MAX_WEB_PROMPT_CHARS,
             history_attach_threshold_chars: DEFAULT_HISTORY_ATTACH_THRESHOLD_CHARS,
             skills: Vec::new(),
@@ -178,8 +182,25 @@ impl WebPromptCompiler {
             sections.push(PLAN_MODE_PROMPT.to_string());
         }
 
-        // 6. Giao thức & Catalog công cụ rút gọn ở Turn 1 (On-Demand discovery #205/#206/#209).
-        if input.is_new_conversation {
+        // 6. Phân tách rõ chế độ có tool executor vs chat văn bản thuần (tránh bơm nhầm `exec_command` khi không có tool).
+        let use_tool_protocol = input.has_tool_executor || !req.tools.is_empty();
+        if !use_tool_protocol {
+            if input.is_new_conversation && !req.system_instructions.is_empty() {
+                let sys_block = format!(
+                    "[NGỮ CẢNH TRỢ LÝ]\n{}",
+                    req.system_instructions.join("\n\n")
+                );
+                metrics.developer_instructions += sys_block.chars().count();
+                sections.push(sys_block);
+            }
+            if input.is_new_conversation {
+                sections.push(build_text_only_chat_protocol());
+            } else if input.include_bridge_refresh {
+                sections.push(build_text_only_bridge_refresh_card().to_string());
+            } else if !has_tool_results {
+                sections.push(TEXT_ONLY_OUTPUT_FORMAT_ANCHOR.to_string());
+            }
+        } else if input.is_new_conversation {
             if !req.tools.is_empty() {
                 let catalog = render_compact_tool_catalog(&req.tools);
                 metrics.tool_declaration = catalog.chars().count();
@@ -472,5 +493,82 @@ mod tests {
         assert!(compiled_res
             .final_prompt
             .contains("không phải lỗi thực thi"));
+    }
+
+    #[test]
+    fn text_only_mode_excludes_tool_protocol_and_exec_command() {
+        let req = NormalizedCodexRequest {
+            model: "gemini/auto".into(),
+            stream: false,
+            thread_id: Some("assistant:tg_1".into()),
+            turn_id: None,
+            workspace_cwd: None,
+            environment_context: None,
+            permission_context: None,
+            system_instructions: vec!["Môi trường cục bộ: OS: macOS (aarch64).".into()],
+            developer_instructions: Vec::new(),
+            prior_history: Vec::new(),
+            latest_user_instruction: Some("chụp ảnh màn hình gửi tôi".into()),
+            trailing_tool_results: Vec::new(),
+            tools: Vec::new(),
+            deferred_namespaces: Vec::new(),
+            execution_policy: hub_core::NormalizedExecutionPolicy::default(),
+            collaboration_mode: CollaborationMode::Default,
+            images: Vec::new(),
+            structured_json_output: false,
+            structured_json_schema_name: None,
+            structured_json_schema_properties: Vec::new(),
+        };
+
+        // Turn 1: text-only
+        let mut input = PromptCompileInput::new(&req, true);
+        input.has_tool_executor = false;
+        let turn1 = WebPromptCompiler::compile(&input);
+        assert!(turn1.final_prompt.contains("[NGỮ CẢNH TRỢ LÝ]"));
+        assert!(turn1.final_prompt.contains("OS: macOS"));
+        assert!(turn1.final_prompt.contains("<webResponse>"));
+        assert!(!turn1.final_prompt.contains("<tool_call>"));
+        assert!(!turn1.final_prompt.contains("exec_command"));
+        assert!(!turn1.final_prompt.contains("apply_patch"));
+
+        // Turn 2: refresh card & short anchor
+        let mut input_refresh = PromptCompileInput::new(&req, false);
+        input_refresh.has_tool_executor = false;
+        input_refresh.include_bridge_refresh = true;
+        let turn_refresh = WebPromptCompiler::compile(&input_refresh);
+        assert!(turn_refresh.final_prompt.contains("<webResponse>"));
+        assert!(!turn_refresh.final_prompt.contains("<tool_call>"));
+        assert!(!turn_refresh.final_prompt.contains("exec_command"));
+
+        let mut input_anchor = PromptCompileInput::new(&req, false);
+        input_anchor.has_tool_executor = false;
+        let turn_anchor = WebPromptCompiler::compile(&input_anchor);
+        assert!(turn_anchor.final_prompt.contains("<webResponse>"));
+        assert!(!turn_anchor.final_prompt.contains("<tool_call>"));
+        assert!(!turn_anchor.final_prompt.contains("exec_command"));
+
+        // Format retry text-only
+        for code in [
+            hub_core::WebProtocolErrorCode::CannedRefusal,
+            hub_core::WebProtocolErrorCode::MissingTransportFence,
+            hub_core::WebProtocolErrorCode::MissingResponseEnvelope,
+        ] {
+            let retry = crate::templates::build_format_retry_prompt_with_mode(
+                code,
+                "chi tiết lỗi",
+                false,
+                false,
+            );
+            assert!(
+                !retry.contains("<tool_call>") && !retry.contains("exec_command"),
+                "retry text-only không được chứa thẻ lệnh: {retry}"
+            );
+        }
+
+        // Đối chứng: khi có tool executor, Turn 1 vẫn bơm đầy đủ giao thức cầu nối
+        let input_with_exec = PromptCompileInput::new(&req, true);
+        let compiled_with_exec = WebPromptCompiler::compile(&input_with_exec);
+        assert!(compiled_with_exec.final_prompt.contains("<tool_call>"));
+        assert!(compiled_with_exec.final_prompt.contains("exec_command"));
     }
 }

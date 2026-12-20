@@ -24,9 +24,11 @@ pub use sanitizer::{
     extract_permission_context, is_codex_auxiliary_developer_message, sanitize_codex_boilerplate,
 };
 pub use templates::{
-    build_bridge_refresh_card, build_format_retry_prompt, build_unified_tool_protocol,
-    build_unified_tool_protocol_with_catalog, IMPLEMENT_PLAN_PROMPT, PLAN_MODE_PROMPT,
-    SHORT_OUTPUT_FORMAT_ANCHOR, TOOL_REMINDER_PROMPT,
+    build_bridge_refresh_card, build_format_retry_prompt, build_format_retry_prompt_with_mode,
+    build_text_only_bridge_refresh_card, build_text_only_chat_protocol,
+    build_unified_tool_protocol, build_unified_tool_protocol_with_catalog, IMPLEMENT_PLAN_PROMPT,
+    PLAN_MODE_PROMPT, SHORT_OUTPUT_FORMAT_ANCHOR, TEXT_ONLY_OUTPUT_FORMAT_ANCHOR,
+    TOOL_REMINDER_PROMPT,
 };
 pub use thread_title::synthesize_local_thread_title;
 pub use tokenizer::count_tokens;

@@ -278,6 +278,16 @@ impl AssistantService {
             }
 
             let mut instruction_parts = Vec::new();
+            let os_label = match std::env::consts::OS {
+                "macos" => "macOS",
+                "windows" => "Windows",
+                "linux" => "Linux",
+                other => other,
+            };
+            instruction_parts.push(format!(
+                "Môi trường cục bộ: OS: {os_label} ({}). Phiên chat này chỉ trả lời văn bản trực tiếp, không có công cụ chạy lệnh trên máy.",
+                std::env::consts::ARCH
+            ));
             if let Some(persona) = cfg
                 .persona_prompt
                 .as_deref()
@@ -376,6 +386,7 @@ impl AssistantService {
         }
 
         let normalized = CodexPayloadNormalizer::normalize(&payload)?;
+        let is_text_only = normalized.tools.is_empty();
         self.record_thread(&format!("assistant:{chat_key}"), prompt, &model);
         let started = Instant::now();
         let out = self
@@ -393,7 +404,6 @@ impl AssistantService {
                 None,
             )
             .await;
-        let worked_ms = started.elapsed().as_millis() as u64;
         self.append_audit(
             "assistant",
             "chat_turn",
@@ -414,17 +424,66 @@ impl AssistantService {
                 extraction_source,
                 ..
             } => {
-                let text = if let Some(c) = commentary.filter(|s| !s.trim().is_empty()) {
-                    c
+                let os_label = match std::env::consts::OS {
+                    "macos" => "macOS",
+                    "windows" => "Windows",
+                    "linux" => "Linux",
+                    other => other,
+                };
+                let retry_outcome = if is_text_only {
+                    let retry_prompt = format!(
+                        "Lưu ý: Phiên chat này chỉ hỗ trợ trả lời văn bản trực tiếp (không có công cụ thực thi lệnh cục bộ trên máy, OS: {os_label}). Bạn vui lòng trả lời lại yêu cầu trước bằng tiếng Việt tự nhiên, không xuất thẻ lệnh nhé. Nếu việc đó cần thao tác trực tiếp trên máy (như chụp màn hình, chạy lệnh, đọc file), cứ nói rõ mình chưa chạy hộ được và gợi ý cách tự làm ngắn gọn trên {os_label}."
+                    );
+                    let retry_payload = self.prepare_payload(json!({
+                        "model": model,
+                        "stream": false,
+                        "input": retry_prompt,
+                        "metadata": { "thread_id": chat_key }
+                    }));
+                    if let Ok(retry_normalized) = CodexPayloadNormalizer::normalize(&retry_payload)
+                    {
+                        self.engine
+                            .execute_turn(
+                                TurnExecutionRequest {
+                                    turn_id: format!("{turn_id}_text_retry"),
+                                    normalized: retry_normalized,
+                                    explicit_profile_id: None,
+                                    reasoning_effort: effort_opt.clone(),
+                                    retain_surface: true,
+                                    raw_passthrough: false,
+                                    client_type: TurnClientType::Assistant,
+                                },
+                                None,
+                            )
+                            .await
+                            .ok()
+                    } else {
+                        None
+                    }
                 } else {
-                    format!(
-                        "Đã nhận {} yêu cầu công cụ (không hỗ trợ thực thi cục bộ qua Telegram).",
+                    None
+                };
+
+                if let Some(TurnOutcome::FinalAnswer {
+                    content,
+                    extraction_source: retry_source,
+                    ..
+                }) = retry_outcome
+                {
+                    (content, retry_source)
+                } else if let Some(c) = commentary.filter(|s| !s.trim().is_empty()) {
+                    (c, extraction_source)
+                } else {
+                    let fallback = format!(
+                        "Phiên trò chuyện này chỉ hỗ trợ trả lời văn bản nên mình chưa thể thực thi trực tiếp {} yêu cầu lệnh cục bộ trên {os_label} được. Bạn có thể tự chạy thao tác đó trên máy hoặc tạo cuộc trò chuyện mới (gõ /new trên Telegram) nếu thread cũ đang vướng ngữ cảnh lệnh nhé.",
                         calls.len()
                     )
-                };
-                (text, extraction_source)
+                    ;
+                    (fallback, extraction_source)
+                }
             }
         };
+        let worked_ms = started.elapsed().as_millis() as u64;
 
         Ok(AssistantChatResult {
             turn_id,
@@ -576,7 +635,9 @@ mod tests {
             svc.prepare_payload(json!({ "input": "hi", "metadata": { "thread_id": "t1" } }));
         assert_eq!(prepared["model"], "gemini/auto");
         assert_eq!(prepared["metadata"]["thread_id"], "assistant:t1");
-        assert_eq!(prepared["instructions"], "Bạn là trợ lý ngắn gọn.");
+        let instructions = prepared["instructions"].as_str().expect("instructions str");
+        assert!(instructions.contains("Môi trường cục bộ: OS:"));
+        assert!(instructions.contains("Bạn là trợ lý ngắn gọn."));
 
         let reply = svc
             .run_text_chat("chat42", "chào bạn", None)

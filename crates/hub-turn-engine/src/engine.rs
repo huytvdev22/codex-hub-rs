@@ -20,7 +20,7 @@ use hub_core::{
     WebProtocolErrorCode, WebTextTurnInput, WebTextTurnProvider,
 };
 use hub_protocol::{
-    build_format_retry_prompt, count_tokens, should_inject_bridge_refresh,
+    build_format_retry_prompt_with_mode, count_tokens, should_inject_bridge_refresh,
     synthesize_local_thread_title, PromptCompileInput, StrictResponseParser,
     StrictWebResponseResult, StrictWebToolCall, WebPromptCompiler,
 };
@@ -1121,6 +1121,8 @@ impl WebTurnEngine {
                 )
             });
 
+            let has_tool_executor = !matches!(req.client_type, TurnClientType::Assistant)
+                || !req.normalized.tools.is_empty();
             let (mut current_prompt, docs, fallback_prompt) = if req.raw_passthrough {
                 let raw_text = req
                     .normalized
@@ -1133,6 +1135,7 @@ impl WebTurnEngine {
                     PromptCompileInput::new(&req.normalized, existing_conv_id.is_none());
                 compile_input.is_windows_shell = self.config.is_windows_shell;
                 compile_input.include_bridge_refresh = include_refresh;
+                compile_input.has_tool_executor = has_tool_executor;
                 let compiled = WebPromptCompiler::compile(&compile_input);
                 (
                     compiled.final_prompt,
@@ -1510,10 +1513,11 @@ impl WebTurnEngine {
                                     })
                                     .await;
                             }
-                            current_prompt = build_format_retry_prompt(
+                            current_prompt = build_format_retry_prompt_with_mode(
                                 code,
                                 &message,
                                 req.normalized.structured_json_output,
+                                has_tool_executor,
                             );
                             continue;
                         }
