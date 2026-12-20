@@ -159,14 +159,17 @@ jobs:
           path: release-assets
           merge-multiple: true
 
-      - name: Generate SHA256SUMS
+      - name: Flatten release assets and generate SHA256SUMS
         run: |
-          cd release-assets
+          mkdir -p release-flat
+          find release-assets -type f -print0 | xargs -0 -I{} mv -v "{}" release-flat/
+          cd release-flat
           sha256sum * > SHA256SUMS
+          ls -lh
           cat SHA256SUMS
 
       - uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
           body_path: docs/releases/${{ github.ref_name }}.md
-          files: release-assets/*
+          files: release-flat/*

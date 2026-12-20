@@ -13,3 +13,4 @@
 - `crates/hub-browser-host/src/downloader.rs`: gắn `#[cfg(unix)]` lên `fn normalize_lexical(...)`.
 - `crates/hub-browser-host/src/host.rs`: thêm `list_page_target_ids`, poll tối đa `300ms` sau `Target.closeTarget`, đếm `other_pages` loại trừ `target_id` trước khi đóng, và tạo bù `about:blank` nếu `count_page_targets == 0`.
 - `apps/hub-desktop/src-tauri/icons/{icon.ico,icon.icns,64x64.png}` & `tauri.conf.json`: bổ sung icon Windows/macOS đầy đủ.
+- `.github/workflows/release.yml`: bước `Publish GitHub Release` gom phẳng các thư mục con `dmg/`, `msi/`, `nsis/`, `appimage/`, `deb/` sang `release-flat/` trước khi chạy `sha256sum * > SHA256SUMS` và upload qua `softprops/action-gh-release@v2`.
