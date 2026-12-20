@@ -16,19 +16,133 @@ use hub_core::{
     BrowserSurfaceHost, BrowserWindowMode, DiscoveredModel, HubError, ImageGenerationProvider,
     ImageTurnInput, ImageTurnOutput, ModelDiscoveryProvider, NormalizedCodexRequest,
     ProfileUsageSnapshot, ProviderId, SpeechSynthesisProvider, SpeechTurnInput, SpeechTurnOutput,
-    SurfaceAcquireRequest, UsageLimitProvider, WebProtocolErrorCode, WebTextTurnInput,
-    WebTextTurnProvider,
+    SurfaceAcquireRequest, TurnExecutionPhase, TurnPhaseSink, UsageLimitProvider,
+    WebProtocolErrorCode, WebTextTurnInput, WebTextTurnProvider,
 };
 use hub_protocol::{
     count_tokens, should_inject_bridge_refresh, synthesize_local_thread_title, PromptCompileInput,
     StrictResponseParser, StrictWebResponseResult, StrictWebToolCall, WebPromptCompiler,
 };
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{broadcast, mpsc, watch};
 use uuid::Uuid;
+
+/// Các pha sống của một turn đang chạy hoặc đang xếp hàng chờ slot profile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LiveTurnPhase {
+    Queued,
+    Acquiring,
+    Navigating,
+    SelectingModel,
+    Submitting,
+    Generating,
+    Extracting,
+}
+
+impl From<TurnExecutionPhase> for LiveTurnPhase {
+    fn from(value: TurnExecutionPhase) -> Self {
+        match value {
+            TurnExecutionPhase::Navigating => Self::Navigating,
+            TurnExecutionPhase::SelectingModel => Self::SelectingModel,
+            TurnExecutionPhase::Submitting => Self::Submitting,
+            TurnExecutionPhase::Generating => Self::Generating,
+            TurnExecutionPhase::Extracting => Self::Extracting,
+        }
+    }
+}
+
+/// Phân loại nguồn gửi yêu cầu để hiển thị trên Dashboard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnClientType {
+    Codex,
+    Assistant,
+    #[default]
+    Api,
+}
+
+/// Ảnh chụp trạng thái một turn đang sống hoặc đang xếp hàng chờ.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveTurnSnapshot {
+    pub turn_id: String,
+    pub provider: ProviderId,
+    pub profile_id: String,
+    pub model_slug: String,
+    pub state: LiveTurnPhase,
+    pub queue_position: Option<usize>,
+    pub elapsed_ms: u64,
+    pub acquire_ms: Option<u64>,
+    pub model_select_ms: Option<u64>,
+    pub started_at_ms: u64,
+    pub client_type: TurnClientType,
+}
+
+/// Sự kiện gọn nhẹ phát qua broadcast mỗi khi trạng thái live turn thay đổi.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LiveTurnEvent {
+    Updated {
+        turn_id: String,
+        state: LiveTurnPhase,
+    },
+    Finished {
+        turn_id: String,
+    },
+}
+
+struct LiveTurnInternal {
+    turn_id: String,
+    seq: u64,
+    provider: ProviderId,
+    profile_id: String,
+    model_slug: String,
+    state: LiveTurnPhase,
+    started_at: Instant,
+    started_at_ms: u64,
+    acquire_ms: Option<u64>,
+    model_select_ms: Option<u64>,
+    client_type: TurnClientType,
+}
+
+struct EnginePhaseSink {
+    turn_id: String,
+    live_turns: Arc<Mutex<HashMap<String, LiveTurnInternal>>>,
+    live_turn_tx: broadcast::Sender<LiveTurnEvent>,
+}
+
+impl TurnPhaseSink for EnginePhaseSink {
+    fn on_phase(&self, phase: TurnExecutionPhase) {
+        let next_state = LiveTurnPhase::from(phase);
+        let mut changed = false;
+        if let Ok(mut map) = self.live_turns.lock() {
+            if let Some(entry) = map.get_mut(&self.turn_id) {
+                if entry.state != next_state {
+                    entry.state = next_state;
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            let _ = self.live_turn_tx.send(LiveTurnEvent::Updated {
+                turn_id: self.turn_id.clone(),
+                state: next_state,
+            });
+        }
+    }
+
+    fn on_model_selected(&self, model_select_ms: u64) {
+        if let Ok(mut map) = self.live_turns.lock() {
+            if let Some(entry) = map.get_mut(&self.turn_id) {
+                entry.model_select_ms = Some(model_select_ms);
+            }
+        }
+    }
+}
 
 /// Ước lượng token đầu vào/ra bằng `tiktoken-rs` (`o200k_base`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -69,6 +183,7 @@ pub struct TurnExecutionRequest {
     pub reasoning_effort: Option<String>,
     pub retain_surface: bool,
     pub raw_passthrough: bool,
+    pub client_type: TurnClientType,
 }
 
 /// Kết quả hoàn tất một turn.
@@ -129,12 +244,25 @@ impl Default for TurnEngineConfig {
 struct ActiveTurnGuard {
     turn_id: String,
     turns: Arc<Mutex<HashMap<String, watch::Sender<bool>>>>,
+    live_turns: Arc<Mutex<HashMap<String, LiveTurnInternal>>>,
+    live_turn_tx: broadcast::Sender<LiveTurnEvent>,
 }
 
 impl Drop for ActiveTurnGuard {
     fn drop(&mut self) {
         if let Ok(mut map) = self.turns.lock() {
             map.remove(&self.turn_id);
+        }
+        let removed_live = self
+            .live_turns
+            .lock()
+            .ok()
+            .and_then(|mut map| map.remove(&self.turn_id))
+            .is_some();
+        if removed_live {
+            let _ = self.live_turn_tx.send(LiveTurnEvent::Finished {
+                turn_id: self.turn_id.clone(),
+            });
         }
     }
 }
@@ -190,6 +318,9 @@ pub struct WebTurnEngine {
     config: TurnEngineConfig,
     draining: AtomicBool,
     active_turns: Arc<Mutex<HashMap<String, watch::Sender<bool>>>>,
+    live_turns: Arc<Mutex<HashMap<String, LiveTurnInternal>>>,
+    live_turn_seq: AtomicU64,
+    live_turn_tx: broadcast::Sender<LiveTurnEvent>,
     profile_semaphores: Mutex<HashMap<(ProviderId, String), Arc<tokio::sync::Semaphore>>>,
     text_providers: Mutex<HashMap<ProviderId, Arc<dyn WebTextTurnProvider>>>,
     model_providers: Mutex<HashMap<ProviderId, Arc<dyn ModelDiscoveryProvider>>>,
@@ -227,6 +358,9 @@ impl WebTurnEngine {
             config,
             draining: AtomicBool::new(false),
             active_turns: Arc::new(Mutex::new(HashMap::new())),
+            live_turns: Arc::new(Mutex::new(HashMap::new())),
+            live_turn_seq: AtomicU64::new(1),
+            live_turn_tx: broadcast::channel(64).0,
             profile_semaphores: Mutex::new(HashMap::new()),
             text_providers: Mutex::new(HashMap::new()),
             model_providers: Mutex::new(HashMap::new()),
@@ -509,6 +643,126 @@ impl WebTurnEngine {
             .unwrap_or_default()
     }
 
+    pub fn max_concurrent_turns_per_profile(&self) -> usize {
+        self.config.max_concurrent_turns_per_profile.clamp(1, 4)
+    }
+
+    pub fn subscribe_live_turns(&self) -> broadcast::Receiver<LiveTurnEvent> {
+        self.live_turn_tx.subscribe()
+    }
+
+    /// Ảnh chụp danh sách các turn đang chạy & đang xếp hàng kèm `queue_position` (FIFO theo từng profile).
+    pub fn snapshot_live_turns(&self) -> Vec<LiveTurnSnapshot> {
+        let Ok(map) = self.live_turns.lock() else {
+            return Vec::new();
+        };
+        let mut items: Vec<&LiveTurnInternal> = map.values().collect();
+        items.sort_by_key(|it| (it.state == LiveTurnPhase::Queued, it.seq));
+
+        let mut queue_counters: HashMap<(ProviderId, String), usize> = HashMap::new();
+        let mut out = Vec::with_capacity(items.len());
+        for it in items {
+            let queue_position = if it.state == LiveTurnPhase::Queued {
+                let key = (it.provider, it.profile_id.trim().to_ascii_lowercase());
+                let pos = queue_counters.entry(key).or_insert(0);
+                *pos += 1;
+                Some(*pos)
+            } else {
+                None
+            };
+            out.push(LiveTurnSnapshot {
+                turn_id: it.turn_id.clone(),
+                provider: it.provider,
+                profile_id: it.profile_id.clone(),
+                model_slug: it.model_slug.clone(),
+                state: it.state,
+                queue_position,
+                elapsed_ms: it.started_at.elapsed().as_millis() as u64,
+                acquire_ms: it.acquire_ms,
+                model_select_ms: it.model_select_ms,
+                started_at_ms: it.started_at_ms,
+                client_type: it.client_type,
+            });
+        }
+        out
+    }
+
+    fn register_live_turn(
+        &self,
+        turn_id: &str,
+        provider: ProviderId,
+        profile_id: &str,
+        model_slug: &str,
+        client_type: TurnClientType,
+        started_at: Instant,
+    ) {
+        let seq = self.live_turn_seq.fetch_add(1, Ordering::Relaxed);
+        if let Ok(mut map) = self.live_turns.lock() {
+            map.insert(
+                turn_id.to_string(),
+                LiveTurnInternal {
+                    turn_id: turn_id.to_string(),
+                    seq,
+                    provider,
+                    profile_id: profile_id.to_string(),
+                    model_slug: model_slug.to_string(),
+                    state: LiveTurnPhase::Queued,
+                    started_at,
+                    started_at_ms: unix_now_ms(),
+                    acquire_ms: None,
+                    model_select_ms: None,
+                    client_type,
+                },
+            );
+        }
+        let _ = self.live_turn_tx.send(LiveTurnEvent::Updated {
+            turn_id: turn_id.to_string(),
+            state: LiveTurnPhase::Queued,
+        });
+    }
+
+    fn update_live_turn_phase(&self, turn_id: &str, state: LiveTurnPhase) {
+        let mut changed = false;
+        if let Ok(mut map) = self.live_turns.lock() {
+            if let Some(entry) = map.get_mut(turn_id) {
+                if entry.state != state {
+                    entry.state = state;
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            let _ = self.live_turn_tx.send(LiveTurnEvent::Updated {
+                turn_id: turn_id.to_string(),
+                state,
+            });
+        }
+    }
+
+    fn update_live_turn_profile(&self, turn_id: &str, profile_id: &str) {
+        if let Ok(mut map) = self.live_turns.lock() {
+            if let Some(entry) = map.get_mut(turn_id) {
+                entry.profile_id = profile_id.to_string();
+                entry.state = LiveTurnPhase::Queued;
+                entry.acquire_ms = None;
+                entry.model_select_ms = None;
+                entry.seq = self.live_turn_seq.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let _ = self.live_turn_tx.send(LiveTurnEvent::Updated {
+            turn_id: turn_id.to_string(),
+            state: LiveTurnPhase::Queued,
+        });
+    }
+
+    fn update_live_turn_acquire_ms(&self, turn_id: &str, acquire_ms: u64) {
+        if let Ok(mut map) = self.live_turns.lock() {
+            if let Some(entry) = map.get_mut(turn_id) {
+                entry.acquire_ms = Some(acquire_ms);
+            }
+        }
+    }
+
     pub fn cancel_turn(&self, turn_id: &str) -> bool {
         let sender = self
             .active_turns
@@ -684,6 +938,8 @@ impl WebTurnEngine {
         let _turn_guard = ActiveTurnGuard {
             turn_id: req.turn_id.clone(),
             turns: Arc::clone(&self.active_turns),
+            live_turns: Arc::clone(&self.live_turns),
+            live_turn_tx: self.live_turn_tx.clone(),
         };
 
         let (provider, model_slug) = ProviderId::from_model_identifier(&req.normalized.model);
@@ -765,6 +1021,14 @@ impl WebTurnEngine {
             req.explicit_profile_id.as_deref(),
             sticky_profile,
         )?;
+        self.register_live_turn(
+            &req.turn_id,
+            provider,
+            &profile_id,
+            &model_slug,
+            req.client_type,
+            turn_start,
+        );
 
         let mut excluded_profiles = HashSet::new();
         let max_hops = self.config.max_failover_hops.max(1);
@@ -800,6 +1064,7 @@ impl WebTurnEngine {
             let _inflight = self
                 .failover
                 .acquire_in_flight(provider, &profile_id, &model_slug);
+            self.update_live_turn_phase(&req.turn_id, LiveTurnPhase::Acquiring);
 
             if let Some(tx) = &status_tx {
                 let _ = tx
@@ -828,8 +1093,20 @@ impl WebTurnEngine {
                 .await
             {
                 Ok(s) => s,
-                Err(err) => return Err(err),
+                Err(err) => {
+                    self.record_failure(
+                        &req.turn_id,
+                        provider,
+                        &profile_id,
+                        &model_slug,
+                        turn_start.elapsed().as_millis() as u64,
+                        &err,
+                    );
+                    return Err(err);
+                }
             };
+            self.update_live_turn_acquire_ms(&req.turn_id, surface.acquire_ms);
+            self.update_live_turn_phase(&req.turn_id, LiveTurnPhase::Navigating);
             let mut surface_guard =
                 SurfaceReleaseGuard::new(Arc::clone(&self.host), surface.surface_id.clone());
 
@@ -886,7 +1163,13 @@ impl WebTurnEngine {
                 };
 
                 let heartbeat_ms = self.config.heartbeat_interval_ms.max(200);
-                let run_fut = adapter.run_text_turn(&surface, turn_input);
+                let phase_sink: Arc<dyn TurnPhaseSink> = Arc::new(EnginePhaseSink {
+                    turn_id: req.turn_id.clone(),
+                    live_turns: Arc::clone(&self.live_turns),
+                    live_turn_tx: self.live_turn_tx.clone(),
+                });
+                let run_fut =
+                    adapter.run_text_turn_with_sink(&surface, turn_input, Some(phase_sink));
                 tokio::pin!(run_fut);
                 let mut hb_interval = tokio::time::interval(Duration::from_millis(heartbeat_ms));
                 hb_interval.tick().await;
@@ -939,6 +1222,14 @@ impl WebTurnEngine {
                             failover_next = Some(next_id);
                             break;
                         }
+                        self.record_failure(
+                            &req.turn_id,
+                            provider,
+                            &profile_id,
+                            &model_slug,
+                            turn_start.elapsed().as_millis() as u64,
+                            &err,
+                        );
                         return Err(err);
                     }
                     Err(err @ HubError::AuthRequired { .. }) => {
@@ -966,11 +1257,27 @@ impl WebTurnEngine {
                             failover_next = Some(next_id);
                             break;
                         }
+                        self.record_failure(
+                            &req.turn_id,
+                            provider,
+                            &profile_id,
+                            &model_slug,
+                            turn_start.elapsed().as_millis() as u64,
+                            &err,
+                        );
                         return Err(err);
                     }
                     Err(err) => {
                         surface_guard.disarm();
                         let _ = self.host.release_surface(&surface.surface_id, false).await;
+                        self.record_failure(
+                            &req.turn_id,
+                            provider,
+                            &profile_id,
+                            &model_slug,
+                            turn_start.elapsed().as_millis() as u64,
+                            &err,
+                        );
                         return Err(err);
                     }
                 };
@@ -979,6 +1286,7 @@ impl WebTurnEngine {
                     active_conv_id = output.conversation_id.clone();
                 }
 
+                self.update_live_turn_phase(&req.turn_id, LiveTurnPhase::Extracting);
                 let parsed = if req.raw_passthrough {
                     StrictWebResponseResult::FinalAnswer {
                         content: output.raw_response.clone(),
@@ -994,7 +1302,11 @@ impl WebTurnEngine {
                 };
 
                 match parsed {
-                    StrictWebResponseResult::FinalAnswer { content, .. } => {
+                    StrictWebResponseResult::FinalAnswer {
+                        content,
+                        has_envelope,
+                        ..
+                    } => {
                         let output_tokens = count_tokens(&content);
                         let usage = TokenUsageEstimate {
                             input_tokens,
@@ -1017,6 +1329,7 @@ impl WebTurnEngine {
                             &output.extraction_source,
                             &output.raw_response,
                             &content,
+                            has_envelope,
                         );
                         let _ = self.telemetry.record_chat_usage(
                             provider,
@@ -1078,6 +1391,7 @@ impl WebTurnEngine {
                             &output.extraction_source,
                             &output.raw_response,
                             &format!("tool_calls:{}", calls.len()),
+                            true,
                         );
                         let _ = self.telemetry.record_chat_usage(
                             provider,
@@ -1138,6 +1452,9 @@ impl WebTurnEngine {
                                 trace_id: Some(req.turn_id.clone()),
                                 raw_response: Some(output.raw_response.clone()),
                                 extracted_preview: Some(preview_text(&message, 800)),
+                                total_ms: Some(turn_start.elapsed().as_millis() as u64),
+                                extraction_source: Some(output.extraction_source.clone()),
+                                has_envelope: Some(false),
                             });
 
                         if proto_attempt < self.config.max_protocol_retries {
@@ -1168,6 +1485,7 @@ impl WebTurnEngine {
 
             if let Some(next_id) = failover_next {
                 profile_id = next_id;
+                self.update_live_turn_profile(&req.turn_id, &profile_id);
                 continue;
             }
             break;
@@ -1229,6 +1547,7 @@ impl WebTurnEngine {
         extraction_source: &str,
         raw_response: &str,
         extracted: &str,
+        has_envelope: bool,
     ) {
         let trace = TurnTraceRecord {
             trace_id: trace_id.to_string(),
@@ -1256,6 +1575,47 @@ impl WebTurnEngine {
                 trace_id: Some(trace_id.to_string()),
                 raw_response: Some(raw_response.to_string()),
                 extracted_preview: Some(preview_text(extracted, 800)),
+                total_ms: Some(breakdown.total_turn_ms),
+                extraction_source: Some(extraction_source.to_string()),
+                has_envelope: Some(has_envelope),
+            });
+    }
+
+    fn record_failure(
+        &self,
+        trace_id: &str,
+        provider: ProviderId,
+        profile_id: &str,
+        model_slug: &str,
+        total_ms: u64,
+        err: &HubError,
+    ) {
+        let msg = err.to_string();
+        let (status, category) = match err {
+            HubError::QuotaExhausted { .. } => ("blocked", "quota"),
+            HubError::AuthRequired { .. } => ("error", "auth"),
+            _ if hub_browser_host::is_unusual_traffic_summary(&msg) => ("blocked", "blocked"),
+            _ => ("error", "browser"),
+        };
+        let _ = self
+            .telemetry
+            .append_response_parse(&ResponseParseLogRecord {
+                id: format!("rp_{}", Uuid::new_v4()),
+                timestamp_ms: unix_now_ms(),
+                provider,
+                profile_id: profile_id.to_string(),
+                model_slug: model_slug.to_string(),
+                status: status.into(),
+                error_code: None,
+                raw_response_preview: preview_text(&msg, 400),
+                raw_response_chars: msg.chars().count(),
+                category: Some(category.into()),
+                trace_id: Some(trace_id.to_string()),
+                raw_response: Some(msg.clone()),
+                extracted_preview: Some(preview_text(&msg, 800)),
+                total_ms: Some(total_ms),
+                extraction_source: None,
+                has_envelope: Some(false),
             });
     }
 }
@@ -1418,6 +1778,7 @@ mod tests {
                     reasoning_effort: None,
                     retain_surface: true,
                     raw_passthrough: false,
+                    client_type: TurnClientType::Api,
                 },
                 None,
             )
@@ -1472,6 +1833,7 @@ mod tests {
                     reasoning_effort: None,
                     retain_surface: true,
                     raw_passthrough: false,
+                    client_type: TurnClientType::Api,
                 },
                 None,
             )
@@ -1525,6 +1887,7 @@ mod tests {
                     reasoning_effort: None,
                     retain_surface: false,
                     raw_passthrough: false,
+                    client_type: TurnClientType::Api,
                 },
                 None,
             )
@@ -1684,6 +2047,7 @@ mod tests {
             reasoning_effort: None,
             retain_surface: false,
             raw_passthrough: false,
+            client_type: TurnClientType::Codex,
         };
 
         // Cùng profile p1 -> xếp hàng tuần tự (max_seen == 1).
@@ -1748,8 +2112,10 @@ mod tests {
             reasoning_effort: None,
             retain_surface: false,
             raw_passthrough: false,
+            client_type: TurnClientType::Api,
         };
 
+        let mut rx = engine.subscribe_live_turns();
         let e1 = Arc::clone(&engine);
         let t1 = tokio::spawn(async move { e1.execute_turn(mk_req("hold-1"), None).await });
         tokio::time::sleep(Duration::from_millis(40)).await;
@@ -1757,6 +2123,26 @@ mod tests {
         let e2 = Arc::clone(&engine);
         let t2 = tokio::spawn(async move { e2.execute_turn(mk_req("queued-2"), None).await });
         tokio::time::sleep(Duration::from_millis(40)).await;
+
+        let snap = engine.snapshot_live_turns();
+        assert_eq!(snap.len(), 2);
+        let first = snap.iter().find(|x| x.turn_id == "hold-1").expect("hold-1");
+        let second = snap
+            .iter()
+            .find(|x| x.turn_id == "queued-2")
+            .expect("queued-2");
+        assert_eq!(first.state, LiveTurnPhase::Navigating);
+        assert_eq!(first.queue_position, None);
+        assert_eq!(second.state, LiveTurnPhase::Queued);
+        assert_eq!(second.queue_position, Some(1));
+
+        let mut saw_update = false;
+        while let Ok(ev) = rx.try_recv() {
+            if matches!(ev, LiveTurnEvent::Updated { .. }) {
+                saw_update = true;
+            }
+        }
+        assert!(saw_update);
 
         assert!(engine.cancel_turn("queued-2"));
         let res2 = tokio::time::timeout(Duration::from_millis(500), t2)
@@ -1767,6 +2153,7 @@ mod tests {
 
         let _ = engine.cancel_turn("hold-1");
         let _ = tokio::time::timeout(Duration::from_millis(500), t1).await;
+        assert!(engine.snapshot_live_turns().is_empty());
         let _ = fs::remove_dir_all(&tmp);
     }
 }

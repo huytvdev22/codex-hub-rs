@@ -180,6 +180,24 @@ pub trait BrowserSurfaceHost: Send + Sync {
     ) -> Result<(), HubError>;
 }
 
+/// Các pha thực thi bên trong một Web Adapter để hiển thị tiến độ live trên Dashboard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnExecutionPhase {
+    Navigating,
+    SelectingModel,
+    Submitting,
+    Generating,
+    Extracting,
+}
+
+/// Sink nhận cập nhật pha thực thi theo thời gian thực từ Web Adapter.
+pub trait TurnPhaseSink: Send + Sync {
+    fn on_phase(&self, phase: TurnExecutionPhase);
+
+    fn on_model_selected(&self, _model_select_ms: u64) {}
+}
+
 /// Trait bắt buộc cho mọi Web Adapter chạy turn chat / tool-calling.
 #[async_trait]
 pub trait WebTextTurnProvider: Send + Sync {
@@ -192,6 +210,16 @@ pub trait WebTextTurnProvider: Send + Sync {
         surface: &AcquiredSurfaceDescriptor,
         input: WebTextTurnInput,
     ) -> Result<WebTextTurnOutput, HubError>;
+
+    async fn run_text_turn_with_sink(
+        &self,
+        surface: &AcquiredSurfaceDescriptor,
+        input: WebTextTurnInput,
+        phase_sink: Option<std::sync::Arc<dyn TurnPhaseSink>>,
+    ) -> Result<WebTextTurnOutput, HubError> {
+        let _ = phase_sink;
+        self.run_text_turn(surface, input).await
+    }
 }
 
 /// Trait tùy chọn: tự quét danh sách model khả dụng theo từng profile.

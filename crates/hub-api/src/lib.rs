@@ -2,6 +2,7 @@
 
 pub mod admin_extra;
 pub mod codex_routes;
+pub mod dashboard_routes;
 pub mod ecosystem_routes;
 pub mod media;
 pub mod monitoring_routes;
@@ -40,6 +41,7 @@ pub use codex_routes::{
     ROUTE_ADMIN_CODEX_CONNECT, ROUTE_ADMIN_CODEX_DISCONNECT, ROUTE_ADMIN_CODEX_STATUS,
     ROUTE_ADMIN_CODEX_SUBAGENTS,
 };
+pub use dashboard_routes::{ROUTE_ADMIN_DASHBOARD_EVENTS, ROUTE_ADMIN_DASHBOARD_SNAPSHOT};
 pub use ecosystem_routes::{
     ROUTE_ADMIN_ASSISTANT_AUDIT, ROUTE_ADMIN_ASSISTANT_THREADS, ROUTE_ADMIN_CODEX_AUTO_COMPACT,
     ROUTE_ADMIN_DOCTOR, ROUTE_ADMIN_MCP, ROUTE_ADMIN_MCP_DELETE, ROUTE_ADMIN_MCP_IMPORT,
@@ -138,6 +140,8 @@ pub struct ApiAppState {
     pub control_token: String,
     /// Bộ đếm số HTTP turn đang xử lý song song (báo qua `/healthz`).
     pub http_turns: Arc<HttpTurnCounter>,
+    /// Thời điểm khởi chạy gateway (dùng tính `uptimeSec` trên Dashboard).
+    pub started_at: std::time::Instant,
 }
 
 async fn require_admin_bearer(
@@ -224,6 +228,14 @@ pub fn build_router(state: ApiAppState) -> Router {
         );
 
     let admin_routes = Router::new()
+        .route(
+            ROUTE_ADMIN_DASHBOARD_SNAPSHOT,
+            get(dashboard_routes::admin_dashboard_snapshot),
+        )
+        .route(
+            ROUTE_ADMIN_DASHBOARD_EVENTS,
+            get(dashboard_routes::admin_dashboard_events),
+        )
         .route(ROUTE_ADMIN_DRAIN, post(routes::admin_drain))
         .route(ROUTE_ADMIN_RESUME, post(routes::admin_resume))
         .route(ROUTE_ADMIN_SHUTDOWN, post(routes::admin_shutdown))
@@ -666,6 +678,7 @@ mod tests {
             shutdown_tx: Some(tx),
             control_token: "test-control-token-123456".to_string(),
             http_turns: Arc::new(HttpTurnCounter::default()),
+            started_at: std::time::Instant::now(),
         })
     }
 
@@ -1450,6 +1463,7 @@ mod tests {
             shutdown_tx: None,
             control_token: String::new(),
             http_turns: Arc::new(HttpTurnCounter::default()),
+            started_at: std::time::Instant::now(),
         };
 
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
@@ -1495,6 +1509,183 @@ mod tests {
             }
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
+
+        srv.abort();
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn dashboard_snapshot_requires_bearer_and_returns_all_sections() {
+        let tmp = std::env::temp_dir().join(format!("codex-hub-api-dash-{}", Uuid::new_v4()));
+        let app = setup_router(&tmp);
+
+        let unauth = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(ROUTE_ADMIN_DASHBOARD_SNAPSHOT)
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("resp");
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        let ok_resp = app
+            .oneshot(
+                Request::builder()
+                    .uri(ROUTE_ADMIN_DASHBOARD_SNAPSHOT)
+                    .header(header::AUTHORIZATION, "Bearer test-control-token-123456")
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("resp");
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+        let body: Value = serde_json::from_str(&read_body_string(ok_resp).await).expect("json");
+        for key in [
+            "generatedAtMs",
+            "gateway",
+            "alerts",
+            "liveTurns",
+            "profiles",
+            "resources",
+            "todayStats",
+            "recentEvents",
+            "assistant",
+        ] {
+            assert!(body.get(key).is_some(), "snapshot thiếu trường '{key}'");
+        }
+        assert!(
+            body["gateway"]["maxConcurrentTurnsPerProfile"]
+                .as_u64()
+                .unwrap_or(0)
+                >= 1
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn dashboard_alerts_builder_covers_all_conditions() {
+        use dashboard_routes::{
+            build_dashboard_alerts, DashboardAlertInput, DashboardProfileHealthDto,
+            HIGH_CACHE_THRESHOLD_BYTES,
+        };
+        let profiles = vec![DashboardProfileHealthDto {
+            provider: "gemini".into(),
+            id: "main".into(),
+            status: "signed_out".into(),
+            reset_at_ms: None,
+            active_tabs: 0,
+            last_used_at_ms: None,
+            session_refresh_due: false,
+        }];
+        let blocked = vec![(
+            "gemini".to_string(),
+            "b1".to_string(),
+            "unusual traffic".to_string(),
+        )];
+        let exhausted = vec![("chatgpt".to_string(), "q1".to_string())];
+        let alerts = build_dashboard_alerts(&DashboardAlertInput {
+            startup_error: Some("Port 17841 busy"),
+            chrome_missing: true,
+            codex_connected: false,
+            profiles: &profiles,
+            blocked_profiles: &blocked,
+            exhausted_profiles: &exhausted,
+            defunct_count: 2,
+            cache_bytes: HIGH_CACHE_THRESHOLD_BYTES + 1024,
+        });
+        let codes: Vec<&str> = alerts.iter().map(|a| a.code.as_str()).collect();
+        for expected in [
+            "port_conflict",
+            "chrome_missing",
+            "profile_blocked_captcha",
+            "profile_signed_out",
+            "profile_quota_exhausted",
+            "zombie_detected",
+            "high_cache",
+            "codex_disconnected",
+        ] {
+            assert!(
+                codes.contains(&expected),
+                "thiếu alert '{expected}' trong {codes:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn dashboard_events_sse_streams_initial_snapshot_and_closes_cleanly() {
+        let tmp = std::env::temp_dir().join(format!("codex-hub-api-dsse-{}", Uuid::new_v4()));
+        let profiles = ProfileStore::new(&tmp);
+        profiles
+            .create_profile(ProviderId::Gemini, "main", Some("Main"))
+            .expect("profile");
+        let limits = LimitStore::new(&tmp);
+        let failover =
+            ProfileFailoverCoordinator::new(profiles, limits.clone(), FailoverSettings::default());
+        let engine = Arc::new(WebTurnEngine::new(
+            Arc::new(FakeHost),
+            failover,
+            limits,
+            ModelCatalogStore::new(&tmp),
+            TelemetryStore::new(&tmp),
+            TurnEngineConfig::default(),
+        ));
+        let assistant = Arc::new(AssistantService::new(&tmp, engine.clone()));
+        let telegram = Arc::new(TelegramBridge::new(&tmp, assistant.clone()));
+        let state = ApiAppState {
+            hub_home: tmp.clone(),
+            engine,
+            assistant,
+            telegram,
+            chrome_host: None,
+            shutdown_tx: None,
+            control_token: "dash-sse-tok".to_string(),
+            http_turns: Arc::new(HttpTurnCounter::default()),
+            started_at: std::time::Instant::now(),
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let app = build_router(state);
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = reqwest::Client::new();
+        let mut resp = client
+            .get(format!("http://{addr}{ROUTE_ADMIN_DASHBOARD_EVENTS}"))
+            .header("authorization", "Bearer dash-sse-tok")
+            .send()
+            .await
+            .expect("sse");
+        assert_eq!(resp.status(), StatusCode::OK);
+        let ct = resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(
+            ct.contains("text/event-stream"),
+            "unexpected content-type: {ct}"
+        );
+
+        let chunk = tokio::time::timeout(std::time::Duration::from_secs(3), resp.chunk())
+            .await
+            .expect("first sse chunk timeout")
+            .expect("chunk ok")
+            .expect("some bytes");
+        let text = String::from_utf8_lossy(&chunk);
+        assert!(
+            text.contains("event: snapshot"),
+            "chunk missing event: snapshot => {text}"
+        );
+        assert!(
+            text.contains("\"gateway\""),
+            "chunk missing gateway => {text}"
+        );
+        drop(resp);
 
         srv.abort();
         let _ = fs::remove_dir_all(&tmp);

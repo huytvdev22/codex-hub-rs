@@ -36,8 +36,8 @@ use hub_core::{
 use hub_protocol::{count_tokens, CodexPayloadNormalizer};
 use hub_telegram::TelegramBridge;
 use hub_turn_engine::{
-    ModelCatalogStore, TelemetryStore, TurnEngineConfig, TurnExecutionRequest, TurnOutcome,
-    WebTurnEngine,
+    ModelCatalogStore, TelemetryStore, TurnClientType, TurnEngineConfig, TurnExecutionRequest,
+    TurnOutcome, WebTurnEngine,
 };
 use serde::Serialize;
 use std::net::TcpListener;
@@ -611,6 +611,7 @@ async fn run_serve(
             shutdown_tx: Some(shutdown_tx),
             control_token,
             http_turns: Arc::new(HttpTurnCounter::default()),
+            started_at: std::time::Instant::now(),
         },
         shutdown_rx,
     )
@@ -669,6 +670,7 @@ async fn run_gemini_check(
                         reasoning_effort: None,
                         retain_surface: false,
                         raw_passthrough: true,
+                        client_type: TurnClientType::Api,
                     },
                     None,
                 )

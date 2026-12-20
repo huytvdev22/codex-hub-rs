@@ -373,13 +373,16 @@ pub async fn admin_clear_storage_caches(
     };
     let skip_keys = HashSet::new();
     match clear_profile_caches(&state.hub_home, provider_filter, &skip_keys) {
-        Ok(res) => Json(StorageCleanupResultDto {
-            ok: true,
-            freed_bytes: res.freed_bytes,
-            removed_entries: res.removed_entries,
-            skipped_profiles: res.skipped_profiles,
-        })
-        .into_response(),
+        Ok(res) => {
+            crate::dashboard_routes::invalidate_dashboard_cache_bytes();
+            Json(StorageCleanupResultDto {
+                ok: true,
+                freed_bytes: res.freed_bytes,
+                removed_entries: res.removed_entries,
+                skipped_profiles: res.skipped_profiles,
+            })
+            .into_response()
+        }
         Err(err) => err_resp(&err),
     }
 }
@@ -392,13 +395,16 @@ pub async fn admin_clear_storage_caches(
 )]
 pub async fn admin_remove_orphan_storage(State(state): State<ApiAppState>) -> Response {
     match remove_orphan_storage(&state.hub_home) {
-        Ok(res) => Json(StorageCleanupResultDto {
-            ok: true,
-            freed_bytes: res.freed_bytes,
-            removed_entries: res.removed_entries,
-            skipped_profiles: res.skipped_profiles,
-        })
-        .into_response(),
+        Ok(res) => {
+            crate::dashboard_routes::invalidate_dashboard_cache_bytes();
+            Json(StorageCleanupResultDto {
+                ok: true,
+                freed_bytes: res.freed_bytes,
+                removed_entries: res.removed_entries,
+                skipped_profiles: res.skipped_profiles,
+            })
+            .into_response()
+        }
         Err(err) => err_resp(&err),
     }
 }

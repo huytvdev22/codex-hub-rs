@@ -159,6 +159,7 @@ pub fn run() {
         shutdown_tx: Some(shutdown_tx.clone()),
         control_token,
         http_turns: Arc::new(HttpTurnCounter::default()),
+        started_at: std::time::Instant::now(),
     };
 
     let quit_requested = Arc::new(AtomicBool::new(false));

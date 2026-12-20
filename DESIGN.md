@@ -109,6 +109,16 @@ Trích xuất chính xác từ bộ token gốc của `Codex Hub`:
 
 Khung cửa sổ sử dụng Sidebar cố định `--sidebar-width: 252px`, Titlebar `--height-titlebar: 46px`, vùng nội dung rộng tối đa `--content-width-wide: 1600px` cho các màn quản trị nhiều dữ liệu:
 
+### 3.0. Màn **Dashboard** (Trang mặc định — Realtime Control Overview)
+- Trả lời nhanh 3 câu hỏi trong 3 giây: **Có ổn không? Đang làm gì? Cần tôi bấm gì không?**
+- **Cực nhẹ CPU/RAM (`0%` overhead nền):** Không dùng thư viện biểu đồ nặng hay `<canvas>`. Chỉ dùng HTML/CSS thuần kết hợp luồng SSE `GET /admin/dashboard/events` (fallback poll 5s khi rớt kết nối). Luồng SSE **tự đóng ngay** khi rời tab Dashboard hoặc ẩn cửa sổ xuống System Tray (`visibilitychange` / `AbortController`); bộ lấy mẫu `sysinfo` chỉ chạy khi có client Dashboard mở (throttle `1.2s`, cache size TTL `30s`).
+- **Bố cục 5 khối:**
+  1. **Action Required:** chỉ hiện khi có cảnh báo (`port_conflict`, `chrome_missing`, `profile_blocked_captcha`, `profile_signed_out`, `profile_quota_exhausted`, `zombie_detected`, `high_cache`, `codex_disconnected`) kèm đúng **1 nút xử lý trực tiếp**.
+  2. **4 KPI Cards:** `Gateway & Codex`, `Live Turns` (`X chạy · Y chờ`), `RAM / CPU` (`Rust + Chrome`), và `Hôm nay (24h)` (tổng lượt, tỷ lệ OK %, `avg totalMs`, lỗi/blocked).
+  3. **Live Turns & Hàng đợi:** danh sách turn đang chạy & chờ slot Semaphore, thanh tiến độ 7 pha CSS thuần (`queued → acquiring → navigating → selecting_model → submitting → generating → extracting`), đồng hồ `elapsed` live (chỉ chạy interval khi có turn), nút `Hủy` / `Hủy tất cả`.
+  4. **2 cột song song:** **Sức khỏe Profiles** (trạng thái, số tab active, cooldown reset, nút nhanh `Show Browser` / `Refresh`) và **Tài nguyên & Tiến trình** (Rust Core, Chrome Managed, renderers/heavy/ext, `defunct`, dung lượng cache + nút `Dọn Cache`, tóm tắt Assistant/Telegram).
+  5. **Sự kiện gần nhất (8 dòng):** bấm vào 1 dòng nhảy thẳng sang `Monitoring → Diagnostics` và mở chi tiết `rp_...` tương ứng.
+
 ### 3.1. Màn **Setup** (Master–Detail + Multi-Profile Grid)
 - **Cột trái (Master):** Danh sách providers (`Gemini` đầu tiên ở MVP 1; các provider sau mở khóa ở Chặng 5) kèm trạng thái bật/tắt nhanh và số profile đang sẵn sàng.
 - **Cột phải (Detail):** Lưới thẻ Profile:

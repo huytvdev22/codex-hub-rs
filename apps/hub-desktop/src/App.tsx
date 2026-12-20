@@ -5,6 +5,7 @@ import {
   Bot,
   Globe,
   Layers,
+  LayoutDashboard,
   PanelLeftClose,
   PanelLeftOpen,
   Puzzle,
@@ -15,13 +16,14 @@ import { OnboardingModal } from "./components/OnboardingModal";
 import { getApiBaseUrl, getGatewayInfo, HealthzResponse, hubApi, UiState } from "./lib/api";
 import { I18nProvider, Lang, useI18n } from "./lib/i18n";
 import { AssistantPage } from "./pages/AssistantPage";
+import { AppRoute, DashboardPage } from "./pages/DashboardPage";
 import { EcosystemPage } from "./pages/EcosystemPage";
 import { ModelsPage } from "./pages/ModelsPage";
 import { MonitoringPage } from "./pages/MonitoringPage";
 import { SettingsPage } from "./pages/SettingsPage";
 import { SetupPage } from "./pages/SetupPage";
 
-type Route = "setup" | "models" | "monitoring" | "ecosystem" | "assistant" | "settings";
+type Route = AppRoute;
 
 const LS_KEY = "codex_hub_ui_state_v1";
 
@@ -52,7 +54,16 @@ function loadLocalUiState(): UiState {
 
 function AppShell() {
   const { lang, setLang, t } = useI18n();
-  const [route, setRoute] = useState<Route>("setup");
+  const [route, setRoute] = useState<Route>("dashboard");
+  const [monitoringDeepLink, setMonitoringDeepLink] = useState<{
+    tab: "usage" | "performance" | "diagnostics";
+    diagId?: string;
+  } | null>(null);
+  const consumeDeepLink = useCallback(() => setMonitoringDeepLink(null), []);
+  const openDiagnosticFromDashboard = useCallback((rpId: string) => {
+    setMonitoringDeepLink({ tab: "diagnostics", diagId: rpId });
+    setRoute("monitoring");
+  }, []);
   const [health, setHealth] = useState<HealthzResponse | null>(null);
   const [baseUrl, setBaseUrl] = useState("http://127.0.0.1:17841");
   const [startupError, setStartupError] = useState<string | null>(null);
@@ -137,7 +148,10 @@ function AppShell() {
       }
     };
     void tick();
-    const id = window.setInterval(() => void tick(), 4000);
+    const id = window.setInterval(() => {
+      if (document.hidden) return;
+      void tick();
+    }, 4000);
     return () => window.clearInterval(id);
   }, [setLang]);
 
@@ -169,17 +183,19 @@ function AppShell() {
   };
 
   const titleKey =
-    route === "setup"
-      ? "title.setup"
-      : route === "models"
-        ? "title.models"
-        : route === "monitoring"
-          ? "title.monitoring"
-          : route === "ecosystem"
-            ? "title.ecosystem"
-            : route === "assistant"
-              ? "title.assistant"
-              : "title.settings";
+    route === "dashboard"
+      ? "title.dashboard"
+      : route === "setup"
+        ? "title.setup"
+        : route === "models"
+          ? "title.models"
+          : route === "monitoring"
+            ? "title.monitoring"
+            : route === "ecosystem"
+              ? "title.ecosystem"
+              : route === "assistant"
+                ? "title.assistant"
+                : "title.settings";
 
   return (
     <div
@@ -200,6 +216,12 @@ function AppShell() {
         </div>
 
         <nav className="nav-list">
+          <button
+            className={`nav-item ${route === "dashboard" ? "active" : ""}`}
+            onClick={() => setRoute("dashboard")}
+          >
+            <LayoutDashboard size={16} /> {t("nav.dashboard")}
+          </button>
           <button
             className={`nav-item ${route === "setup" ? "active" : ""}`}
             onClick={() => setRoute("setup")}
@@ -320,11 +342,25 @@ function AppShell() {
         )}
 
         <div className="page-scroll">
+          {route === "dashboard" && (
+            <DashboardPage
+              notify={notify}
+              gatewayStartupError={startupError}
+              onNavigate={setRoute}
+              onOpenDiagnostic={openDiagnosticFromDashboard}
+            />
+          )}
           {route === "setup" && (
             <SetupPage notify={notify} gatewayStartupError={startupError} />
           )}
           {route === "models" && <ModelsPage notify={notify} />}
-          {route === "monitoring" && <MonitoringPage notify={notify} />}
+          {route === "monitoring" && (
+            <MonitoringPage
+              notify={notify}
+              deepLink={monitoringDeepLink}
+              onConsumeDeepLink={consumeDeepLink}
+            />
+          )}
           {route === "ecosystem" && <EcosystemPage notify={notify} />}
           {route === "assistant" && <AssistantPage notify={notify} />}
           {route === "settings" && (

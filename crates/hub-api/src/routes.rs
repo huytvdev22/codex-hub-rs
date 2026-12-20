@@ -11,6 +11,12 @@ use crate::codex_routes::{
     ROUTE_ADMIN_CODEX_CONNECT, ROUTE_ADMIN_CODEX_DISCONNECT, ROUTE_ADMIN_CODEX_STATUS,
     ROUTE_ADMIN_CODEX_SUBAGENTS,
 };
+use crate::dashboard_routes::{
+    self, DashboardAlertDto, DashboardAssistantDto, DashboardGatewayDto, DashboardLiveTurnDto,
+    DashboardProfileHealthDto, DashboardRecentEventDto, DashboardResourcesDto,
+    DashboardSnapshotDto, DashboardTodayStatsDto, ROUTE_ADMIN_DASHBOARD_EVENTS,
+    ROUTE_ADMIN_DASHBOARD_SNAPSHOT,
+};
 use crate::ecosystem_routes::{
     self, AssistantAuditDto, AssistantAuditResponse, AssistantThreadDto, AssistantThreadsResponse,
     AutoCompactRequest, DoctorReportDto, McpImportRequest, McpInspectResultDto, McpPolicyRequest,
@@ -72,7 +78,8 @@ use axum::Json;
 use hub_core::{HubError, ProviderId};
 use hub_protocol::CodexPayloadNormalizer;
 use hub_turn_engine::{
-    ResponseStateRecord, TurnExecutionRequest, TurnOutcome, TurnStatusEvent, V2ConversationRecord,
+    ResponseStateRecord, TurnClientType, TurnExecutionRequest, TurnOutcome, TurnStatusEvent,
+    V2ConversationRecord,
 };
 use serde_json::{json, Value};
 use std::convert::Infallible;
@@ -212,6 +219,8 @@ pub const REGISTERED_API_ROUTES: &[(&str, &str)] = &[
     ("put", ROUTE_ADMIN_UPDATER_SETTINGS),
     ("post", ROUTE_ADMIN_UPDATER_CHECK),
     ("post", ROUTE_ADMIN_UPDATER_IGNORE),
+    ("get", ROUTE_ADMIN_DASHBOARD_SNAPSHOT),
+    ("get", ROUTE_ADMIN_DASHBOARD_EVENTS),
 ];
 
 /// Khai báo security scheme `BearerAuth` chuẩn OpenAPI 3.0.3 cho nhóm `/admin/*`.
@@ -372,6 +381,8 @@ impl utoipa::Modify for BearerAuthAddon {
         polish_routes::admin_update_updater_settings,
         polish_routes::admin_check_updates,
         polish_routes::admin_ignore_update,
+        dashboard_routes::admin_dashboard_snapshot,
+        dashboard_routes::admin_dashboard_events,
     ),
     components(schemas(
         OpenAiErrorBody,
@@ -457,6 +468,15 @@ impl utoipa::Modify for BearerAuthAddon {
         UpdaterSettingsDto,
         UpdateCheckResultDto,
         IgnoreUpdateRequest,
+        DashboardGatewayDto,
+        DashboardAlertDto,
+        DashboardLiveTurnDto,
+        DashboardProfileHealthDto,
+        DashboardResourcesDto,
+        DashboardTodayStatsDto,
+        DashboardRecentEventDto,
+        DashboardAssistantDto,
+        DashboardSnapshotDto,
     ))
 )]
 pub struct ApiDoc;
@@ -561,8 +581,13 @@ pub async fn responses_unsupported_get() -> Response {
         (status = 502, body = OpenAiErrorEnvelope),
     )
 )]
-pub async fn create_response(State(state): State<ApiAppState>, Json(raw): Json<Value>) -> Response {
-    execute_responses_flow(state, raw, false, false).await
+pub async fn create_response(
+    State(state): State<ApiAppState>,
+    headers: axum::http::HeaderMap,
+    Json(raw): Json<Value>,
+) -> Response {
+    let client_type = infer_client_type(&headers, &raw);
+    execute_responses_flow(state, raw, false, false, client_type).await
 }
 
 #[utoipa::path(
@@ -576,9 +601,11 @@ pub async fn create_response(State(state): State<ApiAppState>, Json(raw): Json<V
 )]
 pub async fn compact_response(
     State(state): State<ApiAppState>,
+    headers: axum::http::HeaderMap,
     Json(raw): Json<Value>,
 ) -> Response {
-    execute_responses_flow(state, raw, true, false).await
+    let client_type = infer_client_type(&headers, &raw);
+    execute_responses_flow(state, raw, true, false, client_type).await
 }
 
 #[utoipa::path(
@@ -616,7 +643,7 @@ pub async fn create_v2_response(
             "thread_id": raw.get("conversation_id").and_then(Value::as_str)
         }
     });
-    execute_responses_flow(state, payload, false, true).await
+    execute_responses_flow(state, payload, false, true, TurnClientType::Api).await
 }
 
 #[utoipa::path(
@@ -907,11 +934,29 @@ pub async fn admin_limits_refresh(
     }
 }
 
-async fn execute_responses_flow(
+fn infer_client_type(headers: &axum::http::HeaderMap, raw: &Value) -> TurnClientType {
+    let ua = headers
+        .get(axum::http::header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if ua.contains("codex")
+        || raw.get("instructions").is_some()
+        || raw.get("tools").is_some()
+        || raw.get("previous_response_id").is_some()
+    {
+        TurnClientType::Codex
+    } else {
+        TurnClientType::Api
+    }
+}
+
+pub(crate) async fn execute_responses_flow(
     state: ApiAppState,
     raw: Value,
     compaction_mode: bool,
     raw_passthrough: bool,
+    client_type: TurnClientType,
 ) -> Response {
     let _http_guard = state.http_turns.enter();
     let previous_response_id = raw
@@ -954,6 +999,7 @@ async fn execute_responses_flow(
         reasoning_effort,
         retain_surface: true,
         raw_passthrough,
+        client_type,
     };
 
     if !is_stream {

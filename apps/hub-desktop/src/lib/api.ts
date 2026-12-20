@@ -76,7 +76,6 @@ export interface DiagnosticEntry {
   rawResponsePreview: string;
   rawResponseChars: number;
 }
-
 export interface HubSettings {
   host: string;
   port: number;
@@ -468,6 +467,12 @@ export const hubApi = {
       { method: "POST" },
     ),
   getUiState: () => request<UiState>("/admin/ui-state"),
+  getDashboardSnapshot: () => request<DashboardSnapshot>("/admin/dashboard/snapshot"),
+  cancelTurn: (turnId: string) =>
+    request<{ ok: boolean; message: string }>("/admin/cancel-turn", {
+      method: "POST",
+      body: JSON.stringify({ turnId }),
+    }),
   saveUiState: (state: UiState) =>
     request<UiState>("/admin/ui-state", { method: "PUT", body: JSON.stringify(state) }),
   getUpdaterSettings: () => request<UpdaterSettings>("/admin/updater/settings"),
@@ -714,4 +719,261 @@ export interface DiagnosticDetail {
   rawResponse: string | null;
   extractedPreview: string | null;
   rawResponseChars: number;
+}
+
+export interface DashboardGateway {
+  status: string;
+  port: number;
+  uptimeSec: number;
+  draining: boolean;
+  startupError: string | null;
+  codexConnected: boolean;
+  codexBaseUrl: string | null;
+  maxConcurrentTurnsPerProfile: number;
+}
+
+export interface DashboardAlert {
+  code:
+    | "port_conflict"
+    | "chrome_missing"
+    | "profile_blocked_captcha"
+    | "profile_signed_out"
+    | "profile_quota_exhausted"
+    | "zombie_detected"
+    | "high_cache"
+    | "codex_disconnected"
+    | string;
+  severity: "error" | "warning" | string;
+  message: string;
+  provider: string | null;
+  profileId: string | null;
+  action:
+    | "open_setup"
+    | "install_browser"
+    | "show_browser"
+    | "sign_in"
+    | "refresh_limits"
+    | "clear_cache"
+    | "connect_codex"
+    | string;
+}
+
+export interface DashboardLiveTurn {
+  turnId: string;
+  provider: string;
+  profileId: string;
+  modelSlug: string;
+  state:
+    | "queued"
+    | "acquiring"
+    | "navigating"
+    | "selecting_model"
+    | "submitting"
+    | "generating"
+    | "extracting"
+    | string;
+  queuePosition: number | null;
+  elapsedMs: number;
+  acquireMs: number | null;
+  modelSelectMs: number | null;
+  startedAtMs: number;
+  clientType: "codex" | "assistant" | "api" | string;
+}
+
+export interface DashboardProfileHealth {
+  provider: string;
+  id: string;
+  status: string;
+  resetAtMs: number | null;
+  activeTabs: number;
+  lastUsedAtMs: number | null;
+  sessionRefreshDue: boolean;
+}
+
+export interface DashboardResources {
+  rustRssMb: number;
+  rustCpuPct: number;
+  chromeRssMb: number;
+  chromeCpuPct: number;
+  chromeProcs: number;
+  renderers: number;
+  heavyRenderers: number;
+  extensionProcs: number;
+  defunctCount: number;
+  cacheBytes: number;
+}
+
+export interface DashboardTodayStats {
+  totalTurns: number;
+  okCount: number;
+  errorCount: number;
+  blockedCount: number;
+  successRatePct: number;
+  avgTotalTurnMs: number;
+  totalTokens: number;
+  chatRequests: number;
+  imageRequests: number;
+  ttsRequests: number;
+}
+
+export interface DashboardRecentEvent {
+  timestampMs: number;
+  rpId: string;
+  status: string;
+  category: string;
+  provider: string;
+  profileId: string;
+  modelSlug: string;
+  totalMs: number | null;
+  extractionSource: string | null;
+  hasEnvelope: boolean;
+}
+
+export interface DashboardAssistant {
+  enabled: boolean;
+  telegramRunning: boolean;
+  threadsCount: number;
+}
+
+export interface DashboardSnapshot {
+  generatedAtMs: number;
+  gateway: DashboardGateway;
+  alerts: DashboardAlert[];
+  liveTurns: DashboardLiveTurn[];
+  profiles: DashboardProfileHealth[];
+  resources: DashboardResources;
+  todayStats: DashboardTodayStats;
+  recentEvents: DashboardRecentEvent[];
+  assistant: DashboardAssistant;
+}
+
+export type DashboardStreamState = "connecting" | "live" | "polling" | "offline";
+
+function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const timer = window.setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      window.clearTimeout(timer);
+      resolve();
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+function parseSseFrames(buffer: string): { frames: Array<{ event: string; data: string }>; rest: string } {
+  const frames: Array<{ event: string; data: string }> = [];
+  let cursor = 0;
+  while (cursor < buffer.length) {
+    const lfSep = buffer.indexOf("\n\n", cursor);
+    const crlfSep = buffer.indexOf("\r\n\r\n", cursor);
+    let sepIdx = -1;
+    let sepLen = 0;
+    if (lfSep !== -1 && (crlfSep === -1 || lfSep < crlfSep)) {
+      sepIdx = lfSep;
+      sepLen = 2;
+    } else if (crlfSep !== -1) {
+      sepIdx = crlfSep;
+      sepLen = 4;
+    }
+    if (sepIdx === -1) break;
+    const rawFrame = buffer.slice(cursor, sepIdx);
+    cursor = sepIdx + sepLen;
+    let eventName = "message";
+    const dataLines: string[] = [];
+    for (const line of rawFrame.split(/\r?\n/)) {
+      if (!line || line.startsWith(":")) continue;
+      if (line.startsWith("event:")) {
+        eventName = line.slice(6).trim();
+      } else if (line.startsWith("data:")) {
+        dataLines.push(line.slice(5).trimStart());
+      }
+    }
+    if (dataLines.length > 0) {
+      frames.push({ event: eventName, data: dataLines.join("\n") });
+    }
+  }
+  return { frames, rest: buffer.slice(cursor) };
+}
+
+/**
+ * Kết nối SSE `GET /admin/dashboard/events` qua `fetch` (hỗ trợ header `Authorization: Bearer`).
+ * Tự động fallback sang poll nhẹ 5s + backoff thử nối lại khi stream rớt, và đóng sạch ngay khi `signal.aborted`.
+ */
+export function subscribeDashboardEvents(
+  handlers: {
+    onSnapshot: (snap: DashboardSnapshot) => void;
+    onState?: (state: DashboardStreamState) => void;
+  },
+  signal: AbortSignal,
+): void {
+  const run = async () => {
+    let backoffMs = 2000;
+    while (!signal.aborted) {
+      handlers.onState?.("connecting");
+      let reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+      const onAbort = () => {
+        void reader?.cancel().catch(() => undefined);
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+      try {
+        const { baseUrl, controlToken } = await ensureGatewayInfo();
+        if (signal.aborted) return;
+        const headers: Record<string, string> = { accept: "text/event-stream" };
+        if (controlToken) headers.authorization = `Bearer ${controlToken}`;
+        const resp = await fetch(`${baseUrl}/admin/dashboard/events`, {
+          method: "GET",
+          headers,
+          signal,
+        });
+        if (!resp.ok || !resp.body) {
+          throw new Error(`HTTP ${resp.status}`);
+        }
+        handlers.onState?.("live");
+        backoffMs = 2000;
+        reader = resp.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = "";
+        while (!signal.aborted) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const parsed = parseSseFrames(buffer);
+          buffer = parsed.rest;
+          for (const frame of parsed.frames) {
+            if (frame.event === "snapshot") {
+              try {
+                handlers.onSnapshot(JSON.parse(frame.data) as DashboardSnapshot);
+              } catch {
+                // Bỏ qua frame lỗi cú pháp.
+              }
+            }
+          }
+        }
+      } catch {
+        if (signal.aborted) return;
+        handlers.onState?.("polling");
+        try {
+          const snap = await hubApi.getDashboardSnapshot();
+          if (!signal.aborted) handlers.onSnapshot(snap);
+        } catch {
+          if (!signal.aborted) handlers.onState?.("offline");
+        }
+      } finally {
+        signal.removeEventListener("abort", onAbort);
+        try {
+          reader?.releaseLock();
+        } catch {
+          // Reader đã hủy.
+        }
+      }
+      if (signal.aborted) return;
+      await sleepAbortable(Math.max(backoffMs, 5000), signal);
+      backoffMs = Math.min(15000, backoffMs * 2);
+    }
+  };
+  void run();
 }

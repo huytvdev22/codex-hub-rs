@@ -36,6 +36,9 @@ pub fn normalize_diagnostic_category(
         Some("ok") | Some("response") => "response".to_string(),
         Some("protocol_error") | Some("protocol") => "protocol".to_string(),
         Some("canned_refusal") => "canned_refusal".to_string(),
+        Some("blocked") | Some("quota") | Some("auth") | Some("browser") => {
+            raw.unwrap_or("response").trim().to_ascii_lowercase()
+        }
         Some(other) if !other.is_empty() => other.to_string(),
         _ => infer_diagnostic_category(status, error_code),
     }
@@ -97,6 +100,44 @@ pub struct ResponseParseLogRecord {
     pub raw_response: Option<String>,
     #[serde(default)]
     pub extracted_preview: Option<String>,
+    #[serde(default)]
+    pub total_ms: Option<u64>,
+    #[serde(default)]
+    pub extraction_source: Option<String>,
+    #[serde(default)]
+    pub has_envelope: Option<bool>,
+}
+
+/// Thống kê tổng hợp 24h gần nhất hiển thị trên Dashboard.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct DashboardTodayStats {
+    pub total_turns: u64,
+    pub ok_count: u64,
+    pub error_count: u64,
+    pub blocked_count: u64,
+    pub success_rate_pct: f64,
+    pub avg_total_turn_ms: u64,
+    pub total_tokens: u64,
+    pub chat_requests: u64,
+    pub image_requests: u64,
+    pub tts_requests: u64,
+}
+
+/// Sự kiện gần nhất rút gọn từ `response-parse.jsonl` (dùng cho Dashboard).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DashboardRecentEvent {
+    pub timestamp_ms: u64,
+    pub rp_id: String,
+    pub status: String,
+    pub category: String,
+    pub provider: String,
+    pub profile_id: String,
+    pub model_slug: String,
+    pub total_ms: Option<u64>,
+    pub extraction_source: Option<String>,
+    pub has_envelope: bool,
 }
 
 /// Chi tiết bản ghi chẩn đoán kèm đường dẫn tệp trace (nếu có).
@@ -676,6 +717,127 @@ impl TelemetryStore {
         }
         Ok(dropped)
     }
+
+    /// Tổng hợp thống kê 24h gần nhất và `recent_limit` sự kiện mới nhất cho Dashboard.
+    pub fn dashboard_today_and_recent(
+        &self,
+        now_ms: u64,
+        recent_limit: usize,
+    ) -> (DashboardTodayStats, Vec<DashboardRecentEvent>) {
+        let mut trace_perf: BTreeMap<String, (u64, Option<String>)> = BTreeMap::new();
+        if let Ok(perf_raw) = fs::read_to_string(self.performance_log_path()) {
+            for line in perf_raw.lines().rev().take(200) {
+                if line.trim().is_empty() {
+                    continue;
+                }
+                if let Ok(tr) = serde_json::from_str::<TurnTraceRecord>(line) {
+                    trace_perf
+                        .entry(tr.trace_id)
+                        .or_insert((tr.breakdown.total_turn_ms, tr.extraction_source));
+                }
+            }
+        }
+
+        let cutoff_ms = now_ms.saturating_sub(86_400_000);
+        let mut ok_count = 0u64;
+        let mut error_count = 0u64;
+        let mut blocked_count = 0u64;
+        let mut latency_sum = 0u64;
+        let mut latency_cnt = 0u64;
+        let mut recent = Vec::with_capacity(recent_limit);
+
+        if let Ok(diag_raw) = fs::read_to_string(self.response_parse_log_path()) {
+            for line in diag_raw.lines().rev() {
+                if line.trim().is_empty() {
+                    continue;
+                }
+                let Ok(rec) = serde_json::from_str::<ResponseParseLogRecord>(line) else {
+                    continue;
+                };
+                let perf_fallback = rec.trace_id.as_deref().and_then(|tid| trace_perf.get(tid));
+                let total_ms = rec.total_ms.or_else(|| perf_fallback.map(|p| p.0));
+                let extraction_source = rec
+                    .extraction_source
+                    .clone()
+                    .or_else(|| perf_fallback.and_then(|p| p.1.clone()));
+                let category = normalize_diagnostic_category(
+                    rec.category.as_deref(),
+                    &rec.status,
+                    rec.error_code,
+                );
+                let status_lower = rec.status.trim().to_ascii_lowercase();
+                let is_blocked =
+                    status_lower == "blocked" || category == "blocked" || category == "quota";
+                let is_ok = status_lower == "ok";
+
+                if rec.timestamp_ms >= cutoff_ms {
+                    if is_ok {
+                        ok_count = ok_count.saturating_add(1);
+                    } else if is_blocked {
+                        blocked_count = blocked_count.saturating_add(1);
+                    } else {
+                        error_count = error_count.saturating_add(1);
+                    }
+                    if let Some(ms) = total_ms.filter(|&v| v > 0) {
+                        latency_sum = latency_sum.saturating_add(ms);
+                        latency_cnt = latency_cnt.saturating_add(1);
+                    }
+                }
+
+                if recent.len() < recent_limit {
+                    let has_envelope = rec.has_envelope.unwrap_or_else(|| {
+                        is_ok
+                            && rec
+                                .raw_response
+                                .as_deref()
+                                .or(Some(rec.raw_response_preview.as_str()))
+                                .is_some_and(|s| s.contains("<webResponse"))
+                    });
+                    recent.push(DashboardRecentEvent {
+                        timestamp_ms: rec.timestamp_ms,
+                        rp_id: rec.id,
+                        status: rec.status,
+                        category,
+                        provider: rec.provider.as_slug().to_string(),
+                        profile_id: rec.profile_id,
+                        model_slug: rec.model_slug,
+                        total_ms,
+                        extraction_source,
+                        has_envelope,
+                    });
+                }
+            }
+        }
+
+        let usage = self.get_usage_stats().unwrap_or_default();
+        let total_turns = ok_count
+            .saturating_add(error_count)
+            .saturating_add(blocked_count);
+        let success_rate_pct = if total_turns > 0 {
+            ((ok_count as f64 / total_turns as f64) * 1000.0).round() / 10.0
+        } else {
+            0.0
+        };
+        let avg_total_turn_ms = latency_sum.checked_div(latency_cnt).unwrap_or(0);
+
+        let stats = DashboardTodayStats {
+            total_turns,
+            ok_count,
+            error_count,
+            blocked_count,
+            success_rate_pct,
+            avg_total_turn_ms,
+            total_tokens: usage
+                .chat
+                .total_tokens
+                .saturating_add(usage.image.total_tokens)
+                .saturating_add(usage.tts.total_tokens),
+            chat_requests: usage.chat.requests,
+            image_requests: usage.image.requests,
+            tts_requests: usage.tts.requests,
+        };
+        (stats, recent)
+    }
 }
 
 fn global_sysinfo() -> &'static Mutex<System> {
@@ -897,6 +1059,9 @@ mod tests {
                 trace_id: Some("tr_1".into()),
                 raw_response: Some("<webResponse>Xin chào</webResponse>".into()),
                 extracted_preview: Some("Xin chào".into()),
+                total_ms: Some(500),
+                extraction_source: Some("dom-markdown".into()),
+                has_envelope: Some(true),
             })
             .expect("append diag");
         let detail = store.get_diagnostic_by_id("rp_demo_1").expect("detail");
@@ -904,6 +1069,106 @@ mod tests {
         assert_eq!(detail.entry.extracted_preview.as_deref(), Some("Xin chào"));
         store.clear_diagnostics().expect("clear diag");
         assert!(store.list_diagnostics(None, None, 10).is_empty());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn computes_dashboard_today_stats_and_recent_events() {
+        let tmp = std::env::temp_dir().join(format!("codex-hub-tel-dash-{}", Uuid::new_v4()));
+        let store = TelemetryStore::new(&tmp);
+        let now = unix_now_ms();
+
+        store
+            .record_chat_usage(ProviderId::Gemini, 50, 25)
+            .expect("chat");
+        store
+            .record_image_usage(ProviderId::Gemini, 1)
+            .expect("img");
+        store
+            .record_tts_usage(ProviderId::AiStudio, 100)
+            .expect("tts");
+
+        let mk =
+            |id: &str, ts: u64, status: &str, cat: &str, ms: Option<u64>, env: Option<bool>| {
+                ResponseParseLogRecord {
+                    id: id.into(),
+                    timestamp_ms: ts,
+                    provider: ProviderId::Gemini,
+                    profile_id: "main".into(),
+                    model_slug: "auto".into(),
+                    status: status.into(),
+                    error_code: None,
+                    raw_response_preview: "p".into(),
+                    raw_response_chars: 1,
+                    category: Some(cat.into()),
+                    trace_id: None,
+                    raw_response: None,
+                    extracted_preview: None,
+                    total_ms: ms,
+                    extraction_source: Some("clipboard-copy".into()),
+                    has_envelope: env,
+                }
+            };
+
+        store
+            .append_response_parse(&mk(
+                "rp_1",
+                now - 10_000,
+                "ok",
+                "response",
+                Some(400),
+                Some(true),
+            ))
+            .expect("rp1");
+        store
+            .append_response_parse(&mk(
+                "rp_2",
+                now - 5_000,
+                "error",
+                "protocol",
+                Some(800),
+                Some(false),
+            ))
+            .expect("rp2");
+        store
+            .append_response_parse(&mk(
+                "rp_3",
+                now - 2_000,
+                "blocked",
+                "blocked",
+                None,
+                Some(false),
+            ))
+            .expect("rp3");
+        // Bản ghi quá 24h không tính vào todayStats nhưng vẫn hiện trong recentEvents.
+        store
+            .append_response_parse(&mk(
+                "rp_old",
+                now.saturating_sub(90_000_000),
+                "ok",
+                "response",
+                Some(9999),
+                Some(true),
+            ))
+            .expect("old");
+
+        let (stats, recent) = store.dashboard_today_and_recent(now, 8);
+        assert_eq!(stats.total_turns, 3);
+        assert_eq!(stats.ok_count, 1);
+        assert_eq!(stats.error_count, 1);
+        assert_eq!(stats.blocked_count, 1);
+        assert_eq!(stats.success_rate_pct, 33.3);
+        assert_eq!(stats.avg_total_turn_ms, 600);
+        assert_eq!(stats.total_tokens, 75);
+        assert_eq!(stats.chat_requests, 1);
+        assert_eq!(stats.image_requests, 1);
+        assert_eq!(stats.tts_requests, 1);
+        assert_eq!(recent.len(), 4);
+        assert_eq!(recent[0].rp_id, "rp_old");
+        assert!(recent[0].has_envelope);
+        assert_eq!(recent[1].rp_id, "rp_3");
+        assert!(!recent[1].has_envelope);
 
         let _ = fs::remove_dir_all(&tmp);
     }

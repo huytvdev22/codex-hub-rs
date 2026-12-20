@@ -105,6 +105,15 @@ struct HostState {
     pool: FreshSurfacePool,
 }
 
+/// Thông tin runtime gọn nhẹ của một profile trình duyệt đang sống (dùng cho Dashboard).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProfileRuntimeInfo {
+    pub active_tabs: usize,
+    pub in_use_tabs: usize,
+    pub pid: Option<u32>,
+    pub mode: BrowserWindowMode,
+}
+
 /// Quản lý trình duyệt nhân Chromium bên ngoài qua Rust CDP WebSocket.
 pub struct ManagedChromeHost {
     config: ManagedChromeHostConfig,
@@ -152,6 +161,42 @@ impl ManagedChromeHost {
     pub async fn active_process_pids(&self) -> Vec<u32> {
         let guard = self.state.lock().await;
         guard.processes.values().filter_map(|p| p.pid).collect()
+    }
+
+    /// Trả về toàn bộ PID do host quản lý (bao gồm cả cửa sổ `Headed` đang chờ đăng nhập).
+    pub async fn all_managed_pids(&self) -> Vec<u32> {
+        let mut pids: Vec<u32> = {
+            let guard = self.state.lock().await;
+            guard.processes.values().filter_map(|p| p.pid).collect()
+        };
+        let logins = self.login_processes.lock().await;
+        for child in logins.values() {
+            if let Some(pid) = child.id() {
+                if !pids.contains(&pid) {
+                    pids.push(pid);
+                }
+            }
+        }
+        pids
+    }
+
+    /// Ảnh chụp nhanh số tab / PID / mode của các profile đang chạy nền.
+    pub async fn profile_runtime_stats(&self) -> HashMap<(ProviderId, String), ProfileRuntimeInfo> {
+        let guard = self.state.lock().await;
+        let mut out = HashMap::with_capacity(guard.processes.len());
+        for (key, proc) in &guard.processes {
+            let in_use_tabs = proc.targets.values().filter(|t| t.in_use).count();
+            out.insert(
+                (key.provider, key.profile_id.clone()),
+                ProfileRuntimeInfo {
+                    active_tabs: proc.targets.len(),
+                    in_use_tabs,
+                    pid: proc.pid,
+                    mode: proc.mode,
+                },
+            );
+        }
+        out
     }
 
     /// Dò binary trình duyệt thực thi (ưu tiên `browser_override`, rồi `select_best_browser`).

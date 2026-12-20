@@ -30,7 +30,7 @@ pub use failover_stores::{
     ProfileFailoverSettingsStore, ProfileQuotaCycleStore, QuotaCycleRecord, ThreadProfileBinding,
     ThreadProfileBindingStore,
 };
-pub use host::{ManagedChromeHost, ManagedChromeHostConfig};
+pub use host::{ManagedChromeHost, ManagedChromeHostConfig, ProfileRuntimeInfo};
 pub use limits::{
     classify_limit_status, is_unusual_traffic_summary, normalize_model_slug, LimitStatus,
     LimitStore, ProfileLimitRecord, DEFAULT_QUOTA_COOLDOWN_MS,
@@ -45,6 +45,6 @@ pub use profile::{
 };
 pub use ram_guard::{MemoryProbe, RamGuard, RamGuardSnapshot, SystemMemoryProbe};
 pub use storage::{
-    clear_profile_caches, inspect_storage, remove_orphan_storage, OrphanStorageItem,
-    ProfileStorageItem, StorageCleanupResult, StorageReport,
+    clear_profile_caches, inspect_storage, measure_total_cache_bytes, remove_orphan_storage,
+    OrphanStorageItem, ProfileStorageItem, StorageCleanupResult, StorageReport,
 };

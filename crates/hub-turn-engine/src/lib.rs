@@ -10,15 +10,16 @@ pub mod telemetry;
 pub use catalog::{default_gemini_auto_entry, ModelCatalogEntry, ModelCatalogStore};
 pub use conversation::{ConversationRegistry, ConversationTrackState, RecordConversationTurn};
 pub use engine::{
-    TokenUsageEstimate, TurnEngineConfig, TurnExecutionRequest, TurnOutcome, TurnStatusEvent,
-    WebTurnEngine,
+    LiveTurnEvent, LiveTurnPhase, LiveTurnSnapshot, TokenUsageEstimate, TurnClientType,
+    TurnEngineConfig, TurnExecutionRequest, TurnOutcome, TurnStatusEvent, WebTurnEngine,
 };
 pub use state_stores::{
     ResponseStateRecord, ResponsesStateStore, ThreadProviderBinding, ThreadProviderBindingStore,
     V2ConversationRecord, V2ConversationStore,
 };
 pub use telemetry::{
-    sample_system_resources, DiagnosticDetailRecord, DiagnosticsRetentionSettings,
-    PerformanceMetricsBreakdown, PerformanceSessionRecord, ResourceSample, ResponseParseLogRecord,
-    TelemetryStore, TurnTraceRecord, UsageBucketStats, UsageFooterSettings, UsageStatsSnapshot,
+    sample_system_resources, DashboardRecentEvent, DashboardTodayStats, DiagnosticDetailRecord,
+    DiagnosticsRetentionSettings, PerformanceMetricsBreakdown, PerformanceSessionRecord,
+    ResourceSample, ResponseParseLogRecord, TelemetryStore, TurnTraceRecord, UsageBucketStats,
+    UsageFooterSettings, UsageStatsSnapshot,
 };

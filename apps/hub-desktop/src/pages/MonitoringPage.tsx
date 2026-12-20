@@ -15,7 +15,15 @@ import { useI18n } from "../lib/i18n";
 
 type Tab = "usage" | "performance" | "diagnostics";
 
-export function MonitoringPage({ notify }: { notify: (msg: string) => void }) {
+export function MonitoringPage({
+  notify,
+  deepLink,
+  onConsumeDeepLink,
+}: {
+  notify: (msg: string) => void;
+  deepLink?: { tab: Tab; diagId?: string } | null;
+  onConsumeDeepLink?: () => void;
+}) {
   const { t } = useI18n();
   const [tab, setTab] = useState<Tab>("performance");
   const [limits, setLimits] = useState<LimitItem[]>([]);
@@ -60,6 +68,15 @@ export function MonitoringPage({ notify }: { notify: (msg: string) => void }) {
   useEffect(() => {
     void load();
   }, []);
+
+  useEffect(() => {
+    if (!deepLink) return;
+    setTab(deepLink.tab);
+    if (deepLink.diagId) {
+      void openDiagDetail(deepLink.diagId);
+    }
+    onConsumeDeepLink?.();
+  }, [deepLink, onConsumeDeepLink]);
 
   const avg = (fn: (x: PerformanceEntry) => number) => {
     if (perf.length === 0) return 0;

@@ -12,7 +12,9 @@ use hub_core::{
     ProviderId, DEFAULT_MODEL_ID,
 };
 use hub_protocol::CodexPayloadNormalizer;
-use hub_turn_engine::{ModelCatalogEntry, TurnExecutionRequest, TurnOutcome, WebTurnEngine};
+use hub_turn_engine::{
+    ModelCatalogEntry, TurnClientType, TurnExecutionRequest, TurnOutcome, WebTurnEngine,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::fs::{self, OpenOptions};
@@ -322,6 +324,7 @@ impl AssistantService {
                     reasoning_effort: None,
                     retain_surface: true,
                     raw_passthrough: false,
+                    client_type: TurnClientType::Assistant,
                 },
                 None,
             )

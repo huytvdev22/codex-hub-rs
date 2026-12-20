@@ -212,7 +212,14 @@ pub async fn assistant_create_response(
     Json(raw): Json<Value>,
 ) -> Response {
     let prepared = state.assistant.prepare_payload(raw);
-    routes::create_response(State(state), Json(prepared)).await
+    routes::execute_responses_flow(
+        state,
+        prepared,
+        false,
+        false,
+        hub_turn_engine::TurnClientType::Assistant,
+    )
+    .await
 }
 
 #[utoipa::path(
@@ -226,7 +233,14 @@ pub async fn assistant_compact_response(
     Json(raw): Json<Value>,
 ) -> Response {
     let prepared = state.assistant.prepare_payload(raw);
-    routes::compact_response(State(state), Json(prepared)).await
+    routes::execute_responses_flow(
+        state,
+        prepared,
+        true,
+        false,
+        hub_turn_engine::TurnClientType::Assistant,
+    )
+    .await
 }
 
 #[utoipa::path(

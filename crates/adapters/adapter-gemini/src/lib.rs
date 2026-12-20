@@ -19,8 +19,9 @@ use hub_cdp::{
 };
 use hub_core::{
     AcquiredSurfaceDescriptor, DiscoveredModel, HubError, ImageGenerationProvider, ImageTurnInput,
-    ImageTurnOutput, ModelDiscoveryProvider, ProfileUsageSnapshot, ProviderId, TurnTimingBreakdown,
-    UsageLimitProvider, WebTextTurnInput, WebTextTurnOutput, WebTextTurnProvider,
+    ImageTurnOutput, ModelDiscoveryProvider, ProfileUsageSnapshot, ProviderId, TurnExecutionPhase,
+    TurnPhaseSink, TurnTimingBreakdown, UsageLimitProvider, WebTextTurnInput, WebTextTurnOutput,
+    WebTextTurnProvider,
 };
 use model_discovery::discover_models_on_session;
 use observer::{capture_response_baseline, observe_gemini_response};
@@ -179,11 +180,27 @@ impl WebTextTurnProvider for GeminiAdapter {
         surface: &AcquiredSurfaceDescriptor,
         input: WebTextTurnInput,
     ) -> Result<WebTextTurnOutput, HubError> {
+        self.run_text_turn_with_sink(surface, input, None).await
+    }
+
+    async fn run_text_turn_with_sink(
+        &self,
+        surface: &AcquiredSurfaceDescriptor,
+        input: WebTextTurnInput,
+        phase_sink: Option<Arc<dyn TurnPhaseSink>>,
+    ) -> Result<WebTextTurnOutput, HubError> {
         let turn_start = Instant::now();
         let (session, cdp_connect_ms) = self.get_or_connect_session(surface).await?;
 
         let result = self
-            .run_text_turn_inner(&session, turn_start, cdp_connect_ms, surface, input)
+            .run_text_turn_inner(
+                &session,
+                turn_start,
+                cdp_connect_ms,
+                surface,
+                input,
+                phase_sink.as_deref(),
+            )
             .await;
         if let Err(err) = &result {
             if matches!(
@@ -207,7 +224,11 @@ impl GeminiAdapter {
         cdp_connect_ms: u64,
         surface: &AcquiredSurfaceDescriptor,
         input: WebTextTurnInput,
+        phase_sink: Option<&dyn TurnPhaseSink>,
     ) -> Result<WebTextTurnOutput, HubError> {
+        if let Some(sink) = phase_sink {
+            sink.on_phase(TurnExecutionPhase::Navigating);
+        }
         let target_url = match input.existing_conversation_id.as_deref() {
             Some(cid) => build_gemini_conversation_url(&self.base_origin(), cid)
                 .unwrap_or_else(|| self.home_url()),
@@ -250,6 +271,9 @@ impl GeminiAdapter {
             let _ = GeminiCapabilityPicker::ensure_temporary_chat(session, &driver).await;
         }
 
+        if let Some(sink) = phase_sink {
+            sink.on_phase(TurnExecutionPhase::SelectingModel);
+        }
         let target_cap = GeminiCapabilityTarget {
             model_slug: input.model_slug.clone(),
             reasoning_effort: GeminiThinkingEffort::parse(input.reasoning_effort.as_deref()),
@@ -263,6 +287,10 @@ impl GeminiAdapter {
         )
         .await?;
         let model_select_ms = model_select_start.elapsed().as_millis() as u64;
+        if let Some(sink) = phase_sink {
+            sink.on_model_selected(model_select_ms);
+            sink.on_phase(TurnExecutionPhase::Submitting);
+        }
 
         // Đính kèm tệp in-memory nếu có (`conversation-history.txt`...).
         let mut prompt_to_send = input.prompt.clone();
@@ -304,6 +332,9 @@ impl GeminiAdapter {
         submit_prompt(session, &driver).await?;
         let time_to_submit_ms = turn_start.elapsed().as_millis() as u64;
 
+        if let Some(sink) = phase_sink {
+            sink.on_phase(TurnExecutionPhase::Generating);
+        }
         let observed = observe_gemini_response(
             session,
             &baseline,
@@ -313,6 +344,10 @@ impl GeminiAdapter {
             &surface.profile_id,
         )
         .await?;
+
+        if let Some(sink) = phase_sink {
+            sink.on_phase(TurnExecutionPhase::Extracting);
+        }
 
         let conversation_id = input
             .existing_conversation_id

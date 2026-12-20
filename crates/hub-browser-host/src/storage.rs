@@ -280,6 +280,35 @@ fn collect_cache_dirs(user_data: &Path) -> Vec<PathBuf> {
     dirs
 }
 
+/// Đo nhanh tổng dung lượng cache Chromium (byte) trên tất cả profile hợp lệ mà không quét `logs/` hay `browser/`.
+pub fn measure_total_cache_bytes(hub_home: &Path) -> u64 {
+    let profiles_root = hub_home.join("profiles");
+    if !profiles_root.is_dir() {
+        return 0;
+    }
+    let mut total = 0u64;
+    let Ok(providers) = fs::read_dir(&profiles_root) else {
+        return 0;
+    };
+    for provider_entry in providers.flatten() {
+        let p_path = provider_entry.path();
+        if !p_path.is_dir() {
+            continue;
+        }
+        let Ok(prof_entries) = fs::read_dir(&p_path) else {
+            continue;
+        };
+        for prof_entry in prof_entries.flatten() {
+            let prof_path = prof_entry.path();
+            if !prof_path.is_dir() || !prof_path.join("meta.json").is_file() {
+                continue;
+            }
+            total = total.saturating_add(measure_profile_cache_bytes(&prof_path.join("user-data")));
+        }
+    }
+    total
+}
+
 fn measure_profile_cache_bytes(user_data: &Path) -> u64 {
     collect_cache_dirs(user_data)
         .into_iter()
