@@ -156,10 +156,7 @@ export function SetupPage({
         <div className="banner-warn">
           <div className="row">
             <AlertTriangle size={16} />
-            <span>
-              Chưa tìm thấy Chrome / Edge / Brave / Chromium trên máy. Tải Chrome for Testing portable
-              vào `~/.codex-hub/browser/`.
-            </span>
+            <span>{t("setup.noBrowserBanner")}</span>
           </div>
           <button
             className="btn primary"
@@ -168,11 +165,12 @@ export function SetupPage({
               void runAction(
                 "install-browser",
                 () => hubApi.installBrowser(),
-                "Đã cài đặt Chrome for Testing thành công!",
+                t("setup.installCftOk"),
               )
             }
           >
-            <Download size={14} /> {busy === "install-browser" ? "Đang tải..." : "Tải Chrome for Testing"}
+            <Download size={14} />{" "}
+            {busy === "install-browser" ? t("setup.installing") : t("setup.installCft")}
           </button>
         </div>
       )}
@@ -180,7 +178,7 @@ export function SetupPage({
       <div className="split-setup">
         <div className="card" style={{ display: "flex", flexDirection: "column", gap: 6 }}>
           <div style={{ fontSize: 11, color: "var(--color-text-tertiary)", padding: "0 8px 6px" }}>
-            PROVIDERS
+            {t("setup.providers")}
           </div>
           {PROVIDERS.map((prov) => {
             const count = profiles.filter((p) => p.provider === prov.id && !p.disabled).length;
@@ -193,7 +191,7 @@ export function SetupPage({
               >
                 <span>{prov.name}</span>
                 <span className={`badge ${prov.available ? (count > 0 ? "ready" : "neutral") : "neutral"}`}>
-                  {prov.available ? `${count} ready` : "Chặng 5"}
+                  {`${count} ${t("setup.readyCount")}`}
                 </span>
               </button>
             );
@@ -204,27 +202,26 @@ export function SetupPage({
           <form className="card row" onSubmit={(e) => void handleAdd(e)}>
             <input
               className="input"
-              placeholder="profile_id (vd: work)"
+              placeholder={t("setup.profileIdPlaceholder")}
               value={newId}
               onChange={(e) => setNewId(e.target.value)}
               style={{ width: 170 }}
             />
             <input
               className="input"
-              placeholder="Tên hiển thị (tùy chọn)"
+              placeholder={t("setup.displayNamePlaceholder")}
               value={newName}
               onChange={(e) => setNewName(e.target.value)}
               style={{ flex: 1, minWidth: 160 }}
             />
             <button className="btn primary" type="submit" disabled={!newId.trim() || busy === "create"}>
-              <Plus size={14} /> Thêm profile
+              <Plus size={14} /> {t("setup.addProfile")}
             </button>
           </form>
 
           {visibleProfiles.length === 0 ? (
             <div className="card" style={{ color: "var(--color-text-secondary)" }}>
-              Chưa có profile nào cho {selectedProvider}. Hãy tạo profile ở trên rồi bấm{" "}
-              <strong>Sign in</strong>.
+              {t("setup.emptyProfiles")} ({selectedProvider})
             </div>
           ) : (
             <div className="profiles-grid">
@@ -281,9 +278,7 @@ export function SetupPage({
                           padding: "8px 10px",
                         }}
                       >
-                        Đang mở Chrome đăng nhập — đăng nhập xong hãy bấm{" "}
-                        <strong>Hoàn tất &amp; Đóng Chrome</strong> bên dưới (hoặc đóng Chrome bằng
-                        Cmd+Q).
+                        {t("setup.loginBanner")}
                       </div>
                     )}
 
@@ -307,7 +302,7 @@ export function SetupPage({
                             )
                           }
                         >
-                          <CheckCircle2 size={13} /> Hoàn tất &amp; Đóng Chrome
+                          <CheckCircle2 size={13} /> {t("setup.finishCloseChrome")}
                         </button>
                       ) : (
                         <button
@@ -321,7 +316,7 @@ export function SetupPage({
                             )
                           }
                         >
-                          <LogIn size={13} /> Sign in
+                          <LogIn size={13} /> {t("setup.signIn")}
                         </button>
                       )}
 
@@ -341,7 +336,7 @@ export function SetupPage({
                         }}
                       >
                         {isHeaded ? <EyeOff size={13} /> : <Eye size={13} />}
-                        {isHeaded ? "Hide Browser" : "Show Browser"}
+                        {isHeaded ? t("setup.hideBrowser") : t("setup.showBrowser")}
                       </button>
 
                       <button
@@ -355,7 +350,7 @@ export function SetupPage({
                           )
                         }
                       >
-                        <RefreshCw size={13} /> Fetch Models
+                        <RefreshCw size={13} /> {t("setup.fetchModels")}
                       </button>
 
                       <button
@@ -373,7 +368,7 @@ export function SetupPage({
                         }
                       >
                         {p.disabled ? <Play size={13} /> : <Pause size={13} />}
-                        {p.disabled ? "Resume" : "Pause"}
+                        {p.disabled ? t("setup.resume") : t("setup.pause")}
                       </button>
 
                       {confirmDelete === key ? (
@@ -389,11 +384,11 @@ export function SetupPage({
                             );
                           }}
                         >
-                          <Trash2 size={13} /> Xác nhận xóa
+                          <Trash2 size={13} /> {t("setup.confirmDelete")}
                         </button>
                       ) : (
                         <button className="btn" onClick={() => setConfirmDelete(key)}>
-                          <Trash2 size={13} /> Delete
+                          <Trash2 size={13} /> {t("setup.delete")}
                         </button>
                       )}
                     </div>
@@ -408,20 +403,19 @@ export function SetupPage({
       <div className="card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
         <div className="between">
           <div>
-            <div style={{ fontWeight: 600 }}>Codex CLI Integration (`~/.codex/config.toml`)</div>
+            <div style={{ fontWeight: 600 }}>{t("setup.codexTitle")}</div>
             <div style={{ fontSize: 12, color: "var(--color-text-tertiary)" }}>
-              Tự động gắn route <code>openai_base_url</code> kèm rollback journal khôi phục nguyên
-              trạng khi ngắt kết nối.
+              {t("setup.codexDesc")}
             </div>
           </div>
           <span className={`badge ${codexStatus?.connected ? "ready" : "paused"}`}>
-            {codexStatus?.connected ? "Connected" : "Disconnected"}
+            {codexStatus?.connected ? t("setup.codexConnected") : t("setup.codexDisconnected")}
           </span>
         </div>
 
         {codexStatus && (
           <div className="mono" style={{ fontSize: 12, color: "var(--color-text-secondary)" }}>
-            {codexStatus.configPath} → {codexStatus.currentBaseUrl ?? "(mặc định OpenAI)"}
+            {codexStatus.configPath} → {codexStatus.currentBaseUrl ?? t("setup.codexDefault")}
           </div>
         )}
         {codexStatus?.warning && (
@@ -446,7 +440,7 @@ export function SetupPage({
               checked={replaceRoute}
               onChange={(e) => setReplaceRoute(e.target.checked)}
             />
-            Thay thế `openai_base_url` cũ nếu có
+            {t("setup.codexReplaceRoute")}
           </label>
           {codexStatus?.connected ? (
             <button
@@ -456,11 +450,11 @@ export function SetupPage({
                 void runAction(
                   "codex-disc",
                   () => hubApi.disconnectCodex(),
-                  "Đã gỡ route khỏi ~/.codex/config.toml và khôi phục cấu hình cũ.",
+                  t("setup.codexDisconnectOk"),
                 )
               }
             >
-              Disconnect Codex CLI
+              {t("setup.codexDisconnect")}
             </button>
           ) : (
             <button
@@ -470,11 +464,11 @@ export function SetupPage({
                 void runAction(
                   "codex-conn",
                   () => hubApi.connectCodex(replaceRoute, subagentMode),
-                  "Đã kết nối Codex CLI vào Codex Hub Gateway!",
+                  t("setup.codexConnectOk"),
                 )
               }
             >
-              Install into Codex CLI
+              {t("setup.codexConnect")}
             </button>
           )}
         </div>
@@ -484,10 +478,9 @@ export function SetupPage({
         <div className="card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
           <div className="between">
             <div>
-              <div style={{ fontWeight: 600 }}>Auto-Switch &amp; Load Balance (Persistent)</div>
+              <div style={{ fontWeight: 600 }}>{t("setup.failoverTitle")}</div>
               <div style={{ fontSize: 12, color: "var(--color-text-tertiary)" }}>
-                Lưu bền vững tại `~/.codex-hub/failover-settings.json`. Để trống danh sách provider
-                nghĩa là áp dụng cho mọi nhà cung cấp.
+                {t("setup.failoverDesc")}
               </div>
             </div>
             <button
@@ -497,11 +490,11 @@ export function SetupPage({
                 void runAction(
                   "failover",
                   () => hubApi.saveFailover(failover),
-                  "Đã lưu cấu hình Auto-Switch & Load Balance.",
+                  t("setup.failoverSaved"),
                 )
               }
             >
-              Lưu cấu hình
+              {t("common.save")}
             </button>
           </div>
           <div className="row" style={{ flexWrap: "wrap", gap: 16, fontSize: 13 }}>
@@ -513,7 +506,7 @@ export function SetupPage({
                   setFailover({ ...failover, autoSwitchOnQuota: e.target.checked })
                 }
               />
-              Auto-Switch khi hết quota
+              {t("setup.failoverQuota")}
             </label>
             <label className="row" style={{ gap: 6 }}>
               <input
@@ -521,7 +514,7 @@ export function SetupPage({
                 checked={failover.autoSwitchOnAuth}
                 onChange={(e) => setFailover({ ...failover, autoSwitchOnAuth: e.target.checked })}
               />
-              Auto-Switch khi mất đăng nhập
+              {t("setup.failoverAuth")}
             </label>
             <label className="row" style={{ gap: 6 }}>
               <input
@@ -529,12 +522,12 @@ export function SetupPage({
                 checked={failover.loadBalance}
                 onChange={(e) => setFailover({ ...failover, loadBalance: e.target.checked })}
               />
-              Load Balance giữa các profile
+              {t("setup.failoverLb")}
             </label>
           </div>
           <div style={{ display: "flex", flexDirection: "column", gap: 6, fontSize: 12 }}>
             <div style={{ color: "var(--color-text-secondary)" }}>
-              Provider áp dụng Auto-Switch:
+              {t("setup.failoverAsProviders")}
             </div>
             <div className="row" style={{ flexWrap: "wrap", gap: 8 }}>
               {PROVIDERS.map((p) => {
@@ -560,7 +553,7 @@ export function SetupPage({
               })}
             </div>
             <div style={{ color: "var(--color-text-secondary)", marginTop: 4 }}>
-              Provider áp dụng Load Balance:
+              {t("setup.failoverLbProviders")}
             </div>
             <div className="row" style={{ flexWrap: "wrap", gap: 8 }}>
               {PROVIDERS.map((p) => {
@@ -593,29 +586,30 @@ export function SetupPage({
         <div className="card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
           <div className="between">
             <div>
-              <div style={{ fontWeight: 600 }}>Storage &amp; Cache Cleanup</div>
+              <div style={{ fontWeight: 600 }}>{t("setup.storageTitle")}</div>
               <div style={{ fontSize: 12, color: "var(--color-text-tertiary)" }}>
-                Dọn thư mục cache Chromium để giải phóng ổ đĩa nhưng tuyệt đối giữ nguyên cookie &amp;
-                phiên đăng nhập.
+                {t("setup.storageDesc")}
               </div>
             </div>
-            <span className="badge neutral">Tổng: {formatBytes(storage.totalBytes)}</span>
+            <span className="badge neutral">
+              {t("setup.storageTotal")}: {formatBytes(storage.totalBytes)}
+            </span>
           </div>
           <div className="stats-grid">
             <div className="stat-card">
-              <div className="stat-label">Profiles</div>
+              <div className="stat-label">{t("setup.storageProfiles")}</div>
               <div className="stat-value">{formatBytes(storage.profilesBytes)}</div>
             </div>
             <div className="stat-card">
-              <div className="stat-label">Cache có thể dọn</div>
+              <div className="stat-label">{t("setup.storageCache")}</div>
               <div className="stat-value">{formatBytes(storage.cacheBytes)}</div>
             </div>
             <div className="stat-card">
-              <div className="stat-label">Logs</div>
+              <div className="stat-label">{t("setup.storageLogs")}</div>
               <div className="stat-value">{formatBytes(storage.logsBytes)}</div>
             </div>
             <div className="stat-card">
-              <div className="stat-label">Thư mục mồ côi</div>
+              <div className="stat-label">{t("setup.storageOrphans")}</div>
               <div className="stat-value">{storage.orphans.length}</div>
             </div>
           </div>
@@ -638,7 +632,7 @@ export function SetupPage({
                 }
               }}
             >
-              Dọn Cache (Giữ Cookie)
+              {t("setup.clearCache")}
             </button>
             <button
               className="btn danger"
@@ -658,7 +652,7 @@ export function SetupPage({
                 }
               }}
             >
-              <Trash2 size={13} /> Xóa Thư Mục Mồ Côi ({storage.orphans.length})
+              <Trash2 size={13} /> {t("setup.removeOrphans")} ({storage.orphans.length})
             </button>
           </div>
         </div>
@@ -666,16 +660,16 @@ export function SetupPage({
 
       <div className="card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
         <div>
-          <div style={{ fontWeight: 600 }}>Backup &amp; Restore `.codexprofiles` (AES-256-GCM)</div>
+          <div style={{ fontWeight: 600 }}>{t("setup.backupTitle")}</div>
           <div style={{ fontSize: 12, color: "var(--color-text-tertiary)" }}>
-            Đóng gói mã hóa toàn bộ profile (tự bỏ qua Cache/LOCK) hoặc khôi phục sang máy mới.
+            {t("setup.backupDesc")}
           </div>
         </div>
         <div className="row" style={{ flexWrap: "wrap", gap: 8 }}>
           <input
             className="input"
             type="password"
-            placeholder="Mật khẩu mã hóa (≥ 4 ký tự)"
+            placeholder={t("setup.backupPassPlaceholder")}
             value={bundlePass}
             onChange={(e) => setBundlePass(e.target.value)}
             style={{ width: 240 }}
@@ -686,7 +680,7 @@ export function SetupPage({
               checked={overwriteImport}
               onChange={(e) => setOverwriteImport(e.target.checked)}
             />
-            Ghi đè nếu trùng ID
+            {t("setup.backupOverwrite")}
           </label>
           <button
             className="btn"
@@ -711,10 +705,10 @@ export function SetupPage({
               }
             }}
           >
-            <Download size={13} /> Export .codexprofiles
+            <Download size={13} /> {t("setup.backupExport")}
           </button>
           <label className="btn" style={{ cursor: "pointer" }}>
-            Import .codexprofiles
+            {t("setup.backupImport")}
             <input
               type="file"
               accept=".codexprofiles"
@@ -724,7 +718,7 @@ export function SetupPage({
                 e.target.value = "";
                 if (!file) return;
                 if (bundlePass.trim().length < 4) {
-                  notify("Hãy nhập mật khẩu giải mã trước khi chọn tệp.");
+                  notify(t("setup.backupNeedPass"));
                   return;
                 }
                 setBusy("import");

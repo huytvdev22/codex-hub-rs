@@ -117,10 +117,13 @@ fn updater_settings_from_cfg(cfg: &HubConfig) -> UpdaterSettings {
         },
         auto_check: cfg.updater_auto_check,
         ignored_version: cfg.updater_ignored_version.clone(),
-        repo: if cfg.updater_repo.trim().is_empty() {
-            "huytv/codex-hub-rs".to_string()
-        } else {
-            cfg.updater_repo.trim().to_string()
+        repo: {
+            let trimmed = cfg.updater_repo.trim();
+            if trimmed.is_empty() || trimmed == "huytv/codex-hub-rs" {
+                "huytvdev22/codex-hub-rs".to_string()
+            } else {
+                trimmed.to_string()
+            }
         },
         signing_key_configured: false,
     }

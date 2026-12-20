@@ -22,7 +22,7 @@ impl Default for UpdaterSettings {
             channel: "stable".to_string(),
             auto_check: true,
             ignored_version: None,
-            repo: "huytv/codex-hub-rs".to_string(),
+            repo: "huytvdev22/codex-hub-rs".to_string(),
             signing_key_configured: false,
         }
     }
@@ -178,12 +178,12 @@ mod tests {
             channel: "stable".into(),
             auto_check: true,
             ignored_version: Some("1.3.0".into()),
-            repo: "huytv/codex-hub-rs".into(),
+            repo: "huytvdev22/codex-hub-rs".into(),
             signing_key_configured: false,
         };
         let payload = json!({
             "tag_name": "v1.3.0",
-            "html_url": "https://github.com/huytv/codex-hub-rs/releases/tag/v1.3.0",
+            "html_url": "https://github.com/huytvdev22/codex-hub-rs/releases/tag/v1.3.0",
             "body": "Release notes"
         });
         let res = parse_github_release_json("1.2.0", &settings, &payload, 1000);

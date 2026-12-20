@@ -229,7 +229,7 @@ impl GeminiAdapter {
         )
         .await;
 
-        wait_for_composer(session, Duration::from_secs(12)).await?;
+        wait_for_composer(session, Duration::from_secs(25)).await?;
         let after_url = read_current_url(session).await.unwrap_or_default();
         if is_gemini_auth_url(&after_url)
             || detect_gemini_signed_out_dom(session).await.unwrap_or(false)
@@ -358,10 +358,57 @@ impl UsageLimitProvider for GeminiAdapter {
     }
 }
 
+/// Phát hiện trang chặn bot / *unusual traffic* của Google từ URL, `document.title` hoặc nội dung trang.
+pub fn detect_gemini_unusual_traffic(url: &str, title: &str, body_preview: &str) -> bool {
+    let u = url.to_ascii_lowercase();
+    if u.contains("/sorry/") || u.contains("google.com/sorry") {
+        return true;
+    }
+    let combined = format!("{title}\n{body_preview}").to_ascii_lowercase();
+    [
+        "unusual traffic",
+        "our systems have detected",
+        "not a robot",
+        "verify you are human",
+        "lưu lượng truy cập bất thường",
+    ]
+    .iter()
+    .any(|m| combined.contains(m))
+}
+
+async fn read_page_diag_snapshot(session: &CdpPageSession) -> (String, String, String, String) {
+    let val = session
+        .eval_value(
+            "(() => ({ url: location.href || '', title: document.title || '', readyState: document.readyState || '', preview: ((document.body && document.body.innerText) || '').slice(0, 260) }))()",
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap_or(serde_json::Value::Null);
+    (
+        val.get("url")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
+        val.get("title")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
+        val.get("readyState")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
+        val.get("preview")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
+    )
+}
+
 async fn wait_for_composer(session: &CdpPageSession, timeout: Duration) -> Result<(), HubError> {
     let sel_json = serde_json::to_string(GEMINI_COMPOSER)
         .map_err(|e| HubError::Internal(format!("Serialize composer lỗi: {e}")))?;
     let deadline = Instant::now() + timeout;
+    let mut last_check_diag = Instant::now();
     loop {
         let found: bool = session
             .eval_read_state(&format!(
@@ -375,10 +422,33 @@ async fn wait_for_composer(session: &CdpPageSession, timeout: Duration) -> Resul
         if detect_gemini_signed_out_dom(session).await.unwrap_or(false) {
             return Ok(());
         }
+        if last_check_diag.elapsed() >= Duration::from_secs(2) {
+            last_check_diag = Instant::now();
+            let (url, title, _ready, preview) = read_page_diag_snapshot(session).await;
+            if is_gemini_auth_url(&url) {
+                return Ok(());
+            }
+            if detect_gemini_unusual_traffic(&url, &title, &preview) {
+                tracing::warn!(url = %url, title = %title, "Gemini bị chặn tạm thời bởi unusual traffic");
+                return Err(HubError::Upstream(format!(
+                    "Google tạm chặn truy cập (unusual traffic/CAPTCHA) tại {url} (title: {title})"
+                )));
+            }
+        }
         if Instant::now() >= deadline {
+            let (url, title, ready, preview) = read_page_diag_snapshot(session).await;
+            tracing::warn!(
+                url = %url,
+                title = %title,
+                ready_state = %ready,
+                preview = %preview,
+                "Hết thời gian chờ khung nhập liệu Gemini Web"
+            );
             return Err(HubError::BrowserIdleTimeout {
                 elapsed_ms: timeout.as_millis() as u64,
-                message: "Không tìm thấy khung nhập liệu Gemini Web sau khi tải trang".to_string(),
+                message: format!(
+                    "Không tìm thấy khung nhập liệu Gemini Web sau khi tải trang (url={url}, title={title:?}, readyState={ready})"
+                ),
             });
         }
         tokio::time::sleep(Duration::from_millis(120)).await;
@@ -491,6 +561,25 @@ mod tests {
         assert!(!is_gemini_generation_request(
             "https://gemini.google.com/_/BardChatUi/data/assistant.lamda.BardFrontendService/StreamGenerate",
             "GET"
+        ));
+    }
+
+    #[test]
+    fn detects_gemini_unusual_traffic_markers() {
+        assert!(detect_gemini_unusual_traffic(
+            "https://www.google.com/sorry/index",
+            "",
+            ""
+        ));
+        assert!(detect_gemini_unusual_traffic(
+            "https://gemini.google.com/app",
+            "About this page",
+            "Our systems have detected unusual traffic from your computer network."
+        ));
+        assert!(!detect_gemini_unusual_traffic(
+            "https://gemini.google.com/app",
+            "Google Gemini",
+            "Ask Gemini anything"
         ));
     }
 

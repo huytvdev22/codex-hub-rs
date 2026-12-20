@@ -97,7 +97,7 @@ fn default_updater_channel() -> String {
 }
 
 fn default_updater_repo() -> String {
-    "huytv/codex-hub-rs".to_string()
+    "huytvdev22/codex-hub-rs".to_string()
 }
 
 /// Cấu hình trung tâm được lưu tại `~/.codex-hub/config.json`.

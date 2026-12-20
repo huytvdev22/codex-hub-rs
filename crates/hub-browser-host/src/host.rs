@@ -365,16 +365,30 @@ impl ManagedChromeHost {
             ));
         }
 
-        let needs_restart = {
+        let alive_and_same_mode = {
             let mut st = self.state.lock().await;
             match st.processes.get_mut(key) {
-                Some(proc) => !(proc.is_alive() && proc.mode == mode),
-                None => true,
+                Some(proc) => {
+                    if proc.is_alive() && proc.mode == mode {
+                        Some(Arc::clone(&proc.cdp))
+                    } else {
+                        None
+                    }
+                }
+                None => None,
             }
         };
 
-        if !needs_restart {
-            return Ok(());
+        if let Some(cdp) = alive_and_same_mode {
+            // Bảo vệ khỏi trạng thái Chrome macOS --headless=new rơi về 0 tab (json/list == []).
+            if Self::count_page_targets(&cdp).await > 0 {
+                return Ok(());
+            }
+            tracing::warn!(
+                provider = %key.provider,
+                profile_id = %key.profile_id,
+                "Phát hiện Chrome không còn page target nào (0 tab) — khởi động lại để phục hồi."
+            );
         }
 
         self.stop_profile_internal(key).await;
@@ -476,6 +490,28 @@ impl ManagedChromeHost {
         }
     }
 
+    async fn count_page_targets(cdp: &CdpConnection) -> usize {
+        let Ok(res) = cdp
+            .send_command(
+                "Target.getTargets",
+                json!({}),
+                None,
+                Duration::from_millis(1_500),
+            )
+            .await
+        else {
+            return 0;
+        };
+        res.get("targetInfos")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter(|item| item.get("type").and_then(Value::as_str) == Some("page"))
+                    .count()
+            })
+            .unwrap_or(0)
+    }
+
     async fn close_target_raw(cdp: &CdpConnection, target_id: &str) {
         let _ = cdp
             .send_command(
@@ -485,6 +521,22 @@ impl ManagedChromeHost {
                 Duration::from_secs(2),
             )
             .await;
+    }
+
+    /// Đóng `target_id` nhưng luôn bảo đảm Chrome còn tối thiểu 1 tab `about:blank`
+    /// (tránh Chrome macOS `--headless=new` rơi vào trạng thái 0 tab / zero-window & sinh `<defunct>`).
+    async fn close_target_preserving_window(cdp: &CdpConnection, target_id: &str) {
+        if Self::count_page_targets(cdp).await <= 1 {
+            let _ = cdp
+                .send_command(
+                    "Target.createTarget",
+                    json!({ "url": "about:blank" }),
+                    None,
+                    CDP_CMD_TIMEOUT,
+                )
+                .await;
+        }
+        Self::close_target_raw(cdp, target_id).await;
     }
 
     async fn close_untracked_blank_targets(cdp: &CdpConnection, tracked_ids: &[String]) {
@@ -550,8 +602,12 @@ impl ManagedChromeHost {
             })
     }
 
-    /// Đóng toàn bộ tab idle (`!in_use`) trên một profile để tránh tích lũy 2 renderer nặng khi `activeTurns: 1`.
-    async fn close_idle_targets_on_profile(&self, key: &ProfileKey) -> usize {
+    /// Đóng toàn bộ tab idle (`!in_use`) trên một profile (trừ `keep_target_id`) để tránh tích lũy 2 renderer nặng khi `activeTurns: 1`.
+    async fn close_idle_targets_on_profile(
+        &self,
+        key: &ProfileKey,
+        keep_target_id: Option<&str>,
+    ) -> usize {
         let to_close: Vec<(Arc<CdpConnection>, String)> = {
             let mut st = self.state.lock().await;
             let (cdp, idle_ids) = {
@@ -561,7 +617,7 @@ impl ManagedChromeHost {
                 let idle_ids: Vec<String> = proc
                     .targets
                     .iter()
-                    .filter(|(_, meta)| !meta.in_use)
+                    .filter(|(tid, meta)| !meta.in_use && keep_target_id != Some(tid.as_str()))
                     .map(|(tid, _)| tid.clone())
                     .collect();
                 for tid in &idle_ids {
@@ -580,7 +636,7 @@ impl ManagedChromeHost {
         };
         let count = to_close.len();
         for (cdp, tid) in to_close {
-            Self::close_target_raw(&cdp, &tid).await;
+            Self::close_target_preserving_window(&cdp, &tid).await;
         }
         count
     }
@@ -698,7 +754,7 @@ impl BrowserSurfaceHost for ManagedChromeHost {
             (claimed, close_pairs)
         };
         for (cdp, sid) in to_close {
-            Self::close_target_raw(&cdp, &sid).await;
+            Self::close_target_preserving_window(&cdp, &sid).await;
         }
 
         if let Some(entry) = claimed {
@@ -726,10 +782,7 @@ impl BrowserSurfaceHost for ManagedChromeHost {
             }
         }
 
-        // 3. Trước khi tạo tab mới, đóng các tab idle cũ trên cùng profile để không giữ 2 renderer nặng khi activeTurns: 1.
-        let _ = self.close_idle_targets_on_profile(&key).await;
-
-        // 4. Mở tab mới (kiểm tra `RamGuard` & evict tab idle nếu chạm trần).
+        // 3. Mở tab mới trước (kiểm tra `RamGuard` & evict tab idle nếu chạm trần).
         let (cdp, port) = {
             let mut st = self.state.lock().await;
             let total_tabs = Self::total_tabs_all(&st);
@@ -839,7 +892,10 @@ impl BrowserSurfaceHost for ManagedChromeHost {
         };
         let _ = self.profiles.touch_last_used(key.provider, &key.profile_id);
 
-        // Đóng các tab `about:blank` / `newtab` thừa mà Chrome tự tạo khi vừa launch (tránh ngốn renderer phụ).
+        // 4. Sau khi tab mới đã được tạo & đăng ký, đóng các tab idle cũ và tab `about:blank` thừa để tránh giữ 2 renderer nặng.
+        let _ = self
+            .close_idle_targets_on_profile(&key, Some(&target_id))
+            .await;
         if let Some(cdp) = cdp_opt {
             Self::close_untracked_blank_targets(&cdp, &tracked_ids).await;
         }
@@ -928,7 +984,7 @@ impl BrowserSurfaceHost for ManagedChromeHost {
         };
 
         if let Some((cdp, sid)) = to_close {
-            Self::close_target_raw(&cdp, &sid).await;
+            Self::close_target_preserving_window(&cdp, &sid).await;
         }
         Ok(())
     }
@@ -1110,6 +1166,61 @@ mod tests {
             .await
             .expect("complete");
         assert!(!was_running);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn preserves_at_least_one_page_target_across_acquire_release_cycles() {
+        let tmp = std::env::temp_dir().join(format!("codex-hub-zero-tab-{}", uuid::Uuid::new_v4()));
+        if crate::locator::select_best_browser(&tmp).is_none() {
+            return;
+        }
+        let host = ManagedChromeHost::new(ManagedChromeHostConfig::new(&tmp, HubConfig::default()));
+        host.profiles()
+            .create_profile(ProviderId::Gemini, "main", Some("Main"))
+            .expect("profile");
+
+        let s1 = host
+            .acquire_surface(SurfaceAcquireRequest {
+                provider: ProviderId::Gemini,
+                profile_id: "main".into(),
+                conversation_key: None,
+                existing_conversation_id: None,
+                mode: BrowserWindowMode::HeadlessNew,
+            })
+            .await
+            .expect("acquire 1");
+        host.release_surface(&s1.surface_id, false)
+            .await
+            .expect("release 1");
+
+        let key = ProfileKey::new(ProviderId::Gemini, "main");
+        let cdp = {
+            let st = host.state.lock().await;
+            Arc::clone(&st.processes.get(&key).expect("proc").cdp)
+        };
+        assert!(
+            ManagedChromeHost::count_page_targets(&cdp).await >= 1,
+            "Chrome không được rơi về 0 tab sau release(false)"
+        );
+
+        let s2 = host
+            .acquire_surface(SurfaceAcquireRequest {
+                provider: ProviderId::Gemini,
+                profile_id: "main".into(),
+                conversation_key: Some("conv-a".into()),
+                existing_conversation_id: None,
+                mode: BrowserWindowMode::HeadlessNew,
+            })
+            .await
+            .expect("acquire 2");
+        assert!(ManagedChromeHost::count_page_targets(&cdp).await >= 1);
+        host.release_surface(&s2.surface_id, true)
+            .await
+            .expect("release 2");
+        assert!(ManagedChromeHost::count_page_targets(&cdp).await >= 1);
+
+        host.shutdown().await;
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

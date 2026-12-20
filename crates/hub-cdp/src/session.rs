@@ -148,6 +148,13 @@ impl CdpPageSession {
             }
         }
 
+        let expecting_non_blank = !url.trim().eq_ignore_ascii_case("about:blank");
+        let ready_expr = if expecting_non_blank {
+            "(location.href !== 'about:blank' && document.readyState !== 'loading') ? document.readyState : null"
+        } else {
+            "document.readyState === 'loading' ? null : document.readyState"
+        };
+
         loop {
             let elapsed = start.elapsed();
             if elapsed >= timeout {
@@ -160,10 +167,7 @@ impl CdpPageSession {
             let step_timeout =
                 remaining.min(self.read_state_timeout().max(Duration::from_millis(500)));
             let ready: Option<String> = self
-                .eval_json(
-                    "document.readyState === 'loading' ? null : document.readyState",
-                    step_timeout,
-                )
+                .eval_json(ready_expr, step_timeout)
                 .await
                 .unwrap_or(None);
             if ready.is_some() {
