@@ -8,6 +8,7 @@ authors.workspace = true
 [dependencies]
 async-trait.workspace = true
 axum.workspace = true
+base64.workspace = true
 futures-util.workspace = true
 hub-browser-host.workspace = true
 hub-core.workspace = true

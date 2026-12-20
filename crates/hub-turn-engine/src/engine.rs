@@ -11,9 +11,11 @@ use hub_browser_host::{
     LimitStatus, LimitStore, ProfileFailoverCoordinator, ProfileLimitRecord, QuotaFailureContext,
 };
 use hub_core::{
-    BrowserSurfaceHost, BrowserWindowMode, DiscoveredModel, HubError, ModelDiscoveryProvider,
-    NormalizedCodexRequest, ProfileUsageSnapshot, ProviderId, SurfaceAcquireRequest,
-    UsageLimitProvider, WebProtocolErrorCode, WebTextTurnInput, WebTextTurnProvider,
+    BrowserSurfaceHost, BrowserWindowMode, DiscoveredModel, HubError, ImageGenerationProvider,
+    ImageTurnInput, ImageTurnOutput, ModelDiscoveryProvider, NormalizedCodexRequest,
+    ProfileUsageSnapshot, ProviderId, SpeechSynthesisProvider, SpeechTurnInput, SpeechTurnOutput,
+    SurfaceAcquireRequest, UsageLimitProvider, WebProtocolErrorCode, WebTextTurnInput,
+    WebTextTurnProvider,
 };
 use hub_protocol::{
     count_tokens, should_inject_bridge_refresh, PromptCompileInput, StrictResponseParser,
@@ -144,6 +146,8 @@ pub struct WebTurnEngine {
     text_providers: Mutex<HashMap<ProviderId, Arc<dyn WebTextTurnProvider>>>,
     model_providers: Mutex<HashMap<ProviderId, Arc<dyn ModelDiscoveryProvider>>>,
     limit_providers: Mutex<HashMap<ProviderId, Arc<dyn UsageLimitProvider>>>,
+    image_providers: Mutex<HashMap<ProviderId, Arc<dyn ImageGenerationProvider>>>,
+    speech_providers: Mutex<HashMap<ProviderId, Arc<dyn SpeechSynthesisProvider>>>,
 }
 
 impl WebTurnEngine {
@@ -168,6 +172,8 @@ impl WebTurnEngine {
             text_providers: Mutex::new(HashMap::new()),
             model_providers: Mutex::new(HashMap::new()),
             limit_providers: Mutex::new(HashMap::new()),
+            image_providers: Mutex::new(HashMap::new()),
+            speech_providers: Mutex::new(HashMap::new()),
         }
     }
 
@@ -206,6 +212,194 @@ impl WebTurnEngine {
     ) {
         if let Ok(mut map) = self.limit_providers.lock() {
             map.insert(provider_id, provider);
+        }
+    }
+
+    pub fn register_image_provider(
+        &self,
+        provider_id: ProviderId,
+        provider: Arc<dyn ImageGenerationProvider>,
+    ) {
+        if let Ok(mut map) = self.image_providers.lock() {
+            map.insert(provider_id, provider);
+        }
+    }
+
+    pub fn register_speech_provider(
+        &self,
+        provider_id: ProviderId,
+        provider: Arc<dyn SpeechSynthesisProvider>,
+    ) {
+        if let Ok(mut map) = self.speech_providers.lock() {
+            map.insert(provider_id, provider);
+        }
+    }
+
+    /// Thực thi yêu cầu tạo / chỉnh sửa ảnh kèm profile failover.
+    pub async fn generate_image(
+        &self,
+        provider: ProviderId,
+        input: ImageTurnInput,
+    ) -> Result<ImageTurnOutput, HubError> {
+        if self.is_draining() {
+            return Err(HubError::Upstream(
+                "Gateway đang ở chế độ drain (tạm ngừng nhận yêu cầu mới).".to_string(),
+            ));
+        }
+        let adapter = self
+            .image_providers
+            .lock()
+            .ok()
+            .and_then(|m| m.get(&provider).cloned())
+            .ok_or_else(|| {
+                HubError::InvalidRequest(format!(
+                    "Provider '{}' chưa đăng ký ImageGenerationProvider.",
+                    provider.as_slug()
+                ))
+            })?;
+        let mut profile_id = self.pick_profile(
+            provider,
+            input.model_slug.as_deref().unwrap_or("image"),
+            input.profile_id.as_deref(),
+            None,
+        )?;
+        let mut tried = HashSet::new();
+        for _ in 0..=self.config.max_failover_hops {
+            tried.insert(profile_id.clone());
+            let surface = self
+                .host
+                .acquire_surface(SurfaceAcquireRequest {
+                    provider,
+                    profile_id: profile_id.clone(),
+                    conversation_key: None,
+                    existing_conversation_id: None,
+                    mode: self.config.window_mode,
+                })
+                .await?;
+            let res = adapter.generate_image(&surface, input.clone()).await;
+            let _ = self.host.release_surface(&surface.surface_id, false).await;
+            match res {
+                Ok(out) => return Ok(out),
+                Err(err) if err.triggers_profile_failover() => {
+                    if let Some(next_id) = self.resolve_failover_after_error(
+                        provider,
+                        &profile_id,
+                        input.model_slug.as_deref().unwrap_or("image"),
+                        &err,
+                        &tried,
+                    ) {
+                        profile_id = next_id;
+                        continue;
+                    }
+                    return Err(err);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Err(HubError::Upstream(
+            "Không hoàn tất được yêu cầu tạo ảnh sau khi thử hết profile.".to_string(),
+        ))
+    }
+
+    /// Thực thi tổng hợp giọng nói TTS (không khóa toàn cục, cho phép song song qua slot pool của adapter).
+    pub async fn synthesize_speech(
+        &self,
+        provider: ProviderId,
+        input: SpeechTurnInput,
+        explicit_profile_id: Option<&str>,
+    ) -> Result<SpeechTurnOutput, HubError> {
+        if self.is_draining() {
+            return Err(HubError::Upstream(
+                "Gateway đang ở chế độ drain (tạm ngừng nhận yêu cầu mới).".to_string(),
+            ));
+        }
+        let adapter = self
+            .speech_providers
+            .lock()
+            .ok()
+            .and_then(|m| m.get(&provider).cloned())
+            .ok_or_else(|| {
+                HubError::InvalidRequest(format!(
+                    "Provider '{}' chưa đăng ký SpeechSynthesisProvider.",
+                    provider.as_slug()
+                ))
+            })?;
+        let mut profile_id =
+            self.pick_profile(provider, &input.model_slug, explicit_profile_id, None)?;
+        let mut tried = HashSet::new();
+        for _ in 0..=self.config.max_failover_hops {
+            tried.insert(profile_id.clone());
+            let surface = self
+                .host
+                .acquire_surface(SurfaceAcquireRequest {
+                    provider,
+                    profile_id: profile_id.clone(),
+                    conversation_key: None,
+                    existing_conversation_id: None,
+                    mode: self.config.window_mode,
+                })
+                .await?;
+            let res = adapter.synthesize_speech(&surface, input.clone()).await;
+            let _ = self.host.release_surface(&surface.surface_id, false).await;
+            match res {
+                Ok(out) => return Ok(out),
+                Err(err) if err.triggers_profile_failover() => {
+                    if let Some(next_id) = self.resolve_failover_after_error(
+                        provider,
+                        &profile_id,
+                        &input.model_slug,
+                        &err,
+                        &tried,
+                    ) {
+                        profile_id = next_id;
+                        continue;
+                    }
+                    return Err(err);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Err(HubError::Upstream(
+            "Không hoàn tất được yêu cầu TTS sau khi thử hết profile.".to_string(),
+        ))
+    }
+
+    fn resolve_failover_after_error(
+        &self,
+        provider: ProviderId,
+        failed_profile_id: &str,
+        model_slug: &str,
+        err: &HubError,
+        excluded_ids: &HashSet<String>,
+    ) -> Option<String> {
+        let now_ms = unix_now_ms();
+        match err {
+            HubError::QuotaExhausted { message, .. } => self
+                .failover
+                .handle_quota_failure(QuotaFailureContext {
+                    provider,
+                    failed_profile_id,
+                    model_slug,
+                    reset_at_ms: None,
+                    summary: message,
+                    excluded_ids,
+                    now_ms,
+                })
+                .ok()
+                .and_then(|d| d.next_profile_id),
+            HubError::AuthRequired { message, .. } => self
+                .failover
+                .handle_auth_failure(
+                    provider,
+                    failed_profile_id,
+                    model_slug,
+                    message,
+                    excluded_ids,
+                    now_ms,
+                )
+                .ok()
+                .and_then(|d| d.next_profile_id),
+            _ => None,
         }
     }
 

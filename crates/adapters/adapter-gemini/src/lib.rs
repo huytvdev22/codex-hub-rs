@@ -3,6 +3,7 @@
 //! 0-click Capability Picker, Thinking hover, Model Discovery, Usage Limit checker & Clipboard salvage.
 
 pub mod capability;
+pub mod image;
 pub mod model_discovery;
 pub mod observer;
 pub mod selectors;
@@ -17,9 +18,9 @@ use hub_cdp::{
     HumanInteractionProfileName, InMemoryFile, InsertTextOptions,
 };
 use hub_core::{
-    AcquiredSurfaceDescriptor, DiscoveredModel, HubError, ModelDiscoveryProvider,
-    ProfileUsageSnapshot, ProviderId, TurnTimingBreakdown, UsageLimitProvider, WebTextTurnInput,
-    WebTextTurnOutput, WebTextTurnProvider,
+    AcquiredSurfaceDescriptor, DiscoveredModel, HubError, ImageGenerationProvider, ImageTurnInput,
+    ImageTurnOutput, ModelDiscoveryProvider, ProfileUsageSnapshot, ProviderId, TurnTimingBreakdown,
+    UsageLimitProvider, WebTextTurnInput, WebTextTurnOutput, WebTextTurnProvider,
 };
 use model_discovery::discover_models_on_session;
 use observer::{capture_response_baseline, observe_gemini_response};
@@ -97,6 +98,13 @@ impl GeminiAdapter {
 
     pub fn config(&self) -> &GeminiAdapterConfig {
         &self.config
+    }
+
+    pub(crate) async fn get_or_connect_session_pub(
+        &self,
+        surface: &AcquiredSurfaceDescriptor,
+    ) -> Result<(CdpPageSession, u64), HubError> {
+        self.get_or_connect_session(surface).await
     }
 
     async fn get_or_connect_session(
@@ -411,6 +419,17 @@ async fn submit_prompt(
     Ok(())
 }
 
+#[async_trait]
+impl ImageGenerationProvider for GeminiAdapter {
+    async fn generate_image(
+        &self,
+        surface: &AcquiredSurfaceDescriptor,
+        input: ImageTurnInput,
+    ) -> Result<ImageTurnOutput, HubError> {
+        image::run_gemini_image_turn(self, surface, input).await
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -657,6 +676,97 @@ mod tests {
         assert_eq!(usage.plan_name.as_deref(), Some("Gemini Pro"));
         assert!(!usage.exhausted);
         assert!(usage.summary.contains("25% used"));
+
+        host.shutdown().await;
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn live_mock_gemini_image_generation_end_to_end() {
+        let tmp = std::env::temp_dir().join(format!("codex-hub-gem-img-{}", Uuid::new_v4()));
+        if select_best_browser(&tmp).is_none() {
+            return;
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let base_url = format!("http://127.0.0.1:{port}");
+
+        let app_html = r#"<!doctype html>
+<html lang="vi"><head><meta charset="utf-8"><title>Gemini Image Mock</title></head>
+<body>
+  <div id="messages"></div>
+  <input type="file" accept="image/*" style="display:block;" />
+  <rich-textarea><div class="ql-editor" contenteditable="true" role="textbox" style="width:320px;height:60px;"></div></rich-textarea>
+  <button aria-label="Send message" class="send-button" type="button">Send</button>
+  <script>
+    const tinyPng = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2k0AAAAASUVORK5CYII=';
+    document.querySelector('.send-button').addEventListener('click', () => {
+      const box = document.getElementById('messages');
+      const mr = document.createElement('model-response');
+      mr.innerHTML = `<generated-image><img src="${tinyPng}" width="1" height="1" /></generated-image>`;
+      box.appendChild(mr);
+    });
+  </script>
+</body></html>"#;
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let app = app_html.to_string();
+                tokio::spawn(async move {
+                    let _ = read_full_http_request(&mut sock).await;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{app}",
+                        app.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        let host = ManagedChromeHost::new(ManagedChromeHostConfig::new(&tmp, HubConfig::default()));
+        host.profiles()
+            .create_profile(ProviderId::Gemini, "img", Some("Img"))
+            .expect("profile");
+        let surface = host
+            .acquire_surface(SurfaceAcquireRequest {
+                provider: ProviderId::Gemini,
+                profile_id: "img".into(),
+                conversation_key: Some("img1".into()),
+                existing_conversation_id: None,
+                mode: BrowserWindowMode::HeadlessNew,
+            })
+            .await
+            .expect("surface");
+
+        let adapter = GeminiAdapter::with_config(GeminiAdapterConfig {
+            idle_timeout_ms: 8_000,
+            hard_timeout_ms: 15_000,
+            interaction_profile: HumanInteractionProfileName::Instant,
+            use_temporary_chat_when_ephemeral: false,
+            custom_base_url: Some(base_url),
+        });
+
+        let out = adapter
+            .generate_image(
+                &surface,
+                ImageTurnInput {
+                    prompt: "Một chú mèo tối giản".into(),
+                    profile_id: Some("img".into()),
+                    size: Some("1024x1024".into()),
+                    aspect_ratio: None,
+                    reference_images: vec![],
+                    model_slug: None,
+                },
+            )
+            .await
+            .expect("generate image");
+        assert_eq!(out.mime_type, "image/png");
+        assert!(!out.bytes.is_empty());
 
         host.shutdown().await;
         srv.abort();

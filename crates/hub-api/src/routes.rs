@@ -6,14 +6,16 @@ use crate::admin_extra::{
     ROUTE_ADMIN_PROFILE_LOGIN, ROUTE_ADMIN_PROFILE_PAUSE, ROUTE_ADMIN_PROFILE_RESUME,
     ROUTE_ADMIN_PROFILE_WINDOW_MODE, ROUTE_ADMIN_SETTINGS,
 };
+use crate::media::{self, ROUTE_V1BETA_TTS};
 use crate::schema::{
     hub_error_to_http, AdminActionResponse, BrowsersListResponse, CancelTurnRequest,
     CreateProfileRequest, DetectedBrowserDto, DiagnosticEntryDto, DiagnosticsListResponse,
-    HealthzResponse, HubSettingsDto, LimitItemDto, LimitsListResponse, LowResourceDto, ModelObject,
-    ModelOverrideRequest, ModelsListResponse, OpenAiErrorBody, OpenAiErrorEnvelope,
-    PerformanceEntryDto, PerformanceListResponse, ProfileItemDto, ProfilesListResponse,
-    ProviderToggleRequest, RefreshTargetRequest, ResponseObject, ResponseUsage,
-    ResponsesCreateRequest, V2ResponsesRequest, WindowModeRequest,
+    GeminiTtsRequest, GeminiTtsResponse, GeneratedImageDto, HealthzResponse, HubSettingsDto,
+    ImageEditInputItem, ImagesEditRequest, ImagesGenerateRequest, ImagesResponse, LimitItemDto,
+    LimitsListResponse, LowResourceDto, ModelObject, ModelOverrideRequest, ModelsListResponse,
+    OpenAiErrorBody, OpenAiErrorEnvelope, PerformanceEntryDto, PerformanceListResponse,
+    ProfileItemDto, ProfilesListResponse, ProviderToggleRequest, RefreshTargetRequest,
+    ResponseObject, ResponseUsage, ResponsesCreateRequest, V2ResponsesRequest, WindowModeRequest,
 };
 use crate::sse::{
     build_response_object, collect_custom_tool_names, emit_error_sse_events,
@@ -72,6 +74,9 @@ pub const REGISTERED_API_ROUTES: &[(&str, &str)] = &[
     ("post", ROUTE_V1_RESPONSES_COMPACT),
     ("post", ROUTE_V2_RESPONSES),
     ("get", ROUTE_V1_LIMITS),
+    ("post", ROUTE_V1_IMAGES_GENERATIONS),
+    ("post", ROUTE_V1_IMAGES_EDITS),
+    ("post", ROUTE_V1BETA_TTS),
     ("post", ROUTE_ADMIN_DRAIN),
     ("post", ROUTE_ADMIN_RESUME),
     ("post", ROUTE_ADMIN_SHUTDOWN),
@@ -116,6 +121,9 @@ pub const REGISTERED_API_ROUTES: &[(&str, &str)] = &[
         compact_response,
         create_v2_response,
         list_limits,
+        media::create_image_generation,
+        media::create_image_edit,
+        media::gemini_tts_generate,
         admin_drain,
         admin_resume,
         admin_shutdown,
@@ -172,6 +180,13 @@ pub const REGISTERED_API_ROUTES: &[(&str, &str)] = &[
         HubSettingsDto,
         DetectedBrowserDto,
         BrowsersListResponse,
+        ImagesGenerateRequest,
+        ImageEditInputItem,
+        ImagesEditRequest,
+        GeneratedImageDto,
+        ImagesResponse,
+        GeminiTtsRequest,
+        GeminiTtsResponse,
     ))
 )]
 pub struct ApiDoc;

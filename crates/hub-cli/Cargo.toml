@@ -10,7 +10,12 @@ name = "codex-hub"
 path = "src/main.rs"
 
 [dependencies]
+adapter-ai-studio.workspace = true
+adapter-chatgpt.workspace = true
+adapter-claude.workspace = true
+adapter-duck-ai.workspace = true
 adapter-gemini.workspace = true
+adapter-m365.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 hub-api.workspace = true

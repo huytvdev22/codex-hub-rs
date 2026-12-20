@@ -1,0 +1,620 @@
+//! Adapter Claude Web (`claude.ai`): streaming observer, copy salvage, model selector,
+//! usage-limit banner và phát hiện Cloudflare challenge (không bypass).
+
+pub mod selectors;
+
+use async_trait::async_trait;
+use hub_cdp::{
+    attach_in_memory_files, block_downloads, install_clipboard_salvage, read_salvaged_clipboard,
+    CdpPageSession, CdpSessionConfig, FileAttachMode, HumanInteractionDriver,
+    HumanInteractionProfileName, InMemoryFile, InsertTextOptions,
+};
+use hub_core::{
+    AcquiredSurfaceDescriptor, DiscoveredModel, HubError, ModelDiscoveryProvider,
+    ProfileUsageSnapshot, ProviderId, TurnTimingBreakdown, UsageLimitProvider, WebTextTurnInput,
+    WebTextTurnOutput, WebTextTurnProvider,
+};
+use hub_protocol::html_to_clean_markdown;
+use selectors::*;
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::sync::Mutex;
+
+pub const CLAUDE_ORIGIN: &str = "https://claude.ai";
+pub const CLAUDE_DEFAULT_AUTO_MODEL: &str = "claude/auto";
+
+#[derive(Debug, Clone)]
+pub struct ClaudeAdapterConfig {
+    pub idle_timeout_ms: u64,
+    pub hard_timeout_ms: u64,
+    pub interaction_profile: HumanInteractionProfileName,
+    pub custom_base_url: Option<String>,
+}
+
+impl Default for ClaudeAdapterConfig {
+    fn default() -> Self {
+        Self {
+            idle_timeout_ms: 180_000,
+            hard_timeout_ms: 360_000,
+            interaction_profile: HumanInteractionProfileName::Balanced,
+            custom_base_url: None,
+        }
+    }
+}
+
+pub fn is_claude_auth_url(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    lower.contains("claude.ai/login") || lower.contains("/login?") || lower.contains("/magic-link")
+}
+
+pub fn parse_claude_conversation_id(url: &str) -> Option<String> {
+    let marker = "/chat/";
+    let idx = url.find(marker)?;
+    let id = url[idx + marker.len()..]
+        .split(['/', '?', '#'])
+        .next()?
+        .trim();
+    (!id.is_empty()).then(|| id.to_string())
+}
+
+pub fn normalize_claude_model_slug(label: &str) -> String {
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for ch in label.trim().to_ascii_lowercase().chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch);
+            prev_dash = false;
+        } else if !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    out.trim_matches('-').to_string()
+}
+
+pub fn detect_claude_limit_notice(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.len() > 400 {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let markers = [
+        "until ",
+        "message limit",
+        "usage limit",
+        "reached your limit",
+        "limit reached",
+        "rate limit",
+        "hết hạn mức",
+    ];
+    markers
+        .iter()
+        .any(|m| lower.contains(m))
+        .then(|| trimmed.to_string())
+}
+
+async fn wait_for_selector(
+    session: &CdpPageSession,
+    selector: &str,
+    timeout: Duration,
+    label: &str,
+) -> Result<(), HubError> {
+    let sel_json = serde_json::to_string(selector).unwrap_or_else(|_| "\"\"".to_string());
+    let deadline = Instant::now() + timeout;
+    loop {
+        let found: bool = session
+            .eval_read_state(&format!(
+                "(() => {{ const el = document.querySelector({sel_json}); if (!el) return false; const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; }})()"
+            ))
+            .await
+            .unwrap_or(false);
+        if found {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(HubError::BrowserIdleTimeout {
+                elapsed_ms: timeout.as_millis() as u64,
+                message: format!("Không tìm thấy {label}"),
+            });
+        }
+        tokio::time::sleep(Duration::from_millis(120)).await;
+    }
+}
+
+async fn press_key(session: &CdpPageSession, key: &str, code: &str, vk: u32, text: Option<&str>) {
+    let _ = session
+        .dispatch_key_event("keyDown", key, code, Some(vk), text, Duration::from_secs(1))
+        .await;
+    let _ = session
+        .dispatch_key_event("keyUp", key, code, Some(vk), None, Duration::from_secs(1))
+        .await;
+}
+
+#[derive(Clone, Default)]
+pub struct ClaudeAdapter {
+    config: ClaudeAdapterConfig,
+    sessions: Arc<Mutex<HashMap<String, CdpPageSession>>>,
+}
+
+impl std::fmt::Debug for ClaudeAdapter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClaudeAdapter")
+            .field("config", &self.config)
+            .finish()
+    }
+}
+
+impl ClaudeAdapter {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_config(config: ClaudeAdapterConfig) -> Self {
+        Self {
+            config,
+            sessions: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    fn base_url(&self) -> &str {
+        self.config
+            .custom_base_url
+            .as_deref()
+            .unwrap_or(CLAUDE_ORIGIN)
+            .trim_end_matches('/')
+    }
+
+    async fn get_or_connect_session(
+        &self,
+        surface: &AcquiredSurfaceDescriptor,
+    ) -> Result<(CdpPageSession, u64), HubError> {
+        {
+            let mut map = self.sessions.lock().await;
+            map.retain(|_, s| !s.connection().is_closed());
+            if let Some(cached) = map.get(&surface.cdp_ws_url) {
+                return Ok((cached.clone(), 0));
+            }
+        }
+        let t0 = Instant::now();
+        let session =
+            CdpPageSession::connect(&surface.cdp_ws_url, CdpSessionConfig::default()).await?;
+        session.enable_domains(true, true, true, true).await?;
+        let _ = block_downloads(&session, Duration::from_secs(2)).await;
+        let connect_ms = t0.elapsed().as_millis() as u64;
+        let mut map = self.sessions.lock().await;
+        map.insert(surface.cdp_ws_url.clone(), session.clone());
+        Ok((session, connect_ms))
+    }
+
+    async fn check_cloudflare(
+        &self,
+        session: &CdpPageSession,
+        profile_id: &str,
+    ) -> Result<(), HubError> {
+        let sel_json = serde_json::to_string(CLAUDE_CLOUDFLARE_CHALLENGE)
+            .unwrap_or_else(|_| "\"\"".to_string());
+        let hit: bool = session
+            .eval_read_state(&format!(
+                "(() => Boolean(document.querySelector({sel_json})))()"
+            ))
+            .await
+            .unwrap_or(false);
+        if hit {
+            return Err(HubError::AuthRequired {
+                provider: ProviderId::Claude,
+                profile_id: profile_id.to_string(),
+                message:
+                    "Claude đang hiển thị thử thách Cloudflare. Vui lòng mở chế độ Headed để tự xác minh."
+                        .to_string(),
+            });
+        }
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl WebTextTurnProvider for ClaudeAdapter {
+    fn provider_id(&self) -> ProviderId {
+        ProviderId::Claude
+    }
+
+    fn origin_url(&self) -> &'static str {
+        CLAUDE_ORIGIN
+    }
+
+    async fn run_text_turn(
+        &self,
+        surface: &AcquiredSurfaceDescriptor,
+        input: WebTextTurnInput,
+    ) -> Result<WebTextTurnOutput, HubError> {
+        let turn_start = Instant::now();
+        let (session, cdp_connect_ms) = self.get_or_connect_session(surface).await?;
+        let target_url = input
+            .existing_conversation_id
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(|id| format!("{}/chat/{id}", self.base_url()))
+            .unwrap_or_else(|| format!("{}/new", self.base_url()));
+
+        let cur_url: String = session
+            .eval_json("location.href", Duration::from_secs(3))
+            .await
+            .unwrap_or_default();
+        if is_claude_auth_url(&cur_url) {
+            return Err(HubError::AuthRequired {
+                provider: ProviderId::Claude,
+                profile_id: surface.profile_id.clone(),
+                message: "Phiên Claude chưa đăng nhập hoặc đã hết hạn.".to_string(),
+            });
+        }
+        if !cur_url.starts_with(self.base_url()) {
+            session
+                .navigate(&target_url, Duration::from_secs(25))
+                .await?;
+        }
+        self.check_cloudflare(&session, &surface.profile_id).await?;
+        wait_for_selector(
+            &session,
+            CLAUDE_COMPOSER,
+            Duration::from_secs(15),
+            "khung nhập Claude",
+        )
+        .await?;
+
+        let _ = install_clipboard_salvage(
+            &session,
+            Some(self.base_url()),
+            true,
+            Duration::from_secs(2),
+        )
+        .await;
+
+        let model_select_ms = {
+            let slug = input.model_slug.trim().to_ascii_lowercase();
+            if slug.is_empty() || slug == "auto" {
+                0
+            } else {
+                let t0 = Instant::now();
+                let trig_json = serde_json::to_string(CLAUDE_MODEL_SELECTOR_TRIGGER)
+                    .unwrap_or_else(|_| "\"\"".to_string());
+                let menu_json =
+                    serde_json::to_string(CLAUDE_OPEN_MENU).unwrap_or_else(|_| "\"\"".to_string());
+                let slug_json = serde_json::to_string(&slug).unwrap_or_else(|_| "\"\"".to_string());
+                let _ = session
+                    .eval_value(
+                        &format!(
+                            r#"(() => {{
+                                const trig = document.querySelector({trig_json});
+                                if (!trig) return false;
+                                trig.click();
+                                const menu = document.querySelector({menu_json}) || document;
+                                const items = Array.from(menu.querySelectorAll('[role="menuitem"], [role="option"]'));
+                                const hit = items.find(el => (el.innerText || el.textContent || '').toLowerCase().includes({slug_json}));
+                                if (hit) {{ hit.click(); return true; }}
+                                return false;
+                            }})()"#
+                        ),
+                        Duration::from_secs(3),
+                    )
+                    .await;
+                t0.elapsed().as_millis() as u64
+            }
+        };
+
+        if !input.documents.is_empty() {
+            let files: Vec<InMemoryFile> = input.documents.iter().map(InMemoryFile::from).collect();
+            let _ = attach_in_memory_files(
+                &session,
+                CLAUDE_FILE_INPUT,
+                &files,
+                FileAttachMode::DataTransfer,
+                Duration::from_secs(10),
+            )
+            .await;
+        }
+
+        let msg_sel_json =
+            serde_json::to_string(CLAUDE_ASSISTANT_MESSAGE).unwrap_or_else(|_| "\"\"".to_string());
+        let baseline_count: usize = session
+            .eval_json(
+                &format!("(() => document.querySelectorAll({msg_sel_json}).length)()"),
+                Duration::from_secs(3),
+            )
+            .await
+            .unwrap_or(0);
+
+        let driver = HumanInteractionDriver::new(self.config.interaction_profile);
+        driver
+            .insert_text(
+                &session,
+                CLAUDE_COMPOSER,
+                &input.prompt,
+                InsertTextOptions::default(),
+                Duration::from_secs(10),
+            )
+            .await?;
+
+        if driver
+            .click_selector(&session, CLAUDE_SEND_BUTTON, Duration::from_secs(3))
+            .await
+            .is_err()
+        {
+            press_key(&session, "Enter", "Enter", 13, Some("\r")).await;
+        }
+        let time_to_submit_ms = turn_start.elapsed().as_millis() as u64;
+
+        let stream_sel_json = serde_json::to_string(CLAUDE_ASSISTANT_STREAMING)
+            .unwrap_or_else(|_| "\"\"".to_string());
+        let stop_sel_json =
+            serde_json::to_string(CLAUDE_STOP_BUTTON).unwrap_or_else(|_| "\"\"".to_string());
+        let notice_sel_json =
+            serde_json::to_string(CLAUDE_NOTICES).unwrap_or_else(|_| "\"\"".to_string());
+        let hard_timeout = Duration::from_millis(self.config.hard_timeout_ms);
+        let idle_timeout = Duration::from_millis(self.config.idle_timeout_ms);
+        let mut last_activity = Instant::now();
+        let mut last_len = 0usize;
+        let mut stable_cycles = 0u32;
+
+        let raw_html = loop {
+            if turn_start.elapsed() >= hard_timeout {
+                return Err(HubError::BrowserHardTimeout {
+                    elapsed_ms: turn_start.elapsed().as_millis() as u64,
+                    message: "Quá thời gian tối đa chờ Claude phản hồi.".to_string(),
+                });
+            }
+            if last_activity.elapsed() >= idle_timeout {
+                return Err(HubError::BrowserIdleTimeout {
+                    elapsed_ms: last_activity.elapsed().as_millis() as u64,
+                    message: "Claude ngừng cập nhật quá thời gian chờ.".to_string(),
+                });
+            }
+            let poll_js = format!(
+                r#"(() => {{
+                    const msgs = Array.from(document.querySelectorAll({msg_sel_json}));
+                    const streaming = Boolean(document.querySelector({stream_sel_json}) || document.querySelector({stop_sel_json}));
+                    const notice = document.querySelector({notice_sel_json});
+                    const noticeText = notice ? (notice.innerText || notice.textContent || '').trim() : '';
+                    if (msgs.length <= {baseline_count}) {{
+                        return {{ count: msgs.length, streaming, html: '', len: 0, noticeText }};
+                    }}
+                    const last = msgs[msgs.length - 1];
+                    const txt = last.innerText || last.textContent || '';
+                    return {{ count: msgs.length, streaming, html: last.innerHTML || '', len: txt.length, noticeText }};
+                }})()"#
+            );
+            let val = session
+                .eval_value(&poll_js, Duration::from_secs(5))
+                .await
+                .unwrap_or(serde_json::Value::Null);
+            let notice_text = val.get("noticeText").and_then(|v| v.as_str()).unwrap_or("");
+            if let Some(limit_msg) = detect_claude_limit_notice(notice_text) {
+                return Err(HubError::QuotaExhausted {
+                    provider: ProviderId::Claude,
+                    profile_id: surface.profile_id.clone(),
+                    reset_at: None,
+                    message: limit_msg,
+                });
+            }
+            let count = val.get("count").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            let streaming = val
+                .get("streaming")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let len = val.get("len").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            if streaming || len != last_len {
+                last_activity = Instant::now();
+                last_len = len;
+                stable_cycles = 0;
+            } else if count > baseline_count && len > 0 {
+                stable_cycles += 1;
+                if stable_cycles >= 3 {
+                    break val
+                        .get("html")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        };
+
+        let copy_sel_json =
+            serde_json::to_string(CLAUDE_ACTION_BAR_COPY).unwrap_or_else(|_| "\"\"".to_string());
+        let clicked_copy: bool = session
+            .eval_json(
+                &format!(
+                    r#"(() => {{
+                        const btns = Array.from(document.querySelectorAll({copy_sel_json}));
+                        if (!btns.length) return false;
+                        btns[btns.length - 1].click();
+                        return true;
+                    }})()"#
+                ),
+                Duration::from_secs(2),
+            )
+            .await
+            .unwrap_or(false);
+
+        let (raw_response, extraction_source) = if clicked_copy {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            if let Ok(Some(clip)) = read_salvaged_clipboard(&session, Duration::from_secs(2)).await
+            {
+                if !clip.trim().is_empty() {
+                    (clip, "clipboard-copy".to_string())
+                } else {
+                    (
+                        html_to_clean_markdown(&raw_html),
+                        "dom-markdown".to_string(),
+                    )
+                }
+            } else {
+                (
+                    html_to_clean_markdown(&raw_html),
+                    "dom-markdown".to_string(),
+                )
+            }
+        } else {
+            (
+                html_to_clean_markdown(&raw_html),
+                "dom-markdown".to_string(),
+            )
+        };
+
+        let final_url: String = session
+            .eval_json("location.href", Duration::from_secs(2))
+            .await
+            .unwrap_or_default();
+
+        Ok(WebTextTurnOutput {
+            raw_response,
+            conversation_id: parse_claude_conversation_id(&final_url),
+            extraction_source,
+            elapsed_ms: turn_start.elapsed().as_millis() as u64,
+            timing: TurnTimingBreakdown {
+                cdp_connect_ms,
+                model_select_ms,
+                time_to_submit_ms,
+            },
+        })
+    }
+}
+
+#[async_trait]
+impl ModelDiscoveryProvider for ClaudeAdapter {
+    async fn discover_models(
+        &self,
+        surface: &AcquiredSurfaceDescriptor,
+    ) -> Result<Vec<DiscoveredModel>, HubError> {
+        let mut models = vec![DiscoveredModel {
+            provider: ProviderId::Claude,
+            slug: "auto".to_string(),
+            remote_model_id: None,
+            display_name: "Claude Web - Auto".to_string(),
+            supports_reasoning: true,
+            priority: 0,
+        }];
+
+        let (session, _) = self.get_or_connect_session(surface).await?;
+        let cur_url: String = session
+            .eval_json("location.href", Duration::from_secs(3))
+            .await
+            .unwrap_or_default();
+        if !cur_url.starts_with(self.base_url()) {
+            session
+                .navigate(&format!("{}/new", self.base_url()), Duration::from_secs(20))
+                .await?;
+        }
+        self.check_cloudflare(&session, &surface.profile_id).await?;
+
+        let trig_json = serde_json::to_string(CLAUDE_MODEL_SELECTOR_TRIGGER)
+            .unwrap_or_else(|_| "\"\"".to_string());
+        let menu_json =
+            serde_json::to_string(CLAUDE_OPEN_MENU).unwrap_or_else(|_| "\"\"".to_string());
+        if let Ok(labels) = session
+            .eval_json::<Vec<String>>(
+                &format!(
+                    r#"(() => {{
+                        const trig = document.querySelector({trig_json});
+                        if (!trig) return [];
+                        trig.click();
+                        const menu = document.querySelector({menu_json}) || document;
+                        return Array.from(menu.querySelectorAll('[role="menuitem"], [role="option"]'))
+                            .map(el => (el.innerText || el.textContent || '').trim())
+                            .filter(Boolean);
+                    }})()"#
+                ),
+                Duration::from_secs(5),
+            )
+            .await
+        {
+            for (idx, label) in labels.into_iter().enumerate() {
+                let first_line = label.lines().next().unwrap_or(&label).trim();
+                let slug = normalize_claude_model_slug(first_line);
+                if slug.is_empty() || slug == "auto" || models.iter().any(|m| m.slug == slug) {
+                    continue;
+                }
+                models.push(DiscoveredModel {
+                    provider: ProviderId::Claude,
+                    slug,
+                    remote_model_id: Some(first_line.to_string()),
+                    display_name: format!("Claude Web - {first_line}"),
+                    supports_reasoning: true,
+                    priority: (idx + 1) as u32,
+                });
+            }
+        }
+        press_key(&session, "Escape", "Escape", 27, None).await;
+        Ok(models)
+    }
+}
+
+#[async_trait]
+impl UsageLimitProvider for ClaudeAdapter {
+    async fn check_usage_limit(
+        &self,
+        surface: &AcquiredSurfaceDescriptor,
+    ) -> Result<ProfileUsageSnapshot, HubError> {
+        let (session, _) = self.get_or_connect_session(surface).await?;
+        let sel_json =
+            serde_json::to_string(CLAUDE_USAGE_LIMIT_BANNER).unwrap_or_else(|_| "\"\"".to_string());
+        let notice_json =
+            serde_json::to_string(CLAUDE_NOTICES).unwrap_or_else(|_| "\"\"".to_string());
+        let text = session
+            .eval_value(
+                &format!(
+                    r#"(() => {{
+                        const blocked = Boolean(document.querySelector({sel_json}));
+                        const n = document.querySelector({notice_json});
+                        return {{ blocked, text: n ? (n.innerText || n.textContent || '').trim() : '' }};
+                    }})()"#
+                ),
+                Duration::from_secs(3),
+            )
+            .await
+            .unwrap_or(serde_json::Value::Null);
+        let blocked = text
+            .get("blocked")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let msg = text.get("text").and_then(|v| v.as_str()).unwrap_or("");
+        let parsed = detect_claude_limit_notice(msg);
+        let exhausted = blocked || parsed.is_some();
+        Ok(ProfileUsageSnapshot {
+            provider: ProviderId::Claude,
+            profile_id: surface.profile_id.clone(),
+            plan_name: Some("Claude Web".to_string()),
+            exhausted,
+            reset_at: None,
+            summary: parsed.unwrap_or_else(|| {
+                if blocked {
+                    "Đã chạm giới hạn gửi tin nhắn".to_string()
+                } else {
+                    "Bình thường".to_string()
+                }
+            }),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_claude_urls_and_limits() {
+        assert_eq!(
+            parse_claude_conversation_id("https://claude.ai/chat/1111-2222?ref=x").as_deref(),
+            Some("1111-2222")
+        );
+        assert!(is_claude_auth_url("https://claude.ai/login"));
+        assert_eq!(
+            normalize_claude_model_slug("Claude 3.7 Sonnet"),
+            "claude-3-7-sonnet"
+        );
+        assert!(
+            detect_claude_limit_notice("You've reached your usage limit until 19:00").is_some()
+        );
+        assert!(detect_claude_limit_notice("Hello world").is_none());
+    }
+}

@@ -162,6 +162,70 @@ pub const GEMINI_DISCOVERY_CARD_DISMISS_BUTTON: &str = concat!(
     "discovery-card-dialog button[aria-label*=\"Dismiss\" i]"
 );
 
+/// Nút mở menu Upload & tools (Create image, Upload files...).
+pub const GEMINI_UPLOAD_AND_TOOLS_BUTTON: &str = concat!(
+    "button[aria-label=\"Upload & tools\"], ",
+    "button[aria-label=\"Tải lên và công cụ\"], ",
+    "button[aria-label*=\"Open upload file menu\" i], ",
+    "button[aria-label*=\"Mở trình đơn\" i], ",
+    "uploader button.upload-card-button"
+);
+
+/// Menu overlay đang mở của Upload & tools.
+pub const GEMINI_OPEN_MENU_OVERLAY: &str =
+    ".cdk-overlay-pane [role=\"menu\"], .cdk-overlay-pane gem-menu, [role=\"menu\"][data-open]";
+
+/// Mục Create image / Tạo hình ảnh trong menu.
+pub const GEMINI_CREATE_IMAGE_MENU_ITEM: &str =
+    "gem-menu-item[role=\"menuitemcheckbox\"], [role=\"menuitemcheckbox\"]";
+
+/// Chip báo đang bật chế độ tạo ảnh (Images / Create images).
+pub const GEMINI_DESELECT_IMAGES_CHIP: &str = concat!(
+    "button[aria-label=\"Deselect Images\"], ",
+    "button[aria-label=\"Deselect Create images\"], ",
+    "button[aria-label=\"Bỏ chọn Hình ảnh\"], ",
+    "button[aria-label=\"Bỏ chọn Tạo hình ảnh\"], ",
+    "button[aria-label^=\"Deselect \" i][aria-label*=\"image\" i], ",
+    "button[aria-label^=\"Bỏ chọn \" i][aria-label*=\"hình ảnh\" i]"
+);
+
+/// Nút chọn tỉ lệ khung hình (Aspect ratio).
+pub const GEMINI_ASPECT_RATIO_CHIP: &str = concat!(
+    "button[aria-label^=\"Aspect ratio,\"], ",
+    "button[aria-label^=\"Tỷ lệ khung hình,\" i], ",
+    "button[aria-label^=\"Tỉ lệ khung hình,\" i]"
+);
+
+/// Radio item trong submenu companion (tỉ lệ khung hình / format).
+pub const GEMINI_COMPANION_RADIO_ITEM: &str =
+    "input-companion-item[role=\"menuitemradio\"], [role=\"menuitemradio\"]";
+
+/// Kết quả ảnh sinh ra trong model-response.
+pub const GEMINI_GENERATED_IMAGE: &str = concat!(
+    "model-response generated-image img, ",
+    "model-response single-image img, ",
+    "model-response img.image, ",
+    "section[data-test-id=\"model-response\"] [data-testid=\"image-media-container\"] img, ",
+    "[data-test-id=\"model-response\"] [data-testid=\"image-media-container\"] img, ",
+    "[data-testid=\"image-media-container\"] img"
+);
+
+/// Nút tải xuống ảnh kích thước đầy đủ.
+pub const GEMINI_GENERATED_IMAGE_DOWNLOAD_BUTTON: &str = concat!(
+    "download-generated-image-button button, ",
+    "generated-image button:has(mat-icon[data-mat-icon-name=\"download\"]), ",
+    "generated-image button:has(mat-icon[fonticon=\"download\"]), ",
+    "single-image button:has(mat-icon[data-mat-icon-name=\"download\"]), ",
+    "single-image button:has(mat-icon[fonticon=\"download\"]), ",
+    "button[aria-label*=\"Download full\" i], ",
+    "button[aria-label*=\"Tải hình ảnh\" i], ",
+    "button[aria-label*=\"Tải xuống kích thước đầy đủ\" i]"
+);
+
+/// Input đính kèm ảnh tham chiếu.
+pub const GEMINI_IMAGE_FILE_INPUT: &str =
+    "input[type=\"file\"][accept*=\"image\"]:not([capture]):not([disabled]), input[type=\"file\"]:not([disabled])";
+
 /// Loại bỏ các token tên icon Material Symbols lẫn trong `innerText` của nút/menu Base UI.
 pub fn strip_gemini_ui_icon_tokens(raw: &str) -> String {
     static ICON_RE: OnceLock<Regex> = OnceLock::new();

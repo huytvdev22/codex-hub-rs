@@ -38,12 +38,35 @@ struct CatalogFile {
 impl Default for CatalogFile {
     fn default() -> Self {
         let mut provider_enabled = BTreeMap::new();
-        provider_enabled.insert(ProviderId::Gemini.as_slug().to_string(), true);
+        for p in ProviderId::ALL {
+            provider_enabled.insert(p.as_slug().to_string(), true);
+        }
         Self {
             version: 1,
             provider_enabled,
-            models: vec![default_gemini_auto_entry()],
+            models: vec![
+                default_gemini_auto_entry(),
+                default_auto_entry(ProviderId::ChatGpt, "ChatGPT Web - Auto"),
+                default_auto_entry(ProviderId::Claude, "Claude Web - Auto"),
+                default_auto_entry(ProviderId::AiStudio, "AI Studio - Auto"),
+                default_auto_entry(ProviderId::DuckAi, "Duck.ai - Auto"),
+                default_auto_entry(ProviderId::M365Copilot, "M365 Copilot - Auto"),
+            ],
         }
+    }
+}
+
+pub fn default_auto_entry(provider: ProviderId, display_name: &str) -> ModelCatalogEntry {
+    ModelCatalogEntry {
+        id: format!("{}/auto", provider.as_slug()),
+        provider,
+        slug: "auto".to_string(),
+        display_name: display_name.to_string(),
+        remote_model_id: None,
+        supports_reasoning: true,
+        priority: 0,
+        enabled: true,
+        reasoning_override: None,
     }
 }
 
@@ -237,10 +260,13 @@ impl ModelCatalogStore {
 
 fn sort_catalog_models(models: &mut [ModelCatalogEntry]) {
     models.sort_by(|a, b| {
+        let a_gem_auto = u8::from(a.id != DEFAULT_MODEL_ID);
+        let b_gem_auto = u8::from(b.id != DEFAULT_MODEL_ID);
         let a_auto = u8::from(a.slug != "auto");
         let b_auto = u8::from(b.slug != "auto");
-        a_auto
-            .cmp(&b_auto)
+        a_gem_auto
+            .cmp(&b_gem_auto)
+            .then_with(|| a_auto.cmp(&b_auto))
             .then_with(|| a.priority.cmp(&b.priority))
             .then_with(|| a.id.cmp(&b.id))
     });

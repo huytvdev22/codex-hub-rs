@@ -1,6 +1,11 @@
 //! Tauri v2 Control Center cho `codex-hub-rs` — chạy gateway & `ManagedChromeHost` in-process.
 
+use adapter_ai_studio::AiStudioAdapter;
+use adapter_chatgpt::ChatGptAdapter;
+use adapter_claude::ClaudeAdapter;
+use adapter_duck_ai::DuckAiAdapter;
 use adapter_gemini::GeminiAdapter;
+use adapter_m365::M365CopilotAdapter;
 use hub_api::{serve_api, ApiAppState, ApiServerConfig};
 use hub_browser_host::{
     FailoverSettings, LimitStore, ManagedChromeHost, ManagedChromeHostConfig,
@@ -65,7 +70,31 @@ pub fn run() {
     let gemini = Arc::new(GeminiAdapter::new());
     engine.register_text_provider(gemini.clone());
     engine.register_model_discovery(ProviderId::Gemini, gemini.clone());
-    engine.register_usage_limit(ProviderId::Gemini, gemini);
+    engine.register_usage_limit(ProviderId::Gemini, gemini.clone());
+    engine.register_image_provider(ProviderId::Gemini, gemini);
+
+    let chatgpt = Arc::new(ChatGptAdapter::new());
+    engine.register_text_provider(chatgpt.clone());
+    engine.register_model_discovery(ProviderId::ChatGpt, chatgpt.clone());
+    engine.register_usage_limit(ProviderId::ChatGpt, chatgpt);
+
+    let claude = Arc::new(ClaudeAdapter::new());
+    engine.register_text_provider(claude.clone());
+    engine.register_model_discovery(ProviderId::Claude, claude.clone());
+    engine.register_usage_limit(ProviderId::Claude, claude);
+
+    let ai_studio = Arc::new(AiStudioAdapter::new());
+    engine.register_text_provider(ai_studio.clone());
+    engine.register_model_discovery(ProviderId::AiStudio, ai_studio.clone());
+    engine.register_speech_provider(ProviderId::AiStudio, ai_studio);
+
+    let duck_ai = Arc::new(DuckAiAdapter::new());
+    engine.register_text_provider(duck_ai.clone());
+    engine.register_model_discovery(ProviderId::DuckAi, duck_ai);
+
+    let m365 = Arc::new(M365CopilotAdapter::new());
+    engine.register_text_provider(m365.clone());
+    engine.register_model_discovery(ProviderId::M365Copilot, m365);
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let info = GatewayInfo {

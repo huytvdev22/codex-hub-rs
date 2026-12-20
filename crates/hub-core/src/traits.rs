@@ -99,6 +99,15 @@ pub struct ProfileUsageSnapshot {
     pub summary: String,
 }
 
+/// Ảnh tham chiếu đầu vào cho chế độ chỉnh sửa ảnh (`/v1/images/edits`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImageReferenceInput {
+    pub filename: String,
+    pub mime_type: String,
+    pub bytes: Vec<u8>,
+}
+
 /// Yêu cầu tạo/sửa ảnh (Chặng 5).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -106,6 +115,12 @@ pub struct ImageTurnInput {
     pub prompt: String,
     pub profile_id: Option<String>,
     pub size: Option<String>,
+    #[serde(default)]
+    pub aspect_ratio: Option<String>,
+    #[serde(default)]
+    pub reference_images: Vec<ImageReferenceInput>,
+    #[serde(default)]
+    pub model_slug: Option<String>,
 }
 
 /// Kết quả tạo/sửa ảnh.
@@ -118,13 +133,25 @@ pub struct ImageTurnOutput {
     pub height: Option<u32>,
 }
 
-/// Yêu cầu tổng hợp giọng nói TTS (Chặng 5 — AI Studio).
+/// Cấu hình người nói và giọng đọc cho TTS đa nhân vật (AI Studio).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpeechSpeakerConfig {
+    pub speaker: String,
+    pub voice_name: String,
+}
+
+/// Yêu cầu tổng hợp giọng nói TTS (Chặng 5 — AI Studio).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SpeechTurnInput {
     pub text: String,
     pub voice: Option<String>,
     pub model_slug: String,
+    #[serde(default)]
+    pub temperature: Option<f32>,
+    #[serde(default)]
+    pub speakers: Vec<SpeechSpeakerConfig>,
 }
 
 /// Kết quả tổng hợp giọng nói TTS.

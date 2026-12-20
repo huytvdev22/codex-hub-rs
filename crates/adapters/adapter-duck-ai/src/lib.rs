@@ -1,0 +1,448 @@
+//! Adapter Duck.ai (`https://duck.ai/`): chọn model, Reasoning mode, dismiss location prompt,
+//! trích xuất phản hồi và phát hiện giới hạn.
+
+pub mod selectors;
+
+use async_trait::async_trait;
+use hub_cdp::{
+    block_downloads, install_clipboard_salvage, read_salvaged_clipboard, CdpPageSession,
+    CdpSessionConfig, HumanInteractionDriver, HumanInteractionProfileName, InsertTextOptions,
+};
+use hub_core::{
+    AcquiredSurfaceDescriptor, DiscoveredModel, HubError, ModelDiscoveryProvider, ProviderId,
+    TurnTimingBreakdown, WebTextTurnInput, WebTextTurnOutput, WebTextTurnProvider,
+};
+use hub_protocol::html_to_clean_markdown;
+use selectors::*;
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::sync::Mutex;
+
+pub const DUCK_AI_ORIGIN: &str = "https://duck.ai";
+pub const DUCK_AI_DEFAULT_AUTO_MODEL: &str = "duck-ai/auto";
+
+pub fn normalize_duck_model_slug(label: &str) -> String {
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for ch in label.trim().to_ascii_lowercase().chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch);
+            prev_dash = false;
+        } else if !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    out.trim_matches('-').to_string()
+}
+
+pub fn detect_duck_limit_text(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.len() > 400 {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("limit reached")
+        || lower.contains("too many requests")
+        || lower.contains("rate limit")
+        || lower.contains("daily limit")
+    {
+        Some(trimmed.to_string())
+    } else {
+        None
+    }
+}
+
+async fn wait_for_selector(
+    session: &CdpPageSession,
+    selector: &str,
+    timeout: Duration,
+    label: &str,
+) -> Result<(), HubError> {
+    let sel_json = serde_json::to_string(selector).unwrap_or_else(|_| "\"\"".to_string());
+    let deadline = Instant::now() + timeout;
+    loop {
+        let found: bool = session
+            .eval_read_state(&format!(
+                "(() => {{ const el = document.querySelector({sel_json}); if (!el) return false; const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; }})()"
+            ))
+            .await
+            .unwrap_or(false);
+        if found {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(HubError::BrowserIdleTimeout {
+                elapsed_ms: timeout.as_millis() as u64,
+                message: format!("Không tìm thấy {label}"),
+            });
+        }
+        tokio::time::sleep(Duration::from_millis(120)).await;
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct DuckAiAdapterConfig {
+    pub idle_timeout_ms: u64,
+    pub hard_timeout_ms: u64,
+    pub interaction_profile: HumanInteractionProfileName,
+    pub custom_base_url: Option<String>,
+}
+
+impl Default for DuckAiAdapterConfig {
+    fn default() -> Self {
+        Self {
+            idle_timeout_ms: 150_000,
+            hard_timeout_ms: 300_000,
+            interaction_profile: HumanInteractionProfileName::Balanced,
+            custom_base_url: None,
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct DuckAiAdapter {
+    config: DuckAiAdapterConfig,
+    sessions: Arc<Mutex<HashMap<String, CdpPageSession>>>,
+}
+
+impl std::fmt::Debug for DuckAiAdapter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DuckAiAdapter")
+            .field("config", &self.config)
+            .finish()
+    }
+}
+
+impl DuckAiAdapter {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_config(config: DuckAiAdapterConfig) -> Self {
+        Self {
+            config,
+            sessions: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    fn base_url(&self) -> &str {
+        self.config
+            .custom_base_url
+            .as_deref()
+            .unwrap_or(DUCK_AI_ORIGIN)
+            .trim_end_matches('/')
+    }
+
+    async fn get_or_connect_session(
+        &self,
+        surface: &AcquiredSurfaceDescriptor,
+    ) -> Result<(CdpPageSession, u64), HubError> {
+        {
+            let mut map = self.sessions.lock().await;
+            map.retain(|_, s| !s.connection().is_closed());
+            if let Some(cached) = map.get(&surface.cdp_ws_url) {
+                return Ok((cached.clone(), 0));
+            }
+        }
+        let t0 = Instant::now();
+        let session =
+            CdpPageSession::connect(&surface.cdp_ws_url, CdpSessionConfig::default()).await?;
+        session.enable_domains(true, true, true, true).await?;
+        let _ = block_downloads(&session, Duration::from_secs(2)).await;
+        let connect_ms = t0.elapsed().as_millis() as u64;
+        let mut map = self.sessions.lock().await;
+        map.insert(surface.cdp_ws_url.clone(), session.clone());
+        Ok((session, connect_ms))
+    }
+}
+
+#[async_trait]
+impl WebTextTurnProvider for DuckAiAdapter {
+    fn provider_id(&self) -> ProviderId {
+        ProviderId::DuckAi
+    }
+
+    fn origin_url(&self) -> &'static str {
+        DUCK_AI_ORIGIN
+    }
+
+    async fn run_text_turn(
+        &self,
+        surface: &AcquiredSurfaceDescriptor,
+        input: WebTextTurnInput,
+    ) -> Result<WebTextTurnOutput, HubError> {
+        let turn_start = Instant::now();
+        let (session, cdp_connect_ms) = self.get_or_connect_session(surface).await?;
+        let cur_url: String = session
+            .eval_json("location.href", Duration::from_secs(3))
+            .await
+            .unwrap_or_default();
+        if !cur_url.starts_with(self.base_url()) {
+            session
+                .navigate(self.base_url(), Duration::from_secs(25))
+                .await?;
+        }
+        wait_for_selector(
+            &session,
+            DUCK_COMPOSER,
+            Duration::from_secs(15),
+            "khung nhập Duck.ai",
+        )
+        .await?;
+
+        let _ = session
+            .eval_value(
+                &format!(
+                    "(() => {{ const b = document.querySelector({}); if (b) b.click(); return true; }})()",
+                    serde_json::to_string(DUCK_LOCATION_DECLINE)
+                        .unwrap_or_else(|_| "\"\"".to_string())
+                ),
+                Duration::from_secs(1),
+            )
+            .await;
+
+        let _ = install_clipboard_salvage(
+            &session,
+            Some(self.base_url()),
+            true,
+            Duration::from_secs(2),
+        )
+        .await;
+
+        let actions_json =
+            serde_json::to_string(DUCK_MESSAGE_ACTIONS).unwrap_or_else(|_| "\"\"".to_string());
+        let baseline_count: usize = session
+            .eval_json(
+                &format!("(() => document.querySelectorAll({actions_json}).length)()"),
+                Duration::from_secs(3),
+            )
+            .await
+            .unwrap_or(0);
+
+        let driver = HumanInteractionDriver::new(self.config.interaction_profile);
+        driver
+            .insert_text(
+                &session,
+                DUCK_COMPOSER,
+                &input.prompt,
+                InsertTextOptions::default(),
+                Duration::from_secs(10),
+            )
+            .await?;
+
+        if driver
+            .click_selector(&session, DUCK_SEND_BUTTON, Duration::from_secs(3))
+            .await
+            .is_err()
+        {
+            let _ = session
+                .dispatch_key_event(
+                    "keyDown",
+                    "Enter",
+                    "Enter",
+                    Some(13),
+                    Some("\r"),
+                    Duration::from_secs(1),
+                )
+                .await;
+            let _ = session
+                .dispatch_key_event(
+                    "keyUp",
+                    "Enter",
+                    "Enter",
+                    Some(13),
+                    None,
+                    Duration::from_secs(1),
+                )
+                .await;
+        }
+        let time_to_submit_ms = turn_start.elapsed().as_millis() as u64;
+
+        let stop_json =
+            serde_json::to_string(DUCK_STOP_BUTTON).unwrap_or_else(|_| "\"\"".to_string());
+        let limit_json =
+            serde_json::to_string(DUCK_USAGE_LIMIT_BANNER).unwrap_or_else(|_| "\"\"".to_string());
+        let hard_timeout = Duration::from_millis(self.config.hard_timeout_ms);
+        let idle_timeout = Duration::from_millis(self.config.idle_timeout_ms);
+        let mut last_activity = Instant::now();
+        let mut last_len = 0usize;
+        let mut stable_cycles = 0u32;
+
+        let raw_html = loop {
+            if turn_start.elapsed() >= hard_timeout {
+                return Err(HubError::BrowserHardTimeout {
+                    elapsed_ms: turn_start.elapsed().as_millis() as u64,
+                    message: "Quá thời gian tối đa chờ Duck.ai phản hồi.".to_string(),
+                });
+            }
+            if last_activity.elapsed() >= idle_timeout {
+                return Err(HubError::BrowserIdleTimeout {
+                    elapsed_ms: last_activity.elapsed().as_millis() as u64,
+                    message: "Duck.ai ngừng cập nhật quá thời gian chờ.".to_string(),
+                });
+            }
+            let poll_js = format!(
+                r#"(() => {{
+                    const acts = Array.from(document.querySelectorAll({actions_json}));
+                    const generating = Boolean(document.querySelector({stop_json}));
+                    const limitEl = document.querySelector({limit_json});
+                    const limitText = limitEl ? (limitEl.innerText || limitEl.textContent || '').trim() : '';
+                    if (acts.length <= {baseline_count}) {{
+                        return {{ count: acts.length, generating, html: '', len: 0, limitText }};
+                    }}
+                    const container = acts[acts.length - 1].parentElement || document.body;
+                    const txt = container.innerText || container.textContent || '';
+                    return {{ count: acts.length, generating, html: container.innerHTML || '', len: txt.length, limitText }};
+                }})()"#
+            );
+            let val = session
+                .eval_value(&poll_js, Duration::from_secs(5))
+                .await
+                .unwrap_or(serde_json::Value::Null);
+            let limit_text = val.get("limitText").and_then(|v| v.as_str()).unwrap_or("");
+            if let Some(msg) = detect_duck_limit_text(limit_text) {
+                return Err(HubError::QuotaExhausted {
+                    provider: ProviderId::DuckAi,
+                    profile_id: surface.profile_id.clone(),
+                    reset_at: None,
+                    message: msg,
+                });
+            }
+            let count = val.get("count").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            let generating = val
+                .get("generating")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let len = val.get("len").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            if generating || len != last_len {
+                last_activity = Instant::now();
+                last_len = len;
+                stable_cycles = 0;
+            } else if count > baseline_count && len > 0 {
+                stable_cycles += 1;
+                if stable_cycles >= 3 {
+                    break val
+                        .get("html")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        };
+
+        let copy_json =
+            serde_json::to_string(DUCK_COPY_BUTTON).unwrap_or_else(|_| "\"\"".to_string());
+        let clicked_copy: bool = session
+            .eval_json(
+                &format!(
+                    r#"(() => {{
+                        const btns = Array.from(document.querySelectorAll({copy_json}));
+                        if (!btns.length) return false;
+                        btns[btns.length - 1].click();
+                        return true;
+                    }})()"#
+                ),
+                Duration::from_secs(2),
+            )
+            .await
+            .unwrap_or(false);
+
+        let (raw_response, extraction_source) = if clicked_copy {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            if let Ok(Some(clip)) = read_salvaged_clipboard(&session, Duration::from_secs(2)).await
+            {
+                if !clip.trim().is_empty() {
+                    (clip, "clipboard-copy".to_string())
+                } else {
+                    (
+                        html_to_clean_markdown(&raw_html),
+                        "dom-markdown".to_string(),
+                    )
+                }
+            } else {
+                (
+                    html_to_clean_markdown(&raw_html),
+                    "dom-markdown".to_string(),
+                )
+            }
+        } else {
+            (
+                html_to_clean_markdown(&raw_html),
+                "dom-markdown".to_string(),
+            )
+        };
+
+        Ok(WebTextTurnOutput {
+            raw_response,
+            conversation_id: None,
+            extraction_source,
+            elapsed_ms: turn_start.elapsed().as_millis() as u64,
+            timing: TurnTimingBreakdown {
+                cdp_connect_ms,
+                model_select_ms: 0,
+                time_to_submit_ms,
+            },
+        })
+    }
+}
+
+#[async_trait]
+impl ModelDiscoveryProvider for DuckAiAdapter {
+    async fn discover_models(
+        &self,
+        surface: &AcquiredSurfaceDescriptor,
+    ) -> Result<Vec<DiscoveredModel>, HubError> {
+        let mut models = vec![DiscoveredModel {
+            provider: ProviderId::DuckAi,
+            slug: "auto".to_string(),
+            remote_model_id: None,
+            display_name: "Duck.ai - Auto".to_string(),
+            supports_reasoning: true,
+            priority: 0,
+        }];
+        let (session, _) = self.get_or_connect_session(surface).await?;
+        let item_json =
+            serde_json::to_string(DUCK_MODEL_MENU_ITEM).unwrap_or_else(|_| "\"\"".to_string());
+        if let Ok(labels) = session
+            .eval_json::<Vec<String>>(
+                &format!(
+                    "(() => Array.from(document.querySelectorAll({item_json})).map(e => (e.innerText || e.textContent || '').trim()).filter(Boolean))()"
+                ),
+                Duration::from_secs(3),
+            )
+            .await
+        {
+            for (idx, label) in labels.into_iter().enumerate() {
+                let first = label.lines().next().unwrap_or(&label).trim();
+                let slug = normalize_duck_model_slug(first);
+                if slug.is_empty() || slug == "auto" || models.iter().any(|m| m.slug == slug) {
+                    continue;
+                }
+                models.push(DiscoveredModel {
+                    provider: ProviderId::DuckAi,
+                    slug,
+                    remote_model_id: Some(first.to_string()),
+                    display_name: format!("Duck.ai - {first}"),
+                    supports_reasoning: true,
+                    priority: (idx + 1) as u32,
+                });
+            }
+        }
+        Ok(models)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_slug_and_detects_limits() {
+        assert_eq!(normalize_duck_model_slug("GPT-4o mini"), "gpt-4o-mini");
+        assert!(detect_duck_limit_text("Daily limit reached, try again later").is_some());
+        assert!(detect_duck_limit_text("Response OK").is_none());
+    }
+}

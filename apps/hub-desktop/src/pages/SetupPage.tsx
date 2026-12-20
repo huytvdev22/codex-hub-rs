@@ -15,11 +15,11 @@ import { DetectedBrowser, hubApi, ProfileItem } from "../lib/api";
 
 const PROVIDERS = [
   { id: "gemini", name: "Google Gemini", available: true },
-  { id: "chatgpt", name: "ChatGPT Web", available: false },
-  { id: "claude", name: "Claude Web", available: false },
-  { id: "ai-studio", name: "Google AI Studio", available: false },
-  { id: "duck-ai", name: "Duck.ai", available: false },
-  { id: "m365-copilot", name: "M365 Copilot", available: false },
+  { id: "chatgpt", name: "ChatGPT Web", available: true },
+  { id: "claude", name: "Claude Web", available: true },
+  { id: "ai-studio", name: "Google AI Studio", available: true },
+  { id: "duck-ai", name: "Duck.ai", available: true },
+  { id: "m365-copilot", name: "M365 Copilot", available: true },
 ];
 
 export function SetupPage({ notify }: { notify: (msg: string) => void }) {

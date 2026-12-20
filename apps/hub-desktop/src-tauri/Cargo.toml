@@ -11,7 +11,12 @@ authors = ["HUYTV <huytvdev22@gmail.com>"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+adapter-ai-studio = { path = "../../../crates/adapters/adapter-ai-studio" }
+adapter-chatgpt = { path = "../../../crates/adapters/adapter-chatgpt" }
+adapter-claude = { path = "../../../crates/adapters/adapter-claude" }
+adapter-duck-ai = { path = "../../../crates/adapters/adapter-duck-ai" }
 adapter-gemini = { path = "../../../crates/adapters/adapter-gemini" }
+adapter-m365 = { path = "../../../crates/adapters/adapter-m365" }
 hub-api = { path = "../../../crates/hub-api" }
 hub-browser-host = { path = "../../../crates/hub-browser-host" }
 hub-core = { path = "../../../crates/hub-core" }

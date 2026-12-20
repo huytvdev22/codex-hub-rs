@@ -1,7 +1,12 @@
 //! CLI `codex-hub`: chẩn đoán (`doctor`), quản lý đa profile (`profiles`),
 //! cài đặt *Chrome for Testing* (`browser install`) và kiểm thử CDP thực tế (`cdp-smoke`).
 
+use adapter_ai_studio::AiStudioAdapter;
+use adapter_chatgpt::ChatGptAdapter;
+use adapter_claude::ClaudeAdapter;
+use adapter_duck_ai::DuckAiAdapter;
 use adapter_gemini::GeminiAdapter;
+use adapter_m365::M365CopilotAdapter;
 use anyhow::{bail, Context};
 use clap::{Parser, Subcommand};
 use hub_api::{serve_api, ApiAppState, ApiServerConfig};
@@ -258,7 +263,31 @@ fn build_gemini_runtime(
     let gemini = Arc::new(GeminiAdapter::new());
     engine.register_text_provider(gemini.clone());
     engine.register_model_discovery(ProviderId::Gemini, gemini.clone());
-    engine.register_usage_limit(ProviderId::Gemini, gemini);
+    engine.register_usage_limit(ProviderId::Gemini, gemini.clone());
+    engine.register_image_provider(ProviderId::Gemini, gemini);
+
+    let chatgpt = Arc::new(ChatGptAdapter::new());
+    engine.register_text_provider(chatgpt.clone());
+    engine.register_model_discovery(ProviderId::ChatGpt, chatgpt.clone());
+    engine.register_usage_limit(ProviderId::ChatGpt, chatgpt);
+
+    let claude = Arc::new(ClaudeAdapter::new());
+    engine.register_text_provider(claude.clone());
+    engine.register_model_discovery(ProviderId::Claude, claude.clone());
+    engine.register_usage_limit(ProviderId::Claude, claude);
+
+    let ai_studio = Arc::new(AiStudioAdapter::new());
+    engine.register_text_provider(ai_studio.clone());
+    engine.register_model_discovery(ProviderId::AiStudio, ai_studio.clone());
+    engine.register_speech_provider(ProviderId::AiStudio, ai_studio);
+
+    let duck_ai = Arc::new(DuckAiAdapter::new());
+    engine.register_text_provider(duck_ai.clone());
+    engine.register_model_discovery(ProviderId::DuckAi, duck_ai);
+
+    let m365 = Arc::new(M365CopilotAdapter::new());
+    engine.register_text_provider(m365.clone());
+    engine.register_model_discovery(ProviderId::M365Copilot, m365);
     (host, engine)
 }
 
@@ -556,10 +585,36 @@ fn run_doctor(as_json: bool) -> anyhow::Result<()> {
 fn run_info() -> anyhow::Result<()> {
     let api_cfg = hub_api::ApiServerConfig::default();
     println!("codex-hub-rs v{}", env!("CARGO_PKG_VERSION"));
+    println!("Adapters (6)  :");
     println!(
-        "MVP 1 Adapter : {} ({})",
+        "  - {} ({}) [text, discovery, limits, image]",
         ProviderId::Gemini.display_name(),
         adapter_gemini::GEMINI_DEFAULT_AUTO_MODEL
+    );
+    println!(
+        "  - {} ({}) [text, discovery, limits]",
+        ProviderId::ChatGpt.display_name(),
+        adapter_chatgpt::CHATGPT_DEFAULT_AUTO_MODEL
+    );
+    println!(
+        "  - {} ({}) [text, discovery, limits]",
+        ProviderId::Claude.display_name(),
+        adapter_claude::CLAUDE_DEFAULT_AUTO_MODEL
+    );
+    println!(
+        "  - {} ({}) [text, discovery, parallel-tts]",
+        ProviderId::AiStudio.display_name(),
+        adapter_ai_studio::AI_STUDIO_DEFAULT_AUTO_MODEL
+    );
+    println!(
+        "  - {} ({}) [text, discovery]",
+        ProviderId::DuckAi.display_name(),
+        adapter_duck_ai::DUCK_AI_DEFAULT_AUTO_MODEL
+    );
+    println!(
+        "  - {} ({}) [text, discovery]",
+        ProviderId::M365Copilot.display_name(),
+        adapter_m365::M365_DEFAULT_AUTO_MODEL
     );
     println!("API mặc định  : http://{}:{}", api_cfg.host, api_cfg.port);
     println!(

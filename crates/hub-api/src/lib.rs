@@ -1,6 +1,7 @@
 //! HTTP/SSE Gateway (`axum` + `utoipa` OpenAPI 3.0.3) tương thích OpenAI Responses API & Codex CLI.
 
 pub mod admin_extra;
+pub mod media;
 pub mod routes;
 pub mod schema;
 pub mod sse;
@@ -23,6 +24,7 @@ pub use admin_extra::{
     ROUTE_ADMIN_PROFILE_LOGIN, ROUTE_ADMIN_PROFILE_PAUSE, ROUTE_ADMIN_PROFILE_RESUME,
     ROUTE_ADMIN_PROFILE_WINDOW_MODE, ROUTE_ADMIN_SETTINGS,
 };
+pub use media::ROUTE_V1BETA_TTS;
 pub use routes::{
     build_openapi_3_0_3_json, ApiDoc, REGISTERED_API_ROUTES, ROUTE_ADMIN_CANCEL_TURN,
     ROUTE_ADMIN_CANCEL_TURNS, ROUTE_ADMIN_DRAIN, ROUTE_ADMIN_INTERRUPT_TURN, ROUTE_ADMIN_LIMITS,
@@ -85,6 +87,12 @@ pub fn build_router(state: ApiAppState) -> Router {
         .route(ROUTE_V1_RESPONSES_COMPACT, post(routes::compact_response))
         .route(ROUTE_V2_RESPONSES, post(routes::create_v2_response))
         .route(ROUTE_V1_LIMITS, get(routes::list_limits))
+        .route(
+            ROUTE_V1_IMAGES_GENERATIONS,
+            post(media::create_image_generation),
+        )
+        .route(ROUTE_V1_IMAGES_EDITS, post(media::create_image_edit))
+        .route(ROUTE_V1BETA_TTS, post(media::gemini_tts_generate))
         .route(ROUTE_ADMIN_DRAIN, post(routes::admin_drain))
         .route(ROUTE_ADMIN_RESUME, post(routes::admin_resume))
         .route(ROUTE_ADMIN_SHUTDOWN, post(routes::admin_shutdown))
@@ -189,8 +197,10 @@ mod tests {
         FailoverSettings, LimitStore, ProfileFailoverCoordinator, ProfileStore,
     };
     use hub_core::{
-        AcquiredSurfaceDescriptor, BrowserSurfaceHost, BrowserWindowMode, ProviderId,
-        SurfaceAcquireRequest, WebTextTurnInput, WebTextTurnOutput, WebTextTurnProvider,
+        AcquiredSurfaceDescriptor, BrowserSurfaceHost, BrowserWindowMode, ImageGenerationProvider,
+        ImageTurnInput, ImageTurnOutput, ProviderId, SpeechSynthesisProvider, SpeechTurnInput,
+        SpeechTurnOutput, SurfaceAcquireRequest, WebTextTurnInput, WebTextTurnOutput,
+        WebTextTurnProvider,
     };
     use hub_turn_engine::{ModelCatalogStore, TelemetryStore, TurnEngineConfig};
     use serde_json::{json, Value};
@@ -259,11 +269,46 @@ mod tests {
         }
     }
 
+    #[async_trait::async_trait]
+    impl ImageGenerationProvider for FakeGemini {
+        async fn generate_image(
+            &self,
+            _surface: &AcquiredSurfaceDescriptor,
+            input: ImageTurnInput,
+        ) -> Result<ImageTurnOutput, HubError> {
+            let tag = format!("img:{}:refs={}", input.prompt, input.reference_images.len());
+            Ok(ImageTurnOutput {
+                mime_type: "image/png".into(),
+                bytes: tag.into_bytes(),
+                width: Some(1024),
+                height: Some(1024),
+            })
+        }
+    }
+
+    struct FakeAiStudio;
+    #[async_trait::async_trait]
+    impl SpeechSynthesisProvider for FakeAiStudio {
+        async fn synthesize_speech(
+            &self,
+            _surface: &AcquiredSurfaceDescriptor,
+            input: SpeechTurnInput,
+        ) -> Result<SpeechTurnOutput, HubError> {
+            Ok(SpeechTurnOutput {
+                mime_type: "audio/wav".into(),
+                audio_bytes: format!("wav:{}", input.text).into_bytes(),
+            })
+        }
+    }
+
     fn setup_router(tmp: &std::path::Path) -> Router {
         let profiles = ProfileStore::new(tmp);
         profiles
             .create_profile(ProviderId::Gemini, "main", Some("Main"))
             .expect("profile");
+        profiles
+            .create_profile(ProviderId::AiStudio, "tts", Some("TTS"))
+            .expect("tts profile");
         let limits = LimitStore::new(tmp);
         let failover =
             ProfileFailoverCoordinator::new(profiles, limits.clone(), FailoverSettings::default());
@@ -275,7 +320,10 @@ mod tests {
             TelemetryStore::new(tmp),
             TurnEngineConfig::default(),
         ));
-        engine.register_text_provider(Arc::new(FakeGemini));
+        let fg = Arc::new(FakeGemini);
+        engine.register_text_provider(fg.clone());
+        engine.register_image_provider(ProviderId::Gemini, fg);
+        engine.register_speech_provider(ProviderId::AiStudio, Arc::new(FakeAiStudio));
         let (tx, _rx) = watch::channel(false);
         build_router(ApiAppState {
             hub_home: tmp.to_path_buf(),
@@ -515,7 +563,7 @@ mod tests {
             .await
             .unwrap();
         let list: Value = serde_json::from_str(&read_body_string(r).await).unwrap();
-        assert_eq!(list["data"].as_array().unwrap().len(), 2);
+        assert_eq!(list["data"].as_array().unwrap().len(), 3);
 
         // Settings GET & PUT
         let r = app
@@ -558,6 +606,121 @@ mod tests {
                 .unwrap();
             assert_eq!(r.status(), StatusCode::OK, "failed {path}");
         }
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn serves_images_generations_edits_and_gemini_tts() {
+        use base64::Engine;
+        let tmp = std::env::temp_dir().join(format!("codex-hub-api-media-{}", Uuid::new_v4()));
+        let app = setup_router(&tmp);
+
+        // POST /v1/images/generations
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/images/generations")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({ "prompt": "meo", "size": "1024x1024" }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let body: Value = serde_json::from_str(&read_body_string(r).await).unwrap();
+        let b64 = body["data"][0]["b64_json"].as_str().unwrap();
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .unwrap();
+        assert_eq!(String::from_utf8(decoded).unwrap(), "img:meo:refs=0");
+
+        // POST /v1/images/edits (JSON)
+        let ref_b64 = base64::engine::general_purpose::STANDARD.encode(b"ref-img");
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/images/edits")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({ "prompt": "doi nen", "image_base64": ref_b64 }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let body: Value = serde_json::from_str(&read_body_string(r).await).unwrap();
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(body["data"][0]["b64_json"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(String::from_utf8(decoded).unwrap(), "img:doi nen:refs=1");
+
+        // POST /v1/images/edits (multipart/form-data)
+        let boundary = "----CodexHubBoundary";
+        let mp_body = format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\nve lai\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"image\"; filename=\"src.png\"\r\nContent-Type: image/png\r\n\r\nPNGDATA\r\n--{boundary}--\r\n"
+        );
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/images/edits")
+                    .header(
+                        "content-type",
+                        format!("multipart/form-data; boundary={boundary}"),
+                    )
+                    .body(Body::from(mp_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let body: Value = serde_json::from_str(&read_body_string(r).await).unwrap();
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(body["data"][0]["b64_json"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(String::from_utf8(decoded).unwrap(), "img:ve lai:refs=1");
+
+        // POST /v1beta/models/gemini-2.5-pro-preview-tts:generateContent
+        let r = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1beta/models/gemini-2.5-pro-preview-tts:generateContent")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "contents": [{ "parts": [{ "text": "Xin chao TTS" }] }],
+                            "generationConfig": {
+                                "temperature": 0.7,
+                                "speechConfig": {
+                                    "voiceConfig": { "prebuiltVoiceConfig": { "voiceName": "Puck" } }
+                                }
+                            }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let tts: Value = serde_json::from_str(&read_body_string(r).await).unwrap();
+        let inline = tts["candidates"][0]["content"]["parts"][0]["inlineData"]["data"]
+            .as_str()
+            .unwrap();
+        let wav = base64::engine::general_purpose::STANDARD
+            .decode(inline)
+            .unwrap();
+        assert_eq!(String::from_utf8(wav).unwrap(), "wav:Xin chao TTS");
 
         let _ = fs::remove_dir_all(&tmp);
     }

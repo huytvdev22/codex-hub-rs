@@ -7,6 +7,11 @@ members = [
     "crates/hub-browser-host",
     "crates/hub-turn-engine",
     "crates/adapters/adapter-gemini",
+    "crates/adapters/adapter-chatgpt",
+    "crates/adapters/adapter-claude",
+    "crates/adapters/adapter-ai-studio",
+    "crates/adapters/adapter-duck-ai",
+    "crates/adapters/adapter-m365",
     "crates/hub-api",
     "crates/hub-cli",
 ]
@@ -20,7 +25,7 @@ authors = ["HUYTV <huytvdev22@gmail.com>"]
 [workspace.dependencies]
 anyhow = "1"
 async-trait = "0.1"
-axum = "0.8"
+axum = { version = "0.8", features = ["multipart"] }
 base64 = "0.22"
 clap = { version = "4", features = ["derive"] }
 dirs = "7"
@@ -51,3 +56,8 @@ hub-browser-host = { path = "crates/hub-browser-host" }
 hub-turn-engine = { path = "crates/hub-turn-engine" }
 hub-api = { path = "crates/hub-api" }
 adapter-gemini = { path = "crates/adapters/adapter-gemini" }
+adapter-chatgpt = { path = "crates/adapters/adapter-chatgpt" }
+adapter-claude = { path = "crates/adapters/adapter-claude" }
+adapter-ai-studio = { path = "crates/adapters/adapter-ai-studio" }
+adapter-duck-ai = { path = "crates/adapters/adapter-duck-ai" }
+adapter-m365 = { path = "crates/adapters/adapter-m365" }

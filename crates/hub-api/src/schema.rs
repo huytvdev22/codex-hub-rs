@@ -300,3 +300,58 @@ pub struct BrowsersListResponse {
     pub object: String,
     pub data: Vec<DetectedBrowserDto>,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ImagesGenerateRequest {
+    pub prompt: String,
+    pub model: Option<String>,
+    pub size: Option<String>,
+    pub aspect_ratio: Option<String>,
+    pub profile_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ImageEditInputItem {
+    pub filename: Option<String>,
+    pub mime_type: Option<String>,
+    pub b64_json: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ImagesEditRequest {
+    pub prompt: String,
+    pub model: Option<String>,
+    pub size: Option<String>,
+    pub aspect_ratio: Option<String>,
+    pub profile_id: Option<String>,
+    pub image_base64: Option<String>,
+    #[serde(default)]
+    pub images: Vec<ImageEditInputItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct GeneratedImageDto {
+    pub b64_json: String,
+    pub mime_type: String,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ImagesResponse {
+    pub created: u64,
+    pub data: Vec<GeneratedImageDto>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct GeminiTtsRequest {
+    pub contents: serde_json::Value,
+    #[serde(rename = "generationConfig")]
+    pub generation_config: Option<serde_json::Value>,
+    pub profile_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct GeminiTtsResponse {
+    pub candidates: serde_json::Value,
+}
