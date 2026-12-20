@@ -1,0 +1,45 @@
+//! Chuyển HTML sang Markdown sạch bằng `htmd`, khử `&#x20;` và `\` hardbreak cuối dòng (#134).
+
+use htmd::convert;
+
+/// Chuyển đổi chuỗi HTML lấy từ DOM web provider sang Markdown sạch.
+pub fn html_to_clean_markdown(html: &str) -> String {
+    if html.trim().is_empty() {
+        return String::new();
+    }
+    let raw_md = convert(html).unwrap_or_else(|_| html.to_string());
+    let cleaned = raw_md
+        .replace("&#x20;", " ")
+        .lines()
+        .map(|line| line.strip_suffix('\\').unwrap_or(line).trim_end())
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    // Gom tối đa 2 dòng trống liên tiếp
+    let mut out = Vec::new();
+    let mut empty_streak = 0usize;
+    for line in cleaned.lines() {
+        if line.is_empty() {
+            empty_streak += 1;
+            if empty_streak <= 1 {
+                out.push("");
+            }
+        } else {
+            empty_streak = 0;
+            out.push(line);
+        }
+    }
+    out.join("\n").trim().to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn converts_html_to_clean_markdown() {
+        let md = html_to_clean_markdown("<h2>Tiêu đề</h2><p>Xin chào <strong>Rust</strong></p>");
+        assert!(md.contains("Tiêu đề"));
+        assert!(md.contains("**Rust**"));
+    }
+}

@@ -1,0 +1,10 @@
+[package]
+name = "hub-turn-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+hub-core.workspace = true
+serde.workspace = true

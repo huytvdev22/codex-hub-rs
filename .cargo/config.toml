@@ -1,0 +1,6 @@
+# Cấu hình Cargo tối ưu cho máy Mac Apple Silicon (M1 16GB RAM)
+[build]
+jobs = 4
+
+[term]
+color = "always"

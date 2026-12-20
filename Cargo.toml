@@ -1,0 +1,38 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/hub-core",
+    "crates/hub-protocol",
+    "crates/hub-cdp",
+    "crates/hub-browser-host",
+    "crates/hub-turn-engine",
+    "crates/adapters/adapter-gemini",
+    "crates/hub-api",
+    "crates/hub-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["HUYTV <huytvdev22@gmail.com>"]
+
+[workspace.dependencies]
+anyhow = "1"
+async-trait = "0.1"
+clap = { version = "4", features = ["derive"] }
+dirs = "7"
+htmd = "0.8"
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tiktoken-rs = "0.12"
+uuid = { version = "1", features = ["v4", "serde"] }
+
+# Crates nội bộ
+hub-core = { path = "crates/hub-core" }
+hub-protocol = { path = "crates/hub-protocol" }
+hub-browser-host = { path = "crates/hub-browser-host" }
+hub-api = { path = "crates/hub-api" }
+adapter-gemini = { path = "crates/adapters/adapter-gemini" }

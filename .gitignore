@@ -1,0 +1,23 @@
+# Build artifacts
+/target/
+**/target/
+**/node_modules/
+**/dist/
+**/build/
+**/release/
+**/*.rs.bk
+
+# OS & IDE
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# Logs, secrets & local data
+*.log
+.env
+.env.*
+*.codexprofiles
+tmp/
+.codex-hub-local/

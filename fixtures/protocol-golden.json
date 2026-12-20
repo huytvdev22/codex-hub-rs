@@ -1,0 +1,170 @@
+{
+  "version": 1,
+  "description": "Bộ dữ liệu tổng hợp (synthetic golden parity cases) kiểm chứng lõi hub-protocol trước khi nối CDP.",
+  "parserCases": [
+    {
+      "id": "final_answer_standard_4_tick",
+      "raw": "````markdown\n<webResponse>\nXin chào từ **Gemini Web**!\n</webResponse>\n````",
+      "expectedKind": "final_answer",
+      "expectedContentContains": "Xin chào từ **Gemini Web**!",
+      "expectedHasEnvelope": true
+    },
+    {
+      "id": "final_answer_webresponse_lang_fence_167",
+      "raw": "```webResponse\nNội dung bọc bằng nhãn ngôn ngữ webResponse.\n```",
+      "expectedKind": "final_answer",
+      "expectedContentContains": "Nội dung bọc bằng nhãn ngôn ngữ webResponse.",
+      "expectedHasEnvelope": true
+    },
+    {
+      "id": "final_answer_xml_fence_145",
+      "raw": "```xml\n<webResponse>\nBọc bằng xml fence.\n</webResponse>\n```",
+      "expectedKind": "final_answer",
+      "expectedContentContains": "Bọc bằng xml fence.",
+      "expectedHasEnvelope": true
+    },
+    {
+      "id": "final_answer_nested_3_tick_with_example_close_228",
+      "raw": "````markdown\n<webResponse>\nVí dụ cấu trúc:\n```xml\n<webResponse>\nMinh họa\n</webResponse>\n```\nKết thúc thật ở dòng dưới.\n</webResponse>\n````",
+      "expectedKind": "final_answer",
+      "expectedContentContains": "Kết thúc thật ở dòng dưới.",
+      "expectedHasEnvelope": true
+    },
+    {
+      "id": "final_answer_gemini_trailing_noise_190",
+      "raw": "````markdown\n<webResponse>\nĐã xử lý xong.\n</webResponse>\n```` Grok\n\n```",
+      "expectedKind": "final_answer",
+      "expectedContentContains": "Đã xử lý xong.",
+      "expectedHasEnvelope": true
+    },
+    {
+      "id": "final_answer_inline_backtick_148",
+      "raw": "`<webResponse>Trả lời gọn 1 dòng</webResponse>`",
+      "expectedKind": "final_answer",
+      "expectedContentContains": "Trả lời gọn 1 dòng",
+      "expectedHasEnvelope": true
+    },
+    {
+      "id": "final_answer_fenced_tool_call_example_132",
+      "raw": "````markdown\n<webResponse>\nĐây là tài liệu ví dụ:\n```xml\n<tool_call>\n{\"name\":\"exec_command\",\"arguments\":{\"cmd\":\"ls\"}}\n</tool_call>\n```\n</webResponse>\n````",
+      "expectedKind": "final_answer",
+      "expectedContentContains": "Đây là tài liệu ví dụ:",
+      "expectedHasEnvelope": true
+    },
+    {
+      "id": "tool_call_single_with_step_note_and_preamble_131",
+      "raw": "````markdown\n<webResponse>\n<step_note>\n- Mục tiêu: Đọc Cargo.toml\n</step_note>\nMình kiểm tra file cấu hình trước nhé.\n<tool_call>\n{\"name\":\"read_file\",\"arguments\":{\"path\":\"Cargo.toml\"}}\n</tool_call>\n</webResponse>\n````",
+      "expectedKind": "tool_calls",
+      "expectedToolNames": ["read_file"],
+      "expectedCommentaryContains": "Mục tiêu: Đọc Cargo.toml"
+    },
+    {
+      "id": "tool_call_parallel_batch",
+      "raw": "````markdown\n<webResponse>\n<tool_call>\n{\"name\":\"read_file\",\"arguments\":{\"path\":\"README.md\"}}\n</tool_call>\n<tool_call>\n{\"name\":\"exec_command\",\"arguments\":{\"cmd\":\"git status\"}}\n</tool_call>\n</webResponse>\n````",
+      "expectedKind": "tool_calls",
+      "expectedToolNames": ["read_file", "exec_command"]
+    },
+    {
+      "id": "tool_call_trailing_prose_blocked_140",
+      "raw": "````markdown\n<webResponse>\n<tool_call>\n{\"name\":\"exec_command\",\"arguments\":{\"cmd\":\"ls\"}}\n</tool_call>\nMình sẽ báo cáo kết quả sơ bộ ngay tại đây.\n</webResponse>\n````",
+      "expectedKind": "protocol_error",
+      "expectedErrorCode": "MIXED_TOOL_AND_TEXT_CONTENT"
+    },
+    {
+      "id": "apply_patch_valid_add_update_delete",
+      "raw": "````markdown\n<webResponse>\n<custom_tool_call name=\"apply_patch\">\n*** Begin Patch\n*** Add File: src/hello.rs\n+pub fn hi() {}\n*** Update File: src/lib.rs\n@@ fn main @@\n-old();\n+new();\n*** Delete File: src/obsolete.rs\n*** End Patch\n</custom_tool_call>\n</webResponse>\n````",
+      "expectedKind": "tool_calls",
+      "expectedToolNames": ["apply_patch"]
+    },
+    {
+      "id": "apply_patch_missing_plus_in_add_file",
+      "raw": "````markdown\n<webResponse>\n<custom_tool_call name=\"apply_patch\">\n*** Begin Patch\n*** Add File: src/hello.rs\npub fn hi() {}\n*** End Patch\n</custom_tool_call>\n</webResponse>\n````",
+      "expectedKind": "protocol_error",
+      "expectedErrorCode": "INVALID_PATCH_GRAMMAR"
+    },
+    {
+      "id": "apply_patch_collapsed_dollar_lines_196",
+      "raw": "````markdown\n<webResponse>\n<custom_tool_call name=\"apply_patch\">\n*** Begin Patch\n*** Update File: src/template.ts\n@@ build @@\n+const msg = `hello ${userName} from ${workspaceName} with extra padding to exceed 100 chars`;  -  const oldMsg = 'bye';\n*** End Patch\n</custom_tool_call>\n</webResponse>\n````",
+      "expectedKind": "protocol_error",
+      "expectedErrorCode": "INVALID_PATCH_GRAMMAR"
+    },
+    {
+      "id": "multiple_response_envelopes_136",
+      "raw": "<webResponse>\nKhối 1\n</webResponse>\n<webResponse>\nKhối 2\n</webResponse>",
+      "expectedKind": "protocol_error",
+      "expectedErrorCode": "MULTIPLE_RESPONSE_ENVELOPES"
+    },
+    {
+      "id": "forbidden_thought_block",
+      "raw": "````markdown\n<webResponse>\n<thought>đang suy nghĩ</thought>\nXong.\n</webResponse>\n````",
+      "expectedKind": "protocol_error",
+      "expectedErrorCode": "FORBIDDEN_THOUGHT_BLOCK"
+    },
+    {
+      "id": "canned_refusal_vietnamese_191",
+      "raw": "Tôi chỉ là một mô hình ngôn ngữ nên tôi không thể giúp bạn việc đó.",
+      "expectedKind": "protocol_error",
+      "expectedErrorCode": "CANNED_REFUSAL"
+    },
+    {
+      "id": "canned_refusal_english_191",
+      "raw": "As a language model, I cannot assist with that request.",
+      "expectedKind": "protocol_error",
+      "expectedErrorCode": "CANNED_REFUSAL"
+    },
+    {
+      "id": "structured_json_valid_fenced_134",
+      "raw": "```json\n{\"status\": \"ok\", \"count\": 3}\n```",
+      "structuredJsonOutput": true,
+      "expectedKind": "final_answer",
+      "expectedContentContains": "\"count\":3"
+    },
+    {
+      "id": "structured_json_invalid_134",
+      "raw": "```json\n{status: broken}\n```",
+      "structuredJsonOutput": true,
+      "expectedKind": "protocol_error",
+      "expectedErrorCode": "INVALID_JSON_SCHEMA_OUTPUT"
+    },
+    {
+      "id": "missing_envelope_on_raw_tool_call",
+      "raw": "<tool_call>\n{\"name\":\"exec_command\",\"arguments\":{\"cmd\":\"pwd\"}}\n</tool_call>",
+      "expectedKind": "protocol_error",
+      "expectedErrorCode": "MISSING_RESPONSE_ENVELOPE"
+    }
+  ],
+  "normalizerCases": [
+    {
+      "id": "preserves_trailing_tool_results_after_command_sessions_185",
+      "payload": {
+        "model": "gemini/auto",
+        "stream": true,
+        "input": [
+          {
+            "role": "user",
+            "content": "Kiểm tra git status giúp mình"
+          },
+          {
+            "type": "function_call",
+            "call_id": "call_1",
+            "name": "exec_command",
+            "arguments": "{\"cmd\":\"git status -s\"}"
+          },
+          {
+            "type": "function_call_output",
+            "call_id": "call_1",
+            "output": "M README.md"
+          },
+          {
+            "role": "developer",
+            "content": "<command_sessions>active=0</command_sessions>"
+          }
+        ]
+      },
+      "expectedTrailingCount": 1,
+      "expectedCallId": "call_1",
+      "expectedToolName": "exec_command",
+      "expectedCallSummary": "git status -s"
+    }
+  ]
+}

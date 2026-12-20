@@ -1,0 +1,195 @@
+//! Các Capability Traits định nghĩa hợp đồng mở rộng đa adapter và trình duyệt.
+
+use crate::canonical::NormalizedDocumentAttachment;
+use crate::error::HubError;
+use crate::provider::ProviderId;
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+
+/// Chế độ hiển thị của tiến trình trình duyệt do `hub-browser-host` quản lý.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum BrowserWindowMode {
+    /// Chạy ngầm không hiện cửa sổ hay icon Dock/Taskbar (`--headless=new`).
+    #[default]
+    HeadlessNew,
+    /// Mở cửa sổ thật để đăng nhập Google/Microsoft hoặc debug DOM trực tiếp.
+    Headed,
+}
+
+/// Yêu cầu cấp phát một tab trình duyệt cho lượt chạy hiện tại.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SurfaceAcquireRequest {
+    pub provider: ProviderId,
+    pub profile_id: String,
+    pub conversation_key: Option<String>,
+    pub existing_conversation_id: Option<String>,
+    pub mode: BrowserWindowMode,
+}
+
+/// Mô tả tab trình duyệt đã sẵn sàng kết nối CDP.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AcquiredSurfaceDescriptor {
+    pub surface_id: String,
+    pub provider: ProviderId,
+    pub profile_id: String,
+    pub cdp_ws_url: String,
+    pub target_url: String,
+    pub reused: bool,
+    pub acquire_ms: u64,
+}
+
+/// Yêu cầu gửi một prompt text xuống Web AI provider.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebTextTurnInput {
+    pub prompt: String,
+    pub model_slug: String,
+    pub reasoning_effort: Option<String>,
+    pub conversation_key: Option<String>,
+    pub existing_conversation_id: Option<String>,
+    pub documents: Vec<NormalizedDocumentAttachment>,
+    pub fallback_prompt_without_documents: Option<String>,
+}
+
+/// Kết quả thô từ lượt chạy Web AI trước khi parse `<webResponse>`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebTextTurnOutput {
+    pub raw_response: String,
+    pub conversation_id: Option<String>,
+    pub extraction_source: String,
+    pub elapsed_ms: u64,
+}
+
+/// Model được khám phá thực tế từ UI của một profile cụ thể.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiscoveredModel {
+    pub provider: ProviderId,
+    pub slug: String,
+    pub remote_model_id: Option<String>,
+    pub display_name: String,
+    pub supports_reasoning: bool,
+    pub priority: u32,
+}
+
+/// Trạng thái hạn mức đọc từ UI của một profile.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProfileUsageSnapshot {
+    pub provider: ProviderId,
+    pub profile_id: String,
+    pub plan_name: Option<String>,
+    pub exhausted: bool,
+    pub reset_at: Option<String>,
+    pub summary: String,
+}
+
+/// Yêu cầu tạo/sửa ảnh (Chặng 5).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImageTurnInput {
+    pub prompt: String,
+    pub profile_id: Option<String>,
+    pub size: Option<String>,
+}
+
+/// Kết quả tạo/sửa ảnh.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImageTurnOutput {
+    pub mime_type: String,
+    pub bytes: Vec<u8>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+}
+
+/// Yêu cầu tổng hợp giọng nói TTS (Chặng 5 — AI Studio).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpeechTurnInput {
+    pub text: String,
+    pub voice: Option<String>,
+    pub model_slug: String,
+}
+
+/// Kết quả tổng hợp giọng nói TTS.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpeechTurnOutput {
+    pub mime_type: String,
+    pub audio_bytes: Vec<u8>,
+}
+
+/// Trừu tượng hóa tầng quản lý trình duyệt (`ManagedChromeHost` hoặc backend tương lai).
+#[async_trait]
+pub trait BrowserSurfaceHost: Send + Sync {
+    async fn acquire_surface(
+        &self,
+        req: SurfaceAcquireRequest,
+    ) -> Result<AcquiredSurfaceDescriptor, HubError>;
+
+    async fn release_surface(&self, surface_id: &str, retain: bool) -> Result<(), HubError>;
+
+    async fn set_window_mode(
+        &self,
+        provider: ProviderId,
+        profile_id: &str,
+        mode: BrowserWindowMode,
+    ) -> Result<(), HubError>;
+}
+
+/// Trait bắt buộc cho mọi Web Adapter chạy turn chat / tool-calling.
+#[async_trait]
+pub trait WebTextTurnProvider: Send + Sync {
+    fn provider_id(&self) -> ProviderId;
+
+    fn origin_url(&self) -> &'static str;
+
+    async fn run_text_turn(
+        &self,
+        surface: &AcquiredSurfaceDescriptor,
+        input: WebTextTurnInput,
+    ) -> Result<WebTextTurnOutput, HubError>;
+}
+
+/// Trait tùy chọn: tự quét danh sách model khả dụng theo từng profile.
+#[async_trait]
+pub trait ModelDiscoveryProvider: Send + Sync {
+    async fn discover_models(
+        &self,
+        surface: &AcquiredSurfaceDescriptor,
+    ) -> Result<Vec<DiscoveredModel>, HubError>;
+}
+
+/// Trait tùy chọn: đọc hạn mức sử dụng và thời gian reset.
+#[async_trait]
+pub trait UsageLimitProvider: Send + Sync {
+    async fn check_usage_limit(
+        &self,
+        surface: &AcquiredSurfaceDescriptor,
+    ) -> Result<ProfileUsageSnapshot, HubError>;
+}
+
+/// Trait tùy chọn: tạo hoặc chỉnh sửa ảnh (Gemini Image, ...).
+#[async_trait]
+pub trait ImageGenerationProvider: Send + Sync {
+    async fn generate_image(
+        &self,
+        surface: &AcquiredSurfaceDescriptor,
+        input: ImageTurnInput,
+    ) -> Result<ImageTurnOutput, HubError>;
+}
+
+/// Trait tùy chọn: tổng hợp giọng nói (AI Studio TTS).
+#[async_trait]
+pub trait SpeechSynthesisProvider: Send + Sync {
+    async fn synthesize_speech(
+        &self,
+        surface: &AcquiredSurfaceDescriptor,
+        input: SpeechTurnInput,
+    ) -> Result<SpeechTurnOutput, HubError>;
+}

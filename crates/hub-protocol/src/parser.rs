@@ -1,0 +1,970 @@
+//! Bộ phân tích phản hồi `<webResponse>` nghiêm ngặt (`O(n)`, không dùng backreference regex).
+//!
+//! Xử lý đầy đủ các tình huống thực chiến trên Gemini Web và các web AI khác:
+//! - Bọc ```` ````markdown ````, ```` ```webResponse ```` (#167), ```` ```xml ```` (#145), inline backtick (#148).
+//! - Lồng codeblock 3-backtick con chứa ví dụ `</webResponse>` hoặc `<tool_call>` (#132, #228).
+//! - Đuôi nhiễu ngắn dính sau fence đóng trên Gemini (`</webResponse>\n```` Grok`) (#190).
+//! - Câu từ chối mẫu (`CannedRefusal`, #191).
+//! - Lời dẫn `commentary` trước tool call (#131/#136), chặn văn bản báo cáo sau tool call (#140).
+//! - Hậu kiểm grammar `apply_patch` và phát hiện dòng gộp do `$...$` (#196).
+//! - Bóc fence JSON và kiểm tra hợp lệ ở chế độ `StructuredJsonOutput` (#134).
+
+use crate::canned_refusal::is_web_canned_refusal;
+use hub_core::{CollaborationMode, WebProtocolErrorCode};
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::sync::OnceLock;
+
+const ROOT_OPEN: &str = "<webResponse>";
+const ROOT_CLOSE: &str = "</webResponse>";
+const TOOL_OPEN: &str = "<tool_call>";
+const TOOL_CLOSE: &str = "</tool_call>";
+const PATCH_CLOSE: &str = "</custom_tool_call>";
+
+/// Một lời gọi công cụ hợp lệ đã bóc ra từ `<webResponse>`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StrictWebToolCall {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    pub name: String,
+    pub arguments: Value,
+}
+
+/// Kết quả parse phản hồi thô từ Web AI.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum StrictWebResponseResult {
+    FinalAnswer {
+        content: String,
+        raw_response: String,
+        has_envelope: bool,
+    },
+    ToolCalls {
+        calls: Vec<StrictWebToolCall>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        commentary: Option<String>,
+        raw_response: String,
+    },
+    ProtocolError {
+        code: WebProtocolErrorCode,
+        message: String,
+        raw_response: String,
+    },
+}
+
+/// Bộ phân tích phản hồi `<webResponse>`.
+pub struct StrictResponseParser;
+
+impl StrictResponseParser {
+    /// Phân tích phản hồi thô với chế độ mặc định (`CollaborationMode::Default`, không ép JSON schema).
+    pub fn parse(raw_response: &str) -> StrictWebResponseResult {
+        Self::parse_with_options(raw_response, CollaborationMode::Default, false)
+    }
+
+    /// Phân tích phản hồi thô với tùy chọn `CollaborationMode` và `structured_json_output`.
+    pub fn parse_with_options(
+        raw_response: &str,
+        collaboration_mode: CollaborationMode,
+        structured_json_output: bool,
+    ) -> StrictWebResponseResult {
+        let trimmed = raw_response.trim();
+        if trimmed.is_empty() {
+            return protocol_error(
+                raw_response,
+                WebProtocolErrorCode::EmptyResponse,
+                "Phản hồi rỗng từ Web AI.",
+            );
+        }
+
+        // 1. Bắt sớm câu từ chối mẫu (EN/VI, #191).
+        if is_web_canned_refusal(trimmed) {
+            return protocol_error(
+                raw_response,
+                WebProtocolErrorCode::CannedRefusal,
+                "Mô hình trả về câu từ chối mẫu của nền tảng web.",
+            );
+        }
+
+        // 2. Bóc transport fence ngoài cùng (hỗ trợ ````markdown, ```webResponse, ```xml, inline, trailing noise).
+        let unwrapped = unwrap_transport_fence(trimmed);
+
+        // 3. Chế độ Structured JSON Output (#134).
+        if structured_json_output {
+            return parse_structured_json(raw_response, &unwrapped);
+        }
+
+        // 4. Tìm các khối `<webResponse>...</webResponse>` ở ngoài cùng (bỏ qua codeblock con & apply_patch).
+        let envelopes = match extract_top_level_envelopes(&unwrapped) {
+            Ok(list) => list,
+            Err((code, msg)) => return protocol_error(raw_response, code, msg),
+        };
+
+        if envelopes.len() > 1 {
+            return protocol_error(
+                raw_response,
+                WebProtocolErrorCode::MultipleResponseEnvelopes,
+                format!(
+                    "Phát hiện {} khối <webResponse> độc lập; chỉ được phép đúng 1 khối.",
+                    envelopes.len()
+                ),
+            );
+        }
+
+        let (body, has_envelope) = if let Some(inner) = envelopes.into_iter().next() {
+            (inner.trim().to_string(), true)
+        } else {
+            // Strict Actions, Tolerant Answers: kiểm tra xem có tool call trần hay không.
+            let plain_outside_code = strip_markdown_code_blocks(&unwrapped);
+            if contains_action_tag(&plain_outside_code) {
+                return protocol_error(
+                    raw_response,
+                    WebProtocolErrorCode::MissingResponseEnvelope,
+                    "Có thẻ <tool_call> hoặc <custom_tool_call> nhưng thiếu cặp <webResponse>...</webResponse>.",
+                );
+            }
+            if contains_thought_tag(&plain_outside_code) {
+                return protocol_error(
+                    raw_response,
+                    WebProtocolErrorCode::ForbiddenThoughtBlock,
+                    "Không được xuất thẻ <thought>/<thinking> trong phản hồi.",
+                );
+            }
+            return StrictWebResponseResult::FinalAnswer {
+                content: unwrapped,
+                raw_response: raw_response.to_string(),
+                has_envelope: false,
+            };
+        };
+
+        if body.is_empty() {
+            return protocol_error(
+                raw_response,
+                WebProtocolErrorCode::EmptyResponse,
+                "Khối <webResponse> rỗng.",
+            );
+        }
+
+        // 5. Loại bỏ `<step_note>...</step_note>` nếu có (chỉ ghi chú nội bộ giữ mạch).
+        let (body_without_notes, step_notes) = strip_step_notes(&body);
+
+        // 6. Chặn thẻ `<thought>` / `<thinking>` nằm ngoài codeblock.
+        let body_outside_code = strip_markdown_code_blocks(&body_without_notes);
+        if contains_thought_tag(&body_outside_code) {
+            return protocol_error(
+                raw_response,
+                WebProtocolErrorCode::ForbiddenThoughtBlock,
+                "Không được xuất thẻ <thought>/<thinking> bên trong <webResponse>.",
+            );
+        }
+
+        // 7. Quét tool calls thực thi (bỏ qua mọi thẻ chỉ là ví dụ nằm trong codeblock Markdown #132).
+        let extraction = match extract_tool_calls_outside_code(&body_without_notes) {
+            Ok(res) => res,
+            Err((code, msg)) => return protocol_error(raw_response, code, msg),
+        };
+
+        if !extraction.calls.is_empty() {
+            // Cho phép preamble ngắn trước tool call đầu tiên đưa vào `commentary`,
+            // nhưng chặn văn bản báo cáo sau tool call cuối cùng (#131/#136/#140).
+            if !extraction.trailing_prose.trim().is_empty() {
+                return protocol_error(
+                    raw_response,
+                    WebProtocolErrorCode::MixedToolAndTextContent,
+                    "Không được viết nội dung báo cáo sau khối <tool_call> trong cùng lượt gọi lệnh.",
+                );
+            }
+
+            let mut commentary_parts = Vec::new();
+            if let Some(note) = step_notes {
+                commentary_parts.push(note);
+            }
+            if !extraction.leading_prose.trim().is_empty() {
+                commentary_parts.push(extraction.leading_prose.trim().to_string());
+            }
+            let commentary = (!commentary_parts.is_empty()).then(|| commentary_parts.join("\n"));
+
+            return StrictWebResponseResult::ToolCalls {
+                calls: extraction.calls,
+                commentary,
+                raw_response: raw_response.to_string(),
+            };
+        }
+
+        // 8. Final Answer: xử lý thẻ `<proposed_plan>` lẻ khi không ở Plan Mode.
+        let mut final_content = body_without_notes.trim().to_string();
+        if collaboration_mode == CollaborationMode::Default {
+            final_content = strip_standalone_proposed_plan_tags(&final_content);
+        }
+
+        StrictWebResponseResult::FinalAnswer {
+            content: final_content,
+            raw_response: raw_response.to_string(),
+            has_envelope,
+        }
+    }
+}
+
+fn protocol_error(
+    raw_response: &str,
+    code: WebProtocolErrorCode,
+    message: impl Into<String>,
+) -> StrictWebResponseResult {
+    StrictWebResponseResult::ProtocolError {
+        code,
+        message: message.into(),
+        raw_response: raw_response.to_string(),
+    }
+}
+
+/// Bóc transport fence ngoài cùng bằng string scanner (không dùng backreference regex).
+fn unwrap_transport_fence(raw: &str) -> String {
+    let mut trimmed = raw.trim().to_string();
+
+    // 1. Dạng inline 1 dòng: `<webResponse>...</webResponse>` (#148)
+    if let Some(inner) = strip_matching_inline_backticks(&trimmed) {
+        if inner.contains(ROOT_OPEN) && inner.contains(ROOT_CLOSE) {
+            return inner.trim().to_string();
+        }
+    }
+
+    // 2. Bóc outer code fence (3 hoặc 4 backticks) nếu khớp đầu và cuối (tính cả trailing noise Gemini #190).
+    if let Some(unwrapped) = try_unwrap_outer_fence(&trimmed) {
+        trimmed = unwrapped;
+    }
+
+    // 3. Làm sạch trailing backtick/noise còn sót lại ngay sau `</webResponse>` (#190).
+    if let Some(clean_tail) = strip_trailing_fence_noise_after_root_close(&trimmed) {
+        trimmed = clean_tail;
+    }
+
+    // 4. Làm sạch câu dẫn/fence mở dính trước `<webResponse>` (#145, #160).
+    if let Some(clean_head) = strip_leading_fence_before_root_open(&trimmed) {
+        trimmed = clean_head;
+    }
+
+    trimmed.trim().to_string()
+}
+
+fn strip_matching_inline_backticks(s: &str) -> Option<&str> {
+    let open_ticks = s.bytes().take_while(|&b| b == b'`').count();
+    if open_ticks == 0 || open_ticks > 4 {
+        return None;
+    }
+    let close_ticks = s.bytes().rev().take_while(|&b| b == b'`').count();
+    if close_ticks != open_ticks || s.len() <= open_ticks * 2 {
+        return None;
+    }
+    let inner = &s[open_ticks..s.len() - close_ticks];
+    if inner.contains('\n') {
+        return None;
+    }
+    Some(inner)
+}
+
+fn try_unwrap_outer_fence(s: &str) -> Option<String> {
+    let first_nl = s.find('\n')?;
+    let first_line = s[..first_nl].trim();
+    let fence_len = first_line.bytes().take_while(|&b| b == b'`').count();
+    if !(3..=4).contains(&fence_len) {
+        return None;
+    }
+    let lang = first_line[fence_len..].trim();
+    if lang.contains('`') {
+        return None;
+    }
+
+    let rest = &s[first_nl + 1..];
+    let lines: Vec<&str> = rest.lines().collect();
+    if lines.is_empty() {
+        return None;
+    }
+
+    // Tìm dòng đóng fence cuối cùng (bỏ qua dòng trống cuối hoặc dòng nhiễu ngắn kiểu `Grok` / ```` ``` ````).
+    let mut end_idx = lines.len();
+    let mut found_close = false;
+    for (idx, line) in lines.iter().enumerate().rev() {
+        let t = line.trim();
+        if t.is_empty() {
+            continue;
+        }
+        let ticks = t.bytes().take_while(|&b| b == b'`').count();
+        if ticks >= fence_len {
+            let after_ticks = t[ticks..].trim();
+            if after_ticks.is_empty() || is_short_gemini_fence_noise(after_ticks) {
+                end_idx = idx;
+                found_close = true;
+                break;
+            }
+        }
+        // Cho phép đúng 1 dòng trailing noise ngắn ngay sau fence đóng (vd ```` ```` Grok\n\n``` ```` #190)
+        if (1..=4).contains(&ticks) && t[ticks..].trim().is_empty() {
+            continue;
+        }
+        break;
+    }
+
+    if !found_close {
+        return None;
+    }
+
+    let inner_lines = &lines[..end_idx];
+    let inner = inner_lines.join("\n");
+    let inner_trimmed = inner.trim();
+
+    // Nếu là fence 3-backtick, kiểm tra xem bên trong có dòng đóng 3-backtick con mồ côi hay không (#167/#228).
+    if fence_len == 3 {
+        let lang_lower = lang.to_ascii_lowercase();
+        let is_web_response_lang = lang_lower == "webresponse";
+        let has_nested_close = has_unbalanced_three_tick_close(inner_lines);
+        if has_nested_close && !is_web_response_lang {
+            return None;
+        }
+        if is_web_response_lang
+            && !inner_trimmed.starts_with(ROOT_OPEN)
+            && !inner_trimmed.contains(ROOT_OPEN)
+            && !inner_trimmed.contains(ROOT_CLOSE)
+        {
+            return Some(format!("{ROOT_OPEN}\n{inner_trimmed}\n{ROOT_CLOSE}"));
+        }
+        return Some(inner_trimmed.to_string());
+    }
+
+    Some(inner_trimmed.to_string())
+}
+
+fn has_unbalanced_three_tick_close(lines: &[&str]) -> bool {
+    let mut in_nested = false;
+    for line in lines {
+        let t = line.trim();
+        let ticks = t.bytes().take_while(|&b| b == b'`').count();
+        if ticks >= 3 {
+            let after = t[ticks..].trim();
+            if !in_nested && !after.is_empty() {
+                in_nested = true;
+            } else if in_nested && after.is_empty() {
+                in_nested = false;
+            } else if !in_nested && after.is_empty() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_short_gemini_fence_noise(s: &str) -> bool {
+    if s.is_empty() || s.len() > 24 {
+        return false;
+    }
+    s.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+}
+
+fn strip_trailing_fence_noise_after_root_close(s: &str) -> Option<String> {
+    let close_pos = s.rfind(ROOT_CLOSE)?;
+    let end = close_pos + ROOT_CLOSE.len();
+    let tail = s[end..].trim();
+    if tail.is_empty() {
+        return None;
+    }
+    let ticks = tail.bytes().take_while(|&b| b == b'`').count();
+    if (1..=4).contains(&ticks) {
+        let after = tail[ticks..].trim();
+        if after.is_empty() {
+            return Some(s[..end].trim().to_string());
+        }
+        // Dạng ```` Grok\n\n```
+        let parts: Vec<&str> = after.split_whitespace().collect();
+        if parts.len() == 1 && is_short_gemini_fence_noise(parts[0]) {
+            return Some(s[..end].trim().to_string());
+        }
+        if parts.len() == 2
+            && is_short_gemini_fence_noise(parts[0])
+            && parts[1].bytes().all(|b| b == b'`')
+        {
+            return Some(s[..end].trim().to_string());
+        }
+    }
+    None
+}
+
+fn strip_leading_fence_before_root_open(s: &str) -> Option<String> {
+    let open_pos = s.find(ROOT_OPEN)?;
+    if open_pos == 0 {
+        return None;
+    }
+    let prefix = s[..open_pos].trim();
+    if prefix.is_empty() {
+        return Some(s[open_pos..].to_string());
+    }
+    // Bỏ fence mở ```` ```xml ```` hoặc inline backtick dính liền trước `<webResponse>` (#145, #148, #160).
+    let last_line = prefix.lines().last().unwrap_or(prefix).trim();
+    if last_line.starts_with('`') {
+        let ticks = last_line.bytes().take_while(|&b| b == b'`').count();
+        if (1..=4).contains(&ticks) {
+            let lang = last_line[ticks..].trim();
+            if lang.is_empty()
+                || lang
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'-' || b == b'_')
+            {
+                return Some(s[open_pos..].to_string());
+            }
+        }
+    }
+    // Trường hợp câu dẫn dính ngay trước ```` ``` ```` trên cùng dòng (#160)
+    if let Some(tick_idx) = prefix.rfind("```") {
+        let after = prefix[tick_idx..].trim_start_matches('`').trim();
+        if after.is_empty() || is_short_gemini_fence_noise(after) {
+            return Some(s[open_pos..].to_string());
+        }
+    }
+    None
+}
+
+/// Quét cặp `<webResponse>...</webResponse>` ở ngoài cùng, bỏ qua thẻ nằm trong codeblock con hoặc `apply_patch` (#228).
+fn extract_top_level_envelopes(s: &str) -> Result<Vec<String>, (WebProtocolErrorCode, String)> {
+    let mut envelopes = Vec::new();
+    let lines = s.lines();
+    let mut active_fence: Option<(char, usize)> = None;
+    let mut in_patch = false;
+    let mut in_root = false;
+    let mut current_root: Vec<String> = Vec::new();
+
+    for line in lines {
+        let trimmed = line.trim();
+
+        // Đang trong `<webResponse>`
+        if in_root {
+            if let Some(fence) = active_fence {
+                if is_closing_fence(trimmed, fence.0, fence.1) {
+                    active_fence = None;
+                }
+                current_root.push(line.to_string());
+                continue;
+            }
+            if !in_patch {
+                if let Some(opened) = detect_opening_fence(trimmed) {
+                    active_fence = Some(opened);
+                    current_root.push(line.to_string());
+                    continue;
+                }
+                if is_apply_patch_open(trimmed) {
+                    in_patch = true;
+                    current_root.push(line.to_string());
+                    if trimmed.contains(PATCH_CLOSE) {
+                        in_patch = false;
+                    }
+                    continue;
+                }
+                if trimmed == ROOT_CLOSE {
+                    envelopes.push(current_root.join("\n"));
+                    current_root.clear();
+                    in_root = false;
+                    continue;
+                }
+                // Hỗ trợ trường hợp `<webResponse>...nội dung...</webResponse>` trên cùng 1 dòng.
+                if let Some(before_close) = line.strip_suffix(ROOT_CLOSE) {
+                    if !before_close.contains(ROOT_OPEN) {
+                        current_root.push(before_close.to_string());
+                        envelopes.push(current_root.join("\n"));
+                        current_root.clear();
+                        in_root = false;
+                        continue;
+                    }
+                }
+            } else if trimmed.contains(PATCH_CLOSE) {
+                in_patch = false;
+            }
+            current_root.push(line.to_string());
+            continue;
+        }
+
+        // Ngoài `<webResponse>`: bỏ qua codeblock Markdown
+        if let Some(fence) = active_fence {
+            if is_closing_fence(trimmed, fence.0, fence.1) {
+                active_fence = None;
+            }
+            continue;
+        }
+        if let Some(opened) = detect_opening_fence(trimmed) {
+            active_fence = Some(opened);
+            continue;
+        }
+
+        // Kiểm tra `<webResponse>...</webResponse>` gọn trên cùng 1 dòng
+        if let Some(after_open) = trimmed.strip_prefix(ROOT_OPEN) {
+            if let Some(inner) = after_open.strip_suffix(ROOT_CLOSE) {
+                envelopes.push(inner.trim().to_string());
+                continue;
+            }
+            in_root = true;
+            if !after_open.trim().is_empty() {
+                current_root.push(after_open.to_string());
+            }
+        }
+    }
+
+    if in_root {
+        return Err((
+            WebProtocolErrorCode::MissingResponseEnvelope,
+            "Tìm thấy thẻ mở <webResponse> nhưng thiếu thẻ đóng </webResponse>.".to_string(),
+        ));
+    }
+
+    Ok(envelopes)
+}
+
+fn detect_opening_fence(trimmed_line: &str) -> Option<(char, usize)> {
+    let first = trimmed_line.chars().next()?;
+    if first != '`' && first != '~' {
+        return None;
+    }
+    let len = trimmed_line.chars().take_while(|&c| c == first).count();
+    if len < 3 {
+        return None;
+    }
+    let info = &trimmed_line[len..];
+    if first == '`' && info.contains('`') {
+        return None;
+    }
+    Some((first, len))
+}
+
+fn is_closing_fence(trimmed_line: &str, ch: char, min_len: usize) -> bool {
+    let len = trimmed_line.chars().take_while(|&c| c == ch).count();
+    len >= min_len && trimmed_line[len..].trim().is_empty()
+}
+
+fn patch_open_regex() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r#"(?i)^<custom_tool_call\s+name=(?:"apply_patch"|'apply_patch')\s*>"#).ok()
+    })
+    .as_ref()
+}
+
+fn is_apply_patch_open(trimmed_line: &str) -> bool {
+    patch_open_regex().is_some_and(|re| re.is_match(trimmed_line))
+}
+
+fn strip_markdown_code_blocks(content: &str) -> String {
+    let mut out = Vec::new();
+    let mut active_fence: Option<(char, usize)> = None;
+
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if let Some(fence) = active_fence {
+            if is_closing_fence(trimmed, fence.0, fence.1) {
+                active_fence = None;
+            }
+            continue;
+        }
+        if let Some(opened) = detect_opening_fence(trimmed) {
+            active_fence = Some(opened);
+            continue;
+        }
+        out.push(remove_inline_code(line));
+    }
+
+    out.join("\n")
+}
+
+fn remove_inline_code(line: &str) -> String {
+    let bytes = line.as_bytes();
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0;
+
+    while i < bytes.len() {
+        if bytes[i] == b'`' {
+            let mut len = 1;
+            while i + len < bytes.len() && bytes[i + len] == b'`' {
+                len += 1;
+            }
+            let close_pat = "`".repeat(len);
+            if let Some(rel) = line[i + len..].find(&close_pat) {
+                i = i + len + rel + len;
+                continue;
+            }
+        }
+        let Some(ch) = line[i..].chars().next() else {
+            break;
+        };
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn contains_action_tag(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("<tool_call>") || lower.contains("<custom_tool_call")
+}
+
+fn contains_thought_tag(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("<thought>")
+        || lower.contains("</thought>")
+        || lower.contains("<thinking>")
+        || lower.contains("</thinking>")
+}
+
+fn strip_step_notes(body: &str) -> (String, Option<String>) {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    let Some(re) = RE
+        .get_or_init(|| Regex::new(r"(?is)<step_note>(.*?)</step_note>").ok())
+        .as_ref()
+    else {
+        return (body.to_string(), None);
+    };
+
+    let mut notes = Vec::new();
+    for cap in re.captures_iter(body) {
+        if let Some(m) = cap.get(1) {
+            let n = m.as_str().trim();
+            if !n.is_empty() {
+                notes.push(n.to_string());
+            }
+        }
+    }
+    let cleaned = re.replace_all(body, "").into_owned();
+    let joined = (!notes.is_empty()).then(|| notes.join("\n"));
+    (cleaned, joined)
+}
+
+fn strip_standalone_proposed_plan_tags(content: &str) -> String {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    let Some(re) = RE
+        .get_or_init(|| Regex::new(r"(?i)</?\s*proposed[\\_]*plan\s*>").ok())
+        .as_ref()
+    else {
+        return content.to_string();
+    };
+    let mut out = Vec::new();
+    let mut active_fence: Option<(char, usize)> = None;
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if let Some(fence) = active_fence {
+            if is_closing_fence(trimmed, fence.0, fence.1) {
+                active_fence = None;
+            }
+            out.push(line.to_string());
+            continue;
+        }
+        if let Some(opened) = detect_opening_fence(trimmed) {
+            active_fence = Some(opened);
+            out.push(line.to_string());
+            continue;
+        }
+        let cleaned = re.replace_all(line, "").into_owned();
+        if cleaned != line && cleaned.trim().is_empty() {
+            continue;
+        }
+        out.push(cleaned);
+    }
+    out.join("\n")
+}
+
+struct ToolExtraction {
+    calls: Vec<StrictWebToolCall>,
+    leading_prose: String,
+    trailing_prose: String,
+}
+
+fn extract_tool_calls_outside_code(
+    body: &str,
+) -> Result<ToolExtraction, (WebProtocolErrorCode, String)> {
+    let mut calls = Vec::new();
+    let mut leading_prose = Vec::new();
+    let mut trailing_prose = Vec::new();
+    let mut active_fence: Option<(char, usize)> = None;
+    let lines: Vec<&str> = body.lines().collect();
+    let mut i = 0;
+
+    while i < lines.len() {
+        let line = lines[i];
+        let trimmed = line.trim();
+
+        if let Some(fence) = active_fence {
+            if is_closing_fence(trimmed, fence.0, fence.1) {
+                active_fence = None;
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(opened) = detect_opening_fence(trimmed) {
+            active_fence = Some(opened);
+            i += 1;
+            continue;
+        }
+
+        // 1. Khối `<tool_call>...</tool_call>`
+        if let Some(first_rest) = trimmed.strip_prefix(TOOL_OPEN) {
+            let mut buf = String::new();
+            let mut closed = false;
+            if let Some(pos) = first_rest.find(TOOL_CLOSE) {
+                buf.push_str(&first_rest[..pos]);
+                closed = true;
+            } else {
+                buf.push_str(first_rest);
+                i += 1;
+                while i < lines.len() {
+                    let cur = lines[i];
+                    if let Some(pos) = cur.find(TOOL_CLOSE) {
+                        buf.push('\n');
+                        buf.push_str(&cur[..pos]);
+                        closed = true;
+                        break;
+                    }
+                    buf.push('\n');
+                    buf.push_str(cur);
+                    i += 1;
+                }
+            }
+            if !closed {
+                return Err((
+                    WebProtocolErrorCode::IncompleteToolCall,
+                    "Tìm thấy <tool_call> nhưng thiếu thẻ đóng </tool_call>.".to_string(),
+                ));
+            }
+            calls.push(parse_tool_call_json(buf.trim())?);
+            i += 1;
+            continue;
+        }
+
+        // 2. Khối `<custom_tool_call name="apply_patch">...</custom_tool_call>`
+        if is_apply_patch_open(trimmed) {
+            let open_end = trimmed.find('>').map(|p| p + 1).unwrap_or(trimmed.len());
+            let first_rest = &trimmed[open_end..];
+            let mut buf = String::new();
+            let mut closed = false;
+            if let Some(pos) = first_rest.find(PATCH_CLOSE) {
+                buf.push_str(&first_rest[..pos]);
+                closed = true;
+            } else {
+                buf.push_str(first_rest);
+                i += 1;
+                while i < lines.len() {
+                    let cur = lines[i];
+                    if let Some(pos) = cur.find(PATCH_CLOSE) {
+                        buf.push('\n');
+                        buf.push_str(&cur[..pos]);
+                        closed = true;
+                        break;
+                    }
+                    buf.push('\n');
+                    buf.push_str(cur);
+                    i += 1;
+                }
+            }
+            if !closed {
+                return Err((
+                    WebProtocolErrorCode::IncompletePatchCall,
+                    "Tìm thấy <custom_tool_call name=\"apply_patch\"> nhưng thiếu thẻ đóng </custom_tool_call>.".to_string(),
+                ));
+            }
+            let patch = buf.trim();
+            validate_patch_envelope_and_grammar(patch)?;
+            calls.push(StrictWebToolCall {
+                id: None,
+                name: "apply_patch".to_string(),
+                arguments: Value::String(patch.to_string()),
+            });
+            i += 1;
+            continue;
+        }
+
+        if !trimmed.is_empty() {
+            if calls.is_empty() {
+                leading_prose.push(trimmed.to_string());
+            } else {
+                trailing_prose.push(trimmed.to_string());
+            }
+        }
+        i += 1;
+    }
+
+    Ok(ToolExtraction {
+        calls,
+        leading_prose: leading_prose.join("\n"),
+        trailing_prose: trailing_prose.join("\n"),
+    })
+}
+
+fn parse_tool_call_json(
+    raw_json: &str,
+) -> Result<StrictWebToolCall, (WebProtocolErrorCode, String)> {
+    let val: Value = serde_json::from_str(raw_json).map_err(|e| {
+        (
+            WebProtocolErrorCode::InvalidToolJson,
+            format!("JSON trong <tool_call> không hợp lệ: {e}"),
+        )
+    })?;
+    let obj = val.as_object().ok_or_else(|| {
+        (
+            WebProtocolErrorCode::InvalidToolShape,
+            "Nội dung <tool_call> phải là JSON object.".to_string(),
+        )
+    })?;
+    let name = obj
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| {
+            (
+                WebProtocolErrorCode::InvalidToolShape,
+                "<tool_call> thiếu trường `name` hợp lệ.".to_string(),
+            )
+        })?
+        .trim()
+        .to_string();
+
+    let arguments = obj
+        .get("arguments")
+        .cloned()
+        .unwrap_or_else(|| Value::Object(serde_json::Map::new()));
+    let id = obj.get("id").and_then(Value::as_str).map(ToOwned::to_owned);
+
+    Ok(StrictWebToolCall {
+        id,
+        name,
+        arguments,
+    })
+}
+
+fn validate_patch_envelope_and_grammar(patch: &str) -> Result<(), (WebProtocolErrorCode, String)> {
+    let lines: Vec<&str> = patch.trim().lines().collect();
+    if lines.first().copied() != Some("*** Begin Patch")
+        || lines.last().copied() != Some("*** End Patch")
+    {
+        return Err((
+            WebProtocolErrorCode::InvalidPatchEnvelope,
+            "Patch phải bắt đầu bằng `*** Begin Patch` và kết thúc bằng `*** End Patch`."
+                .to_string(),
+        ));
+    }
+
+    let mut mode: Option<&str> = None;
+    for (idx, line) in lines
+        .iter()
+        .enumerate()
+        .skip(1)
+        .take(lines.len().saturating_sub(2))
+    {
+        if *line == "*** Begin Patch" || *line == "*** End Patch" {
+            return Err((
+                WebProtocolErrorCode::InvalidPatchEnvelope,
+                "Patch không được lồng thêm cặp Begin/End Patch ở giữa.".to_string(),
+            ));
+        }
+        if line.starts_with("*** Add File: ") {
+            mode = Some("add");
+            continue;
+        }
+        if line.starts_with("*** Update File: ") {
+            mode = Some("update");
+            continue;
+        }
+        if line.starts_with("*** Delete File: ") {
+            mode = Some("delete");
+            continue;
+        }
+        if line.starts_with("*** ") {
+            return Err((
+                WebProtocolErrorCode::InvalidPatchGrammar,
+                format!("Directive patch không hợp lệ tại dòng {}: {line}", idx + 1),
+            ));
+        }
+        match mode {
+            Some("add") if !line.starts_with('+') => {
+                return Err((
+                    WebProtocolErrorCode::InvalidPatchGrammar,
+                    format!(
+                        "Dòng {} trong phần Add File phải bắt đầu bằng dấu `+`.",
+                        idx + 1
+                    ),
+                ));
+            }
+            Some("update") if has_collapsed_diff_newlines(line) => {
+                return Err((
+                    WebProtocolErrorCode::InvalidPatchGrammar,
+                    format!(
+                        "Dòng {} bị gộp nhiều dòng diff thành 1 dòng (thường do cặp `$...$` trên Gemini Web).",
+                        idx + 1
+                    ),
+                ));
+            }
+            Some("delete") if !line.trim().is_empty() => {
+                return Err((
+                    WebProtocolErrorCode::InvalidPatchGrammar,
+                    format!("Delete File không được chứa nội dung tại dòng {}.", idx + 1),
+                ));
+            }
+            _ => {}
+        }
+    }
+
+    Ok(())
+}
+
+/// Phát hiện dấu hiệu gộp dòng diff do `$...$` / `${...}` trên Gemini Web (#196).
+fn has_collapsed_diff_newlines(line: &str) -> bool {
+    if line.starts_with("@@") || line.starts_with("*** ") || line.len() < 2 {
+        return false;
+    }
+    static COLLAPSED_RE: OnceLock<Option<Regex>> = OnceLock::new();
+    static STMT_END_RE: OnceLock<Option<Regex>> = OnceLock::new();
+
+    let body = &line[1..];
+    if let Some(re) = COLLAPSED_RE
+        .get_or_init(|| Regex::new(r"\s[+-]\s{2,}\S").ok())
+        .as_ref()
+    {
+        if re.find_iter(body).count() >= 2 {
+            return true;
+        }
+    }
+    let dollar_count = body.bytes().filter(|&b| b == b'$').count();
+    if line.len() >= 100 && dollar_count >= 2 {
+        if let Some(re) = STMT_END_RE
+            .get_or_init(|| Regex::new(r"[;)}\]]\s+[+-]\s{2,}\S").ok())
+            .as_ref()
+        {
+            return re.is_match(body);
+        }
+    }
+    false
+}
+
+fn parse_structured_json(raw_response: &str, unwrapped: &str) -> StrictWebResponseResult {
+    let mut candidate = unwrapped.trim().to_string();
+    // Nếu còn bọc `<webResponse>...</webResponse>` thì bóc ra trước.
+    if let Ok(envelopes) = extract_top_level_envelopes(&candidate) {
+        if let Some(inner) = envelopes.into_iter().next() {
+            candidate = inner.trim().to_string();
+        }
+    }
+    if let Some(inner) = try_unwrap_outer_fence(&candidate) {
+        candidate = inner.trim().to_string();
+    }
+    // Bỏ `\` cuối dòng và `&#x20;` do HTML scraper / Markdown hardbreak (#134).
+    let cleaned = candidate
+        .replace("&#x20;", " ")
+        .lines()
+        .map(|l| l.strip_suffix('\\').unwrap_or(l))
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    match serde_json::from_str::<Value>(&cleaned) {
+        Ok(val) => StrictWebResponseResult::FinalAnswer {
+            content: serde_json::to_string(&val).unwrap_or(cleaned),
+            raw_response: raw_response.to_string(),
+            has_envelope: raw_response.contains(ROOT_OPEN),
+        },
+        Err(e) => protocol_error(
+            raw_response,
+            WebProtocolErrorCode::InvalidJsonSchemaOutput,
+            format!("Output không phải JSON hợp lệ: {e}"),
+        ),
+    }
+}

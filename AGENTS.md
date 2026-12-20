@@ -1,0 +1,73 @@
+# Quy Tắc Hoạt Động Của Agent (`codex-hub-rs`)
+
+> Tài liệu này là kim chỉ nam bắt buộc cho Antigravity và mọi coding agent làm việc trên **`codex-hub-rs`**.
+
+## 1. Thứ tự nạp ngữ cảnh đầu phiên (Zero-Re-Research)
+Mỗi phiên mới **bắt buộc** đọc theo thứ tự sau trước khi đề xuất hoặc sửa code:
+1. [AGENTS.md](./AGENTS.md) — quy tắc, kiến trúc và cổng kiểm định.
+2. [ARCHITECTURE.md](./ARCHITECTURE.md) — sơ đồ crate, API contract, error taxonomy và luồng dữ liệu.
+3. [DESIGN.md](./DESIGN.md) — design tokens, bố cục UI Desktop Tauri v2, CLI UX.
+4. [docs/plans/ROADMAP.md](./docs/plans/ROADMAP.md) — chặng hiện tại và mục tiêu kế tiếp.
+5. [docs/troubleshooting/README.md](./docs/troubleshooting/README.md) — tiền sử lỗi đã gặp.
+
+Không cần quay lại nghiên cứu repo TypeScript/Electron cũ (`../codex-chatgpt-web`) trừ khi cần đối chiếu chi tiết selector DOM của một adapter mới chưa port.
+
+## 2. Quy trình Troubleshooting bắt buộc
+1. Tra cứu [docs/troubleshooting/README.md](./docs/troubleshooting/README.md) trước khi điều tra hoặc sửa lỗi tương tự.
+2. Sau mỗi lần fix lỗi, **bắt buộc** tạo file `docs/troubleshooting/XXX-<ten-loi>.md` và thêm 1 dòng vào bảng index.
+3. Định dạng ngắn gọn tối ưu cho AI đọc nhanh: mở đầu bằng `⚡ TL;DR` đúng 3 dòng (**Triệu chứng**, **Nguyên nhân gốc rễ**, **Cách sửa**).
+4. Đặt trạng thái ban đầu là `⏳ Chờ User Test & Confirm`; chỉ đổi sang `✅ Đã Confirm` khi user xác nhận.
+
+## 3. Ngôn ngữ & Môi trường
+- 100% phản hồi, lập kế hoạch, commit message và release notes bằng **Tiếng Việt**.
+- Máy user **không có Python**. Mọi script phụ trợ chỉ viết bằng Rust CLI (`codex-hub`) hoặc Node.js (`.mjs`/`.js`).
+- Không tác động dữ liệu `~/.codex-m365-copilot` của bản Electron cũ. Dự án này luôn dùng **`~/.codex-hub`** (hoặc biến môi trường `CODEX_HUB_HOME`).
+
+## 4. Tư duy phản biện & Đồng hành
+- Không thực hiện lệnh một cách máy móc. Nếu yêu cầu mơ hồ, mâu thuẫn kiến trúc hoặc có phương án tốt hơn rõ rệt về hiệu năng/độ ổn định/bảo mật, hãy thẳng thắn phản biện kèm lý do và giải pháp đề xuất trước khi sửa code.
+
+## 5. Kiến trúc Rust thực dụng (Pragmatic Rust Architecture)
+- Tách crate theo ranh giới domain rõ ràng; giữ chung **1 thư mục `target/`** của workspace.
+- Dùng **Capability Traits** đúng chỗ trong `crates/hub-core`:
+  - `WebTextTurnProvider` (mọi web adapter)
+  - `ModelDiscoveryProvider` & `UsageLimitProvider`
+  - `ImageGenerationProvider` (Gemini Image, ...)
+  - `SpeechSynthesisProvider` (AI Studio TTS — không ép adapter khác phải implement stub)
+  - `BrowserSurfaceHost` (trừu tượng hóa `ManagedChromeHost` và backend tương lai)
+- Lỗi domain dùng `thiserror` (`HubError`). **Cấm** `.unwrap()` / `.expect()` trên dữ liệu đầu vào, mạng, file hay DOM trong code runtime (chỉ cho phép trong unit/integration test hoặc `OnceLock`/`Regex` hằng số tĩnh đã kiểm chứng).
+- Crate `regex` của Rust **không hỗ trợ** backreference (`\1`) và lookaround (`(?=...)`, `(?<=...)`). Ưu tiên viết bộ quét chuỗi/dòng tường minh `O(n)` cho parser Markdown/XML.
+
+## 6. Chiến lược Prompt cho Web Chatbot
+- Các web AI (Gemini, ChatGPT, Claude, AI Studio, Duck.ai, M365 Copilot) **không phải API thuần** — chúng luôn có system prompt gốc của nền tảng.
+- **KHÔNG** viết prompt kiểu system prompt API áp đặt danh tính (*"Bạn là trợ lý chạy trên máy..."*).
+- Luôn viết theo ngôi **"mình – bạn"** tự nhiên, **User-first ở Turn 1**: nhờ chatbot xuất `<webResponse>` chứa `<tool_call>` hoặc `<custom_tool_call name="apply_patch">` để ứng dụng cục bộ chạy hộ rồi gửi lại `<tool_result>` (nói rõ không giới hạn số lượt).
+
+## 7. An toàn CDP Click, Dual-UI & Đa ngôn ngữ (EN/VI)
+- Khi kiểm tra post-condition (`read_state`) cho dropdown/menu dễ tự đóng (detach khỏi DOM ngay sau click), bắt buộc evaluate ở mức `Page` (`document`) kèm timeout ngắn tường minh — không giữ handle phần tử dễ detach.
+- Mọi Web Adapter phải hỗ trợ **Dual-UI** khi nhà cung cấp A/B rollout song song giao diện cũ/mới (ví dụ Gemini: Angular/Quill cũ + React Base UI/Lexical mới) và nhãn giao diện song ngữ **EN/VI**.
+
+## 8. Đồng bộ OpenAPI 3.0.3 (Một nguồn chân lý)
+- Khi triển khai `crates/hub-api` (Chặng 3+), mọi HTTP route và request/response schema bắt buộc khai báo bằng `utoipa::ToSchema` + `#[utoipa::path]`.
+- Bắt buộc có test tự động kiểm tra `/openapi.json` hợp lệ chuẩn OpenAPI 3.0.3 và khớp 100% route đã đăng ký trong Axum router.
+
+## 9. Tối ưu hiệu năng dựa trên số đo (Measure-First) & Bảo vệ tài nguyên M1 16GB
+- Không kết luận tối ưu thành công chỉ từ unit test. Luôn đo breakdown timing (`acquire_ms`, `cdp_connect_ms`, `model_select_ms`, `time_to_submit_ms`, `total_turn_ms`) vào `performance.jsonl` trước và sau khi sửa.
+- Giữ `.cargo/config.toml` với `jobs = 4` trên máy M1 16GB để tránh tranh chấp RAM/swap.
+
+## 10. Cổng kiểm định bắt buộc trước khi commit / đóng chặng
+Mọi lệnh phải thoát exit code `0`:
+```sh
+export PATH="$HOME/.cargo/bin:$PATH"
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+```
+
+## 11. Quy tắc Git & Release Notes
+- Commit message bằng **Tiếng Việt**, ngắn gọn, đúng phạm vi thay đổi.
+- Mỗi bản release đính kèm **release notes Tiếng Việt** cô đọng (tính năng mới, lỗi đã sửa, cải thiện hiệu năng/kiến trúc — không quá dài, không quá sơ sài).
+
+## 12. Bảo mật dữ liệu
+- Không ghi cookie, token, mật khẩu hoặc prompt thật vào log/fixture test.
+- Mọi fixture trong `fixtures/` chỉ dùng dữ liệu tổng hợp (synthetic).
+- Thư mục dữ liệu `~/.codex-hub` và các file cấu hình luôn ghi atomic với quyền `0700` (dir) / `0600` (file) trên Unix.

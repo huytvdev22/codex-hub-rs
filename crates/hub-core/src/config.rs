@@ -1,0 +1,239 @@
+//! Quản lý cấu hình và thao tác ghi file an toàn (`atomic`) cho `~/.codex-hub`.
+
+use crate::error::HubError;
+use serde::{Deserialize, Serialize};
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use uuid::Uuid;
+
+/// Tên biến môi trường cho phép ghi đè thư mục dữ liệu gốc của `codex-hub-rs`.
+pub const HUB_HOME_ENV: &str = "CODEX_HUB_HOME";
+/// Tên thư mục dữ liệu mặc định dưới thư mục home của user (tách biệt hẳn bản Electron cũ).
+pub const DEFAULT_HUB_DIR_NAME: &str = ".codex-hub";
+/// Model mặc định toàn hệ thống ở MVP 1.
+pub const DEFAULT_MODEL_ID: &str = "gemini/auto";
+/// Cổng HTTP mặc định của `hub-api`.
+pub const DEFAULT_API_PORT: u16 = 17841;
+
+/// Hồ sơ môi trường chạy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum RuntimeProfile {
+    #[default]
+    Production,
+    Development,
+}
+
+/// Cấu hình tiết kiệm tài nguyên cho máy yếu (đồng bộ với bản Electron #227).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LowResourceConfig {
+    pub enabled: bool,
+    pub max_total_tabs: usize,
+    pub max_idle_tabs: usize,
+    pub min_free_ram_mb: u64,
+}
+
+impl Default for LowResourceConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            max_total_tabs: 3,
+            max_idle_tabs: 2,
+            min_free_ram_mb: 1024,
+        }
+    }
+}
+
+/// Cấu hình trung tâm được lưu tại `~/.codex-hub/config.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HubConfig {
+    pub version: u32,
+    pub profile: RuntimeProfile,
+    pub host: String,
+    pub port: u16,
+    pub default_model: String,
+    pub low_resource: LowResourceConfig,
+    pub mute_browser_audio: bool,
+    pub stall_timeout_sec: u64,
+}
+
+impl Default for HubConfig {
+    fn default() -> Self {
+        Self {
+            version: 1,
+            profile: RuntimeProfile::Production,
+            host: "127.0.0.1".to_string(),
+            port: DEFAULT_API_PORT,
+            default_model: DEFAULT_MODEL_ID.to_string(),
+            low_resource: LowResourceConfig::default(),
+            mute_browser_audio: true,
+            stall_timeout_sec: 180,
+        }
+    }
+}
+
+impl HubConfig {
+    /// Nạp cấu hình từ `<hub_home>/config.json`; nếu chưa tồn tại thì trả về cấu hình mặc định.
+    pub fn load_or_default(hub_home: &Path) -> Result<Self, HubError> {
+        let path = hub_home.join("config.json");
+        if !path.exists() {
+            return Ok(Self::default());
+        }
+        let raw = fs::read_to_string(&path)?;
+        serde_json::from_str(&raw)
+            .map_err(|e| HubError::InvalidRequest(format!("config.json không hợp lệ: {e}")))
+    }
+
+    /// Lưu cấu hình theo cơ chế atomic với quyền file `0600` trên Unix.
+    pub fn save(&self, hub_home: &Path) -> Result<PathBuf, HubError> {
+        let path = hub_home.join("config.json");
+        let bytes = serde_json::to_vec_pretty(self)
+            .map_err(|e| HubError::Internal(format!("Không serialize được config.json: {e}")))?;
+        atomic_write_private_file(&path, &bytes)?;
+        Ok(path)
+    }
+}
+
+/// Mở rộng ký tự `~` ở đầu đường dẫn.
+pub fn expand_user_path(raw: &str) -> PathBuf {
+    let trimmed = raw.trim();
+    if trimmed == "~" {
+        return dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("~/")
+        .or_else(|| trimmed.strip_prefix("~\\"))
+    {
+        if let Some(home) = dirs::home_dir() {
+            return home.join(rest);
+        }
+    }
+    PathBuf::from(trimmed)
+}
+
+/// Xác định thư mục dữ liệu gốc `~/.codex-hub` (ưu tiên `CODEX_HUB_HOME`).
+pub fn resolve_hub_home() -> PathBuf {
+    if let Ok(raw) = std::env::var(HUB_HOME_ENV) {
+        if !raw.trim().is_empty() {
+            return expand_user_path(&raw);
+        }
+    }
+    dirs::home_dir()
+        .map(|h| h.join(DEFAULT_HUB_DIR_NAME))
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_HUB_DIR_NAME))
+}
+
+/// Đảm bảo thư mục tồn tại và siết quyền `0700` trên Unix.
+pub fn ensure_private_dir(dir: &Path) -> Result<(), HubError> {
+    fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+/// Ghi file atomic vào file tạm cùng thư mục rồi đổi tên, siết quyền `0600` trên Unix.
+pub fn atomic_write_private_file(path: &Path, data: &[u8]) -> Result<(), HubError> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| HubError::InvalidRequest("Đường dẫn file thiếu thư mục cha".to_string()))?;
+    ensure_private_dir(parent)?;
+
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file.tmp");
+    let temp_path = parent.join(format!(
+        ".{file_name}.tmp-{}-{}",
+        std::process::id(),
+        Uuid::new_v4()
+    ));
+
+    let write_result = (|| -> Result<(), HubError> {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&temp_path)?;
+        file.write_all(data)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_result {
+        let _ = fs::remove_file(&temp_path);
+        return Err(err);
+    }
+
+    if let Err(err) = rename_with_windows_retry(&temp_path, path) {
+        let _ = fs::remove_file(&temp_path);
+        return Err(HubError::Io(err));
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    }
+
+    Ok(())
+}
+
+fn rename_with_windows_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        let delays_ms = [25u64, 50, 100, 150, 250];
+        let mut attempt = 0;
+        loop {
+            match fs::rename(from, to) {
+                Ok(()) => return Ok(()),
+                Err(err) if attempt < delays_ms.len() => {
+                    std::thread::sleep(std::time::Duration::from_millis(delays_ms[attempt]));
+                    attempt += 1;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        fs::rename(from, to)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saves_and_loads_config_atomically() {
+        let temp_dir = std::env::temp_dir().join(format!("codex-hub-cfg-test-{}", Uuid::new_v4()));
+        let cfg = HubConfig::default();
+        cfg.save(&temp_dir).expect("lưu config");
+        let loaded = HubConfig::load_or_default(&temp_dir).expect("đọc config");
+        assert_eq!(loaded, cfg);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir_mode = fs::metadata(&temp_dir).unwrap().permissions().mode() & 0o777;
+            let file_mode = fs::metadata(temp_dir.join("config.json"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(dir_mode, 0o700);
+            assert_eq!(file_mode, 0o600);
+        }
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+}
