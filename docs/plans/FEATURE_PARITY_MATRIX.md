@@ -9,14 +9,15 @@
 
 | Nhóm | `✅` Đã có | `🟡` Một phần | `❌` Chưa có | `⏭️` Thay thế | Mẫu số tính % | Độ phủ (%) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **1. Launcher Desktop UI & OS (Tauri v2)** | 15 | 3 | 10 | 2 | 28 | **58.9%** |
+| **1. Launcher Desktop UI & OS (Tauri v2)** | 21 | 1 | 6 | 2 | 28 | **76.8%** |
 | **2. Backend HTTP API (OpenAPI & Middleware)** | 12 | 0 | 0 | 0 | 12 | **100.0%** |
 | **3. Core Engine, Protocol, Browser Host & Codex Integration** | 11 | 0 | 0 | 0 | 11 | **100.0%** |
 | **4. 6 Web Adapters & Capabilities** | 1 | 6 | 0 | 0 | 7 | **57.1%** |
-| **5. CLI (`codex-hub`)** | 13 | 0 | 3 | 0 | 16 | **81.3%** |
-| **TỔNG CỘNG** | **52** | **9** | **13** | **2** | **74** | **76.4%** |
+| **5. CLI (`codex-hub`)** | 15 | 0 | 1 | 0 | 16 | **93.8%** |
+| **TỔNG CỘNG** | **60** | **7** | **7** | **2** | **74** | **85.8%** |
 
-> **Cập nhật sau Đợt 7B (v1.1b):** Độ phủ tăng từ **67.6%** → **76.4%** (+8.8%) nhờ hoàn tất **Storage cleanup (giữ cookie)**, **Persistent Failover + UI Auto-Switch & Load Balance**, **Monitoring đầy đủ** (Usage Chat/Image/TTS, Performance Start/Stop session + CPU/RAM, Diagnostics Raw vs Extracted + retention + clear), **`HttpTurnCounter`**, **`GET /clients/assistant/v1/responses` (426)**, tách 2 path **`/v1beta`** + SSE `:streamGenerateContent` (**65 paths** OpenAPI `3.0.3`), **Protocol Polish** (`trim_head_tail`, `skills.describe`, `silent exit 1` guard, local `thread_title` synthesis), 3 state stores bền vững (`ThreadProviderBindingStore`, `V2ConversationStore`, `ResponsesStateStore`), và CLI `codex-hub performance`.
+> **Cập nhật sau Chặng 8 (v1.2):** Độ phủ tăng từ **76.4%** → **85.8%** (+9.4%) nhờ hoàn tất **MCP Servers + TOML codec**, **Personalization & Memory Hint**, **Skills Manager + Bundled Skill Sync**, **Assistant & Telegram Control Center** (pairing `/pair`, Codex MCP, Security `Full access`, Threads & Audit), **Settings nâng cao** (+ disable Codex auto-compact, cancel all turns, doctor), và **CLI `assistant` / `mcp` stdio servers**, đồng thời vá 3 lỗi thực chiến (`startupError` trùng cổng, RAM Chrome `activeTurns: 1` & zombie, cache `/usage` 15 phút).
+> **Cập nhật sau Đợt 7B (v1.1b):** Độ phủ tăng từ **67.6%** → **76.4%** (+8.8%).
 > **Cập nhật sau Đợt 7A (v1.1a):** Độ phủ tăng từ **57.5%** → **67.6%** (+10.1%) nhờ hoàn tất `hub-codex-integration`, Bearer Auth `/admin/*`, 5 lệnh CLI, tối ưu RAM nền Chrome & Tauri Tray.
 
 ---
@@ -47,17 +48,17 @@
 | Desktop/OS | Storage report / clear caches giữ cookie / remove orphans | ✅ Đã có | `crates/hub-browser-host/src/storage.rs`, `monitoring_routes.rs`, `SetupPage.tsx` | Quét dung lượng, dọn cache thuần Chromium (giữ nguyên Cookies/Session/meta.json), xóa an toàn thư mục mồ côi. |
 | Desktop/OS | Session refresh reminder 48h | ❌ Chưa có | *Dự kiến Chặng 9 (v1.3)* | Bản gốc có `sessionRefreshReminderAt` chu kỳ 48h. |
 | Desktop/OS | Models: auto-discovered per profile, `<provider>/auto` priority 0, toggle provider, override, refresh/reset | ✅ Đã có | `catalog.rs`, `ModelsPage.tsx`, `routes.rs` | Đã hỗ trợ chọn provider để fetch & toggle, luôn giữ `gemini/auto` ở index 0. |
-| Desktop/OS | Disable Codex auto-compact toggle | ❌ Chưa có | *Dự kiến Chặng 8 (v1.2)* | Chưa có công tắc cấu hình auto-compact trong Codex config. |
+| Desktop/OS | Disable Codex auto-compact toggle | ✅ Đã có | `crates/hub-codex-integration/src/lib.rs`, `ecosystem_routes.rs`, `SettingsPage.tsx` | Đồng bộ `model_auto_compact_token_limit = 0` trong `~/.codex/config.toml` & `config.json`. |
 | Desktop/OS | Monitoring: Limits (get/refresh, `reset_at`) | ✅ Đã có | `MonitoringPage.tsx`, `limits.rs`, `routes.rs` | Quét và hiển thị `planName`, `exhausted`, `resetAt`, `summary`. |
 | Desktop/OS | Monitoring: Usage (chat/image/tts, footer settings, clear) | ✅ Đã có | `telemetry.rs`, `monitoring_routes.rs`, `MonitoringPage.tsx` | Thống kê tách Chat/Image/TTS + `by_provider`, footer settings và nút xóa thống kê. |
 | Desktop/OS | Monitoring: Performance (start/stop session, timing breakdown, CPU/RAM) | ✅ Đã có | `telemetry.rs`, `monitoring_routes.rs`, `MonitoringPage.tsx` | Start/Stop session có tên, lấy mẫu CPU/RAM qua `sysinfo`, tự ghi trace vào session đang chạy. |
 | Desktop/OS | Monitoring: Diagnostics (`rp_...`, filter category, raw vs extracted, open trace, retention, clear) | ✅ Đã có | `telemetry.rs`, `monitoring_routes.rs`, `MonitoringPage.tsx` | Lọc theo status & category, panel xem Raw vs Extracted kèm đường dẫn trace, cấu hình retention và clear. |
-| Desktop/OS | MCP Servers (CRUD, toggle, policy, test/inspect, import external, TOML codec) | ❌ Chưa có | *Dự kiến Chặng 8 (v1.2)* | Bản gốc có 8 IPC handlers `launcher:mcp-*` và TOML codec riêng. |
-| Desktop/OS | Personalization & Memory hint | ❌ Chưa có | *Dự kiến Chặng 8 (v1.2)* | Bản gốc có `launcher:personalization-get/save`. |
-| Desktop/OS | Skills (scan, toggle, bundled skill sync, pick/open dir) | ❌ Chưa có | *Dự kiến Chặng 8 (v1.2)* | Bản gốc có `launcher:skills-*` và `src/skills/bundled-skill-sync.ts`. |
-| Desktop/OS | Assistant & Telegram UI (Overview, Pairing, Codex MCP toggle, Memory/Skills, Security, Audit) | 🟡 Khung / Một phần | `SettingsPage.tsx`, `parity_routes.rs` | Mới có 1 card gọn trong `SettingsPage.tsx` (default model, persona, bot token, chat IDs, start/stop); **thiếu** trang riêng với pairing flow, Codex MCP toggle, memory/skills, threads và activity audit. |
+| Desktop/OS | MCP Servers (CRUD, toggle, policy, test/inspect, import external, TOML codec) | ✅ Đã có | `crates/hub-codex-integration/src/mcp_toml.rs`, `ecosystem_routes.rs`, `EcosystemPage.tsx` | Đầy đủ CRUD, toggle giữ cấu hình trong `mcp-meta.json`, policy `ask/allow/deny`, test JSON-RPC 2.0, import JSON ngoài. |
+| Desktop/OS | Personalization & Memory hint | ✅ Đã có | `crates/hub-assistant/src/personalization.rs`, `ecosystem_routes.rs`, `EcosystemPage.tsx` | Lưu atomic `0600` tại `~/.codex-hub/personalization.json`, tự ghép vào Assistant khi user đã tùy chỉnh. |
+| Desktop/OS | Skills (scan, toggle, bundled skill sync, pick/open dir) | ✅ Đã có | `crates/hub-assistant/src/skills.rs`, `ecosystem_routes.rs`, `EcosystemPage.tsx` | Quét `SKILL.md` đa thư mục, toggle, thêm/bớt thư mục ngoài và đồng bộ bundled skills. |
+| Desktop/OS | Assistant & Telegram UI (Overview, Pairing, Codex MCP toggle, Memory/Skills, Security, Audit) | ✅ Đã có | `AssistantPage.tsx`, `hub-assistant`, `hub-telegram`, `ecosystem_routes.rs` | Trang riêng với Overview, Pairing `/pair <CODE>`, Codex MCP, Memory/Skills, Security `Full access`, Threads & Audit. |
 | Desktop/OS | Settings cơ bản (`lowResourceMode`, `muteAllAudio`, port, defaultModel, drain/resume) | ✅ Đã có | `SettingsPage.tsx`, `crates/hub-core/src/config.rs` | Lưu atomic quyền `0600` tại `~/.codex-hub/config.json`. |
-| Desktop/OS | Settings nâng cao (`showBrowserDuringTurns`, `experimentalBiggerContext`, `experimentalSkillAttachments`, `experimentalFreshConversationPerTurn`, `useSavedChats`, `connectorName`, `stallTimeoutSec` UI, cancel all turns, uninstall integration, doctor) | 🟡 Khung / Một phần | `config.rs`, `SettingsPage.tsx` | Mới có `stallTimeoutSec` trong `HubConfig` (chưa lên UI) và `drain/resume`; **thiếu** các cờ `experimental*`, `useSavedChats`, `connectorName`, nút `cancel all turns`, `uninstall integration`, và `doctor`. |
+| Desktop/OS | Settings nâng cao (`showBrowserDuringTurns`, `experimentalBiggerContext`, `experimentalSkillAttachments`, `experimentalFreshConversationPerTurn`, `useSavedChats`, `connectorName`, `stallTimeoutSec` UI, cancel all turns, uninstall integration, doctor) | ✅ Đã có | `config.rs`, `SettingsPage.tsx`, `ecosystem_routes.rs` | Đầy đủ 7 cờ nâng cao, `stallTimeoutSec`, `Cancel all active turns`, `Uninstall Codex Integration`, và `Doctor`. |
 
 ---
 
@@ -129,6 +130,6 @@
 | CLI | `browser check` | ✅ Đã có | `crates/hub-cli/src/main.rs` | Kiểm tra nhanh các trình duyệt Chromium khả dụng (`--json`). |
 | CLI | `performance <start\|stop\|status\|list\|get> [--json]` | ✅ Đã có | `crates/hub-cli/src/main.rs` | Quản lý session benchmark kèm mẫu CPU/RAM từ terminal (`TelemetryStore`). |
 | CLI | `service <status\|install\|start\|restart\|stop\|cancel-turns>` | ❌ Chưa có | *Dự kiến Chặng 9 (v1.3)* | Cài `launchd` / Task Scheduler / `systemd --user` chạy nền OS. |
-| CLI | `assistant <serve\|setup\|doctor\|status>` | ❌ Chưa có | *Dự kiến Chặng 8 (v1.2)* | Quản lý/chẩn đoán Assistant & Telegram từ CLI. |
-| CLI | `mcp <schedule\|assistant-telegram\|telegram>` | ❌ Chưa có | *Dự kiến Chặng 8 (v1.2)* | Các MCP stdio server đi kèm cho Codex CLI. |
+| CLI | `assistant <serve\|setup\|doctor\|status>` | ✅ Đã có | `crates/hub-cli/src/main.rs` | Quản lý, chẩn đoán và khởi chạy Assistant & Telegram Bridge từ CLI. |
+| CLI | `mcp <schedule\|assistant-telegram\|telegram>` | ✅ Đã có | `crates/hub-cli/src/mcp_stdio.rs` | 3 MCP stdio server chuẩn JSON-RPC 2.0 đi kèm cho Codex CLI. |
 | CLI | `uninstall --yes` | ✅ Đã có | `crates/hub-cli/src/main.rs` | Gỡ sạch route Codex CLI, khôi phục config cũ và xóa journal. |

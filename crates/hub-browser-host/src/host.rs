@@ -199,6 +199,7 @@ impl ManagedChromeHost {
             .arg("--no-default-browser-check")
             .arg("--new-window")
             .arg(url)
+            .kill_on_drop(true)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
@@ -549,6 +550,41 @@ impl ManagedChromeHost {
             })
     }
 
+    /// Đóng toàn bộ tab idle (`!in_use`) trên một profile để tránh tích lũy 2 renderer nặng khi `activeTurns: 1`.
+    async fn close_idle_targets_on_profile(&self, key: &ProfileKey) -> usize {
+        let to_close: Vec<(Arc<CdpConnection>, String)> = {
+            let mut st = self.state.lock().await;
+            let (cdp, idle_ids) = {
+                let Some(proc) = st.processes.get_mut(key) else {
+                    return 0;
+                };
+                let idle_ids: Vec<String> = proc
+                    .targets
+                    .iter()
+                    .filter(|(_, meta)| !meta.in_use)
+                    .map(|(tid, _)| tid.clone())
+                    .collect();
+                for tid in &idle_ids {
+                    proc.targets.remove(tid);
+                    proc.retained_by_conv.retain(|_, v| v != tid);
+                }
+                (Arc::clone(&proc.cdp), idle_ids)
+            };
+            let mut pairs = Vec::with_capacity(idle_ids.len());
+            for tid in idle_ids {
+                st.surface_owner.remove(&tid);
+                st.pool.remove_by_surface_id(&tid);
+                pairs.push((Arc::clone(&cdp), tid));
+            }
+            pairs
+        };
+        let count = to_close.len();
+        for (cdp, tid) in to_close {
+            Self::close_target_raw(&cdp, &tid).await;
+        }
+        count
+    }
+
     fn total_tabs_all(st: &HostState) -> usize {
         st.processes
             .values()
@@ -559,10 +595,17 @@ impl ManagedChromeHost {
 
 impl Drop for ManagedChromeHost {
     fn drop(&mut self) {
+        if let Ok(mut logins) = self.login_processes.try_lock() {
+            for (_, mut child) in logins.drain() {
+                let _ = child.start_kill();
+                let _ = child.try_wait();
+            }
+        }
         if let Ok(mut st) = self.state.try_lock() {
             for (_, mut proc) in st.processes.drain() {
                 proc.cdp.close();
                 let _ = proc.child.start_kill();
+                let _ = proc.child.try_wait();
             }
         }
     }
@@ -683,7 +726,10 @@ impl BrowserSurfaceHost for ManagedChromeHost {
             }
         }
 
-        // 3. Mở tab mới (kiểm tra `RamGuard` & evict tab idle nếu chạm trần).
+        // 3. Trước khi tạo tab mới, đóng các tab idle cũ trên cùng profile để không giữ 2 renderer nặng khi activeTurns: 1.
+        let _ = self.close_idle_targets_on_profile(&key).await;
+
+        // 4. Mở tab mới (kiểm tra `RamGuard` & evict tab idle nếu chạm trần).
         let (cdp, port) = {
             let mut st = self.state.lock().await;
             let total_tabs = Self::total_tabs_all(&st);
@@ -835,6 +881,12 @@ impl BrowserSurfaceHost for ManagedChromeHost {
 
             if retain {
                 if conv_key.is_none() {
+                    let other_tabs_on_owner = st
+                        .processes
+                        .get(&owner)
+                        .map(|p| p.total_target_count().saturating_sub(1))
+                        .unwrap_or(0);
+                    let avoid_pool = self.ram_guard.config().enabled || other_tabs_on_owner >= 1;
                     let entry = FreshSurfaceEntry {
                         surface_id: surface_id.to_string(),
                         cdp_ws_url: format!("ws://127.0.0.1:{port}/devtools/page/{surface_id}"),
@@ -847,9 +899,10 @@ impl BrowserSurfaceHost for ManagedChromeHost {
                         published_at_ms: now_ms,
                         expires_at_ms: now_ms,
                     };
-                    if st
-                        .pool
-                        .offer_ready(entry, total_tabs.saturating_sub(1), now_ms)
+                    if !avoid_pool
+                        && st
+                            .pool
+                            .offer_ready(entry, total_tabs.saturating_sub(1), now_ms)
                     {
                         None
                     } else {
@@ -922,6 +975,7 @@ async fn spawn_chrome_with_cdp(
         .arg("--disable-renderer-backgrounding")
         .arg("--disable-features=Translate,BackForwardCache,MediaRouter,OptimizationHints,InterestFeedContentSuggestions")
         .arg("about:blank")
+        .kill_on_drop(true)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());

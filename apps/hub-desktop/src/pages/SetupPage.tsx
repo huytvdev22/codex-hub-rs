@@ -23,7 +23,13 @@ const PROVIDERS = [
   { id: "m365-copilot", name: "M365 Copilot", available: true },
 ];
 
-export function SetupPage({ notify }: { notify: (msg: string) => void }) {
+export function SetupPage({
+  notify,
+  gatewayStartupError,
+}: {
+  notify: (msg: string) => void;
+  gatewayStartupError?: string | null;
+}) {
   const [selectedProvider, setSelectedProvider] = useState("gemini");
   const [profiles, setProfiles] = useState<ProfileItem[]>([]);
   const [browsers, setBrowsers] = useState<DetectedBrowser[]>([]);
@@ -147,7 +153,7 @@ export function SetupPage({ notify }: { notify: (msg: string) => void }) {
         </button>
       </div>
 
-      {browsers.length === 0 && (
+      {!gatewayStartupError && browsers.length === 0 && (
         <div className="banner-warn">
           <div className="row">
             <AlertTriangle size={16} />

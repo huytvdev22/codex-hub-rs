@@ -67,9 +67,9 @@ export function MonitoringPage({ notify }: { notify: (msg: string) => void }) {
   const refreshLimits = async () => {
     setBusy(true);
     try {
-      const res = await hubApi.refreshLimits("gemini");
+      const res = await hubApi.refreshLimits("gemini", undefined, true);
       setLimits(res.data);
-      notify("Đã cập nhật hạn mức Gemini.");
+      notify("Đã ép kiểm tra lại hạn mức Gemini (Force).");
     } catch (e) {
       notify(`Lỗi kiểm tra hạn mức: ${(e as Error).message}`);
     } finally {
@@ -205,8 +205,11 @@ export function MonitoringPage({ notify }: { notify: (msg: string) => void }) {
             <div className="between">
               <strong>Hạn mức các profile</strong>
               <button className="btn primary" disabled={busy} onClick={() => void refreshLimits()}>
-                <RefreshCw size={13} /> {busy ? "Đang kiểm tra..." : "Kiểm tra lại Gemini"}
+                <RefreshCw size={13} /> {busy ? "Đang kiểm tra..." : "Kiểm tra lại Gemini (Force)"}
               </button>
+            </div>
+            <div style={{ fontSize: 12, color: "var(--color-text-tertiary)" }}>
+              Tự cache tối thiểu 15 phút (backoff 30 phút nếu gặp cảnh báo unusual traffic từ Google).
             </div>
             {limits.length === 0 ? (
               <div style={{ color: "var(--color-text-secondary)", fontSize: 13 }}>

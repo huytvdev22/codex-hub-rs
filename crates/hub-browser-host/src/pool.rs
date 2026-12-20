@@ -218,6 +218,20 @@ impl FreshSurfacePool {
         slot.entry.map(|e| e.surface_id)
     }
 
+    /// Gỡ một slot khớp `surface_id` nếu tồn tại trong pool.
+    pub fn remove_by_surface_id(&mut self, surface_id: &str) -> bool {
+        if let Some(pos) = self
+            .slots
+            .iter()
+            .position(|s| s.entry.as_ref().is_some_and(|e| e.surface_id == surface_id))
+        {
+            self.slots.remove(pos);
+            true
+        } else {
+            false
+        }
+    }
+
     /// Dọn các slot đã quá TTL, trả về danh sách `surface_id` cần đóng.
     pub fn reap_expired(&mut self, now_ms: u64) -> Vec<String> {
         let mut evicted = Vec::new();

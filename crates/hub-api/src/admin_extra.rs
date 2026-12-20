@@ -456,6 +456,15 @@ pub async fn admin_update_settings(
     cfg.default_model = req.default_model;
     cfg.mute_browser_audio = req.mute_browser_audio;
     cfg.stall_timeout_sec = req.stall_timeout_sec;
+    cfg.show_browser_during_turns = req.show_browser_during_turns;
+    cfg.experimental_bigger_context = req.experimental_bigger_context;
+    cfg.experimental_skill_attachments = req.experimental_skill_attachments;
+    cfg.experimental_fresh_conversation_per_turn = req.experimental_fresh_conversation_per_turn;
+    cfg.use_saved_chats = req.use_saved_chats;
+    if !req.connector_name.trim().is_empty() {
+        cfg.connector_name = req.connector_name.trim().to_string();
+    }
+    cfg.disable_codex_auto_compact = req.disable_codex_auto_compact;
     cfg.low_resource.enabled = req.low_resource.enabled;
     cfg.low_resource.max_total_tabs = req.low_resource.max_total_tabs.clamp(1, 16);
     cfg.low_resource.max_idle_tabs = req
@@ -528,6 +537,13 @@ fn to_settings_dto(cfg: &HubConfig) -> HubSettingsDto {
             max_idle_tabs: cfg.low_resource.max_idle_tabs,
             min_free_ram_mb: cfg.low_resource.min_free_ram_mb,
         },
+        show_browser_during_turns: cfg.show_browser_during_turns,
+        experimental_bigger_context: cfg.experimental_bigger_context,
+        experimental_skill_attachments: cfg.experimental_skill_attachments,
+        experimental_fresh_conversation_per_turn: cfg.experimental_fresh_conversation_per_turn,
+        use_saved_chats: cfg.use_saved_chats,
+        connector_name: cfg.connector_name.clone(),
+        disable_codex_auto_compact: cfg.disable_codex_auto_compact,
     }
 }
 

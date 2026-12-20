@@ -1,17 +1,28 @@
 import { useEffect, useState } from "react";
-import { Activity, Layers, ServerCog, Settings } from "lucide-react";
-import { getApiBaseUrl, HealthzResponse, hubApi } from "./lib/api";
+import {
+  Activity,
+  AlertTriangle,
+  Bot,
+  Layers,
+  Puzzle,
+  ServerCog,
+  Settings,
+} from "lucide-react";
+import { getApiBaseUrl, getGatewayInfo, HealthzResponse, hubApi } from "./lib/api";
+import { AssistantPage } from "./pages/AssistantPage";
+import { EcosystemPage } from "./pages/EcosystemPage";
 import { ModelsPage } from "./pages/ModelsPage";
 import { MonitoringPage } from "./pages/MonitoringPage";
 import { SettingsPage } from "./pages/SettingsPage";
 import { SetupPage } from "./pages/SetupPage";
 
-type Route = "setup" | "models" | "monitoring" | "settings";
+type Route = "setup" | "models" | "monitoring" | "ecosystem" | "assistant" | "settings";
 
 export function App() {
   const [route, setRoute] = useState<Route>("setup");
   const [health, setHealth] = useState<HealthzResponse | null>(null);
   const [baseUrl, setBaseUrl] = useState("http://127.0.0.1:17841");
+  const [startupError, setStartupError] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
 
   const notify = (msg: string) => {
@@ -24,6 +35,14 @@ export function App() {
   useEffect(() => {
     void getApiBaseUrl().then(setBaseUrl);
     const tick = async () => {
+      const info = await getGatewayInfo();
+      if (info?.baseUrl) setBaseUrl(info.baseUrl.replace(/\/+$/, ""));
+      if (info?.startupError) {
+        setStartupError(info.startupError);
+        setHealth(null);
+        return;
+      }
+      setStartupError(null);
       try {
         setHealth(await hubApi.healthz());
       } catch {
@@ -31,7 +50,7 @@ export function App() {
       }
     };
     void tick();
-    const id = window.setInterval(() => void tick(), 5000);
+    const id = window.setInterval(() => void tick(), 4000);
     return () => window.clearInterval(id);
   }, []);
 
@@ -66,6 +85,18 @@ export function App() {
             <Activity size={16} /> Monitoring
           </button>
           <button
+            className={`nav-item ${route === "ecosystem" ? "active" : ""}`}
+            onClick={() => setRoute("ecosystem")}
+          >
+            <Puzzle size={16} /> Ecosystem
+          </button>
+          <button
+            className={`nav-item ${route === "assistant" ? "active" : ""}`}
+            onClick={() => setRoute("assistant")}
+          >
+            <Bot size={16} /> Assistant
+          </button>
+          <button
             className={`nav-item ${route === "settings" ? "active" : ""}`}
             onClick={() => setRoute("settings")}
           >
@@ -76,8 +107,18 @@ export function App() {
         <div className="sidebar-footer">
           <div className="between">
             <span style={{ fontSize: 12, color: "var(--color-text-secondary)" }}>Gateway</span>
-            <span className={`badge ${health ? (health.draining ? "cooldown" : "ready") : "error"}`}>
-              {health ? (health.draining ? "Draining" : "Running") : "Offline"}
+            <span
+              className={`badge ${
+                startupError ? "error" : health ? (health.draining ? "cooldown" : "ready") : "error"
+              }`}
+            >
+              {startupError
+                ? "Port Conflict"
+                : health
+                  ? health.draining
+                    ? "Draining"
+                    : "Running"
+                  : "Offline"}
             </span>
           </div>
           <div className="mono" style={{ color: "var(--color-text-tertiary)" }}>
@@ -95,15 +136,45 @@ export function App() {
                 ? "Models · Catalog & Overrides"
                 : route === "monitoring"
                   ? "Monitoring · Usage · Performance · Diagnostics"
-                  : "Settings · Low-Resource & Gateway"}
+                  : route === "ecosystem"
+                    ? "Ecosystem · MCP · Personalization · Skills"
+                    : route === "assistant"
+                      ? "Assistant · Telegram Pairing · Audit"
+                      : "Settings · Low-Resource & Advanced"}
           </div>
-          {toast ? <div className="toast">{toast}</div> : <span className="mono">v{health?.version ?? "1.0.0"}</span>}
+          {toast ? (
+            <div className="toast">{toast}</div>
+          ) : (
+            <span className="mono">v{health?.version ?? "1.0.0"}</span>
+          )}
         </header>
 
+        {startupError && (
+          <div
+            style={{
+              background: "rgba(239, 68, 68, 0.16)",
+              borderBottom: "1px solid rgba(239, 68, 68, 0.45)",
+              color: "#fecaca",
+              padding: "10px 18px",
+              fontSize: 13,
+              display: "flex",
+              alignItems: "center",
+              gap: 10,
+            }}
+          >
+            <AlertTriangle size={16} />
+            <span>{startupError}</span>
+          </div>
+        )}
+
         <div className="page-scroll">
-          {route === "setup" && <SetupPage notify={notify} />}
+          {route === "setup" && (
+            <SetupPage notify={notify} gatewayStartupError={startupError} />
+          )}
           {route === "models" && <ModelsPage notify={notify} />}
           {route === "monitoring" && <MonitoringPage notify={notify} />}
+          {route === "ecosystem" && <EcosystemPage notify={notify} />}
+          {route === "assistant" && <AssistantPage notify={notify} />}
           {route === "settings" && <SettingsPage notify={notify} />}
         </div>
       </main>

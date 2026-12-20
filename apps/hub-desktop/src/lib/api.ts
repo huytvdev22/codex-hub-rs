@@ -5,7 +5,16 @@ export interface HealthzResponse {
   status: string;
   draining: boolean;
   activeTurns: number;
+  httpActiveTurns?: number;
   version: string;
+}
+
+export interface GatewayInfoPayload {
+  baseUrl: string;
+  port: number;
+  hubHome: string;
+  controlToken?: string;
+  startupError?: string | null;
 }
 
 export interface ProfileItem {
@@ -77,6 +86,13 @@ export interface HubSettings {
     maxIdleTabs: number;
     minFreeRamMb: number;
   };
+  showBrowserDuringTurns?: boolean;
+  experimentalBiggerContext?: boolean;
+  experimentalSkillAttachments?: boolean;
+  experimentalFreshConversationPerTurn?: boolean;
+  useSavedChats?: boolean;
+  connectorName?: string;
+  disableCodexAutoCompact?: boolean;
 }
 
 export interface DetectedBrowser {
@@ -105,6 +121,19 @@ async function ensureGatewayInfo(): Promise<{ baseUrl: string; controlToken: str
   }
   cachedBaseUrl = "http://127.0.0.1:17841";
   return { baseUrl: cachedBaseUrl, controlToken: cachedControlToken };
+}
+
+export async function getGatewayInfo(): Promise<GatewayInfoPayload | null> {
+  try {
+    const info = await invoke<GatewayInfoPayload>("get_gateway_info");
+    if (info?.baseUrl) {
+      cachedBaseUrl = info.baseUrl.replace(/\/+$/, "");
+      cachedControlToken = info.controlToken ?? null;
+    }
+    return info ?? null;
+  } catch {
+    return null;
+  }
 }
 
 export async function getApiBaseUrl(): Promise<string> {
@@ -208,10 +237,10 @@ export const hubApi = {
   resetModels: () =>
     request<{ data: ModelItem[] }>("/admin/models/reset", { method: "POST" }),
   listLimits: () => request<{ data: LimitItem[] }>("/admin/limits"),
-  refreshLimits: (provider = "gemini", profileId?: string) =>
+  refreshLimits: (provider = "gemini", profileId?: string, force = false) =>
     request<{ data: LimitItem[] }>("/admin/limits/refresh", {
       method: "POST",
-      body: JSON.stringify({ provider, profile_id: profileId ?? null }),
+      body: JSON.stringify({ provider, profile_id: profileId ?? null, force }),
     }),
   getPerformance: () => request<{ data: PerformanceEntry[] }>("/admin/performance"),
   getDiagnostics: (status = "all", category = "all") => {
@@ -297,25 +326,9 @@ export const hubApi = {
       method: "POST",
       body: JSON.stringify({ password, b64Bundle, overwrite }),
     }),
-  getAssistant: () =>
-    request<{
-      enabled: boolean;
-      defaultModel: string;
-      personaPrompt: string | null;
-      maxHistoryTurns: number;
-    }>("/admin/assistant"),
-  saveAssistant: (cfg: {
-    enabled: boolean;
-    defaultModel: string;
-    personaPrompt: string | null;
-    maxHistoryTurns: number;
-  }) =>
-    request<{
-      enabled: boolean;
-      defaultModel: string;
-      personaPrompt: string | null;
-      maxHistoryTurns: number;
-    }>("/admin/assistant", {
+  getAssistant: () => request<AssistantConfig>("/admin/assistant"),
+  saveAssistant: (cfg: AssistantConfig) =>
+    request<AssistantConfig>("/admin/assistant", {
       method: "PUT",
       body: JSON.stringify(cfg),
     }),
@@ -379,7 +392,163 @@ export const hubApi = {
       method: "PUT",
       body: JSON.stringify({ protocol }),
     }),
+  setCodexAutoCompact: (disabled: boolean) =>
+    request<{ ok: boolean; message: string }>("/admin/codex/auto-compact", {
+      method: "PUT",
+      body: JSON.stringify({ disabled }),
+    }),
+  cancelAllTurns: () =>
+    request<{ ok: boolean; message: string; count?: number }>("/admin/cancel-turns", {
+      method: "POST",
+    }),
+  runDoctor: () => request<DoctorReport>("/admin/doctor"),
+  listMcp: () => request<{ data: McpServer[] }>("/admin/mcp"),
+  upsertMcp: (server: McpServer) =>
+    request<McpServer>("/admin/mcp", { method: "POST", body: JSON.stringify(server) }),
+  deleteMcp: (name: string) =>
+    request<{ ok: boolean; message: string }>(`/admin/mcp/${encodeURIComponent(name)}`, {
+      method: "DELETE",
+    }),
+  toggleMcp: (name: string, enabled: boolean) =>
+    request<McpServer>(`/admin/mcp/${encodeURIComponent(name)}/toggle`, {
+      method: "PUT",
+      body: JSON.stringify({ enabled }),
+    }),
+  setMcpPolicy: (name: string, policy: "ask" | "allow" | "deny") =>
+    request<McpServer>(`/admin/mcp/${encodeURIComponent(name)}/policy`, {
+      method: "PUT",
+      body: JSON.stringify({ policy }),
+    }),
+  testMcp: (name: string) =>
+    request<McpInspectResult>(`/admin/mcp/${encodeURIComponent(name)}/test`, { method: "POST" }),
+  importMcp: (rawJson: string) =>
+    request<{ data: McpServer[] }>("/admin/mcp/import", {
+      method: "POST",
+      body: JSON.stringify({ rawJson }),
+    }),
+  getPersonalization: () => request<PersonalizationConfig>("/admin/personalization"),
+  savePersonalization: (cfg: PersonalizationConfig) =>
+    request<PersonalizationConfig>("/admin/personalization", {
+      method: "PUT",
+      body: JSON.stringify(cfg),
+    }),
+  listSkills: () => request<SkillsSnapshot>("/admin/skills"),
+  toggleSkill: (skillId: string, enabled: boolean) =>
+    request<SkillsSnapshot>("/admin/skills/toggle", {
+      method: "PUT",
+      body: JSON.stringify({ skillId, enabled }),
+    }),
+  manageSkillDir: (action: "add" | "remove", path: string) =>
+    request<SkillsSnapshot>("/admin/skills/dirs", {
+      method: "POST",
+      body: JSON.stringify({ action, path }),
+    }),
+  syncBundledSkills: () =>
+    request<{ ok: boolean; message: string; count?: number }>("/admin/skills/sync-bundled", {
+      method: "POST",
+    }),
+  listAssistantThreads: () => request<{ data: AssistantThread[] }>("/admin/assistant/threads"),
+  listAssistantAudit: () => request<{ data: AssistantAuditEntry[] }>("/admin/assistant/audit"),
+  startTelegramPairing: () =>
+    request<TelegramPairingState>("/admin/telegram/pair/start", { method: "POST" }),
+  getTelegramPairingStatus: () => request<TelegramPairingState>("/admin/telegram/pair/status"),
+  cancelTelegramPairing: () =>
+    request<TelegramPairingState>("/admin/telegram/pair/cancel", { method: "POST" }),
 };
+
+export interface AssistantConfig {
+  enabled: boolean;
+  defaultModel: string;
+  personaPrompt: string | null;
+  maxHistoryTurns: number;
+  codexMcpEnabled?: boolean;
+  memoryEnabled?: boolean;
+  skillsEnabled?: boolean;
+  securityFullAccess?: boolean;
+}
+
+export interface McpServer {
+  name: string;
+  enabled: boolean;
+  transport: "stdio" | "http";
+  command: string | null;
+  args: string[];
+  url: string | null;
+  env: Record<string, string>;
+  headers: Record<string, string>;
+  policy: "ask" | "allow" | "deny";
+  timeoutSec: number | null;
+  managedByHub: boolean;
+}
+
+export interface McpInspectResult {
+  ok: boolean;
+  serverName: string;
+  transport: string;
+  serverInfo: string | null;
+  tools: string[];
+  error: string | null;
+  latencyMs: number;
+}
+
+export interface PersonalizationConfig {
+  userName: string;
+  preferredLanguage: string;
+  tone: string;
+  customInstructions: string;
+  memoryHint: string;
+  memoryEnabled: boolean;
+}
+
+export interface SkillsSnapshot {
+  skills: Array<{
+    id: string;
+    name: string;
+    description: string;
+    path: string;
+    source: string;
+    enabled: boolean;
+    bundled: boolean;
+  }>;
+  extraDirs: string[];
+  bundledDir: string;
+}
+
+export interface AssistantThread {
+  threadId: string;
+  title: string;
+  lastModel: string;
+  messageCount: number;
+  updatedAtMs: number;
+}
+
+export interface AssistantAuditEntry {
+  id: string;
+  timestampMs: number;
+  source: string;
+  action: string;
+  detail: string;
+  ok: boolean;
+}
+
+export interface TelegramPairingState {
+  active: boolean;
+  code: string | null;
+  expiresAtMs: number | null;
+  pairedChatId: number | null;
+}
+
+export interface DoctorReport {
+  ok: boolean;
+  os: string;
+  hubHome: string;
+  browserCount: number;
+  profileCount: number;
+  codexConnected: boolean;
+  codexConfigPath: string;
+  activeTurns: number;
+  warnings: string[];
+}
 
 export interface StorageReport {
   hubHome: string;

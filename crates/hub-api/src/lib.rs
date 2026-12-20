@@ -2,6 +2,7 @@
 
 pub mod admin_extra;
 pub mod codex_routes;
+pub mod ecosystem_routes;
 pub mod media;
 pub mod monitoring_routes;
 pub mod parity_routes;
@@ -37,6 +38,14 @@ pub use admin_extra::{
 pub use codex_routes::{
     ROUTE_ADMIN_CODEX_CONNECT, ROUTE_ADMIN_CODEX_DISCONNECT, ROUTE_ADMIN_CODEX_STATUS,
     ROUTE_ADMIN_CODEX_SUBAGENTS,
+};
+pub use ecosystem_routes::{
+    ROUTE_ADMIN_ASSISTANT_AUDIT, ROUTE_ADMIN_ASSISTANT_THREADS, ROUTE_ADMIN_CODEX_AUTO_COMPACT,
+    ROUTE_ADMIN_DOCTOR, ROUTE_ADMIN_MCP, ROUTE_ADMIN_MCP_DELETE, ROUTE_ADMIN_MCP_IMPORT,
+    ROUTE_ADMIN_MCP_POLICY, ROUTE_ADMIN_MCP_TEST, ROUTE_ADMIN_MCP_TOGGLE,
+    ROUTE_ADMIN_PERSONALIZATION, ROUTE_ADMIN_SKILLS, ROUTE_ADMIN_SKILLS_DIRS,
+    ROUTE_ADMIN_SKILLS_SYNC, ROUTE_ADMIN_SKILLS_TOGGLE, ROUTE_ADMIN_TG_PAIR_CANCEL,
+    ROUTE_ADMIN_TG_PAIR_START, ROUTE_ADMIN_TG_PAIR_STATUS,
 };
 pub use media::{ROUTE_V1BETA_TTS, ROUTE_V1BETA_TTS_GENERATE, ROUTE_V1BETA_TTS_STREAM};
 pub use monitoring_routes::{
@@ -381,6 +390,70 @@ pub fn build_router(state: ApiAppState) -> Router {
         .route(
             ROUTE_ADMIN_DIAG_DETAIL,
             get(monitoring_routes::admin_get_diagnostic_detail),
+        )
+        .route(
+            ROUTE_ADMIN_MCP,
+            get(ecosystem_routes::admin_list_mcp).post(ecosystem_routes::admin_upsert_mcp),
+        )
+        .route(
+            ROUTE_ADMIN_MCP_IMPORT,
+            post(ecosystem_routes::admin_import_mcp),
+        )
+        .route(
+            ROUTE_ADMIN_MCP_DELETE,
+            delete(ecosystem_routes::admin_delete_mcp),
+        )
+        .route(
+            ROUTE_ADMIN_MCP_TOGGLE,
+            put(ecosystem_routes::admin_toggle_mcp),
+        )
+        .route(
+            ROUTE_ADMIN_MCP_POLICY,
+            put(ecosystem_routes::admin_policy_mcp),
+        )
+        .route(ROUTE_ADMIN_MCP_TEST, post(ecosystem_routes::admin_test_mcp))
+        .route(
+            ROUTE_ADMIN_PERSONALIZATION,
+            get(ecosystem_routes::admin_get_personalization)
+                .put(ecosystem_routes::admin_update_personalization),
+        )
+        .route(ROUTE_ADMIN_SKILLS, get(ecosystem_routes::admin_list_skills))
+        .route(
+            ROUTE_ADMIN_SKILLS_TOGGLE,
+            put(ecosystem_routes::admin_toggle_skill),
+        )
+        .route(
+            ROUTE_ADMIN_SKILLS_DIRS,
+            post(ecosystem_routes::admin_manage_skill_dirs),
+        )
+        .route(
+            ROUTE_ADMIN_SKILLS_SYNC,
+            post(ecosystem_routes::admin_sync_bundled_skills),
+        )
+        .route(
+            ROUTE_ADMIN_ASSISTANT_THREADS,
+            get(ecosystem_routes::admin_assistant_threads),
+        )
+        .route(
+            ROUTE_ADMIN_ASSISTANT_AUDIT,
+            get(ecosystem_routes::admin_assistant_audit),
+        )
+        .route(
+            ROUTE_ADMIN_TG_PAIR_START,
+            post(ecosystem_routes::admin_tg_pair_start),
+        )
+        .route(
+            ROUTE_ADMIN_TG_PAIR_STATUS,
+            get(ecosystem_routes::admin_tg_pair_status),
+        )
+        .route(
+            ROUTE_ADMIN_TG_PAIR_CANCEL,
+            post(ecosystem_routes::admin_tg_pair_cancel),
+        )
+        .route(ROUTE_ADMIN_DOCTOR, get(ecosystem_routes::admin_doctor))
+        .route(
+            ROUTE_ADMIN_CODEX_AUTO_COMPACT,
+            put(ecosystem_routes::admin_codex_auto_compact),
         )
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
@@ -1165,6 +1238,126 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r.status(), StatusCode::OK);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn serves_phase_8_ecosystem_personalization_skills_pairing_and_doctor() {
+        let tmp = std::env::temp_dir().join(format!("codex-hub-api-8-{}", Uuid::new_v4()));
+        let app = setup_router(&tmp);
+        let auth = "Bearer test-control-token-123456";
+
+        // Personalization PUT -> GET
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri(ROUTE_ADMIN_PERSONALIZATION)
+                    .header("authorization", auth)
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "userName": "Huy",
+                            "preferredLanguage": "vi",
+                            "tone": "direct",
+                            "customInstructions": "Phản biện thẳng thắn",
+                            "memoryHint": "Mac M1 16GB",
+                            "memoryEnabled": true
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+
+        // Skills sync bundled -> list
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(ROUTE_ADMIN_SKILLS_SYNC)
+                    .header("authorization", auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(ROUTE_ADMIN_SKILLS)
+                    .header("authorization", auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let snap: Value = serde_json::from_str(&read_body_string(r).await).unwrap();
+        assert!(snap["skills"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["name"] == "codex-hub-bridge"));
+
+        // Telegram pairing start -> status -> cancel
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(ROUTE_ADMIN_TG_PAIR_START)
+                    .header("authorization", auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let pair: Value = serde_json::from_str(&read_body_string(r).await).unwrap();
+        assert_eq!(pair["active"], true);
+        assert!(pair["code"].as_str().is_some());
+
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(ROUTE_ADMIN_TG_PAIR_CANCEL)
+                    .header("authorization", auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+
+        // Assistant threads / audit / doctor
+        for path in [
+            ROUTE_ADMIN_ASSISTANT_THREADS,
+            ROUTE_ADMIN_ASSISTANT_AUDIT,
+            ROUTE_ADMIN_DOCTOR,
+        ] {
+            let r = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(path)
+                        .header("authorization", auth)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::OK, "path failed: {path}");
+        }
 
         let _ = fs::remove_dir_all(&tmp);
     }

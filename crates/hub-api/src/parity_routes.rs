@@ -77,6 +77,18 @@ pub struct AssistantConfigDto {
     pub default_model: String,
     pub persona_prompt: Option<String>,
     pub max_history_turns: usize,
+    #[serde(default)]
+    pub codex_mcp_enabled: bool,
+    #[serde(default = "default_asst_true")]
+    pub memory_enabled: bool,
+    #[serde(default = "default_asst_true")]
+    pub skills_enabled: bool,
+    #[serde(default)]
+    pub security_full_access: bool,
+}
+
+fn default_asst_true() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -256,6 +268,10 @@ pub async fn admin_get_assistant(State(state): State<ApiAppState>) -> Response {
             default_model: c.default_model,
             persona_prompt: c.persona_prompt,
             max_history_turns: c.max_history_turns,
+            codex_mcp_enabled: c.codex_mcp_enabled,
+            memory_enabled: c.memory_enabled,
+            skills_enabled: c.skills_enabled,
+            security_full_access: c.security_full_access,
         })
         .into_response(),
         Err(err) => err_resp(&err),
@@ -277,6 +293,10 @@ pub async fn admin_update_assistant(
         default_model: dto.default_model,
         persona_prompt: dto.persona_prompt,
         max_history_turns: dto.max_history_turns.max(1),
+        codex_mcp_enabled: dto.codex_mcp_enabled,
+        memory_enabled: dto.memory_enabled,
+        skills_enabled: dto.skills_enabled,
+        security_full_access: dto.security_full_access,
     };
     match state.assistant.save_config(&cfg) {
         Ok(()) => Json(AssistantConfigDto {
@@ -284,6 +304,10 @@ pub async fn admin_update_assistant(
             default_model: cfg.default_model,
             persona_prompt: cfg.persona_prompt,
             max_history_turns: cfg.max_history_turns,
+            codex_mcp_enabled: cfg.codex_mcp_enabled,
+            memory_enabled: cfg.memory_enabled,
+            skills_enabled: cfg.skills_enabled,
+            security_full_access: cfg.security_full_access,
         })
         .into_response(),
         Err(err) => err_resp(&err),

@@ -76,6 +76,14 @@ impl Default for LowResourceConfig {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
+fn default_connector_name() -> String {
+    "Codex Hub".to_string()
+}
+
 /// Cấu hình trung tâm được lưu tại `~/.codex-hub/config.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -88,6 +96,20 @@ pub struct HubConfig {
     pub low_resource: LowResourceConfig,
     pub mute_browser_audio: bool,
     pub stall_timeout_sec: u64,
+    #[serde(default)]
+    pub show_browser_during_turns: bool,
+    #[serde(default)]
+    pub experimental_bigger_context: bool,
+    #[serde(default)]
+    pub experimental_skill_attachments: bool,
+    #[serde(default)]
+    pub experimental_fresh_conversation_per_turn: bool,
+    #[serde(default = "default_true")]
+    pub use_saved_chats: bool,
+    #[serde(default = "default_connector_name")]
+    pub connector_name: String,
+    #[serde(default)]
+    pub disable_codex_auto_compact: bool,
 }
 
 impl Default for HubConfig {
@@ -101,6 +123,13 @@ impl Default for HubConfig {
             low_resource: LowResourceConfig::default(),
             mute_browser_audio: true,
             stall_timeout_sec: 180,
+            show_browser_during_turns: false,
+            experimental_bigger_context: false,
+            experimental_skill_attachments: false,
+            experimental_fresh_conversation_per_turn: false,
+            use_saved_chats: true,
+            connector_name: default_connector_name(),
+            disable_codex_auto_compact: false,
         }
     }
 }

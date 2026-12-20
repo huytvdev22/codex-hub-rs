@@ -25,7 +25,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::TrayIconBuilder;
-use tauri::{Manager, State, WebviewUrl, WebviewWindowBuilder};
+use tauri::{Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder};
 use tokio::sync::watch;
 
 #[derive(Debug, Clone, Serialize)]
@@ -35,10 +35,12 @@ pub struct GatewayInfo {
     pub port: u16,
     pub hub_home: String,
     pub control_token: String,
+    pub startup_error: Option<String>,
 }
 
 struct DesktopRuntimeState {
     info: GatewayInfo,
+    startup_error: Arc<std::sync::Mutex<Option<String>>>,
     chrome_host: Arc<ManagedChromeHost>,
     telegram: Arc<TelegramBridge>,
     shutdown_tx: watch::Sender<bool>,
@@ -47,7 +49,9 @@ struct DesktopRuntimeState {
 
 #[tauri::command]
 fn get_gateway_info(state: State<'_, DesktopRuntimeState>) -> GatewayInfo {
-    state.info.clone()
+    let mut info = state.info.clone();
+    info.startup_error = state.startup_error.lock().ok().and_then(|g| g.clone());
+    info
 }
 
 fn open_or_recreate_main_window(app_handle: &tauri::AppHandle) {
@@ -133,7 +137,9 @@ pub fn run() {
         port: api_cfg.port,
         hub_home: hub_home.display().to_string(),
         control_token: control_token.clone(),
+        startup_error: None,
     };
+    let startup_error = Arc::new(std::sync::Mutex::new(None::<String>));
 
     let assistant = Arc::new(AssistantService::new(&hub_home, engine.clone()));
     let telegram = Arc::new(TelegramBridge::new(&hub_home, assistant.clone()));
@@ -157,6 +163,7 @@ pub fn run() {
     let quit_requested = Arc::new(AtomicBool::new(false));
     let runtime_state = DesktopRuntimeState {
         info,
+        startup_error: startup_error.clone(),
         chrome_host: chrome_host.clone(),
         telegram: telegram.clone(),
         shutdown_tx,
@@ -166,6 +173,7 @@ pub fn run() {
     let server_host = chrome_host;
     let server_tg = telegram;
     let server_quit = quit_requested;
+    let server_err = startup_error;
     let mut server_slot = Some((api_cfg, app_state, shutdown_rx, server_host, server_tg));
 
     let app = tauri::Builder::default()
@@ -177,13 +185,34 @@ pub fn run() {
             {
                 let handle_for_exit = app.handle().clone();
                 let quit_for_exit = server_quit.clone();
+                let err_store = server_err.clone();
                 std::thread::spawn(move || {
                     let Ok(rt) = tokio::runtime::Runtime::new() else {
                         return;
                     };
+                    let handle_for_emit = handle_for_exit.clone();
                     let rx_check = shutdown_rx.clone();
+                    let host = api_cfg.host.clone();
+                    let port = api_cfg.port;
                     rt.block_on(async move {
-                        let _ = serve_api(&api_cfg, app_state, shutdown_rx).await;
+                        if let Err(err) = serve_api(&api_cfg, app_state, shutdown_rx).await {
+                            let lower = err.to_string().to_ascii_lowercase();
+                            let msg = if lower.contains("address already in use")
+                                || lower.contains("in use")
+                                || lower.contains("eaddrinuse")
+                            {
+                                format!(
+                                    "Cổng {port} đang bị tiến trình khác chiếm (ví dụ bản Electron cũ hoặc một phiên Codex Hub khác). Hãy tắt tiến trình đang dùng cổng {port} hoặc đổi cổng trong ~/.codex-hub/config.json."
+                                )
+                            } else {
+                                format!("Không khởi chạy được Gateway cục bộ trên {host}:{port}: {err}")
+                            };
+                            eprintln!("[codex-hub-desktop] {msg}");
+                            if let Ok(mut guard) = err_store.lock() {
+                                *guard = Some(msg.clone());
+                            }
+                            let _ = handle_for_emit.emit("gateway-startup-error", msg);
+                        }
                         server_tg.stop();
                         server_host.shutdown().await;
                     });

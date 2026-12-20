@@ -11,8 +11,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::watch;
+use uuid::Uuid;
 
 pub const TELEGRAM_CONFIG_FILE: &str = "telegram.json";
 pub const DEFAULT_TELEGRAM_API_BASE: &str = "https://api.telegram.org";
@@ -119,6 +120,16 @@ pub fn split_telegram_message(text: &str, max_chars: usize) -> Vec<String> {
     chunks
 }
 
+/// Trạng thái ghép đôi Telegram bằng mã ngắn hạn (TTL 10 phút).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TelegramPairingState {
+    pub active: bool,
+    pub code: Option<String>,
+    pub expires_at_ms: Option<u64>,
+    pub paired_chat_id: Option<i64>,
+}
+
 struct BridgeInner {
     hub_home: PathBuf,
     assistant: Arc<AssistantService>,
@@ -128,6 +139,7 @@ struct BridgeInner {
     stop_tx: Mutex<Option<watch::Sender<bool>>>,
     chat_models: Mutex<HashMap<i64, String>>,
     chat_epochs: Mutex<HashMap<i64, u64>>,
+    pairing: Mutex<TelegramPairingState>,
 }
 
 /// Cầu nối Telegram in-process có thể `start()` / `stop()` an toàn từ `hub-api`, `hub-cli` hoặc `hub-desktop`.
@@ -148,8 +160,55 @@ impl TelegramBridge {
                 stop_tx: Mutex::new(None),
                 chat_models: Mutex::new(HashMap::new()),
                 chat_epochs: Mutex::new(HashMap::new()),
+                pairing: Mutex::new(TelegramPairingState::default()),
             }),
         }
+    }
+
+    /// Tạo mã ghép đôi 6 ký tự (TTL 10 phút) để người dùng gửi `/pair <CODE>` từ Telegram.
+    pub fn start_pairing(&self) -> TelegramPairingState {
+        let raw = Uuid::new_v4().simple().to_string();
+        let code = raw[..6].to_ascii_uppercase();
+        let expires = unix_now_ms().saturating_add(10 * 60 * 1_000);
+        let state = TelegramPairingState {
+            active: true,
+            code: Some(code),
+            expires_at_ms: Some(expires),
+            paired_chat_id: None,
+        };
+        if let Ok(mut g) = self.inner.pairing.lock() {
+            *g = state.clone();
+        }
+        state
+    }
+
+    pub fn pairing_status(&self) -> TelegramPairingState {
+        let now = unix_now_ms();
+        if let Ok(mut g) = self.inner.pairing.lock() {
+            if g.active && g.expires_at_ms.is_some_and(|exp| now >= exp) {
+                g.active = false;
+                g.code = None;
+            }
+            return g.clone();
+        }
+        TelegramPairingState::default()
+    }
+
+    pub fn cancel_pairing(&self) -> TelegramPairingState {
+        let mut out = TelegramPairingState::default();
+        if let Ok(mut g) = self.inner.pairing.lock() {
+            g.active = false;
+            g.code = None;
+            g.expires_at_ms = None;
+            out = g.clone();
+        }
+        out
+    }
+
+    /// Xử lý lệnh `/pair <CODE>` (dùng cả trong `poll_loop` và unit test).
+    pub fn try_complete_pairing(&self, chat_id: i64, code_input: &str) -> Result<bool, HubError> {
+        let matched = complete_pairing_inner(&self.inner, chat_id, code_input)?;
+        Ok(matched)
     }
 
     pub fn get_config(&self) -> Result<TelegramConfig, HubError> {
@@ -208,7 +267,7 @@ impl TelegramBridge {
 
 async fn poll_loop(
     inner: Arc<BridgeInner>,
-    cfg: TelegramConfig,
+    mut cfg: TelegramConfig,
     mut stop_rx: watch::Receiver<bool>,
 ) {
     let client = match reqwest::Client::builder()
@@ -281,13 +340,37 @@ async fn poll_loop(
                 else {
                     continue;
                 };
-                if !cfg.allowed_chat_ids.is_empty() && !cfg.allowed_chat_ids.contains(&chat_id) {
-                    continue;
-                }
                 let Some(text) = msg.get("text").and_then(Value::as_str).map(str::trim) else {
                     continue;
                 };
                 if text.is_empty() {
+                    continue;
+                }
+
+                // Kiểm tra ghép đôi /pair <CODE> trước khi lọc allowed_chat_ids.
+                if let Some(code_arg) = text.strip_prefix("/pair ") {
+                    let reply = match complete_pairing_inner(&inner, chat_id, code_arg.trim()) {
+                        Ok(true) => {
+                            if !cfg.allowed_chat_ids.contains(&chat_id) {
+                                cfg.allowed_chat_ids.push(chat_id);
+                            }
+                            format!(
+                                "Ghép đôi thành công! Chat ID {chat_id} đã được thêm vào danh sách cho phép."
+                            )
+                        }
+                        Ok(false) => "Mã ghép đôi không khớp hoặc đã hết hạn.".to_string(),
+                        Err(e) => format!("Lỗi lưu pairing: {e}"),
+                    };
+                    let send_url = format!("{base}/bot{token}/sendMessage");
+                    let _ = client
+                        .post(&send_url)
+                        .json(&json!({ "chat_id": chat_id, "text": reply }))
+                        .send()
+                        .await;
+                    continue;
+                }
+
+                if !cfg.allowed_chat_ids.is_empty() && !cfg.allowed_chat_ids.contains(&chat_id) {
                     continue;
                 }
 
@@ -385,6 +468,52 @@ fn set_last_error(inner: &BridgeInner, msg: String) {
     if let Ok(mut guard) = inner.last_error.lock() {
         *guard = Some(msg);
     }
+}
+
+fn complete_pairing_inner(
+    inner: &BridgeInner,
+    chat_id: i64,
+    code_input: &str,
+) -> Result<bool, HubError> {
+    let clean = code_input.trim().to_ascii_uppercase();
+    let now = unix_now_ms();
+    let valid = {
+        let mut g = inner
+            .pairing
+            .lock()
+            .map_err(|_| HubError::Internal("Mutex pairing bị poison".into()))?;
+        if g.active
+            && g.expires_at_ms.is_some_and(|exp| now < exp)
+            && g.code.as_deref() == Some(clean.as_str())
+        {
+            g.active = false;
+            g.code = None;
+            g.expires_at_ms = None;
+            g.paired_chat_id = Some(chat_id);
+            true
+        } else {
+            false
+        }
+    };
+    if !valid {
+        return Ok(false);
+    }
+    let mut cfg = TelegramConfig::load_or_default(&inner.hub_home)?;
+    if !cfg.allowed_chat_ids.contains(&chat_id) {
+        cfg.allowed_chat_ids.push(chat_id);
+        cfg.save(&inner.hub_home)?;
+    }
+    inner
+        .assistant
+        .append_audit("telegram", "pair_chat", &format!("chat_id={chat_id}"), true);
+    Ok(true)
+}
+
+fn unix_now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 fn sanitize_token(msg: &str, token: &str) -> String {

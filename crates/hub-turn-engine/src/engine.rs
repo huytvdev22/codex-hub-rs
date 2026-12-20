@@ -158,6 +158,11 @@ pub struct WebTurnEngine {
     speech_providers: Mutex<HashMap<ProviderId, Arc<dyn SpeechSynthesisProvider>>>,
 }
 
+/// Thời gian cache mặc định cho lượt quét `/usage` (15 phút) tránh chạm cảnh báo *unusual traffic*.
+pub const DEFAULT_LIMITS_REFRESH_COOLDOWN_MS: u64 = 15 * 60 * 1_000;
+/// Thời gian backoff dài hơn (30 phút) nếu lần quét trước gặp cảnh báo *unusual traffic* / *not a robot*.
+pub const UNUSUAL_TRAFFIC_BACKOFF_MS: u64 = 30 * 60 * 1_000;
+
 impl WebTurnEngine {
     pub fn new(
         host: Arc<dyn BrowserSurfaceHost>,
@@ -527,11 +532,22 @@ impl WebTurnEngine {
         Ok(discovered)
     }
 
-    /// Kiểm tra hạn mức thực tế từ giao diện của `provider` và lưu vào `LimitStore`.
+    /// Kiểm tra hạn mức thực tế từ giao diện của `provider` (tôn trọng cache 15 phút / backoff 30 phút nếu `!force`).
     pub async fn refresh_limits(
         &self,
         provider: ProviderId,
         profile_id: Option<&str>,
+    ) -> Result<ProfileUsageSnapshot, HubError> {
+        self.refresh_limits_with_options(provider, profile_id, false)
+            .await
+    }
+
+    /// Kiểm tra hạn mức với tùy chọn `force = true` để bỏ qua cache cooldown 15/30 phút.
+    pub async fn refresh_limits_with_options(
+        &self,
+        provider: ProviderId,
+        profile_id: Option<&str>,
+        force: bool,
     ) -> Result<ProfileUsageSnapshot, HubError> {
         let checker = self
             .limit_providers
@@ -543,6 +559,37 @@ impl WebTurnEngine {
             })?;
 
         let selected_profile = self.pick_profile(provider, "auto", profile_id, None)?;
+        let now_ms = unix_now_ms();
+        if !force {
+            if let Ok(Some(rec)) = self.limits.get_record(provider, &selected_profile) {
+                let lower = rec.summary.to_ascii_lowercase();
+                let cooldown_ms =
+                    if lower.contains("unusual traffic") || lower.contains("not a robot") {
+                        UNUSUAL_TRAFFIC_BACKOFF_MS
+                    } else {
+                        DEFAULT_LIMITS_REFRESH_COOLDOWN_MS
+                    };
+                if rec.status != LimitStatus::SignedOut
+                    && rec.checked_at_ms > 0
+                    && now_ms.saturating_sub(rec.checked_at_ms) < cooldown_ms
+                {
+                    let summary = if rec.summary.ends_with("(cached)") {
+                        rec.summary
+                    } else {
+                        format!("{} (cached)", rec.summary)
+                    };
+                    return Ok(ProfileUsageSnapshot {
+                        provider,
+                        profile_id: selected_profile,
+                        plan_name: rec.plan_name,
+                        exhausted: rec.status == LimitStatus::Exhausted,
+                        reset_at: rec.reset_at_ms.map(|ts| ts.to_string()),
+                        summary,
+                    });
+                }
+            }
+        }
+
         let surface = self
             .host
             .acquire_surface(SurfaceAcquireRequest {
@@ -1410,6 +1457,83 @@ mod tests {
             }
             _ => panic!("kỳ vọng FinalAnswer cho thread_title"),
         }
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn caches_limits_refresh_and_bypasses_when_forced() {
+        let tmp = std::env::temp_dir().join(format!("codex-hub-eng-limcache-{}", Uuid::new_v4()));
+        struct CountingLimitProvider {
+            calls: Arc<AtomicUsize>,
+        }
+        #[async_trait]
+        impl UsageLimitProvider for CountingLimitProvider {
+            async fn check_usage_limit(
+                &self,
+                surface: &AcquiredSurfaceDescriptor,
+            ) -> Result<ProfileUsageSnapshot, HubError> {
+                let n = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+                Ok(ProfileUsageSnapshot {
+                    provider: surface.provider,
+                    profile_id: surface.profile_id.clone(),
+                    plan_name: Some("Pro".into()),
+                    exhausted: false,
+                    reset_at: None,
+                    summary: format!("scan #{n}"),
+                })
+            }
+        }
+        struct NoopText;
+        #[async_trait]
+        impl WebTextTurnProvider for NoopText {
+            fn provider_id(&self) -> ProviderId {
+                ProviderId::Gemini
+            }
+            fn origin_url(&self) -> &'static str {
+                "https://gemini.google.com"
+            }
+            async fn run_text_turn(
+                &self,
+                _s: &AcquiredSurfaceDescriptor,
+                _i: WebTextTurnInput,
+            ) -> Result<WebTextTurnOutput, HubError> {
+                unreachable!()
+            }
+        }
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let engine = build_engine(&tmp, Arc::new(NoopText));
+        engine.register_usage_limit(
+            ProviderId::Gemini,
+            Arc::new(CountingLimitProvider {
+                calls: calls.clone(),
+            }),
+        );
+
+        let first = engine
+            .refresh_limits_with_options(ProviderId::Gemini, Some("p1"), false)
+            .await
+            .expect("first");
+        assert_eq!(first.summary, "scan #1");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Lần 2 trong vòng 15 phút -> trả cache, KHÔNG gọi adapter.
+        let cached = engine
+            .refresh_limits_with_options(ProviderId::Gemini, Some("p1"), false)
+            .await
+            .expect("cached");
+        assert!(cached.summary.contains("scan #1"));
+        assert!(cached.summary.contains("(cached)"));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Force = true -> quét mới thật sự.
+        let forced = engine
+            .refresh_limits_with_options(ProviderId::Gemini, Some("p1"), true)
+            .await
+            .expect("forced");
+        assert_eq!(forced.summary, "scan #2");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
 
         let _ = fs::remove_dir_all(&tmp);
     }

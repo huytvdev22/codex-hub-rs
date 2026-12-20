@@ -1,41 +1,18 @@
 import { useEffect, useState } from "react";
-import { Pause, Play, Save } from "lucide-react";
-import { HealthzResponse, hubApi, HubSettings } from "../lib/api";
+import { Pause, Play, Save, Stethoscope, Trash2, XCircle } from "lucide-react";
+import { DoctorReport, HealthzResponse, hubApi, HubSettings } from "../lib/api";
 
 export function SettingsPage({ notify }: { notify: (msg: string) => void }) {
   const [settings, setSettings] = useState<HubSettings | null>(null);
   const [health, setHealth] = useState<HealthzResponse | null>(null);
-  const [asstModel, setAsstModel] = useState("gemini/auto");
-  const [asstPersona, setAsstPersona] = useState("");
-  const [tgEnabled, setTgEnabled] = useState(false);
-  const [tgRunning, setTgRunning] = useState(false);
-  const [tgHasToken, setTgHasToken] = useState(false);
-  const [tgTokenInput, setTgTokenInput] = useState("");
-  const [tgChats, setTgChats] = useState("");
-  const [tgModel, setTgModel] = useState("gemini/auto");
-  const [tgProcessed, setTgProcessed] = useState(0);
-  const [tgError, setTgError] = useState<string | null>(null);
+  const [doctor, setDoctor] = useState<DoctorReport | null>(null);
   const [saving, setSaving] = useState(false);
 
   const load = async () => {
     try {
-      const [s, h, a, t] = await Promise.all([
-        hubApi.getSettings(),
-        hubApi.healthz(),
-        hubApi.getAssistant(),
-        hubApi.getTelegram(),
-      ]);
+      const [s, h] = await Promise.all([hubApi.getSettings(), hubApi.healthz()]);
       setSettings(s);
       setHealth(h);
-      setAsstModel(a.defaultModel);
-      setAsstPersona(a.personaPrompt ?? "");
-      setTgEnabled(t.enabled);
-      setTgRunning(t.running);
-      setTgHasToken(t.hasBotToken);
-      setTgChats(t.allowedChatIds.join(", "));
-      setTgModel(t.defaultModel ?? "gemini/auto");
-      setTgProcessed(t.processedMessages);
-      setTgError(t.lastError);
     } catch (e) {
       notify(`Lỗi tải settings: ${(e as Error).message}`);
     }
@@ -68,20 +45,21 @@ export function SettingsPage({ notify }: { notify: (msg: string) => void }) {
       <div>
         <h1 className="page-title">Settings</h1>
         <p className="page-desc">
-          Điều chỉnh Low-resource mode (trần 3 tab / 2 tab idle), tắt âm trình duyệt và điều khiển
+          Cấu hình Low-resource mode, các cờ thử nghiệm, Codex auto-compact, timeout và điều khiển
           gateway cục bộ.
         </p>
       </div>
 
       <div className="card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-        <div className="between">
+        <div className="between" style={{ flexWrap: "wrap", gap: 8 }}>
           <div>
             <div style={{ fontWeight: 600 }}>Trạng thái Gateway</div>
             <div className="mono" style={{ color: "var(--color-text-tertiary)" }}>
-              http://{settings.host}:{settings.port} · activeTurns={health?.activeTurns ?? 0}
+              http://{settings.host}:{settings.port} · activeTurns={health?.activeTurns ?? 0} ·
+              httpActiveTurns={health?.httpActiveTurns ?? 0}
             </div>
           </div>
-          <div className="row">
+          <div className="row" style={{ flexWrap: "wrap", gap: 8 }}>
             <span className={`badge ${health?.draining ? "cooldown" : "ready"}`}>
               {health?.draining ? "Draining" : "Running"}
             </span>
@@ -96,8 +74,55 @@ export function SettingsPage({ notify }: { notify: (msg: string) => void }) {
               {health?.draining ? <Play size={13} /> : <Pause size={13} />}
               {health?.draining ? "Resume" : "Drain"}
             </button>
+            <button
+              className="btn danger"
+              onClick={async () => {
+                const res = await hubApi.cancelAllTurns();
+                notify(res.message);
+                await load();
+              }}
+            >
+              <XCircle size={13} /> Cancel all active turns
+            </button>
+            <button
+              className="btn"
+              onClick={async () => {
+                try {
+                  const rep = await hubApi.runDoctor();
+                  setDoctor(rep);
+                  notify(rep.ok ? "Doctor: Hệ thống khỏe mạnh!" : "Doctor phát hiện cảnh báo.");
+                } catch (e) {
+                  notify(`Lỗi Doctor: ${(e as Error).message}`);
+                }
+              }}
+            >
+              <Stethoscope size={13} /> Doctor
+            </button>
           </div>
         </div>
+
+        {doctor && (
+          <div
+            className="card"
+            style={{ background: "var(--color-bg-elevated)", fontSize: 12, lineHeight: 1.6 }}
+          >
+            <div>
+              <strong>Doctor Report:</strong>{" "}
+              <span className={`badge ${doctor.ok ? "ready" : "cooldown"}`}>
+                {doctor.ok ? "OK" : `${doctor.warnings.length} warning(s)`}
+              </span>
+            </div>
+            <div className="mono">
+              OS: {doctor.os} · Browsers: {doctor.browserCount} · Profiles: {doctor.profileCount} ·
+              Codex: {doctor.codexConnected ? "Connected" : "Disconnected"}
+            </div>
+            {doctor.warnings.map((w) => (
+              <div key={w} style={{ color: "var(--color-danger)" }}>
+                - {w}
+              </div>
+            ))}
+          </div>
+        )}
       </div>
 
       <div className="card" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
@@ -120,7 +145,7 @@ export function SettingsPage({ notify }: { notify: (msg: string) => void }) {
           />
         </label>
 
-        <div className="row">
+        <div className="row" style={{ flexWrap: "wrap", gap: 10 }}>
           <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
             <span style={{ fontSize: 12, color: "var(--color-text-secondary)" }}>Max total tabs</span>
             <input
@@ -135,10 +160,9 @@ export function SettingsPage({ notify }: { notify: (msg: string) => void }) {
                   lowResource: { ...settings.lowResource, maxTotalTabs: Number(e.target.value) || 3 },
                 })
               }
-              style={{ width: 120 }}
+              style={{ width: 110 }}
             />
           </label>
-
           <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
             <span style={{ fontSize: 12, color: "var(--color-text-secondary)" }}>Max idle tabs</span>
             <input
@@ -153,10 +177,9 @@ export function SettingsPage({ notify }: { notify: (msg: string) => void }) {
                   lowResource: { ...settings.lowResource, maxIdleTabs: Number(e.target.value) || 2 },
                 })
               }
-              style={{ width: 120 }}
+              style={{ width: 110 }}
             />
           </label>
-
           <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
             <span style={{ fontSize: 12, color: "var(--color-text-secondary)" }}>Min free RAM (MB)</span>
             <input
@@ -173,7 +196,21 @@ export function SettingsPage({ notify }: { notify: (msg: string) => void }) {
                   },
                 })
               }
-              style={{ width: 140 }}
+              style={{ width: 130 }}
+            />
+          </label>
+          <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+            <span style={{ fontSize: 12, color: "var(--color-text-secondary)" }}>Stall Timeout (s)</span>
+            <input
+              className="input"
+              type="number"
+              min={30}
+              max={1800}
+              value={settings.stallTimeoutSec}
+              onChange={(e) =>
+                setSettings({ ...settings, stallTimeoutSec: Number(e.target.value) || 180 })
+              }
+              style={{ width: 130 }}
             />
           </label>
         </div>
@@ -192,7 +229,7 @@ export function SettingsPage({ notify }: { notify: (msg: string) => void }) {
           />
         </label>
 
-        <div className="row">
+        <div className="row" style={{ flexWrap: "wrap", gap: 10 }}>
           <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
             <span style={{ fontSize: 12, color: "var(--color-text-secondary)" }}>Server Port</span>
             <input
@@ -200,7 +237,7 @@ export function SettingsPage({ notify }: { notify: (msg: string) => void }) {
               type="number"
               value={settings.port}
               onChange={(e) => setSettings({ ...settings, port: Number(e.target.value) || 17841 })}
-              style={{ width: 130 }}
+              style={{ width: 120 }}
             />
           </label>
           <label style={{ display: "flex", flexDirection: "column", gap: 4, flex: 1 }}>
@@ -211,136 +248,106 @@ export function SettingsPage({ notify }: { notify: (msg: string) => void }) {
               onChange={(e) => setSettings({ ...settings, defaultModel: e.target.value })}
             />
           </label>
-        </div>
-
-        <div className="row" style={{ justifyContent: "flex-end" }}>
-          <button className="btn primary" disabled={saving} onClick={() => void handleSave()}>
-            <Save size={14} /> {saving ? "Đang lưu..." : "Lưu cấu hình"}
-          </button>
+          <label style={{ display: "flex", flexDirection: "column", gap: 4, flex: 1 }}>
+            <span style={{ fontSize: 12, color: "var(--color-text-secondary)" }}>Connector Name</span>
+            <input
+              className="input"
+              value={settings.connectorName ?? "Codex Hub"}
+              onChange={(e) => setSettings({ ...settings, connectorName: e.target.value })}
+            />
+          </label>
         </div>
       </div>
 
-      <div className="card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-        <div className="between">
-          <div>
-            <div style={{ fontWeight: 600 }}>In-Process Assistant &amp; Telegram Bridge</div>
-            <div style={{ fontSize: 12, color: "var(--color-text-tertiary)" }}>
-              Chạy cùng tiến trình gateway (không daemon mồ côi). Token lưu bảo mật quyền 0600.
-            </div>
-          </div>
-          <span className={`badge ${tgRunning ? "ready" : "paused"}`}>
-            {tgRunning ? `Running · ${tgProcessed} msg` : "Stopped"}
-          </span>
-        </div>
-
-        <div className="row">
-          <label style={{ display: "flex", flexDirection: "column", gap: 4, flex: 1 }}>
-            <span style={{ fontSize: 12, color: "var(--color-text-secondary)" }}>
-              Assistant Default Model
-            </span>
-            <input
-              className="input"
-              value={asstModel}
-              onChange={(e) => setAsstModel(e.target.value)}
-            />
-          </label>
-          <label style={{ display: "flex", flexDirection: "column", gap: 4, flex: 2 }}>
-            <span style={{ fontSize: 12, color: "var(--color-text-secondary)" }}>
-              Persona / Instructions (tùy chọn)
-            </span>
-            <input
-              className="input"
-              value={asstPersona}
-              onChange={(e) => setAsstPersona(e.target.value)}
-              placeholder="Ví dụ: Trả lời ngắn gọn bằng Tiếng Việt."
-            />
-          </label>
-        </div>
-
+      <div className="card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+        <strong>Cài đặt nâng cao &amp; Experimental</strong>
         <label className="between">
-          <span style={{ fontSize: 13 }}>Bật tự khởi động Telegram Bridge</span>
+          <span style={{ fontSize: 13 }}>showBrowserDuringTurns (hiện Chrome khi chạy turn)</span>
           <input
             type="checkbox"
-            checked={tgEnabled}
-            onChange={(e) => setTgEnabled(e.target.checked)}
+            checked={Boolean(settings.showBrowserDuringTurns)}
+            onChange={(e) =>
+              setSettings({ ...settings, showBrowserDuringTurns: e.target.checked })
+            }
+          />
+        </label>
+        <label className="between">
+          <span style={{ fontSize: 13 }}>useSavedChats (lưu lịch sử chat trên nền tảng web)</span>
+          <input
+            type="checkbox"
+            checked={settings.useSavedChats ?? true}
+            onChange={(e) => setSettings({ ...settings, useSavedChats: e.target.checked })}
+          />
+        </label>
+        <label className="between">
+          <span style={{ fontSize: 13 }}>experimentalBiggerContext</span>
+          <input
+            type="checkbox"
+            checked={Boolean(settings.experimentalBiggerContext)}
+            onChange={(e) =>
+              setSettings({ ...settings, experimentalBiggerContext: e.target.checked })
+            }
+          />
+        </label>
+        <label className="between">
+          <span style={{ fontSize: 13 }}>experimentalSkillAttachments</span>
+          <input
+            type="checkbox"
+            checked={Boolean(settings.experimentalSkillAttachments)}
+            onChange={(e) =>
+              setSettings({ ...settings, experimentalSkillAttachments: e.target.checked })
+            }
+          />
+        </label>
+        <label className="between">
+          <span style={{ fontSize: 13 }}>experimentalFreshConversationPerTurn</span>
+          <input
+            type="checkbox"
+            checked={Boolean(settings.experimentalFreshConversationPerTurn)}
+            onChange={(e) =>
+              setSettings({ ...settings, experimentalFreshConversationPerTurn: e.target.checked })
+            }
+          />
+        </label>
+        <label className="between">
+          <div>
+            <div style={{ fontSize: 13 }}>Disable Codex auto-compact</div>
+            <div style={{ fontSize: 12, color: "var(--color-text-tertiary)" }}>
+              Đồng bộ `model_auto_compact_token_limit = 0` trong `~/.codex/config.toml`.
+            </div>
+          </div>
+          <input
+            type="checkbox"
+            checked={Boolean(settings.disableCodexAutoCompact)}
+            onChange={async (e) => {
+              const disabled = e.target.checked;
+              setSettings({ ...settings, disableCodexAutoCompact: disabled });
+              try {
+                const res = await hubApi.setCodexAutoCompact(disabled);
+                notify(res.message);
+              } catch (err) {
+                notify(`Lỗi cập nhật auto-compact: ${(err as Error).message}`);
+              }
+            }}
           />
         </label>
 
-        <div className="row">
-          <label style={{ display: "flex", flexDirection: "column", gap: 4, flex: 1 }}>
-            <span style={{ fontSize: 12, color: "var(--color-text-secondary)" }}>
-              Bot Token {tgHasToken ? "(đã lưu — bỏ trống để giữ nguyên)" : ""}
-            </span>
-            <input
-              className="input"
-              type="password"
-              value={tgTokenInput}
-              onChange={(e) => setTgTokenInput(e.target.value)}
-              placeholder="123456:ABC..."
-            />
-          </label>
-          <label style={{ display: "flex", flexDirection: "column", gap: 4, flex: 1 }}>
-            <span style={{ fontSize: 12, color: "var(--color-text-secondary)" }}>
-              Allowed Chat IDs (cách nhau dấu phẩy)
-            </span>
-            <input
-              className="input"
-              value={tgChats}
-              onChange={(e) => setTgChats(e.target.value)}
-              placeholder="1681666674"
-            />
-          </label>
-        </div>
-
-        {tgError && (
-          <div style={{ fontSize: 12, color: "var(--color-danger)" }}>Lỗi gần nhất: {tgError}</div>
-        )}
-
-        <div className="row" style={{ justifyContent: "flex-end" }}>
+        <div className="between" style={{ marginTop: 6 }}>
           <button
-            className="btn"
+            className="btn danger"
             onClick={async () => {
               try {
-                if (tgRunning) await hubApi.stopTelegram();
-                else await hubApi.startTelegram();
-                await load();
-                notify(tgRunning ? "Đã dừng Telegram Bridge." : "Đã bật Telegram Bridge.");
+                const res = await hubApi.disconnectCodex();
+                notify(res.message);
               } catch (e) {
-                notify(`Lỗi Telegram: ${(e as Error).message}`);
+                notify(`Lỗi gỡ tích hợp Codex: ${(e as Error).message}`);
               }
             }}
           >
-            {tgRunning ? "Stop Telegram" : "Start Telegram"}
+            <Trash2 size={13} /> Uninstall Codex Integration
           </button>
-          <button
-            className="btn primary"
-            onClick={async () => {
-              try {
-                await hubApi.saveAssistant({
-                  enabled: true,
-                  defaultModel: asstModel.trim() || "gemini/auto",
-                  personaPrompt: asstPersona.trim() || null,
-                  maxHistoryTurns: 20,
-                });
-                const ids = tgChats
-                  .split(",")
-                  .map((s) => Number(s.trim()))
-                  .filter((n) => Number.isFinite(n) && n !== 0);
-                await hubApi.saveTelegram({
-                  enabled: tgEnabled,
-                  botToken: tgTokenInput.trim() || null,
-                  allowedChatIds: ids,
-                  defaultModel: tgModel.trim() || null,
-                });
-                setTgTokenInput("");
-                await load();
-                notify("Đã lưu cấu hình Assistant & Telegram.");
-              } catch (e) {
-                notify(`Lỗi lưu: ${(e as Error).message}`);
-              }
-            }}
-          >
-            <Save size={14} /> Lưu Assistant &amp; Telegram
+          <button className="btn primary" disabled={saving} onClick={() => void handleSave()}>
+            <Save size={14} /> {saving ? "Đang lưu..." : "Lưu cấu hình"}
           </button>
         </div>
       </div>

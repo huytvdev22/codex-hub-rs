@@ -2,6 +2,13 @@
 
 pub mod document;
 pub mod journal;
+pub mod mcp_toml;
+
+pub use mcp_toml::{
+    delete_mcp_server, import_external_mcp_json, list_mcp_servers, set_mcp_policy, test_mcp_server,
+    toggle_mcp_server, upsert_mcp_server, validate_mcp_name, McpInspectResult, McpServerConfig,
+    McpToolPolicy, McpTransport,
+};
 
 use document::{
     append_interrupt_hook_block, find_table_assignment, find_top_level_assignment,
@@ -369,6 +376,51 @@ pub fn uninstall_codex_integration(
         journal_removed,
         config_path: config_path.display().to_string(),
     })
+}
+
+const AUTO_COMPACT_DISABLED_LINE: &str =
+    "model_auto_compact_token_limit = 0 # Managed by codex-hub-rs: disable Codex auto-compact.";
+
+/// Kiểm tra xem `~/.codex/config.toml` có đang tắt auto-compact hay không.
+pub fn is_codex_auto_compact_disabled(codex_home_override: Option<&Path>) -> bool {
+    let config_path = resolve_codex_config_path(codex_home_override);
+    let Ok(text) = fs::read_to_string(config_path) else {
+        return false;
+    };
+    let doc = TomlDocument::parse(&text);
+    find_top_level_assignment(&doc.lines, "model_auto_compact_token_limit")
+        .is_some_and(|a| a.value.trim() == "0")
+}
+
+/// Bật hoặc tắt `model_auto_compact_token_limit = 0` trong `~/.codex/config.toml` (giữ nguyên comment/bảng khác).
+pub fn set_codex_auto_compact_disabled(
+    codex_home_override: Option<&Path>,
+    disabled: bool,
+) -> Result<bool, HubError> {
+    let config_path = resolve_codex_config_path(codex_home_override);
+    let content = if config_path.is_file() {
+        fs::read_to_string(&config_path)?
+    } else {
+        String::new()
+    };
+    let mut doc = TomlDocument::parse(&content);
+    if let Some(existing) = find_top_level_assignment(&doc.lines, "model_auto_compact_token_limit")
+    {
+        if disabled {
+            doc.lines[existing.index] = AUTO_COMPACT_DISABLED_LINE.to_string();
+        } else if existing.raw_line.contains("Managed by codex-hub-rs")
+            || existing.value.trim() == "0"
+        {
+            doc.lines.remove(existing.index);
+        }
+    } else if disabled {
+        let insert_pos = first_table_index(&doc.lines);
+        doc.lines
+            .insert(insert_pos, AUTO_COMPACT_DISABLED_LINE.to_string());
+    }
+    doc.trailing_newline = true;
+    atomic_write_private_file(&config_path, doc.render().as_bytes())?;
+    Ok(disabled)
 }
 
 fn restore_document_text(current_text: &str, journal: &CodexIntegrationJournal) -> String {

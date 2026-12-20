@@ -1,6 +1,8 @@
 //! CLI `codex-hub`: chẩn đoán (`doctor`), quản lý đa profile (`profiles`),
 //! cài đặt *Chrome for Testing* (`browser install`) và kiểm thử CDP thực tế (`cdp-smoke`).
 
+mod mcp_stdio;
+
 use adapter_ai_studio::AiStudioAdapter;
 use adapter_chatgpt::ChatGptAdapter;
 use adapter_claude::ClaudeAdapter;
@@ -155,6 +157,48 @@ enum Commands {
     Performance {
         #[command(subcommand)]
         action: PerformanceCommands,
+    },
+    /// Quản lý và vận hành Assistant & Telegram Bridge (`serve`, `setup`, `doctor`, `status`).
+    Assistant {
+        #[command(subcommand)]
+        action: AssistantCommands,
+    },
+    /// Chạy MCP stdio server đi kèm (`schedule`, `assistant-telegram`, `telegram`).
+    Mcp {
+        /// `schedule`, `assistant-telegram` hoặc `telegram`.
+        server: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum AssistantCommands {
+    Serve {
+        #[arg(long)]
+        host: Option<String>,
+        #[arg(long)]
+        port: Option<u16>,
+        #[arg(long)]
+        headed: bool,
+    },
+    Setup {
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long)]
+        persona: Option<String>,
+        #[arg(long)]
+        full_access: bool,
+        #[arg(long)]
+        enable_codex_mcp: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    Doctor {
+        #[arg(long)]
+        json: bool,
+    },
+    Status {
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -362,6 +406,11 @@ async fn main() -> anyhow::Result<()> {
         Commands::Subagents { mode, json } => run_subagents(&mode, json),
         Commands::Uninstall { yes, json } => run_uninstall(yes, json),
         Commands::Performance { action } => run_performance(action),
+        Commands::Assistant { action } => run_assistant(action).await,
+        Commands::Mcp { server } => {
+            let hub_home = resolve_hub_home();
+            mcp_stdio::run_mcp_stdio(&server, &hub_home).await
+        }
     }
 }
 
@@ -1668,4 +1717,127 @@ fn run_performance(action: PerformanceCommands) -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+async fn run_assistant(action: AssistantCommands) -> anyhow::Result<()> {
+    let hub_home = resolve_hub_home();
+    ensure_private_dir(&hub_home)?;
+
+    match action {
+        AssistantCommands::Serve { host, port, headed } => run_serve(host, port, headed).await,
+        AssistantCommands::Setup {
+            model,
+            persona,
+            full_access,
+            enable_codex_mcp,
+            json,
+        } => {
+            let mut cfg = hub_assistant::AssistantConfig::load_or_default(&hub_home)?;
+            if let Some(m) = model.filter(|s| !s.trim().is_empty()) {
+                cfg.default_model = m;
+            }
+            if let Some(p) = persona {
+                cfg.persona_prompt = if p.trim().is_empty() { None } else { Some(p) };
+            }
+            cfg.security_full_access = full_access;
+            cfg.codex_mcp_enabled = enable_codex_mcp;
+            cfg.enabled = true;
+            cfg.save(&hub_home)?;
+            let skills_mgr = hub_assistant::SkillsManager::new(&hub_home);
+            let synced = skills_mgr.sync_bundled_skills(false)?;
+            let payload = serde_json::json!({
+                "ok": true,
+                "config": cfg,
+                "syncedSkills": synced,
+            });
+            if json {
+                println!("{}", serde_json::to_string_pretty(&payload)?);
+            } else {
+                println!(
+                    "Đã thiết lập Assistant (model={}, fullAccess={}, syncedSkills={}).",
+                    cfg.default_model,
+                    cfg.security_full_access,
+                    synced.len()
+                );
+            }
+            Ok(())
+        }
+        AssistantCommands::Status { json } => {
+            let asst = hub_assistant::AssistantConfig::load_or_default(&hub_home)?;
+            let tg = hub_telegram::TelegramConfig::load_or_default(&hub_home)?;
+            let pers = hub_assistant::PersonalizationStore::new(&hub_home).load()?;
+            let skills = hub_assistant::SkillsManager::new(&hub_home).scan_skills()?;
+            let payload = serde_json::json!({
+                "assistant": asst,
+                "telegram": {
+                    "enabled": tg.enabled,
+                    "hasBotToken": !tg.bot_token.trim().is_empty(),
+                    "allowedChatIds": tg.allowed_chat_ids,
+                    "defaultModel": tg.default_model,
+                },
+                "personalization": {
+                    "userName": pers.user_name,
+                    "preferredLanguage": pers.preferred_language,
+                    "memoryEnabled": pers.memory_enabled,
+                },
+                "skillsCount": skills.skills.len(),
+            });
+            if json {
+                println!("{}", serde_json::to_string_pretty(&payload)?);
+            } else {
+                println!(
+                    "Assistant: enabled={} model={} codexMcp={} fullAccess={}\nTelegram : enabled={} hasToken={} allowedChats={:?}\nSkills   : {}",
+                    asst.enabled,
+                    asst.default_model,
+                    asst.codex_mcp_enabled,
+                    asst.security_full_access,
+                    tg.enabled,
+                    !tg.bot_token.trim().is_empty(),
+                    tg.allowed_chat_ids,
+                    skills.skills.len()
+                );
+            }
+            Ok(())
+        }
+        AssistantCommands::Doctor { json } => {
+            let asst_exists = hub_assistant::AssistantConfig::file_path(&hub_home).is_file();
+            let tg = hub_telegram::TelegramConfig::load_or_default(&hub_home)?;
+            let pers_exists = hub_assistant::PersonalizationStore::new(&hub_home)
+                .path()
+                .is_file();
+            let skills = hub_assistant::SkillsManager::new(&hub_home).scan_skills()?;
+            let profiles = ProfileStore::new(&hub_home).list_profiles(None)?;
+            let mut warnings = Vec::new();
+            if profiles.is_empty() {
+                warnings.push("Chưa có profile trình duyệt nào khả dụng.".to_string());
+            }
+            if tg.enabled && tg.bot_token.trim().is_empty() {
+                warnings.push("Telegram đang bật nhưng chưa cấu hình bot_token.".to_string());
+            }
+            let payload = serde_json::json!({
+                "ok": warnings.is_empty(),
+                "assistantConfigPresent": asst_exists,
+                "personalizationConfigPresent": pers_exists,
+                "telegramHasToken": !tg.bot_token.trim().is_empty(),
+                "skillsCount": skills.skills.len(),
+                "profileCount": profiles.len(),
+                "warnings": warnings,
+            });
+            if json {
+                println!("{}", serde_json::to_string_pretty(&payload)?);
+            } else {
+                println!(
+                    "Assistant Doctor: ok={} profiles={} skills={} warnings={}",
+                    warnings.is_empty(),
+                    profiles.len(),
+                    skills.skills.len(),
+                    warnings.len()
+                );
+                for w in &warnings {
+                    println!("  - [Cảnh báo] {w}");
+                }
+            }
+            Ok(())
+        }
+    }
 }

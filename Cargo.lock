@@ -870,6 +870,7 @@ name = "hub-assistant"
 version = "1.0.0"
 dependencies = [
  "async-trait",
+ "dirs",
  "hub-browser-host",
  "hub-core",
  "hub-protocol",
@@ -940,6 +941,7 @@ dependencies = [
  "hub-protocol",
  "hub-telegram",
  "hub-turn-engine",
+ "reqwest",
  "serde",
  "serde_json",
  "tokio",
@@ -952,9 +954,11 @@ name = "hub-codex-integration"
 version = "1.0.0"
 dependencies = [
  "hub-core",
+ "reqwest",
  "serde",
  "serde_json",
  "sha2",
+ "tokio",
  "uuid",
 ]
 

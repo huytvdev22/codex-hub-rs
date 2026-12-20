@@ -6,6 +6,7 @@ license.workspace = true
 authors.workspace = true
 
 [dependencies]
+dirs.workspace = true
 hub-core.workspace = true
 hub-protocol.workspace = true
 hub-turn-engine.workspace = true

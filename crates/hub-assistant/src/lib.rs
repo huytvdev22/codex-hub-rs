@@ -1,20 +1,34 @@
 //! Dịch vụ trợ lý cục bộ chạy **in-process** trên cùng `WebTurnEngine`.
 //! Tách biệt namespace hội thoại (`assistant:...`) với Codex CLI.
 
+pub mod personalization;
+pub mod skills;
+
+pub use personalization::{PersonalizationConfig, PersonalizationStore, PERSONALIZATION_FILE};
+pub use skills::{SkillItem, SkillsConfig, SkillsManager, SkillsSnapshot, SKILLS_CONFIG_FILE};
+
 use hub_core::{
-    atomic_write_private_file, HubError, ImageTurnInput, ImageTurnOutput, ProviderId,
-    DEFAULT_MODEL_ID,
+    atomic_write_private_file, ensure_private_dir, HubError, ImageTurnInput, ImageTurnOutput,
+    ProviderId, DEFAULT_MODEL_ID,
 };
 use hub_protocol::CodexPayloadNormalizer;
 use hub_turn_engine::{ModelCatalogEntry, TurnExecutionRequest, TurnOutcome, WebTurnEngine};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
 pub const ASSISTANT_CONFIG_FILE: &str = "assistant.json";
+pub const ASSISTANT_THREADS_FILE: &str = "assistant-threads.json";
+pub const ASSISTANT_AUDIT_LOG: &str = "logs/assistant-audit.jsonl";
+
+fn default_true() -> bool {
+    true
+}
 
 /// Cấu hình Assistant cục bộ (`~/.codex-hub/assistant.json`, quyền `0600`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -24,6 +38,14 @@ pub struct AssistantConfig {
     pub default_model: String,
     pub persona_prompt: Option<String>,
     pub max_history_turns: usize,
+    #[serde(default)]
+    pub codex_mcp_enabled: bool,
+    #[serde(default = "default_true")]
+    pub memory_enabled: bool,
+    #[serde(default = "default_true")]
+    pub skills_enabled: bool,
+    #[serde(default)]
+    pub security_full_access: bool,
 }
 
 impl Default for AssistantConfig {
@@ -33,8 +55,33 @@ impl Default for AssistantConfig {
             default_model: DEFAULT_MODEL_ID.to_string(),
             persona_prompt: None,
             max_history_turns: 20,
+            codex_mcp_enabled: false,
+            memory_enabled: true,
+            skills_enabled: true,
+            security_full_access: false,
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AssistantThreadSummary {
+    pub thread_id: String,
+    pub title: String,
+    pub last_model: String,
+    pub message_count: u64,
+    pub updated_at_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AssistantAuditEntry {
+    pub id: String,
+    pub timestamp_ms: u64,
+    pub source: String,
+    pub action: String,
+    pub detail: String,
+    pub ok: bool,
 }
 
 impl AssistantConfig {
@@ -79,7 +126,99 @@ impl AssistantService {
     }
 
     pub fn save_config(&self, cfg: &AssistantConfig) -> Result<(), HubError> {
-        cfg.save(&self.hub_home)
+        cfg.save(&self.hub_home)?;
+        self.append_audit("admin", "save_config", "Cập nhật cấu hình Assistant", true);
+        Ok(())
+    }
+
+    pub fn personalization(&self) -> PersonalizationStore {
+        PersonalizationStore::new(&self.hub_home)
+    }
+
+    pub fn skills(&self) -> SkillsManager {
+        SkillsManager::new(&self.hub_home)
+    }
+
+    pub fn list_threads(&self) -> Vec<AssistantThreadSummary> {
+        let p = self.hub_home.join(ASSISTANT_THREADS_FILE);
+        let Ok(raw) = fs::read_to_string(&p) else {
+            return Vec::new();
+        };
+        let mut list: Vec<AssistantThreadSummary> = serde_json::from_str(&raw).unwrap_or_default();
+        list.sort_by_key(|t| std::cmp::Reverse(t.updated_at_ms));
+        list
+    }
+
+    pub fn record_thread(&self, thread_id: &str, title: &str, model: &str) {
+        let mut list = self.list_threads();
+        let now_ms = unix_now_ms();
+        if let Some(existing) = list.iter_mut().find(|t| t.thread_id == thread_id) {
+            existing.message_count = existing.message_count.saturating_add(1);
+            existing.last_model = model.to_string();
+            existing.updated_at_ms = now_ms;
+        } else {
+            list.push(AssistantThreadSummary {
+                thread_id: thread_id.to_string(),
+                title: title.chars().take(60).collect(),
+                last_model: model.to_string(),
+                message_count: 1,
+                updated_at_ms: now_ms,
+            });
+        }
+        list.sort_by_key(|t| std::cmp::Reverse(t.updated_at_ms));
+        list.truncate(100);
+        if let Ok(bytes) = serde_json::to_vec_pretty(&list) {
+            let _ = atomic_write_private_file(&self.hub_home.join(ASSISTANT_THREADS_FILE), &bytes);
+        }
+    }
+
+    pub fn list_audit(&self, limit: usize) -> Vec<AssistantAuditEntry> {
+        let p = self.hub_home.join(ASSISTANT_AUDIT_LOG);
+        let Ok(raw) = fs::read_to_string(&p) else {
+            return Vec::new();
+        };
+        let mut items = Vec::new();
+        for line in raw.lines().rev() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            if let Ok(entry) = serde_json::from_str::<AssistantAuditEntry>(line) {
+                items.push(entry);
+                if items.len() >= limit {
+                    break;
+                }
+            }
+        }
+        items
+    }
+
+    pub fn append_audit(&self, source: &str, action: &str, detail: &str, ok: bool) {
+        let p = self.hub_home.join(ASSISTANT_AUDIT_LOG);
+        if let Some(parent) = p.parent() {
+            let _ = ensure_private_dir(parent);
+        }
+        let entry = AssistantAuditEntry {
+            id: format!("aud_{}", Uuid::new_v4().simple()),
+            timestamp_ms: unix_now_ms(),
+            source: source.to_string(),
+            action: action.to_string(),
+            detail: detail.chars().take(400).collect(),
+            ok,
+        };
+        let Ok(line) = serde_json::to_string(&entry) else {
+            return;
+        };
+        let mut opts = OpenOptions::new();
+        opts.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        if let Ok(mut file) = opts.open(&p) {
+            let _ = writeln!(file, "{line}");
+            let _ = file.flush();
+        }
     }
 
     pub fn list_models(&self) -> Result<Vec<ModelCatalogEntry>, HubError> {
@@ -102,11 +241,20 @@ impl AssistantService {
                 );
             }
 
+            let mut instruction_parts = Vec::new();
             if let Some(persona) = cfg
                 .persona_prompt
                 .as_deref()
                 .filter(|s| !s.trim().is_empty())
             {
+                instruction_parts.push(persona.trim().to_string());
+            }
+            if cfg.memory_enabled {
+                if let Some(prefix) = self.personalization().build_prompt_prefix() {
+                    instruction_parts.push(prefix);
+                }
+            }
+            if !instruction_parts.is_empty() {
                 let has_instructions = obj
                     .get("instructions")
                     .and_then(Value::as_str)
@@ -115,7 +263,7 @@ impl AssistantService {
                 if !has_instructions {
                     obj.insert(
                         "instructions".to_string(),
-                        Value::String(persona.trim().to_string()),
+                        Value::String(instruction_parts.join("\n\n")),
                     );
                 }
             }
@@ -163,6 +311,7 @@ impl AssistantService {
             "metadata": { "thread_id": chat_key }
         }));
         let normalized = CodexPayloadNormalizer::normalize(&payload)?;
+        self.record_thread(&format!("assistant:{chat_key}"), prompt, model);
         let out = self
             .engine
             .execute_turn(
@@ -176,7 +325,14 @@ impl AssistantService {
                 },
                 None,
             )
-            .await?;
+            .await;
+        self.append_audit(
+            "assistant",
+            "chat_turn",
+            &format!("model={model}, thread=assistant:{chat_key}"),
+            out.is_ok(),
+        );
+        let out = out?;
 
         match out {
             TurnOutcome::FinalAnswer { content, .. } => Ok(content),
@@ -202,6 +358,13 @@ impl AssistantService {
     ) -> Result<ImageTurnOutput, HubError> {
         self.engine.generate_image(provider, input).await
     }
+}
+
+fn unix_now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -296,6 +459,10 @@ mod tests {
             default_model: "gemini/auto".into(),
             persona_prompt: Some("Bạn là trợ lý ngắn gọn.".into()),
             max_history_turns: 12,
+            codex_mcp_enabled: false,
+            memory_enabled: true,
+            skills_enabled: true,
+            security_full_access: false,
         };
         svc.save_config(&cfg).expect("save cfg");
         assert_eq!(svc.get_config().expect("load cfg"), cfg);

@@ -11,6 +11,18 @@ use crate::codex_routes::{
     ROUTE_ADMIN_CODEX_CONNECT, ROUTE_ADMIN_CODEX_DISCONNECT, ROUTE_ADMIN_CODEX_STATUS,
     ROUTE_ADMIN_CODEX_SUBAGENTS,
 };
+use crate::ecosystem_routes::{
+    self, AssistantAuditDto, AssistantAuditResponse, AssistantThreadDto, AssistantThreadsResponse,
+    AutoCompactRequest, DoctorReportDto, McpImportRequest, McpInspectResultDto, McpPolicyRequest,
+    McpServerDto, McpServersListResponse, McpToggleRequest, PersonalizationDto, SkillDirRequest,
+    SkillItemDto, SkillToggleRequest, SkillsSnapshotDto, TelegramPairingDto,
+    ROUTE_ADMIN_ASSISTANT_AUDIT, ROUTE_ADMIN_ASSISTANT_THREADS, ROUTE_ADMIN_CODEX_AUTO_COMPACT,
+    ROUTE_ADMIN_DOCTOR, ROUTE_ADMIN_MCP, ROUTE_ADMIN_MCP_DELETE, ROUTE_ADMIN_MCP_IMPORT,
+    ROUTE_ADMIN_MCP_POLICY, ROUTE_ADMIN_MCP_TEST, ROUTE_ADMIN_MCP_TOGGLE,
+    ROUTE_ADMIN_PERSONALIZATION, ROUTE_ADMIN_SKILLS, ROUTE_ADMIN_SKILLS_DIRS,
+    ROUTE_ADMIN_SKILLS_SYNC, ROUTE_ADMIN_SKILLS_TOGGLE, ROUTE_ADMIN_TG_PAIR_CANCEL,
+    ROUTE_ADMIN_TG_PAIR_START, ROUTE_ADMIN_TG_PAIR_STATUS,
+};
 use crate::media::{self, ROUTE_V1BETA_TTS_GENERATE, ROUTE_V1BETA_TTS_STREAM};
 use crate::monitoring_routes::{
     self, ClearCachesRequest, DiagnosticDetailDto, DiagnosticsRetentionSettingsDto,
@@ -167,6 +179,26 @@ pub const REGISTERED_API_ROUTES: &[(&str, &str)] = &[
     ("put", ROUTE_ADMIN_DIAG_SETTINGS),
     ("post", ROUTE_ADMIN_DIAG_CLEAR),
     ("get", ROUTE_ADMIN_DIAG_DETAIL),
+    ("get", ROUTE_ADMIN_MCP),
+    ("post", ROUTE_ADMIN_MCP),
+    ("post", ROUTE_ADMIN_MCP_IMPORT),
+    ("delete", ROUTE_ADMIN_MCP_DELETE),
+    ("put", ROUTE_ADMIN_MCP_TOGGLE),
+    ("put", ROUTE_ADMIN_MCP_POLICY),
+    ("post", ROUTE_ADMIN_MCP_TEST),
+    ("get", ROUTE_ADMIN_PERSONALIZATION),
+    ("put", ROUTE_ADMIN_PERSONALIZATION),
+    ("get", ROUTE_ADMIN_SKILLS),
+    ("put", ROUTE_ADMIN_SKILLS_TOGGLE),
+    ("post", ROUTE_ADMIN_SKILLS_DIRS),
+    ("post", ROUTE_ADMIN_SKILLS_SYNC),
+    ("get", ROUTE_ADMIN_ASSISTANT_THREADS),
+    ("get", ROUTE_ADMIN_ASSISTANT_AUDIT),
+    ("post", ROUTE_ADMIN_TG_PAIR_START),
+    ("get", ROUTE_ADMIN_TG_PAIR_STATUS),
+    ("post", ROUTE_ADMIN_TG_PAIR_CANCEL),
+    ("get", ROUTE_ADMIN_DOCTOR),
+    ("put", ROUTE_ADMIN_CODEX_AUTO_COMPACT),
 ];
 
 /// Khai báo security scheme `BearerAuth` chuẩn OpenAPI 3.0.3 cho nhóm `/admin/*`.
@@ -299,6 +331,26 @@ impl utoipa::Modify for BearerAuthAddon {
         monitoring_routes::admin_update_diag_settings,
         monitoring_routes::admin_clear_diagnostics,
         monitoring_routes::admin_get_diagnostic_detail,
+        ecosystem_routes::admin_list_mcp,
+        ecosystem_routes::admin_upsert_mcp,
+        ecosystem_routes::admin_delete_mcp,
+        ecosystem_routes::admin_toggle_mcp,
+        ecosystem_routes::admin_policy_mcp,
+        ecosystem_routes::admin_test_mcp,
+        ecosystem_routes::admin_import_mcp,
+        ecosystem_routes::admin_get_personalization,
+        ecosystem_routes::admin_update_personalization,
+        ecosystem_routes::admin_list_skills,
+        ecosystem_routes::admin_toggle_skill,
+        ecosystem_routes::admin_manage_skill_dirs,
+        ecosystem_routes::admin_sync_bundled_skills,
+        ecosystem_routes::admin_assistant_threads,
+        ecosystem_routes::admin_assistant_audit,
+        ecosystem_routes::admin_tg_pair_start,
+        ecosystem_routes::admin_tg_pair_status,
+        ecosystem_routes::admin_tg_pair_cancel,
+        ecosystem_routes::admin_doctor,
+        ecosystem_routes::admin_codex_auto_compact,
     ),
     components(schemas(
         OpenAiErrorBody,
@@ -362,6 +414,24 @@ impl utoipa::Modify for BearerAuthAddon {
         StartPerformanceSessionRequest,
         DiagnosticsRetentionSettingsDto,
         DiagnosticDetailDto,
+        McpServerDto,
+        McpServersListResponse,
+        McpToggleRequest,
+        McpPolicyRequest,
+        McpImportRequest,
+        McpInspectResultDto,
+        PersonalizationDto,
+        SkillItemDto,
+        SkillsSnapshotDto,
+        SkillToggleRequest,
+        SkillDirRequest,
+        AssistantThreadDto,
+        AssistantThreadsResponse,
+        AssistantAuditDto,
+        AssistantAuditResponse,
+        TelegramPairingDto,
+        DoctorReportDto,
+        AutoCompactRequest,
     ))
 )]
 pub struct ApiDoc;
@@ -782,7 +852,7 @@ pub async fn admin_limits_refresh(
         .unwrap_or(ProviderId::Gemini);
     match state
         .engine
-        .refresh_limits(provider, req.profile_id.as_deref())
+        .refresh_limits_with_options(provider, req.profile_id.as_deref(), req.force)
         .await
     {
         Ok(_) => list_limits(State(state)).await,

@@ -169,6 +169,8 @@ pub struct ProviderToggleRequest {
 pub struct RefreshTargetRequest {
     pub provider: Option<String>,
     pub profile_id: Option<String>,
+    #[serde(default)]
+    pub force: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -292,6 +294,28 @@ pub struct HubSettingsDto {
     pub mute_browser_audio: bool,
     pub stall_timeout_sec: u64,
     pub low_resource: LowResourceDto,
+    #[serde(default)]
+    pub show_browser_during_turns: bool,
+    #[serde(default)]
+    pub experimental_bigger_context: bool,
+    #[serde(default)]
+    pub experimental_skill_attachments: bool,
+    #[serde(default)]
+    pub experimental_fresh_conversation_per_turn: bool,
+    #[serde(default = "default_true_dto")]
+    pub use_saved_chats: bool,
+    #[serde(default = "default_connector_dto")]
+    pub connector_name: String,
+    #[serde(default)]
+    pub disable_codex_auto_compact: bool,
+}
+
+fn default_true_dto() -> bool {
+    true
+}
+
+fn default_connector_dto() -> String {
+    "Codex Hub".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
