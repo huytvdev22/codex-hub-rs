@@ -6,7 +6,7 @@ use crate::conversation::{ConversationRegistry, RecordConversationTurn};
 use crate::state_stores::{ResponsesStateStore, ThreadProviderBindingStore, V2ConversationStore};
 use crate::telemetry::{
     preview_text, unix_now_ms, PerformanceMetricsBreakdown, ResponseParseLogRecord, TelemetryStore,
-    TurnTraceRecord,
+    TurnTraceAttempt, TurnTraceRecord,
 };
 use hub_browser_host::{
     LimitStatus, LimitStore, ProfileFailoverCoordinator, ProfileLimitRecord, QuotaFailureContext,
@@ -20,8 +20,9 @@ use hub_core::{
     WebProtocolErrorCode, WebTextTurnInput, WebTextTurnProvider,
 };
 use hub_protocol::{
-    count_tokens, should_inject_bridge_refresh, synthesize_local_thread_title, PromptCompileInput,
-    StrictResponseParser, StrictWebResponseResult, StrictWebToolCall, WebPromptCompiler,
+    build_format_retry_prompt, count_tokens, should_inject_bridge_refresh,
+    synthesize_local_thread_title, PromptCompileInput, StrictResponseParser,
+    StrictWebResponseResult, StrictWebToolCall, WebPromptCompiler,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -1032,6 +1033,8 @@ impl WebTurnEngine {
 
         let mut excluded_profiles = HashSet::new();
         let max_hops = self.config.max_failover_hops.max(1);
+        let mut trace_attempts: Vec<TurnTraceAttempt> = Vec::new();
+        let mut prompt_preview_for_trace: Option<String> = None;
 
         for _hop in 0..max_hops {
             let sem = self.profile_semaphore(provider, &profile_id);
@@ -1139,6 +1142,9 @@ impl WebTurnEngine {
             };
 
             let input_tokens = count_tokens(&current_prompt);
+            if prompt_preview_for_trace.is_none() {
+                prompt_preview_for_trace = Some(preview_text(&current_prompt, 2_000));
+            }
             let mut active_conv_id = existing_conv_id;
             let mut proto_attempt = 0u8;
             let failover_next: Option<String>;
@@ -1320,6 +1326,15 @@ impl WebTurnEngine {
                             time_to_submit_ms: output.timing.time_to_submit_ms,
                             total_turn_ms: turn_start.elapsed().as_millis() as u64,
                         };
+                        trace_attempts.push(TurnTraceAttempt {
+                            attempt: proto_attempt.saturating_add(1),
+                            profile_id: profile_id.clone(),
+                            outcome: "ok".into(),
+                            error_code: None,
+                            extraction_source: Some(output.extraction_source.clone()),
+                            message: None,
+                            elapsed_ms: breakdown.total_turn_ms,
+                        });
                         self.record_success(
                             &req.turn_id,
                             provider,
@@ -1330,6 +1345,9 @@ impl WebTurnEngine {
                             &output.raw_response,
                             &content,
                             has_envelope,
+                            active_conv_id.as_deref(),
+                            prompt_preview_for_trace.as_deref(),
+                            &trace_attempts,
                         );
                         let _ = self.telemetry.record_chat_usage(
                             provider,
@@ -1382,6 +1400,16 @@ impl WebTurnEngine {
                             time_to_submit_ms: output.timing.time_to_submit_ms,
                             total_turn_ms: turn_start.elapsed().as_millis() as u64,
                         };
+                        let extracted_label = format!("tool_calls:{}", calls.len());
+                        trace_attempts.push(TurnTraceAttempt {
+                            attempt: proto_attempt.saturating_add(1),
+                            profile_id: profile_id.clone(),
+                            outcome: "tool_calls".into(),
+                            error_code: None,
+                            extraction_source: Some(output.extraction_source.clone()),
+                            message: Some(extracted_label.clone()),
+                            elapsed_ms: breakdown.total_turn_ms,
+                        });
                         self.record_success(
                             &req.turn_id,
                             provider,
@@ -1390,8 +1418,11 @@ impl WebTurnEngine {
                             &breakdown,
                             &output.extraction_source,
                             &output.raw_response,
-                            &format!("tool_calls:{}", calls.len()),
+                            &extracted_label,
                             true,
+                            active_conv_id.as_deref(),
+                            prompt_preview_for_trace.as_deref(),
+                            &trace_attempts,
                         );
                         let _ = self.telemetry.record_chat_usage(
                             provider,
@@ -1430,6 +1461,16 @@ impl WebTurnEngine {
                         });
                     }
                     StrictWebResponseResult::ProtocolError { code, message, .. } => {
+                        let elapsed_so_far = turn_start.elapsed().as_millis() as u64;
+                        trace_attempts.push(TurnTraceAttempt {
+                            attempt: proto_attempt.saturating_add(1),
+                            profile_id: profile_id.clone(),
+                            outcome: "protocol_error".into(),
+                            error_code: Some(code),
+                            extraction_source: Some(output.extraction_source.clone()),
+                            message: Some(preview_text(&message, 400)),
+                            elapsed_ms: elapsed_so_far,
+                        });
                         let _ = self
                             .telemetry
                             .append_response_parse(&ResponseParseLogRecord {
@@ -1452,7 +1493,9 @@ impl WebTurnEngine {
                                 trace_id: Some(req.turn_id.clone()),
                                 raw_response: Some(output.raw_response.clone()),
                                 extracted_preview: Some(preview_text(&message, 800)),
-                                total_ms: Some(turn_start.elapsed().as_millis() as u64),
+                                extracted_response: Some(message.clone()),
+                                conversation_id: active_conv_id.clone(),
+                                total_ms: Some(elapsed_so_far),
                                 extraction_source: Some(output.extraction_source.clone()),
                                 has_envelope: Some(false),
                             });
@@ -1467,12 +1510,36 @@ impl WebTurnEngine {
                                     })
                                     .await;
                             }
-                            current_prompt = format!(
-                                "Phản hồi vừa rồi bị lỗi định dạng `{code:?}` ({message}). Bạn vui lòng gửi lại đúng 1 khối `<webResponse>...</webResponse>` bọc trong ```` ```markdown ```` (không kèm lời dẫn ngoài envelope, không trộn tool_call và câu trả lời cuối)."
+                            current_prompt = build_format_retry_prompt(
+                                code,
+                                &message,
+                                req.normalized.structured_json_output,
                             );
                             continue;
                         }
 
+                        let _ = self.telemetry.write_turn_trace(&TurnTraceRecord {
+                            trace_id: req.turn_id.clone(),
+                            provider,
+                            profile_id: profile_id.clone(),
+                            model_slug: model_slug.clone(),
+                            breakdown: PerformanceMetricsBreakdown {
+                                acquire_ms: surface.acquire_ms,
+                                cdp_connect_ms: output.timing.cdp_connect_ms,
+                                model_select_ms: output.timing.model_select_ms,
+                                time_to_submit_ms: output.timing.time_to_submit_ms,
+                                total_turn_ms: elapsed_so_far,
+                            },
+                            extraction_source: Some(output.extraction_source.clone()),
+                            timestamp_ms: unix_now_ms(),
+                            conversation_id: active_conv_id.clone(),
+                            status: Some("protocol_error".into()),
+                            has_envelope: Some(false),
+                            prompt_preview: prompt_preview_for_trace.clone(),
+                            raw_web_response: Some(output.raw_response.clone()),
+                            extracted_response: Some(message.clone()),
+                            attempts: trace_attempts.clone(),
+                        });
                         surface_guard.disarm();
                         let _ = self
                             .host
@@ -1548,7 +1615,11 @@ impl WebTurnEngine {
         raw_response: &str,
         extracted: &str,
         has_envelope: bool,
+        conversation_id: Option<&str>,
+        prompt_preview: Option<&str>,
+        attempts: &[TurnTraceAttempt],
     ) {
+        let now_ms = unix_now_ms();
         let trace = TurnTraceRecord {
             trace_id: trace_id.to_string(),
             provider,
@@ -1556,6 +1627,14 @@ impl WebTurnEngine {
             model_slug: model_slug.to_string(),
             breakdown: breakdown.clone(),
             extraction_source: Some(extraction_source.to_string()),
+            timestamp_ms: now_ms,
+            conversation_id: conversation_id.map(ToOwned::to_owned),
+            status: Some("ok".into()),
+            has_envelope: Some(has_envelope),
+            prompt_preview: prompt_preview.map(ToOwned::to_owned),
+            raw_web_response: Some(raw_response.to_string()),
+            extracted_response: Some(extracted.to_string()),
+            attempts: attempts.to_vec(),
         };
         let _ = self.telemetry.append_performance(&trace);
         let _ = self.telemetry.write_turn_trace(&trace);
@@ -1563,7 +1642,7 @@ impl WebTurnEngine {
             .telemetry
             .append_response_parse(&ResponseParseLogRecord {
                 id: format!("rp_{}", Uuid::new_v4()),
-                timestamp_ms: unix_now_ms(),
+                timestamp_ms: now_ms,
                 provider,
                 profile_id: profile_id.to_string(),
                 model_slug: model_slug.to_string(),
@@ -1575,6 +1654,8 @@ impl WebTurnEngine {
                 trace_id: Some(trace_id.to_string()),
                 raw_response: Some(raw_response.to_string()),
                 extracted_preview: Some(preview_text(extracted, 800)),
+                extracted_response: Some(extracted.to_string()),
+                conversation_id: conversation_id.map(ToOwned::to_owned),
                 total_ms: Some(breakdown.total_turn_ms),
                 extraction_source: Some(extraction_source.to_string()),
                 has_envelope: Some(has_envelope),
@@ -1593,15 +1674,44 @@ impl WebTurnEngine {
         let msg = err.to_string();
         let (status, category) = match err {
             HubError::QuotaExhausted { .. } => ("blocked", "quota"),
+            HubError::SafeguardBlocked { .. } => ("blocked", "blocked"),
             HubError::AuthRequired { .. } => ("error", "auth"),
             _ if hub_browser_host::is_unusual_traffic_summary(&msg) => ("blocked", "blocked"),
             _ => ("error", "browser"),
         };
+        let now_ms = unix_now_ms();
+        let _ = self.telemetry.write_turn_trace(&TurnTraceRecord {
+            trace_id: trace_id.to_string(),
+            provider,
+            profile_id: profile_id.to_string(),
+            model_slug: model_slug.to_string(),
+            breakdown: PerformanceMetricsBreakdown {
+                total_turn_ms: total_ms,
+                ..PerformanceMetricsBreakdown::default()
+            },
+            extraction_source: None,
+            timestamp_ms: now_ms,
+            conversation_id: None,
+            status: Some(status.into()),
+            has_envelope: Some(false),
+            prompt_preview: None,
+            raw_web_response: Some(msg.clone()),
+            extracted_response: Some(msg.clone()),
+            attempts: vec![TurnTraceAttempt {
+                attempt: 1,
+                profile_id: profile_id.to_string(),
+                outcome: status.into(),
+                error_code: None,
+                extraction_source: None,
+                message: Some(preview_text(&msg, 400)),
+                elapsed_ms: total_ms,
+            }],
+        });
         let _ = self
             .telemetry
             .append_response_parse(&ResponseParseLogRecord {
                 id: format!("rp_{}", Uuid::new_v4()),
-                timestamp_ms: unix_now_ms(),
+                timestamp_ms: now_ms,
                 provider,
                 profile_id: profile_id.to_string(),
                 model_slug: model_slug.to_string(),
@@ -1613,6 +1723,8 @@ impl WebTurnEngine {
                 trace_id: Some(trace_id.to_string()),
                 raw_response: Some(msg.clone()),
                 extracted_preview: Some(preview_text(&msg, 800)),
+                extracted_response: Some(msg),
+                conversation_id: None,
                 total_ms: Some(total_ms),
                 extraction_source: None,
                 has_envelope: Some(false),

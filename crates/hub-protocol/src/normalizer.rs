@@ -67,12 +67,21 @@ impl CodexPayloadNormalizer {
             tool_choice: obj.get("tool_choice").cloned(),
         };
 
-        let structured_json_output = obj
-            .get("text")
-            .and_then(|t| t.get("format"))
+        let text_format = obj.get("text").and_then(|t| t.get("format"));
+        let structured_json_output = text_format
             .and_then(|f| f.get("type"))
             .and_then(Value::as_str)
             .is_some_and(|t| t == "json_schema" || t == "json_object");
+        let structured_json_schema_name = text_format
+            .and_then(|f| f.get("name"))
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        let structured_json_schema_properties = text_format
+            .and_then(|f| f.get("schema"))
+            .and_then(|s| s.get("properties"))
+            .and_then(Value::as_object)
+            .map(|m| m.keys().cloned().collect::<Vec<_>>())
+            .unwrap_or_default();
 
         let mut developer_instructions = Vec::new();
         let mut permission_candidates = Vec::new();
@@ -239,6 +248,8 @@ impl CodexPayloadNormalizer {
             collaboration_mode,
             images,
             structured_json_output,
+            structured_json_schema_name,
+            structured_json_schema_properties,
         })
     }
 }

@@ -24,7 +24,7 @@ pub use sanitizer::{
     extract_permission_context, is_codex_auxiliary_developer_message, sanitize_codex_boilerplate,
 };
 pub use templates::{
-    build_bridge_refresh_card, build_unified_tool_protocol,
+    build_bridge_refresh_card, build_format_retry_prompt, build_unified_tool_protocol,
     build_unified_tool_protocol_with_catalog, IMPLEMENT_PLAN_PROMPT, PLAN_MODE_PROMPT,
     SHORT_OUTPUT_FORMAT_ANCHOR, TOOL_REMINDER_PROMPT,
 };

@@ -126,8 +126,16 @@ pub const GEMINI_THINKING_ACTIVITY: &str = concat!(
     "pending-response, processing-state"
 );
 
-/// Nút Copy & Redo của phản hồi cuối.
-pub const GEMINI_COPY_ASSISTANT_RESPONSE_BUTTON: &str = concat!(
+/// Khối code block ngoài cùng & các nút Copy tách riêng (code vs footer).
+pub const GEMINI_CODE_BLOCK: &str = "code-block, div[data-testid=\"code-block\"], pre";
+pub const GEMINI_CODE_COPY_BUTTON: &str = concat!(
+    "gem-icon-button[data-test-id=\"gem-copy-button\"] button, ",
+    "button[data-testid=\"gem-copy-button\"], ",
+    "button[data-test-id=\"gem-copy-button\"], ",
+    "button[aria-label=\"Copy code\"], ",
+    "button[aria-label=\"Sao chép mã\"]"
+);
+pub const GEMINI_FOOTER_COPY_BUTTON: &str = concat!(
     "copy-button button, ",
     "button[data-testid=\"response-copy-button\"], ",
     "button[data-test-id=\"response-copy-button\"], ",
@@ -136,6 +144,8 @@ pub const GEMINI_COPY_ASSISTANT_RESPONSE_BUTTON: &str = concat!(
     "button[aria-label=\"Sao chép câu trả lời\"], ",
     "button[aria-label=\"Sao chép\"]"
 );
+/// Alias tương thích ngược trỏ tới nút Copy ở footer phản hồi.
+pub const GEMINI_COPY_ASSISTANT_RESPONSE_BUTTON: &str = GEMINI_FOOTER_COPY_BUTTON;
 pub const GEMINI_REDO_BUTTON: &str = concat!(
     "regenerate-button button, ",
     "gem-icon-button[data-test-id=\"regenerate-button\"] button, ",

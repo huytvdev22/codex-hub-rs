@@ -233,4 +233,8 @@ pub struct NormalizedCodexRequest {
     pub images: Vec<NormalizedImageAttachment>,
     #[serde(default)]
     pub structured_json_output: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub structured_json_schema_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub structured_json_schema_properties: Vec<String>,
 }

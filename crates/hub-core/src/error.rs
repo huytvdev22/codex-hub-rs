@@ -112,12 +112,20 @@ impl HubError {
     }
 
     /// Client có nên retry lại cùng request hay không.
-    /// Lưu ý: `AuthRequired` và `QuotaExhausted` trả `false` sau khi failover hết profile.
+    /// Lưu ý: `AuthRequired`, `QuotaExhausted`, `SafeguardBlocked` và lỗi CAPTCHA/unusual traffic trả `false`.
     pub fn is_retryable(&self) -> bool {
-        matches!(
-            self,
-            HubError::Protocol { .. } | HubError::BrowserIdleTimeout { .. } | HubError::Upstream(_)
-        )
+        match self {
+            HubError::Protocol { .. } | HubError::BrowserIdleTimeout { .. } => true,
+            HubError::Upstream(msg) => {
+                let lower = msg.to_ascii_lowercase();
+                !(lower.contains("unusual traffic")
+                    || lower.contains("google.com/sorry")
+                    || lower.contains("/sorry/")
+                    || lower.contains("captcha")
+                    || lower.contains("not a robot"))
+            }
+            _ => false,
+        }
     }
 
     /// Có nên kích hoạt chuyển sang profile dự phòng tiếp theo của cùng provider hay không.

@@ -4,8 +4,14 @@
 use hub_core::NormalizedCodexRequest;
 
 const TITLE_TRIGGER_PHRASES: &[&str] = &[
+    "provide a short title for a task",
+    "short title for a task",
+    "concise title for a task",
+    "title and description",
+    "title and a short description",
     "generate a concise title",
     "generate a short title",
+    "generate a title",
     "short title for this conversation",
     "concise title for this conversation",
     "title for this conversation",
@@ -17,11 +23,11 @@ const TITLE_TRIGGER_PHRASES: &[&str] = &[
     "tạo tiêu đề ngắn",
 ];
 
-const MAX_TITLE_CHARS: usize = 60;
-const MAX_TITLE_WORDS: usize = 8;
+const MAX_TITLE_CHARS: usize = 36;
+const MAX_DESCRIPTION_CHARS: usize = 100;
 
-/// Nhận diện yêu cầu sinh tiêu đề thread tự động của Codex CLI và trả tiêu đề cục bộ
-/// (trả JSON `{"title":"..."}` nếu prompt yêu cầu định dạng JSON, ngược lại plain text).
+/// Nhận diện yêu cầu sinh tiêu đề thread tự động của Codex CLI / Desktop và trả kết quả cục bộ `0ms`
+/// (trả `{"title":"...","description":"..."}` cho `codex_output_schema`, `{"title":"..."}` cho JSON thường, hoặc plain text).
 pub fn synthesize_local_thread_title(req: &NormalizedCodexRequest) -> Option<String> {
     if !req.tools.is_empty() || !req.trailing_tool_results.is_empty() {
         return None;
@@ -32,34 +38,116 @@ pub fn synthesize_local_thread_title(req: &NormalizedCodexRequest) -> Option<Str
     let sys_text = req.system_instructions.join("\n");
     let combined_lower = format!("{sys_text}\n{dev_text}\n{user_text}").to_ascii_lowercase();
 
-    let triggered = TITLE_TRIGGER_PHRASES
+    let schema_has_title = req
+        .structured_json_schema_properties
         .iter()
-        .any(|p| combined_lower.contains(p))
+        .any(|p| p.eq_ignore_ascii_case("title"));
+    let schema_has_description = req
+        .structured_json_schema_properties
+        .iter()
+        .any(|p| p.eq_ignore_ascii_case("description"));
+    let is_codex_title_schema = req.structured_json_output
+        && schema_has_title
+        && schema_has_description
+        && (req.structured_json_schema_name.as_deref() == Some("codex_output_schema")
+            || combined_lower.contains("title"));
+
+    let triggered = is_codex_title_schema
+        || TITLE_TRIGGER_PHRASES
+            .iter()
+            .any(|p| combined_lower.contains(p))
         || (combined_lower.contains("\"title\"") && combined_lower.contains("title"));
     if !triggered {
         return None;
     }
 
     let source = extract_subject_text(req, user_text);
-    let title = build_short_title(&source);
-    if title.is_empty() {
-        return None;
-    }
+    let cleaned_source = strip_context_wrappers(&source);
+    let title = {
+        let built = build_short_title(&cleaned_source, MAX_TITLE_CHARS);
+        if built.is_empty() {
+            "New chat".to_string()
+        } else {
+            built
+        }
+    };
 
-    let wants_json = combined_lower.contains("{\"title\"")
+    let wants_description = schema_has_description
+        || combined_lower.contains("title and description")
+        || combined_lower.contains("title and a short description")
+        || combined_lower.contains("\"description\"");
+    let wants_json = req.structured_json_output
+        || wants_description
+        || combined_lower.contains("{\"title\"")
         || combined_lower.contains("json object")
         || combined_lower.contains("respond in json")
         || combined_lower.contains("return json")
         || combined_lower.contains("valid json");
 
-    if wants_json {
+    if wants_description {
+        let desc = build_short_title(&cleaned_source, MAX_DESCRIPTION_CHARS);
+        let description = if desc.is_empty() {
+            "New Codex conversation".to_string()
+        } else {
+            desc
+        };
+        Some(serde_json::json!({ "title": title, "description": description }).to_string())
+    } else if wants_json {
         Some(serde_json::json!({ "title": title }).to_string())
     } else {
         Some(title)
     }
 }
 
+fn strip_context_wrappers(raw_text: &str) -> String {
+    let mut text = raw_text.to_string();
+    for tag in [
+        "environment_context",
+        "skills_instructions",
+        "permissions instructions",
+        "tools",
+    ] {
+        let open_pat = format!("<{tag}");
+        let close_pat = format!("</{tag}>");
+        loop {
+            let lower = text.to_ascii_lowercase();
+            let Some(start) = lower.find(&open_pat) else {
+                break;
+            };
+            let after_start = &lower[start..];
+            let Some(rel_end) = after_start.find(&close_pat) else {
+                break;
+            };
+            let end = start + rel_end + close_pat.len();
+            text.replace_range(start..end, " ");
+        }
+    }
+    text.replace(['`', '*', '~', '>', '#'], " ")
+        .trim()
+        .to_string()
+}
+
 fn extract_subject_text(req: &NormalizedCodexRequest, user_text: &str) -> String {
+    let user_lower = user_text.to_ascii_lowercase();
+    for marker in [
+        "user prompt:",
+        "conversation:",
+        "message:",
+        "prompt:",
+        "task:",
+        "input:",
+        "user:",
+        "nội dung:",
+        "yêu cầu:",
+    ] {
+        if let Some(pos) = user_lower.find(marker) {
+            let rest = user_text[pos + marker.len()..].trim();
+            if !rest.is_empty() {
+                return rest.to_string();
+            }
+        }
+    }
+
     if let Some(last_prior) = req
         .prior_history
         .iter()
@@ -69,23 +157,6 @@ fn extract_subject_text(req: &NormalizedCodexRequest, user_text: &str) -> String
         let content = last_prior.content.trim();
         if !content.is_empty() && !looks_like_title_instruction(content) {
             return content.to_string();
-        }
-    }
-
-    // Tìm dòng nội dung gốc nằm sau dấu `:` hoặc dòng không phải câu lệnh tạo title.
-    for marker in [
-        "Conversation:",
-        "Message:",
-        "Prompt:",
-        "User:",
-        "Nội dung:",
-        "Yêu cầu:",
-    ] {
-        if let Some((_, rest)) = user_text.split_once(marker) {
-            let trimmed = rest.trim();
-            if !trimmed.is_empty() {
-                return trimmed.to_string();
-            }
         }
     }
 
@@ -99,7 +170,7 @@ fn extract_subject_text(req: &NormalizedCodexRequest, user_text: &str) -> String
         }
     }
 
-    user_text.to_string()
+    String::new()
 }
 
 fn looks_like_title_instruction(line: &str) -> bool {
@@ -111,7 +182,7 @@ fn looks_like_title_instruction(line: &str) -> bool {
         || lower.starts_with("{\"title\"")
 }
 
-fn build_short_title(raw: &str) -> String {
+fn build_short_title(raw: &str, max_chars: usize) -> String {
     let cleaned = raw
         .lines()
         .map(str::trim)
@@ -120,29 +191,27 @@ fn build_short_title(raw: &str) -> String {
         .trim_start_matches(['#', '-', '*', '>', '`', '"', '\''])
         .replace(['`', '*', '"'], "");
 
-    let words: Vec<&str> = cleaned
+    let single_line = cleaned
         .split_whitespace()
         .filter(|w| !w.is_empty())
-        .take(MAX_TITLE_WORDS)
-        .collect();
-    let joined = words
+        .collect::<Vec<_>>()
         .join(" ")
         .trim_end_matches(['.', ',', ':', ';', '!', '?'])
         .to_string();
 
-    if joined.chars().count() <= MAX_TITLE_CHARS {
-        joined
+    if single_line.chars().count() <= max_chars {
+        single_line
     } else {
-        let mut head: String = joined
+        let mut head: String = single_line
             .chars()
-            .take(MAX_TITLE_CHARS.saturating_sub(3))
+            .take(max_chars.saturating_sub(3))
             .collect();
         if let Some(pos) = head.rfind(' ') {
-            if pos >= 12 {
+            if pos >= (max_chars / 3).max(8) {
                 head.truncate(pos);
             }
         }
-        format!("{head}...")
+        format!("{}...", head.trim_end())
     }
 }
 
@@ -171,7 +240,35 @@ mod tests {
             collaboration_mode: hub_core::CollaborationMode::Default,
             images: Vec::new(),
             structured_json_output: false,
+            structured_json_schema_name: None,
+            structured_json_schema_properties: Vec::new(),
         }
+    }
+
+    #[test]
+    fn synthesizes_codex_desktop_schema_title_and_description_locally() {
+        let mut req = base_req(
+            "Provide a short title for a task and a short description.\n<environment_context>cwd=/tmp</environment_context>\nUser prompt: Tạo file HTML mẫu trong dự án 5.test-todo bằng apply_patch qua cầu nối cục bộ",
+        );
+        req.structured_json_output = true;
+        req.structured_json_schema_name = Some("codex_output_schema".into());
+        req.structured_json_schema_properties = vec!["title".into(), "description".into()];
+
+        let out = synthesize_local_thread_title(&req).expect("codex_output_schema title");
+        let parsed: serde_json::Value = serde_json::from_str(&out).expect("valid json");
+        let title = parsed["title"].as_str().expect("title str");
+        let desc = parsed["description"].as_str().expect("description str");
+        assert!(title.starts_with("Tạo file HTML"));
+        assert!(title.chars().count() <= 36);
+        assert!(desc.contains("5.test-todo"));
+        assert!(desc.chars().count() <= 100);
+
+        // Structured JSON khác (không phải title) -> None.
+        let mut other = base_req("Trả về danh sách sản phẩm theo JSON schema");
+        other.structured_json_output = true;
+        other.structured_json_schema_name = Some("products_schema".into());
+        other.structured_json_schema_properties = vec!["items".into(), "total".into()];
+        assert!(synthesize_local_thread_title(&other).is_none());
     }
 
     #[test]

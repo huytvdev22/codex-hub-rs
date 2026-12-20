@@ -131,6 +131,38 @@
       "raw": "<tool_call>\n{\"name\":\"exec_command\",\"arguments\":{\"cmd\":\"pwd\"}}\n</tool_call>",
       "expectedKind": "protocol_error",
       "expectedErrorCode": "MISSING_RESPONSE_ENVELOPE"
+    },
+    {
+      "id": "missing_transport_fence_svg_fragment",
+      "raw": "```svg\n<svg viewBox=\"0 0 32 32\"><circle cx=\"16\" cy=\"16\" r=\"14\"/></svg>\n```",
+      "expectedKind": "protocol_error",
+      "expectedErrorCode": "MISSING_TRANSPORT_FENCE"
+    },
+    {
+      "id": "missing_transport_fence_plain_hallucination",
+      "raw": "Mình đã tạo xong landing page gồm 3 file thuần HTML/CSS/JS và kiểm tra cú pháp thành công.",
+      "expectedKind": "protocol_error",
+      "expectedErrorCode": "MISSING_TRANSPORT_FENCE"
+    },
+    {
+      "id": "final_answer_4_tick_without_envelope_tolerant",
+      "raw": "````markdown\nCâu trả lời cuối cùng không cần envelope.\n````",
+      "expectedKind": "final_answer",
+      "expectedContentContains": "Câu trả lời cuối cùng không cần envelope.",
+      "expectedHasEnvelope": false
+    },
+    {
+      "id": "missing_envelope_on_raw_patch_directives",
+      "raw": "*** Begin Patch\n*** Add File: a.txt\n+hello\n*** End Patch",
+      "expectedKind": "protocol_error",
+      "expectedErrorCode": "MISSING_RESPONSE_ENVELOPE"
+    },
+    {
+      "id": "salvage_swallowed_close_envelope_final_answer",
+      "raw": "```markdown\n<webResponse>\nGiải thích:\n```ts\nconst x = 1;\n```\n```",
+      "expectedKind": "final_answer",
+      "expectedContentContains": "const x = 1;",
+      "expectedHasEnvelope": true
     }
   ],
   "normalizerCases": [

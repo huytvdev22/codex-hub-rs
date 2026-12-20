@@ -27,9 +27,23 @@ pub fn build_unified_tool_protocol_with_catalog(
 Mình dùng một script cầu nối cục bộ để thực thi các khối lệnh bạn gửi. Khi cần đọc, kiểm tra mã nguồn, chạy lệnh hoặc sửa file, hãy gửi ngay khối `<tool_call>` hoặc `<custom_tool_call name=\"apply_patch\">` đúng định dạng bên dưới để script chạy và gửi lại kết quả cho bạn (không giới hạn số lượt). Đừng yêu cầu mình tải file lên hoặc tự chạy lệnh, và đừng nói rằng bạn không truy cập được máy: hãy dùng cầu nối theo giao thức này.\n\
 \n\
 Mọi câu trả lời phải nằm trong đúng 1 codeblock Markdown, bên trong có đúng 1 cặp `<webResponse>...</webResponse>` với thẻ mở/đóng trên dòng riêng. Sau khi nhận kết quả lệnh, tiếp tục gọi lệnh nếu cần; khi đủ thông tin thì viết câu trả lời Markdown trong `<webResponse>` (nhắc tới file/dòng code thì gắn link tương đối như [app.ts — dòng 25](src/app.ts#L25)).\n\
-- Chỉ đặt các khối `<tool_call>` (có thể gửi song song khi chỉ đọc/kiểm tra) hoặc `<custom_tool_call name=\"apply_patch\">` bên trong `<webResponse>...</webResponse>`. Không viết báo cáo từng phần hay thẻ `<thought>`/`<thinking>` ở lượt gửi lệnh.\n\
+- Chỉ đặt các khối `<tool_call>` (có thể gửi song song khi chỉ đọc/kiểm tra) hoặc `<custom_tool_call name=\"apply_patch\">` bên trong `<webResponse>...</webResponse>`. Không viết báo cáo từng phần hay thẻ `<thought>`/`<thinking>` ở lượt gửi lệnh; chỉ viết báo cáo đầy đủ ở lượt trả lời cuối cùng.\n\
+- Với tác vụ nhiều bước, bạn nên đặt 1 khối `<step_note>` siêu ngắn (tối đa 4 dòng gạch đầu dòng: `Mục tiêu`, `Tiến độ`, `Bước trước`, `Bước này`; mỗi ý <= 1 dòng ngắn) ngay trên `<tool_call>` để giữ mạch khi chạy dài; script sẽ tự ẩn khối này khỏi khung chat.\n\
 {tool_name_hint}\n\
-- Khi tạo/sửa file: luôn dùng `<custom_tool_call name=\"apply_patch\">` (mỗi lượt ĐÚNG 1 file, không dùng shell `cat`/`echo`/heredoc để ghi file; gộp chỗ sửa gần nhau vào 1 hunk `@@` khớp 100% thụt lề gốc; file mới dùng `*** Add File:` kèm dấu `+` ở từng dòng).\n\
+- Khi tạo/sửa file: luôn dùng `<custom_tool_call name=\"apply_patch\">` (mỗi lượt ĐÚNG 1 file, không dùng shell `cat`/`echo`/heredoc để ghi file; gộp chỗ sửa gần nhau vào 1 hunk `@@` khớp 100% thụt lề gốc; file mới dùng `*** Add File:` kèm dấu `+` ở từng dòng):\n\
+  ````markdown\n\
+  <webResponse>\n\
+  <custom_tool_call name=\"apply_patch\">\n\
+  *** Begin Patch\n\
+  *** Update File: path/to/file.ext\n\
+  @@ context_anchor @@\n\
+   dòng giữ nguyên\n\
+  -dòng xóa\n\
+  +dòng thêm\n\
+  *** End Patch\n\
+  </custom_tool_call>\n\
+  </webResponse>\n\
+  ````\n\
 - Khi khảo sát mã nguồn: bỏ qua thư mục nặng (`node_modules`, `.git`, `dist`, `build`, `target`).{windows_hint}"
     )
 }
@@ -56,3 +70,42 @@ Bạn ơi, với yêu cầu này mình muốn cùng bạn khảo sát kỹ và l
 /// Chỉ dẫn bắt đầu triển khai sau khi kế hoạch được duyệt.
 pub const IMPLEMENT_PLAN_PROMPT: &str = "[KẾ HOẠCH ĐÃ ĐƯỢC DUYỆT - BẮT TAY VÀO LÀM THÔI!]\n\
 Mình duyệt kế hoạch rồi nhé. Bạn xuất thẳng `<custom_tool_call name=\"apply_patch\">` (mỗi lượt ĐÚNG 1 file) cho bước đầu tiên để script chạy hộ, sau đó kiểm tra build/test trước khi chốt xong.";
+
+/// Tạo prompt yêu cầu web AI phát lại đúng định dạng giao thức theo từng mã lỗi `WebProtocolErrorCode`.
+pub fn build_format_retry_prompt(
+    code: hub_core::WebProtocolErrorCode,
+    message: &str,
+    structured_json_output: bool,
+) -> String {
+    use hub_core::WebProtocolErrorCode as C;
+    match code {
+        C::CannedRefusal => {
+            if structured_json_output {
+                "Dựa trên dữ liệu mình vừa gửi ở lượt trước, bạn giúp mình xuất đúng 1 đối tượng JSON hợp lệ trong khối ```json ... ``` nhé.".to_string()
+            } else {
+                "Bạn tiếp tục xem phần dữ liệu mã nguồn mình vừa gửi ở trên rồi gửi bước tiếp theo trong 1 codeblock ````markdown chứa cặp thẻ `<webResponse>...</webResponse>` nhé.".to_string()
+            }
+        }
+        C::MissingTransportFence => format!(
+            "Phản hồi vừa rồi bị lỗi định dạng `{code:?}` ({message}). Bạn vui lòng gửi lại trọn vẹn nội dung vừa rồi được bọc trong ĐÚNG 1 codeblock 4-backtick:\n\
+````markdown\n\
+<webResponse>\n\
+... đặt <tool_call> / <custom_tool_call name=\"apply_patch\"> hoặc toàn bộ final answer Markdown ...\n\
+</webResponse>\n\
+````\n\
+Không viết bất kỳ ký tự nào bên ngoài transport wrapper."
+        ),
+        C::InvalidJsonSchemaOutput => format!(
+            "Phản hồi vừa rồi chưa đúng định dạng JSON hợp lệ ({message}). Bạn vui lòng gửi lại DUY NHẤT 1 codeblock ```json ... ``` chứa JSON hợp lệ, không kèm lời giải thích hay thẻ XML."
+        ),
+        C::InvalidPatchGrammar if message.contains("gộp nhiều dòng diff") => format!(
+            "Phần patch vừa gửi bị giao diện web gộp mất xuống dòng ở đoạn chứa `$` ({message}). Bạn giúp mình chia nhỏ `apply_patch` thành các hunk ngắn hơn rồi gửi lại trong đúng 1 codeblock ````markdown chứa `<webResponse><custom_tool_call name=\"apply_patch\">...</custom_tool_call></webResponse>` nhé."
+        ),
+        C::MissingResponseEnvelope => format!(
+            "Phản hồi vừa rồi bị lỗi `{code:?}` ({message}). Bạn vui lòng phát lại toàn bộ nội dung trong đúng 1 cặp `<webResponse>...</webResponse>` bọc bởi ````markdown ... ```` (không đặt lời dẫn hay `<tool_call>` / `apply_patch` trần bên ngoài envelope)."
+        ),
+        _ => format!(
+            "Phản hồi vừa rồi bị lỗi định dạng `{code:?}` ({message}). Bạn vui lòng gửi lại đúng 1 khối `<webResponse>...</webResponse>` bọc trong ````markdown (không kèm lời dẫn ngoài envelope, không trộn tool_call và câu trả lời cuối)."
+        ),
+    }
+}

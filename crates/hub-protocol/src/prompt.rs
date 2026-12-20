@@ -446,6 +446,8 @@ mod tests {
             collaboration_mode: CollaborationMode::Default,
             images: Vec::new(),
             structured_json_output: false,
+            structured_json_schema_name: None,
+            structured_json_schema_properties: Vec::new(),
         };
         let mut input = PromptCompileInput::new(&req, true);
         input.skills.push(SkillCatalogEntry {

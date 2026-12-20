@@ -87,6 +87,7 @@ impl StrictResponseParser {
         }
 
         // 2. Bóc transport fence ngoài cùng (hỗ trợ ````markdown, ```webResponse, ```xml, inline, trailing noise).
+        let has_transport_fence = has_complete_transport_fence(trimmed);
         let unwrapped = unwrap_transport_fence(trimmed);
 
         // 3. Chế độ Structured JSON Output (#134).
@@ -97,7 +98,28 @@ impl StrictResponseParser {
         // 4. Tìm các khối `<webResponse>...</webResponse>` ở ngoài cùng (bỏ qua codeblock con & apply_patch).
         let envelopes = match extract_top_level_envelopes(&unwrapped) {
             Ok(list) => list,
-            Err((code, msg)) => return protocol_error(raw_response, code, msg),
+            Err((code, msg)) => {
+                // Cứu hộ an toàn cho trường hợp final answer chứa nested codeblock bị nuốt `</webResponse>`.
+                if code == WebProtocolErrorCode::MissingResponseEnvelope {
+                    let markers = detect_reserved_control_markers(&unwrapped);
+                    if markers.len() == 1 && markers[0] == "<webResponse>" {
+                        if let Some(salvaged) =
+                            salvage_swallowed_closing_envelope_for_final_answer(trimmed, &unwrapped)
+                        {
+                            let mut final_content = salvaged;
+                            if collaboration_mode == CollaborationMode::Default {
+                                final_content = strip_standalone_proposed_plan_tags(&final_content);
+                            }
+                            return StrictWebResponseResult::FinalAnswer {
+                                content: final_content,
+                                raw_response: raw_response.to_string(),
+                                has_envelope: true,
+                            };
+                        }
+                    }
+                }
+                return protocol_error(raw_response, code, msg);
+            }
         };
 
         if envelopes.len() > 1 {
@@ -114,20 +136,58 @@ impl StrictResponseParser {
         let (body, has_envelope) = if let Some(inner) = envelopes.into_iter().next() {
             (inner.trim().to_string(), true)
         } else {
-            // Strict Actions, Tolerant Answers: kiểm tra xem có tool call trần hay không.
-            let plain_outside_code = strip_markdown_code_blocks(&unwrapped);
-            if contains_action_tag(&plain_outside_code) {
+            // Strict Actions, Tolerant Answers (theo chuẩn `strict-response-parser.ts`):
+            // - Không cho phép reserved control marker trần lọt xuống final answer.
+            // - Chặn câu từ chối mẫu (`CannedRefusal`) sau khi bóc fence.
+            // - Final answer được phép bỏ `<webResponse>`, nhưng BẮT BUỘC phải có 4-backtick transport fence.
+            let markers = detect_reserved_control_markers(&unwrapped);
+            if !markers.is_empty() {
+                if markers.len() == 1 && markers[0] == "<webResponse>" {
+                    if let Some(salvaged) =
+                        salvage_swallowed_closing_envelope_for_final_answer(trimmed, &unwrapped)
+                    {
+                        let mut final_content = salvaged;
+                        if collaboration_mode == CollaborationMode::Default {
+                            final_content = strip_standalone_proposed_plan_tags(&final_content);
+                        }
+                        return StrictWebResponseResult::FinalAnswer {
+                            content: final_content,
+                            raw_response: raw_response.to_string(),
+                            has_envelope: true,
+                        };
+                    }
+                }
+                if markers
+                    .iter()
+                    .any(|m| m.contains("thought") || m.contains("thinking"))
+                {
+                    return protocol_error(
+                        raw_response,
+                        WebProtocolErrorCode::ForbiddenThoughtBlock,
+                        "Không được xuất thẻ <thought>/<thinking> trong phản hồi.",
+                    );
+                }
                 return protocol_error(
                     raw_response,
                     WebProtocolErrorCode::MissingResponseEnvelope,
-                    "Có thẻ <tool_call> hoặc <custom_tool_call> nhưng thiếu cặp <webResponse>...</webResponse>.",
+                    format!(
+                        "Phản hồi chứa reserved control marker ({}) nhưng thiếu cặp <webResponse>...</webResponse> hoàn chỉnh.",
+                        markers.join(", ")
+                    ),
                 );
             }
-            if contains_thought_tag(&plain_outside_code) {
+            if is_web_canned_refusal(&unwrapped) {
                 return protocol_error(
                     raw_response,
-                    WebProtocolErrorCode::ForbiddenThoughtBlock,
-                    "Không được xuất thẻ <thought>/<thinking> trong phản hồi.",
+                    WebProtocolErrorCode::CannedRefusal,
+                    "Mô hình trả về câu từ chối mẫu của nền tảng web.",
+                );
+            }
+            if !has_transport_fence {
+                return protocol_error(
+                    raw_response,
+                    WebProtocolErrorCode::MissingTransportFence,
+                    "Final answer không được bọc trọn trong đúng một khối ````markdown ... ````. Hãy bọc toàn bộ phản hồi trong transport wrapper 4-backtick.",
                 );
             }
             return StrictWebResponseResult::FinalAnswer {
@@ -215,6 +275,163 @@ fn protocol_error(
         message: message.into(),
         raw_response: raw_response.to_string(),
     }
+}
+
+/// Kiểm tra transport wrapper 4-backtick ````markdown ... ```` hợp lệ bao trọn phản hồi.
+fn has_complete_transport_fence(raw_response: &str) -> bool {
+    let trimmed = raw_response.trim();
+    let Some(first_nl) = trimmed.find('\n') else {
+        return false;
+    };
+    let first_line = trimmed[..first_nl].trim_end();
+    if !first_line.starts_with("````markdown") {
+        return false;
+    }
+    if first_line["````markdown".len()..]
+        .bytes()
+        .any(|b| b != b' ' && b != b'\t')
+    {
+        return false;
+    }
+    let rest = &trimmed[first_nl + 1..];
+    let lines: Vec<&str> = rest.lines().collect();
+    for line in lines.iter().rev() {
+        let t = line.trim();
+        if t.is_empty() {
+            continue;
+        }
+        let ticks = t.bytes().take_while(|&b| b == b'`').count();
+        if ticks >= 4 {
+            let after = t[ticks..].trim();
+            return after.is_empty() || is_short_gemini_fence_noise(after);
+        }
+        // Cho phép tối đa 1 dòng backtick mồ côi ngắn sau ```` Grok (#190).
+        if (1..=3).contains(&ticks) && t[ticks..].trim().is_empty() {
+            continue;
+        }
+        return false;
+    }
+    false
+}
+
+/// Quét các reserved control markers trong phản hồi (fail-closed không cho lọt thành final text).
+fn detect_reserved_control_markers(content: &str) -> Vec<&'static str> {
+    let lower = content.to_ascii_lowercase();
+    let checks: &[(&str, &str)] = &[
+        ("<tool_call", "<tool_call>"),
+        ("</tool_call>", "</tool_call>"),
+        ("<custom_tool_call", "<custom_tool_call>"),
+        ("</custom_tool_call>", "</custom_tool_call>"),
+        ("<thought", "<thought>"),
+        ("</thought>", "</thought>"),
+        ("<thinking", "<thinking>"),
+        ("</thinking>", "</thinking>"),
+        ("*** begin patch", "*** Begin Patch"),
+        ("*** end patch", "*** End Patch"),
+        ("*** add file:", "*** Add File:"),
+        ("*** update file:", "*** Update File:"),
+        ("*** delete file:", "*** Delete File:"),
+        ("<webresponse>", "<webResponse>"),
+        ("</webresponse>", "</webResponse>"),
+    ];
+    let mut found = Vec::new();
+    for (needle, label) in checks {
+        if lower.contains(needle) {
+            found.push(*label);
+        }
+    }
+    found
+}
+
+/// Cứu hộ an toàn cho final answer mở fence 3-4 backticks + `<webResponse>` có chứa nested codeblock
+/// khiến Gemini Web đóng sớm fence ngoài và nuốt thẻ `</webResponse>`.
+fn salvage_swallowed_closing_envelope_for_final_answer(
+    raw_response: &str,
+    framed: &str,
+) -> Option<String> {
+    let raw_trimmed = raw_response.trim();
+    let first_nl = raw_trimmed.find('\n')?;
+    let first_line = raw_trimmed[..first_nl].trim();
+    let open_ticks = first_line.bytes().take_while(|&b| b == b'`').count();
+    if !(3..=4).contains(&open_ticks) {
+        return None;
+    }
+    let after_ticks = first_line[open_ticks..].trim();
+    if !after_ticks
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'-' || b == b'_')
+    {
+        return None;
+    }
+    let rest_raw = raw_trimmed[first_nl + 1..].trim_start_matches([' ', '\t']);
+    if !rest_raw.starts_with(ROOT_OPEN) {
+        return None;
+    }
+    let last_non_empty = raw_trimmed.lines().rev().find(|l| !l.trim().is_empty())?;
+    let close_ticks = last_non_empty
+        .trim()
+        .bytes()
+        .take_while(|&b| b == b'`')
+        .count();
+    if !(3..=4).contains(&close_ticks) || !last_non_empty.trim()[close_ticks..].trim().is_empty() {
+        return None;
+    }
+
+    if !framed.starts_with(ROOT_OPEN) || framed.contains(ROOT_CLOSE) {
+        return None;
+    }
+    let body = framed[ROOT_OPEN.len()..].trim();
+    if body.is_empty() {
+        return None;
+    }
+
+    let lines: Vec<&str> = body.lines().collect();
+    let mut open_fence: Option<(char, usize)> = None;
+    let mut saw_nested_code_block = false;
+    let mut cut_index = lines.len();
+
+    for (i, line) in lines.iter().enumerate() {
+        let trimmed = line.trim();
+        if let Some(fence) = open_fence {
+            if is_closing_fence(trimmed, fence.0, fence.1) {
+                open_fence = None;
+            }
+            continue;
+        }
+        let ticks = trimmed.bytes().take_while(|&b| b == b'`').count();
+        if (3..=4).contains(&ticks) && trimmed[ticks..].trim().is_empty() {
+            let rest_only_fences = lines[i..].iter().all(|rl| {
+                let rt = rl.trim();
+                if rt.is_empty() {
+                    return true;
+                }
+                let t = rt.bytes().take_while(|&b| b == b'`').count();
+                (3..=4).contains(&t) && rt[t..].trim().is_empty()
+            });
+            if rest_only_fences {
+                cut_index = i;
+                break;
+            }
+        }
+        if let Some(opened) = detect_opening_fence(trimmed) {
+            open_fence = Some(opened);
+            saw_nested_code_block = true;
+        }
+    }
+
+    if !saw_nested_code_block || open_fence.is_some() {
+        return None;
+    }
+    let cleaned_body = lines[..cut_index].join("\n").trim().to_string();
+    if cleaned_body.is_empty() {
+        return None;
+    }
+    let plain = strip_markdown_code_blocks(&cleaned_body);
+    if !detect_reserved_control_markers(&plain).is_empty() {
+        return None;
+    }
+    let (without_notes, _) = strip_step_notes(&cleaned_body);
+    Some(without_notes.trim().to_string())
 }
 
 /// Bóc transport fence ngoài cùng bằng string scanner (không dùng backreference regex).
@@ -594,11 +811,6 @@ fn remove_inline_code(line: &str) -> String {
         i += ch.len_utf8();
     }
     out
-}
-
-fn contains_action_tag(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
-    lower.contains("<tool_call>") || lower.contains("<custom_tool_call")
 }
 
 fn contains_thought_tag(text: &str) -> bool {

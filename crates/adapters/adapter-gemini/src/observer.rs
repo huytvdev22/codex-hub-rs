@@ -1,10 +1,10 @@
 //! Quan sát DOM câu trả lời Gemini Web kèm loại bỏ khối suy nghĩ, cứu hộ clipboard & fallback Markdown.
 
 use crate::selectors::{
-    GEMINI_ASSISTANT_MESSAGE, GEMINI_ASSISTANT_RESPONSE, GEMINI_COPY_ASSISTANT_RESPONSE_BUTTON,
-    GEMINI_ERROR_BANNER, GEMINI_REDO_BUTTON, GEMINI_STOP_BUTTON, GEMINI_THINKING_ACTIVITY,
-    GEMINI_THINKING_CONTAINERS, GEMINI_USAGE_LIMIT_BANNER, GEMINI_USAGE_LIMIT_BANNER_SR_TEXT,
-    GEMINI_USAGE_LIMIT_BANNER_TEXT,
+    GEMINI_ASSISTANT_MESSAGE, GEMINI_ASSISTANT_RESPONSE, GEMINI_CODE_BLOCK,
+    GEMINI_CODE_COPY_BUTTON, GEMINI_ERROR_BANNER, GEMINI_FOOTER_COPY_BUTTON, GEMINI_REDO_BUTTON,
+    GEMINI_STOP_BUTTON, GEMINI_THINKING_ACTIVITY, GEMINI_THINKING_CONTAINERS,
+    GEMINI_USAGE_LIMIT_BANNER, GEMINI_USAGE_LIMIT_BANNER_SR_TEXT, GEMINI_USAGE_LIMIT_BANNER_TEXT,
 };
 use crate::url::detect_gemini_signed_out_dom;
 use crate::usage_limit::{detect_gemini_limit_reached_error, extract_reset_at_hint};
@@ -54,6 +54,93 @@ pub fn normalize_copied_gemini_snippet(raw: &str) -> String {
         return format!("````markdown\n{trimmed}\n````");
     }
     trimmed
+}
+
+/// Chọn nguồn tốt nhất giữa kết quả clipboard salvage và Markdown bóc từ DOM
+/// (theo chuẩn `gemini-clipboard-salvage.ts`: nếu `dom_markdown` chứa đủ `<webResponse>...</webResponse>`
+/// mà `clipboard` bị mất/cụt thì ưu tiên `dom-markdown`).
+pub fn select_preferred_gemini_response(
+    copied_markdown: Option<&str>,
+    dom_markdown: &str,
+) -> (String, &'static str) {
+    let clean_copied = copied_markdown
+        .map(normalize_copied_gemini_snippet)
+        .unwrap_or_default();
+    let clean_dom = normalize_copied_gemini_snippet(dom_markdown);
+    if clean_copied.trim().is_empty() {
+        return (clean_dom, "dom-markdown");
+    }
+
+    let dom_has_envelope =
+        clean_dom.contains("<webResponse>") && clean_dom.contains("</webResponse>");
+    let copied_has_envelope =
+        clean_copied.contains("<webResponse>") && clean_copied.contains("</webResponse>");
+
+    if dom_has_envelope && !copied_has_envelope {
+        return (clean_dom, "dom-markdown");
+    }
+
+    (clean_copied, "clipboard-copy")
+}
+
+/// Dựng script chọn nút Copy an toàn cho phản hồi cuối cùng (tách riêng `codeCopyBtn` và `footerCopyBtn`,
+/// lọc `isVisible` thật, chỉ dùng `codeCopyBtn` khi có đúng 1 code block ngoài cùng và không có SVG preview).
+pub(crate) fn build_copy_click_js() -> String {
+    let resp_sel = serde_json::to_string(GEMINI_ASSISTANT_RESPONSE).unwrap_or_default();
+    let code_block_sel = serde_json::to_string(GEMINI_CODE_BLOCK).unwrap_or_default();
+    let code_copy_sel = serde_json::to_string(GEMINI_CODE_COPY_BUTTON).unwrap_or_default();
+    let footer_copy_sel = serde_json::to_string(GEMINI_FOOTER_COPY_BUTTON).unwrap_or_default();
+
+    format!(
+        r#"(() => {{
+  const isVisible = (el) => {{
+    if (!el) return false;
+    const rect = el.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return false;
+    const st = getComputedStyle(el);
+    return st.display !== 'none' && st.visibility !== 'hidden' && st.opacity !== '0';
+  }};
+
+  const responses = Array.from(document.querySelectorAll({resp_sel}));
+  const latestResp = responses.length > 0 ? responses[responses.length - 1] : null;
+  if (!latestResp) return {{ clicked: false, usedCodeCopy: false, singleCodeBlock: false }};
+
+  const panel = latestResp.querySelector('message-content .markdown-main-panel')
+    || latestResp.querySelector('message-content')
+    || latestResp.querySelector('[data-model-response-turn-id]')
+    || latestResp;
+
+  const outerCodeBlocks = Array.from(panel.querySelectorAll({code_block_sel}))
+    .filter((el) => !el.parentElement || !el.parentElement.closest('code-block, div[data-testid="code-block"]'));
+  const hasSvgPreview = Array.from(panel.querySelectorAll('svg')).some((s) => {{
+    if (s.closest('button, mat-icon, gem-icon-button')) return false;
+    return s.getBoundingClientRect().width >= 20;
+  }}) || Boolean(panel.querySelector('.svg-preview, iframe'));
+  const singleCodeBlock = outerCodeBlocks.length === 1 && !hasSvgPreview;
+
+  const visibleCodeBtns = Array.from(panel.querySelectorAll({code_copy_sel})).filter(isVisible);
+  const visibleFooterBtns = Array.from(latestResp.querySelectorAll({footer_copy_sel}))
+    .filter((btn) => isVisible(btn) && !btn.closest('code-block, div[data-testid="code-block"], pre'));
+
+  let target = null;
+  let usedCodeCopy = false;
+  if (singleCodeBlock && visibleCodeBtns.length > 0) {{
+    target = visibleCodeBtns[visibleCodeBtns.length - 1];
+    usedCodeCopy = true;
+  }} else if (visibleFooterBtns.length > 0) {{
+    target = visibleFooterBtns[visibleFooterBtns.length - 1];
+  }} else if (visibleCodeBtns.length > 0) {{
+    target = visibleCodeBtns[visibleCodeBtns.length - 1];
+    usedCodeCopy = true;
+  }}
+
+  if (target && typeof target.click === 'function') {{
+    target.click();
+    return {{ clicked: true, usedCodeCopy, singleCodeBlock, codeBlocks: outerCodeBlocks.length, hasSvgPreview }};
+  }}
+  return {{ clicked: false, usedCodeCopy: false, singleCodeBlock, codeBlocks: outerCodeBlocks.length, hasSvgPreview }};
+}})()"#
+    )
 }
 
 /// Ảnh chụp trạng thái DOM trước khi gửi prompt để nhận diện chính xác câu trả lời mới.
@@ -193,28 +280,36 @@ pub async fn observe_gemini_response(
                 });
             }
 
-            // Ưu tiên 2: thử bấm nút Copy của câu trả lời cuối và đọc clipboard salvage (cô lập OS).
-            if snap.has_copy_control {
-                if let Some(copied) = try_copy_latest_response(session).await {
-                    let normalized = normalize_copied_gemini_snippet(&copied);
-                    if !normalized.is_empty() {
-                        return Ok(GeminiObservedOutput {
-                            raw_response: normalized,
-                            extraction_source: "clipboard-copy".to_string(),
-                        });
-                    }
-                }
+            // Ưu tiên 2 & 3: lấy đồng thời `dom-markdown` và `clipboard-copy` rồi chọn bản đầy đủ hơn.
+            let dom_md = if !snap.raw_html.trim().is_empty() {
+                html_to_clean_markdown(&snap.raw_html)
+            } else {
+                String::new()
+            };
+            let copied = if snap.has_copy_control {
+                try_copy_latest_response(session).await
+            } else {
+                None
+            };
+            let (selected, source) = select_preferred_gemini_response(copied.as_deref(), &dom_md);
+
+            let has_envelope =
+                selected.contains("<webResponse>") && selected.contains("</webResponse>");
+            if !has_envelope && snap.raw_html.len() > 200 {
+                tracing::warn!(
+                    raw_html_len = snap.raw_html.len(),
+                    copied_len = copied.as_ref().map(|s| s.len()).unwrap_or(0),
+                    dom_md_len = dom_md.len(),
+                    selected_source = source,
+                    "Gemini response dài nhưng thiếu <webResponse>...</webResponse> ở cả clipboard lẫn dom-markdown"
+                );
             }
 
-            // Ưu tiên 3: chuyển HTML sang Markdown sạch qua `htmd`.
-            if !snap.raw_html.trim().is_empty() {
-                let md = html_to_clean_markdown(&snap.raw_html);
-                if !md.trim().is_empty() {
-                    return Ok(GeminiObservedOutput {
-                        raw_response: md,
-                        extraction_source: "dom-markdown".to_string(),
-                    });
-                }
+            if !selected.trim().is_empty() {
+                return Ok(GeminiObservedOutput {
+                    raw_response: selected,
+                    extraction_source: source.to_string(),
+                });
             }
 
             return Ok(GeminiObservedOutput {
@@ -243,35 +338,40 @@ pub async fn observe_gemini_response(
     }
 }
 
-async fn try_copy_latest_response(session: &CdpPageSession) -> Option<String> {
+pub(crate) async fn try_copy_latest_response(session: &CdpPageSession) -> Option<String> {
     let _ = clear_salvaged_clipboard(session, Duration::from_millis(500)).await;
-    let resp_sel = serde_json::to_string(GEMINI_ASSISTANT_RESPONSE).unwrap_or_default();
-    let copy_sel = serde_json::to_string(GEMINI_COPY_ASSISTANT_RESPONSE_BUTTON).unwrap_or_default();
-
-    let click_js = format!(
-        r#"(() => {{
-  const responses = Array.from(document.querySelectorAll({resp_sel}));
-  const latest = responses[responses.length - 1];
-  const scope = latest || document;
-  const btns = Array.from(scope.querySelectorAll({copy_sel}));
-  const btn = btns[btns.length - 1];
-  if (btn && typeof btn.click === 'function') {{
-    btn.click();
-    return true;
-  }}
-  return false;
-}})()"#
-    );
-
-    let clicked: bool = session.eval_read_state(&click_js).await.unwrap_or(false);
+    let click_js = build_copy_click_js();
+    let click_res: serde_json::Value = session.eval_read_state(&click_js).await.ok()?;
+    let clicked = click_res
+        .get("clicked")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
     if !clicked {
         return None;
     }
-    tokio::time::sleep(Duration::from_millis(80)).await;
-    read_salvaged_clipboard(session, Duration::from_millis(800))
-        .await
-        .ok()
-        .flatten()
+    let used_code_copy = click_res
+        .get("usedCodeCopy")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+
+    // Poll ngắn mỗi 40ms trong tối đa 2.2s thay vì sleep(80ms) cứng.
+    let deadline = Instant::now() + Duration::from_millis(2_200);
+    loop {
+        if let Ok(Some(text)) = read_salvaged_clipboard(session, Duration::from_millis(400)).await {
+            if !text.trim().is_empty() {
+                return Some(if used_code_copy {
+                    normalize_copied_gemini_snippet(&text)
+                } else {
+                    text
+                });
+            }
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    None
 }
 
 async fn read_dom_status(session: &CdpPageSession) -> Result<DomStatusSnapshot, HubError> {
@@ -280,7 +380,8 @@ async fn read_dom_status(session: &CdpPageSession) -> Result<DomStatusSnapshot, 
     let stop_sel = serde_json::to_string(GEMINI_STOP_BUTTON).unwrap_or_default();
     let think_box_sel = serde_json::to_string(GEMINI_THINKING_CONTAINERS).unwrap_or_default();
     let think_act_sel = serde_json::to_string(GEMINI_THINKING_ACTIVITY).unwrap_or_default();
-    let copy_sel = serde_json::to_string(GEMINI_COPY_ASSISTANT_RESPONSE_BUTTON).unwrap_or_default();
+    let copy_sel = serde_json::to_string(GEMINI_FOOTER_COPY_BUTTON).unwrap_or_default();
+    let code_copy_sel = serde_json::to_string(GEMINI_CODE_COPY_BUTTON).unwrap_or_default();
     let redo_sel = serde_json::to_string(GEMINI_REDO_BUTTON).unwrap_or_default();
     let err_sel = serde_json::to_string(GEMINI_ERROR_BANNER).unwrap_or_default();
     let lim_sel = serde_json::to_string(GEMINI_USAGE_LIMIT_BANNER).unwrap_or_default();
@@ -322,6 +423,7 @@ async fn read_dom_status(session: &CdpPageSession) -> Result<DomStatusSnapshot, 
 
   const footerScope = latestResp || document;
   const hasCopyControl = Array.from(footerScope.querySelectorAll({copy_sel})).some(isVisible)
+    || Array.from(footerScope.querySelectorAll({code_copy_sel})).some(isVisible)
     || Array.from(footerScope.querySelectorAll({redo_sel})).some(isVisible);
 
   let limitBannerText = null;
@@ -384,5 +486,24 @@ mod tests {
             ),
             r"````markdown\n<webResponse>ok</webResponse>\n````"
         );
+    }
+
+    #[test]
+    fn prefers_dom_markdown_when_clipboard_lacks_envelope() {
+        let svg_clip =
+            "```svg\n<svg viewBox=\"0 0 32 32\"><circle cx=\"16\" cy=\"16\" r=\"14\"/></svg>\n```";
+        let dom_full = "````markdown\n<webResponse>\n<custom_tool_call name=\"apply_patch\">\n*** Begin Patch\n*** End Patch\n</custom_tool_call>\n</webResponse>\n````";
+        let (chosen, source) = select_preferred_gemini_response(Some(svg_clip), dom_full);
+        assert_eq!(source, "dom-markdown");
+        assert!(chosen.contains("<webResponse>") && chosen.contains("</webResponse>"));
+
+        let (chosen_clip, source_clip) =
+            select_preferred_gemini_response(Some(dom_full), "plain text");
+        assert_eq!(source_clip, "clipboard-copy");
+        assert!(chosen_clip.contains("<webResponse>"));
+
+        let (chosen_empty, source_empty) = select_preferred_gemini_response(Some(""), dom_full);
+        assert_eq!(source_empty, "dom-markdown");
+        assert!(chosen_empty.contains("<webResponse>"));
     }
 }

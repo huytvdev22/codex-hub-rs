@@ -465,9 +465,12 @@ async fn wait_for_composer(session: &CdpPageSession, timeout: Duration) -> Resul
             }
             if detect_gemini_unusual_traffic(&url, &title, &preview) {
                 tracing::warn!(url = %url, title = %title, "Gemini bị chặn tạm thời bởi unusual traffic");
-                return Err(HubError::Upstream(format!(
-                    "Google tạm chặn truy cập (unusual traffic/CAPTCHA) tại {url} (title: {title})"
-                )));
+                return Err(HubError::SafeguardBlocked {
+                    provider: ProviderId::Gemini,
+                    message: format!(
+                        "Google tạm chặn truy cập (unusual traffic/CAPTCHA) tại {url} (title: {title}). Hãy mở Show Browser trên Dashboard/Setup để kiểm tra."
+                    ),
+                });
             }
         }
         if Instant::now() >= deadline {
@@ -1029,6 +1032,115 @@ mod tests {
         .expect("neon should succeed");
         assert!(res_neon.model_selected);
         assert!(!res_neon.fast_path_hit);
+
+        host.shutdown().await;
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn live_mock_gemini_prefers_footer_copy_over_multiple_svg_code_blocks() {
+        let Some(_) = hub_browser_host::select_best_browser(&std::env::temp_dir()) else {
+            eprintln!("Bỏ qua mock test SVG copy: máy không có Chrome/Brave/Edge");
+            return;
+        };
+        let tmp =
+            std::env::temp_dir().join(format!("codex-hub-gem-svgcopy-{}", uuid::Uuid::new_v4()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let base_url = format!("http://127.0.0.1:{port}");
+        let app_html = r#"<!doctype html><html><body>
+  <model-response>
+    <message-content>
+      <div class="markdown-main-panel">
+        <code-block>
+          <div class="code-block-decoration"><button data-testid="gem-copy-button" aria-label="Copy code">Copy SVG 1</button></div>
+          <pre>```svg
+&lt;svg viewBox="0 0 32 32"&gt;&lt;circle cx="16" cy="16" r="14"/&gt;&lt;/svg&gt;
+```</pre>
+        </code-block>
+        <code-block>
+          <div class="code-block-decoration"><button data-testid="gem-copy-button" aria-label="Copy code">Copy SVG 2</button></div>
+          <pre>```svg
+&lt;svg viewBox="0 0 64 64"&gt;&lt;rect width="64" height="64"/&gt;&lt;/svg&gt;
+```</pre>
+        </code-block>
+        <div class="svg-preview"><svg width="48" height="48" viewBox="0 0 48 48"><circle cx="24" cy="24" r="20"/></svg></div>
+      </div>
+    </message-content>
+    <copy-button><button data-testid="response-copy-button" aria-label="Copy response">Copy all</button></copy-button>
+  </model-response>
+  <script>
+    const fullEnvelope = "````markdown\n<webResponse>\nĐã kiểm tra xong 2 biểu tượng SVG.\n</webResponse>\n````";
+    document.querySelectorAll('[data-testid="gem-copy-button"]').forEach((b) => {
+      b.addEventListener('click', () => {
+        navigator.clipboard.writeText("```svg\n<svg viewBox=\"0 0 32 32\"></svg>\n```");
+      });
+    });
+    document.querySelector('[data-testid="response-copy-button"]').addEventListener('click', () => {
+      setTimeout(() => {
+        navigator.clipboard.writeText(fullEnvelope);
+      }, 150);
+    });
+  </script>
+</body></html>"#;
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let app = app_html.to_string();
+                tokio::spawn(async move {
+                    let _ = read_full_http_request(&mut sock).await;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{app}",
+                        app.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        let host = ManagedChromeHost::new(ManagedChromeHostConfig::new(&tmp, HubConfig::default()));
+        host.profiles()
+            .create_profile(ProviderId::Gemini, "svgtest", Some("SvgTest"))
+            .expect("profile");
+        let surface = host
+            .acquire_surface(SurfaceAcquireRequest {
+                provider: ProviderId::Gemini,
+                profile_id: "svgtest".into(),
+                conversation_key: Some("s1".into()),
+                existing_conversation_id: None,
+                mode: BrowserWindowMode::HeadlessNew,
+            })
+            .await
+            .expect("surface");
+        let session = CdpPageSession::connect(&surface.cdp_ws_url, CdpSessionConfig::default())
+            .await
+            .expect("connect");
+        session
+            .enable_domains(true, true, false, false)
+            .await
+            .expect("domains");
+        session
+            .navigate(&format!("{base_url}/app"), Duration::from_secs(5))
+            .await
+            .expect("nav");
+        let _ = install_clipboard_salvage(&session, Some(&base_url), true, Duration::from_secs(2))
+            .await;
+
+        let copied = observer::try_copy_latest_response(&session)
+            .await
+            .expect("should salvage footer copy after 150ms delay");
+        assert!(
+            copied.contains("<webResponse>") && copied.contains("</webResponse>"),
+            "phải chọn footerCopyBtn thay vì mảnh SVG cụt, nhận được: {copied}"
+        );
+        assert!(!copied.trim_start().starts_with("```svg"));
 
         host.shutdown().await;
         srv.abort();

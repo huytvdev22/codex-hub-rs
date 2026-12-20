@@ -53,6 +53,8 @@ fn canonical_filter_category(raw: &str) -> String {
 }
 
 const MAX_RAW_RESPONSE_STORED_CHARS: usize = 32_768;
+const MAX_TRACE_PROMPT_PREVIEW_CHARS: usize = 2_000;
+const MAX_TRACE_RESPONSE_CHARS: usize = 16_384;
 const MAX_PERFORMANCE_SESSIONS: usize = 50;
 const MAX_SESSION_TRACES: usize = 200;
 
@@ -67,6 +69,22 @@ pub struct PerformanceMetricsBreakdown {
     pub total_turn_ms: u64,
 }
 
+/// Chi tiết một lần thử trong cùng một turn (failover hoặc protocol retry).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TurnTraceAttempt {
+    pub attempt: u8,
+    pub profile_id: String,
+    pub outcome: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<WebProtocolErrorCode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extraction_source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    pub elapsed_ms: u64,
+}
+
 /// Bản ghi truy vết cho từng lượt chạy (`turn-traces/<trace_id>.json`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -77,6 +95,22 @@ pub struct TurnTraceRecord {
     pub model_slug: String,
     pub breakdown: PerformanceMetricsBreakdown,
     pub extraction_source: Option<String>,
+    #[serde(default)]
+    pub timestamp_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_envelope: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_preview: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_web_response: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extracted_response: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attempts: Vec<TurnTraceAttempt>,
 }
 
 /// Bản ghi chẩn đoán parse (`response-parse.jsonl`).
@@ -100,6 +134,10 @@ pub struct ResponseParseLogRecord {
     pub raw_response: Option<String>,
     #[serde(default)]
     pub extracted_preview: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extracted_response: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_id: Option<String>,
     #[serde(default)]
     pub total_ms: Option<u64>,
     #[serde(default)]
@@ -292,10 +330,27 @@ impl TelemetryStore {
     }
 
     pub fn append_performance(&self, record: &TurnTraceRecord) -> Result<(), HubError> {
-        let line = serde_json::to_string(record)
+        // Giữ `performance.jsonl` siêu gọn (không nhúng prompt/raw response lớn).
+        let compact = TurnTraceRecord {
+            trace_id: record.trace_id.clone(),
+            provider: record.provider,
+            profile_id: record.profile_id.clone(),
+            model_slug: record.model_slug.clone(),
+            breakdown: record.breakdown.clone(),
+            extraction_source: record.extraction_source.clone(),
+            timestamp_ms: record.timestamp_ms,
+            conversation_id: record.conversation_id.clone(),
+            status: record.status.clone(),
+            has_envelope: record.has_envelope,
+            prompt_preview: None,
+            raw_web_response: None,
+            extracted_response: None,
+            attempts: Vec::new(),
+        };
+        let line = serde_json::to_string(&compact)
             .map_err(|e| HubError::Internal(format!("Serialize performance log lỗi: {e}")))?;
         append_private_jsonl(&self.performance_log_path(), &line)?;
-        let _ = self.record_trace_into_active_session(record);
+        let _ = self.record_trace_into_active_session(&compact);
         Ok(())
     }
 
@@ -309,6 +364,9 @@ impl TelemetryStore {
         if let Some(raw) = stored.raw_response.take() {
             stored.raw_response = Some(preview_text(&raw, MAX_RAW_RESPONSE_STORED_CHARS));
         }
+        if let Some(ext) = stored.extracted_response.take() {
+            stored.extracted_response = Some(preview_text(&ext, MAX_RAW_RESPONSE_STORED_CHARS));
+        }
         let line = serde_json::to_string(&stored)
             .map_err(|e| HubError::Internal(format!("Serialize response-parse log lỗi: {e}")))?;
         append_private_jsonl(&self.response_parse_log_path(), &line)?;
@@ -317,9 +375,22 @@ impl TelemetryStore {
     }
 
     pub fn write_turn_trace(&self, record: &TurnTraceRecord) -> Result<PathBuf, HubError> {
-        let file_name = sanitize_trace_filename(&record.trace_id);
+        let mut stored = record.clone();
+        if stored.timestamp_ms == 0 {
+            stored.timestamp_ms = unix_now_ms();
+        }
+        if let Some(p) = stored.prompt_preview.take() {
+            stored.prompt_preview = Some(preview_text(&p, MAX_TRACE_PROMPT_PREVIEW_CHARS));
+        }
+        if let Some(r) = stored.raw_web_response.take() {
+            stored.raw_web_response = Some(preview_text(&r, MAX_TRACE_RESPONSE_CHARS));
+        }
+        if let Some(e) = stored.extracted_response.take() {
+            stored.extracted_response = Some(preview_text(&e, MAX_TRACE_RESPONSE_CHARS));
+        }
+        let file_name = sanitize_trace_filename(&stored.trace_id);
         let path = self.turn_traces_dir().join(file_name);
-        let bytes = serde_json::to_vec_pretty(record)
+        let bytes = serde_json::to_vec_pretty(&stored)
             .map_err(|e| HubError::Internal(format!("Serialize turn trace lỗi: {e}")))?;
         atomic_write_private_file(&path, &bytes)?;
         Ok(path)
@@ -1028,6 +1099,22 @@ mod tests {
                 total_turn_ms: 500,
             },
             extraction_source: Some("dom-markdown".into()),
+            timestamp_ms: unix_now_ms(),
+            conversation_id: Some("conv-tr-1".into()),
+            status: Some("ok".into()),
+            has_envelope: Some(true),
+            prompt_preview: Some("Prompt mẫu".into()),
+            raw_web_response: Some("<webResponse>Xin chào</webResponse>".into()),
+            extracted_response: Some("Xin chào".into()),
+            attempts: vec![TurnTraceAttempt {
+                attempt: 1,
+                profile_id: "main".into(),
+                outcome: "ok".into(),
+                error_code: None,
+                extraction_source: Some("dom-markdown".into()),
+                message: None,
+                elapsed_ms: 500,
+            }],
         };
         store.append_performance(&trace).expect("append perf");
         store.write_turn_trace(&trace).expect("write trace");
@@ -1059,6 +1146,8 @@ mod tests {
                 trace_id: Some("tr_1".into()),
                 raw_response: Some("<webResponse>Xin chào</webResponse>".into()),
                 extracted_preview: Some("Xin chào".into()),
+                extracted_response: Some("Xin chào".into()),
+                conversation_id: Some("conv-tr-1".into()),
                 total_ms: Some(500),
                 extraction_source: Some("dom-markdown".into()),
                 has_envelope: Some(true),
@@ -1067,6 +1156,24 @@ mod tests {
         let detail = store.get_diagnostic_by_id("rp_demo_1").expect("detail");
         assert!(detail.trace_file_path.is_some());
         assert_eq!(detail.entry.extracted_preview.as_deref(), Some("Xin chào"));
+        assert_eq!(detail.entry.extracted_response.as_deref(), Some("Xin chào"));
+        assert_eq!(detail.entry.conversation_id.as_deref(), Some("conv-tr-1"));
+        assert_eq!(
+            detail.entry.extraction_source.as_deref(),
+            Some("dom-markdown")
+        );
+        assert_eq!(detail.entry.has_envelope, Some(true));
+        assert_eq!(detail.entry.total_ms, Some(500));
+        let trace_json: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(detail.trace_file_path.expect("path")).expect("read trace"),
+        )
+        .expect("parse trace");
+        assert_eq!(trace_json["promptPreview"], "Prompt mẫu");
+        assert_eq!(trace_json["attempts"].as_array().map(|a| a.len()), Some(1));
+        assert_eq!(
+            trace_json["rawWebResponse"],
+            "<webResponse>Xin chào</webResponse>"
+        );
         store.clear_diagnostics().expect("clear diag");
         assert!(store.list_diagnostics(None, None, 10).is_empty());
 
@@ -1105,6 +1212,8 @@ mod tests {
                     trace_id: None,
                     raw_response: None,
                     extracted_preview: None,
+                    extracted_response: None,
+                    conversation_id: None,
                     total_ms: ms,
                     extraction_source: Some("clipboard-copy".into()),
                     has_envelope: env,

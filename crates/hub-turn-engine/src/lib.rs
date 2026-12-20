@@ -20,6 +20,6 @@ pub use state_stores::{
 pub use telemetry::{
     sample_system_resources, DashboardRecentEvent, DashboardTodayStats, DiagnosticDetailRecord,
     DiagnosticsRetentionSettings, PerformanceMetricsBreakdown, PerformanceSessionRecord,
-    ResourceSample, ResponseParseLogRecord, TelemetryStore, TurnTraceRecord, UsageBucketStats,
-    UsageFooterSettings, UsageStatsSnapshot,
+    ResourceSample, ResponseParseLogRecord, TelemetryStore, TurnTraceAttempt, TurnTraceRecord,
+    UsageBucketStats, UsageFooterSettings, UsageStatsSnapshot,
 };
