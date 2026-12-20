@@ -861,4 +861,142 @@ mod tests {
         srv.abort();
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    #[tokio::test]
+    async fn live_mock_gemini_waits_for_delayed_mode_picker_helium_and_neon() {
+        let tmp = std::env::temp_dir().join(format!("codex-hub-gem-delay-{}", Uuid::new_v4()));
+        if select_best_browser(&tmp).is_none() {
+            return;
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let base_url = format!("http://127.0.0.1:{port}");
+
+        let app_html = r#"<!doctype html>
+<html lang="vi"><head><meta charset="utf-8"><title>Gemini Delay Mock</title></head>
+<body>
+  <div id="picker-host"></div>
+  <div id="menu-host"></div>
+  <script>
+    setTimeout(() => {
+      const host = document.getElementById('picker-host');
+      host.innerHTML = '<button id="mode-btn" data-test-id="bard-mode-menu-button" type="button" style="width:120px;height:36px;"><span data-test-id="logo-pill-label-container"><span class="picker-primary-text">Auto</span></span></button>';
+      const btn = host.querySelector('button');
+      btn.addEventListener('click', () => {
+        const mh = document.getElementById('menu-host');
+        mh.innerHTML = '<div role="menu" data-open="" aria-labelledby="mode-btn"><button role="menuitemradio" data-mode-id="auto">Auto</button><button role="menuitemradio" data-mode-id="helium">Helium</button><button role="menuitemradio" data-mode-id="neon">Neon</button></div>';
+        mh.querySelectorAll('[role="menuitemradio"]').forEach((item) => {
+          item.addEventListener('click', () => {
+            btn.querySelector('.picker-primary-text').textContent = item.textContent;
+            mh.innerHTML = '';
+          });
+        });
+      });
+    }, 450);
+  </script>
+</body></html>"#;
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let app = app_html.to_string();
+                tokio::spawn(async move {
+                    let _ = read_full_http_request(&mut sock).await;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{app}",
+                        app.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        let host = ManagedChromeHost::new(ManagedChromeHostConfig::new(&tmp, HubConfig::default()));
+        host.profiles()
+            .create_profile(ProviderId::Gemini, "delay", Some("Delay"))
+            .expect("profile");
+        let surface = host
+            .acquire_surface(SurfaceAcquireRequest {
+                provider: ProviderId::Gemini,
+                profile_id: "delay".into(),
+                conversation_key: Some("d1".into()),
+                existing_conversation_id: None,
+                mode: BrowserWindowMode::HeadlessNew,
+            })
+            .await
+            .expect("surface");
+
+        let session = CdpPageSession::connect(&surface.cdp_ws_url, CdpSessionConfig::default())
+            .await
+            .expect("connect");
+        session
+            .enable_domains(true, true, false, false)
+            .await
+            .expect("domains");
+        let driver = HumanInteractionDriver::new(HumanInteractionProfileName::Instant);
+
+        // Kiểm tra gemini/helium khi nút Mode Picker hydrate trễ 450ms.
+        session
+            .navigate(&format!("{base_url}/app"), Duration::from_secs(5))
+            .await
+            .expect("nav helium");
+        let res_helium = GeminiCapabilityPicker::ensure_capability(
+            &session,
+            &driver,
+            &GeminiCapabilityTarget {
+                model_slug: "gemini/helium".into(),
+                reasoning_effort: None,
+            },
+            "delay",
+        )
+        .await
+        .expect("helium should succeed");
+        assert!(res_helium.model_selected);
+        assert!(!res_helium.fast_path_hit);
+
+        // Kiểm tra gemini/neon trên tab mới riêng hydrate trễ 450ms.
+        let surface_neon = host
+            .acquire_surface(SurfaceAcquireRequest {
+                provider: ProviderId::Gemini,
+                profile_id: "delay".into(),
+                conversation_key: Some("d2".into()),
+                existing_conversation_id: None,
+                mode: BrowserWindowMode::HeadlessNew,
+            })
+            .await
+            .expect("surface neon");
+        let session_neon =
+            CdpPageSession::connect(&surface_neon.cdp_ws_url, CdpSessionConfig::default())
+                .await
+                .expect("connect neon");
+        session_neon
+            .enable_domains(true, true, false, false)
+            .await
+            .expect("domains neon");
+        session_neon
+            .navigate(&format!("{base_url}/app?t=2"), Duration::from_secs(5))
+            .await
+            .expect("nav neon");
+        let res_neon = GeminiCapabilityPicker::ensure_capability(
+            &session_neon,
+            &driver,
+            &GeminiCapabilityTarget {
+                model_slug: "gemini/neon".into(),
+                reasoning_effort: None,
+            },
+            "delay",
+        )
+        .await
+        .expect("neon should succeed");
+        assert!(res_neon.model_selected);
+        assert!(!res_neon.fast_path_hit);
+
+        host.shutdown().await;
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

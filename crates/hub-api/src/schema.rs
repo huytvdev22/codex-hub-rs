@@ -312,6 +312,8 @@ pub struct HubSettingsDto {
     pub connector_name: String,
     #[serde(default)]
     pub disable_codex_auto_compact: bool,
+    #[serde(default = "default_max_concurrent_turns_dto")]
+    pub max_concurrent_turns_per_profile: usize,
 }
 
 fn default_true_dto() -> bool {
@@ -320,6 +322,10 @@ fn default_true_dto() -> bool {
 
 fn default_connector_dto() -> String {
     "Codex Hub".to_string()
+}
+
+fn default_max_concurrent_turns_dto() -> usize {
+    1
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]

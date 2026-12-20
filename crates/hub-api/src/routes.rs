@@ -533,9 +533,18 @@ pub async fn list_models(State(state): State<ApiAppState>) -> Response {
     responses((status = 426, description = "WebSocket transport chưa được bật"))
 )]
 pub async fn responses_unsupported_get() -> Response {
+    let body = OpenAiErrorEnvelope {
+        error: OpenAiErrorBody {
+            message: "Responses WebSocket transport is not enabled on this local route; use HTTP SSE POST.".to_string(),
+            error_type: "invalid_request_error".to_string(),
+            code: "websocket_not_supported".to_string(),
+            retryable: false,
+        },
+    };
     (
         StatusCode::UPGRADE_REQUIRED,
-        "Responses WebSocket transport is not enabled on this local route",
+        [(axum::http::header::CONNECTION, "close")],
+        Json(body),
     )
         .into_response()
 }
@@ -974,10 +983,11 @@ async fn execute_responses_flow(
     let (sse_tx, sse_rx) = mpsc::channel::<Result<Event, Infallible>>(64);
     let (status_tx, mut status_rx) = mpsc::channel::<TurnStatusEvent>(32);
 
+    let turn_id_for_cancel = req.turn_id.clone();
     tokio::spawn(async move {
         let _stream_http_guard = state.http_turns.enter();
         let mut seq = 0u64;
-        let _ = sse_tx
+        if sse_tx
             .send(Ok(make_sse_event(
                 "response.created",
                 &mut seq,
@@ -993,7 +1003,11 @@ async fn execute_responses_flow(
                     }
                 }),
             )))
-            .await;
+            .await
+            .is_err()
+        {
+            return;
+        }
 
         let engine_fut = state.engine.execute_turn(req, Some(status_tx));
         tokio::pin!(engine_fut);
@@ -1001,9 +1015,20 @@ async fn execute_responses_flow(
         let result = loop {
             tokio::select! {
                 res = &mut engine_fut => break res,
+                _ = sse_tx.closed() => {
+                    tracing::info!(turn_id = %turn_id_for_cancel, "SSE client đã ngắt kết nối — tự động hủy turn.");
+                    let _ = state.engine.cancel_turn(&turn_id_for_cancel);
+                    let _ = tokio::time::timeout(Duration::from_secs(3), &mut engine_fut).await;
+                    return;
+                }
                 maybe_ev = status_rx.recv() => {
                     if let Some(TurnStatusEvent::Heartbeat { .. }) = maybe_ev {
-                        let _ = sse_tx.send(Ok(make_heartbeat_event())).await;
+                        if sse_tx.send(Ok(make_heartbeat_event())).await.is_err() {
+                            tracing::info!(turn_id = %turn_id_for_cancel, "Gửi SSE heartbeat thất bại — tự động hủy turn.");
+                            let _ = state.engine.cancel_turn(&turn_id_for_cancel);
+                            let _ = tokio::time::timeout(Duration::from_secs(3), &mut engine_fut).await;
+                            return;
+                        }
                     }
                 }
             }

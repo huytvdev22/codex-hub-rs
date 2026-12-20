@@ -108,6 +108,8 @@ pub struct TurnEngineConfig {
     pub max_protocol_retries: u8,
     pub is_windows_shell: bool,
     pub local_thread_title_synthesis: bool,
+    /// Số turn đồng thời tối đa trên cùng một `(provider, profile_id)` (mặc định `1`).
+    pub max_concurrent_turns_per_profile: usize,
 }
 
 impl Default for TurnEngineConfig {
@@ -119,6 +121,7 @@ impl Default for TurnEngineConfig {
             max_protocol_retries: 1,
             is_windows_shell: cfg!(windows),
             local_thread_title_synthesis: true,
+            max_concurrent_turns_per_profile: 1,
         }
     }
 }
@@ -132,6 +135,42 @@ impl Drop for ActiveTurnGuard {
     fn drop(&mut self) {
         if let Ok(mut map) = self.turns.lock() {
             map.remove(&self.turn_id);
+        }
+    }
+}
+
+/// RAII guard bảo đảm nhả surface nếu future `execute_turn` bị drop bất ngờ (client HTTP ngắt kết nối).
+struct SurfaceReleaseGuard {
+    host: Arc<dyn BrowserSurfaceHost>,
+    surface_id: String,
+    armed: bool,
+}
+
+impl SurfaceReleaseGuard {
+    fn new(host: Arc<dyn BrowserSurfaceHost>, surface_id: String) -> Self {
+        Self {
+            host,
+            surface_id,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for SurfaceReleaseGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let host = Arc::clone(&self.host);
+        let surface_id = std::mem::take(&mut self.surface_id);
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let _ = host.release_surface(&surface_id, false).await;
+            });
         }
     }
 }
@@ -151,6 +190,7 @@ pub struct WebTurnEngine {
     config: TurnEngineConfig,
     draining: AtomicBool,
     active_turns: Arc<Mutex<HashMap<String, watch::Sender<bool>>>>,
+    profile_semaphores: Mutex<HashMap<(ProviderId, String), Arc<tokio::sync::Semaphore>>>,
     text_providers: Mutex<HashMap<ProviderId, Arc<dyn WebTextTurnProvider>>>,
     model_providers: Mutex<HashMap<ProviderId, Arc<dyn ModelDiscoveryProvider>>>,
     limit_providers: Mutex<HashMap<ProviderId, Arc<dyn UsageLimitProvider>>>,
@@ -187,6 +227,7 @@ impl WebTurnEngine {
             config,
             draining: AtomicBool::new(false),
             active_turns: Arc::new(Mutex::new(HashMap::new())),
+            profile_semaphores: Mutex::new(HashMap::new()),
             text_providers: Mutex::new(HashMap::new()),
             model_providers: Mutex::new(HashMap::new()),
             limit_providers: Mutex::new(HashMap::new()),
@@ -729,6 +770,33 @@ impl WebTurnEngine {
         let max_hops = self.config.max_failover_hops.max(1);
 
         for _hop in 0..max_hops {
+            let sem = self.profile_semaphore(provider, &profile_id);
+            let heartbeat_ms_wait = self.config.heartbeat_interval_ms.max(200);
+            let mut wait_hb = tokio::time::interval(Duration::from_millis(heartbeat_ms_wait));
+            wait_hb.tick().await;
+            let _profile_permit = loop {
+                tokio::select! {
+                    permit_res = sem.clone().acquire_owned() => {
+                        match permit_res {
+                            Ok(permit) => break permit,
+                            Err(_) => return Err(HubError::Internal("Semaphore profile đã bị đóng".into())),
+                        }
+                    }
+                    _ = wait_hb.tick() => {
+                        if let Some(tx) = &status_tx {
+                            let _ = tx.send(TurnStatusEvent::Heartbeat {
+                                elapsed_ms: turn_start.elapsed().as_millis() as u64,
+                            }).await;
+                        }
+                    }
+                    changed = cancel_rx.changed() => {
+                        if changed.is_ok() && *cancel_rx.borrow() {
+                            return Err(HubError::Upstream("Lượt chạy đã bị hủy khi đang xếp hàng profile".into()));
+                        }
+                    }
+                }
+            };
+
             let _inflight = self
                 .failover
                 .acquire_in_flight(provider, &profile_id, &model_slug);
@@ -762,6 +830,8 @@ impl WebTurnEngine {
                 Ok(s) => s,
                 Err(err) => return Err(err),
             };
+            let mut surface_guard =
+                SurfaceReleaseGuard::new(Arc::clone(&self.host), surface.surface_id.clone());
 
             let include_refresh = prev_conv.as_ref().is_some_and(|c| {
                 should_inject_bridge_refresh(
@@ -833,6 +903,7 @@ impl WebTurnEngine {
                         }
                         changed = cancel_rx.changed() => {
                             if changed.is_ok() && *cancel_rx.borrow() {
+                                surface_guard.disarm();
                                 let _ = self.host.release_surface(&surface.surface_id, false).await;
                                 return Err(HubError::Upstream("Lượt chạy đã bị hủy theo yêu cầu".into()));
                             }
@@ -843,6 +914,7 @@ impl WebTurnEngine {
                 let output = match turn_res {
                     Ok(out) => out,
                     Err(err @ HubError::QuotaExhausted { .. }) => {
+                        surface_guard.disarm();
                         let _ = self.host.release_surface(&surface.surface_id, false).await;
                         excluded_profiles.insert(profile_id.clone());
                         let decision = self.failover.handle_quota_failure(QuotaFailureContext {
@@ -870,6 +942,7 @@ impl WebTurnEngine {
                         return Err(err);
                     }
                     Err(err @ HubError::AuthRequired { .. }) => {
+                        surface_guard.disarm();
                         let _ = self.host.release_surface(&surface.surface_id, false).await;
                         excluded_profiles.insert(profile_id.clone());
                         let decision = self.failover.handle_auth_failure(
@@ -896,6 +969,7 @@ impl WebTurnEngine {
                         return Err(err);
                     }
                     Err(err) => {
+                        surface_guard.disarm();
                         let _ = self.host.release_surface(&surface.surface_id, false).await;
                         return Err(err);
                     }
@@ -962,6 +1036,7 @@ impl WebTurnEngine {
                             let _ = self.thread_profiles.bind(k, provider, &profile_id);
                             let _ = self.thread_providers.bind(k, provider);
                         }
+                        surface_guard.disarm();
                         let _ = self
                             .host
                             .release_surface(&surface.surface_id, req.retain_surface)
@@ -1022,6 +1097,7 @@ impl WebTurnEngine {
                             let _ = self.thread_profiles.bind(k, provider, &profile_id);
                             let _ = self.thread_providers.bind(k, provider);
                         }
+                        surface_guard.disarm();
                         let _ = self
                             .host
                             .release_surface(&surface.surface_id, req.retain_surface)
@@ -1080,6 +1156,7 @@ impl WebTurnEngine {
                             continue;
                         }
 
+                        surface_guard.disarm();
                         let _ = self
                             .host
                             .release_surface(&surface.surface_id, req.retain_surface)
@@ -1099,6 +1176,22 @@ impl WebTurnEngine {
         Err(HubError::Upstream(
             "Không hoàn tất được lượt chạy sau khi đã thử hết profile dự phòng".to_string(),
         ))
+    }
+
+    fn profile_semaphore(
+        &self,
+        provider: ProviderId,
+        profile_id: &str,
+    ) -> Arc<tokio::sync::Semaphore> {
+        let cap = self.config.max_concurrent_turns_per_profile.clamp(1, 4);
+        let key = (provider, profile_id.trim().to_ascii_lowercase());
+        if let Ok(mut map) = self.profile_semaphores.lock() {
+            return map
+                .entry(key)
+                .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(cap)))
+                .clone();
+        }
+        Arc::new(tokio::sync::Semaphore::new(cap))
     }
 
     fn pick_profile(
@@ -1531,6 +1624,149 @@ mod tests {
         assert_eq!(forced.summary, "scan #2");
         assert_eq!(calls.load(Ordering::SeqCst), 2);
 
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn serializes_concurrent_turns_on_same_profile_but_allows_parallel_across_profiles() {
+        struct SlowAdapter {
+            active: Arc<AtomicUsize>,
+            max_seen: Arc<AtomicUsize>,
+            delay_ms: u64,
+        }
+        #[async_trait]
+        impl WebTextTurnProvider for SlowAdapter {
+            fn provider_id(&self) -> ProviderId {
+                ProviderId::Gemini
+            }
+            fn origin_url(&self) -> &'static str {
+                "https://gemini.google.com"
+            }
+            async fn run_text_turn(
+                &self,
+                _s: &AcquiredSurfaceDescriptor,
+                _i: WebTextTurnInput,
+            ) -> Result<WebTextTurnOutput, HubError> {
+                let cur = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+                let _ = self.max_seen.fetch_max(cur, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(self.delay_ms)).await;
+                self.active.fetch_sub(1, Ordering::SeqCst);
+                Ok(WebTextTurnOutput {
+                    raw_response: "<webResponse>OK</webResponse>".into(),
+                    conversation_id: None,
+                    extraction_source: "mock".into(),
+                    elapsed_ms: self.delay_ms,
+                    timing: Default::default(),
+                })
+            }
+        }
+
+        let tmp = std::env::temp_dir().join(format!("codex-hub-eng-queue-{}", Uuid::new_v4()));
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_seen = Arc::new(AtomicUsize::new(0));
+        let engine = Arc::new(build_engine(
+            &tmp,
+            Arc::new(SlowAdapter {
+                active: active.clone(),
+                max_seen: max_seen.clone(),
+                delay_ms: 150,
+            }),
+        ));
+
+        let mk_req = |tid: &str, profile: &str| TurnExecutionRequest {
+            turn_id: tid.into(),
+            normalized: hub_protocol::CodexPayloadNormalizer::normalize(&json!({
+                "model": "gemini/auto",
+                "input": "ping"
+            }))
+            .expect("norm"),
+            explicit_profile_id: Some(profile.into()),
+            reasoning_effort: None,
+            retain_surface: false,
+            raw_passthrough: false,
+        };
+
+        // Cùng profile p1 -> xếp hàng tuần tự (max_seen == 1).
+        let (e1, e2) = (Arc::clone(&engine), Arc::clone(&engine));
+        let (r1, r2) = tokio::join!(
+            e1.execute_turn(mk_req("t1", "p1"), None),
+            e2.execute_turn(mk_req("t2", "p1"), None),
+        );
+        assert!(r1.is_ok() && r2.is_ok());
+        assert_eq!(max_seen.load(Ordering::SeqCst), 1);
+
+        // Khác profile (p1 & p2) -> chạy song song (max_seen == 2).
+        max_seen.store(0, Ordering::SeqCst);
+        let (e1, e2) = (Arc::clone(&engine), Arc::clone(&engine));
+        let (r1, r2) = tokio::join!(
+            e1.execute_turn(mk_req("t3", "p1"), None),
+            e2.execute_turn(mk_req("t4", "p2"), None),
+        );
+        assert!(r1.is_ok() && r2.is_ok());
+        assert_eq!(max_seen.load(Ordering::SeqCst), 2);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn cancels_queued_turn_while_waiting_for_profile_slot() {
+        struct HoldAdapter;
+        #[async_trait]
+        impl WebTextTurnProvider for HoldAdapter {
+            fn provider_id(&self) -> ProviderId {
+                ProviderId::Gemini
+            }
+            fn origin_url(&self) -> &'static str {
+                "https://gemini.google.com"
+            }
+            async fn run_text_turn(
+                &self,
+                _s: &AcquiredSurfaceDescriptor,
+                _i: WebTextTurnInput,
+            ) -> Result<WebTextTurnOutput, HubError> {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                Ok(WebTextTurnOutput {
+                    raw_response: "<webResponse>late</webResponse>".into(),
+                    conversation_id: None,
+                    extraction_source: "mock".into(),
+                    elapsed_ms: 0,
+                    timing: Default::default(),
+                })
+            }
+        }
+
+        let tmp = std::env::temp_dir().join(format!("codex-hub-eng-qcancel-{}", Uuid::new_v4()));
+        let engine = Arc::new(build_engine(&tmp, Arc::new(HoldAdapter)));
+        let mk_req = |tid: &str| TurnExecutionRequest {
+            turn_id: tid.into(),
+            normalized: hub_protocol::CodexPayloadNormalizer::normalize(&json!({
+                "model": "gemini/auto",
+                "input": "wait"
+            }))
+            .expect("norm"),
+            explicit_profile_id: Some("p1".into()),
+            reasoning_effort: None,
+            retain_surface: false,
+            raw_passthrough: false,
+        };
+
+        let e1 = Arc::clone(&engine);
+        let t1 = tokio::spawn(async move { e1.execute_turn(mk_req("hold-1"), None).await });
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        let e2 = Arc::clone(&engine);
+        let t2 = tokio::spawn(async move { e2.execute_turn(mk_req("queued-2"), None).await });
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        assert!(engine.cancel_turn("queued-2"));
+        let res2 = tokio::time::timeout(Duration::from_millis(500), t2)
+            .await
+            .expect("queued turn phải hủy nhanh")
+            .expect("join ok");
+        assert!(res2.is_err());
+
+        let _ = engine.cancel_turn("hold-1");
+        let _ = tokio::time::timeout(Duration::from_millis(500), t1).await;
         let _ = fs::remove_dir_all(&tmp);
     }
 }

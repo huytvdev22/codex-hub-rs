@@ -465,6 +465,7 @@ fn build_gemini_runtime(
     hub_config: HubConfig,
     headed: bool,
 ) -> (Arc<ManagedChromeHost>, Arc<WebTurnEngine>) {
+    let max_per_profile = hub_config.max_concurrent_turns_per_profile.clamp(1, 4);
     let host = Arc::new(ManagedChromeHost::new(ManagedChromeHostConfig::new(
         hub_home, hub_config,
     )));
@@ -483,6 +484,7 @@ fn build_gemini_runtime(
             } else {
                 BrowserWindowMode::HeadlessNew
             },
+            max_concurrent_turns_per_profile: max_per_profile,
             ..TurnEngineConfig::default()
         },
     ));

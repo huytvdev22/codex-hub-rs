@@ -99,6 +99,7 @@ pub fn run() {
         TelemetryStore::new(&hub_home),
         TurnEngineConfig {
             window_mode: BrowserWindowMode::HeadlessNew,
+            max_concurrent_turns_per_profile: config.max_concurrent_turns_per_profile.clamp(1, 4),
             ..TurnEngineConfig::default()
         },
     ));

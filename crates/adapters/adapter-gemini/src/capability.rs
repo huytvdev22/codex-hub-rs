@@ -163,10 +163,17 @@ impl GeminiCapabilityPicker {
         target: &GeminiCapabilityTarget,
         profile_id: &str,
     ) -> Result<GeminiCapabilityResult, HubError> {
-        let snap = read_trigger_snapshot(session).await?;
         let is_auto_target = target.model_slug.is_empty()
             || target.model_slug.eq_ignore_ascii_case("auto")
             || target.model_slug.eq_ignore_ascii_case("gemini/auto");
+
+        let wait_timeout = if is_auto_target {
+            MODE_PICKER_AUTO_WAIT_TIMEOUT
+        } else {
+            MODE_PICKER_WAIT_TIMEOUT
+        };
+        let snap =
+            wait_for_trigger_snapshot(session, wait_timeout, MODE_PICKER_POLL_INTERVAL).await?;
 
         if !snap.visible {
             // Nếu không thấy nút picker nhưng target là auto mặc định thì cho qua.
@@ -244,10 +251,17 @@ impl GeminiCapabilityPicker {
             })
             .await?;
 
-        // Tìm radio item khớp model mục tiêu.
+        // Tìm radio item khớp model mục tiêu (chờ render menu ngắn nếu radio items hydrate chậm).
         let mut model_selected = model_already_matches;
         if !model_selected {
-            let match_info = find_model_item_state(session, &clean_slug, is_auto_target).await?;
+            let match_info = wait_for_model_item_state(
+                session,
+                &clean_slug,
+                is_auto_target,
+                MODE_MENU_ITEM_WAIT_TIMEOUT,
+                MODE_MENU_ITEM_POLL_INTERVAL,
+            )
+            .await?;
             if match_info.is_quota_locked {
                 close_menu_escape(session).await;
                 return Err(HubError::QuotaExhausted {
@@ -295,6 +309,18 @@ impl GeminiCapabilityPicker {
                 )
                 .await?;
                 model_selected = true;
+            } else if !is_auto_target {
+                let labels = read_menu_item_labels(session).await;
+                close_menu_escape(session).await;
+                return Err(HubError::Upstream(format!(
+                    "Không tìm thấy mục model '{}' trong Mode Picker Gemini (các mục hiện có: {})",
+                    target.model_slug,
+                    if labels.is_empty() {
+                        "trống".to_string()
+                    } else {
+                        labels.join(", ")
+                    }
+                )));
             }
         }
 
@@ -318,6 +344,68 @@ impl GeminiCapabilityPicker {
 struct MatchedModelItem {
     is_quota_locked: bool,
     element_expr: Option<String>,
+}
+
+/// Thời gian tối đa chờ nút `bard-mode-menu-button` hydrate trên tab mới (chọn model cụ thể).
+const MODE_PICKER_WAIT_TIMEOUT: Duration = Duration::from_secs(7);
+/// Thời gian chờ ngắn khi target là `auto` mặc định (vẫn giữ fast-path 0-click).
+const MODE_PICKER_AUTO_WAIT_TIMEOUT: Duration = Duration::from_millis(1_500);
+const MODE_PICKER_POLL_INTERVAL: Duration = Duration::from_millis(150);
+const MODE_MENU_ITEM_WAIT_TIMEOUT: Duration = Duration::from_millis(1_500);
+const MODE_MENU_ITEM_POLL_INTERVAL: Duration = Duration::from_millis(120);
+
+async fn wait_for_trigger_snapshot(
+    session: &CdpPageSession,
+    timeout: Duration,
+    interval: Duration,
+) -> Result<TriggerSnapshot, HubError> {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        let snap = read_trigger_snapshot(session).await?;
+        if snap.visible && !snap.disabled {
+            return Ok(snap);
+        }
+        if std::time::Instant::now() >= deadline {
+            return Ok(snap);
+        }
+        tokio::time::sleep(interval).await;
+    }
+}
+
+async fn wait_for_model_item_state(
+    session: &CdpPageSession,
+    clean_slug: &str,
+    is_auto: bool,
+    timeout: Duration,
+    interval: Duration,
+) -> Result<MatchedModelItem, HubError> {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        let info = find_model_item_state(session, clean_slug, is_auto).await?;
+        if info.is_quota_locked || info.element_expr.is_some() {
+            return Ok(info);
+        }
+        if std::time::Instant::now() >= deadline {
+            return Ok(info);
+        }
+        tokio::time::sleep(interval).await;
+    }
+}
+
+async fn read_menu_item_labels(session: &CdpPageSession) -> Vec<String> {
+    let menu_json = serde_json::to_string(GEMINI_MODE_MENU).unwrap_or_default();
+    let radio_json = serde_json::to_string(GEMINI_MODE_RADIO_ITEM).unwrap_or_default();
+    let js = format!(
+        r#"(() => {{
+  const menu = document.querySelector({menu_json});
+  if (!menu) return [];
+  return Array.from(menu.querySelectorAll({radio_json}))
+    .filter((el) => !el.closest('.submenu-container, [data-nested]'))
+    .map((el) => (el.innerText || el.textContent || '').trim().replace(/\s+/g, ' ').slice(0, 60))
+    .filter(Boolean);
+}})()"#
+    );
+    session.eval_read_state(&js).await.unwrap_or_default()
 }
 
 async fn find_model_item_state(

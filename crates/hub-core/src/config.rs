@@ -100,6 +100,10 @@ fn default_updater_repo() -> String {
     "huytvdev22/codex-hub-rs".to_string()
 }
 
+fn default_max_concurrent_turns_per_profile() -> usize {
+    1
+}
+
 /// Cấu hình trung tâm được lưu tại `~/.codex-hub/config.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -144,6 +148,9 @@ pub struct HubConfig {
     pub updater_ignored_version: Option<String>,
     #[serde(default = "default_updater_repo")]
     pub updater_repo: String,
+    /// Số turn tối đa chạy đồng thời trên cùng 1 profile (mặc định `1` để tránh `google.com/sorry`).
+    #[serde(default = "default_max_concurrent_turns_per_profile")]
+    pub max_concurrent_turns_per_profile: usize,
 }
 
 impl Default for HubConfig {
@@ -173,6 +180,7 @@ impl Default for HubConfig {
             updater_auto_check: true,
             updater_ignored_version: None,
             updater_repo: default_updater_repo(),
+            max_concurrent_turns_per_profile: default_max_concurrent_turns_per_profile(),
         }
     }
 }

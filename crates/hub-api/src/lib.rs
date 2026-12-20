@@ -1391,4 +1391,112 @@ mod tests {
 
         let _ = fs::remove_dir_all(&tmp);
     }
+
+    #[tokio::test]
+    async fn cancels_backend_turn_immediately_when_sse_client_disconnects() {
+        struct HangingAdapter;
+        #[async_trait::async_trait]
+        impl WebTextTurnProvider for HangingAdapter {
+            fn provider_id(&self) -> ProviderId {
+                ProviderId::Gemini
+            }
+            fn origin_url(&self) -> &'static str {
+                "https://gemini.google.com"
+            }
+            async fn run_text_turn(
+                &self,
+                _s: &AcquiredSurfaceDescriptor,
+                _i: WebTextTurnInput,
+            ) -> Result<WebTextTurnOutput, HubError> {
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                Ok(WebTextTurnOutput {
+                    raw_response: "<webResponse>never</webResponse>".into(),
+                    conversation_id: None,
+                    extraction_source: "mock".into(),
+                    elapsed_ms: 0,
+                    timing: Default::default(),
+                })
+            }
+        }
+
+        let tmp = std::env::temp_dir().join(format!("codex-hub-api-sse-cancel-{}", Uuid::new_v4()));
+        let profiles = ProfileStore::new(&tmp);
+        profiles
+            .create_profile(ProviderId::Gemini, "main", None)
+            .expect("profile");
+        let limits = LimitStore::new(&tmp);
+        let failover =
+            ProfileFailoverCoordinator::new(profiles, limits.clone(), FailoverSettings::default());
+        let engine = Arc::new(WebTurnEngine::new(
+            Arc::new(FakeHost),
+            failover,
+            limits,
+            ModelCatalogStore::new(&tmp),
+            TelemetryStore::new(&tmp),
+            TurnEngineConfig {
+                heartbeat_interval_ms: 200,
+                ..TurnEngineConfig::default()
+            },
+        ));
+        engine.register_text_provider(Arc::new(HangingAdapter));
+        let assistant = Arc::new(AssistantService::new(&tmp, engine.clone()));
+        let telegram = Arc::new(TelegramBridge::new(&tmp, assistant.clone()));
+        let state = ApiAppState {
+            hub_home: tmp.clone(),
+            engine: engine.clone(),
+            assistant,
+            telegram,
+            chrome_host: None,
+            shutdown_tx: None,
+            control_token: String::new(),
+            http_turns: Arc::new(HttpTurnCounter::default()),
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let app = build_router(state.clone());
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = reqwest::Client::new();
+        let mut resp = client
+            .post(format!("http://{addr}/v1/responses"))
+            .json(&json!({
+                "model": "gemini/auto",
+                "stream": true,
+                "input": "hang please"
+            }))
+            .send()
+            .await
+            .expect("send");
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+
+        // Đọc đúng chunk đầu (response.created) rồi drop response để ngắt TCP/SSE ngay lập tức.
+        let chunk = resp.chunk().await.expect("chunk");
+        assert!(chunk.is_some());
+        drop(resp);
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            let h: Value = client
+                .get(format!("http://{addr}/healthz"))
+                .send()
+                .await
+                .expect("healthz")
+                .json()
+                .await
+                .expect("json");
+            if h["activeTurns"] == 0 && h["httpActiveTurns"] == 0 {
+                break;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                panic!("Turn không tự hủy sau khi SSE client ngắt kết nối: {h}");
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+
+        srv.abort();
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }

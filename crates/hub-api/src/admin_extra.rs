@@ -470,6 +470,7 @@ pub async fn admin_update_settings(
         cfg.connector_name = req.connector_name.trim().to_string();
     }
     cfg.disable_codex_auto_compact = req.disable_codex_auto_compact;
+    cfg.max_concurrent_turns_per_profile = req.max_concurrent_turns_per_profile.clamp(1, 4);
     cfg.low_resource.enabled = req.low_resource.enabled;
     cfg.low_resource.max_total_tabs = req.low_resource.max_total_tabs.clamp(1, 16);
     cfg.low_resource.max_idle_tabs = req
@@ -549,6 +550,7 @@ fn to_settings_dto(cfg: &HubConfig) -> HubSettingsDto {
         use_saved_chats: cfg.use_saved_chats,
         connector_name: cfg.connector_name.clone(),
         disable_codex_auto_compact: cfg.disable_codex_auto_compact,
+        max_concurrent_turns_per_profile: cfg.max_concurrent_turns_per_profile.clamp(1, 4),
     }
 }
 
