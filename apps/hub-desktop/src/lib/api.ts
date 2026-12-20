@@ -87,24 +87,37 @@ export interface DetectedBrowser {
 }
 
 let cachedBaseUrl: string | null = null;
+let cachedControlToken: string | null = null;
 
-export async function getApiBaseUrl(): Promise<string> {
-  if (cachedBaseUrl) return cachedBaseUrl;
+async function ensureGatewayInfo(): Promise<{ baseUrl: string; controlToken: string | null }> {
+  if (cachedBaseUrl) {
+    return { baseUrl: cachedBaseUrl, controlToken: cachedControlToken };
+  }
   try {
-    const info = await invoke<{ baseUrl: string }>("get_gateway_info");
+    const info = await invoke<{ baseUrl: string; controlToken?: string }>("get_gateway_info");
     if (info?.baseUrl) {
       cachedBaseUrl = info.baseUrl.replace(/\/+$/, "");
-      return cachedBaseUrl;
+      cachedControlToken = info.controlToken ?? null;
+      return { baseUrl: cachedBaseUrl, controlToken: cachedControlToken };
     }
   } catch {
     // Fallback khi mở UI ở trình duyệt dev mode ngoài Tauri.
   }
   cachedBaseUrl = "http://127.0.0.1:17841";
-  return cachedBaseUrl;
+  return { baseUrl: cachedBaseUrl, controlToken: cachedControlToken };
+}
+
+export async function getApiBaseUrl(): Promise<string> {
+  const { baseUrl } = await ensureGatewayInfo();
+  return baseUrl;
 }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const base = await getApiBaseUrl();
+  const { baseUrl: base, controlToken } = await ensureGatewayInfo();
+  const authHeaders: Record<string, string> =
+    path.startsWith("/admin/") && controlToken
+      ? { authorization: `Bearer ${controlToken}` }
+      : {};
   let res: Response | null = null;
   let lastErr: unknown = null;
   for (let attempt = 0; attempt < 3; attempt += 1) {
@@ -113,6 +126,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
         ...init,
         headers: {
           "content-type": "application/json",
+          ...authHeaders,
           ...(init?.headers ?? {}),
         },
       });
@@ -289,4 +303,32 @@ export const hubApi = {
     request<{ ok: boolean; message: string }>("/admin/telegram/start", { method: "POST" }),
   stopTelegram: () =>
     request<{ ok: boolean; message: string }>("/admin/telegram/stop", { method: "POST" }),
+  getCodexStatus: () =>
+    request<{
+      connected: boolean;
+      journalActive: boolean;
+      configPath: string;
+      configExists: boolean;
+      currentBaseUrl: string | null;
+      expectedBaseUrl: string;
+      modelProvider: string | null;
+      subagentProtocol: "compatibility-v1" | "native" | string;
+      interruptHookInstalled: boolean;
+      warning: string | null;
+    }>("/admin/codex/status"),
+  connectCodex: (replaceExistingRoute: boolean, subagentProtocol: string) =>
+    request<{ connected: boolean; configPath: string; expectedBaseUrl: string }>(
+      "/admin/codex/connect",
+      {
+        method: "POST",
+        body: JSON.stringify({ replaceExistingRoute, subagentProtocol }),
+      },
+    ),
+  disconnectCodex: () =>
+    request<{ ok: boolean; message: string }>("/admin/codex/disconnect", { method: "POST" }),
+  setCodexSubagents: (protocol: string) =>
+    request<{ connected: boolean; subagentProtocol: string }>("/admin/codex/subagents", {
+      method: "PUT",
+      body: JSON.stringify({ protocol }),
+    }),
 };

@@ -23,9 +23,13 @@ use hub_cdp::{
     HumanInteractionDriver, HumanInteractionProfileName, InMemoryFile, InsertTextOptions,
     VerifiedClickOutcome, VerifiedClickPolicy, VerifiedClickState,
 };
+use hub_codex_integration::{
+    connect_codex_route, disconnect_codex_route, inspect_codex_integration, set_subagent_protocol,
+    uninstall_codex_integration, ConnectCodexOptions, SubagentProtocol,
+};
 use hub_core::{
-    ensure_private_dir, resolve_hub_home, BrowserSurfaceHost, BrowserWindowMode, HubConfig,
-    ProviderId, SurfaceAcquireRequest,
+    ensure_private_dir, load_or_create_control_token, resolve_hub_home, BrowserSurfaceHost,
+    BrowserWindowMode, HubConfig, ProviderId, SurfaceAcquireRequest, CONTROL_TOKEN_FILE_NAME,
 };
 use hub_protocol::{count_tokens, CodexPayloadNormalizer};
 use hub_telegram::TelegramBridge;
@@ -113,6 +117,57 @@ enum Commands {
         #[arg(long)]
         headed: bool,
         /// Xuất kết quả dạng JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Thiết lập nhanh cấu hình & tích hợp Codex CLI 1 lệnh.
+    Setup {
+        #[arg(long)]
+        port: Option<u16>,
+        #[arg(long)]
+        replace_codex_route: bool,
+        #[arg(long, default_value = "compatibility-v1")]
+        subagent_protocol: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Quản lý route openai_base_url trong ~/.codex/config.toml (kèm rollback journal).
+    Route {
+        #[command(subcommand)]
+        action: RouteCommands,
+    },
+    /// Chuyển đổi chế độ subagents trong ~/.codex/config.toml.
+    Subagents {
+        /// `status`, `compatibility-v1` hoặc `native`.
+        mode: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Gỡ bỏ tích hợp Codex CLI và khôi phục nguyên trạng ~/.codex/config.toml.
+    Uninstall {
+        /// Xác nhận thực thi gỡ tích hợp.
+        #[arg(long)]
+        yes: bool,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum RouteCommands {
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    Connect {
+        #[arg(long)]
+        replace_codex_route: bool,
+        #[arg(long, default_value = "compatibility-v1")]
+        subagent_protocol: String,
+        #[arg(long)]
+        json: bool,
+    },
+    Disconnect {
         #[arg(long)]
         json: bool,
     },
@@ -206,6 +261,11 @@ enum BrowserCommands {
         #[arg(long)]
         json: bool,
     },
+    /// Kiểm tra nhanh các trình duyệt Chromium khả dụng trên máy.
+    Check {
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Serialize)]
@@ -260,6 +320,15 @@ async fn main() -> anyhow::Result<()> {
             headed,
             json,
         } => run_gemini_check(profile, refresh_models, check_limits, prompt, headed, json).await,
+        Commands::Setup {
+            port,
+            replace_codex_route,
+            subagent_protocol,
+            json,
+        } => run_setup(port, replace_codex_route, &subagent_protocol, json),
+        Commands::Route { action } => run_route(action),
+        Commands::Subagents { mode, json } => run_subagents(&mode, json),
+        Commands::Uninstall { yes, json } => run_uninstall(yes, json),
     }
 }
 
@@ -397,6 +466,11 @@ async fn run_serve(
         }
     }
 
+    let control_token = load_or_create_control_token(&hub_home)?;
+    println!(
+        "  Admin Token    : {} (quyền 0600, dùng Bearer Auth cho /admin/*)",
+        hub_home.join(CONTROL_TOKEN_FILE_NAME).display()
+    );
     let res = serve_api(
         &api_cfg,
         ApiAppState {
@@ -406,6 +480,7 @@ async fn run_serve(
             telegram: telegram.clone(),
             chrome_host: Some(chrome_host.clone()),
             shutdown_tx: Some(shutdown_tx),
+            control_token,
         },
         shutdown_rx,
     )
@@ -895,6 +970,27 @@ fn print_profile_line(p: &ProfileMeta) {
 
 async fn run_browser(action: BrowserCommands) -> anyhow::Result<()> {
     match action {
+        BrowserCommands::Check { json } => {
+            let hub_home = resolve_hub_home();
+            let browsers = detect_available_browsers(&hub_home);
+            if json {
+                println!("{}", serde_json::to_string_pretty(&browsers)?);
+            } else if browsers.is_empty() {
+                println!(
+                    "Chưa tìm thấy Chrome/Edge/Brave/Chromium. Chạy `codex-hub browser install`."
+                );
+            } else {
+                for b in &browsers {
+                    println!(
+                        "  - {} ({}) : {}",
+                        b.display_name,
+                        b.version.as_deref().unwrap_or("unknown"),
+                        b.executable_path.display()
+                    );
+                }
+            }
+            Ok(())
+        }
         BrowserCommands::Install { platform, json } => {
             let target_platform = match platform {
                 Some(raw) => CftPlatform::parse(&raw).with_context(|| {
@@ -1279,4 +1375,169 @@ async fn spawn_smoke_http_server() -> anyhow::Result<(u16, tokio::task::JoinHand
     });
 
     Ok((port, handle))
+}
+
+fn run_setup(
+    port: Option<u16>,
+    replace_codex_route: bool,
+    subagent_protocol_raw: &str,
+    as_json: bool,
+) -> anyhow::Result<()> {
+    let hub_home = resolve_hub_home();
+    ensure_private_dir(&hub_home)?;
+    let mut cfg = HubConfig::load_or_default(&hub_home)?;
+    if let Some(p) = port {
+        cfg.port = p;
+        cfg.save(&hub_home)?;
+    }
+    let _ = load_or_create_control_token(&hub_home)?;
+    let protocol = SubagentProtocol::parse(subagent_protocol_raw)
+        .with_context(|| format!("subagent-protocol '{subagent_protocol_raw}' không hợp lệ"))?;
+    let base_url = format!("http://{}:{}/v1", cfg.host, cfg.port);
+    let status = connect_codex_route(
+        &hub_home,
+        None,
+        ConnectCodexOptions {
+            base_url,
+            replace_existing_route: replace_codex_route,
+            subagent_protocol: protocol,
+            runtime_binary_for_hook: std::env::current_exe().ok(),
+        },
+    )?;
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&status)?);
+    } else {
+        println!("Đã thiết lập Codex Hub và kết nối Codex CLI:");
+        println!("  Config Codex : {}", status.config_path);
+        println!("  Base URL     : {}", status.expected_base_url);
+        println!("  Subagents    : {}", status.subagent_protocol.as_str());
+    }
+    Ok(())
+}
+
+fn run_route(action: RouteCommands) -> anyhow::Result<()> {
+    let hub_home = resolve_hub_home();
+    ensure_private_dir(&hub_home)?;
+    let cfg = HubConfig::load_or_default(&hub_home)?;
+    let base_url = format!("http://{}:{}/v1", cfg.host, cfg.port);
+
+    match action {
+        RouteCommands::Status { json } => {
+            let status = inspect_codex_integration(&hub_home, None, &base_url)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&status)?);
+            } else {
+                println!(
+                    "Trạng thái   : {}",
+                    if status.connected {
+                        "Connected"
+                    } else {
+                        "Disconnected"
+                    }
+                );
+                println!("Config Codex : {}", status.config_path);
+                println!(
+                    "Current URL  : {}",
+                    status.current_base_url.as_deref().unwrap_or("(mặc định)")
+                );
+                println!("Expected URL : {}", status.expected_base_url);
+                println!("Subagents    : {}", status.subagent_protocol.as_str());
+            }
+            Ok(())
+        }
+        RouteCommands::Connect {
+            replace_codex_route,
+            subagent_protocol,
+            json,
+        } => {
+            let protocol = SubagentProtocol::parse(&subagent_protocol)
+                .with_context(|| format!("subagent-protocol '{subagent_protocol}' không hợp lệ"))?;
+            let status = connect_codex_route(
+                &hub_home,
+                None,
+                ConnectCodexOptions {
+                    base_url,
+                    replace_existing_route: replace_codex_route,
+                    subagent_protocol: protocol,
+                    runtime_binary_for_hook: std::env::current_exe().ok(),
+                },
+            )?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&status)?);
+            } else {
+                println!(
+                    "Đã gắn route {} vào {}.",
+                    status.expected_base_url, status.config_path
+                );
+            }
+            Ok(())
+        }
+        RouteCommands::Disconnect { json } => {
+            let disconnected = disconnect_codex_route(&hub_home, None)?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "ok": true,
+                        "disconnected": disconnected,
+                    }))?
+                );
+            } else if disconnected {
+                println!("Đã gỡ route và khôi phục nguyên trạng config.toml.");
+            } else {
+                println!("Không có route được quản lý nào đang hoạt động.");
+            }
+            Ok(())
+        }
+    }
+}
+
+fn run_subagents(mode: &str, as_json: bool) -> anyhow::Result<()> {
+    let hub_home = resolve_hub_home();
+    ensure_private_dir(&hub_home)?;
+    let cfg = HubConfig::load_or_default(&hub_home)?;
+    let base_url = format!("http://{}:{}/v1", cfg.host, cfg.port);
+
+    if mode.eq_ignore_ascii_case("status") {
+        let status = inspect_codex_integration(&hub_home, None, &base_url)?;
+        if as_json {
+            println!("{}", serde_json::to_string_pretty(&status)?);
+        } else {
+            println!("Subagents mode: {}", status.subagent_protocol.as_str());
+        }
+        return Ok(());
+    }
+
+    let protocol = SubagentProtocol::parse(mode).with_context(|| {
+        format!("Mode '{mode}' không hợp lệ (dùng status, compatibility-v1 hoặc native)")
+    })?;
+    let status = set_subagent_protocol(&hub_home, None, protocol, &base_url)?;
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&status)?);
+    } else {
+        println!(
+            "Đã chuyển chế độ subagents sang '{}' tại {}.",
+            status.subagent_protocol.as_str(),
+            status.config_path
+        );
+    }
+    Ok(())
+}
+
+fn run_uninstall(yes: bool, as_json: bool) -> anyhow::Result<()> {
+    if !yes {
+        bail!("Vui lòng truyền cờ `--yes` để xác nhận gỡ bỏ tích hợp Codex CLI.");
+    }
+    let hub_home = resolve_hub_home();
+    ensure_private_dir(&hub_home)?;
+    let report = uninstall_codex_integration(&hub_home, None)?;
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!(
+            "Đã gỡ tích hợp Codex CLI tại {} (disconnected={}, journal_removed={}).",
+            report.config_path, report.disconnected, report.journal_removed
+        );
+    }
+    Ok(())
 }

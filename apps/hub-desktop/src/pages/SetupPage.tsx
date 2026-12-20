@@ -33,13 +33,31 @@ export function SetupPage({ notify }: { notify: (msg: string) => void }) {
   const [newName, setNewName] = useState("");
   const [bundlePass, setBundlePass] = useState("");
   const [overwriteImport, setOverwriteImport] = useState(false);
+  const [codexStatus, setCodexStatus] = useState<{
+    connected: boolean;
+    configPath: string;
+    currentBaseUrl: string | null;
+    expectedBaseUrl: string;
+    subagentProtocol: string;
+    warning: string | null;
+  } | null>(null);
+  const [replaceRoute, setReplaceRoute] = useState(true);
+  const [subagentMode, setSubagentMode] = useState("compatibility-v1");
   const [busy, setBusy] = useState<string | null>(null);
 
   const load = async () => {
     try {
-      const [pRes, bRes] = await Promise.all([hubApi.listProfiles(), hubApi.listBrowsers()]);
+      const [pRes, bRes, cRes] = await Promise.all([
+        hubApi.listProfiles(),
+        hubApi.listBrowsers(),
+        hubApi.getCodexStatus().catch(() => null),
+      ]);
       setProfiles(pRes.data);
       setBrowsers(bRes.data);
+      if (cRes) {
+        setCodexStatus(cRes);
+        setSubagentMode(cRes.subagentProtocol || "compatibility-v1");
+      }
     } catch (e) {
       notify(`Lỗi nạp dữ liệu: ${(e as Error).message}`);
     }
@@ -339,6 +357,81 @@ export function SetupPage({ notify }: { notify: (msg: string) => void }) {
                 );
               })}
             </div>
+          )}
+        </div>
+      </div>
+
+      <div className="card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+        <div className="between">
+          <div>
+            <div style={{ fontWeight: 600 }}>Codex CLI Integration (`~/.codex/config.toml`)</div>
+            <div style={{ fontSize: 12, color: "var(--color-text-tertiary)" }}>
+              Tự động gắn route <code>openai_base_url</code> kèm rollback journal khôi phục nguyên
+              trạng khi ngắt kết nối.
+            </div>
+          </div>
+          <span className={`badge ${codexStatus?.connected ? "ready" : "paused"}`}>
+            {codexStatus?.connected ? "Connected" : "Disconnected"}
+          </span>
+        </div>
+
+        {codexStatus && (
+          <div className="mono" style={{ fontSize: 12, color: "var(--color-text-secondary)" }}>
+            {codexStatus.configPath} → {codexStatus.currentBaseUrl ?? "(mặc định OpenAI)"}
+          </div>
+        )}
+        {codexStatus?.warning && (
+          <div style={{ fontSize: 12, color: "var(--color-warning)" }}>{codexStatus.warning}</div>
+        )}
+
+        <div className="row" style={{ flexWrap: "wrap", gap: 10 }}>
+          <label className="row" style={{ fontSize: 12, gap: 6 }}>
+            <span>Subagents:</span>
+            <select
+              className="select"
+              value={subagentMode}
+              onChange={(e) => setSubagentMode(e.target.value)}
+            >
+              <option value="compatibility-v1">compatibility-v1</option>
+              <option value="native">native</option>
+            </select>
+          </label>
+          <label className="row" style={{ fontSize: 12, gap: 6 }}>
+            <input
+              type="checkbox"
+              checked={replaceRoute}
+              onChange={(e) => setReplaceRoute(e.target.checked)}
+            />
+            Thay thế `openai_base_url` cũ nếu có
+          </label>
+          {codexStatus?.connected ? (
+            <button
+              className="btn"
+              disabled={busy === "codex-disc"}
+              onClick={() =>
+                void runAction(
+                  "codex-disc",
+                  () => hubApi.disconnectCodex(),
+                  "Đã gỡ route khỏi ~/.codex/config.toml và khôi phục cấu hình cũ.",
+                )
+              }
+            >
+              Disconnect Codex CLI
+            </button>
+          ) : (
+            <button
+              className="btn primary"
+              disabled={busy === "codex-conn"}
+              onClick={() =>
+                void runAction(
+                  "codex-conn",
+                  () => hubApi.connectCodex(replaceRoute, subagentMode),
+                  "Đã kết nối Codex CLI vào Codex Hub Gateway!",
+                )
+              }
+            >
+              Install into Codex CLI
+            </button>
           )}
         </div>
       </div>

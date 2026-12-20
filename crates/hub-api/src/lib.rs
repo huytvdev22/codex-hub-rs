@@ -1,17 +1,22 @@
 //! HTTP/SSE Gateway (`axum` + `utoipa` OpenAPI 3.0.3) tương thích OpenAI Responses API & Codex CLI.
 
 pub mod admin_extra;
+pub mod codex_routes;
 pub mod media;
 pub mod parity_routes;
 pub mod routes;
 pub mod schema;
 pub mod sse;
 
+use axum::extract::{Request, State};
+use axum::http::{header, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
-use axum::Router;
+use axum::{Json, Router};
 use hub_assistant::AssistantService;
 use hub_browser_host::ManagedChromeHost;
-use hub_core::{HubError, DEFAULT_API_PORT};
+use hub_core::{constant_time_eq, HubError, DEFAULT_API_PORT};
 use hub_telegram::TelegramBridge;
 use hub_turn_engine::WebTurnEngine;
 use serde::{Deserialize, Serialize};
@@ -26,6 +31,10 @@ pub use admin_extra::{
     ROUTE_ADMIN_PERFORMANCE, ROUTE_ADMIN_PROFILES, ROUTE_ADMIN_PROFILE_DELETE,
     ROUTE_ADMIN_PROFILE_LOGIN, ROUTE_ADMIN_PROFILE_LOGIN_COMPLETE, ROUTE_ADMIN_PROFILE_PAUSE,
     ROUTE_ADMIN_PROFILE_RESUME, ROUTE_ADMIN_PROFILE_WINDOW_MODE, ROUTE_ADMIN_SETTINGS,
+};
+pub use codex_routes::{
+    ROUTE_ADMIN_CODEX_CONNECT, ROUTE_ADMIN_CODEX_DISCONNECT, ROUTE_ADMIN_CODEX_STATUS,
+    ROUTE_ADMIN_CODEX_SUBAGENTS,
 };
 pub use media::ROUTE_V1BETA_TTS;
 pub use parity_routes::{
@@ -75,16 +84,52 @@ pub struct ApiAppState {
     pub telegram: Arc<TelegramBridge>,
     pub chrome_host: Option<Arc<ManagedChromeHost>>,
     pub shutdown_tx: Option<watch::Sender<bool>>,
+    /// Control token bảo vệ toàn bộ `/admin/*` qua `Authorization: Bearer <token>`.
+    pub control_token: String,
 }
 
-/// Khởi tạo Axum Router đầy đủ các route public, admin và OpenAPI docs.
+async fn require_admin_bearer(
+    State(state): State<ApiAppState>,
+    req: Request,
+    next: Next,
+) -> Response {
+    if state.control_token.is_empty() {
+        return next.run(req).await;
+    }
+    let auth_header = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let supplied = auth_header
+        .strip_prefix("Bearer ")
+        .or_else(|| auth_header.strip_prefix("bearer "))
+        .map(str::trim)
+        .unwrap_or("");
+
+    if supplied.is_empty() || !constant_time_eq(supplied.as_bytes(), state.control_token.as_bytes())
+    {
+        let env = OpenAiErrorEnvelope {
+            error: OpenAiErrorBody {
+                message: "Thiếu hoặc sai Control Bearer token cho endpoint /admin/* (đọc tại ~/.codex-hub/control-token).".to_string(),
+                error_type: "authentication_error".to_string(),
+                code: "unauthorized".to_string(),
+                retryable: false,
+            },
+        };
+        return (StatusCode::UNAUTHORIZED, Json(env)).into_response();
+    }
+    next.run(req).await
+}
+
+/// Khởi tạo Axum Router đầy đủ các route public, admin (bảo vệ Bearer Auth) và OpenAPI docs.
 pub fn build_router(state: ApiAppState) -> Router {
     let cors = CorsLayer::new()
         .allow_origin(Any)
         .allow_methods(Any)
         .allow_headers(Any);
 
-    Router::new()
+    let public_routes = Router::new()
         .route(ROUTE_HEALTHZ, get(routes::healthz))
         .route(ROUTE_OPENAPI_JSON, get(routes::openapi_json))
         .route(ROUTE_SWAGGER_JSON, get(routes::openapi_json))
@@ -104,6 +149,28 @@ pub fn build_router(state: ApiAppState) -> Router {
         )
         .route(ROUTE_V1_IMAGES_EDITS, post(media::create_image_edit))
         .route(ROUTE_V1BETA_TTS, post(media::gemini_tts_generate))
+        .route(
+            ROUTE_ASSISTANT_MODELS,
+            get(parity_routes::assistant_list_models),
+        )
+        .route(
+            ROUTE_ASSISTANT_RESPONSES,
+            post(parity_routes::assistant_create_response),
+        )
+        .route(
+            ROUTE_ASSISTANT_RESPONSES_COMPACT,
+            post(parity_routes::assistant_compact_response),
+        )
+        .route(
+            ROUTE_ASSISTANT_IMAGES_GEN,
+            post(parity_routes::assistant_image_generation),
+        )
+        .route(
+            ROUTE_ASSISTANT_IMAGES_EDIT,
+            post(parity_routes::assistant_image_edit),
+        );
+
+    let admin_routes = Router::new()
         .route(ROUTE_ADMIN_DRAIN, post(routes::admin_drain))
         .route(ROUTE_ADMIN_RESUME, post(routes::admin_resume))
         .route(ROUTE_ADMIN_SHUTDOWN, post(routes::admin_shutdown))
@@ -186,26 +253,6 @@ pub fn build_router(state: ApiAppState) -> Router {
             post(parity_routes::admin_import_profiles),
         )
         .route(
-            ROUTE_ASSISTANT_MODELS,
-            get(parity_routes::assistant_list_models),
-        )
-        .route(
-            ROUTE_ASSISTANT_RESPONSES,
-            post(parity_routes::assistant_create_response),
-        )
-        .route(
-            ROUTE_ASSISTANT_RESPONSES_COMPACT,
-            post(parity_routes::assistant_compact_response),
-        )
-        .route(
-            ROUTE_ASSISTANT_IMAGES_GEN,
-            post(parity_routes::assistant_image_generation),
-        )
-        .route(
-            ROUTE_ASSISTANT_IMAGES_EDIT,
-            post(parity_routes::assistant_image_edit),
-        )
-        .route(
             ROUTE_ADMIN_ASSISTANT,
             get(parity_routes::admin_get_assistant).put(parity_routes::admin_update_assistant),
         )
@@ -221,6 +268,29 @@ pub fn build_router(state: ApiAppState) -> Router {
             ROUTE_ADMIN_TELEGRAM_STOP,
             post(parity_routes::admin_stop_telegram),
         )
+        .route(
+            ROUTE_ADMIN_CODEX_STATUS,
+            get(codex_routes::admin_codex_status),
+        )
+        .route(
+            ROUTE_ADMIN_CODEX_CONNECT,
+            post(codex_routes::admin_codex_connect),
+        )
+        .route(
+            ROUTE_ADMIN_CODEX_DISCONNECT,
+            post(codex_routes::admin_codex_disconnect),
+        )
+        .route(
+            ROUTE_ADMIN_CODEX_SUBAGENTS,
+            put(codex_routes::admin_codex_subagents),
+        )
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_admin_bearer,
+        ));
+
+    public_routes
+        .merge(admin_routes)
         .layer(cors)
         .with_state(state)
 }
@@ -393,6 +463,7 @@ mod tests {
             telegram,
             chrome_host: None,
             shutdown_tx: Some(tx),
+            control_token: "test-control-token-123456".to_string(),
         })
     }
 
@@ -558,6 +629,7 @@ mod tests {
                 Request::builder()
                     .method(Method::POST)
                     .uri("/admin/drain")
+                    .header("authorization", "Bearer test-control-token-123456")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -583,6 +655,7 @@ mod tests {
                 Request::builder()
                     .method(Method::POST)
                     .uri("/admin/resume")
+                    .header("authorization", "Bearer test-control-token-123456")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -597,6 +670,46 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("codex-hub-api-cc-{}", Uuid::new_v4()));
         let app = setup_router(&tmp);
 
+        // Thiếu hoặc sai Bearer token -> phải trả 401
+        let unauth = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/admin/models")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        let wrong = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/admin/models")
+                    .header("authorization", "Bearer wrong-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(wrong.status(), StatusCode::UNAUTHORIZED);
+
+        // OpenAPI có securitySchemes.BearerAuth
+        let oa = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/openapi.json")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let oa_json: Value = serde_json::from_str(&read_body_string(oa).await).unwrap();
+        assert!(oa_json["components"]["securitySchemes"]["BearerAuth"].is_object());
+
         // Create & list profile
         let r = app
             .clone()
@@ -605,6 +718,7 @@ mod tests {
                     .method(Method::POST)
                     .uri("/admin/profiles")
                     .header("content-type", "application/json")
+                    .header("authorization", "Bearer test-control-token-123456")
                     .body(Body::from(
                         json!({ "provider": "gemini", "profileId": "work", "displayName": "Work" })
                             .to_string(),
@@ -620,6 +734,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .uri("/admin/profiles")
+                    .header("authorization", "Bearer test-control-token-123456")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -634,6 +749,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .uri("/admin/settings")
+                    .header("authorization", "Bearer test-control-token-123456")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -649,6 +765,7 @@ mod tests {
                     .method(Method::PUT)
                     .uri("/admin/settings")
                     .header("content-type", "application/json")
+                    .header("authorization", "Bearer test-control-token-123456")
                     .body(Body::from(settings.to_string()))
                     .unwrap(),
             )
@@ -656,15 +773,22 @@ mod tests {
             .unwrap();
         assert_eq!(r.status(), StatusCode::OK);
 
-        // Performance, Diagnostics, Browsers
+        // Performance, Diagnostics, Browsers, Codex Status
         for path in [
             "/admin/performance",
             "/admin/diagnostics",
             "/admin/browsers",
+            "/admin/codex/status",
         ] {
             let r = app
                 .clone()
-                .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
+                .oneshot(
+                    Request::builder()
+                        .uri(path)
+                        .header("authorization", "Bearer test-control-token-123456")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
                 .await
                 .unwrap();
             assert_eq!(r.status(), StatusCode::OK, "failed {path}");

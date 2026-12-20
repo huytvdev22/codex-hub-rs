@@ -1621,6 +1621,7 @@ dependencies = [
  "futures-util",
  "hub-assistant",
  "hub-browser-host",
+ "hub-codex-integration",
  "hub-core",
  "hub-protocol",
  "hub-telegram",
@@ -1689,6 +1690,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "hub-codex-integration"
+version = "1.0.0"
+dependencies = [
+ "hub-core",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "uuid",
+]
+
+[[package]]
 name = "hub-core"
 version = "1.0.0"
 dependencies = [
@@ -1713,6 +1725,7 @@ dependencies = [
  "hub-api",
  "hub-assistant",
  "hub-browser-host",
+ "hub-codex-integration",
  "hub-core",
  "hub-telegram",
  "hub-turn-engine",

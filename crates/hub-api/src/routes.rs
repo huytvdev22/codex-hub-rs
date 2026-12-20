@@ -6,6 +6,11 @@ use crate::admin_extra::{
     ROUTE_ADMIN_PROFILE_LOGIN, ROUTE_ADMIN_PROFILE_LOGIN_COMPLETE, ROUTE_ADMIN_PROFILE_PAUSE,
     ROUTE_ADMIN_PROFILE_RESUME, ROUTE_ADMIN_PROFILE_WINDOW_MODE, ROUTE_ADMIN_SETTINGS,
 };
+use crate::codex_routes::{
+    self, CodexIntegrationStatusDto, ConnectCodexRequest, SetSubagentProtocolRequest,
+    ROUTE_ADMIN_CODEX_CONNECT, ROUTE_ADMIN_CODEX_DISCONNECT, ROUTE_ADMIN_CODEX_STATUS,
+    ROUTE_ADMIN_CODEX_SUBAGENTS,
+};
 use crate::media::{self, ROUTE_V1BETA_TTS};
 use crate::parity_routes::{
     self, AssistantConfigDto, ExportProfilesRequest, ExportProfilesResponse, ImportProfilesRequest,
@@ -125,11 +130,40 @@ pub const REGISTERED_API_ROUTES: &[(&str, &str)] = &[
     ("put", ROUTE_ADMIN_TELEGRAM),
     ("post", ROUTE_ADMIN_TELEGRAM_START),
     ("post", ROUTE_ADMIN_TELEGRAM_STOP),
+    ("get", ROUTE_ADMIN_CODEX_STATUS),
+    ("post", ROUTE_ADMIN_CODEX_CONNECT),
+    ("post", ROUTE_ADMIN_CODEX_DISCONNECT),
+    ("put", ROUTE_ADMIN_CODEX_SUBAGENTS),
 ];
+
+/// Khai báo security scheme `BearerAuth` chuẩn OpenAPI 3.0.3 cho nhóm `/admin/*`.
+pub struct BearerAuthAddon;
+
+impl utoipa::Modify for BearerAuthAddon {
+    fn modify(&self, openapi: &mut utoipa::openapi::OpenApi) {
+        use utoipa::openapi::security::{HttpAuthScheme, HttpBuilder, SecurityScheme};
+        let components = openapi
+            .components
+            .get_or_insert_with(utoipa::openapi::Components::new);
+        components.add_security_scheme(
+            "BearerAuth",
+            SecurityScheme::Http(
+                HttpBuilder::new()
+                    .scheme(HttpAuthScheme::Bearer)
+                    .bearer_format("token")
+                    .description(Some(
+                        "Control token đọc từ ~/.codex-hub/control-token (quyền 0600)",
+                    ))
+                    .build(),
+            ),
+        );
+    }
+}
 
 /// OpenAPI 3.0.3 Document duy nhất của `codex-hub-rs`.
 #[derive(OpenApi)]
 #[openapi(
+    modifiers(&BearerAuthAddon),
     info(
         title = "Codex Hub API (Rust)",
         version = "1.0.0",
@@ -186,6 +220,10 @@ pub const REGISTERED_API_ROUTES: &[(&str, &str)] = &[
         parity_routes::admin_update_telegram,
         parity_routes::admin_start_telegram,
         parity_routes::admin_stop_telegram,
+        codex_routes::admin_codex_status,
+        codex_routes::admin_codex_connect,
+        codex_routes::admin_codex_disconnect,
+        codex_routes::admin_codex_subagents,
     ),
     components(schemas(
         OpenAiErrorBody,
@@ -230,6 +268,9 @@ pub const REGISTERED_API_ROUTES: &[(&str, &str)] = &[
         AssistantConfigDto,
         TelegramStatusDto,
         TelegramConfigUpdateRequest,
+        CodexIntegrationStatusDto,
+        ConnectCodexRequest,
+        SetSubagentProtocolRequest,
     ))
 )]
 pub struct ApiDoc;

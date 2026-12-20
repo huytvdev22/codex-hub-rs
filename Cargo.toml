@@ -14,6 +14,7 @@ members = [
     "crates/adapters/adapter-m365",
     "crates/hub-api",
     "crates/hub-assistant",
+    "crates/hub-codex-integration",
     "crates/hub-telegram",
     "crates/hub-cli",
 ]
@@ -68,6 +69,7 @@ hub-browser-host = { path = "crates/hub-browser-host" }
 hub-turn-engine = { path = "crates/hub-turn-engine" }
 hub-api = { path = "crates/hub-api" }
 hub-assistant = { path = "crates/hub-assistant" }
+hub-codex-integration = { path = "crates/hub-codex-integration" }
 hub-telegram = { path = "crates/hub-telegram" }
 adapter-gemini = { path = "crates/adapters/adapter-gemini" }
 adapter-chatgpt = { path = "crates/adapters/adapter-chatgpt" }

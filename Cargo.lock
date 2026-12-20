@@ -849,6 +849,7 @@ dependencies = [
  "futures-util",
  "hub-assistant",
  "hub-browser-host",
+ "hub-codex-integration",
  "hub-core",
  "hub-protocol",
  "hub-telegram",
@@ -934,6 +935,7 @@ dependencies = [
  "hub-assistant",
  "hub-browser-host",
  "hub-cdp",
+ "hub-codex-integration",
  "hub-core",
  "hub-protocol",
  "hub-telegram",
@@ -942,6 +944,17 @@ dependencies = [
  "serde_json",
  "tokio",
  "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "hub-codex-integration"
+version = "1.0.0"
+dependencies = [
+ "hub-core",
+ "serde",
+ "serde_json",
+ "sha2",
  "uuid",
 ]
 

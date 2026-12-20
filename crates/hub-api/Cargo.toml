@@ -12,6 +12,7 @@ base64.workspace = true
 futures-util.workspace = true
 hub-assistant.workspace = true
 hub-browser-host.workspace = true
+hub-codex-integration.workspace = true
 hub-core.workspace = true
 hub-protocol.workspace = true
 hub-telegram.workspace = true

@@ -486,6 +486,49 @@ impl ManagedChromeHost {
             .await;
     }
 
+    async fn close_untracked_blank_targets(cdp: &CdpConnection, tracked_ids: &[String]) {
+        let Ok(res) = cdp
+            .send_command(
+                "Target.getTargets",
+                json!({}),
+                None,
+                Duration::from_millis(1_500),
+            )
+            .await
+        else {
+            return;
+        };
+        let Some(arr) = res.get("targetInfos").and_then(Value::as_array) else {
+            return;
+        };
+        let mut page_targets: Vec<(String, String)> = Vec::new();
+        for item in arr {
+            if item.get("type").and_then(Value::as_str) != Some("page") {
+                continue;
+            }
+            if let (Some(tid), Some(url)) = (
+                item.get("targetId").and_then(Value::as_str),
+                item.get("url").and_then(Value::as_str),
+            ) {
+                page_targets.push((tid.to_string(), url.to_string()));
+            }
+        }
+        // Luôn bảo đảm còn tối thiểu 1 tab sống.
+        let mut remaining = page_targets.len();
+        for (tid, url) in page_targets {
+            if remaining <= 1 {
+                break;
+            }
+            let is_blank = url == "about:blank"
+                || url.starts_with("chrome://newtab")
+                || url.starts_with("chrome://new-tab-page");
+            if is_blank && !tracked_ids.iter().any(|id| id == &tid) {
+                Self::close_target_raw(cdp, &tid).await;
+                remaining = remaining.saturating_sub(1);
+            }
+        }
+    }
+
     async fn target_exists(cdp: &CdpConnection, target_id: &str) -> bool {
         let Ok(res) = cdp
             .send_command(
@@ -722,24 +765,38 @@ impl BrowserSurfaceHost for ManagedChromeHost {
 
         let ws_url = format!("ws://127.0.0.1:{port}/devtools/page/{target_id}");
 
-        let mut st = self.state.lock().await;
-        if let Some(proc) = st.processes.get_mut(&key) {
-            proc.targets.insert(
-                target_id.clone(),
-                TargetMeta {
-                    target_id: target_id.clone(),
-                    conversation_key: req.conversation_key.clone(),
-                    in_use: true,
-                    last_used_at_ms: now_ms,
-                },
-            );
-            if let Some(conv) = &req.conversation_key {
-                proc.retained_by_conv
-                    .insert(conv.clone(), target_id.clone());
-            }
-        }
-        st.surface_owner.insert(target_id.clone(), key.clone());
+        let (cdp_opt, tracked_ids) = {
+            let mut st = self.state.lock().await;
+            let info = if let Some(proc) = st.processes.get_mut(&key) {
+                proc.targets.insert(
+                    target_id.clone(),
+                    TargetMeta {
+                        target_id: target_id.clone(),
+                        conversation_key: req.conversation_key.clone(),
+                        in_use: true,
+                        last_used_at_ms: now_ms,
+                    },
+                );
+                if let Some(conv) = &req.conversation_key {
+                    proc.retained_by_conv
+                        .insert(conv.clone(), target_id.clone());
+                }
+                (
+                    Some(Arc::clone(&proc.cdp)),
+                    proc.targets.keys().cloned().collect::<Vec<_>>(),
+                )
+            } else {
+                (None, Vec::new())
+            };
+            st.surface_owner.insert(target_id.clone(), key.clone());
+            info
+        };
         let _ = self.profiles.touch_last_used(key.provider, &key.profile_id);
+
+        // Đóng các tab `about:blank` / `newtab` thừa mà Chrome tự tạo khi vừa launch (tránh ngốn renderer phụ).
+        if let Some(cdp) = cdp_opt {
+            Self::close_untracked_blank_targets(&cdp, &tracked_ids).await;
+        }
 
         Ok(AcquiredSurfaceDescriptor {
             surface_id: target_id,
@@ -852,10 +909,18 @@ async fn spawn_chrome_with_cdp(
         .arg("--remote-debugging-port=0")
         .arg("--no-first-run")
         .arg("--no-default-browser-check")
+        .arg("--disable-extensions")
+        .arg("--disable-component-extensions-with-background-pages")
+        .arg("--disable-default-apps")
+        .arg("--disable-sync")
+        .arg("--disable-background-networking")
+        .arg("--disable-domain-reliability")
+        .arg("--disable-client-side-phishing-detection")
+        .arg("--no-pings")
         .arg("--disable-background-timer-throttling")
         .arg("--disable-backgrounding-occluded-windows")
         .arg("--disable-renderer-backgrounding")
-        .arg("--disable-features=Translate,BackForwardCache")
+        .arg("--disable-features=Translate,BackForwardCache,MediaRouter,OptimizationHints,InterestFeedContentSuggestions")
         .arg("about:blank")
         .stdin(Stdio::null())
         .stdout(Stdio::null())

@@ -22,6 +22,7 @@ hub-api.workspace = true
 hub-assistant.workspace = true
 hub-browser-host.workspace = true
 hub-cdp.workspace = true
+hub-codex-integration.workspace = true
 hub-core.workspace = true
 hub-protocol.workspace = true
 hub-telegram.workspace = true

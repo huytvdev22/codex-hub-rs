@@ -15,6 +15,36 @@ pub const DEFAULT_HUB_DIR_NAME: &str = ".codex-hub";
 pub const DEFAULT_MODEL_ID: &str = "gemini/auto";
 /// Cổng HTTP mặc định của `hub-api`.
 pub const DEFAULT_API_PORT: u16 = 17841;
+/// Tên tệp lưu Bearer control token bảo vệ các endpoint `/admin/*` (quyền `0600`).
+pub const CONTROL_TOKEN_FILE_NAME: &str = "control-token";
+
+/// Đọc hoặc sinh mới control token ngẫu nhiên (64 ký tự hex, lưu atomic quyền `0600`).
+pub fn load_or_create_control_token(hub_home: &Path) -> Result<String, HubError> {
+    let path = hub_home.join(CONTROL_TOKEN_FILE_NAME);
+    if path.is_file() {
+        if let Ok(raw) = fs::read_to_string(&path) {
+            let trimmed = raw.trim();
+            if trimmed.len() >= 16 {
+                return Ok(trimmed.to_string());
+            }
+        }
+    }
+    let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+    atomic_write_private_file(&path, token.as_bytes())?;
+    Ok(token)
+}
+
+/// So sánh 2 chuỗi byte theo thời gian hằng số để tránh rò rỉ timing attack khi kiểm tra token.
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
 
 /// Hồ sơ môi trường chạy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -234,6 +264,29 @@ mod tests {
             assert_eq!(file_mode, 0o600);
         }
 
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn creates_reuses_and_compares_control_token_privately() {
+        let temp_dir = std::env::temp_dir().join(format!("codex-hub-tok-test-{}", Uuid::new_v4()));
+        let t1 = load_or_create_control_token(&temp_dir).expect("t1");
+        let t2 = load_or_create_control_token(&temp_dir).expect("t2");
+        assert_eq!(t1.len(), 64);
+        assert_eq!(t1, t2);
+        assert!(constant_time_eq(t1.as_bytes(), t2.as_bytes()));
+        assert!(!constant_time_eq(t1.as_bytes(), b"wrong-token"));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(temp_dir.join(CONTROL_TOKEN_FILE_NAME))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
         let _ = fs::remove_dir_all(&temp_dir);
     }
 }

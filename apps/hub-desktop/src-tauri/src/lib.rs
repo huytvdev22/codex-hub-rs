@@ -1,4 +1,6 @@
 //! Tauri v2 Control Center cho `codex-hub-rs` — chạy gateway & `ManagedChromeHost` in-process.
+//! Khi đóng cửa sổ xuống System Tray, hủy cửa sổ WebView để giải phóng ~118 MB WebKit helper
+//! trong khi giữ nguyên Axum Gateway, `ManagedChromeHost` và `TelegramBridge` hoạt động 100%.
 
 use adapter_ai_studio::AiStudioAdapter;
 use adapter_chatgpt::ChatGptAdapter;
@@ -12,14 +14,18 @@ use hub_browser_host::{
     FailoverSettings, LimitStore, ManagedChromeHost, ManagedChromeHostConfig,
     ProfileFailoverCoordinator, ProfileStore,
 };
-use hub_core::{ensure_private_dir, resolve_hub_home, BrowserWindowMode, HubConfig, ProviderId};
+use hub_core::{
+    ensure_private_dir, load_or_create_control_token, resolve_hub_home, BrowserWindowMode,
+    HubConfig, ProviderId,
+};
 use hub_telegram::TelegramBridge;
 use hub_turn_engine::{ModelCatalogStore, TelemetryStore, TurnEngineConfig, WebTurnEngine};
 use serde::Serialize;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::TrayIconBuilder;
-use tauri::{Manager, State, WindowEvent};
+use tauri::{Manager, State, WebviewUrl, WebviewWindowBuilder};
 use tokio::sync::watch;
 
 #[derive(Debug, Clone, Serialize)]
@@ -28,6 +34,7 @@ pub struct GatewayInfo {
     pub base_url: String,
     pub port: u16,
     pub hub_home: String,
+    pub control_token: String,
 }
 
 struct DesktopRuntimeState {
@@ -35,6 +42,7 @@ struct DesktopRuntimeState {
     chrome_host: Arc<ManagedChromeHost>,
     telegram: Arc<TelegramBridge>,
     shutdown_tx: watch::Sender<bool>,
+    quit_requested: Arc<AtomicBool>,
 }
 
 #[tauri::command]
@@ -42,10 +50,31 @@ fn get_gateway_info(state: State<'_, DesktopRuntimeState>) -> GatewayInfo {
     state.info.clone()
 }
 
+fn open_or_recreate_main_window(app_handle: &tauri::AppHandle) {
+    if let Some(win) = app_handle.get_webview_window("main") {
+        let _ = win.show();
+        let _ = win.set_focus();
+        return;
+    }
+    let built = match app_handle.config().app.windows.first() {
+        Some(cfg) => WebviewWindowBuilder::from_config(app_handle, cfg).and_then(|b| b.build()),
+        None => WebviewWindowBuilder::new(app_handle, "main", WebviewUrl::App("index.html".into()))
+            .title("Codex Hub")
+            .inner_size(1240.0, 820.0)
+            .min_inner_size(960.0, 640.0)
+            .build(),
+    };
+    if let Ok(win) = built {
+        let _ = win.show();
+        let _ = win.set_focus();
+    }
+}
+
 pub fn run() {
     let hub_home = resolve_hub_home();
     let _ = ensure_private_dir(&hub_home);
     let config = HubConfig::load_or_default(&hub_home).unwrap_or_default();
+    let control_token = load_or_create_control_token(&hub_home).unwrap_or_default();
     let api_cfg = ApiServerConfig {
         host: config.host.clone(),
         port: config.port,
@@ -104,6 +133,7 @@ pub fn run() {
         base_url: format!("http://{}:{}", api_cfg.host, api_cfg.port),
         port: api_cfg.port,
         hub_home: hub_home.display().to_string(),
+        control_token: control_token.clone(),
     };
 
     let assistant = Arc::new(AssistantService::new(&hub_home, engine.clone()));
@@ -121,32 +151,49 @@ pub fn run() {
         telegram: telegram.clone(),
         chrome_host: Some(chrome_host.clone()),
         shutdown_tx: Some(shutdown_tx.clone()),
+        control_token,
     };
 
-    let server_host = chrome_host.clone();
-    let server_tg = telegram.clone();
-    std::thread::spawn(move || {
-        let Ok(rt) = tokio::runtime::Runtime::new() else {
-            return;
-        };
-        rt.block_on(async move {
-            let _ = serve_api(&api_cfg, app_state, shutdown_rx).await;
-            server_tg.stop();
-            server_host.shutdown().await;
-        });
-    });
-
+    let quit_requested = Arc::new(AtomicBool::new(false));
     let runtime_state = DesktopRuntimeState {
         info,
-        chrome_host,
-        telegram,
+        chrome_host: chrome_host.clone(),
+        telegram: telegram.clone(),
         shutdown_tx,
+        quit_requested: quit_requested.clone(),
     };
+
+    let server_host = chrome_host;
+    let server_tg = telegram;
+    let server_quit = quit_requested;
+    let mut server_slot = Some((api_cfg, app_state, shutdown_rx, server_host, server_tg));
 
     let app = tauri::Builder::default()
         .manage(runtime_state)
         .invoke_handler(tauri::generate_handler![get_gateway_info])
-        .setup(|app| {
+        .setup(move |app| {
+            if let Some((api_cfg, app_state, shutdown_rx, server_host, server_tg)) =
+                server_slot.take()
+            {
+                let handle_for_exit = app.handle().clone();
+                let quit_for_exit = server_quit.clone();
+                std::thread::spawn(move || {
+                    let Ok(rt) = tokio::runtime::Runtime::new() else {
+                        return;
+                    };
+                    let rx_check = shutdown_rx.clone();
+                    rt.block_on(async move {
+                        let _ = serve_api(&api_cfg, app_state, shutdown_rx).await;
+                        server_tg.stop();
+                        server_host.shutdown().await;
+                    });
+                    if *rx_check.borrow() {
+                        quit_for_exit.store(true, Ordering::Release);
+                        handle_for_exit.exit(0);
+                    }
+                });
+            }
+
             let open_item = MenuItem::with_id(app, "open", "Mở Codex Hub", true, None::<&str>)?;
             let quit_item = MenuItem::with_id(app, "quit", "Thoát an toàn", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&open_item, &quit_item])?;
@@ -155,14 +202,10 @@ pub fn run() {
                 .menu(&menu)
                 .tooltip("Codex Hub — Running")
                 .on_menu_event(|app_handle, event| match event.id().as_ref() {
-                    "open" => {
-                        if let Some(win) = app_handle.get_webview_window("main") {
-                            let _ = win.show();
-                            let _ = win.set_focus();
-                        }
-                    }
+                    "open" => open_or_recreate_main_window(app_handle),
                     "quit" => {
                         if let Some(st) = app_handle.try_state::<DesktopRuntimeState>() {
+                            st.quit_requested.store(true, Ordering::Release);
                             st.telegram.stop();
                             let _ = st.shutdown_tx.send(true);
                             let ch = st.chrome_host.clone();
@@ -179,18 +222,19 @@ pub fn run() {
             let _ = tray.build(app)?;
             Ok(())
         })
-        .on_window_event(|window, event| {
-            if let WindowEvent::CloseRequested { api, .. } = event {
-                let _ = window.hide();
-                api.prevent_close();
-            }
-        })
+        // Không prevent_close ở WindowEvent để WKWebView tự destroy, giải phóng RAM WebKit helpers.
         .build(tauri::generate_context!());
 
     if let Ok(built) = app {
         built.run(|app_handle, event| {
-            if let tauri::RunEvent::ExitRequested { .. } = event {
-                if let Some(st) = app_handle.try_state::<DesktopRuntimeState>() {
+            if let tauri::RunEvent::ExitRequested { api, .. } = event {
+                let should_quit = app_handle
+                    .try_state::<DesktopRuntimeState>()
+                    .map(|st| st.quit_requested.load(Ordering::Acquire))
+                    .unwrap_or(true);
+                if !should_quit {
+                    api.prevent_exit();
+                } else if let Some(st) = app_handle.try_state::<DesktopRuntimeState>() {
                     st.telegram.stop();
                     let _ = st.shutdown_tx.send(true);
                     let ch = st.chrome_host.clone();

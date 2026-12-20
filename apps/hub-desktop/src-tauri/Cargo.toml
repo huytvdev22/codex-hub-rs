@@ -29,6 +29,7 @@ adapter-m365 = { path = "../../../crates/adapters/adapter-m365" }
 hub-api = { path = "../../../crates/hub-api" }
 hub-assistant = { path = "../../../crates/hub-assistant" }
 hub-browser-host = { path = "../../../crates/hub-browser-host" }
+hub-codex-integration = { path = "../../../crates/hub-codex-integration" }
 hub-core = { path = "../../../crates/hub-core" }
 hub-telegram = { path = "../../../crates/hub-telegram" }
 hub-turn-engine = { path = "../../../crates/hub-turn-engine" }
