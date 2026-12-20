@@ -1690,4 +1690,127 @@ mod tests {
         srv.abort();
         let _ = fs::remove_dir_all(&tmp);
     }
+
+    #[tokio::test]
+    async fn setup_and_dashboard_share_effective_blocked_status_with_ttl() {
+        let tmp = std::env::temp_dir().join(format!("codex-hub-api-sync-{}", Uuid::new_v4()));
+        let profiles = ProfileStore::new(&tmp);
+        profiles
+            .create_profile(ProviderId::Gemini, "main", Some("Main"))
+            .expect("profile");
+        profiles
+            .set_auth_status(
+                ProviderId::Gemini,
+                "main",
+                hub_browser_host::ProfileAuthStatus::SignedIn,
+            )
+            .expect("signed_in");
+        let limits = LimitStore::new(&tmp);
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("epoch")
+            .as_millis() as u64;
+        // 1. Bản ghi blocked mới (< 30 phút, chưa có turn thành công) -> cả Setup & Dashboard cùng báo "blocked".
+        limits
+            .upsert_record(hub_browser_host::ProfileLimitRecord {
+                provider: ProviderId::Gemini,
+                profile_id: "main".into(),
+                status: hub_browser_host::LimitStatus::Ok,
+                plan_name: None,
+                reset_at_ms: None,
+                summary: "About this page | Our systems have detected unusual traffic".into(),
+                checked_at_ms: now_ms - 60_000,
+                model_cooldowns: Default::default(),
+            })
+            .expect("upsert active blocked");
+
+        let failover = ProfileFailoverCoordinator::new(
+            profiles.clone(),
+            limits.clone(),
+            FailoverSettings::default(),
+        );
+        let engine = Arc::new(WebTurnEngine::new(
+            Arc::new(FakeHost),
+            failover,
+            limits.clone(),
+            ModelCatalogStore::new(&tmp),
+            TelemetryStore::new(&tmp),
+            TurnEngineConfig::default(),
+        ));
+        let assistant = Arc::new(AssistantService::new(&tmp, engine.clone()));
+        let telegram = Arc::new(TelegramBridge::new(&tmp, assistant.clone()));
+        let app = build_router(ApiAppState {
+            hub_home: tmp.clone(),
+            engine,
+            assistant,
+            telegram,
+            chrome_host: None,
+            shutdown_tx: None,
+            control_token: "sync-tok".to_string(),
+            http_turns: Arc::new(HttpTurnCounter::default()),
+            started_at: std::time::Instant::now(),
+        });
+
+        let get_statuses = |app: Router| async move {
+            let p_resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(ROUTE_ADMIN_PROFILES)
+                        .header(header::AUTHORIZATION, "Bearer sync-tok")
+                        .body(Body::empty())
+                        .expect("req"),
+                )
+                .await
+                .expect("resp");
+            let p_json: Value =
+                serde_json::from_str(&read_body_string(p_resp).await).expect("json");
+            let d_resp = app
+                .oneshot(
+                    Request::builder()
+                        .uri(ROUTE_ADMIN_DASHBOARD_SNAPSHOT)
+                        .header(header::AUTHORIZATION, "Bearer sync-tok")
+                        .body(Body::empty())
+                        .expect("req"),
+                )
+                .await
+                .expect("resp");
+            let d_json: Value =
+                serde_json::from_str(&read_body_string(d_resp).await).expect("json");
+            (
+                p_json["data"][0]["status"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_string(),
+                d_json["profiles"][0]["status"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_string(),
+            )
+        };
+
+        let (setup_st, dash_st) = get_statuses(app.clone()).await;
+        assert_eq!(setup_st, "blocked");
+        assert_eq!(dash_st, "blocked");
+
+        // 2. Bản ghi blocked đã quá 30 phút (stale) -> cả Setup & Dashboard cùng tự hạ về "ready".
+        limits
+            .upsert_record(hub_browser_host::ProfileLimitRecord {
+                provider: ProviderId::Gemini,
+                profile_id: "main".into(),
+                status: hub_browser_host::LimitStatus::Blocked,
+                plan_name: None,
+                reset_at_ms: None,
+                summary: "unusual traffic".into(),
+                checked_at_ms: now_ms - hub_browser_host::BLOCKED_STATUS_TTL_MS - 5_000,
+                model_cooldowns: Default::default(),
+            })
+            .expect("upsert stale blocked");
+
+        let (setup_st2, dash_st2) = get_statuses(app).await;
+        assert_eq!(setup_st2, "ready");
+        assert_eq!(dash_st2, "ready");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }

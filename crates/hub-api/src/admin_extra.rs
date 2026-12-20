@@ -12,8 +12,9 @@ use axum::extract::{Path, Query, State};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use hub_browser_host::{
-    default_login_url, detect_available_browsers, download_chrome_for_testing, CftPlatform,
-    LimitStatus, ProfileAuthStatus, ProfileStore,
+    default_login_url, detect_available_browsers, download_chrome_for_testing,
+    is_active_blocked_record, CftPlatform, LimitStatus, ProfileAuthStatus, ProfileLimitRecord,
+    ProfileMeta, ProfileStore,
 };
 use hub_core::{BrowserSurfaceHost, BrowserWindowMode, HubConfig, HubError, ProviderId};
 use hub_turn_engine::TurnTraceRecord;
@@ -62,6 +63,42 @@ fn unix_now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// Nguồn chân lý duy nhất để xác định trạng thái hiển thị của profile trên cả Setup và Dashboard.
+/// Trả về `(status_slug, active_reset_at_ms, is_blocked, is_exhausted)`.
+pub(crate) fn resolve_effective_profile_status(
+    meta: &ProfileMeta,
+    lim: Option<&ProfileLimitRecord>,
+    login_in_progress: bool,
+    now_ms: u64,
+) -> (&'static str, Option<u64>, bool, bool) {
+    let reset_at_ms = lim.and_then(|r| r.reset_at_ms).filter(|&ts| ts > now_ms);
+    let is_blocked = !meta.disabled
+        && lim.is_some_and(|r| is_active_blocked_record(r, meta.last_used_at_ms, now_ms));
+    let is_exhausted = !meta.disabled
+        && (reset_at_ms.is_some() || lim.is_some_and(|r| r.status == LimitStatus::Exhausted));
+
+    let status = if login_in_progress {
+        "signing_in"
+    } else if meta.disabled {
+        "paused"
+    } else if is_blocked {
+        "blocked"
+    } else if meta.auth_status == ProfileAuthStatus::SignedOut
+        || lim.is_some_and(|r| r.status == LimitStatus::SignedOut)
+    {
+        "signed_out"
+    } else if is_exhausted {
+        "cooldown"
+    } else if meta.auth_status == ProfileAuthStatus::Unknown && meta.provider != ProviderId::DuckAi
+    {
+        "needs_sign_in"
+    } else {
+        "ready"
+    };
+
+    (status, reset_at_ms, is_blocked, is_exhausted)
+}
+
 #[utoipa::path(
     get,
     path = "/admin/profiles",
@@ -82,35 +119,12 @@ pub async fn admin_list_profiles(State(state): State<ApiAppState>) -> Response {
             .get_record(p.provider, &p.id)
             .ok()
             .flatten();
-        let reset_at_ms = lim
-            .as_ref()
-            .and_then(|r| r.reset_at_ms)
-            .filter(|&ts| ts > now_ms);
         let login_in_progress = match &state.chrome_host {
             Some(host) => host.is_login_in_progress(p.provider, &p.id).await,
             None => false,
         };
-        let status = if login_in_progress {
-            "signing_in"
-        } else if p.disabled {
-            "paused"
-        } else if p.auth_status == ProfileAuthStatus::SignedOut
-            || lim
-                .as_ref()
-                .is_some_and(|r| r.status == LimitStatus::SignedOut)
-        {
-            "signed_out"
-        } else if reset_at_ms.is_some()
-            || lim
-                .as_ref()
-                .is_some_and(|r| r.status == LimitStatus::Exhausted && r.reset_at_ms.is_some())
-        {
-            "cooldown"
-        } else if p.auth_status == ProfileAuthStatus::Unknown && p.provider != ProviderId::DuckAi {
-            "needs_sign_in"
-        } else {
-            "ready"
-        };
+        let (status, reset_at_ms, _, _) =
+            resolve_effective_profile_status(&p, lim.as_ref(), login_in_progress, now_ms);
         let session_refresh_due = p.is_session_refresh_due(now_ms);
         items.push(ProfileItemDto {
             id: p.id,

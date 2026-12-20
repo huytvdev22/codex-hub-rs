@@ -32,8 +32,9 @@ pub use failover_stores::{
 };
 pub use host::{ManagedChromeHost, ManagedChromeHostConfig, ProfileRuntimeInfo};
 pub use limits::{
-    classify_limit_status, is_unusual_traffic_summary, normalize_model_slug, LimitStatus,
-    LimitStore, ProfileLimitRecord, DEFAULT_QUOTA_COOLDOWN_MS,
+    classify_limit_status, is_active_blocked_record, is_unusual_traffic_summary,
+    normalize_model_slug, LimitStatus, LimitStore, ProfileLimitRecord, BLOCKED_STATUS_TTL_MS,
+    DEFAULT_QUOTA_COOLDOWN_MS,
 };
 pub use locator::{detect_available_browsers, select_best_browser, BrowserKind, DetectedBrowser};
 pub use pool::{

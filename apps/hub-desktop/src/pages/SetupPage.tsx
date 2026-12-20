@@ -134,6 +134,7 @@ export function SetupPage({
   const statusLabel = (p: ProfileItem) => {
     if (p.loginInProgress || p.status === "signing_in") return "Signing in...";
     if (p.status === "paused") return "Paused";
+    if (p.status === "blocked") return "Blocked / CAPTCHA";
     if (p.status === "signed_out") return "Signed out";
     if (p.status === "needs_sign_in") return t("setup.statusNeedsSignIn");
     if (p.status === "cooldown") {
@@ -247,7 +248,11 @@ export function SetupPage({
                       </div>
                       <span
                         className={`badge ${
-                          p.loginInProgress || p.status === "needs_sign_in" ? "cooldown" : p.status
+                          p.status === "blocked"
+                            ? "error"
+                            : p.loginInProgress || p.status === "needs_sign_in"
+                              ? "cooldown"
+                              : p.status
                         }`}
                       >
                         {statusLabel(p)}

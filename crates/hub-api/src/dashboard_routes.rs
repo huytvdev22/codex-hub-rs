@@ -6,8 +6,7 @@ use axum::extract::State;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::Json;
 use hub_browser_host::{
-    detect_available_browsers, is_unusual_traffic_summary, measure_total_cache_bytes, LimitStatus,
-    ProfileAuthStatus, ProfileRuntimeInfo, ProfileStore,
+    detect_available_browsers, measure_total_cache_bytes, ProfileRuntimeInfo, ProfileStore,
 };
 use hub_codex_integration::inspect_codex_integration;
 use hub_core::{HubConfig, ProviderId};
@@ -17,7 +16,7 @@ use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use sysinfo::{Pid, ProcessStatus, ProcessesToUpdate, System};
+use sysinfo::{Pid, ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, System, UpdateKind};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use utoipa::ToSchema;
@@ -249,7 +248,15 @@ fn sample_resources_blocking(
         }
     }
 
-    st.system.refresh_processes(ProcessesToUpdate::All, true);
+    st.system.refresh_processes_specifics(
+        ProcessesToUpdate::All,
+        true,
+        ProcessRefreshKind::nothing()
+            .with_memory()
+            .with_cpu()
+            .with_cmd(UpdateKind::OnlyIfNotSet)
+            .with_exe(UpdateKind::OnlyIfNotSet),
+    );
     let self_pid = Pid::from_u32(std::process::id());
     let managed_set: HashSet<Pid> = managed_pids.iter().copied().map(Pid::from_u32).collect();
     let profiles_marker = hub_home.join("profiles").display().to_string();
@@ -320,13 +327,21 @@ fn sample_resources_blocking(
         chrome_cpu_pct += proc_info.cpu_usage();
         chrome_procs = chrome_procs.saturating_add(1);
 
-        if cmdline.contains("--type=renderer") {
+        let proc_name_lower = proc_info.name().to_string_lossy().to_ascii_lowercase();
+        let exe_lower = proc_info
+            .exe()
+            .map(|p| p.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        let is_renderer = cmdline.contains("--type=renderer")
+            || proc_name_lower.contains("renderer")
+            || exe_lower.contains("renderer");
+        if is_renderer {
             renderers = renderers.saturating_add(1);
             if rss_mb >= HEAVY_RENDERER_THRESHOLD_MB {
                 heavy_renderers = heavy_renderers.saturating_add(1);
             }
         }
-        if cmdline.contains("--extension-process") {
+        if cmdline.contains("--extension-process") || proc_name_lower.contains("extension") {
             extension_procs = extension_procs.saturating_add(1);
         }
     }
@@ -509,42 +524,17 @@ pub async fn build_dashboard_snapshot(state: &ApiAppState) -> DashboardSnapshotD
             .get_record(p.provider, &p.id)
             .ok()
             .flatten();
-        let reset_at_ms = lim
-            .as_ref()
-            .and_then(|r| r.reset_at_ms)
-            .filter(|&ts| ts > now_ms);
         let login_in_progress = match &state.chrome_host {
             Some(host) => host.is_login_in_progress(p.provider, &p.id).await,
             None => false,
         };
-        let is_blocked = lim.as_ref().is_some_and(|r| {
-            r.status == LimitStatus::Blocked || is_unusual_traffic_summary(&r.summary)
-        });
-        let is_exhausted = !p.disabled
-            && (reset_at_ms.is_some()
-                || lim
-                    .as_ref()
-                    .is_some_and(|r| r.status == LimitStatus::Exhausted));
-
-        let status = if login_in_progress {
-            "signing_in"
-        } else if p.disabled {
-            "paused"
-        } else if is_blocked {
-            "blocked"
-        } else if p.auth_status == ProfileAuthStatus::SignedOut
-            || lim
-                .as_ref()
-                .is_some_and(|r| r.status == LimitStatus::SignedOut)
-        {
-            "signed_out"
-        } else if is_exhausted {
-            "cooldown"
-        } else if p.auth_status == ProfileAuthStatus::Unknown && p.provider != ProviderId::DuckAi {
-            "needs_sign_in"
-        } else {
-            "ready"
-        };
+        let (status, reset_at_ms, is_blocked, is_exhausted) =
+            crate::admin_extra::resolve_effective_profile_status(
+                &p,
+                lim.as_ref(),
+                login_in_progress,
+                now_ms,
+            );
 
         let rt_key = (p.provider, p.id.trim().to_ascii_lowercase());
         let active_tabs = runtime_stats.get(&rt_key).map_or(0, |r| r.active_tabs);

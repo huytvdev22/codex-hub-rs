@@ -1638,6 +1638,9 @@ impl WebTurnEngine {
         };
         let _ = self.telemetry.append_performance(&trace);
         let _ = self.telemetry.write_turn_trace(&trace);
+        let _ = self.limits.clear_blocked_if_present(provider, profile_id);
+        let _ = hub_browser_host::ProfileStore::new(self.telemetry.hub_home())
+            .touch_last_used(provider, profile_id);
         let _ = self
             .telemetry
             .append_response_parse(&ResponseParseLogRecord {
@@ -1679,6 +1682,11 @@ impl WebTurnEngine {
             _ if hub_browser_host::is_unusual_traffic_summary(&msg) => ("blocked", "blocked"),
             _ => ("error", "browser"),
         };
+        if status == "blocked" && category == "blocked" {
+            let _ = self
+                .limits
+                .record_blocked(provider, profile_id, &preview_text(&msg, 240));
+        }
         let now_ms = unix_now_ms();
         let _ = self.telemetry.write_turn_trace(&TurnTraceRecord {
             trace_id: trace_id.to_string(),

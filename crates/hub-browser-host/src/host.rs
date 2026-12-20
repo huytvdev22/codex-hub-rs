@@ -442,11 +442,17 @@ impl ManagedChromeHost {
         hub_core::ensure_private_dir(&user_data_dir)?;
         let browser_exe = self.resolve_browser_executable()?;
 
+        let initial_url = if mode == BrowserWindowMode::Headed {
+            crate::profile::default_login_url(key.provider)
+        } else {
+            "about:blank"
+        };
         let (child, ws_url, debug_port) = spawn_chrome_with_cdp(
             &browser_exe,
             &user_data_dir,
             mode,
             self.config.hub_config.mute_browser_audio,
+            initial_url,
         )
         .await?;
 
@@ -1043,7 +1049,66 @@ impl BrowserSurfaceHost for ManagedChromeHost {
         let key = ProfileKey::new(provider, profile_id);
         let p_lock = self.lock_for_profile(&key).await;
         let _guard = p_lock.lock().await;
-        self.ensure_profile_process(&key, mode).await
+        self.ensure_profile_process(&key, mode).await?;
+
+        if mode == BrowserWindowMode::Headed {
+            let cdp_opt = {
+                let st = self.state.lock().await;
+                st.processes.get(&key).map(|p| Arc::clone(&p.cdp))
+            };
+            if let Some(cdp) = cdp_opt {
+                if let Ok(res) = cdp
+                    .send_command(
+                        "Target.getTargets",
+                        json!({}),
+                        None,
+                        Duration::from_millis(1_500),
+                    )
+                    .await
+                {
+                    let pages: Vec<(String, String)> = res
+                        .get("targetInfos")
+                        .and_then(Value::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter(|it| it.get("type").and_then(Value::as_str) == Some("page"))
+                                .filter_map(|it| {
+                                    Some((
+                                        it.get("targetId")?.as_str()?.to_string(),
+                                        it.get("url")
+                                            .and_then(Value::as_str)
+                                            .unwrap_or("")
+                                            .to_string(),
+                                    ))
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let all_blank = pages.is_empty()
+                        || pages.iter().all(|(_, u)| {
+                            u.is_empty() || u == "about:blank" || u.starts_with("chrome://newtab")
+                        });
+                    if all_blank {
+                        let target_url = crate::profile::default_login_url(provider);
+                        if cdp
+                            .send_command(
+                                "Target.createTarget",
+                                json!({ "url": target_url }),
+                                None,
+                                CDP_CMD_TIMEOUT,
+                            )
+                            .await
+                            .is_ok()
+                        {
+                            for (tid, _) in pages {
+                                Self::close_target_raw(&cdp, &tid).await;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1053,6 +1118,7 @@ async fn spawn_chrome_with_cdp(
     user_data_dir: &Path,
     mode: BrowserWindowMode,
     mute_audio: bool,
+    initial_url: &str,
 ) -> Result<(Child, String, u16), HubError> {
     // Xóa file DevToolsActivePort cũ nếu còn sót từ lần crash trước.
     let active_port_file = user_data_dir.join("DevToolsActivePort");
@@ -1075,7 +1141,7 @@ async fn spawn_chrome_with_cdp(
         .arg("--disable-backgrounding-occluded-windows")
         .arg("--disable-renderer-backgrounding")
         .arg("--disable-features=Translate,BackForwardCache,MediaRouter,OptimizationHints,InterestFeedContentSuggestions")
-        .arg("about:blank")
+        .arg(initial_url)
         .kill_on_drop(true)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
