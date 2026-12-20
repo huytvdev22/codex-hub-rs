@@ -1,9 +1,11 @@
 //! Dịch vụ trợ lý cục bộ chạy **in-process** trên cùng `WebTurnEngine`.
 //! Tách biệt namespace hội thoại (`assistant:...`) với Codex CLI.
 
+pub mod memory;
 pub mod personalization;
 pub mod skills;
 
+pub use memory::{MemoryFiles, MemoryFilesStore, MemoryTab, MEMORY_DIR_NAME};
 pub use personalization::{PersonalizationConfig, PersonalizationStore, PERSONALIZATION_FILE};
 pub use skills::{SkillItem, SkillsConfig, SkillsManager, SkillsSnapshot, SKILLS_CONFIG_FILE};
 
@@ -21,7 +23,7 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
 pub const ASSISTANT_CONFIG_FILE: &str = "assistant.json";
@@ -108,6 +110,26 @@ impl AssistantConfig {
     }
 }
 
+/// Tùy chọn chi tiết khi chạy lượt chat trợ lý (dùng cho `hub-telegram`).
+#[derive(Debug, Default, Clone)]
+pub struct AssistantChatOptions<'a> {
+    pub turn_id: Option<String>,
+    pub model_override: Option<&'a str>,
+    pub reasoning_effort: Option<&'a str>,
+    pub extra_instructions: Option<&'a str>,
+}
+
+/// Kết quả chi tiết của một lượt chat trợ lý kèm metadata hiệu năng.
+#[derive(Debug, Clone)]
+pub struct AssistantChatResult {
+    pub turn_id: String,
+    pub content: String,
+    pub model: String,
+    pub reasoning_effort: String,
+    pub worked_ms: u64,
+    pub extraction_source: String,
+}
+
 /// Dịch vụ Assistant dùng chung cho `/clients/assistant/v1/*` và `hub-telegram`.
 #[derive(Clone)]
 pub struct AssistantService {
@@ -131,6 +153,18 @@ impl AssistantService {
         cfg.save(&self.hub_home)?;
         self.append_audit("admin", "save_config", "Cập nhật cấu hình Assistant", true);
         Ok(())
+    }
+
+    pub fn hub_home(&self) -> &Path {
+        &self.hub_home
+    }
+
+    pub fn engine(&self) -> &Arc<WebTurnEngine> {
+        &self.engine
+    }
+
+    pub fn memory(&self) -> MemoryFilesStore {
+        MemoryFilesStore::new(&self.hub_home)
     }
 
     pub fn personalization(&self) -> PersonalizationStore {
@@ -255,6 +289,9 @@ impl AssistantService {
                 if let Some(prefix) = self.personalization().build_prompt_prefix() {
                     instruction_parts.push(prefix);
                 }
+                if let Some(mem_section) = self.memory().build_memory_section() {
+                    instruction_parts.push(mem_section);
+                }
             }
             if !instruction_parts.is_empty() {
                 let has_instructions = obj
@@ -293,35 +330,62 @@ impl AssistantService {
         raw
     }
 
-    /// Thực thi một lượt chat văn bản ngắn (dùng trực tiếp bởi `hub-telegram`).
-    pub async fn run_text_chat(
+    /// Thực thi lượt chat văn bản với đầy đủ tùy chọn (`turn_id`, `reasoning_effort`, `extra_instructions`).
+    pub async fn run_text_chat_with_options(
         &self,
         chat_key: &str,
         prompt: &str,
-        model_override: Option<&str>,
-    ) -> Result<String, HubError> {
+        opts: AssistantChatOptions<'_>,
+    ) -> Result<AssistantChatResult, HubError> {
         let cfg = self.get_config()?;
-        let model = model_override
+        let model = opts
+            .model_override
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .unwrap_or(&cfg.default_model);
+            .unwrap_or(&cfg.default_model)
+            .to_string();
+        let effort_opt = opts
+            .reasoning_effort
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let turn_id = opts
+            .turn_id
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| format!("asst_{}", Uuid::new_v4()));
 
-        let payload = self.prepare_payload(json!({
+        let mut payload = self.prepare_payload(json!({
             "model": model,
             "stream": false,
             "input": prompt,
             "metadata": { "thread_id": chat_key }
         }));
+
+        if let Some(extra) = opts
+            .extra_instructions
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if let Some(obj) = payload.as_object_mut() {
+                let merged = match obj.get("instructions").and_then(Value::as_str) {
+                    Some(prev) if !prev.trim().is_empty() => format!("{prev}\n\n{extra}"),
+                    _ => extra.to_string(),
+                };
+                obj.insert("instructions".to_string(), Value::String(merged));
+            }
+        }
+
         let normalized = CodexPayloadNormalizer::normalize(&payload)?;
-        self.record_thread(&format!("assistant:{chat_key}"), prompt, model);
+        self.record_thread(&format!("assistant:{chat_key}"), prompt, &model);
+        let started = Instant::now();
         let out = self
             .engine
             .execute_turn(
                 TurnExecutionRequest {
-                    turn_id: format!("asst_{}", Uuid::new_v4()),
+                    turn_id: turn_id.clone(),
                     normalized,
                     explicit_profile_id: None,
-                    reasoning_effort: None,
+                    reasoning_effort: effort_opt.clone(),
                     retain_surface: true,
                     raw_passthrough: false,
                     client_type: TurnClientType::Assistant,
@@ -329,6 +393,7 @@ impl AssistantService {
                 None,
             )
             .await;
+        let worked_ms = started.elapsed().as_millis() as u64;
         self.append_audit(
             "assistant",
             "chat_turn",
@@ -337,21 +402,58 @@ impl AssistantService {
         );
         let out = out?;
 
-        match out {
-            TurnOutcome::FinalAnswer { content, .. } => Ok(content),
+        let (content, extraction_source) = match out {
+            TurnOutcome::FinalAnswer {
+                content,
+                extraction_source,
+                ..
+            } => (content, extraction_source),
             TurnOutcome::ToolCalls {
-                commentary, calls, ..
+                commentary,
+                calls,
+                extraction_source,
+                ..
             } => {
-                if let Some(c) = commentary.filter(|s| !s.trim().is_empty()) {
-                    Ok(c)
+                let text = if let Some(c) = commentary.filter(|s| !s.trim().is_empty()) {
+                    c
                 } else {
-                    Ok(format!(
+                    format!(
                         "Đã nhận {} yêu cầu công cụ (không hỗ trợ thực thi cục bộ qua Telegram).",
                         calls.len()
-                    ))
-                }
+                    )
+                };
+                (text, extraction_source)
             }
-        }
+        };
+
+        Ok(AssistantChatResult {
+            turn_id,
+            content,
+            model,
+            reasoning_effort: effort_opt.unwrap_or_else(|| "default".to_string()),
+            worked_ms,
+            extraction_source,
+        })
+    }
+
+    /// Thực thi một lượt chat văn bản ngắn (dùng trực tiếp bởi `hub-telegram`).
+    pub async fn run_text_chat(
+        &self,
+        chat_key: &str,
+        prompt: &str,
+        model_override: Option<&str>,
+    ) -> Result<String, HubError> {
+        let res = self
+            .run_text_chat_with_options(
+                chat_key,
+                prompt,
+                AssistantChatOptions {
+                    model_override,
+                    ..AssistantChatOptions::default()
+                },
+            )
+            .await?;
+        Ok(res.content)
     }
 
     pub async fn generate_image(
