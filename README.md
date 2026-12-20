@@ -1,4 +1,4 @@
-# codex-hub-rs (v1.3.0 — Full Ecosystem Parity)
+# codex-hub-rs (v1.4.0 — Realtime Dashboard & Full Telegram Menu)
 
 Phiên bản **Rust thế hệ mới** của **Codex Hub** — cổng chuyển tiếp OpenAI Responses API cục bộ điều khiển **6 Web AI adapters**, **Image API**, **AI Studio Parallel TTS**, **Desktop Tauri v2 Control Center**, và **Assistant / Telegram in-process** thông qua **Rust CDP** và **Managed Chrome/Edge Multi-Profile**.
 
@@ -33,6 +33,7 @@ Phiên bản **Rust thế hệ mới** của **Codex Hub** — cổng chuyển t
 - [ARCHITECTURE.md](./ARCHITECTURE.md) — Kiến trúc tổng thể, sơ đồ Mermaid, HTTP API contract.
 - [DESIGN.md](./DESIGN.md) — Design Tokens, bố cục Desktop Tauri v2, CLI UX.
 - [docs/plans/ROADMAP.md](./docs/plans/ROADMAP.md) — Lộ trình 6 chặng (6/6 hoàn tất).
+- [docs/releases/v1.4.0.md](./docs/releases/v1.4.0.md) — Release Notes v1.4.0.
 - [docs/releases/v1.3.0.md](./docs/releases/v1.3.0.md) — Release Notes v1.3.0.
 - [docs/troubleshooting/README.md](./docs/troubleshooting/README.md) — Tra cứu lỗi nhanh.
 

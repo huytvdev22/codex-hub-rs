@@ -310,7 +310,7 @@ function AppShell() {
             {toast ? (
               <div className="toast">{toast}</div>
             ) : (
-              <span className="mono">v{health?.version ?? "1.3.0"}</span>
+              <span className="mono">v{health?.version ?? "1.4.0"}</span>
             )}
             <button
               className="btn"
