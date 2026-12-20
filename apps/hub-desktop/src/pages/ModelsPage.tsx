@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { RefreshCw, RotateCcw } from "lucide-react";
 import { hubApi, ModelItem } from "../lib/api";
+import { useI18n } from "../lib/i18n";
 
 const PROVIDER_OPTIONS = [
   { id: "gemini", label: "Google Gemini" },
@@ -12,6 +13,7 @@ const PROVIDER_OPTIONS = [
 ];
 
 export function ModelsPage({ notify }: { notify: (msg: string) => void }) {
+  const { t } = useI18n();
   const [models, setModels] = useState<ModelItem[]>([]);
   const [selectedProvider, setSelectedProvider] = useState("gemini");
   const [providerEnabled, setProviderEnabled] = useState<Record<string, boolean>>({
@@ -88,11 +90,8 @@ export function ModelsPage({ notify }: { notify: (msg: string) => void }) {
     <div className="page-container">
       <div className="between">
         <div>
-          <h1 className="page-title">Models</h1>
-          <p className="page-desc">
-            Luôn ưu tiên <code>gemini/auto</code> ở đầu danh sách (<code>priority: 0</code>) và hỗ trợ
-            đủ 6 Web AI providers. Có thể bật/tắt từng provider, model hoặc override reasoning level.
-          </p>
+          <h1 className="page-title">{t("models.title")}</h1>
+          <p className="page-desc">{t("models.desc")}</p>
         </div>
         <div className="row">
           <select

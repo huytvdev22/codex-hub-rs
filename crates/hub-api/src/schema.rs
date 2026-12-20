@@ -208,6 +208,10 @@ pub struct ProfileItemDto {
     pub login_in_progress: bool,
     pub reset_at_ms: Option<u64>,
     pub last_used_at_ms: Option<u64>,
+    #[serde(default)]
+    pub session_refresh_reminder_at_ms: Option<u64>,
+    #[serde(default)]
+    pub session_refresh_due: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]

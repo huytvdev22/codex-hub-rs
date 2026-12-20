@@ -20,7 +20,64 @@ pub enum LimitStatus {
     Warning,
     Exhausted,
     SignedOut,
+    Blocked,
+    Unavailable,
     Error,
+}
+
+impl LimitStatus {
+    pub fn as_slug(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Warning => "warning",
+            Self::Exhausted => "exhausted",
+            Self::SignedOut => "signed_out",
+            Self::Blocked => "blocked",
+            Self::Unavailable => "unavailable",
+            Self::Error => "error",
+        }
+    }
+}
+
+/// Kiểm tra chuỗi tóm tắt có mang dấu hiệu chặn bot / *unusual traffic* không.
+pub fn is_unusual_traffic_summary(summary: &str) -> bool {
+    let lower = summary.to_ascii_lowercase();
+    [
+        "unusual traffic",
+        "our systems have detected",
+        "not a robot",
+        "captcha",
+        "verify you are human",
+        "about this page",
+    ]
+    .iter()
+    .any(|m| lower.contains(m))
+}
+
+/// Phân loại trạng thái hạn mức thực tế từ cờ `exhausted` và nội dung tóm tắt.
+/// Không khóa nhầm chat routing khi `/usage` bị chặn bot (`Blocked`/`Unavailable`).
+pub fn classify_limit_status(exhausted: bool, summary: &str) -> LimitStatus {
+    let trimmed = summary.trim();
+    if is_unusual_traffic_summary(trimmed) {
+        return LimitStatus::Blocked;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if trimmed.is_empty()
+        || [
+            "unavailable",
+            "failed to read",
+            "could not load",
+            "không thể đọc",
+        ]
+        .iter()
+        .any(|m| lower.contains(m))
+    {
+        return LimitStatus::Unavailable;
+    }
+    if exhausted {
+        return LimitStatus::Exhausted;
+    }
+    LimitStatus::Ok
 }
 
 /// Bản ghi hạn mức và cooldown từng model của một profile.
@@ -301,5 +358,33 @@ mod tests {
             .expect("check expired"));
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn classifies_unusual_traffic_as_blocked_never_ok() {
+        assert_eq!(
+            classify_limit_status(
+                false,
+                "About this page | Our systems have detected unusual traffic from your computer network."
+            ),
+            LimitStatus::Blocked
+        );
+        assert_eq!(
+            classify_limit_status(false, "Please verify you are human (CAPTCHA)"),
+            LimitStatus::Blocked
+        );
+        assert_eq!(classify_limit_status(false, ""), LimitStatus::Unavailable);
+        assert_eq!(
+            classify_limit_status(false, "Usage page failed to read"),
+            LimitStatus::Unavailable
+        );
+        assert_eq!(
+            classify_limit_status(true, "Limit reached until 18:00"),
+            LimitStatus::Exhausted
+        );
+        assert_eq!(
+            classify_limit_status(false, "Pro plan · 20% used"),
+            LimitStatus::Ok
+        );
     }
 }

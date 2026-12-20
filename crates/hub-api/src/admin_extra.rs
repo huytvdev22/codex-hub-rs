@@ -101,6 +101,7 @@ pub async fn admin_list_profiles(State(state): State<ApiAppState>) -> Response {
         } else {
             "ready"
         };
+        let session_refresh_due = p.is_session_refresh_due(now_ms);
         items.push(ProfileItemDto {
             id: p.id,
             provider: p.provider.as_slug().to_string(),
@@ -111,6 +112,8 @@ pub async fn admin_list_profiles(State(state): State<ApiAppState>) -> Response {
             login_in_progress,
             reset_at_ms,
             last_used_at_ms: p.last_used_at_ms,
+            session_refresh_reminder_at_ms: p.session_refresh_reminder_at_ms,
+            session_refresh_due,
         });
     }
     Json(ProfilesListResponse {
@@ -146,6 +149,8 @@ pub async fn admin_create_profile(
             login_in_progress: false,
             reset_at_ms: None,
             last_used_at_ms: meta.last_used_at_ms,
+            session_refresh_reminder_at_ms: meta.session_refresh_reminder_at_ms,
+            session_refresh_due: false,
         })
         .into_response(),
         Err(err) => error_response(&err),

@@ -6,6 +6,7 @@ pub mod ecosystem_routes;
 pub mod media;
 pub mod monitoring_routes;
 pub mod parity_routes;
+pub mod polish_routes;
 pub mod routes;
 pub mod schema;
 pub mod sse;
@@ -60,6 +61,10 @@ pub use parity_routes::{
     ROUTE_ADMIN_TELEGRAM, ROUTE_ADMIN_TELEGRAM_START, ROUTE_ADMIN_TELEGRAM_STOP,
     ROUTE_ASSISTANT_IMAGES_EDIT, ROUTE_ASSISTANT_IMAGES_GEN, ROUTE_ASSISTANT_MODELS,
     ROUTE_ASSISTANT_RESPONSES, ROUTE_ASSISTANT_RESPONSES_COMPACT,
+};
+pub use polish_routes::{
+    ROUTE_ADMIN_DIAG_OPEN_TRACE, ROUTE_ADMIN_PROFILE_REFRESH_REMINDER, ROUTE_ADMIN_UI_STATE,
+    ROUTE_ADMIN_UPDATER_CHECK, ROUTE_ADMIN_UPDATER_IGNORE, ROUTE_ADMIN_UPDATER_SETTINGS,
 };
 pub use routes::{
     build_openapi_3_0_3_json, ApiDoc, REGISTERED_API_ROUTES, ROUTE_ADMIN_CANCEL_TURN,
@@ -454,6 +459,31 @@ pub fn build_router(state: ApiAppState) -> Router {
         .route(
             ROUTE_ADMIN_CODEX_AUTO_COMPACT,
             put(ecosystem_routes::admin_codex_auto_compact),
+        )
+        .route(
+            ROUTE_ADMIN_DIAG_OPEN_TRACE,
+            post(polish_routes::admin_open_diagnostic_trace),
+        )
+        .route(
+            ROUTE_ADMIN_PROFILE_REFRESH_REMINDER,
+            post(polish_routes::admin_snooze_profile_reminder),
+        )
+        .route(
+            ROUTE_ADMIN_UI_STATE,
+            get(polish_routes::admin_get_ui_state).put(polish_routes::admin_update_ui_state),
+        )
+        .route(
+            ROUTE_ADMIN_UPDATER_SETTINGS,
+            get(polish_routes::admin_get_updater_settings)
+                .put(polish_routes::admin_update_updater_settings),
+        )
+        .route(
+            ROUTE_ADMIN_UPDATER_CHECK,
+            post(polish_routes::admin_check_updates),
+        )
+        .route(
+            ROUTE_ADMIN_UPDATER_IGNORE,
+            post(polish_routes::admin_ignore_update),
         )
         .route_layer(middleware::from_fn_with_state(
             state.clone(),

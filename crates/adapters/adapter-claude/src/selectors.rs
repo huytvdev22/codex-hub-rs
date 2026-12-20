@@ -15,6 +15,14 @@ pub const CLAUDE_ACTION_BAR_COPY: &str =
     "button[data-testid=\"action-bar-copy\"], button[data-action=\"copy\"][aria-label=\"Copy\"], [data-testid=\"message-actions\"] button[aria-label=\"Copy\"]";
 pub const CLAUDE_MODEL_SELECTOR_TRIGGER: &str = "button[data-testid=\"model-selector-dropdown\"]";
 pub const CLAUDE_OPEN_MENU: &str = "[role=\"menu\"]";
+pub const CLAUDE_EFFORT_PICKER_TRIGGER: &str = concat!(
+    "button[data-testid*=\"effort\" i], ",
+    "button[aria-label*=\"effort\" i], ",
+    "button[aria-label*=\"reasoning\" i], ",
+    "button[aria-label*=\"thinking\" i]"
+);
+pub const CLAUDE_EFFORT_MENU_ITEM: &str =
+    "[role=\"menu\"] [role=\"menuitemradio\"], [role=\"menu\"] [role=\"menuitem\"], [role=\"listbox\"] [role=\"option\"]";
 pub const CLAUDE_NOTICES: &str =
     "[data-testid=\"hub-composer-notices\"], [data-testid=\"hub-turn-failure-announcer\"], [role=\"alert\"], [data-cds=\"Banner\"]";
 pub const CLAUDE_USAGE_LIMIT_BANNER: &str =

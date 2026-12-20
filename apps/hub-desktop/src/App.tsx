@@ -1,14 +1,19 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   Activity,
   AlertTriangle,
   Bot,
+  Globe,
   Layers,
+  PanelLeftClose,
+  PanelLeftOpen,
   Puzzle,
   ServerCog,
   Settings,
 } from "lucide-react";
-import { getApiBaseUrl, getGatewayInfo, HealthzResponse, hubApi } from "./lib/api";
+import { OnboardingModal } from "./components/OnboardingModal";
+import { getApiBaseUrl, getGatewayInfo, HealthzResponse, hubApi, UiState } from "./lib/api";
+import { I18nProvider, Lang, useI18n } from "./lib/i18n";
 import { AssistantPage } from "./pages/AssistantPage";
 import { EcosystemPage } from "./pages/EcosystemPage";
 import { ModelsPage } from "./pages/ModelsPage";
@@ -18,22 +23,104 @@ import { SetupPage } from "./pages/SetupPage";
 
 type Route = "setup" | "models" | "monitoring" | "ecosystem" | "assistant" | "settings";
 
-export function App() {
+const LS_KEY = "codex_hub_ui_state_v1";
+
+function loadLocalUiState(): UiState {
+  try {
+    const raw = window.localStorage.getItem(LS_KEY);
+    if (raw) {
+      const p = JSON.parse(raw) as Partial<UiState>;
+      return {
+        language: p.language === "en" ? "en" : "vi",
+        onboardingCompleted: Boolean(p.onboardingCompleted),
+        sidebarOpen: p.sidebarOpen !== false,
+        sidebarWidth: Math.min(420, Math.max(240, Number(p.sidebarWidth) || 248)),
+        autoStart: Boolean(p.autoStart),
+      };
+    }
+  } catch {
+    // Bỏ qua lỗi localStorage.
+  }
+  return {
+    language: "vi",
+    onboardingCompleted: true,
+    sidebarOpen: true,
+    sidebarWidth: 248,
+    autoStart: false,
+  };
+}
+
+function AppShell() {
+  const { lang, setLang, t } = useI18n();
   const [route, setRoute] = useState<Route>("setup");
   const [health, setHealth] = useState<HealthzResponse | null>(null);
   const [baseUrl, setBaseUrl] = useState("http://127.0.0.1:17841");
   const [startupError, setStartupError] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
+  const [uiState, setUiState] = useState<UiState>(loadLocalUiState);
+  const [remoteUiLoaded, setRemoteUiLoaded] = useState(false);
+  const saveTimerRef = useRef<number | null>(null);
+  const draggingRef = useRef(false);
 
-  const notify = (msg: string) => {
+  const persistUiState = useCallback((next: UiState, immediate = false) => {
+    setUiState(next);
+    try {
+      window.localStorage.setItem(LS_KEY, JSON.stringify(next));
+    } catch {
+      // Bỏ qua lỗi quota.
+    }
+    const writeRemote = () => {
+      void hubApi.saveUiState(next).catch(() => undefined);
+    };
+    if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
+    if (immediate) writeRemote();
+    else saveTimerRef.current = window.setTimeout(writeRemote, 300);
+  }, []);
+
+  const notify = useCallback((msg: string) => {
     setToast(msg);
-    window.setTimeout(() => {
-      setToast((curr) => (curr === msg ? null : curr));
-    }, 3500);
-  };
+    if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = window.setTimeout(() => {
+      setToast(null);
+      toastTimerRef.current = null;
+    }, 4000);
+  }, []);
+
+  // Tự động xóa toast ngay khi chuyển tab trong sidebar.
+  useEffect(() => {
+    if (toastTimerRef.current) {
+      window.clearTimeout(toastTimerRef.current);
+      toastTimerRef.current = null;
+    }
+    setToast(null);
+  }, [route]);
 
   useEffect(() => {
     void getApiBaseUrl().then(setBaseUrl);
+    void hubApi
+      .getUiState()
+      .then((remote) => {
+        const normalized: UiState = {
+          language: remote.language === "en" ? "en" : "vi",
+          onboardingCompleted: Boolean(remote.onboardingCompleted),
+          sidebarOpen: remote.sidebarOpen !== false,
+          sidebarWidth: Math.min(420, Math.max(240, Number(remote.sidebarWidth) || 248)),
+          autoStart: Boolean(remote.autoStart),
+        };
+        setUiState(normalized);
+        setLang(normalized.language);
+        setRemoteUiLoaded(true);
+        try {
+          window.localStorage.setItem(LS_KEY, JSON.stringify(normalized));
+        } catch {
+          // Bỏ qua.
+        }
+      })
+      .catch(() => {
+        setRemoteUiLoaded(false);
+      });
+
     const tick = async () => {
       const info = await getGatewayInfo();
       if (info?.baseUrl) setBaseUrl(info.baseUrl.replace(/\/+$/, ""));
@@ -52,16 +139,63 @@ export function App() {
     void tick();
     const id = window.setInterval(() => void tick(), 4000);
     return () => window.clearInterval(id);
-  }, []);
+  }, [setLang]);
+
+  useEffect(() => {
+    const onMove = (e: MouseEvent) => {
+      if (!draggingRef.current) return;
+      const w = Math.min(420, Math.max(240, Math.round(e.clientX)));
+      setUiState((curr) => ({ ...curr, sidebarWidth: w, sidebarOpen: true }));
+    };
+    const onUp = () => {
+      if (!draggingRef.current) return;
+      draggingRef.current = false;
+      setUiState((curr) => {
+        persistUiState(curr);
+        return curr;
+      });
+    };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+    return () => {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+    };
+  }, [persistUiState]);
+
+  const handleLangChange = (nextLang: Lang) => {
+    setLang(nextLang);
+    persistUiState({ ...uiState, language: nextLang }, true);
+  };
+
+  const titleKey =
+    route === "setup"
+      ? "title.setup"
+      : route === "models"
+        ? "title.models"
+        : route === "monitoring"
+          ? "title.monitoring"
+          : route === "ecosystem"
+            ? "title.ecosystem"
+            : route === "assistant"
+              ? "title.assistant"
+              : "title.settings";
 
   return (
-    <div className="app-shell">
+    <div
+      className={`app-shell ${uiState.sidebarOpen ? "" : "sidebar-collapsed"}`}
+      style={
+        uiState.sidebarOpen
+          ? ({ ["--sidebar-width" as string]: `${uiState.sidebarWidth}px` } as React.CSSProperties)
+          : undefined
+      }
+    >
       <aside className="sidebar">
         <div className="brand">
           <div className="brand-mark">CH</div>
           <div>
             <div className="brand-title">Codex Hub</div>
-            <div className="brand-sub">Native Rust Control Center</div>
+            <div className="brand-sub">{t("app.subtitle")}</div>
           </div>
         </div>
 
@@ -70,83 +204,101 @@ export function App() {
             className={`nav-item ${route === "setup" ? "active" : ""}`}
             onClick={() => setRoute("setup")}
           >
-            <ServerCog size={16} /> Setup
+            <ServerCog size={16} /> {t("nav.setup")}
           </button>
           <button
             className={`nav-item ${route === "models" ? "active" : ""}`}
             onClick={() => setRoute("models")}
           >
-            <Layers size={16} /> Models
+            <Layers size={16} /> {t("nav.models")}
           </button>
           <button
             className={`nav-item ${route === "monitoring" ? "active" : ""}`}
             onClick={() => setRoute("monitoring")}
           >
-            <Activity size={16} /> Monitoring
+            <Activity size={16} /> {t("nav.monitoring")}
           </button>
           <button
             className={`nav-item ${route === "ecosystem" ? "active" : ""}`}
             onClick={() => setRoute("ecosystem")}
           >
-            <Puzzle size={16} /> Ecosystem
+            <Puzzle size={16} /> {t("nav.ecosystem")}
           </button>
           <button
             className={`nav-item ${route === "assistant" ? "active" : ""}`}
             onClick={() => setRoute("assistant")}
           >
-            <Bot size={16} /> Assistant
+            <Bot size={16} /> {t("nav.assistant")}
           </button>
           <button
             className={`nav-item ${route === "settings" ? "active" : ""}`}
             onClick={() => setRoute("settings")}
           >
-            <Settings size={16} /> Settings
+            <Settings size={16} /> {t("nav.settings")}
           </button>
         </nav>
 
         <div className="sidebar-footer">
           <div className="between">
-            <span style={{ fontSize: 12, color: "var(--color-text-secondary)" }}>Gateway</span>
+            <span style={{ fontSize: 12, color: "var(--color-text-secondary)" }}>
+              {t("gateway.label")}
+            </span>
             <span
               className={`badge ${
                 startupError ? "error" : health ? (health.draining ? "cooldown" : "ready") : "error"
               }`}
             >
               {startupError
-                ? "Port Conflict"
+                ? t("gateway.portConflict")
                 : health
                   ? health.draining
-                    ? "Draining"
-                    : "Running"
-                  : "Offline"}
+                    ? t("gateway.draining")
+                    : t("gateway.running")
+                  : t("gateway.offline")}
             </span>
           </div>
           <div className="mono" style={{ color: "var(--color-text-tertiary)" }}>
             {baseUrl}
           </div>
         </div>
+
+        <div
+          className="sidebar-resizer"
+          title="Drag to resize sidebar (240px–420px)"
+          onMouseDown={() => {
+            draggingRef.current = true;
+          }}
+        />
       </aside>
 
       <main className="main-area">
         <header className="titlebar">
-          <div style={{ fontSize: 13, color: "var(--color-text-secondary)" }}>
-            {route === "setup"
-              ? "Setup · Multi-Profile Browser Host"
-              : route === "models"
-                ? "Models · Catalog & Overrides"
-                : route === "monitoring"
-                  ? "Monitoring · Usage · Performance · Diagnostics"
-                  : route === "ecosystem"
-                    ? "Ecosystem · MCP · Personalization · Skills"
-                    : route === "assistant"
-                      ? "Assistant · Telegram Pairing · Audit"
-                      : "Settings · Low-Resource & Advanced"}
+          <div className="row" style={{ gap: 10 }}>
+            <button
+              className="btn"
+              style={{ height: 28, padding: "0 8px" }}
+              title={t("sidebar.toggle")}
+              onClick={() => persistUiState({ ...uiState, sidebarOpen: !uiState.sidebarOpen }, true)}
+            >
+              {uiState.sidebarOpen ? <PanelLeftClose size={14} /> : <PanelLeftOpen size={14} />}
+            </button>
+            <div style={{ fontSize: 13, color: "var(--color-text-secondary)" }}>{t(titleKey)}</div>
           </div>
-          {toast ? (
-            <div className="toast">{toast}</div>
-          ) : (
-            <span className="mono">v{health?.version ?? "1.0.0"}</span>
-          )}
+          <div className="row" style={{ gap: 8 }}>
+            {toast ? (
+              <div className="toast">{toast}</div>
+            ) : (
+              <span className="mono">v{health?.version ?? "1.0.0"}</span>
+            )}
+            <button
+              className="btn"
+              style={{ height: 28, padding: "0 8px", fontSize: 12 }}
+              onClick={() => handleLangChange(lang === "vi" ? "en" : "vi")}
+              title="Switch language VI/EN"
+            >
+              <Globe size={13} /> {lang.toUpperCase()}
+            </button>
+          </div>
         </header>
 
         {startupError && (
@@ -175,10 +327,41 @@ export function App() {
           {route === "monitoring" && <MonitoringPage notify={notify} />}
           {route === "ecosystem" && <EcosystemPage notify={notify} />}
           {route === "assistant" && <AssistantPage notify={notify} />}
-          {route === "settings" && <SettingsPage notify={notify} />}
+          {route === "settings" && (
+            <SettingsPage
+              notify={notify}
+              uiState={uiState}
+              onChangeUiState={(next) => {
+                setLang(next.language);
+                persistUiState(next, true);
+              }}
+              onReopenOnboarding={() =>
+                persistUiState({ ...uiState, onboardingCompleted: false }, true)
+              }
+            />
+          )}
         </div>
       </main>
+
+      {remoteUiLoaded && !uiState.onboardingCompleted && !startupError && (
+        <OnboardingModal
+          autoStart={uiState.autoStart}
+          onChangeAutoStart={(next) => persistUiState({ ...uiState, autoStart: next }, true)}
+          onChangeLang={handleLangChange}
+          onComplete={() => persistUiState({ ...uiState, onboardingCompleted: true }, true)}
+          notify={notify}
+        />
+      )}
     </div>
+  );
+}
+
+export function App() {
+  const [lang, setLang] = useState<Lang>(() => loadLocalUiState().language);
+  return (
+    <I18nProvider lang={lang} setLang={setLang}>
+      <AppShell />
+    </I18nProvider>
   );
 }
 

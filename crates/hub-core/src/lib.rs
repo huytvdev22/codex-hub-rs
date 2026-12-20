@@ -4,10 +4,14 @@ pub mod canonical;
 pub mod config;
 pub mod error;
 pub mod provider;
+pub mod service;
 pub mod traits;
+pub mod updater;
 
 pub use canonical::*;
 pub use config::*;
 pub use error::*;
 pub use provider::*;
+pub use service::*;
 pub use traits::*;
+pub use updater::*;

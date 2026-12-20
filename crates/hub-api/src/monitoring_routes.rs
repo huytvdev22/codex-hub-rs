@@ -192,7 +192,10 @@ pub struct ResourceSampleDto {
     pub process_rss_mb: f64,
     pub system_used_ram_mb: u64,
     pub system_total_ram_mb: u64,
+    /// System CPU (%) toàn máy (giữ tên trường `cpuPercent` để tương thích ngược).
     pub cpu_percent: f32,
+    pub system_cpu_percent: f32,
+    pub process_cpu_percent: f32,
 }
 
 impl From<ResourceSample> for ResourceSampleDto {
@@ -203,6 +206,8 @@ impl From<ResourceSample> for ResourceSampleDto {
             system_used_ram_mb: s.system_used_ram_mb,
             system_total_ram_mb: s.system_total_ram_mb,
             cpu_percent: s.cpu_percent,
+            system_cpu_percent: s.cpu_percent,
+            process_cpu_percent: s.process_cpu_percent,
         }
     }
 }

@@ -84,6 +84,22 @@ fn default_connector_name() -> String {
     "Codex Hub".to_string()
 }
 
+fn default_language() -> String {
+    "vi".to_string()
+}
+
+fn default_sidebar_width() -> u16 {
+    248
+}
+
+fn default_updater_channel() -> String {
+    "stable".to_string()
+}
+
+fn default_updater_repo() -> String {
+    "huytv/codex-hub-rs".to_string()
+}
+
 /// Cấu hình trung tâm được lưu tại `~/.codex-hub/config.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -110,6 +126,24 @@ pub struct HubConfig {
     pub connector_name: String,
     #[serde(default)]
     pub disable_codex_auto_compact: bool,
+    #[serde(default = "default_language")]
+    pub language: String,
+    #[serde(default)]
+    pub onboarding_completed: bool,
+    #[serde(default = "default_true")]
+    pub sidebar_open: bool,
+    #[serde(default = "default_sidebar_width")]
+    pub sidebar_width: u16,
+    #[serde(default)]
+    pub auto_start: bool,
+    #[serde(default = "default_updater_channel")]
+    pub updater_channel: String,
+    #[serde(default = "default_true")]
+    pub updater_auto_check: bool,
+    #[serde(default)]
+    pub updater_ignored_version: Option<String>,
+    #[serde(default = "default_updater_repo")]
+    pub updater_repo: String,
 }
 
 impl Default for HubConfig {
@@ -130,6 +164,15 @@ impl Default for HubConfig {
             use_saved_chats: true,
             connector_name: default_connector_name(),
             disable_codex_auto_compact: false,
+            language: default_language(),
+            onboarding_completed: false,
+            sidebar_open: true,
+            sidebar_width: default_sidebar_width(),
+            auto_start: false,
+            updater_channel: default_updater_channel(),
+            updater_auto_check: true,
+            updater_ignored_version: None,
+            updater_repo: default_updater_repo(),
         }
     }
 }

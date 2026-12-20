@@ -27,6 +27,8 @@ export interface ProfileItem {
   loginInProgress?: boolean;
   resetAtMs: number | null;
   lastUsedAtMs: number | null;
+  sessionRefreshReminderAtMs?: number | null;
+  sessionRefreshDue?: boolean;
 }
 
 export interface ModelItem {
@@ -69,6 +71,7 @@ export interface DiagnosticEntry {
   profileId: string;
   modelSlug: string;
   status: string;
+  category?: string | null;
   errorCode: string | null;
   rawResponsePreview: string;
   rawResponseChars: number;
@@ -454,7 +457,63 @@ export const hubApi = {
   getTelegramPairingStatus: () => request<TelegramPairingState>("/admin/telegram/pair/status"),
   cancelTelegramPairing: () =>
     request<TelegramPairingState>("/admin/telegram/pair/cancel", { method: "POST" }),
+  openDiagnosticTrace: (entryId: string) =>
+    request<{ ok: boolean; message: string }>(
+      `/admin/diagnostics/${encodeURIComponent(entryId)}/open-trace`,
+      { method: "POST" },
+    ),
+  snoozeProfileRefreshReminder: (provider: string, profileId: string) =>
+    request<{ ok: boolean; message: string }>(
+      `/admin/profiles/${provider}/${profileId}/refresh-reminder`,
+      { method: "POST" },
+    ),
+  getUiState: () => request<UiState>("/admin/ui-state"),
+  saveUiState: (state: UiState) =>
+    request<UiState>("/admin/ui-state", { method: "PUT", body: JSON.stringify(state) }),
+  getUpdaterSettings: () => request<UpdaterSettings>("/admin/updater/settings"),
+  saveUpdaterSettings: (settings: UpdaterSettings) =>
+    request<UpdaterSettings>("/admin/updater/settings", {
+      method: "PUT",
+      body: JSON.stringify(settings),
+    }),
+  checkForUpdates: () =>
+    request<UpdateCheckResult>("/admin/updater/check", { method: "POST" }),
+  ignoreUpdateVersion: (version: string | null) =>
+    request<UpdaterSettings>("/admin/updater/ignore", {
+      method: "POST",
+      body: JSON.stringify({ version }),
+    }),
 };
+
+export interface UiState {
+  language: "vi" | "en";
+  onboardingCompleted: boolean;
+  sidebarOpen: boolean;
+  sidebarWidth: number;
+  autoStart: boolean;
+}
+
+export interface UpdaterSettings {
+  channel: "stable" | "beta" | string;
+  autoCheck: boolean;
+  ignoredVersion: string | null;
+  repo: string;
+  signingKeyConfigured: boolean;
+}
+
+export interface UpdateCheckResult {
+  currentVersion: string;
+  latestVersion: string | null;
+  updateAvailable: boolean;
+  ignored: boolean;
+  channel: string;
+  repo: string;
+  releaseUrl: string | null;
+  releaseNotes: string | null;
+  checkedAtMs: number;
+  signingKeyConfigured: boolean;
+  statusMessage: string;
+}
 
 export interface AssistantConfig {
   enabled: boolean;
@@ -610,6 +669,8 @@ export interface ResourceSample {
   systemUsedRamMb: number;
   systemTotalRamMb: number;
   cpuPercent: number;
+  systemCpuPercent?: number;
+  processCpuPercent?: number;
 }
 
 export interface PerformanceSession {

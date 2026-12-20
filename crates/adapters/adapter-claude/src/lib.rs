@@ -131,6 +131,103 @@ async fn press_key(session: &CdpPageSession, key: &str, code: &str, vk: u32, tex
         .await;
 }
 
+/// Mức suy luận (Effort level) trên Claude Web.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClaudeEffortLevel {
+    Low,
+    Medium,
+    High,
+    Max,
+}
+
+impl ClaudeEffortLevel {
+    pub fn from_str_lossy(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "low" | "minimal" => Some(Self::Low),
+            "medium" | "med" => Some(Self::Medium),
+            "high" => Some(Self::High),
+            "max" | "xhigh" | "extended" => Some(Self::Max),
+            _ => None,
+        }
+    }
+
+    pub fn keyword(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::Max => "max",
+        }
+    }
+}
+
+/// Khớp nhãn effort theo ranh giới từ (`word-boundary`) để tránh `"higher"` khớp `"high"` hay `"slow"` khớp `"low"`.
+pub fn match_effort_label_word_boundary(label: &str, target: ClaudeEffortLevel) -> bool {
+    let want = target.keyword();
+    label
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|tok| tok.eq_ignore_ascii_case(want))
+}
+
+/// Mở effort picker và chọn mức `effort` (ưu tiên `VerifiedCdpClick`, fallback click DOM).
+pub async fn select_claude_effort_level(session: &CdpPageSession, effort: &str) -> bool {
+    let Some(level) = ClaudeEffortLevel::from_str_lossy(effort) else {
+        return false;
+    };
+    let trig_json =
+        serde_json::to_string(CLAUDE_EFFORT_PICKER_TRIGGER).unwrap_or_else(|_| "\"\"".to_string());
+    let menu_json = serde_json::to_string(CLAUDE_OPEN_MENU).unwrap_or_else(|_| "\"\"".to_string());
+    let item_json =
+        serde_json::to_string(CLAUDE_EFFORT_MENU_ITEM).unwrap_or_else(|_| "\"\"".to_string());
+    let want_json = serde_json::to_string(level.keyword()).unwrap_or_else(|_| "\"\"".to_string());
+
+    let policy = hub_cdp::VerifiedClickPolicy::default();
+    let _ = hub_cdp::VerifiedCdpClick::click_selector(
+        session,
+        CLAUDE_EFFORT_PICKER_TRIGGER,
+        None,
+        &policy,
+        || {
+            let mj = menu_json.clone();
+            async move {
+                let open: bool = session
+                    .eval_read_state(&format!("(() => Boolean(document.querySelector({mj})))()"))
+                    .await
+                    .unwrap_or(false);
+                Ok(if open {
+                    hub_cdp::VerifiedClickState::Satisfied
+                } else {
+                    hub_cdp::VerifiedClickState::Ready
+                })
+            }
+        },
+    )
+    .await;
+
+    let _ = trig_json;
+    session
+        .eval_value(
+            &format!(
+                r#"(() => {{
+                    const want = {want_json};
+                    const items = Array.from(document.querySelectorAll({item_json}));
+                    const hit = items.find(el => {{
+                        const tokens = (el.innerText || el.textContent || '').toLowerCase().split(/[^a-z0-9]+/);
+                        return tokens.includes(want);
+                    }});
+                    if (!hit) return false;
+                    hit.click();
+                    return true;
+                }})()"#
+            ),
+            Duration::from_secs(3),
+        )
+        .await
+        .ok()
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+}
+
 #[derive(Clone, Default)]
 pub struct ClaudeAdapter {
     config: ClaudeAdapterConfig,
@@ -301,6 +398,10 @@ impl WebTextTurnProvider for ClaudeAdapter {
                 t0.elapsed().as_millis() as u64
             }
         };
+
+        if let Some(effort) = input.reasoning_effort.as_deref() {
+            let _ = select_claude_effort_level(&session, effort).await;
+        }
 
         if !input.documents.is_empty() {
             let files: Vec<InMemoryFile> = input.documents.iter().map(InMemoryFile::from).collect();
@@ -616,5 +717,29 @@ mod tests {
             detect_claude_limit_notice("You've reached your usage limit until 19:00").is_some()
         );
         assert!(detect_claude_limit_notice("Hello world").is_none());
+    }
+
+    #[test]
+    fn matches_effort_label_with_word_boundary() {
+        assert!(match_effort_label_word_boundary(
+            "High effort",
+            ClaudeEffortLevel::High
+        ));
+        assert!(!match_effort_label_word_boundary(
+            "Higher speed mode",
+            ClaudeEffortLevel::High
+        ));
+        assert!(!match_effort_label_word_boundary(
+            "Slow response",
+            ClaudeEffortLevel::Low
+        ));
+        assert!(match_effort_label_word_boundary(
+            "Medium (Balanced)",
+            ClaudeEffortLevel::Medium
+        ));
+        assert_eq!(
+            ClaudeEffortLevel::from_str_lossy("xhigh"),
+            Some(ClaudeEffortLevel::Max)
+        );
     }
 }

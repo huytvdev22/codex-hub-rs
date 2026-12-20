@@ -16,6 +16,9 @@ pub enum ProfileAuthStatus {
     SignedOut,
 }
 
+/// Chu kỳ nhắc làm mới phiên đăng nhập định kỳ (48 giờ).
+pub const SESSION_REFRESH_INTERVAL_MS: u64 = 48 * 3_600 * 1_000;
+
 /// Metadata lưu tại `<hub_home>/profiles/<provider>/<profile_id>/meta.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -28,6 +31,17 @@ pub struct ProfileMeta {
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
     pub last_used_at_ms: Option<u64>,
+    #[serde(default)]
+    pub session_refresh_reminder_at_ms: Option<u64>,
+}
+
+impl ProfileMeta {
+    pub fn is_session_refresh_due(&self, now_ms: u64) -> bool {
+        !self.disabled
+            && self
+                .session_refresh_reminder_at_ms
+                .is_some_and(|ts| now_ms >= ts)
+    }
 }
 
 /// URL đăng nhập mặc định cho từng Web AI provider.
@@ -135,6 +149,7 @@ impl ProfileStore {
             created_at_ms: now,
             updated_at_ms: now,
             last_used_at_ms: None,
+            session_refresh_reminder_at_ms: None,
         };
         self.save_meta(&meta_path, &meta)?;
         Ok(meta)
@@ -238,9 +253,28 @@ impl ProfileStore {
         profile_id: &str,
         status: ProfileAuthStatus,
     ) -> Result<ProfileMeta, HubError> {
+        let now = unix_now_ms();
         self.update_meta(provider, profile_id, |meta| {
             meta.auth_status = status;
-            meta.updated_at_ms = unix_now_ms();
+            meta.updated_at_ms = now;
+            if status == ProfileAuthStatus::SignedIn {
+                meta.session_refresh_reminder_at_ms =
+                    Some(now.saturating_add(SESSION_REFRESH_INTERVAL_MS));
+            }
+        })
+    }
+
+    /// Gia hạn nhắc làm mới phiên đăng nhập thêm 48 giờ kể từ hiện tại.
+    pub fn snooze_session_refresh_reminder(
+        &self,
+        provider: ProviderId,
+        profile_id: &str,
+    ) -> Result<ProfileMeta, HubError> {
+        let now = unix_now_ms();
+        self.update_meta(provider, profile_id, |meta| {
+            meta.session_refresh_reminder_at_ms =
+                Some(now.saturating_add(SESSION_REFRESH_INTERVAL_MS));
+            meta.updated_at_ms = now;
         })
     }
 

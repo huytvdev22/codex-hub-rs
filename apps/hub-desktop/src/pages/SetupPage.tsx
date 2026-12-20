@@ -13,6 +13,7 @@ import {
   Trash2,
 } from "lucide-react";
 import { DetectedBrowser, FailoverSettings, hubApi, ProfileItem, StorageReport } from "../lib/api";
+import { useI18n } from "../lib/i18n";
 
 const PROVIDERS = [
   { id: "gemini", name: "Google Gemini", available: true },
@@ -30,6 +31,7 @@ export function SetupPage({
   notify: (msg: string) => void;
   gatewayStartupError?: string | null;
 }) {
+  const { t } = useI18n();
   const [selectedProvider, setSelectedProvider] = useState("gemini");
   const [profiles, setProfiles] = useState<ProfileItem[]>([]);
   const [browsers, setBrowsers] = useState<DetectedBrowser[]>([]);
@@ -142,14 +144,11 @@ export function SetupPage({
     <div className="page-container">
       <div className="between">
         <div>
-          <h1 className="page-title">Setup & Multi-Profile</h1>
-          <p className="page-desc">
-            Quản lý phiên trình duyệt cô lập (`--user-data-dir` riêng từng profile) và chế độ chạy kép
-            HeadlessNew / Headed.
-          </p>
+          <h1 className="page-title">{t("setup.title")}</h1>
+          <p className="page-desc">{t("setup.desc")}</p>
         </div>
         <button className="btn" onClick={() => void load()}>
-          <RefreshCw size={14} /> Làm mới
+          <RefreshCw size={14} /> {t("common.refresh")}
         </button>
       </div>
 
@@ -247,6 +246,29 @@ export function SetupPage({
                         {statusLabel(p)}
                       </span>
                     </div>
+
+                    {p.sessionRefreshDue && !p.loginInProgress && (
+                      <div
+                        className="banner-warn"
+                        style={{ padding: "8px 10px", fontSize: 12 }}
+                      >
+                        <span>{t("setup.sessionDue")}</span>
+                        <button
+                          className="btn"
+                          style={{ height: 26, padding: "0 8px", fontSize: 11 }}
+                          disabled={busy === `snooze:${key}`}
+                          onClick={() =>
+                            void runAction(
+                              `snooze:${key}`,
+                              () => hubApi.snoozeProfileRefreshReminder(p.provider, p.id),
+                              `Đã gia hạn nhắc làm mới phiên 48h cho ${key}.`,
+                            )
+                          }
+                        >
+                          {t("setup.snooze48h")}
+                        </button>
+                      </div>
+                    )}
 
                     {p.loginInProgress && (
                       <div

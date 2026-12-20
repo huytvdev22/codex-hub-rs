@@ -10,9 +10,44 @@ use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 use sysinfo::{Pid, ProcessesToUpdate, System};
 use uuid::Uuid;
+
+/// Suy luận `category` mặc định không bao giờ rỗng cho bản ghi chẩn đoán `rp_...`.
+pub fn infer_diagnostic_category(status: &str, error_code: Option<WebProtocolErrorCode>) -> String {
+    if matches!(error_code, Some(WebProtocolErrorCode::CannedRefusal)) {
+        return "canned_refusal".to_string();
+    }
+    if status.eq_ignore_ascii_case("protocol_error") || error_code.is_some() {
+        return "protocol".to_string();
+    }
+    "response".to_string()
+}
+
+/// Chuẩn hóa giá trị `category` đọc từ đĩa (kể cả bản ghi cũ `null` hoặc `"ok"`/`"protocol_error"`).
+pub fn normalize_diagnostic_category(
+    raw: Option<&str>,
+    status: &str,
+    error_code: Option<WebProtocolErrorCode>,
+) -> String {
+    match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("ok") | Some("response") => "response".to_string(),
+        Some("protocol_error") | Some("protocol") => "protocol".to_string(),
+        Some("canned_refusal") => "canned_refusal".to_string(),
+        Some(other) if !other.is_empty() => other.to_string(),
+        _ => infer_diagnostic_category(status, error_code),
+    }
+}
+
+fn canonical_filter_category(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "ok" | "response" => "response".to_string(),
+        "protocol_error" | "protocol" => "protocol".to_string(),
+        other => other.to_string(),
+    }
+}
 
 const MAX_RAW_RESPONSE_STORED_CHARS: usize = 32_768;
 const MAX_PERFORMANCE_SESSIONS: usize = 50;
@@ -139,7 +174,11 @@ pub struct ResourceSample {
     pub process_rss_mb: f64,
     pub system_used_ram_mb: u64,
     pub system_total_ram_mb: u64,
+    /// System CPU (%) toàn máy (giữ tên trường `cpuPercent` để tương thích ngược).
     pub cpu_percent: f32,
+    /// CPU (%) riêng của tiến trình `hub-desktop` / `codex-hub`.
+    #[serde(default)]
+    pub process_cpu_percent: f32,
 }
 
 /// Phiên benchmark hiệu năng (bắt đầu / dừng thủ công từ UI hoặc CLI).
@@ -221,6 +260,11 @@ impl TelemetryStore {
 
     pub fn append_response_parse(&self, record: &ResponseParseLogRecord) -> Result<(), HubError> {
         let mut stored = record.clone();
+        stored.category = Some(normalize_diagnostic_category(
+            stored.category.as_deref(),
+            &stored.status,
+            stored.error_code,
+        ));
         if let Some(raw) = stored.raw_response.take() {
             stored.raw_response = Some(preview_text(&raw, MAX_RAW_RESPONSE_STORED_CHARS));
         }
@@ -508,29 +552,28 @@ impl TelemetryStore {
             .map(|s| s.trim().to_ascii_lowercase())
             .filter(|s| !s.is_empty() && s != "all");
         let filter_cat = category
-            .map(|s| s.trim().to_ascii_lowercase())
-            .filter(|s| !s.is_empty() && s != "all");
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
+            .map(canonical_filter_category);
 
         let mut items = Vec::new();
         for line in raw.lines().rev() {
             if line.trim().is_empty() {
                 continue;
             }
-            let Ok(rec) = serde_json::from_str::<ResponseParseLogRecord>(line) else {
+            let Ok(mut rec) = serde_json::from_str::<ResponseParseLogRecord>(line) else {
                 continue;
             };
+            let normalized_cat =
+                normalize_diagnostic_category(rec.category.as_deref(), &rec.status, rec.error_code);
+            rec.category = Some(normalized_cat.clone());
             if let Some(ref wanted) = filter_status {
                 if rec.status.to_ascii_lowercase() != *wanted {
                     continue;
                 }
             }
             if let Some(ref wanted_cat) = filter_cat {
-                let rec_cat = rec
-                    .category
-                    .as_deref()
-                    .unwrap_or(rec.status.as_str())
-                    .to_ascii_lowercase();
-                if rec_cat != *wanted_cat {
+                if normalized_cat != *wanted_cat {
                     continue;
                 }
             }
@@ -547,10 +590,15 @@ impl TelemetryStore {
         let path = self.response_parse_log_path();
         let raw = fs::read_to_string(&path).ok()?;
         for line in raw.lines().rev() {
-            let Ok(rec) = serde_json::from_str::<ResponseParseLogRecord>(line) else {
+            let Ok(mut rec) = serde_json::from_str::<ResponseParseLogRecord>(line) else {
                 continue;
             };
             if rec.id == wanted {
+                rec.category = Some(normalize_diagnostic_category(
+                    rec.category.as_deref(),
+                    &rec.status,
+                    rec.error_code,
+                ));
                 let trace_file_path = rec.trace_id.as_deref().and_then(|tid| {
                     let candidate = self.turn_traces_dir().join(sanitize_trace_filename(tid));
                     candidate.is_file().then(|| candidate.display().to_string())
@@ -562,6 +610,26 @@ impl TelemetryStore {
             }
         }
         None
+    }
+
+    /// Xác minh đường dẫn tệp trace nằm an toàn bên trong `<hub_home>/logs/turn-traces/`.
+    pub fn resolve_safe_trace_path(&self, entry_id: &str) -> Result<PathBuf, HubError> {
+        let detail = self.get_diagnostic_by_id(entry_id).ok_or_else(|| {
+            HubError::InvalidRequest(format!("Không tìm thấy bản ghi diagnostic '{entry_id}'"))
+        })?;
+        let raw_path = detail.trace_file_path.ok_or_else(|| {
+            HubError::InvalidRequest(format!("Bản ghi '{entry_id}' chưa có file trace trên đĩa"))
+        })?;
+        let base_dir = fs::canonicalize(self.turn_traces_dir())
+            .map_err(|e| HubError::InvalidRequest(format!("Thư mục turn-traces lỗi: {e}")))?;
+        let target = fs::canonicalize(&raw_path)
+            .map_err(|e| HubError::InvalidRequest(format!("Không mở được file trace: {e}")))?;
+        if !target.starts_with(&base_dir) {
+            return Err(HubError::InvalidRequest(
+                "Đường dẫn trace nằm ngoài thư mục cho phép".to_string(),
+            ));
+        }
+        Ok(target)
     }
 
     pub fn clear_diagnostics(&self) -> Result<(), HubError> {
@@ -610,22 +678,52 @@ impl TelemetryStore {
     }
 }
 
+fn global_sysinfo() -> &'static Mutex<System> {
+    static SYS: OnceLock<Mutex<System>> = OnceLock::new();
+    SYS.get_or_init(|| {
+        let mut sys = System::new();
+        let pid = Pid::from_u32(std::process::id());
+        sys.refresh_cpu_usage();
+        sys.refresh_processes(ProcessesToUpdate::Some(&[pid]), true);
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        sys.refresh_cpu_usage();
+        sys.refresh_processes(ProcessesToUpdate::Some(&[pid]), true);
+        Mutex::new(sys)
+    })
+}
+
 pub fn sample_system_resources(timestamp_ms: u64) -> ResourceSample {
-    let mut sys = System::new();
-    sys.refresh_memory();
-    sys.refresh_cpu_usage();
     let pid = Pid::from_u32(std::process::id());
-    sys.refresh_processes(ProcessesToUpdate::Some(&[pid]), true);
-    let process_rss_mb = sys
-        .process(pid)
-        .map(|p| p.memory() as f64 / (1024.0 * 1024.0))
-        .unwrap_or(0.0);
+    if let Ok(mut sys) = global_sysinfo().lock() {
+        sys.refresh_memory();
+        sys.refresh_cpu_usage();
+        sys.refresh_processes(ProcessesToUpdate::Some(&[pid]), true);
+        let (process_rss_mb, process_cpu_percent) = sys
+            .process(pid)
+            .map(|p| {
+                (
+                    p.memory() as f64 / (1024.0 * 1024.0),
+                    (p.cpu_usage() * 10.0).round() / 10.0,
+                )
+            })
+            .unwrap_or((0.0, 0.0));
+        let cpu_percent = (sys.global_cpu_usage() * 10.0).round() / 10.0;
+        return ResourceSample {
+            timestamp_ms,
+            process_rss_mb: (process_rss_mb * 10.0).round() / 10.0,
+            system_used_ram_mb: sys.used_memory() / (1024 * 1024),
+            system_total_ram_mb: sys.total_memory() / (1024 * 1024),
+            cpu_percent,
+            process_cpu_percent,
+        };
+    }
     ResourceSample {
         timestamp_ms,
-        process_rss_mb: (process_rss_mb * 10.0).round() / 10.0,
-        system_used_ram_mb: sys.used_memory() / (1024 * 1024),
-        system_total_ram_mb: sys.total_memory() / (1024 * 1024),
-        cpu_percent: sys.global_cpu_usage(),
+        process_rss_mb: 0.0,
+        system_used_ram_mb: 0,
+        system_total_ram_mb: 0,
+        cpu_percent: 0.0,
+        process_cpu_percent: 0.0,
     }
 }
 

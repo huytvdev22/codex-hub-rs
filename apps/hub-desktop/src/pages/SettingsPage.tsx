@@ -1,18 +1,46 @@
 import { useEffect, useState } from "react";
-import { Pause, Play, Save, Stethoscope, Trash2, XCircle } from "lucide-react";
-import { DoctorReport, HealthzResponse, hubApi, HubSettings } from "../lib/api";
+import { Pause, Play, RefreshCw, Save, Sparkles, Stethoscope, Trash2, XCircle } from "lucide-react";
+import {
+  DoctorReport,
+  HealthzResponse,
+  hubApi,
+  HubSettings,
+  UiState,
+  UpdateCheckResult,
+  UpdaterSettings,
+} from "../lib/api";
+import { useI18n } from "../lib/i18n";
 
-export function SettingsPage({ notify }: { notify: (msg: string) => void }) {
+export function SettingsPage({
+  notify,
+  uiState,
+  onChangeUiState,
+  onReopenOnboarding,
+}: {
+  notify: (msg: string) => void;
+  uiState?: UiState;
+  onChangeUiState?: (next: UiState) => void;
+  onReopenOnboarding?: () => void;
+}) {
+  const { t } = useI18n();
   const [settings, setSettings] = useState<HubSettings | null>(null);
   const [health, setHealth] = useState<HealthzResponse | null>(null);
   const [doctor, setDoctor] = useState<DoctorReport | null>(null);
+  const [updater, setUpdater] = useState<UpdaterSettings | null>(null);
+  const [updateCheck, setUpdateCheck] = useState<UpdateCheckResult | null>(null);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [saving, setSaving] = useState(false);
 
   const load = async () => {
     try {
-      const [s, h] = await Promise.all([hubApi.getSettings(), hubApi.healthz()]);
+      const [s, h, u] = await Promise.all([
+        hubApi.getSettings(),
+        hubApi.healthz(),
+        hubApi.getUpdaterSettings().catch(() => null),
+      ]);
       setSettings(s);
       setHealth(h);
+      if (u) setUpdater(u);
     } catch (e) {
       notify(`Lỗi tải settings: ${(e as Error).message}`);
     }
@@ -43,11 +71,8 @@ export function SettingsPage({ notify }: { notify: (msg: string) => void }) {
   return (
     <div className="page-container" style={{ maxWidth: "var(--settings-width)" }}>
       <div>
-        <h1 className="page-title">Settings</h1>
-        <p className="page-desc">
-          Cấu hình Low-resource mode, các cờ thử nghiệm, Codex auto-compact, timeout và điều khiển
-          gateway cục bộ.
-        </p>
+        <h1 className="page-title">{t("settings.title")}</h1>
+        <p className="page-desc">{t("settings.desc")}</p>
       </div>
 
       <div className="card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
@@ -347,10 +372,165 @@ export function SettingsPage({ notify }: { notify: (msg: string) => void }) {
             <Trash2 size={13} /> Uninstall Codex Integration
           </button>
           <button className="btn primary" disabled={saving} onClick={() => void handleSave()}>
-            <Save size={14} /> {saving ? "Đang lưu..." : "Lưu cấu hình"}
+            <Save size={14} /> {saving ? t("common.loading") : t("common.save")}
           </button>
         </div>
       </div>
+
+      {uiState && onChangeUiState && (
+        <div className="card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+          <div className="between">
+            <strong>{t("settings.uiOsTitle")}</strong>
+            {onReopenOnboarding && (
+              <button className="btn" onClick={onReopenOnboarding}>
+                <Sparkles size={13} /> {t("settings.reopenOnboarding")}
+              </button>
+            )}
+          </div>
+          <label className="between">
+            <span style={{ fontSize: 13 }}>{t("settings.language")}</span>
+            <select
+              className="input"
+              style={{ width: 150 }}
+              value={uiState.language}
+              onChange={(e) =>
+                onChangeUiState({
+                  ...uiState,
+                  language: e.target.value === "en" ? "en" : "vi",
+                })
+              }
+            >
+              <option value="vi">Tiếng Việt</option>
+              <option value="en">English</option>
+            </select>
+          </label>
+          <label className="between">
+            <div>
+              <div style={{ fontSize: 13 }}>{t("settings.autoStart")}</div>
+              <div style={{ fontSize: 12, color: "var(--color-text-tertiary)" }}>
+                {t("settings.autoStartDesc")}
+              </div>
+            </div>
+            <input
+              type="checkbox"
+              checked={uiState.autoStart}
+              onChange={(e) => onChangeUiState({ ...uiState, autoStart: e.target.checked })}
+            />
+          </label>
+        </div>
+      )}
+
+      {updater && (
+        <div className="card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+          <div className="between" style={{ flexWrap: "wrap", gap: 8 }}>
+            <strong>{t("settings.updaterTitle")}</strong>
+            <button
+              className="btn primary"
+              disabled={checkingUpdate}
+              onClick={async () => {
+                setCheckingUpdate(true);
+                try {
+                  const res = await hubApi.checkForUpdates();
+                  setUpdateCheck(res);
+                  notify(res.statusMessage);
+                } catch (e) {
+                  notify(`Lỗi kiểm tra cập nhật: ${(e as Error).message}`);
+                } finally {
+                  setCheckingUpdate(false);
+                }
+              }}
+            >
+              <RefreshCw size={13} /> {checkingUpdate ? t("common.loading") : t("settings.updaterCheck")}
+            </button>
+          </div>
+          <div style={{ fontSize: 12, color: "var(--color-text-tertiary)" }}>
+            {t("settings.updaterNoKey")}
+          </div>
+          <div className="row" style={{ gap: 10, flexWrap: "wrap" }}>
+            <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+              <span style={{ fontSize: 12, color: "var(--color-text-secondary)" }}>
+                {t("settings.updaterChannel")}
+              </span>
+              <select
+                className="input"
+                style={{ width: 130 }}
+                value={updater.channel}
+                onChange={async (e) => {
+                  const next = { ...updater, channel: e.target.value };
+                  setUpdater(await hubApi.saveUpdaterSettings(next));
+                }}
+              >
+                <option value="stable">stable</option>
+                <option value="beta">beta</option>
+              </select>
+            </label>
+            <label style={{ display: "flex", flexDirection: "column", gap: 4, flex: 1 }}>
+              <span style={{ fontSize: 12, color: "var(--color-text-secondary)" }}>
+                GitHub Repo (owner/repo)
+              </span>
+              <input
+                className="input"
+                value={updater.repo}
+                onChange={(e) => setUpdater({ ...updater, repo: e.target.value })}
+                onBlur={async () => {
+                  const saved = await hubApi.saveUpdaterSettings(updater);
+                  setUpdater(saved);
+                }}
+              />
+            </label>
+          </div>
+          <label className="between" style={{ fontSize: 13 }}>
+            <span>{t("settings.updaterAutoCheck")}</span>
+            <input
+              type="checkbox"
+              checked={updater.autoCheck}
+              onChange={async (e) => {
+                const next = { ...updater, autoCheck: e.target.checked };
+                setUpdater(await hubApi.saveUpdaterSettings(next));
+              }}
+            />
+          </label>
+          {updateCheck && (
+            <div className="card" style={{ fontSize: 12, display: "flex", flexDirection: "column", gap: 6 }}>
+              <div className="between">
+                <span className="mono">
+                  v{updateCheck.currentVersion} → {updateCheck.latestVersion ?? "—"}
+                </span>
+                <span className={`badge ${updateCheck.updateAvailable ? "cooldown" : "ready"}`}>
+                  {updateCheck.signingKeyConfigured ? "Signed" : "Manual"}
+                </span>
+              </div>
+              <div>{updateCheck.statusMessage}</div>
+              <div className="row" style={{ gap: 8 }}>
+                {updateCheck.releaseUrl && (
+                  <a
+                    className="btn"
+                    href={updateCheck.releaseUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    style={{ textDecoration: "none" }}
+                  >
+                    GitHub Releases
+                  </a>
+                )}
+                {updateCheck.latestVersion && updateCheck.updateAvailable && (
+                  <button
+                    className="btn"
+                    onClick={async () => {
+                      const saved = await hubApi.ignoreUpdateVersion(updateCheck.latestVersion);
+                      setUpdater(saved);
+                      setUpdateCheck({ ...updateCheck, ignored: true, updateAvailable: false });
+                      notify("Đã bỏ qua phiên bản này.");
+                    }}
+                  >
+                    {t("settings.updaterIgnore")}
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
     </div>
   );
 }

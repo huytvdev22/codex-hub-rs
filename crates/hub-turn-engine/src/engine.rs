@@ -562,13 +562,13 @@ impl WebTurnEngine {
         let now_ms = unix_now_ms();
         if !force {
             if let Ok(Some(rec)) = self.limits.get_record(provider, &selected_profile) {
-                let lower = rec.summary.to_ascii_lowercase();
-                let cooldown_ms =
-                    if lower.contains("unusual traffic") || lower.contains("not a robot") {
-                        UNUSUAL_TRAFFIC_BACKOFF_MS
-                    } else {
-                        DEFAULT_LIMITS_REFRESH_COOLDOWN_MS
-                    };
+                let cooldown_ms = if rec.status == LimitStatus::Blocked
+                    || hub_browser_host::is_unusual_traffic_summary(&rec.summary)
+                {
+                    UNUSUAL_TRAFFIC_BACKOFF_MS
+                } else {
+                    DEFAULT_LIMITS_REFRESH_COOLDOWN_MS
+                };
                 if rec.status != LimitStatus::SignedOut
                     && rec.checked_at_ms > 0
                     && now_ms.saturating_sub(rec.checked_at_ms) < cooldown_ms
@@ -608,11 +608,7 @@ impl WebTurnEngine {
         let record = ProfileLimitRecord {
             provider,
             profile_id: selected_profile,
-            status: if snap.exhausted {
-                LimitStatus::Exhausted
-            } else {
-                LimitStatus::Ok
-            },
+            status: hub_browser_host::classify_limit_status(snap.exhausted, &snap.summary),
             plan_name: snap.plan_name.clone(),
             reset_at_ms: None,
             summary: snap.summary.clone(),
@@ -1060,7 +1056,7 @@ impl WebTurnEngine {
                                     if matches!(code, WebProtocolErrorCode::CannedRefusal) {
                                         "canned_refusal".into()
                                     } else {
-                                        "protocol_error".into()
+                                        "protocol".into()
                                     },
                                 ),
                                 trace_id: Some(req.turn_id.clone()),
@@ -1163,7 +1159,7 @@ impl WebTurnEngine {
                 error_code: None,
                 raw_response_preview: preview_text(raw_response, 400),
                 raw_response_chars: raw_response.chars().count(),
-                category: Some("ok".into()),
+                category: Some("response".into()),
                 trace_id: Some(trace_id.to_string()),
                 raw_response: Some(raw_response.to_string()),
                 extracted_preview: Some(preview_text(extracted, 800)),

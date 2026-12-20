@@ -4,8 +4,8 @@
 
 use async_trait::async_trait;
 use hub_cdp::{
-    block_downloads, CdpPageSession, CdpSessionConfig, HumanInteractionDriver,
-    HumanInteractionProfileName, InsertTextOptions,
+    attach_in_memory_files, block_downloads, CdpPageSession, CdpSessionConfig, FileAttachMode,
+    HumanInteractionDriver, HumanInteractionProfileName, InMemoryFile, InsertTextOptions,
 };
 use hub_core::{
     AcquiredSurfaceDescriptor, DiscoveredModel, HubError, ModelDiscoveryProvider, ProviderId,
@@ -40,6 +40,82 @@ pub const M365_STOP_BUTTON: &str = concat!(
     "[data-testid=\"stop-button\"]"
 );
 pub const M365_COPILOT_CONTENT: &str = ".fai-CopilotMessage__content";
+pub const M365_ATTACH_PLUS_BUTTON: &str = concat!(
+    "button[aria-label*=\"Add content\" i], ",
+    "button[aria-label*=\"Attach\" i], ",
+    "button[aria-label*=\"Thêm nội dung\" i], ",
+    "button[data-testid*=\"add-file\" i]"
+);
+pub const M365_UPLOAD_FROM_DEVICE_ITEM: &str = "[role=\"menuitem\"], [role=\"option\"], button";
+pub const M365_FILE_INPUT: &str = "input[type=\"file\"]:not([disabled])";
+
+/// Kiểm tra nhãn mục menu tải tệp cục bộ trên M365 Copilot (song ngữ EN/VI).
+pub fn is_m365_upload_menu_label(label: &str) -> bool {
+    let lower = label.to_ascii_lowercase();
+    [
+        "upload from this device",
+        "upload file",
+        "from device",
+        "tải lên từ thiết bị",
+        "tải tệp lên",
+    ]
+    .iter()
+    .any(|m| lower.contains(m))
+}
+
+/// Đính kèm file in-memory qua menu `+` trên M365 Copilot (tự mở plus-menu nếu input file chưa có).
+pub async fn attach_files_via_plus_menu(
+    session: &CdpPageSession,
+    files: &[InMemoryFile],
+) -> Result<(), HubError> {
+    if files.is_empty() {
+        return Ok(());
+    }
+    let input_json = serde_json::to_string(M365_FILE_INPUT).unwrap_or_else(|_| "\"\"".to_string());
+    let has_input: bool = session
+        .eval_read_state(&format!(
+            "(() => Boolean(document.querySelector({input_json})))()"
+        ))
+        .await
+        .unwrap_or(false);
+    if !has_input {
+        let plus_json =
+            serde_json::to_string(M365_ATTACH_PLUS_BUTTON).unwrap_or_else(|_| "\"\"".to_string());
+        let _ = session
+            .eval_value(
+                &format!(
+                    "(() => {{ const b = document.querySelector({plus_json}); if (!b) return false; b.click(); return true; }})()"
+                ),
+                Duration::from_secs(2),
+            )
+            .await;
+        let item_json = serde_json::to_string(M365_UPLOAD_FROM_DEVICE_ITEM)
+            .unwrap_or_else(|_| "\"\"".to_string());
+        let _ = session
+            .eval_value(
+                &format!(
+                    r#"(() => {{
+                        const items = Array.from(document.querySelectorAll({item_json}));
+                        const hit = items.find(el => /upload from this device|upload file|tải lên từ thiết bị|tải tệp lên/i.test(el.innerText || el.textContent || ''));
+                        if (!hit) return false;
+                        hit.click();
+                        return true;
+                    }})()"#
+                ),
+                Duration::from_secs(2),
+            )
+            .await;
+    }
+    let _ = attach_in_memory_files(
+        session,
+        M365_FILE_INPUT,
+        files,
+        FileAttachMode::DataTransfer,
+        Duration::from_secs(10),
+    )
+    .await?;
+    Ok(())
+}
 
 pub fn is_m365_login_url(url: &str) -> bool {
     let lower = url.to_ascii_lowercase();
@@ -241,6 +317,11 @@ impl WebTextTurnProvider for M365CopilotAdapter {
             .await
             .unwrap_or(0);
 
+        if !input.documents.is_empty() {
+            let files: Vec<InMemoryFile> = input.documents.iter().map(InMemoryFile::from).collect();
+            let _ = attach_files_via_plus_menu(&session, &files).await;
+        }
+
         let driver = HumanInteractionDriver::new(self.config.interaction_profile);
         driver
             .insert_text(
@@ -418,5 +499,12 @@ mod tests {
             "Xin chào!"
         );
         assert_eq!(strip_copilot_leading_prefix("Hello"), "Hello");
+    }
+
+    #[test]
+    fn matches_m365_upload_menu_labels_en_vi() {
+        assert!(is_m365_upload_menu_label("Upload from this device"));
+        assert!(is_m365_upload_menu_label("Tải lên từ thiết bị này"));
+        assert!(!is_m365_upload_menu_label("Share link"));
     }
 }

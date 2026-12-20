@@ -7,10 +7,12 @@ import {
   PersonalizationConfig,
   SkillsSnapshot,
 } from "../lib/api";
+import { useI18n } from "../lib/i18n";
 
 type Tab = "mcp" | "personalization" | "skills";
 
 export function EcosystemPage({ notify }: { notify: (msg: string) => void }) {
+  const { t } = useI18n();
   const [tab, setTab] = useState<Tab>("mcp");
   const [servers, setServers] = useState<McpServer[]>([]);
   const [inspectMap, setInspectMap] = useState<Record<string, McpInspectResult>>({});
@@ -89,11 +91,8 @@ export function EcosystemPage({ notify }: { notify: (msg: string) => void }) {
     <div className="page-container">
       <div className="between">
         <div>
-          <h1 className="page-title">Ecosystem</h1>
-          <p className="page-desc">
-            Quản lý MCP Servers (`~/.codex/config.toml`), cá nhân hóa &amp; bộ nhớ gợi ý, và kho
-            Skills (`SKILL.md`).
-          </p>
+          <h1 className="page-title">{t("ecosystem.title")}</h1>
+          <p className="page-desc">{t("ecosystem.desc")}</p>
         </div>
         <div className="row">
           <div className="tabs">

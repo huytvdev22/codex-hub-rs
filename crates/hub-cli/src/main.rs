@@ -163,10 +163,55 @@ enum Commands {
         #[command(subcommand)]
         action: AssistantCommands,
     },
+    /// Quản lý dịch vụ tự khởi động nền (`launchd` / `systemd --user` / Task Scheduler).
+    Service {
+        #[command(subcommand)]
+        action: ServiceCommands,
+    },
     /// Chạy MCP stdio server đi kèm (`schedule`, `assistant-telegram`, `telegram`).
     Mcp {
         /// `schedule`, `assistant-telegram` hoặc `telegram`.
         server: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ServiceCommands {
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    Install {
+        #[arg(long)]
+        host: Option<String>,
+        #[arg(long)]
+        port: Option<u16>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    Start {
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    Restart {
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    Stop {
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    CancelTurns {
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -407,6 +452,7 @@ async fn main() -> anyhow::Result<()> {
         Commands::Uninstall { yes, json } => run_uninstall(yes, json),
         Commands::Performance { action } => run_performance(action),
         Commands::Assistant { action } => run_assistant(action).await,
+        Commands::Service { action } => run_service(action).await,
         Commands::Mcp { server } => {
             let hub_home = resolve_hub_home();
             mcp_stdio::run_mcp_stdio(&server, &hub_home).await
@@ -1840,4 +1886,96 @@ async fn run_assistant(action: AssistantCommands) -> anyhow::Result<()> {
             Ok(())
         }
     }
+}
+
+async fn run_service(action: ServiceCommands) -> anyhow::Result<()> {
+    let hub_home = resolve_hub_home();
+    let cfg = HubConfig::load_or_default(&hub_home).unwrap_or_default();
+    match action {
+        ServiceCommands::Status { json } => {
+            let opts =
+                hub_core::ServiceOptions::for_current_os(hub_home, cfg.host, cfg.port, false);
+            let st = hub_core::service_status(&opts);
+            if json {
+                println!("{}", serde_json::to_string_pretty(&st)?);
+            } else {
+                println!(
+                    "Service [{}]: installed={} running={} file={}",
+                    st.platform, st.installed, st.running, st.service_file
+                );
+                println!("  {}", st.detail);
+            }
+            Ok(())
+        }
+        ServiceCommands::Install {
+            host,
+            port,
+            dry_run,
+            json,
+        } => {
+            let opts = hub_core::ServiceOptions::for_current_os(
+                hub_home,
+                host.unwrap_or(cfg.host),
+                port.unwrap_or(cfg.port),
+                dry_run,
+            );
+            let res = hub_core::service_install(&opts)?;
+            print_service_action(&res, json)
+        }
+        ServiceCommands::Start { dry_run, json } => {
+            let opts =
+                hub_core::ServiceOptions::for_current_os(hub_home, cfg.host, cfg.port, dry_run);
+            let res = hub_core::service_start(&opts)?;
+            print_service_action(&res, json)
+        }
+        ServiceCommands::Restart { dry_run, json } => {
+            let opts =
+                hub_core::ServiceOptions::for_current_os(hub_home, cfg.host, cfg.port, dry_run);
+            let res = hub_core::service_restart(&opts)?;
+            print_service_action(&res, json)
+        }
+        ServiceCommands::Stop { dry_run, json } => {
+            let opts =
+                hub_core::ServiceOptions::for_current_os(hub_home, cfg.host, cfg.port, dry_run);
+            let res = hub_core::service_stop(&opts)?;
+            print_service_action(&res, json)
+        }
+        ServiceCommands::CancelTurns { json } => {
+            let token = load_or_create_control_token(&hub_home)?;
+            let url = format!("http://{}:{}/admin/cancel-turns", cfg.host, cfg.port);
+            let client = reqwest::Client::builder()
+                .timeout(Duration::from_secs(5))
+                .build()?;
+            let resp = client
+                .post(&url)
+                .bearer_auth(token)
+                .send()
+                .await
+                .with_context(|| format!("Không gọi được {url}"))?;
+            let status = resp.status();
+            let body = resp.json::<serde_json::Value>().await.unwrap_or_default();
+            if json {
+                println!("{}", serde_json::to_string_pretty(&body)?);
+            } else if status.is_success() {
+                println!(
+                    "Đã gửi yêu cầu hủy toàn bộ lượt đang chạy: {}",
+                    body.get("message").and_then(|v| v.as_str()).unwrap_or("ok")
+                );
+            } else {
+                bail!("Gateway trả HTTP {status}: {body}");
+            }
+            Ok(())
+        }
+    }
+}
+
+fn print_service_action(res: &hub_core::ServiceActionResult, json: bool) -> anyhow::Result<()> {
+    if json {
+        println!("{}", serde_json::to_string_pretty(res)?);
+    } else {
+        println!("[{}] {} — {}", res.platform, res.action, res.message);
+        println!("  file: {}", res.service_file);
+        println!("  cmd:  {}", res.command_preview);
+    }
+    Ok(())
 }

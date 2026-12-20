@@ -16,10 +16,57 @@ use hub_core::{
 };
 use hub_protocol::html_to_clean_markdown;
 use selectors::*;
-use std::collections::HashMap;
+use std::collections::{hash_map::DefaultHasher, HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
+
+const MAX_CACHED_CONVERSATIONS: usize = 128;
+
+/// Bộ nhớ đệm fingerprint tài liệu đã đính kèm theo `conversation_id` (tránh upload lặp trên cùng phiên).
+#[derive(Debug, Default)]
+pub struct ChatGptDocumentCache {
+    by_conversation: HashMap<String, HashSet<u64>>,
+}
+
+impl ChatGptDocumentCache {
+    pub fn fingerprint_doc(filename: &str, bytes: &[u8]) -> u64 {
+        let mut h = DefaultHasher::new();
+        filename.hash(&mut h);
+        bytes.len().hash(&mut h);
+        bytes.hash(&mut h);
+        h.finish()
+    }
+
+    /// Lọc ra các tài liệu chưa từng đính kèm trên `conversation_id` và ghi nhận chúng.
+    pub fn filter_uncached(
+        &mut self,
+        conversation_id: &str,
+        docs: &[hub_core::NormalizedDocumentAttachment],
+    ) -> Vec<InMemoryFile> {
+        let key = conversation_id.trim();
+        if key.is_empty() {
+            return docs.iter().map(InMemoryFile::from).collect();
+        }
+        if self.by_conversation.len() >= MAX_CACHED_CONVERSATIONS
+            && !self.by_conversation.contains_key(key)
+        {
+            if let Some(evict) = self.by_conversation.keys().next().cloned() {
+                self.by_conversation.remove(&evict);
+            }
+        }
+        let seen = self.by_conversation.entry(key.to_string()).or_default();
+        let mut out = Vec::new();
+        for doc in docs {
+            let fp = Self::fingerprint_doc(&doc.name, &doc.bytes);
+            if seen.insert(fp) {
+                out.push(InMemoryFile::from(doc));
+            }
+        }
+        out
+    }
+}
 
 pub const CHATGPT_ORIGIN: &str = "https://chatgpt.com";
 pub const CHATGPT_DEFAULT_AUTO_MODEL: &str = "chatgpt/auto";
@@ -136,6 +183,7 @@ async fn press_key(session: &CdpPageSession, key: &str, code: &str, vk: u32, tex
 pub struct ChatGptAdapter {
     config: ChatGptAdapterConfig,
     sessions: Arc<Mutex<HashMap<String, CdpPageSession>>>,
+    doc_cache: Arc<Mutex<ChatGptDocumentCache>>,
 }
 
 impl std::fmt::Debug for ChatGptAdapter {
@@ -155,6 +203,7 @@ impl ChatGptAdapter {
         Self {
             config,
             sessions: Arc::new(Mutex::new(HashMap::new())),
+            doc_cache: Arc::new(Mutex::new(ChatGptDocumentCache::default())),
         }
     }
 
@@ -308,15 +357,23 @@ impl WebTextTurnProvider for ChatGptAdapter {
             .await;
 
         if !input.documents.is_empty() {
-            let files: Vec<InMemoryFile> = input.documents.iter().map(InMemoryFile::from).collect();
-            let _ = attach_in_memory_files(
-                &session,
-                CHATGPT_DOCUMENT_FILE_INPUT,
-                &files,
-                FileAttachMode::DataTransfer,
-                Duration::from_secs(10),
-            )
-            .await;
+            let files: Vec<InMemoryFile> =
+                if let Some(cid) = input.existing_conversation_id.as_deref() {
+                    let mut cache = self.doc_cache.lock().await;
+                    cache.filter_uncached(cid, &input.documents)
+                } else {
+                    input.documents.iter().map(InMemoryFile::from).collect()
+                };
+            if !files.is_empty() {
+                let _ = attach_in_memory_files(
+                    &session,
+                    CHATGPT_DOCUMENT_FILE_INPUT,
+                    &files,
+                    FileAttachMode::DataTransfer,
+                    Duration::from_secs(10),
+                )
+                .await;
+            }
         }
 
         let msg_sel_json =
@@ -608,5 +665,23 @@ mod tests {
         assert_eq!(normalize_chatgpt_model_slug("GPT-4o Mini"), "gpt-4o-mini");
         assert!(detect_chatgpt_limit_message("You've reached your Free plan limit").is_some());
         assert!(detect_chatgpt_limit_message("Everything looks good").is_none());
+    }
+
+    #[test]
+    fn deduplicates_attached_documents_per_conversation() {
+        let mut cache = ChatGptDocumentCache::default();
+        let doc = hub_core::NormalizedDocumentAttachment {
+            name: "history.txt".into(),
+            mime_type: "text/plain".into(),
+            bytes: b"hello world".to_vec(),
+            kind: None,
+            original_chars: None,
+        };
+        let first = cache.filter_uncached("conv-1", std::slice::from_ref(&doc));
+        assert_eq!(first.len(), 1);
+        let second = cache.filter_uncached("conv-1", std::slice::from_ref(&doc));
+        assert!(second.is_empty());
+        let other_conv = cache.filter_uncached("conv-2", std::slice::from_ref(&doc));
+        assert_eq!(other_conv.len(), 1);
     }
 }

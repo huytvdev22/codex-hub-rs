@@ -24,6 +24,115 @@ pub const SPEECH_DOWNLOAD_BUTTON: &str = "button.download-button[aria-label=\"Do
 pub const SPEECH_ERROR_BANNER: &str =
     "[role=\"alert\"], mat-snack-bar-container, simple-snack-bar, .mdc-snackbar";
 
+pub const AI_STUDIO_DEFAULT_VOICES: &[&str] = &["Puck", "Kore", "Zephyr", "Charon", "Aoede"];
+
+pub const SPEECH_VOICE_PICKER_TRIGGER: &str = concat!(
+    "button[aria-label*=\"Voice\" i], ",
+    "button[data-test-id*=\"voice-picker\" i], ",
+    "mat-select[aria-label*=\"Voice\" i]"
+);
+pub const SPEECH_VOICE_OPTION: &str =
+    "[role=\"option\"], [role=\"menuitem\"], mat-option, button.voice-option";
+
+/// Ánh xạ alias nhân vật sang tên giọng đọc trên AI Studio Voice Picker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VoiceBinding {
+    pub speaker: String,
+    pub canonical_alias: String,
+    pub voice_name: String,
+}
+
+fn canonicalize_speaker_alias(raw: &str) -> String {
+    raw.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase()
+}
+
+/// Chuẩn hóa danh sách binding giọng đọc cho kịch bản đa nhân vật (không phân biệt hoa/thường/khoảng trắng).
+pub fn resolve_speaker_voice_bindings(
+    script: &ParsedSpeechScript,
+    explicit_voices: &BTreeMap<String, String>,
+) -> Vec<VoiceBinding> {
+    let mut normalized_explicit = BTreeMap::new();
+    for (k, v) in explicit_voices {
+        let key = canonicalize_speaker_alias(k);
+        let val = v.trim();
+        if !key.is_empty() && !val.is_empty() {
+            normalized_explicit.insert(key, val.to_string());
+        }
+    }
+
+    let mut out = Vec::new();
+    for (idx, speaker) in script.audio_profiles.keys().enumerate() {
+        let canonical_alias = canonicalize_speaker_alias(speaker);
+        let voice_name = normalized_explicit
+            .get(&canonical_alias)
+            .cloned()
+            .unwrap_or_else(|| {
+                AI_STUDIO_DEFAULT_VOICES[idx % AI_STUDIO_DEFAULT_VOICES.len()].to_string()
+            });
+        out.push(VoiceBinding {
+            speaker: speaker.clone(),
+            canonical_alias,
+            voice_name,
+        });
+    }
+    out
+}
+
+/// Mở drawer chọn giọng nói và chọn `voice_name` cho nhân vật thứ `speaker_index`.
+pub async fn select_voice_in_picker_drawer(
+    session: &hub_cdp::CdpPageSession,
+    speaker_index: usize,
+    voice_name: &str,
+) -> bool {
+    let trig_json =
+        serde_json::to_string(SPEECH_VOICE_PICKER_TRIGGER).unwrap_or_else(|_| "\"\"".to_string());
+    let opt_json =
+        serde_json::to_string(SPEECH_VOICE_OPTION).unwrap_or_else(|_| "\"\"".to_string());
+    let voice_json =
+        serde_json::to_string(voice_name.trim()).unwrap_or_else(|_| "\"\"".to_string());
+    let opened: bool = session
+        .eval_value(
+            &format!(
+                r#"(() => {{
+                    const triggers = Array.from(document.querySelectorAll({trig_json}));
+                    const el = triggers[{speaker_index}] || triggers[0];
+                    if (!el) return false;
+                    el.click();
+                    return true;
+                }})()"#
+            ),
+            Duration::from_secs(2),
+        )
+        .await
+        .ok()
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if !opened {
+        return false;
+    }
+    session
+        .eval_value(
+            &format!(
+                r#"(() => {{
+                    const want = {voice_json}.toLowerCase();
+                    const opts = Array.from(document.querySelectorAll({opt_json}));
+                    const hit = opts.find(o => (o.innerText || o.textContent || '').trim().toLowerCase().includes(want));
+                    if (!hit) return false;
+                    hit.click();
+                    return true;
+                }})()"#
+            ),
+            Duration::from_secs(2),
+        )
+        .await
+        .ok()
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ParsedSpeechScript {
     pub scene: String,
@@ -316,5 +425,26 @@ mod tests {
         let parsed = parse_speech_script("Đọc câu này thôi.");
         assert_eq!(parsed.transcript, "Đọc câu này thôi.");
         assert!(parsed.scene.is_empty());
+    }
+
+    #[test]
+    fn resolves_multi_speaker_voice_aliases() {
+        let raw =
+            "# Audio Profile\n- Host A: Trầm ấm\n- Guest B: Sôi nổi\n# Transcript\nHost A: Hi";
+        let script = parse_speech_script(raw);
+        let mut explicit = BTreeMap::new();
+        explicit.insert("  host   a ".to_string(), "Fenrir".to_string());
+        let bindings = resolve_speaker_voice_bindings(&script, &explicit);
+        assert_eq!(bindings.len(), 2);
+        let host = bindings
+            .iter()
+            .find(|b| b.canonical_alias == "host a")
+            .expect("host a");
+        let guest = bindings
+            .iter()
+            .find(|b| b.canonical_alias == "guest b")
+            .expect("guest b");
+        assert_eq!(host.voice_name, "Fenrir");
+        assert_eq!(guest.voice_name, AI_STUDIO_DEFAULT_VOICES[0]);
     }
 }

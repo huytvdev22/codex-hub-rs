@@ -7,8 +7,10 @@ import {
   hubApi,
   TelegramPairingState,
 } from "../lib/api";
+import { useI18n } from "../lib/i18n";
 
 export function AssistantPage({ notify }: { notify: (msg: string) => void }) {
+  const { t } = useI18n();
   const [cfg, setCfg] = useState<AssistantConfig>({
     enabled: true,
     defaultModel: "gemini/auto",
@@ -79,11 +81,8 @@ export function AssistantPage({ notify }: { notify: (msg: string) => void }) {
     <div className="page-container">
       <div className="between">
         <div>
-          <h1 className="page-title">Assistant &amp; Telegram</h1>
-          <p className="page-desc">
-            Trung tâm điều khiển Assistant in-process, ghép đôi Telegram (`/pair`), bảo mật Full
-            access và nhật ký hoạt động.
-          </p>
+          <h1 className="page-title">{t("assistant.title")}</h1>
+          <p className="page-desc">{t("assistant.desc")}</p>
         </div>
         <button className="btn" onClick={() => void load()}>
           <RefreshCw size={14} /> Làm mới

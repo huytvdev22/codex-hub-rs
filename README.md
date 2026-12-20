@@ -17,13 +17,16 @@ Phiên bản **Rust thế hệ mới** của **Codex Hub** — cổng chuyển t
   - `adapter-m365` — Text + Discovery + Quota guard EN/VI
 - **In-Process Assistant & Telegram Bridge:** Chạy cùng tiến trình gateway (không sinh daemon mồ côi), ẩn tuyệt đối `bot_token`, quyền file `0600`.
 
-## Tiến độ hoàn thành: **6/6 Chặng (v1.0.0 Full Parity)**
+## Tiến độ hoàn thành: **10/10 Chặng (v1.0.0 → v1.3, độ phủ 94.6%)**
 - [x] **Chặng 1:** Foundation & Protocol Core (`hub-core`, `hub-protocol`, `BrowserLocator`, `codex-hub doctor/info`).
 - [x] **Chặng 2:** `hub-cdp` & `hub-browser-host` (`ManagedChromeHost`, `FreshSurfacePool`, `RamGuard`, *Chrome for Testing* downloader, `profiles`/`cdp-smoke`).
 - [x] **Chặng 3:** MVP 1 Gemini End-to-End (`adapter-gemini`, `hub-turn-engine`, `hub-api` OpenAPI `3.0.3`, `serve`/`gemini-check`).
 - [x] **Chặng 4:** Desktop Control Center (`apps/hub-desktop`, Tauri v2 + React 19 + Design Tokens `DESIGN.md`).
 - [x] **Chặng 5:** Multi-Adapter Expansion (Gemini Image `/v1/images/*`, 5 adapter mới, AI Studio Parallel TTS `/v1beta/models/*`).
 - [x] **Chặng 6:** Final v1.0 Full Parity (`.codexprofiles` mã hóa AES-256-GCM, `hub-assistant`, `hub-telegram` in-process, Release CI/CD đa nền tảng).
+- [x] **Chặng 7A & 7B (v1.1):** Tối ưu RAM nền, Bearer Auth `/admin/*`, `hub-codex-integration` (`setup`/`route`/`subagents`/`uninstall`), Storage Cleanup, Monitoring đầy đủ, Persistent Failover & State Stores.
+- [x] **Chặng 8 (v1.2):** MCP Servers + TOML codec, Personalization & Memory hint, Skills Manager, Assistant/Telegram Control Center, Settings nâng cao, CLI `assistant`/`mcp`.
+- [x] **Chặng 9 (v1.3):** Onboarding wizard, i18n EN/VI, Sidebar resize (`240–420px`), OS `autoStart` & CLI `service`, Auto-Updater GitHub Releases, nhắc phiên 48h, hoàn thiện helper 6 adapters & vá 4 lỗi QA thực chiến.
 
 ## Tài liệu quan trọng
 - [AGENTS.md](./AGENTS.md) — Quy tắc bắt buộc cho AI Agent & cộng tác viên.

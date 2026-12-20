@@ -25,3 +25,12 @@ pub const DUCK_COPY_BUTTON: &str =
 pub const DUCK_LOCATION_DECLINE: &str = "button[aria-label=\"Don't Use\"]";
 pub const DUCK_USAGE_LIMIT_BANNER: &str = "[data-testid=\"UsageLimitBanner\"]";
 pub const DUCK_ERROR_BANNER: &str = "[role=\"alert\"], [role=\"status\"]";
+pub const DUCK_COMPACTION_ACTION_BUTTON: &str = concat!(
+    "button[aria-label*=\"Summarize\" i], ",
+    "button[aria-label*=\"Start new chat\" i], ",
+    "button[data-testid*=\"compact\" i]"
+);
+pub const DUCK_CUSTOMIZE_BUTTON: &str = concat!(
+    "button[aria-label*=\"Customize\" i], ",
+    "button[data-testid*=\"customize\" i]"
+);

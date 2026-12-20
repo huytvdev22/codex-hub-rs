@@ -44,6 +44,11 @@ use crate::parity_routes::{
     ROUTE_ASSISTANT_IMAGES_GEN, ROUTE_ASSISTANT_MODELS, ROUTE_ASSISTANT_RESPONSES,
     ROUTE_ASSISTANT_RESPONSES_COMPACT,
 };
+use crate::polish_routes::{
+    self, IgnoreUpdateRequest, UiStateDto, UpdateCheckResultDto, UpdaterSettingsDto,
+    ROUTE_ADMIN_DIAG_OPEN_TRACE, ROUTE_ADMIN_PROFILE_REFRESH_REMINDER, ROUTE_ADMIN_UI_STATE,
+    ROUTE_ADMIN_UPDATER_CHECK, ROUTE_ADMIN_UPDATER_IGNORE, ROUTE_ADMIN_UPDATER_SETTINGS,
+};
 use crate::schema::{
     hub_error_to_http, AdminActionResponse, BrowsersListResponse, CancelTurnRequest,
     CreateProfileRequest, DetectedBrowserDto, DiagnosticEntryDto, DiagnosticsListResponse,
@@ -199,6 +204,14 @@ pub const REGISTERED_API_ROUTES: &[(&str, &str)] = &[
     ("post", ROUTE_ADMIN_TG_PAIR_CANCEL),
     ("get", ROUTE_ADMIN_DOCTOR),
     ("put", ROUTE_ADMIN_CODEX_AUTO_COMPACT),
+    ("post", ROUTE_ADMIN_DIAG_OPEN_TRACE),
+    ("post", ROUTE_ADMIN_PROFILE_REFRESH_REMINDER),
+    ("get", ROUTE_ADMIN_UI_STATE),
+    ("put", ROUTE_ADMIN_UI_STATE),
+    ("get", ROUTE_ADMIN_UPDATER_SETTINGS),
+    ("put", ROUTE_ADMIN_UPDATER_SETTINGS),
+    ("post", ROUTE_ADMIN_UPDATER_CHECK),
+    ("post", ROUTE_ADMIN_UPDATER_IGNORE),
 ];
 
 /// Khai báo security scheme `BearerAuth` chuẩn OpenAPI 3.0.3 cho nhóm `/admin/*`.
@@ -351,6 +364,14 @@ impl utoipa::Modify for BearerAuthAddon {
         ecosystem_routes::admin_tg_pair_cancel,
         ecosystem_routes::admin_doctor,
         ecosystem_routes::admin_codex_auto_compact,
+        polish_routes::admin_open_diagnostic_trace,
+        polish_routes::admin_snooze_profile_reminder,
+        polish_routes::admin_get_ui_state,
+        polish_routes::admin_update_ui_state,
+        polish_routes::admin_get_updater_settings,
+        polish_routes::admin_update_updater_settings,
+        polish_routes::admin_check_updates,
+        polish_routes::admin_ignore_update,
     ),
     components(schemas(
         OpenAiErrorBody,
@@ -432,6 +453,10 @@ impl utoipa::Modify for BearerAuthAddon {
         TelegramPairingDto,
         DoctorReportDto,
         AutoCompactRequest,
+        UiStateDto,
+        UpdaterSettingsDto,
+        UpdateCheckResultDto,
+        IgnoreUpdateRequest,
     ))
 )]
 pub struct ApiDoc;
@@ -595,14 +620,27 @@ pub async fn list_limits(State(state): State<ApiAppState>) -> Response {
         Ok(records) => {
             let data = records
                 .into_iter()
-                .map(|r| LimitItemDto {
-                    provider: r.provider.as_slug().to_string(),
-                    profile_id: r.profile_id,
-                    status: format!("{:?}", r.status).to_lowercase(),
-                    plan_name: r.plan_name,
-                    reset_at_ms: r.reset_at_ms,
-                    summary: r.summary,
-                    checked_at_ms: r.checked_at_ms,
+                .map(|r| {
+                    let status = if r.status == hub_browser_host::LimitStatus::Ok
+                        && hub_browser_host::is_unusual_traffic_summary(&r.summary)
+                    {
+                        hub_browser_host::LimitStatus::Blocked
+                    } else if r.status == hub_browser_host::LimitStatus::Ok
+                        && r.summary.trim().is_empty()
+                    {
+                        hub_browser_host::LimitStatus::Unavailable
+                    } else {
+                        r.status
+                    };
+                    LimitItemDto {
+                        provider: r.provider.as_slug().to_string(),
+                        profile_id: r.profile_id,
+                        status: status.as_slug().to_string(),
+                        plan_name: r.plan_name,
+                        reset_at_ms: r.reset_at_ms,
+                        summary: r.summary,
+                        checked_at_ms: r.checked_at_ms,
+                    }
                 })
                 .collect();
             Json(LimitsListResponse {

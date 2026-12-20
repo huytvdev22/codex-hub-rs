@@ -9,14 +9,15 @@
 
 | Nhóm | `✅` Đã có | `🟡` Một phần | `❌` Chưa có | `⏭️` Thay thế | Mẫu số tính % | Độ phủ (%) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **1. Launcher Desktop UI & OS (Tauri v2)** | 21 | 1 | 6 | 2 | 28 | **76.8%** |
+| **1. Launcher Desktop UI & OS (Tauri v2)** | 26 | 2 | 0 | 2 | 28 | **96.4%** |
 | **2. Backend HTTP API (OpenAPI & Middleware)** | 12 | 0 | 0 | 0 | 12 | **100.0%** |
 | **3. Core Engine, Protocol, Browser Host & Codex Integration** | 11 | 0 | 0 | 0 | 11 | **100.0%** |
 | **4. 6 Web Adapters & Capabilities** | 1 | 6 | 0 | 0 | 7 | **57.1%** |
-| **5. CLI (`codex-hub`)** | 15 | 0 | 1 | 0 | 16 | **93.8%** |
-| **TỔNG CỘNG** | **60** | **7** | **7** | **2** | **74** | **85.8%** |
+| **5. CLI (`codex-hub`)** | 16 | 0 | 0 | 0 | 16 | **100.0%** |
+| **TỔNG CỘNG** | **66** | **8** | **0** | **2** | **74** | **94.6%** |
 
-> **Cập nhật sau Chặng 8 (v1.2):** Độ phủ tăng từ **76.4%** → **85.8%** (+9.4%) nhờ hoàn tất **MCP Servers + TOML codec**, **Personalization & Memory Hint**, **Skills Manager + Bundled Skill Sync**, **Assistant & Telegram Control Center** (pairing `/pair`, Codex MCP, Security `Full access`, Threads & Audit), **Settings nâng cao** (+ disable Codex auto-compact, cancel all turns, doctor), và **CLI `assistant` / `mcp` stdio servers**, đồng thời vá 3 lỗi thực chiến (`startupError` trùng cổng, RAM Chrome `activeTurns: 1` & zombie, cache `/usage` 15 phút).
+> **Cập nhật sau Chặng 9 (v1.3):** Độ phủ tăng từ **85.8%** → **94.6%** (+8.8%) nhờ hoàn tất **Onboarding wizard**, **i18n EN/VI**, **Sidebar đóng/mở & kéo giãn (`240px–420px`)**, **OS `autoStart` & CLI `service`**, **nhắc làm mới phiên 48h**, **Auto-Updater GitHub Releases** *(giữ `🟡` minh bạch do chưa gắn Tauri signing key)*, **bổ sung helper + unit test cho cả 6 adapters** *(giữ `🟡` cho 5 adapters + Gemini Image chờ test tài khoản thật)*, và vá 4 lỗi QA thực chiến (`LimitStatus::Blocked`/`Unavailable`, toast auto-clear, Diagnostics `category` + mở file trace, tách `Process CPU` / `System CPU`).
+> **Cập nhật sau Chặng 8 (v1.2):** Độ phủ tăng từ **76.4%** → **85.8%** (+9.4%).
 > **Cập nhật sau Đợt 7B (v1.1b):** Độ phủ tăng từ **67.6%** → **76.4%** (+8.8%).
 > **Cập nhật sau Đợt 7A (v1.1a):** Độ phủ tăng từ **57.5%** → **67.6%** (+10.1%) nhờ hoàn tất `hub-codex-integration`, Bearer Auth `/admin/*`, 5 lệnh CLI, tối ưu RAM nền Chrome & Tauri Tray.
 
@@ -32,11 +33,11 @@
 | Desktop/OS | Giải mã cookie Electron / Keychain / DPAPI (`chrome-session-extractor.ts`) | ⏭️ Không cần / Thay thế | `crates/hub-browser-host/src/profile.rs` | Mỗi profile dùng `--user-data-dir` cô lập của trình duyệt thật, không cần giải mã cookie hay gặp lỗi `window.chrome` / DBSC. |
 | Desktop/OS | Design System Codex Hub tokens | ✅ Đã có | `apps/hub-desktop/src/styles/tokens.css`, `app.css` | Dark palette, spacing, badge, card, layout theo `DESIGN.md`. |
 | Desktop/OS | System Tray & `keepRunningOnClose` | ✅ Đã có | `apps/hub-desktop/src-tauri/src/lib.rs` | Tray menu (`Mở Codex Hub`, `Thoát an toàn`), bấm đóng cửa sổ chỉ ẩn xuống tray. |
-| Desktop/OS | Onboarding wizard lần đầu | ❌ Chưa có | *Dự kiến Chặng 9 (v1.3)* | Bản gốc có `launcher:complete-onboarding` chọn ngôn ngữ & bật `autoStart`. |
-| Desktop/OS | i18n EN/VI toàn Desktop UI | ❌ Chưa có | *Dự kiến Chặng 9 (v1.3)* | UI Desktop hiện hardcode Tiếng Việt (pha một số nhãn EN như `Setup`, `Models`, `Pause`). |
-| Desktop/OS | Sidebar resize (`240px–420px`) & lưu trạng thái | ❌ Chưa có | *Dự kiến Chặng 9 (v1.3)* | Chưa có kéo giãn và lưu `sidebarOpen`/`sidebarWidth`. |
-| Desktop/OS | OS `autoStart` khi mở máy | ❌ Chưa có | *Dự kiến Chặng 9 (v1.3)* | Chưa tích hợp `tauri-plugin-autostart`. |
-| Desktop/OS | Auto-Updater (check/download/cancel/ignore/install/settings) | ❌ Chưa có | *Dự kiến Chặng 9 (v1.3)* | Chưa tích hợp `tauri-plugin-updater` và UI cài đặt cập nhật. |
+| Desktop/OS | Onboarding wizard lần đầu | ✅ Đã có | `apps/hub-desktop/src/components/OnboardingModal.tsx`, `polish_routes.rs` | Chọn EN/VI, kiểm tra trình duyệt (+ tải CfT), `autoStart`, `lowResource`, kết nối Codex CLI 1-click. |
+| Desktop/OS | i18n EN/VI toàn Desktop UI | ✅ Đã có | `apps/hub-desktop/src/lib/i18n.ts`, `App.tsx`, `SettingsPage.tsx` | Đổi nhanh `VI/EN` trên titlebar & Settings, lưu bền vững qua `PUT /admin/ui-state`. |
+| Desktop/OS | Sidebar resize (`240px–420px`) & lưu trạng thái | ✅ Đã có | `apps/hub-desktop/src/App.tsx`, `app.css`, `polish_routes.rs` | Đóng/mở sidebar + kéo giãn `240–420px`, nhớ qua `config.json` & `localStorage`. |
+| Desktop/OS | OS `autoStart` khi mở máy | ✅ Đã có | `crates/hub-core/src/service.rs`, `SettingsPage.tsx`, `polish_routes.rs` | Tích hợp `launchd` / `systemd --user` / Task Scheduler (test trên thư mục tạm). |
+| Desktop/OS | Auto-Updater (check/download/cancel/ignore/install/settings) | 🟡 Khung / Một phần | `crates/hub-core/src/updater.rs`, `polish_routes.rs`, `SettingsPage.tsx` | Đã có kiểm tra GitHub Releases (`stable`/`beta`), `autoCheck`, `ignoredVersion`, link tải thủ công; **chưa** gắn signing key Tauri updater để tự tải/cài đặt có chữ ký. |
 | Desktop/OS | Sign in (Headed Chrome) + Hoàn tất & Đóng Chrome | ✅ Đã có | `host.rs`, `admin_extra.rs`, `SetupPage.tsx` | Có theo dõi tiến trình `login_processes`, nút `Hoàn tất & Đóng Chrome`, tự `SIGTERM` flush cookie và tự poll `2.5s`. |
 | Desktop/OS | Show/Hide browser (`Headed` ↔ `HeadlessNew`) | ✅ Đã có | `host.rs`, `admin_extra.rs`, `SetupPage.tsx` | Chuyển nóng qua `PUT /admin/profiles/{provider}/{id}/window-mode`. |
 | Desktop/OS | Fetch models per profile | ✅ Đã có | `SetupPage.tsx`, `routes.rs` | Nút `Fetch Models` trên từng thẻ profile. |
@@ -46,7 +47,7 @@
 | Desktop/OS | Setup: Multi-Profile Grid (create/rename/delete/switch/pause-resume/toggle provider/smoke test) | 🟡 Khung / Một phần | `SetupPage.tsx`, `admin_extra.rs`, `profile.rs` | Đã có create/delete/pause-resume/sign-in/fetch; **thiếu** rename profile, switch active profile, toggle provider ngay ở Setup, và smoke test từng provider. |
 | Desktop/OS | Auto-Switch (quota + auth + provider list) & Load Balance (toggle + provider list) | ✅ Đã có | `crates/hub-browser-host/src/failover_stores.rs`, `monitoring_routes.rs`, `SetupPage.tsx` | Lưu bền vững tại `~/.codex-hub/failover-settings.json`, lọc theo danh sách provider và cấu hình trực tiếp trên màn Setup. |
 | Desktop/OS | Storage report / clear caches giữ cookie / remove orphans | ✅ Đã có | `crates/hub-browser-host/src/storage.rs`, `monitoring_routes.rs`, `SetupPage.tsx` | Quét dung lượng, dọn cache thuần Chromium (giữ nguyên Cookies/Session/meta.json), xóa an toàn thư mục mồ côi. |
-| Desktop/OS | Session refresh reminder 48h | ❌ Chưa có | *Dự kiến Chặng 9 (v1.3)* | Bản gốc có `sessionRefreshReminderAt` chu kỳ 48h. |
+| Desktop/OS | Session refresh reminder 48h | ✅ Đã có | `crates/hub-browser-host/src/profile.rs`, `polish_routes.rs`, `SetupPage.tsx` | Tự đặt mốc `+48h` sau khi đăng nhập, hiện banner nhắc nhở & nút `Nhắc sau 48h`. |
 | Desktop/OS | Models: auto-discovered per profile, `<provider>/auto` priority 0, toggle provider, override, refresh/reset | ✅ Đã có | `catalog.rs`, `ModelsPage.tsx`, `routes.rs` | Đã hỗ trợ chọn provider để fetch & toggle, luôn giữ `gemini/auto` ở index 0. |
 | Desktop/OS | Disable Codex auto-compact toggle | ✅ Đã có | `crates/hub-codex-integration/src/lib.rs`, `ecosystem_routes.rs`, `SettingsPage.tsx` | Đồng bộ `model_auto_compact_token_limit = 0` trong `~/.codex/config.toml` & `config.json`. |
 | Desktop/OS | Monitoring: Limits (get/refresh, `reset_at`) | ✅ Đã có | `MonitoringPage.tsx`, `limits.rs`, `routes.rs` | Quét và hiển thị `planName`, `exhausted`, `resetAt`, `summary`. |
@@ -104,12 +105,12 @@
 | Nhóm | Tính năng | Trạng thái | File hiện có / Chặng dự kiến | Ghi chú thiết kế |
 | :--- | :--- | :---: | :--- | :--- |
 | Adapters | `adapter-gemini` Text (Dual-UI Quill/Lexical, EN/VI, 0-click picker, thinking hover, `gemini/auto` UI click, dismiss discovery dialog, model discovery, limit parser, `StreamGenerate` tracker, clipboard salvage) | ✅ Đã có | `crates/adapters/adapter-gemini/src/{lib,capability,model_discovery,observer,selectors,url,usage_limit}.rs` | **Đã xác minh thật** trên tài khoản Gemini Pro (`gemini/main`) và live Chrome mock test. |
-| Adapters | `adapter-gemini` Image (`ImageGenerationProvider`) | 🟡 Khung / Một phần | `crates/adapters/adapter-gemini/src/image.rs` | Đã hỗ trợ `Create image`, aspect ratio, reference image edit, extraction `data:`/`fetch`/`<canvas>` + live Chrome mock test; **thiếu** bước ưu tiên bấm nút Download full-size trước fallback và chưa test tài khoản thật. |
-| Adapters | `adapter-chatgpt` (`WebTextTurnProvider`, `ModelDiscoveryProvider`, `UsageLimitProvider`) | 🟡 Khung / Một phần | `crates/adapters/adapter-chatgpt/src/*.rs` | Đã port selectors, Radix picker, Cloudflare/auth/quota guard + unit tests; **chưa** test tài khoản thật và thiếu attachments/document cache chuyên sâu. |
-| Adapters | `adapter-claude` (`WebTextTurnProvider`, `ModelDiscoveryProvider`, `UsageLimitProvider`) | 🟡 Khung / Một phần | `crates/adapters/adapter-claude/src/*.rs` | Đã port selectors, streaming observer, Cloudflare/usage-limit guard + unit tests; **chưa** test tài khoản thật và thiếu effort picker chi tiết. |
-| Adapters | `adapter-ai-studio` (Text + parallel `SpeechSynthesisProvider` qua `SpeechSlotPool`) | 🟡 Khung / Một phần | `crates/adapters/adapter-ai-studio/src/{lib,slot_pool,speech}.rs` | Đã có fast DOM insert, tách `thought-panel`, `SpeechSlotPool` (concurrency test PASS), `parse_speech_script`; **thiếu** voice picker drawer/multi-speaker alias UI wiring và chưa test tài khoản thật. |
-| Adapters | `adapter-duck-ai` (`WebTextTurnProvider`, `ModelDiscoveryProvider`) | 🟡 Khung / Một phần | `crates/adapters/adapter-duck-ai/src/*.rs` | Đã port selectors, dismiss location card, quota check + unit tests; **thiếu** `duck-ai-compaction-handler`, `customize-responses-helper` và chưa test tài khoản thật. |
-| Adapters | `adapter-m365` (`WebTextTurnProvider`, `ModelDiscoveryProvider`) | 🟡 Khung / Một phần | `crates/adapters/adapter-m365/src/*.rs` | Đã port Fluent editor selector, quota guard EN/VI chống false-positive, strip prefix + unit tests; **thiếu** attachments plus-menu, model picker nâng cao và chưa test tài khoản thật. |
+| Adapters | `adapter-gemini` Image (`ImageGenerationProvider`) | 🟡 Khung / Một phần | `crates/adapters/adapter-gemini/src/image.rs` | Đã bổ sung ưu tiên nút **Download full-size** (`allow_downloads_to` + magic bytes MIME) trước `<canvas>`/`fetch`; giữ `🟡` chờ test tài khoản thật. |
+| Adapters | `adapter-chatgpt` (`WebTextTurnProvider`, `ModelDiscoveryProvider`, `UsageLimitProvider`) | 🟡 Khung / Một phần | `crates/adapters/adapter-chatgpt/src/*.rs` | Đã bổ sung `ChatGptDocumentCache` dedup tài liệu theo `conversation_id`; giữ `🟡` chờ test tài khoản thật. |
+| Adapters | `adapter-claude` (`WebTextTurnProvider`, `ModelDiscoveryProvider`, `UsageLimitProvider`) | 🟡 Khung / Một phần | `crates/adapters/adapter-claude/src/*.rs` | Đã bổ sung `ClaudeEffortLevel` (`word-boundary` + CDP fallback); giữ `🟡` chờ test tài khoản thật. |
+| Adapters | `adapter-ai-studio` (Text + parallel `SpeechSynthesisProvider` qua `SpeechSlotPool`) | 🟡 Khung / Một phần | `crates/adapters/adapter-ai-studio/src/{lib,slot_pool,speech}.rs` | Đã bổ sung `resolve_speaker_voice_bindings` & `select_voice_in_picker_drawer`; giữ `🟡` chờ test tài khoản thật. |
+| Adapters | `adapter-duck-ai` (`WebTextTurnProvider`, `ModelDiscoveryProvider`) | 🟡 Khung / Một phần | `crates/adapters/adapter-duck-ai/src/*.rs` | Đã bổ sung `DuckCustomizeResponsesConfig` & `handle_duck_compaction_if_needed`; giữ `🟡` chờ test tài khoản thật. |
+| Adapters | `adapter-m365` (`WebTextTurnProvider`, `ModelDiscoveryProvider`) | 🟡 Khung / Một phần | `crates/adapters/adapter-m365/src/*.rs` | Đã bổ sung `attach_files_via_plus_menu` (EN/VI); giữ `🟡` chờ test tài khoản thật. |
 
 ---
 
@@ -129,7 +130,7 @@
 | CLI | `subagents <status\|compatibility-v1\|native>` | ✅ Đã có | `crates/hub-cli/src/main.rs` | Chuyển đổi giao thức subagent trong Codex config. |
 | CLI | `browser check` | ✅ Đã có | `crates/hub-cli/src/main.rs` | Kiểm tra nhanh các trình duyệt Chromium khả dụng (`--json`). |
 | CLI | `performance <start\|stop\|status\|list\|get> [--json]` | ✅ Đã có | `crates/hub-cli/src/main.rs` | Quản lý session benchmark kèm mẫu CPU/RAM từ terminal (`TelemetryStore`). |
-| CLI | `service <status\|install\|start\|restart\|stop\|cancel-turns>` | ❌ Chưa có | *Dự kiến Chặng 9 (v1.3)* | Cài `launchd` / Task Scheduler / `systemd --user` chạy nền OS. |
+| CLI | `service <status\|install\|start\|restart\|stop\|cancel-turns>` | ✅ Đã có | `crates/hub-core/src/service.rs`, `crates/hub-cli/src/main.rs` | Hỗ trợ `launchd` / `systemd --user` / Task Scheduler kèm `--dry-run` và `--json`. |
 | CLI | `assistant <serve\|setup\|doctor\|status>` | ✅ Đã có | `crates/hub-cli/src/main.rs` | Quản lý, chẩn đoán và khởi chạy Assistant & Telegram Bridge từ CLI. |
 | CLI | `mcp <schedule\|assistant-telegram\|telegram>` | ✅ Đã có | `crates/hub-cli/src/mcp_stdio.rs` | 3 MCP stdio server chuẩn JSON-RPC 2.0 đi kèm cho Codex CLI. |
 | CLI | `uninstall --yes` | ✅ Đã có | `crates/hub-cli/src/main.rs` | Gỡ sạch route Codex CLI, khôi phục config cũ và xóa journal. |

@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Play, RefreshCw, Square, Trash2 } from "lucide-react";
+import { ExternalLink, Play, RefreshCw, Square, Trash2 } from "lucide-react";
 import {
   DiagnosticDetail,
   DiagnosticEntry,
@@ -11,10 +11,12 @@ import {
   PerformanceStatusResponse,
   UsageResponse,
 } from "../lib/api";
+import { useI18n } from "../lib/i18n";
 
 type Tab = "usage" | "performance" | "diagnostics";
 
 export function MonitoringPage({ notify }: { notify: (msg: string) => void }) {
+  const { t } = useI18n();
   const [tab, setTab] = useState<Tab>("performance");
   const [limits, setLimits] = useState<LimitItem[]>([]);
   const [usage, setUsage] = useState<UsageResponse | null>(null);
@@ -90,11 +92,8 @@ export function MonitoringPage({ notify }: { notify: (msg: string) => void }) {
     <div className="page-container">
       <div className="between">
         <div>
-          <h1 className="page-title">Monitoring</h1>
-          <p className="page-desc">
-            Theo dõi thống kê Usage (Chat/Image/TTS), hạn mức, Performance sessions kèm CPU/RAM và
-            chẩn đoán Raw vs Extracted (`rp_...`).
-          </p>
+          <h1 className="page-title">{t("monitoring.title")}</h1>
+          <p className="page-desc">{t("monitoring.desc")}</p>
         </div>
         <div className="row">
           <div className="tabs">
@@ -231,7 +230,17 @@ export function MonitoringPage({ notify }: { notify: (msg: string) => void }) {
                       <td className="mono">{`${l.provider}/${l.profileId}`}</td>
                       <td>{l.planName ?? "—"}</td>
                       <td>
-                        <span className={`badge ${l.status === "ok" ? "ready" : "cooldown"}`}>
+                        <span
+                          className={`badge ${
+                            l.status === "ok"
+                              ? "ready"
+                              : l.status === "blocked" ||
+                                  l.status === "exhausted" ||
+                                  l.status === "error"
+                                ? "error"
+                                : "cooldown"
+                          }`}
+                        >
                           {l.status}
                         </span>
                       </td>
@@ -258,8 +267,15 @@ export function MonitoringPage({ notify }: { notify: (msg: string) => void }) {
                 )}
                 {perfStatus?.currentSample && (
                   <span className="badge neutral">
-                    RAM: {perfStatus.currentSample.processRssMb.toFixed(1)} MB · CPU:{" "}
-                    {perfStatus.currentSample.cpuPercent.toFixed(1)}%
+                    RAM: {perfStatus.currentSample.processRssMb.toFixed(1)} MB ·{" "}
+                    {t("monitoring.processCpu")}:{" "}
+                    {(perfStatus.currentSample.processCpuPercent ?? 0).toFixed(1)}% ·{" "}
+                    {t("monitoring.systemCpu")}:{" "}
+                    {(
+                      perfStatus.currentSample.systemCpuPercent ??
+                      perfStatus.currentSample.cpuPercent
+                    ).toFixed(1)}
+                    %
                   </span>
                 )}
               </div>
@@ -420,8 +436,8 @@ export function MonitoringPage({ notify }: { notify: (msg: string) => void }) {
                 }}
               >
                 <option value="all">Mọi category</option>
-                <option value="ok">ok</option>
-                <option value="protocol_error">protocol_error</option>
+                <option value="response">response</option>
+                <option value="protocol">protocol</option>
                 <option value="canned_refusal">canned_refusal</option>
                 <option value="auth_error">auth_error</option>
                 <option value="quota_error">quota_error</option>
@@ -489,10 +505,30 @@ export function MonitoringPage({ notify }: { notify: (msg: string) => void }) {
               }}
             >
               <div className="between">
-                <strong className="mono">{selectedDiag.id}</strong>
-                <button className="btn" onClick={() => setSelectedDiag(null)}>
-                  Đóng chi tiết
-                </button>
+                <div className="row" style={{ gap: 8 }}>
+                  <strong className="mono">{selectedDiag.id}</strong>
+                  <span className="badge neutral">{selectedDiag.category ?? "response"}</span>
+                </div>
+                <div className="row" style={{ gap: 8 }}>
+                  {selectedDiag.traceFilePath && (
+                    <button
+                      className="btn"
+                      onClick={async () => {
+                        try {
+                          const res = await hubApi.openDiagnosticTrace(selectedDiag.id);
+                          notify(res.message);
+                        } catch (e) {
+                          notify(`Lỗi mở trace: ${(e as Error).message}`);
+                        }
+                      }}
+                    >
+                      <ExternalLink size={13} /> {t("monitoring.openTrace")}
+                    </button>
+                  )}
+                  <button className="btn" onClick={() => setSelectedDiag(null)}>
+                    Đóng chi tiết
+                  </button>
+                </div>
               </div>
               {selectedDiag.traceFilePath && (
                 <div className="mono" style={{ fontSize: 12, color: "var(--color-text-tertiary)" }}>
@@ -538,6 +574,7 @@ export function MonitoringPage({ notify }: { notify: (msg: string) => void }) {
                 <tr>
                   <th>ID</th>
                   <th>Trạng thái</th>
+                  <th>Category</th>
                   <th>Error Code</th>
                   <th>Preview</th>
                 </tr>
@@ -554,6 +591,9 @@ export function MonitoringPage({ notify }: { notify: (msg: string) => void }) {
                       <span className={`badge ${d.status === "ok" ? "ready" : "error"}`}>
                         {d.status}
                       </span>
+                    </td>
+                    <td>
+                      <span className="badge neutral">{d.category ?? "response"}</span>
                     </td>
                     <td className="mono">{d.errorCode ?? "—"}</td>
                     <td className="mono" style={{ maxWidth: 480, whiteSpace: "pre-wrap" }}>

@@ -2,9 +2,9 @@
 
 use crate::selectors::{
     GEMINI_ASPECT_RATIO_CHIP, GEMINI_COMPANION_RADIO_ITEM, GEMINI_COMPOSER,
-    GEMINI_CREATE_IMAGE_MENU_ITEM, GEMINI_DESELECT_IMAGES_CHIP, GEMINI_ERROR_BANNER,
-    GEMINI_GENERATED_IMAGE, GEMINI_IMAGE_FILE_INPUT, GEMINI_OPEN_MENU_OVERLAY, GEMINI_SEND_BUTTON,
-    GEMINI_UPLOAD_AND_TOOLS_BUTTON,
+    GEMINI_CREATE_IMAGE_MENU_ITEM, GEMINI_DESELECT_IMAGES_CHIP, GEMINI_DOWNLOAD_FULL_SIZE_BUTTON,
+    GEMINI_ERROR_BANNER, GEMINI_GENERATED_IMAGE, GEMINI_IMAGE_FILE_INPUT, GEMINI_OPEN_MENU_OVERLAY,
+    GEMINI_SEND_BUTTON, GEMINI_UPLOAD_AND_TOOLS_BUTTON,
 };
 use crate::url::{
     detect_gemini_signed_out_dom, dismiss_discovery_dialog_if_visible, is_gemini_auth_url,
@@ -14,8 +14,9 @@ use crate::{submit_prompt, wait_for_composer, GeminiAdapter};
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine;
 use hub_cdp::{
-    attach_in_memory_files, CdpPageSession, FileAttachMode, HumanInteractionDriver, InMemoryFile,
-    InsertTextOptions, VerifiedCdpClick, VerifiedClickPolicy, VerifiedClickState,
+    allow_downloads_to, attach_in_memory_files, block_downloads, CdpPageSession, FileAttachMode,
+    HumanInteractionDriver, InMemoryFile, InsertTextOptions, VerifiedCdpClick, VerifiedClickPolicy,
+    VerifiedClickState,
 };
 use hub_core::{
     AcquiredSurfaceDescriptor, HubError, ImageTurnInput, ImageTurnOutput, ProviderId,
@@ -245,6 +246,112 @@ async fn select_aspect_ratio_if_available(session: &CdpPageSession, ratio: &str)
         .await;
 }
 
+/// Suy đoán MIME type ảnh từ magic bytes thực tế (tránh tin mù đuôi file tải về).
+pub fn detect_image_mime_from_bytes(bytes: &[u8]) -> &'static str {
+    if bytes.starts_with(&[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]) {
+        "image/png"
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        "image/jpeg"
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        "image/webp"
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        "image/gif"
+    } else {
+        "image/png"
+    }
+}
+
+/// Tìm tệp ảnh tải hoàn chỉnh đầu tiên trong thư mục tạm (bỏ qua `.crdownload` / `.tmp`).
+pub fn pick_completed_download_file(dir: &std::path::Path) -> Option<std::path::PathBuf> {
+    let entries = std::fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if name.is_empty()
+            || name.ends_with(".crdownload")
+            || name.ends_with(".tmp")
+            || name.ends_with(".part")
+        {
+            continue;
+        }
+        if std::fs::metadata(&path).is_ok_and(|m| m.len() > 0) {
+            return Some(path);
+        }
+    }
+    None
+}
+
+async fn try_download_full_size_image(
+    session: &CdpPageSession,
+    timeout: Duration,
+) -> Option<(String, Vec<u8>)> {
+    let dl_sel_json = serde_json::to_string(GEMINI_DOWNLOAD_FULL_SIZE_BUTTON).ok()?;
+    let has_btn: bool = session
+        .eval_read_state(&format!(
+            "(() => Boolean(document.querySelector({dl_sel_json})))()"
+        ))
+        .await
+        .unwrap_or(false);
+    if !has_btn {
+        return None;
+    }
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "codex-hub-gem-dl-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&tmp_dir).ok()?;
+
+    let _ = allow_downloads_to(session, &tmp_dir, Duration::from_secs(2)).await;
+
+    let clicked: bool = session
+        .eval_value(
+            &format!(
+                r#"(() => {{
+                    const buttons = Array.from(document.querySelectorAll({dl_sel_json}));
+                    const btn = buttons[buttons.length - 1];
+                    if (!btn) return false;
+                    btn.click();
+                    return true;
+                }})()"#
+            ),
+            Duration::from_secs(3),
+        )
+        .await
+        .ok()
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
+    let result = if clicked {
+        let deadline = Instant::now() + timeout;
+        let mut found = None;
+        while Instant::now() < deadline {
+            if let Some(path) = pick_completed_download_file(&tmp_dir) {
+                if let Ok(bytes) = std::fs::read(&path) {
+                    let mime = detect_image_mime_from_bytes(&bytes).to_string();
+                    found = Some((mime, bytes));
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        found
+    } else {
+        None
+    };
+
+    let _ = block_downloads(session, Duration::from_secs(2)).await;
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    result
+}
+
 /// Thực thi một lượt tạo / chỉnh sửa ảnh trên Gemini Web.
 pub async fn run_gemini_image_turn(
     adapter: &GeminiAdapter,
@@ -360,6 +467,25 @@ pub async fn run_gemini_image_turn(
                 elapsed_ms: started.elapsed().as_millis() as u64,
                 message: "Hết thời gian chờ Gemini sinh hình ảnh.".to_string(),
             });
+        }
+
+        let img_ready: bool = session
+            .eval_read_state(&format!(
+                "(() => {{ const imgs = Array.from(document.querySelectorAll({img_sel_json})); return imgs.length > {baseline_count} && imgs[imgs.length - 1].complete; }})()"
+            ))
+            .await
+            .unwrap_or(false);
+        if img_ready {
+            if let Some((mime_type, bytes)) =
+                try_download_full_size_image(&session, Duration::from_secs(6)).await
+            {
+                return Ok(ImageTurnOutput {
+                    mime_type,
+                    bytes,
+                    width: None,
+                    height: None,
+                });
+            }
         }
 
         let poll_js = format!(
@@ -507,5 +633,33 @@ mod tests {
         let (mime, bytes) = decode_data_url(&format!("data:image/png;base64,{b64}")).unwrap();
         assert_eq!(mime, "image/png");
         assert_eq!(bytes, b"fake-png-bytes");
+    }
+
+    #[test]
+    fn detects_image_mime_and_skips_partial_downloads() {
+        assert_eq!(
+            detect_image_mime_from_bytes(&[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00]),
+            "image/png"
+        );
+        assert_eq!(
+            detect_image_mime_from_bytes(&[0xFF, 0xD8, 0xFF, 0xE0]),
+            "image/jpeg"
+        );
+        assert_eq!(
+            detect_image_mime_from_bytes(b"RIFF1234WEBPxxxx"),
+            "image/webp"
+        );
+
+        let dir = std::env::temp_dir().join(format!("codex-hub-dl-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        std::fs::write(dir.join("image.png.crdownload"), b"partial").expect("write partial");
+        assert!(pick_completed_download_file(&dir).is_none());
+        std::fs::write(dir.join("image.png"), b"complete").expect("write complete");
+        let picked = pick_completed_download_file(&dir).expect("picked");
+        assert_eq!(
+            picked.file_name().and_then(|n| n.to_str()),
+            Some("image.png")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

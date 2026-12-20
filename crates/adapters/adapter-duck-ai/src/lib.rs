@@ -82,6 +82,107 @@ async fn wait_for_selector(
     }
 }
 
+/// Cấu hình tùy chỉnh phản hồi (tone / độ dài / hướng dẫn) trên Duck.ai.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DuckCustomizeResponsesConfig {
+    pub tone: Option<String>,
+    pub length: Option<String>,
+    pub custom_instructions: Option<String>,
+}
+
+/// Phát hiện thông báo hội thoại quá dài cần compaction / mở chat mới trên Duck.ai.
+pub fn detect_duck_compaction_banner(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    [
+        "conversation is getting long",
+        "context limit",
+        "start a new chat",
+        "too long to continue",
+        "summarize this chat",
+        "hội thoại quá dài",
+    ]
+    .iter()
+    .any(|m| lower.contains(m))
+}
+
+/// Áp dụng tùy chỉnh phản hồi trên Duck.ai nếu popup Customize tồn tại.
+pub async fn apply_duck_customize_responses(
+    session: &CdpPageSession,
+    cfg: &DuckCustomizeResponsesConfig,
+) -> bool {
+    if cfg.tone.is_none() && cfg.length.is_none() && cfg.custom_instructions.is_none() {
+        return false;
+    }
+    let btn_json =
+        serde_json::to_string(DUCK_CUSTOMIZE_BUTTON).unwrap_or_else(|_| "\"\"".to_string());
+    let opened: bool = session
+        .eval_value(
+            &format!(
+                "(() => {{ const b = document.querySelector({btn_json}); if (!b) return false; b.click(); return true; }})()"
+            ),
+            Duration::from_secs(2),
+        )
+        .await
+        .ok()
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if !opened {
+        return false;
+    }
+    let instr_json = serde_json::to_string(cfg.custom_instructions.as_deref().unwrap_or(""))
+        .unwrap_or_else(|_| "\"\"".to_string());
+    session
+        .eval_value(
+            &format!(
+                r#"(() => {{
+                    const area = document.querySelector('[role="dialog"] textarea');
+                    const text = {instr_json};
+                    if (area && text) {{
+                        const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set;
+                        if (setter) setter.call(area, text); else area.value = text;
+                        area.dispatchEvent(new Event('input', {{ bubbles: true }}));
+                    }}
+                    return true;
+                }})()"#
+            ),
+            Duration::from_secs(2),
+        )
+        .await
+        .ok()
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+}
+
+/// Tự động nhấn nút compaction / mở chat mới nếu Duck.ai báo hội thoại quá dài.
+pub async fn handle_duck_compaction_if_needed(session: &CdpPageSession) -> bool {
+    let err_json = serde_json::to_string(DUCK_ERROR_BANNER).unwrap_or_else(|_| "\"\"".to_string());
+    let text: String = session
+        .eval_json(
+            &format!(
+                "(() => Array.from(document.querySelectorAll({err_json})).map(e => e.innerText || '').join('\\n'))()"
+            ),
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap_or_default();
+    if !detect_duck_compaction_banner(&text) {
+        return false;
+    }
+    let act_json =
+        serde_json::to_string(DUCK_COMPACTION_ACTION_BUTTON).unwrap_or_else(|_| "\"\"".to_string());
+    session
+        .eval_value(
+            &format!(
+                "(() => {{ const b = document.querySelector({act_json}); if (!b) return false; b.click(); return true; }})()"
+            ),
+            Duration::from_secs(2),
+        )
+        .await
+        .ok()
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+}
+
 #[derive(Debug, Clone)]
 pub struct DuckAiAdapterConfig {
     pub idle_timeout_ms: u64,
@@ -221,6 +322,7 @@ impl WebTextTurnProvider for DuckAiAdapter {
             .await
             .unwrap_or(0);
 
+        let _ = handle_duck_compaction_if_needed(&session).await;
         let driver = HumanInteractionDriver::new(self.config.interaction_profile);
         driver
             .insert_text(
@@ -444,5 +546,19 @@ mod tests {
         assert_eq!(normalize_duck_model_slug("GPT-4o mini"), "gpt-4o-mini");
         assert!(detect_duck_limit_text("Daily limit reached, try again later").is_some());
         assert!(detect_duck_limit_text("Response OK").is_none());
+    }
+
+    #[test]
+    fn detects_duck_compaction_banner_and_customize_config() {
+        assert!(detect_duck_compaction_banner(
+            "This conversation is getting long. Start a new chat to continue."
+        ));
+        assert!(!detect_duck_compaction_banner("All systems normal"));
+        let cfg = DuckCustomizeResponsesConfig {
+            tone: Some("concise".into()),
+            length: Some("short".into()),
+            custom_instructions: Some("Trả lời ngắn gọn".into()),
+        };
+        assert_eq!(cfg.tone.as_deref(), Some("concise"));
     }
 }

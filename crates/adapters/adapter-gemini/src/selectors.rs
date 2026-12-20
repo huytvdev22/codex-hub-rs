@@ -155,6 +155,15 @@ pub const GEMINI_USAGE_LIMIT_BANNER_TEXT: &str = ".inline-upgrade-banner-text";
 
 /// Hộp thoại giới thiệu tính năng (discovery card).
 pub const GEMINI_DISCOVERY_CARD_DIALOG: &str = "discovery-card-dialog";
+
+/// Nút tải ảnh kích thước đầy đủ (ưu tiên trước fallback canvas/fetch).
+pub const GEMINI_DOWNLOAD_FULL_SIZE_BUTTON: &str = concat!(
+    "button[data-test-id*=\"download\" i], ",
+    "button[aria-label*=\"Download full size\" i], ",
+    "button[aria-label*=\"Download image\" i], ",
+    "button[aria-label*=\"Tải xuống kích thước đầy đủ\" i], ",
+    "button[aria-label*=\"Tải ảnh xuống\" i]"
+);
 pub const GEMINI_DISCOVERY_CARD_DISMISS_BUTTON: &str = concat!(
     "discovery-card-dialog mat-dialog-actions gem-button[type=\"onSurface\"] button, ",
     "discovery-card-dialog mat-dialog-actions gem-button.gem-button-type-on-surface button, ",
