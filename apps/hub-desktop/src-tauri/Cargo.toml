@@ -1,0 +1,22 @@
+[workspace]
+
+[package]
+name = "hub-desktop"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["HUYTV <huytvdev22@gmail.com>"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+adapter-gemini = { path = "../../../crates/adapters/adapter-gemini" }
+hub-api = { path = "../../../crates/hub-api" }
+hub-browser-host = { path = "../../../crates/hub-browser-host" }
+hub-core = { path = "../../../crates/hub-core" }
+hub-turn-engine = { path = "../../../crates/hub-turn-engine" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = { version = "2", features = ["tray-icon"] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync"] }

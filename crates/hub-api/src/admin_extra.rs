@@ -1,0 +1,508 @@
+//! Các route quản trị bổ sung cho Desktop Control Center (`apps/hub-desktop`):
+//! profiles, chuyển đổi window mode, performance, diagnostics, settings & browsers.
+
+use crate::schema::{
+    hub_error_to_http, AdminActionResponse, BrowsersListResponse, CreateProfileRequest,
+    DetectedBrowserDto, DiagnosticEntryDto, DiagnosticsListResponse, HubSettingsDto,
+    LowResourceDto, OpenAiErrorEnvelope, PerformanceEntryDto, PerformanceListResponse,
+    ProfileItemDto, ProfilesListResponse, WindowModeRequest,
+};
+use crate::ApiAppState;
+use axum::extract::{Path, Query, State};
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use hub_browser_host::{
+    default_login_url, detect_available_browsers, download_chrome_for_testing, CftPlatform,
+    LimitStatus, ProfileAuthStatus, ProfileStore,
+};
+use hub_core::{BrowserSurfaceHost, BrowserWindowMode, HubConfig, HubError, ProviderId};
+use hub_turn_engine::{ResponseParseLogRecord, TurnTraceRecord};
+use serde::Deserialize;
+use std::fs;
+use std::path::Path as StdPath;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub const ROUTE_ADMIN_PROFILES: &str = "/admin/profiles";
+pub const ROUTE_ADMIN_PROFILE_PAUSE: &str = "/admin/profiles/{provider}/{profile_id}/pause";
+pub const ROUTE_ADMIN_PROFILE_RESUME: &str = "/admin/profiles/{provider}/{profile_id}/resume";
+pub const ROUTE_ADMIN_PROFILE_DELETE: &str = "/admin/profiles/{provider}/{profile_id}";
+pub const ROUTE_ADMIN_PROFILE_LOGIN: &str = "/admin/profiles/{provider}/{profile_id}/login";
+pub const ROUTE_ADMIN_PROFILE_WINDOW_MODE: &str =
+    "/admin/profiles/{provider}/{profile_id}/window-mode";
+pub const ROUTE_ADMIN_PERFORMANCE: &str = "/admin/performance";
+pub const ROUTE_ADMIN_DIAGNOSTICS: &str = "/admin/diagnostics";
+pub const ROUTE_ADMIN_SETTINGS: &str = "/admin/settings";
+pub const ROUTE_ADMIN_BROWSERS: &str = "/admin/browsers";
+pub const ROUTE_ADMIN_BROWSERS_INSTALL: &str = "/admin/browsers/install";
+
+fn error_response(err: &HubError) -> Response {
+    let (status, env) = hub_error_to_http(err);
+    (status, Json(env)).into_response()
+}
+
+fn parse_provider(raw: &str) -> Result<ProviderId, HubError> {
+    ProviderId::parse_slug(raw)
+        .ok_or_else(|| HubError::InvalidRequest(format!("Provider '{raw}' không hợp lệ")))
+}
+
+fn unix_now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+#[utoipa::path(
+    get,
+    path = "/admin/profiles",
+    responses((status = 200, body = ProfilesListResponse))
+)]
+pub async fn admin_list_profiles(State(state): State<ApiAppState>) -> Response {
+    let store = ProfileStore::new(&state.hub_home);
+    let profiles = match store.list_profiles(None) {
+        Ok(list) => list,
+        Err(err) => return error_response(&err),
+    };
+    let now_ms = unix_now_ms();
+    let mut items = Vec::with_capacity(profiles.len());
+    for p in profiles {
+        let lim = state
+            .engine
+            .limits()
+            .get_record(p.provider, &p.id)
+            .ok()
+            .flatten();
+        let reset_at_ms = lim
+            .as_ref()
+            .and_then(|r| r.reset_at_ms)
+            .filter(|&ts| ts > now_ms);
+        let status = if p.disabled {
+            "paused"
+        } else if p.auth_status == ProfileAuthStatus::SignedOut
+            || lim
+                .as_ref()
+                .is_some_and(|r| r.status == LimitStatus::SignedOut)
+        {
+            "signed_out"
+        } else if reset_at_ms.is_some()
+            || lim
+                .as_ref()
+                .is_some_and(|r| r.status == LimitStatus::Exhausted && r.reset_at_ms.is_some())
+        {
+            "cooldown"
+        } else {
+            "ready"
+        };
+        items.push(ProfileItemDto {
+            id: p.id,
+            provider: p.provider.as_slug().to_string(),
+            display_name: p.display_name,
+            disabled: p.disabled,
+            auth_status: format!("{:?}", p.auth_status).to_lowercase(),
+            status: status.to_string(),
+            reset_at_ms,
+            last_used_at_ms: p.last_used_at_ms,
+        });
+    }
+    Json(ProfilesListResponse {
+        object: "list".to_string(),
+        data: items,
+    })
+    .into_response()
+}
+
+#[utoipa::path(
+    post,
+    path = "/admin/profiles",
+    request_body = CreateProfileRequest,
+    responses((status = 200, body = ProfileItemDto), (status = 400, body = OpenAiErrorEnvelope))
+)]
+pub async fn admin_create_profile(
+    State(state): State<ApiAppState>,
+    Json(req): Json<CreateProfileRequest>,
+) -> Response {
+    let provider = match parse_provider(&req.provider) {
+        Ok(p) => p,
+        Err(err) => return error_response(&err),
+    };
+    let store = ProfileStore::new(&state.hub_home);
+    match store.create_profile(provider, &req.profile_id, req.display_name.as_deref()) {
+        Ok(meta) => Json(ProfileItemDto {
+            id: meta.id,
+            provider: meta.provider.as_slug().to_string(),
+            display_name: meta.display_name,
+            disabled: meta.disabled,
+            auth_status: format!("{:?}", meta.auth_status).to_lowercase(),
+            status: "ready".to_string(),
+            reset_at_ms: None,
+            last_used_at_ms: meta.last_used_at_ms,
+        })
+        .into_response(),
+        Err(err) => error_response(&err),
+    }
+}
+
+#[utoipa::path(
+    post,
+    path = "/admin/profiles/{provider}/{profile_id}/pause",
+    params(("provider" = String, Path), ("profile_id" = String, Path)),
+    responses((status = 200, body = AdminActionResponse), (status = 400, body = OpenAiErrorEnvelope))
+)]
+pub async fn admin_pause_profile(
+    State(state): State<ApiAppState>,
+    Path((provider_raw, profile_id)): Path<(String, String)>,
+) -> Response {
+    let provider = match parse_provider(&provider_raw) {
+        Ok(p) => p,
+        Err(err) => return error_response(&err),
+    };
+    if let Some(host) = &state.chrome_host {
+        host.stop_profile(provider, &profile_id).await;
+    }
+    let store = ProfileStore::new(&state.hub_home);
+    match store.set_paused(provider, &profile_id, true) {
+        Ok(_) => Json(AdminActionResponse {
+            ok: true,
+            message: format!("Đã tạm dừng profile '{provider}/{profile_id}'."),
+            count: None,
+        })
+        .into_response(),
+        Err(err) => error_response(&err),
+    }
+}
+
+#[utoipa::path(
+    post,
+    path = "/admin/profiles/{provider}/{profile_id}/resume",
+    params(("provider" = String, Path), ("profile_id" = String, Path)),
+    responses((status = 200, body = AdminActionResponse), (status = 400, body = OpenAiErrorEnvelope))
+)]
+pub async fn admin_resume_profile(
+    State(state): State<ApiAppState>,
+    Path((provider_raw, profile_id)): Path<(String, String)>,
+) -> Response {
+    let provider = match parse_provider(&provider_raw) {
+        Ok(p) => p,
+        Err(err) => return error_response(&err),
+    };
+    let store = ProfileStore::new(&state.hub_home);
+    match store.set_paused(provider, &profile_id, false) {
+        Ok(_) => Json(AdminActionResponse {
+            ok: true,
+            message: format!("Đã kích hoạt lại profile '{provider}/{profile_id}'."),
+            count: None,
+        })
+        .into_response(),
+        Err(err) => error_response(&err),
+    }
+}
+
+#[utoipa::path(
+    delete,
+    path = "/admin/profiles/{provider}/{profile_id}",
+    params(("provider" = String, Path), ("profile_id" = String, Path)),
+    responses((status = 200, body = AdminActionResponse), (status = 400, body = OpenAiErrorEnvelope))
+)]
+pub async fn admin_delete_profile(
+    State(state): State<ApiAppState>,
+    Path((provider_raw, profile_id)): Path<(String, String)>,
+) -> Response {
+    let provider = match parse_provider(&provider_raw) {
+        Ok(p) => p,
+        Err(err) => return error_response(&err),
+    };
+    if let Some(host) = &state.chrome_host {
+        host.stop_profile(provider, &profile_id).await;
+    }
+    let store = ProfileStore::new(&state.hub_home);
+    match store.delete_profile(provider, &profile_id) {
+        Ok(removed) => Json(AdminActionResponse {
+            ok: removed,
+            message: if removed {
+                format!("Đã xóa sạch profile '{provider}/{profile_id}'.")
+            } else {
+                format!("Không tìm thấy profile '{provider}/{profile_id}'.")
+            },
+            count: None,
+        })
+        .into_response(),
+        Err(err) => error_response(&err),
+    }
+}
+
+#[utoipa::path(
+    post,
+    path = "/admin/profiles/{provider}/{profile_id}/login",
+    params(("provider" = String, Path), ("profile_id" = String, Path)),
+    responses((status = 200, body = AdminActionResponse), (status = 503, body = OpenAiErrorEnvelope))
+)]
+pub async fn admin_login_profile(
+    State(state): State<ApiAppState>,
+    Path((provider_raw, profile_id)): Path<(String, String)>,
+) -> Response {
+    let provider = match parse_provider(&provider_raw) {
+        Ok(p) => p,
+        Err(err) => return error_response(&err),
+    };
+    let Some(host) = state.chrome_host.clone() else {
+        return error_response(&HubError::BrowserNotFound {
+            message: "Chrome Host chưa được gắn vào API server".to_string(),
+        });
+    };
+    let url = default_login_url(provider);
+    match host.launch_headed_login(provider, &profile_id, url).await {
+        Ok(mut child) => {
+            let store = ProfileStore::new(&state.hub_home);
+            let pid_clone = profile_id.clone();
+            tokio::spawn(async move {
+                let _ = child.wait().await;
+                let _ = store.touch_last_used(provider, &pid_clone);
+            });
+            Json(AdminActionResponse {
+                ok: true,
+                message: format!("Đã mở cửa sổ Chrome đăng nhập cho '{provider}/{profile_id}'."),
+                count: None,
+            })
+            .into_response()
+        }
+        Err(err) => error_response(&err),
+    }
+}
+
+#[utoipa::path(
+    put,
+    path = "/admin/profiles/{provider}/{profile_id}/window-mode",
+    params(("provider" = String, Path), ("profile_id" = String, Path)),
+    request_body = WindowModeRequest,
+    responses((status = 200, body = AdminActionResponse), (status = 400, body = OpenAiErrorEnvelope))
+)]
+pub async fn admin_set_window_mode(
+    State(state): State<ApiAppState>,
+    Path((provider_raw, profile_id)): Path<(String, String)>,
+    Json(req): Json<WindowModeRequest>,
+) -> Response {
+    let provider = match parse_provider(&provider_raw) {
+        Ok(p) => p,
+        Err(err) => return error_response(&err),
+    };
+    let mode = match req.mode.trim().to_ascii_lowercase().as_str() {
+        "headless" | "headless-new" | "headless_new" => BrowserWindowMode::HeadlessNew,
+        "headed" => BrowserWindowMode::Headed,
+        other => {
+            return error_response(&HubError::InvalidRequest(format!(
+                "Chế độ cửa sổ '{other}' không hợp lệ (dùng 'headless-new' hoặc 'headed')"
+            )));
+        }
+    };
+    let Some(host) = &state.chrome_host else {
+        return error_response(&HubError::BrowserNotFound {
+            message: "Chrome Host chưa được gắn vào API server".to_string(),
+        });
+    };
+    match host.set_window_mode(provider, &profile_id, mode).await {
+        Ok(()) => Json(AdminActionResponse {
+            ok: true,
+            message: format!("Đã chuyển '{provider}/{profile_id}' sang chế độ {mode:?}."),
+            count: None,
+        })
+        .into_response(),
+        Err(err) => error_response(&err),
+    }
+}
+
+#[utoipa::path(
+    get,
+    path = "/admin/performance",
+    responses((status = 200, body = PerformanceListResponse))
+)]
+pub async fn admin_get_performance(State(state): State<ApiAppState>) -> Response {
+    let path = state.engine.telemetry().performance_log_path();
+    let lines = read_tail_lines(&path, 100);
+    let mut data = Vec::new();
+    for line in lines.into_iter().rev() {
+        if let Ok(rec) = serde_json::from_str::<TurnTraceRecord>(&line) {
+            data.push(PerformanceEntryDto {
+                trace_id: rec.trace_id,
+                provider: rec.provider.as_slug().to_string(),
+                profile_id: rec.profile_id,
+                model_slug: rec.model_slug,
+                acquire_ms: rec.breakdown.acquire_ms,
+                cdp_connect_ms: rec.breakdown.cdp_connect_ms,
+                model_select_ms: rec.breakdown.model_select_ms,
+                time_to_submit_ms: rec.breakdown.time_to_submit_ms,
+                total_turn_ms: rec.breakdown.total_turn_ms,
+                extraction_source: rec.extraction_source,
+            });
+        }
+    }
+    Json(PerformanceListResponse {
+        object: "list".to_string(),
+        data,
+    })
+    .into_response()
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct DiagnosticsQuery {
+    pub status: Option<String>,
+}
+
+#[utoipa::path(
+    get,
+    path = "/admin/diagnostics",
+    responses((status = 200, body = DiagnosticsListResponse))
+)]
+pub async fn admin_get_diagnostics(
+    State(state): State<ApiAppState>,
+    Query(query): Query<DiagnosticsQuery>,
+) -> Response {
+    let path = state.engine.telemetry().response_parse_log_path();
+    let lines = read_tail_lines(&path, 100);
+    let filter_status = query
+        .status
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty() && s != "all");
+
+    let mut data = Vec::new();
+    for line in lines.into_iter().rev() {
+        if let Ok(rec) = serde_json::from_str::<ResponseParseLogRecord>(&line) {
+            if let Some(ref wanted) = filter_status {
+                if rec.status.to_ascii_lowercase() != *wanted {
+                    continue;
+                }
+            }
+            data.push(DiagnosticEntryDto {
+                id: rec.id,
+                timestamp_ms: rec.timestamp_ms,
+                provider: rec.provider.as_slug().to_string(),
+                profile_id: rec.profile_id,
+                model_slug: rec.model_slug,
+                status: rec.status,
+                error_code: rec.error_code.map(|c| format!("{c:?}")),
+                raw_response_preview: rec.raw_response_preview,
+                raw_response_chars: rec.raw_response_chars,
+            });
+        }
+    }
+    Json(DiagnosticsListResponse {
+        object: "list".to_string(),
+        data,
+    })
+    .into_response()
+}
+
+#[utoipa::path(
+    get,
+    path = "/admin/settings",
+    responses((status = 200, body = HubSettingsDto))
+)]
+pub async fn admin_get_settings(State(state): State<ApiAppState>) -> Response {
+    match HubConfig::load_or_default(&state.hub_home) {
+        Ok(cfg) => Json(to_settings_dto(&cfg)).into_response(),
+        Err(err) => error_response(&err),
+    }
+}
+
+#[utoipa::path(
+    put,
+    path = "/admin/settings",
+    request_body = HubSettingsDto,
+    responses((status = 200, body = HubSettingsDto), (status = 400, body = OpenAiErrorEnvelope))
+)]
+pub async fn admin_update_settings(
+    State(state): State<ApiAppState>,
+    Json(req): Json<HubSettingsDto>,
+) -> Response {
+    let mut cfg = match HubConfig::load_or_default(&state.hub_home) {
+        Ok(c) => c,
+        Err(err) => return error_response(&err),
+    };
+    cfg.host = req.host;
+    cfg.port = req.port;
+    cfg.default_model = req.default_model;
+    cfg.mute_browser_audio = req.mute_browser_audio;
+    cfg.stall_timeout_sec = req.stall_timeout_sec;
+    cfg.low_resource.enabled = req.low_resource.enabled;
+    cfg.low_resource.max_total_tabs = req.low_resource.max_total_tabs.clamp(1, 16);
+    cfg.low_resource.max_idle_tabs = req
+        .low_resource
+        .max_idle_tabs
+        .min(cfg.low_resource.max_total_tabs);
+    cfg.low_resource.min_free_ram_mb = req.low_resource.min_free_ram_mb.max(256);
+
+    match cfg.save(&state.hub_home) {
+        Ok(_) => Json(to_settings_dto(&cfg)).into_response(),
+        Err(err) => error_response(&err),
+    }
+}
+
+#[utoipa::path(
+    get,
+    path = "/admin/browsers",
+    responses((status = 200, body = BrowsersListResponse))
+)]
+pub async fn admin_list_browsers(State(state): State<ApiAppState>) -> Json<BrowsersListResponse> {
+    let found = detect_available_browsers(&state.hub_home);
+    let data = found
+        .into_iter()
+        .map(|b| DetectedBrowserDto {
+            kind: format!("{:?}", b.kind),
+            display_name: b.display_name,
+            executable_path: b.executable_path.display().to_string(),
+            version: b.version,
+        })
+        .collect();
+    Json(BrowsersListResponse {
+        object: "list".to_string(),
+        data,
+    })
+}
+
+#[utoipa::path(
+    post,
+    path = "/admin/browsers/install",
+    responses((status = 200, body = DetectedBrowserDto), (status = 502, body = OpenAiErrorEnvelope))
+)]
+pub async fn admin_install_browser(State(state): State<ApiAppState>) -> Response {
+    let Some(platform) = CftPlatform::current() else {
+        return error_response(&HubError::BrowserNotFound {
+            message: "Không nhận diện được nền tảng cho Chrome for Testing".to_string(),
+        });
+    };
+    match download_chrome_for_testing(&state.hub_home, platform, |_, _| {}).await {
+        Ok(b) => Json(DetectedBrowserDto {
+            kind: format!("{:?}", b.kind),
+            display_name: b.display_name,
+            executable_path: b.executable_path.display().to_string(),
+            version: b.version,
+        })
+        .into_response(),
+        Err(err) => error_response(&err),
+    }
+}
+
+fn to_settings_dto(cfg: &HubConfig) -> HubSettingsDto {
+    HubSettingsDto {
+        host: cfg.host.clone(),
+        port: cfg.port,
+        default_model: cfg.default_model.clone(),
+        mute_browser_audio: cfg.mute_browser_audio,
+        stall_timeout_sec: cfg.stall_timeout_sec,
+        low_resource: LowResourceDto {
+            enabled: cfg.low_resource.enabled,
+            max_total_tabs: cfg.low_resource.max_total_tabs,
+            max_idle_tabs: cfg.low_resource.max_idle_tabs,
+            min_free_ram_mb: cfg.low_resource.min_free_ram_mb,
+        },
+    }
+}
+
+fn read_tail_lines(path: &StdPath, limit: usize) -> Vec<String> {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let all: Vec<&str> = raw.lines().filter(|l| !l.trim().is_empty()).collect();
+    let start = all.len().saturating_sub(limit);
+    all[start..].iter().map(|s| (*s).to_string()).collect()
+}

@@ -189,3 +189,114 @@ pub struct V2ResponsesRequest {
     pub conversation_id: Option<String>,
     pub profile_id: Option<String>,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ProfileItemDto {
+    pub id: String,
+    pub provider: String,
+    pub display_name: String,
+    pub disabled: bool,
+    pub auth_status: String,
+    /// Trạng thái hiển thị: `ready`, `signed_out`, `cooldown`, `paused`.
+    pub status: String,
+    pub reset_at_ms: Option<u64>,
+    pub last_used_at_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ProfilesListResponse {
+    pub object: String,
+    pub data: Vec<ProfileItemDto>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateProfileRequest {
+    pub provider: String,
+    pub profile_id: String,
+    pub display_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowModeRequest {
+    /// `headless-new` hoặc `headed`.
+    pub mode: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct PerformanceEntryDto {
+    pub trace_id: String,
+    pub provider: String,
+    pub profile_id: String,
+    pub model_slug: String,
+    pub acquire_ms: u64,
+    pub cdp_connect_ms: u64,
+    pub model_select_ms: u64,
+    pub time_to_submit_ms: u64,
+    pub total_turn_ms: u64,
+    pub extraction_source: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct PerformanceListResponse {
+    pub object: String,
+    pub data: Vec<PerformanceEntryDto>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct DiagnosticEntryDto {
+    pub id: String,
+    pub timestamp_ms: u64,
+    pub provider: String,
+    pub profile_id: String,
+    pub model_slug: String,
+    pub status: String,
+    pub error_code: Option<String>,
+    pub raw_response_preview: String,
+    pub raw_response_chars: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct DiagnosticsListResponse {
+    pub object: String,
+    pub data: Vec<DiagnosticEntryDto>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct LowResourceDto {
+    pub enabled: bool,
+    pub max_total_tabs: usize,
+    pub max_idle_tabs: usize,
+    pub min_free_ram_mb: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct HubSettingsDto {
+    pub host: String,
+    pub port: u16,
+    pub default_model: String,
+    pub mute_browser_audio: bool,
+    pub stall_timeout_sec: u64,
+    pub low_resource: LowResourceDto,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct DetectedBrowserDto {
+    pub kind: String,
+    pub display_name: String,
+    pub executable_path: String,
+    pub version: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct BrowsersListResponse {
+    pub object: String,
+    pub data: Vec<DetectedBrowserDto>,
+}

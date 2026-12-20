@@ -1,10 +1,19 @@
 //! Khai báo đầy đủ routes Axum + `#[utoipa::path]` (một nguồn chân lý cho OpenAPI 3.0.3).
 
+use crate::admin_extra::{
+    self, ROUTE_ADMIN_BROWSERS, ROUTE_ADMIN_BROWSERS_INSTALL, ROUTE_ADMIN_DIAGNOSTICS,
+    ROUTE_ADMIN_PERFORMANCE, ROUTE_ADMIN_PROFILES, ROUTE_ADMIN_PROFILE_DELETE,
+    ROUTE_ADMIN_PROFILE_LOGIN, ROUTE_ADMIN_PROFILE_PAUSE, ROUTE_ADMIN_PROFILE_RESUME,
+    ROUTE_ADMIN_PROFILE_WINDOW_MODE, ROUTE_ADMIN_SETTINGS,
+};
 use crate::schema::{
-    hub_error_to_http, AdminActionResponse, CancelTurnRequest, HealthzResponse, LimitItemDto,
-    LimitsListResponse, ModelObject, ModelOverrideRequest, ModelsListResponse, OpenAiErrorBody,
-    OpenAiErrorEnvelope, ProviderToggleRequest, RefreshTargetRequest, ResponseObject,
-    ResponseUsage, ResponsesCreateRequest, V2ResponsesRequest,
+    hub_error_to_http, AdminActionResponse, BrowsersListResponse, CancelTurnRequest,
+    CreateProfileRequest, DetectedBrowserDto, DiagnosticEntryDto, DiagnosticsListResponse,
+    HealthzResponse, HubSettingsDto, LimitItemDto, LimitsListResponse, LowResourceDto, ModelObject,
+    ModelOverrideRequest, ModelsListResponse, OpenAiErrorBody, OpenAiErrorEnvelope,
+    PerformanceEntryDto, PerformanceListResponse, ProfileItemDto, ProfilesListResponse,
+    ProviderToggleRequest, RefreshTargetRequest, ResponseObject, ResponseUsage,
+    ResponsesCreateRequest, V2ResponsesRequest, WindowModeRequest,
 };
 use crate::sse::{
     build_response_object, collect_custom_tool_names, emit_error_sse_events,
@@ -76,6 +85,19 @@ pub const REGISTERED_API_ROUTES: &[(&str, &str)] = &[
     ("post", ROUTE_ADMIN_MODELS_REFRESH),
     ("get", ROUTE_ADMIN_LIMITS),
     ("post", ROUTE_ADMIN_LIMITS_REFRESH),
+    ("get", ROUTE_ADMIN_PROFILES),
+    ("post", ROUTE_ADMIN_PROFILES),
+    ("post", ROUTE_ADMIN_PROFILE_PAUSE),
+    ("post", ROUTE_ADMIN_PROFILE_RESUME),
+    ("delete", ROUTE_ADMIN_PROFILE_DELETE),
+    ("post", ROUTE_ADMIN_PROFILE_LOGIN),
+    ("put", ROUTE_ADMIN_PROFILE_WINDOW_MODE),
+    ("get", ROUTE_ADMIN_PERFORMANCE),
+    ("get", ROUTE_ADMIN_DIAGNOSTICS),
+    ("get", ROUTE_ADMIN_SETTINGS),
+    ("put", ROUTE_ADMIN_SETTINGS),
+    ("get", ROUTE_ADMIN_BROWSERS),
+    ("post", ROUTE_ADMIN_BROWSERS_INSTALL),
 ];
 
 /// OpenAPI 3.0.3 Document duy nhất của `codex-hub-rs`.
@@ -107,6 +129,19 @@ pub const REGISTERED_API_ROUTES: &[(&str, &str)] = &[
         admin_models_refresh,
         admin_get_limits,
         admin_limits_refresh,
+        admin_extra::admin_list_profiles,
+        admin_extra::admin_create_profile,
+        admin_extra::admin_pause_profile,
+        admin_extra::admin_resume_profile,
+        admin_extra::admin_delete_profile,
+        admin_extra::admin_login_profile,
+        admin_extra::admin_set_window_mode,
+        admin_extra::admin_get_performance,
+        admin_extra::admin_get_diagnostics,
+        admin_extra::admin_get_settings,
+        admin_extra::admin_update_settings,
+        admin_extra::admin_list_browsers,
+        admin_extra::admin_install_browser,
     ),
     components(schemas(
         OpenAiErrorBody,
@@ -125,6 +160,18 @@ pub const REGISTERED_API_ROUTES: &[(&str, &str)] = &[
         RefreshTargetRequest,
         ResponsesCreateRequest,
         V2ResponsesRequest,
+        ProfileItemDto,
+        ProfilesListResponse,
+        CreateProfileRequest,
+        WindowModeRequest,
+        PerformanceEntryDto,
+        PerformanceListResponse,
+        DiagnosticEntryDto,
+        DiagnosticsListResponse,
+        LowResourceDto,
+        HubSettingsDto,
+        DetectedBrowserDto,
+        BrowsersListResponse,
     ))
 )]
 pub struct ApiDoc;

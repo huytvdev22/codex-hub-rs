@@ -1,19 +1,28 @@
 //! HTTP/SSE Gateway (`axum` + `utoipa` OpenAPI 3.0.3) tương thích OpenAI Responses API & Codex CLI.
 
+pub mod admin_extra;
 pub mod routes;
 pub mod schema;
 pub mod sse;
 
-use axum::routing::{get, post, put};
+use axum::routing::{delete, get, post, put};
 use axum::Router;
+use hub_browser_host::ManagedChromeHost;
 use hub_core::{HubError, DEFAULT_API_PORT};
 use hub_turn_engine::WebTurnEngine;
 use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tower_http::cors::{Any, CorsLayer};
 
+pub use admin_extra::{
+    ROUTE_ADMIN_BROWSERS, ROUTE_ADMIN_BROWSERS_INSTALL, ROUTE_ADMIN_DIAGNOSTICS,
+    ROUTE_ADMIN_PERFORMANCE, ROUTE_ADMIN_PROFILES, ROUTE_ADMIN_PROFILE_DELETE,
+    ROUTE_ADMIN_PROFILE_LOGIN, ROUTE_ADMIN_PROFILE_PAUSE, ROUTE_ADMIN_PROFILE_RESUME,
+    ROUTE_ADMIN_PROFILE_WINDOW_MODE, ROUTE_ADMIN_SETTINGS,
+};
 pub use routes::{
     build_openapi_3_0_3_json, ApiDoc, REGISTERED_API_ROUTES, ROUTE_ADMIN_CANCEL_TURN,
     ROUTE_ADMIN_CANCEL_TURNS, ROUTE_ADMIN_DRAIN, ROUTE_ADMIN_INTERRUPT_TURN, ROUTE_ADMIN_LIMITS,
@@ -49,7 +58,9 @@ impl Default for ApiServerConfig {
 /// Trạng thái chia sẻ cho toàn bộ Axum handlers.
 #[derive(Clone)]
 pub struct ApiAppState {
+    pub hub_home: PathBuf,
     pub engine: Arc<WebTurnEngine>,
+    pub chrome_host: Option<Arc<ManagedChromeHost>>,
     pub shutdown_tx: Option<watch::Sender<bool>>,
 }
 
@@ -101,6 +112,47 @@ pub fn build_router(state: ApiAppState) -> Router {
         .route(
             ROUTE_ADMIN_LIMITS_REFRESH,
             post(routes::admin_limits_refresh),
+        )
+        .route(
+            ROUTE_ADMIN_PROFILES,
+            get(admin_extra::admin_list_profiles).post(admin_extra::admin_create_profile),
+        )
+        .route(
+            ROUTE_ADMIN_PROFILE_PAUSE,
+            post(admin_extra::admin_pause_profile),
+        )
+        .route(
+            ROUTE_ADMIN_PROFILE_RESUME,
+            post(admin_extra::admin_resume_profile),
+        )
+        .route(
+            ROUTE_ADMIN_PROFILE_DELETE,
+            delete(admin_extra::admin_delete_profile),
+        )
+        .route(
+            ROUTE_ADMIN_PROFILE_LOGIN,
+            post(admin_extra::admin_login_profile),
+        )
+        .route(
+            ROUTE_ADMIN_PROFILE_WINDOW_MODE,
+            put(admin_extra::admin_set_window_mode),
+        )
+        .route(
+            ROUTE_ADMIN_PERFORMANCE,
+            get(admin_extra::admin_get_performance),
+        )
+        .route(
+            ROUTE_ADMIN_DIAGNOSTICS,
+            get(admin_extra::admin_get_diagnostics),
+        )
+        .route(
+            ROUTE_ADMIN_SETTINGS,
+            get(admin_extra::admin_get_settings).put(admin_extra::admin_update_settings),
+        )
+        .route(ROUTE_ADMIN_BROWSERS, get(admin_extra::admin_list_browsers))
+        .route(
+            ROUTE_ADMIN_BROWSERS_INSTALL,
+            post(admin_extra::admin_install_browser),
         )
         .layer(cors)
         .with_state(state)
@@ -226,7 +278,9 @@ mod tests {
         engine.register_text_provider(Arc::new(FakeGemini));
         let (tx, _rx) = watch::channel(false);
         build_router(ApiAppState {
+            hub_home: tmp.to_path_buf(),
             engine,
+            chrome_host: None,
             shutdown_tx: Some(tx),
         })
     }
@@ -423,6 +477,87 @@ mod tests {
             )
             .await
             .unwrap();
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn serves_control_center_admin_endpoints() {
+        let tmp = std::env::temp_dir().join(format!("codex-hub-api-cc-{}", Uuid::new_v4()));
+        let app = setup_router(&tmp);
+
+        // Create & list profile
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/admin/profiles")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({ "provider": "gemini", "profileId": "work", "displayName": "Work" })
+                            .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/admin/profiles")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let list: Value = serde_json::from_str(&read_body_string(r).await).unwrap();
+        assert_eq!(list["data"].as_array().unwrap().len(), 2);
+
+        // Settings GET & PUT
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/admin/settings")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let mut settings: Value = serde_json::from_str(&read_body_string(r).await).unwrap();
+        settings["lowResource"]["enabled"] = json!(true);
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri("/admin/settings")
+                    .header("content-type", "application/json")
+                    .body(Body::from(settings.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+
+        // Performance, Diagnostics, Browsers
+        for path in [
+            "/admin/performance",
+            "/admin/diagnostics",
+            "/admin/browsers",
+        ] {
+            let r = app
+                .clone()
+                .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::OK, "failed {path}");
+        }
 
         let _ = fs::remove_dir_all(&tmp);
     }

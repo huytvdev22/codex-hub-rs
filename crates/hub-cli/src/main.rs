@@ -329,7 +329,9 @@ async fn run_serve(
     let res = serve_api(
         &api_cfg,
         ApiAppState {
+            hub_home,
             engine,
+            chrome_host: Some(chrome_host.clone()),
             shutdown_tx: Some(shutdown_tx),
         },
         shutdown_rx,

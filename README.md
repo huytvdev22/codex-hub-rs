@@ -10,14 +10,11 @@ Phiên bản **Rust thế hệ mới** của **Codex Hub** — cổng chuyển t
 - **Đăng nhập bền vững:** Dùng trình duyệt thật với `--user-data-dir` riêng từng profile — không cần giải mã cookie Keychain/DPAPI, tránh lỗi `window.chrome` rỗng / `Sec-CH-UA` / DBSC.
 - **Mở rộng đa adapter bằng Capability Traits:** Bắt đầu gọn với `adapter-gemini` (MVP 1), sẵn khung mở rộng cho ChatGPT, Claude, AI Studio (kèm TTS song song), Duck.ai, M365 Copilot và Assistant/Telegram in-process.
 
-## Trạng thái hiện tại: **Chặng 3 — MVP 1 Gemini End-to-End (Sẵn sàng test thật!)**
+## Trạng thái hiện tại: **Chặng 4 — Desktop Control Center (Tauri v2 + React 19)**
 - [x] **Chặng 1:** Workspace, CI/CD, tài liệu chuẩn, `hub-core`, `hub-protocol` (Golden Parity Tests), `BrowserLocator`, `codex-hub doctor/info`.
 - [x] **Chặng 2:** `hub-cdp` (Tokio CDP, `VerifiedCdpClick`, `HumanInteractionDriver`, `GenerationNetworkTracker`, clipboard salvage, in-memory upload/download), `hub-browser-host` (`ManagedChromeHost`, `ProfileStore`, `LimitStore`, `ProfileFailoverCoordinator`, `FreshSurfacePool`, `RamGuard`, *Chrome for Testing* downloader), `codex-hub profiles/browser/cdp-smoke`.
-- [x] **Chặng 3:**
-  - [x] `adapter-gemini`: Dual-UI (Angular/Quill & React Base UI/Lexical), nhãn EN/VI, 0-click Capability Picker, Thinking hover, Model Discovery, Usage Limit parser, DOM Observer + Clipboard salvage.
-  - [x] `hub-turn-engine`: `WebTurnEngine`, `ModelCatalogStore`, `ConversationRegistry` (Adaptive Re-Anchor), failover, protocol retry, cancel/drain, telemetry (`performance.jsonl`, `response-parse.jsonl`, `turn-traces/`).
-  - [x] `hub-api`: Axum + Utoipa **OpenAPI 3.0.3** (`/openapi.json`, `/docs`), tương thích OpenAI Responses API SSE (`output_text.delta`, `function_call`, `custom_tool_call` `apply_patch`, `compaction`, `heartbeat`).
-  - [x] `hub-cli`: `codex-hub serve` và `codex-hub gemini-check`.
+- [x] **Chặng 3:** `adapter-gemini` (Dual-UI EN/VI, 0-click Capability Picker, Model Discovery `auto`/`helium`/`neon`, Usage Limit, cached CDP session), `hub-turn-engine`, `hub-api` (Axum + Utoipa OpenAPI `3.0.3`), `codex-hub serve/gemini-check` — **đã test E2E thật với Gemini Pro & `codex exec` v0.171.0 (2 turns / 25s)**.
+- [x] **Chặng 4:** `apps/hub-desktop` (Tauri v2 + React 19 + Design Tokens `DESIGN.md`: Setup multi-profile, Models, Monitoring Usage/Performance/Diagnostics, Settings, System Tray) — binary release **`24 MB`** (`codex-hub` CLI **`17 MB`**).
 
 ## Tài liệu quan trọng
 - [AGENTS.md](./AGENTS.md) — Quy tắc bắt buộc cho AI Agent & cộng tác viên.
@@ -69,6 +66,11 @@ cargo run -p hub-cli -- profiles list
 cargo run -p hub-cli -- profiles pause gemini work
 cargo run -p hub-cli -- profiles resume gemini work
 cargo run -p hub-cli -- profiles remove gemini work
+
+# Chạy Desktop Control Center (Tauri v2)
+cd apps/hub-desktop && npm install && npm run build
+# Mở app đã build release:
+./src-tauri/target/release/hub-desktop
 
 # Tải Chrome for Testing dự phòng nếu máy chưa cài Chrome/Edge
 cargo run -p hub-cli -- browser install

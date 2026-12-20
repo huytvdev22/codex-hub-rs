@@ -1,0 +1,194 @@
+import { invoke } from "@tauri-apps/api/core";
+
+export interface HealthzResponse {
+  ok: boolean;
+  status: string;
+  draining: boolean;
+  activeTurns: number;
+  version: string;
+}
+
+export interface ProfileItem {
+  id: string;
+  provider: string;
+  displayName: string;
+  disabled: boolean;
+  authStatus: string;
+  status: "ready" | "signed_out" | "cooldown" | "paused" | string;
+  resetAtMs: number | null;
+  lastUsedAtMs: number | null;
+}
+
+export interface ModelItem {
+  id: string;
+  owned_by: string;
+  display_name: string;
+  priority: number;
+  supports_reasoning: boolean;
+  enabled: boolean;
+  reasoning_override?: string | null;
+}
+
+export interface LimitItem {
+  provider: string;
+  profileId: string;
+  status: string;
+  planName: string | null;
+  resetAtMs: number | null;
+  summary: string;
+  checkedAtMs: number;
+}
+
+export interface PerformanceEntry {
+  traceId: string;
+  provider: string;
+  profileId: string;
+  modelSlug: string;
+  acquireMs: number;
+  cdpConnectMs: number;
+  modelSelectMs: number;
+  timeToSubmitMs: number;
+  totalTurnMs: number;
+  extractionSource: string | null;
+}
+
+export interface DiagnosticEntry {
+  id: string;
+  timestampMs: number;
+  provider: string;
+  profileId: string;
+  modelSlug: string;
+  status: string;
+  errorCode: string | null;
+  rawResponsePreview: string;
+  rawResponseChars: number;
+}
+
+export interface HubSettings {
+  host: string;
+  port: number;
+  defaultModel: string;
+  muteBrowserAudio: boolean;
+  stallTimeoutSec: number;
+  lowResource: {
+    enabled: boolean;
+    maxTotalTabs: number;
+    maxIdleTabs: number;
+    minFreeRamMb: number;
+  };
+}
+
+export interface DetectedBrowser {
+  kind: string;
+  displayName: string;
+  executablePath: string;
+  version: string | null;
+}
+
+let cachedBaseUrl: string | null = null;
+
+export async function getApiBaseUrl(): Promise<string> {
+  if (cachedBaseUrl) return cachedBaseUrl;
+  try {
+    const info = await invoke<{ baseUrl: string }>("get_gateway_info");
+    if (info?.baseUrl) {
+      cachedBaseUrl = info.baseUrl.replace(/\/+$/, "");
+      return cachedBaseUrl;
+    }
+  } catch {
+    // Fallback khi mở UI ở trình duyệt dev mode ngoài Tauri.
+  }
+  cachedBaseUrl = "http://127.0.0.1:17841";
+  return cachedBaseUrl;
+}
+
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const base = await getApiBaseUrl();
+  const res = await fetch(`${base}${path}`, {
+    ...init,
+    headers: {
+      "content-type": "application/json",
+      ...(init?.headers ?? {}),
+    },
+  });
+  const text = await res.text();
+  const data = text ? JSON.parse(text) : null;
+  if (!res.ok) {
+    const msg = data?.error?.message ?? `HTTP ${res.status}`;
+    throw new Error(msg);
+  }
+  return data as T;
+}
+
+export const hubApi = {
+  healthz: () => request<HealthzResponse>("/healthz"),
+  listProfiles: () => request<{ data: ProfileItem[] }>("/admin/profiles"),
+  createProfile: (provider: string, profileId: string, displayName?: string) =>
+    request<ProfileItem>("/admin/profiles", {
+      method: "POST",
+      body: JSON.stringify({ provider, profileId, displayName: displayName || null }),
+    }),
+  pauseProfile: (provider: string, profileId: string) =>
+    request<{ ok: boolean; message: string }>(`/admin/profiles/${provider}/${profileId}/pause`, {
+      method: "POST",
+    }),
+  resumeProfile: (provider: string, profileId: string) =>
+    request<{ ok: boolean; message: string }>(`/admin/profiles/${provider}/${profileId}/resume`, {
+      method: "POST",
+    }),
+  deleteProfile: (provider: string, profileId: string) =>
+    request<{ ok: boolean; message: string }>(`/admin/profiles/${provider}/${profileId}`, {
+      method: "DELETE",
+    }),
+  loginProfile: (provider: string, profileId: string) =>
+    request<{ ok: boolean; message: string }>(`/admin/profiles/${provider}/${profileId}/login`, {
+      method: "POST",
+    }),
+  setWindowMode: (provider: string, profileId: string, mode: "headless-new" | "headed") =>
+    request<{ ok: boolean; message: string }>(
+      `/admin/profiles/${provider}/${profileId}/window-mode`,
+      {
+        method: "PUT",
+        body: JSON.stringify({ mode }),
+      },
+    ),
+  listModels: () => request<{ data: ModelItem[] }>("/admin/models"),
+  overrideModel: (modelId: string, enabled?: boolean, reasoningOverride?: string) =>
+    request<ModelItem>("/admin/models/override", {
+      method: "PUT",
+      body: JSON.stringify({ modelId, enabled, reasoningOverride }),
+    }),
+  toggleProvider: (provider: string, enabled: boolean) =>
+    request<{ ok: boolean; message: string }>("/admin/models/provider-toggle", {
+      method: "PUT",
+      body: JSON.stringify({ provider, enabled }),
+    }),
+  refreshModels: (provider = "gemini", profileId?: string) =>
+    request<{ data: ModelItem[] }>("/admin/models/refresh", {
+      method: "POST",
+      body: JSON.stringify({ provider, profile_id: profileId ?? null }),
+    }),
+  resetModels: () =>
+    request<{ data: ModelItem[] }>("/admin/models/reset", { method: "POST" }),
+  listLimits: () => request<{ data: LimitItem[] }>("/admin/limits"),
+  refreshLimits: (provider = "gemini", profileId?: string) =>
+    request<{ data: LimitItem[] }>("/admin/limits/refresh", {
+      method: "POST",
+      body: JSON.stringify({ provider, profile_id: profileId ?? null }),
+    }),
+  getPerformance: () => request<{ data: PerformanceEntry[] }>("/admin/performance"),
+  getDiagnostics: (status = "all") =>
+    request<{ data: DiagnosticEntry[] }>(
+      `/admin/diagnostics${status && status !== "all" ? `?status=${encodeURIComponent(status)}` : ""}`,
+    ),
+  getSettings: () => request<HubSettings>("/admin/settings"),
+  saveSettings: (settings: HubSettings) =>
+    request<HubSettings>("/admin/settings", {
+      method: "PUT",
+      body: JSON.stringify(settings),
+    }),
+  listBrowsers: () => request<{ data: DetectedBrowser[] }>("/admin/browsers"),
+  installBrowser: () => request<DetectedBrowser>("/admin/browsers/install", { method: "POST" }),
+  drain: () => request<{ ok: boolean; message: string }>("/admin/drain", { method: "POST" }),
+  resume: () => request<{ ok: boolean; message: string }>("/admin/resume", { method: "POST" }),
+};
