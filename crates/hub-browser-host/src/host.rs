@@ -541,7 +541,7 @@ impl ManagedChromeHost {
         }
     }
 
-    async fn count_page_targets(cdp: &CdpConnection) -> usize {
+    async fn list_page_target_ids(cdp: &CdpConnection) -> Vec<String> {
         let Ok(res) = cdp
             .send_command(
                 "Target.getTargets",
@@ -551,16 +551,25 @@ impl ManagedChromeHost {
             )
             .await
         else {
-            return 0;
+            return Vec::new();
         };
         res.get("targetInfos")
             .and_then(Value::as_array)
             .map(|arr| {
                 arr.iter()
                     .filter(|item| item.get("type").and_then(Value::as_str) == Some("page"))
-                    .count()
+                    .filter_map(|item| {
+                        item.get("targetId")
+                            .and_then(Value::as_str)
+                            .map(str::to_string)
+                    })
+                    .collect()
             })
-            .unwrap_or(0)
+            .unwrap_or_default()
+    }
+
+    async fn count_page_targets(cdp: &CdpConnection) -> usize {
+        Self::list_page_target_ids(cdp).await.len()
     }
 
     async fn close_target_raw(cdp: &CdpConnection, target_id: &str) {
@@ -572,12 +581,27 @@ impl ManagedChromeHost {
                 Duration::from_secs(2),
             )
             .await;
+        // Chờ target thực sự biến mất khỏi `Target.getTargets` để tránh race condition
+        // giữa `close_untracked_blank_targets` và `close_target_preserving_window` trên Linux/macOS CI.
+        let deadline = Instant::now() + Duration::from_millis(300);
+        while Instant::now() < deadline {
+            let ids = Self::list_page_target_ids(cdp).await;
+            if !ids.iter().any(|id| id == target_id) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 
     /// Đóng `target_id` nhưng luôn bảo đảm Chrome còn tối thiểu 1 tab `about:blank`
     /// (tránh Chrome macOS `--headless=new` rơi vào trạng thái 0 tab / zero-window & sinh `<defunct>`).
     async fn close_target_preserving_window(cdp: &CdpConnection, target_id: &str) {
-        if Self::count_page_targets(cdp).await <= 1 {
+        let page_ids = Self::list_page_target_ids(cdp).await;
+        let other_pages = page_ids
+            .iter()
+            .filter(|id| id.as_str() != target_id)
+            .count();
+        if other_pages == 0 {
             let _ = cdp
                 .send_command(
                     "Target.createTarget",
@@ -588,6 +612,16 @@ impl ManagedChromeHost {
                 .await;
         }
         Self::close_target_raw(cdp, target_id).await;
+        if Self::count_page_targets(cdp).await == 0 {
+            let _ = cdp
+                .send_command(
+                    "Target.createTarget",
+                    json!({ "url": "about:blank" }),
+                    None,
+                    CDP_CMD_TIMEOUT,
+                )
+                .await;
+        }
     }
 
     async fn close_untracked_blank_targets(cdp: &CdpConnection, tracked_ids: &[String]) {

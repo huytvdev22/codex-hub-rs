@@ -305,7 +305,7 @@ fn rename_with_windows_retry(from: &Path, to: &Path) -> std::io::Result<()> {
         loop {
             match fs::rename(from, to) {
                 Ok(()) => return Ok(()),
-                Err(err) if attempt < delays_ms.len() => {
+                Err(_) if attempt < delays_ms.len() => {
                     std::thread::sleep(std::time::Duration::from_millis(delays_ms[attempt]));
                     attempt += 1;
                 }

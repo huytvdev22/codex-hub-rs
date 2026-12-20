@@ -234,6 +234,7 @@ fn sanitize_zip_entry_path(raw: &str) -> Result<PathBuf, HubError> {
     Ok(clean)
 }
 
+#[cfg(unix)]
 fn normalize_lexical(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for comp in path.components() {
