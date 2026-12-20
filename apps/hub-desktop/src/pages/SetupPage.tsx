@@ -12,7 +12,7 @@ import {
   RefreshCw,
   Trash2,
 } from "lucide-react";
-import { DetectedBrowser, hubApi, ProfileItem } from "../lib/api";
+import { DetectedBrowser, FailoverSettings, hubApi, ProfileItem, StorageReport } from "../lib/api";
 
 const PROVIDERS = [
   { id: "gemini", name: "Google Gemini", available: true },
@@ -43,14 +43,28 @@ export function SetupPage({ notify }: { notify: (msg: string) => void }) {
   } | null>(null);
   const [replaceRoute, setReplaceRoute] = useState(true);
   const [subagentMode, setSubagentMode] = useState("compatibility-v1");
+  const [failover, setFailover] = useState<FailoverSettings | null>(null);
+  const [storage, setStorage] = useState<StorageReport | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
+
+  const formatBytes = (b: number) => {
+    if (b >= 1024 * 1024 * 1024) return `${(b / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+    if (b >= 1024 * 1024) return `${(b / (1024 * 1024)).toFixed(1)} MB`;
+    if (b >= 1024) return `${(b / 1024).toFixed(1)} KB`;
+    return `${b} B`;
+  };
+
+  const toggleProviderInList = (list: string[], id: string) =>
+    list.includes(id) ? list.filter((x) => x !== id) : [...list, id];
 
   const load = async () => {
     try {
-      const [pRes, bRes, cRes] = await Promise.all([
+      const [pRes, bRes, cRes, fRes, sRes] = await Promise.all([
         hubApi.listProfiles(),
         hubApi.listBrowsers(),
         hubApi.getCodexStatus().catch(() => null),
+        hubApi.getFailover().catch(() => null),
+        hubApi.getStorage().catch(() => null),
       ]);
       setProfiles(pRes.data);
       setBrowsers(bRes.data);
@@ -58,6 +72,8 @@ export function SetupPage({ notify }: { notify: (msg: string) => void }) {
         setCodexStatus(cRes);
         setSubagentMode(cRes.subagentProtocol || "compatibility-v1");
       }
+      if (fRes) setFailover(fRes);
+      if (sRes) setStorage(sRes);
     } catch (e) {
       notify(`Lỗi nạp dữ liệu: ${(e as Error).message}`);
     }
@@ -435,6 +451,190 @@ export function SetupPage({ notify }: { notify: (msg: string) => void }) {
           )}
         </div>
       </div>
+
+      {failover && (
+        <div className="card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+          <div className="between">
+            <div>
+              <div style={{ fontWeight: 600 }}>Auto-Switch &amp; Load Balance (Persistent)</div>
+              <div style={{ fontSize: 12, color: "var(--color-text-tertiary)" }}>
+                Lưu bền vững tại `~/.codex-hub/failover-settings.json`. Để trống danh sách provider
+                nghĩa là áp dụng cho mọi nhà cung cấp.
+              </div>
+            </div>
+            <button
+              className="btn primary"
+              disabled={busy === "failover"}
+              onClick={() =>
+                void runAction(
+                  "failover",
+                  () => hubApi.saveFailover(failover),
+                  "Đã lưu cấu hình Auto-Switch & Load Balance.",
+                )
+              }
+            >
+              Lưu cấu hình
+            </button>
+          </div>
+          <div className="row" style={{ flexWrap: "wrap", gap: 16, fontSize: 13 }}>
+            <label className="row" style={{ gap: 6 }}>
+              <input
+                type="checkbox"
+                checked={failover.autoSwitchOnQuota}
+                onChange={(e) =>
+                  setFailover({ ...failover, autoSwitchOnQuota: e.target.checked })
+                }
+              />
+              Auto-Switch khi hết quota
+            </label>
+            <label className="row" style={{ gap: 6 }}>
+              <input
+                type="checkbox"
+                checked={failover.autoSwitchOnAuth}
+                onChange={(e) => setFailover({ ...failover, autoSwitchOnAuth: e.target.checked })}
+              />
+              Auto-Switch khi mất đăng nhập
+            </label>
+            <label className="row" style={{ gap: 6 }}>
+              <input
+                type="checkbox"
+                checked={failover.loadBalance}
+                onChange={(e) => setFailover({ ...failover, loadBalance: e.target.checked })}
+              />
+              Load Balance giữa các profile
+            </label>
+          </div>
+          <div style={{ display: "flex", flexDirection: "column", gap: 6, fontSize: 12 }}>
+            <div style={{ color: "var(--color-text-secondary)" }}>
+              Provider áp dụng Auto-Switch:
+            </div>
+            <div className="row" style={{ flexWrap: "wrap", gap: 8 }}>
+              {PROVIDERS.map((p) => {
+                const active = failover.autoSwitchProviders.includes(p.id);
+                return (
+                  <button
+                    key={`as-${p.id}`}
+                    className={`btn ${active ? "primary" : ""}`}
+                    type="button"
+                    onClick={() =>
+                      setFailover({
+                        ...failover,
+                        autoSwitchProviders: toggleProviderInList(
+                          failover.autoSwitchProviders,
+                          p.id,
+                        ),
+                      })
+                    }
+                  >
+                    {p.name}
+                  </button>
+                );
+              })}
+            </div>
+            <div style={{ color: "var(--color-text-secondary)", marginTop: 4 }}>
+              Provider áp dụng Load Balance:
+            </div>
+            <div className="row" style={{ flexWrap: "wrap", gap: 8 }}>
+              {PROVIDERS.map((p) => {
+                const active = failover.loadBalanceProviders.includes(p.id);
+                return (
+                  <button
+                    key={`lb-${p.id}`}
+                    className={`btn ${active ? "primary" : ""}`}
+                    type="button"
+                    onClick={() =>
+                      setFailover({
+                        ...failover,
+                        loadBalanceProviders: toggleProviderInList(
+                          failover.loadBalanceProviders,
+                          p.id,
+                        ),
+                      })
+                    }
+                  >
+                    {p.name}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {storage && (
+        <div className="card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+          <div className="between">
+            <div>
+              <div style={{ fontWeight: 600 }}>Storage &amp; Cache Cleanup</div>
+              <div style={{ fontSize: 12, color: "var(--color-text-tertiary)" }}>
+                Dọn thư mục cache Chromium để giải phóng ổ đĩa nhưng tuyệt đối giữ nguyên cookie &amp;
+                phiên đăng nhập.
+              </div>
+            </div>
+            <span className="badge neutral">Tổng: {formatBytes(storage.totalBytes)}</span>
+          </div>
+          <div className="stats-grid">
+            <div className="stat-card">
+              <div className="stat-label">Profiles</div>
+              <div className="stat-value">{formatBytes(storage.profilesBytes)}</div>
+            </div>
+            <div className="stat-card">
+              <div className="stat-label">Cache có thể dọn</div>
+              <div className="stat-value">{formatBytes(storage.cacheBytes)}</div>
+            </div>
+            <div className="stat-card">
+              <div className="stat-label">Logs</div>
+              <div className="stat-value">{formatBytes(storage.logsBytes)}</div>
+            </div>
+            <div className="stat-card">
+              <div className="stat-label">Thư mục mồ côi</div>
+              <div className="stat-value">{storage.orphans.length}</div>
+            </div>
+          </div>
+          <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
+            <button
+              className="btn"
+              disabled={busy === "clear-cache"}
+              onClick={async () => {
+                setBusy("clear-cache");
+                try {
+                  const res = await hubApi.clearStorageCaches();
+                  notify(
+                    `Đã giải phóng ${formatBytes(res.freedBytes)} (${res.removedEntries} thư mục cache).`,
+                  );
+                  await load();
+                } catch (e) {
+                  notify(`Lỗi dọn cache: ${(e as Error).message}`);
+                } finally {
+                  setBusy(null);
+                }
+              }}
+            >
+              Dọn Cache (Giữ Cookie)
+            </button>
+            <button
+              className="btn danger"
+              disabled={storage.orphans.length === 0 || busy === "rm-orphans"}
+              onClick={async () => {
+                setBusy("rm-orphans");
+                try {
+                  const res = await hubApi.removeOrphanStorage();
+                  notify(
+                    `Đã xóa ${res.removedEntries} thư mục mồ côi (${formatBytes(res.freedBytes)}).`,
+                  );
+                  await load();
+                } catch (e) {
+                  notify(`Lỗi xóa orphan: ${(e as Error).message}`);
+                } finally {
+                  setBusy(null);
+                }
+              }}
+            >
+              <Trash2 size={13} /> Xóa Thư Mục Mồ Côi ({storage.orphans.length})
+            </button>
+          </div>
+        </div>
+      )}
 
       <div className="card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
         <div>

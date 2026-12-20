@@ -181,6 +181,15 @@ pub async fn assistant_list_models(state: State<ApiAppState>) -> Response {
 }
 
 #[utoipa::path(
+    get,
+    path = "/clients/assistant/v1/responses",
+    responses((status = 426, description = "WebSocket transport chưa được bật"))
+)]
+pub async fn assistant_responses_unsupported_get() -> Response {
+    routes::responses_unsupported_get().await
+}
+
+#[utoipa::path(
     post,
     path = "/clients/assistant/v1/responses",
     request_body = Value,

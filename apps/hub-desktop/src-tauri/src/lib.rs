@@ -8,11 +8,11 @@ use adapter_claude::ClaudeAdapter;
 use adapter_duck_ai::DuckAiAdapter;
 use adapter_gemini::GeminiAdapter;
 use adapter_m365::M365CopilotAdapter;
-use hub_api::{serve_api, ApiAppState, ApiServerConfig};
+use hub_api::{serve_api, ApiAppState, ApiServerConfig, HttpTurnCounter};
 use hub_assistant::AssistantService;
 use hub_browser_host::{
-    FailoverSettings, LimitStore, ManagedChromeHost, ManagedChromeHostConfig,
-    ProfileFailoverCoordinator, ProfileStore,
+    LimitStore, ManagedChromeHost, ManagedChromeHostConfig, ProfileFailoverCoordinator,
+    ProfileStore,
 };
 use hub_core::{
     ensure_private_dir, load_or_create_control_token, resolve_hub_home, BrowserWindowMode,
@@ -86,8 +86,7 @@ pub fn run() {
     )));
     let profiles = ProfileStore::new(&hub_home);
     let limits = LimitStore::new(&hub_home);
-    let failover =
-        ProfileFailoverCoordinator::new(profiles, limits.clone(), FailoverSettings::default());
+    let failover = ProfileFailoverCoordinator::with_hub_home(&hub_home, profiles, limits.clone());
     let engine = Arc::new(WebTurnEngine::new(
         chrome_host.clone(),
         failover,
@@ -152,6 +151,7 @@ pub fn run() {
         chrome_host: Some(chrome_host.clone()),
         shutdown_tx: Some(shutdown_tx.clone()),
         control_token,
+        http_turns: Arc::new(HttpTurnCounter::default()),
     };
 
     let quit_requested = Arc::new(AtomicBool::new(false));

@@ -3,12 +3,14 @@
 
 use crate::catalog::ModelCatalogStore;
 use crate::conversation::{ConversationRegistry, RecordConversationTurn};
+use crate::state_stores::{ResponsesStateStore, ThreadProviderBindingStore, V2ConversationStore};
 use crate::telemetry::{
     preview_text, unix_now_ms, PerformanceMetricsBreakdown, ResponseParseLogRecord, TelemetryStore,
     TurnTraceRecord,
 };
 use hub_browser_host::{
     LimitStatus, LimitStore, ProfileFailoverCoordinator, ProfileLimitRecord, QuotaFailureContext,
+    ThreadProfileBindingStore,
 };
 use hub_core::{
     BrowserSurfaceHost, BrowserWindowMode, DiscoveredModel, HubError, ImageGenerationProvider,
@@ -18,8 +20,8 @@ use hub_core::{
     WebTextTurnProvider,
 };
 use hub_protocol::{
-    count_tokens, should_inject_bridge_refresh, PromptCompileInput, StrictResponseParser,
-    StrictWebResponseResult, StrictWebToolCall, WebPromptCompiler,
+    count_tokens, should_inject_bridge_refresh, synthesize_local_thread_title, PromptCompileInput,
+    StrictResponseParser, StrictWebResponseResult, StrictWebToolCall, WebPromptCompiler,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -105,6 +107,7 @@ pub struct TurnEngineConfig {
     pub max_failover_hops: usize,
     pub max_protocol_retries: u8,
     pub is_windows_shell: bool,
+    pub local_thread_title_synthesis: bool,
 }
 
 impl Default for TurnEngineConfig {
@@ -115,6 +118,7 @@ impl Default for TurnEngineConfig {
             max_failover_hops: 4,
             max_protocol_retries: 1,
             is_windows_shell: cfg!(windows),
+            local_thread_title_synthesis: true,
         }
     }
 }
@@ -140,6 +144,10 @@ pub struct WebTurnEngine {
     catalog: ModelCatalogStore,
     telemetry: TelemetryStore,
     conversations: ConversationRegistry,
+    thread_profiles: ThreadProfileBindingStore,
+    thread_providers: ThreadProviderBindingStore,
+    v2_conversations: V2ConversationStore,
+    responses_state: ResponsesStateStore,
     config: TurnEngineConfig,
     draining: AtomicBool,
     active_turns: Arc<Mutex<HashMap<String, watch::Sender<bool>>>>,
@@ -159,6 +167,7 @@ impl WebTurnEngine {
         telemetry: TelemetryStore,
         config: TurnEngineConfig,
     ) -> Self {
+        let hub_home = telemetry.hub_home().to_path_buf();
         Self {
             host,
             failover,
@@ -166,6 +175,10 @@ impl WebTurnEngine {
             catalog,
             telemetry,
             conversations: ConversationRegistry::new(),
+            thread_profiles: ThreadProfileBindingStore::new(&hub_home),
+            thread_providers: ThreadProviderBindingStore::new(&hub_home),
+            v2_conversations: V2ConversationStore::new(&hub_home),
+            responses_state: ResponsesStateStore::new(&hub_home),
             config,
             draining: AtomicBool::new(false),
             active_turns: Arc::new(Mutex::new(HashMap::new())),
@@ -187,6 +200,26 @@ impl WebTurnEngine {
 
     pub fn telemetry(&self) -> &TelemetryStore {
         &self.telemetry
+    }
+
+    pub fn failover(&self) -> &ProfileFailoverCoordinator {
+        &self.failover
+    }
+
+    pub fn v2_conversations(&self) -> &V2ConversationStore {
+        &self.v2_conversations
+    }
+
+    pub fn responses_state(&self) -> &ResponsesStateStore {
+        &self.responses_state
+    }
+
+    pub fn thread_providers(&self) -> &ThreadProviderBindingStore {
+        &self.thread_providers
+    }
+
+    pub fn thread_profiles(&self) -> &ThreadProfileBindingStore {
+        &self.thread_profiles
     }
 
     pub fn register_text_provider(&self, provider: Arc<dyn WebTextTurnProvider>) {
@@ -279,7 +312,10 @@ impl WebTurnEngine {
             let res = adapter.generate_image(&surface, input.clone()).await;
             let _ = self.host.release_surface(&surface.surface_id, false).await;
             match res {
-                Ok(out) => return Ok(out),
+                Ok(out) => {
+                    let _ = self.telemetry.record_image_usage(provider, 1);
+                    return Ok(out);
+                }
                 Err(err) if err.triggers_profile_failover() => {
                     if let Some(next_id) = self.resolve_failover_after_error(
                         provider,
@@ -342,7 +378,12 @@ impl WebTurnEngine {
             let res = adapter.synthesize_speech(&surface, input.clone()).await;
             let _ = self.host.release_surface(&surface.surface_id, false).await;
             match res {
-                Ok(out) => return Ok(out),
+                Ok(out) => {
+                    let _ = self
+                        .telemetry
+                        .record_tts_usage(provider, input.text.chars().count() as u64);
+                    return Ok(out);
+                }
                 Err(err) if err.triggers_profile_failover() => {
                     if let Some(next_id) = self.resolve_failover_after_error(
                         provider,
@@ -562,6 +603,33 @@ impl WebTurnEngine {
         };
 
         let (provider, model_slug) = ProviderId::from_model_identifier(&req.normalized.model);
+        if !req.raw_passthrough && self.config.local_thread_title_synthesis {
+            if let Some(title) = synthesize_local_thread_title(&req.normalized) {
+                let in_tok = req
+                    .normalized
+                    .latest_user_instruction
+                    .as_deref()
+                    .map(count_tokens)
+                    .unwrap_or(0);
+                let out_tok = count_tokens(&title);
+                let usage = TokenUsageEstimate {
+                    input_tokens: in_tok,
+                    output_tokens: out_tok,
+                    total_tokens: in_tok + out_tok,
+                };
+                return Ok(TurnOutcome::FinalAnswer {
+                    turn_id: req.turn_id,
+                    model: req.normalized.model,
+                    provider,
+                    profile_id: "local".to_string(),
+                    conversation_id: req.normalized.thread_id,
+                    content: title,
+                    extraction_source: "local-thread-title".to_string(),
+                    usage,
+                    breakdown: PerformanceMetricsBreakdown::default(),
+                });
+            }
+        }
         if !self.catalog.is_provider_enabled(provider)? {
             return Err(HubError::InvalidRequest(format!(
                 "Provider '{provider}' đang bị tắt trong cấu hình models."
@@ -593,12 +661,25 @@ impl WebTurnEngine {
             .clone()
             .filter(|s| !s.trim().is_empty());
         let prev_conv = conv_key.as_deref().and_then(|k| self.conversations.get(k));
+        let persisted_profile = if prev_conv.is_none() {
+            conv_key
+                .as_deref()
+                .and_then(|k| self.thread_profiles.get(k))
+                .filter(|b| b.provider == provider)
+                .map(|b| b.profile_id)
+        } else {
+            None
+        };
+        let sticky_profile = prev_conv
+            .as_ref()
+            .map(|c| c.profile_id.as_str())
+            .or(persisted_profile.as_deref());
 
         let mut profile_id = self.pick_profile(
             provider,
             &model_slug,
             req.explicit_profile_id.as_deref(),
-            prev_conv.as_ref().map(|c| c.profile_id.as_str()),
+            sticky_profile,
         )?;
 
         let mut excluded_profiles = HashSet::new();
@@ -818,6 +899,12 @@ impl WebTurnEngine {
                             &breakdown,
                             &output.extraction_source,
                             &output.raw_response,
+                            &content,
+                        );
+                        let _ = self.telemetry.record_chat_usage(
+                            provider,
+                            usage.input_tokens,
+                            usage.output_tokens,
                         );
                         if let Some(k) = &conv_key {
                             self.conversations.record_turn(RecordConversationTurn {
@@ -829,6 +916,8 @@ impl WebTurnEngine {
                                 turn_tokens: usage.total_tokens,
                                 had_protocol_warning: proto_attempt > 0,
                             });
+                            let _ = self.thread_profiles.bind(k, provider, &profile_id);
+                            let _ = self.thread_providers.bind(k, provider);
                         }
                         let _ = self
                             .host
@@ -870,6 +959,12 @@ impl WebTurnEngine {
                             &breakdown,
                             &output.extraction_source,
                             &output.raw_response,
+                            &format!("tool_calls:{}", calls.len()),
+                        );
+                        let _ = self.telemetry.record_chat_usage(
+                            provider,
+                            usage.input_tokens,
+                            usage.output_tokens,
                         );
                         if let Some(k) = &conv_key {
                             self.conversations.record_turn(RecordConversationTurn {
@@ -881,6 +976,8 @@ impl WebTurnEngine {
                                 turn_tokens: usage.total_tokens,
                                 had_protocol_warning: proto_attempt > 0,
                             });
+                            let _ = self.thread_profiles.bind(k, provider, &profile_id);
+                            let _ = self.thread_providers.bind(k, provider);
                         }
                         let _ = self
                             .host
@@ -912,6 +1009,16 @@ impl WebTurnEngine {
                                 error_code: Some(code),
                                 raw_response_preview: preview_text(&output.raw_response, 400),
                                 raw_response_chars: output.raw_response.chars().count(),
+                                category: Some(
+                                    if matches!(code, WebProtocolErrorCode::CannedRefusal) {
+                                        "canned_refusal".into()
+                                    } else {
+                                        "protocol_error".into()
+                                    },
+                                ),
+                                trace_id: Some(req.turn_id.clone()),
+                                raw_response: Some(output.raw_response.clone()),
+                                extracted_preview: Some(preview_text(&message, 800)),
                             });
 
                         if proto_attempt < self.config.max_protocol_retries {
@@ -985,6 +1092,7 @@ impl WebTurnEngine {
         breakdown: &PerformanceMetricsBreakdown,
         extraction_source: &str,
         raw_response: &str,
+        extracted: &str,
     ) {
         let trace = TurnTraceRecord {
             trace_id: trace_id.to_string(),
@@ -1008,6 +1116,10 @@ impl WebTurnEngine {
                 error_code: None,
                 raw_response_preview: preview_text(raw_response, 400),
                 raw_response_chars: raw_response.chars().count(),
+                category: Some("ok".into()),
+                trace_id: Some(trace_id.to_string()),
+                raw_response: Some(raw_response.to_string()),
+                extracted_preview: Some(preview_text(extracted, 800)),
             });
     }
 }
@@ -1236,6 +1348,67 @@ mod tests {
                 assert_eq!(calls[0].name, "shell_command");
             }
             _ => panic!("kỳ vọng ToolCalls"),
+        }
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn synthesizes_local_thread_title_without_calling_adapter() {
+        let tmp = std::env::temp_dir().join(format!("codex-hub-eng-title-{}", Uuid::new_v4()));
+        struct PanicIfCalled;
+        #[async_trait]
+        impl WebTextTurnProvider for PanicIfCalled {
+            fn provider_id(&self) -> ProviderId {
+                ProviderId::Gemini
+            }
+            fn origin_url(&self) -> &'static str {
+                "https://gemini.google.com"
+            }
+            async fn run_text_turn(
+                &self,
+                _surface: &AcquiredSurfaceDescriptor,
+                _input: WebTextTurnInput,
+            ) -> Result<WebTextTurnOutput, HubError> {
+                panic!("không được gọi adapter khi local_thread_title_synthesis khớp");
+            }
+        }
+        let engine = build_engine(&tmp, Arc::new(PanicIfCalled));
+        let normalized = hub_protocol::CodexPayloadNormalizer::normalize(&json!({
+            "model": "gemini/auto",
+            "input": "Generate a concise title for this conversation.\nPrompt: Sửa lỗi hiển thị bảng Monitoring"
+        }))
+        .expect("normalize");
+
+        let out = engine
+            .execute_turn(
+                TurnExecutionRequest {
+                    turn_id: "t-title-1".into(),
+                    normalized,
+                    explicit_profile_id: None,
+                    reasoning_effort: None,
+                    retain_surface: false,
+                    raw_passthrough: false,
+                },
+                None,
+            )
+            .await
+            .expect("title ok");
+
+        match out {
+            TurnOutcome::FinalAnswer {
+                extraction_source,
+                profile_id,
+                content,
+                breakdown,
+                ..
+            } => {
+                assert_eq!(extraction_source, "local-thread-title");
+                assert_eq!(profile_id, "local");
+                assert_eq!(breakdown.total_turn_ms, 0);
+                assert!(content.contains("Sửa lỗi hiển thị"));
+            }
+            _ => panic!("kỳ vọng FinalAnswer cho thread_title"),
         }
 
         let _ = fs::remove_dir_all(&tmp);

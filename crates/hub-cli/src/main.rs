@@ -9,13 +9,13 @@ use adapter_gemini::GeminiAdapter;
 use adapter_m365::M365CopilotAdapter;
 use anyhow::{bail, Context};
 use clap::{Parser, Subcommand};
-use hub_api::{serve_api, ApiAppState, ApiServerConfig};
+use hub_api::{serve_api, ApiAppState, ApiServerConfig, HttpTurnCounter};
 use hub_assistant::AssistantService;
 use hub_browser_host::{
     default_login_url, detect_available_browsers, download_chrome_for_testing,
     export_profiles_bundle_to_file, import_profiles_bundle, CftPlatform, DetectedBrowser,
-    FailoverSettings, LimitStore, ManagedChromeHost, ManagedChromeHostConfig,
-    ProfileFailoverCoordinator, ProfileMeta, ProfileStore,
+    LimitStore, ManagedChromeHost, ManagedChromeHostConfig, ProfileFailoverCoordinator,
+    ProfileMeta, ProfileStore,
 };
 use hub_cdp::{
     attach_in_memory_files, block_downloads, install_clipboard_salvage, read_salvaged_clipboard,
@@ -148,6 +148,38 @@ enum Commands {
         /// Xác nhận thực thi gỡ tích hợp.
         #[arg(long)]
         yes: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Quản lý phiên đo hiệu năng benchmark (`start`, `stop`, `status`, `list`, `get`).
+    Performance {
+        #[command(subcommand)]
+        action: PerformanceCommands,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum PerformanceCommands {
+    Start {
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    Stop {
+        #[arg(long)]
+        json: bool,
+    },
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    Get {
+        session_id: String,
         #[arg(long)]
         json: bool,
     },
@@ -329,6 +361,7 @@ async fn main() -> anyhow::Result<()> {
         Commands::Route { action } => run_route(action),
         Commands::Subagents { mode, json } => run_subagents(&mode, json),
         Commands::Uninstall { yes, json } => run_uninstall(yes, json),
+        Commands::Performance { action } => run_performance(action),
     }
 }
 
@@ -342,8 +375,7 @@ fn build_gemini_runtime(
     )));
     let profiles = ProfileStore::new(hub_home);
     let limits = LimitStore::new(hub_home);
-    let failover =
-        ProfileFailoverCoordinator::new(profiles, limits.clone(), FailoverSettings::default());
+    let failover = ProfileFailoverCoordinator::with_hub_home(hub_home, profiles, limits.clone());
     let engine = Arc::new(WebTurnEngine::new(
         host.clone(),
         failover,
@@ -481,6 +513,7 @@ async fn run_serve(
             chrome_host: Some(chrome_host.clone()),
             shutdown_tx: Some(shutdown_tx),
             control_token,
+            http_turns: Arc::new(HttpTurnCounter::default()),
         },
         shutdown_rx,
     )
@@ -1538,6 +1571,101 @@ fn run_uninstall(yes: bool, as_json: bool) -> anyhow::Result<()> {
             "Đã gỡ tích hợp Codex CLI tại {} (disconnected={}, journal_removed={}).",
             report.config_path, report.disconnected, report.journal_removed
         );
+    }
+    Ok(())
+}
+
+fn run_performance(action: PerformanceCommands) -> anyhow::Result<()> {
+    let hub_home = resolve_hub_home();
+    ensure_private_dir(&hub_home)?;
+    let store = TelemetryStore::new(&hub_home);
+
+    match action {
+        PerformanceCommands::Start { name, json } => {
+            let session = store.start_performance_session(name.as_deref())?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&session)?);
+            } else {
+                println!(
+                    "Đã bắt đầu performance session '{}' (id={}).",
+                    session.name, session.id
+                );
+            }
+        }
+        PerformanceCommands::Stop { json } => {
+            let stopped = store.stop_performance_session()?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&stopped)?);
+            } else if let Some(s) = stopped {
+                println!(
+                    "Đã dừng session '{}' (id={}, {} turn, avgTotal={}ms).",
+                    s.name, s.id, s.turn_count, s.avg_total_turn_ms
+                );
+            } else {
+                println!("Không có performance session nào đang chạy.");
+            }
+        }
+        PerformanceCommands::Status { json } => {
+            let active = store.performance_session_status()?;
+            if json {
+                let sample = hub_turn_engine::sample_system_resources(
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis() as u64)
+                        .unwrap_or(0),
+                );
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "activeSession": active,
+                        "currentSample": sample,
+                    }))?
+                );
+            } else if let Some(s) = active {
+                println!(
+                    "Đang ghi session '{}' (id={}, {} turn).",
+                    s.name, s.id, s.turn_count
+                );
+            } else {
+                println!("Chưa có performance session nào đang chạy.");
+            }
+        }
+        PerformanceCommands::List { json } => {
+            let sessions = store.list_performance_sessions()?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&sessions)?);
+            } else if sessions.is_empty() {
+                println!("Chưa có performance session nào.");
+            } else {
+                for s in sessions {
+                    println!(
+                        "{} | {} | active={} | turns={} | avgTotal={}ms",
+                        s.id, s.name, s.active, s.turn_count, s.avg_total_turn_ms
+                    );
+                }
+            }
+        }
+        PerformanceCommands::Get { session_id, json } => {
+            let Some(s) = store.get_performance_session(&session_id)? else {
+                bail!("Không tìm thấy performance session '{session_id}'.");
+            };
+            if json {
+                println!("{}", serde_json::to_string_pretty(&s)?);
+            } else {
+                println!(
+                    "Session '{}' (id={})\n  Active   : {}\n  Turns    : {}\n  AvgTotal : {}ms\n  AvgAcq   : {}ms\n  AvgCDP   : {}ms\n  AvgPick  : {}ms\n  AvgSubm  : {}ms",
+                    s.name,
+                    s.id,
+                    s.active,
+                    s.turn_count,
+                    s.avg_total_turn_ms,
+                    s.avg_acquire_ms,
+                    s.avg_cdp_connect_ms,
+                    s.avg_model_select_ms,
+                    s.avg_time_to_submit_ms
+                );
+            }
+        }
     }
     Ok(())
 }

@@ -4,6 +4,7 @@
 pub mod catalog;
 pub mod conversation;
 pub mod engine;
+pub mod state_stores;
 pub mod telemetry;
 
 pub use catalog::{default_gemini_auto_entry, ModelCatalogEntry, ModelCatalogStore};
@@ -12,6 +13,12 @@ pub use engine::{
     TokenUsageEstimate, TurnEngineConfig, TurnExecutionRequest, TurnOutcome, TurnStatusEvent,
     WebTurnEngine,
 };
+pub use state_stores::{
+    ResponseStateRecord, ResponsesStateStore, ThreadProviderBinding, ThreadProviderBindingStore,
+    V2ConversationRecord, V2ConversationStore,
+};
 pub use telemetry::{
-    PerformanceMetricsBreakdown, ResponseParseLogRecord, TelemetryStore, TurnTraceRecord,
+    sample_system_resources, DiagnosticDetailRecord, DiagnosticsRetentionSettings,
+    PerformanceMetricsBreakdown, PerformanceSessionRecord, ResourceSample, ResponseParseLogRecord,
+    TelemetryStore, TurnTraceRecord, UsageBucketStats, UsageFooterSettings, UsageStatsSnapshot,
 };

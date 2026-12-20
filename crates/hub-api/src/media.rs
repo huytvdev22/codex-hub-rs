@@ -9,6 +9,7 @@ use crate::ApiAppState;
 use axum::body::Bytes;
 use axum::extract::{Path, State};
 use axum::http::HeaderMap;
+use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
@@ -17,8 +18,11 @@ use hub_core::{
     HubError, ImageReferenceInput, ImageTurnInput, ProviderId, SpeechSpeakerConfig, SpeechTurnInput,
 };
 use serde_json::{json, Value};
+use std::convert::Infallible;
 
 pub const ROUTE_V1BETA_TTS: &str = "/v1beta/models/{model_and_method}";
+pub const ROUTE_V1BETA_TTS_GENERATE: &str = "/v1beta/models/{model}:generateContent";
+pub const ROUTE_V1BETA_TTS_STREAM: &str = "/v1beta/models/{model}:streamGenerateContent";
 
 #[utoipa::path(
     post,
@@ -34,6 +38,7 @@ pub async fn create_image_generation(
     State(state): State<ApiAppState>,
     Json(req): Json<ImagesGenerateRequest>,
 ) -> Response {
+    let _http_guard = state.http_turns.enter();
     let provider = resolve_image_provider(req.model.as_deref());
     let input = ImageTurnInput {
         prompt: req.prompt,
@@ -72,6 +77,7 @@ pub async fn create_image_edit(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    let _http_guard = state.http_turns.enter();
     let content_type_raw = headers
         .get("content-type")
         .and_then(|v| v.to_str().ok())
@@ -166,6 +172,7 @@ pub async fn gemini_tts_generate(
     Path(model_and_method): Path<String>,
     Json(req): Json<GeminiTtsRequest>,
 ) -> Response {
+    let _http_guard = state.http_turns.enter();
     let Some((model_slug, method)) = model_and_method.split_once(':') else {
         return err_resp(&HubError::InvalidRequest(format!(
             "Path '{model_and_method}' thiếu hậu tố ':generateContent' hoặc ':streamGenerateContent'"
@@ -204,21 +211,30 @@ pub async fn gemini_tts_generate(
         .synthesize_speech(ProviderId::AiStudio, input, req.profile_id.as_deref())
         .await
     {
-        Ok(out) => Json(GeminiTtsResponse {
-            candidates: json!([{
-                "content": {
-                    "role": "model",
-                    "parts": [{
-                        "inlineData": {
-                            "mimeType": out.mime_type,
-                            "data": BASE64_STANDARD.encode(&out.audio_bytes),
-                        }
-                    }]
-                },
-                "finishReason": "STOP"
-            }]),
-        })
-        .into_response(),
+        Ok(out) => {
+            let payload = GeminiTtsResponse {
+                candidates: json!([{
+                    "content": {
+                        "role": "model",
+                        "parts": [{
+                            "inlineData": {
+                                "mimeType": out.mime_type,
+                                "data": BASE64_STANDARD.encode(&out.audio_bytes),
+                            }
+                        }]
+                    },
+                    "finishReason": "STOP"
+                }]),
+            };
+            if method == "streamGenerateContent" {
+                let json_line = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".into());
+                let stream =
+                    tokio_stream::once(Ok::<Event, Infallible>(Event::default().data(json_line)));
+                Sse::new(stream).into_response()
+            } else {
+                Json(payload).into_response()
+            }
+        }
         Err(err) => err_resp(&err),
     }
 }

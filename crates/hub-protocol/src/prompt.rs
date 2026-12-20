@@ -27,6 +27,14 @@ pub fn should_inject_bridge_refresh(
         || tokens_since_refresh >= REANCHOR_TOKENS_THRESHOLD
 }
 
+/// Mục mô tả kỹ năng rút gọn cho `skills.describe` ở Turn 1.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillCatalogEntry {
+    pub name: String,
+    pub description: String,
+}
+
 /// Đầu vào cho `WebPromptCompiler::compile`.
 #[derive(Debug, Clone)]
 pub struct PromptCompileInput<'a> {
@@ -36,6 +44,7 @@ pub struct PromptCompileInput<'a> {
     pub include_bridge_refresh: bool,
     pub max_prompt_chars: usize,
     pub history_attach_threshold_chars: usize,
+    pub skills: Vec<SkillCatalogEntry>,
 }
 
 impl<'a> PromptCompileInput<'a> {
@@ -47,6 +56,7 @@ impl<'a> PromptCompileInput<'a> {
             include_bridge_refresh: false,
             max_prompt_chars: DEFAULT_MAX_WEB_PROMPT_CHARS,
             history_attach_threshold_chars: DEFAULT_HISTORY_ATTACH_THRESHOLD_CHARS,
+            skills: Vec::new(),
         }
     }
 }
@@ -106,9 +116,18 @@ impl WebPromptCompiler {
                     .as_deref()
                     .map(|s| format!(" summary=\"{}\"", s.replace('"', "'")))
                     .unwrap_or_default();
-                let output = trim_middle(&res.output, 24_000);
+                let output = trim_head_tail(&res.output, 24_000, 0.35);
+                let no_match_note = if is_silent_search_no_match(
+                    res.tool_name.as_deref(),
+                    res.call_summary.as_deref(),
+                    &res.output,
+                ) {
+                    "\n(Lưu ý: exit code 1 ở rg/grep/find chỉ có nghĩa là không tìm thấy kết quả khớp, không phải lỗi thực thi.)"
+                } else {
+                    ""
+                };
                 lines.push(format!(
-                    "<tool_result id=\"{}\" name=\"{tool_label}\"{summary_attr}>\n{output}\n</tool_result>",
+                    "<tool_result id=\"{}\" name=\"{tool_label}\"{summary_attr}>\n{output}{no_match_note}\n</tool_result>",
                     res.call_id
                 ));
             }
@@ -136,7 +155,7 @@ impl WebPromptCompiler {
                     "Mình có đính kèm tệp `conversation-history.txt` chứa ngữ cảnh các lượt trước để bạn nắm mạch nhé."
                         .to_string(),
                 );
-                let trimmed_history = trim_middle(&history_text, 12_000);
+                let trimmed_history = trim_head_tail(&history_text, 12_000, 0.35);
                 fallback_prompt_without_documents = Some(format!(
                     "[NGỮ CẢNH RÚT GỌN TỪ CÁC LƯỢT TRƯỚC]\n{trimmed_history}"
                 ));
@@ -166,6 +185,11 @@ impl WebPromptCompiler {
                 metrics.tool_declaration = catalog.chars().count();
                 sections.push(catalog);
             }
+            if !input.skills.is_empty() {
+                let skills_catalog = render_compact_skill_catalog(&input.skills);
+                metrics.developer_instructions += skills_catalog.chars().count();
+                sections.push(skills_catalog);
+            }
             sections.push(build_unified_tool_protocol_with_catalog(
                 input.is_windows_shell,
                 !req.tools.is_empty(),
@@ -178,13 +202,13 @@ impl WebPromptCompiler {
 
         let mut final_prompt = sections.join("\n\n");
         if final_prompt.chars().count() > input.max_prompt_chars {
-            final_prompt = trim_middle(&final_prompt, input.max_prompt_chars);
+            final_prompt = trim_head_tail(&final_prompt, input.max_prompt_chars, 0.55);
         }
         metrics.final_prompt = final_prompt.chars().count();
 
         if let Some(ref mut fallback) = fallback_prompt_without_documents {
             let merged = format!("{final_prompt}\n\n{fallback}");
-            *fallback = trim_middle(&merged, input.max_prompt_chars);
+            *fallback = trim_head_tail(&merged, input.max_prompt_chars, 0.55);
         }
 
         PromptCompileResult {
@@ -284,14 +308,167 @@ fn trim_end_chars(text: &str, max_chars: usize) -> String {
     }
 }
 
-fn trim_middle(text: &str, max_chars: usize) -> String {
+fn render_compact_skill_catalog(skills: &[SkillCatalogEntry]) -> String {
+    let mut lines = vec![
+        "[KỸ NĂNG KHẢ DỤNG — tra cứu hướng dẫn chi tiết qua `skills.describe` khi cần]".to_string(),
+    ];
+    for skill in skills {
+        let name = skill.name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        let desc = skill.description.lines().next().unwrap_or("").trim();
+        let short_desc = trim_end_chars(desc, 140);
+        if short_desc.is_empty() {
+            lines.push(format!("- `{name}`"));
+        } else {
+            lines.push(format!("- `{name}` — {short_desc}"));
+        }
+    }
+    lines.join("\n")
+}
+
+/// Phát hiện lệnh tìm kiếm shell (`rg`/`grep`/`findstr`/`Select-String`) trả về `exit code 1`
+/// kèm stdout rỗng để nhắc chatbot đây không phải lỗi thực thi.
+pub fn is_silent_search_no_match(
+    tool_name: Option<&str>,
+    call_summary: Option<&str>,
+    output: &str,
+) -> bool {
+    let tool = tool_name.unwrap_or("").to_ascii_lowercase();
+    if !tool.contains("shell") && !tool.contains("exec") && !tool.contains("command") {
+        return false;
+    }
+    let summary = call_summary.unwrap_or("").to_ascii_lowercase();
+    let is_search_cmd = [
+        "rg ",
+        "rg\t",
+        "grep ",
+        "egrep ",
+        "fgrep ",
+        "findstr ",
+        "select-string ",
+    ]
+    .iter()
+    .any(|kw| summary.contains(kw) || summary.starts_with(kw.trim()));
+    if !is_search_cmd {
+        return false;
+    }
+    let out_lower = output.to_ascii_lowercase();
+    let has_exit_1 = out_lower.contains("exit code 1")
+        || out_lower.contains("exit code: 1")
+        || out_lower.contains("exited with code 1");
+    if !has_exit_1 {
+        return false;
+    }
+    // Kiểm tra phần stdout thực có rỗng không (bỏ qua dòng header Exit code / Wall time / Output:).
+    let substantive = output.lines().any(|line| {
+        let t = line.trim();
+        if t.is_empty() {
+            return false;
+        }
+        let tl = t.to_ascii_lowercase();
+        !(tl.starts_with("exit code")
+            || tl.starts_with("process exited")
+            || tl.starts_with("wall time")
+            || tl.starts_with("output:"))
+    });
+    !substantive
+}
+
+/// Cắt giữ đầu/đuôi chuỗi theo tỷ lệ `head_ratio` (0.1..=0.9) và chèn thông báo số ký tự đã lược.
+pub fn trim_head_tail(text: &str, max_chars: usize, head_ratio: f32) -> String {
     let total = text.chars().count();
     if total <= max_chars || max_chars < 240 {
         return text.to_string();
     }
-    let half = (max_chars.saturating_sub(120)) / 2;
-    let head: String = text.chars().take(half).collect();
-    let tail: String = text.chars().skip(total - half).collect();
-    let omitted = total - head.chars().count() - tail.chars().count();
+    let ratio = head_ratio.clamp(0.1, 0.9);
+    let budget = max_chars.saturating_sub(120);
+    let head_len = ((budget as f32) * ratio).round() as usize;
+    let tail_len = budget.saturating_sub(head_len);
+    let head: String = text.chars().take(head_len).collect();
+    let tail: String = text.chars().skip(total.saturating_sub(tail_len)).collect();
+    let omitted = total.saturating_sub(head.chars().count() + tail.chars().count());
     format!("{head}\n\n[... Đã lược bớt {omitted} ký tự ở giữa ...]\n\n{tail}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hub_core::NormalizedToolResult;
+
+    #[test]
+    fn trims_head_tail_with_custom_ratio() {
+        let input = format!("{}{}{}", "H".repeat(200), "M".repeat(800), "T".repeat(200));
+        let out = trim_head_tail(&input, 400, 0.35);
+        assert!(out.starts_with("HHH"));
+        assert!(out.ends_with("TTT"));
+        assert!(out.contains("Đã lược bớt"));
+    }
+
+    #[test]
+    fn detects_silent_exit_1_search_no_match() {
+        assert!(is_silent_search_no_match(
+            Some("shell_command"),
+            Some("rg foo src/"),
+            "Process exited with code 1\nOutput:\n"
+        ));
+        assert!(!is_silent_search_no_match(
+            Some("shell_command"),
+            Some("rg foo src/"),
+            "Process exited with code 1\nOutput:\nerror: invalid regex\n"
+        ));
+        assert!(!is_silent_search_no_match(
+            Some("shell_command"),
+            Some("cargo test"),
+            "Process exited with code 1\nOutput:\n"
+        ));
+    }
+
+    #[test]
+    fn includes_skills_describe_catalog_on_new_conversation() {
+        let req = NormalizedCodexRequest {
+            model: "gemini/auto".into(),
+            stream: false,
+            thread_id: Some("t-skill".into()),
+            turn_id: None,
+            system_instructions: Vec::new(),
+            environment_context: None,
+            permission_context: None,
+            workspace_cwd: None,
+            developer_instructions: Vec::new(),
+            prior_history: Vec::new(),
+            latest_user_instruction: Some("Giúp mình kiểm tra UI".into()),
+            trailing_tool_results: Vec::new(),
+            tools: Vec::new(),
+            deferred_namespaces: Vec::new(),
+            execution_policy: hub_core::NormalizedExecutionPolicy::default(),
+            collaboration_mode: CollaborationMode::Default,
+            images: Vec::new(),
+            structured_json_output: false,
+        };
+        let mut input = PromptCompileInput::new(&req, true);
+        input.skills.push(SkillCatalogEntry {
+            name: "a11y-debugging".into(),
+            description: "Kiểm tra accessibility WCAG.".into(),
+        });
+        let compiled = WebPromptCompiler::compile(&input);
+        assert!(compiled.final_prompt.contains("skills.describe"));
+        assert!(compiled.final_prompt.contains("`a11y-debugging`"));
+
+        // Kiểm tra guard exit 1 tích hợp trong WebPromptCompiler.
+        let mut req_res = req;
+        req_res.latest_user_instruction = None;
+        req_res.trailing_tool_results.push(NormalizedToolResult {
+            call_id: "c1".into(),
+            tool_name: Some("exec_command".into()),
+            kind: hub_core::ToolResultKind::Function,
+            output: "Exit code: 1\nWall time: 0.1s\nOutput:\n".into(),
+            call_summary: Some("rg MissingSymbol crates/".into()),
+        });
+        let compiled_res = WebPromptCompiler::compile(&PromptCompileInput::new(&req_res, false));
+        assert!(compiled_res
+            .final_prompt
+            .contains("không phải lỗi thực thi"));
+    }
 }

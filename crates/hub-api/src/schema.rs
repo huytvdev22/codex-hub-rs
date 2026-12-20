@@ -60,6 +60,8 @@ pub struct HealthzResponse {
     pub status: String,
     pub draining: bool,
     pub active_turns: usize,
+    #[serde(default)]
+    pub http_active_turns: usize,
     pub version: String,
 }
 
@@ -258,6 +260,10 @@ pub struct DiagnosticEntryDto {
     pub model_slug: String,
     pub status: String,
     pub error_code: Option<String>,
+    #[serde(default)]
+    pub category: Option<String>,
+    #[serde(default)]
+    pub trace_id: Option<String>,
     pub raw_response_preview: String,
     pub raw_response_chars: usize,
 }

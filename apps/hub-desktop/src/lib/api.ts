@@ -214,10 +214,58 @@ export const hubApi = {
       body: JSON.stringify({ provider, profile_id: profileId ?? null }),
     }),
   getPerformance: () => request<{ data: PerformanceEntry[] }>("/admin/performance"),
-  getDiagnostics: (status = "all") =>
-    request<{ data: DiagnosticEntry[] }>(
-      `/admin/diagnostics${status && status !== "all" ? `?status=${encodeURIComponent(status)}` : ""}`,
-    ),
+  getDiagnostics: (status = "all", category = "all") => {
+    const params = new URLSearchParams();
+    if (status && status !== "all") params.set("status", status);
+    if (category && category !== "all") params.set("category", category);
+    const qs = params.toString();
+    return request<{ data: DiagnosticEntry[] }>(`/admin/diagnostics${qs ? `?${qs}` : ""}`);
+  },
+  getDiagnosticDetail: (entryId: string) =>
+    request<DiagnosticDetail>(`/admin/diagnostics/${encodeURIComponent(entryId)}`),
+  getDiagnosticsSettings: () =>
+    request<DiagnosticsRetentionSettings>("/admin/diagnostics/settings"),
+  saveDiagnosticsSettings: (settings: DiagnosticsRetentionSettings) =>
+    request<DiagnosticsRetentionSettings>("/admin/diagnostics/settings", {
+      method: "PUT",
+      body: JSON.stringify(settings),
+    }),
+  clearDiagnostics: () =>
+    request<{ ok: boolean; message: string }>("/admin/diagnostics/clear", { method: "POST" }),
+  getStorage: () => request<StorageReport>("/admin/storage"),
+  clearStorageCaches: (provider?: string) =>
+    request<StorageCleanupResult>("/admin/storage/clear-caches", {
+      method: "POST",
+      body: JSON.stringify({ provider: provider ?? null }),
+    }),
+  removeOrphanStorage: () =>
+    request<StorageCleanupResult>("/admin/storage/remove-orphans", { method: "POST" }),
+  getFailover: () => request<FailoverSettings>("/admin/failover"),
+  saveFailover: (settings: FailoverSettings) =>
+    request<FailoverSettings>("/admin/failover", {
+      method: "PUT",
+      body: JSON.stringify(settings),
+    }),
+  getUsage: () => request<UsageResponse>("/admin/usage"),
+  saveUsageSettings: (settings: UsageFooterSettings) =>
+    request<UsageFooterSettings>("/admin/usage/settings", {
+      method: "PUT",
+      body: JSON.stringify(settings),
+    }),
+  clearUsage: () =>
+    request<{ ok: boolean; message: string }>("/admin/usage/clear", { method: "POST" }),
+  getPerformanceStatus: () => request<PerformanceStatusResponse>("/admin/performance/status"),
+  listPerformanceSessions: () =>
+    request<{ data: PerformanceSession[] }>("/admin/performance/sessions"),
+  startPerformanceSession: (name?: string) =>
+    request<PerformanceSession>("/admin/performance/sessions/start", {
+      method: "POST",
+      body: JSON.stringify({ name: name || null }),
+    }),
+  stopPerformanceSession: () =>
+    request<{ ok: boolean; message: string; count?: number }>("/admin/performance/sessions/stop", {
+      method: "POST",
+    }),
   getSettings: () => request<HubSettings>("/admin/settings"),
   saveSettings: (settings: HubSettings) =>
     request<HubSettings>("/admin/settings", {
@@ -332,3 +380,108 @@ export const hubApi = {
       body: JSON.stringify({ protocol }),
     }),
 };
+
+export interface StorageReport {
+  hubHome: string;
+  totalBytes: number;
+  profilesBytes: number;
+  cacheBytes: number;
+  logsBytes: number;
+  browserBytes: number;
+  profiles: Array<{
+    provider: string;
+    profileId: string;
+    totalBytes: number;
+    cacheBytes: number;
+    sessionBytes: number;
+  }>;
+  orphans: Array<{ path: string; sizeBytes: number; reason: string }>;
+}
+
+export interface StorageCleanupResult {
+  ok: boolean;
+  freedBytes: number;
+  removedEntries: number;
+  skippedProfiles: string[];
+}
+
+export interface FailoverSettings {
+  autoSwitchOnQuota: boolean;
+  autoSwitchOnAuth: boolean;
+  loadBalance: boolean;
+  autoSwitchProviders: string[];
+  loadBalanceProviders: string[];
+}
+
+export interface UsageBucket {
+  requests: number;
+  inputTokens: number;
+  outputTokens: number;
+  totalTokens: number;
+  itemsOrChars: number;
+}
+
+export interface UsageFooterSettings {
+  showUsageFooter: boolean;
+  showProvider: boolean;
+  showTokens: boolean;
+}
+
+export interface UsageResponse {
+  chat: UsageBucket;
+  image: UsageBucket;
+  tts: UsageBucket;
+  updatedAtMs: number;
+  settings: UsageFooterSettings;
+}
+
+export interface ResourceSample {
+  timestampMs: number;
+  processRssMb: number;
+  systemUsedRamMb: number;
+  systemTotalRamMb: number;
+  cpuPercent: number;
+}
+
+export interface PerformanceSession {
+  id: string;
+  name: string;
+  active: boolean;
+  startedAtMs: number;
+  stoppedAtMs: number | null;
+  startSample: ResourceSample;
+  endSample: ResourceSample | null;
+  turnCount: number;
+  avgAcquireMs: number;
+  avgCdpConnectMs: number;
+  avgModelSelectMs: number;
+  avgTimeToSubmitMs: number;
+  avgTotalTurnMs: number;
+}
+
+export interface PerformanceStatusResponse {
+  activeSession: PerformanceSession | null;
+  currentSample: ResourceSample;
+}
+
+export interface DiagnosticsRetentionSettings {
+  maxEntries: number;
+  retentionDays: number;
+}
+
+export interface DiagnosticDetail {
+  id: string;
+  timestampMs: number;
+  provider: string;
+  profileId: string;
+  modelSlug: string;
+  status: string;
+  category: string | null;
+  errorCode: string | null;
+  traceId: string | null;
+  traceFilePath: string | null;
+  rawResponsePreview: string;
+  rawResponse: string | null;
+  extractedPreview: string | null;
+  rawResponseChars: number;
+}

@@ -16,7 +16,7 @@ use hub_browser_host::{
     LimitStatus, ProfileAuthStatus, ProfileStore,
 };
 use hub_core::{BrowserSurfaceHost, BrowserWindowMode, HubConfig, HubError, ProviderId};
-use hub_turn_engine::{ResponseParseLogRecord, TurnTraceRecord};
+use hub_turn_engine::TurnTraceRecord;
 use serde::Deserialize;
 use std::fs;
 use std::path::Path as StdPath;
@@ -384,46 +384,40 @@ pub async fn admin_get_performance(State(state): State<ApiAppState>) -> Response
 #[derive(Debug, Default, Deserialize)]
 pub struct DiagnosticsQuery {
     pub status: Option<String>,
+    pub category: Option<String>,
 }
 
 #[utoipa::path(
     get,
     path = "/admin/diagnostics",
+    security(("BearerAuth" = [])),
     responses((status = 200, body = DiagnosticsListResponse))
 )]
 pub async fn admin_get_diagnostics(
     State(state): State<ApiAppState>,
     Query(query): Query<DiagnosticsQuery>,
 ) -> Response {
-    let path = state.engine.telemetry().response_parse_log_path();
-    let lines = read_tail_lines(&path, 100);
-    let filter_status = query
-        .status
-        .as_deref()
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty() && s != "all");
-
-    let mut data = Vec::new();
-    for line in lines.into_iter().rev() {
-        if let Ok(rec) = serde_json::from_str::<ResponseParseLogRecord>(&line) {
-            if let Some(ref wanted) = filter_status {
-                if rec.status.to_ascii_lowercase() != *wanted {
-                    continue;
-                }
-            }
-            data.push(DiagnosticEntryDto {
-                id: rec.id,
-                timestamp_ms: rec.timestamp_ms,
-                provider: rec.provider.as_slug().to_string(),
-                profile_id: rec.profile_id,
-                model_slug: rec.model_slug,
-                status: rec.status,
-                error_code: rec.error_code.map(|c| format!("{c:?}")),
-                raw_response_preview: rec.raw_response_preview,
-                raw_response_chars: rec.raw_response_chars,
-            });
-        }
-    }
+    let items = state.engine.telemetry().list_diagnostics(
+        query.status.as_deref(),
+        query.category.as_deref(),
+        100,
+    );
+    let data = items
+        .into_iter()
+        .map(|rec| DiagnosticEntryDto {
+            id: rec.id,
+            timestamp_ms: rec.timestamp_ms,
+            provider: rec.provider.as_slug().to_string(),
+            profile_id: rec.profile_id,
+            model_slug: rec.model_slug,
+            status: rec.status,
+            error_code: rec.error_code.map(|c| format!("{c:?}")),
+            category: rec.category,
+            trace_id: rec.trace_id,
+            raw_response_preview: rec.raw_response_preview,
+            raw_response_chars: rec.raw_response_chars,
+        })
+        .collect();
     Json(DiagnosticsListResponse {
         object: "list".to_string(),
         data,

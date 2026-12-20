@@ -1,19 +1,39 @@
 //! Điều phối chọn profile đầu lượt và tự động failover khi hết quota hoặc mất phiên đăng nhập.
 
+use crate::failover_stores::{ProfileFailoverSettingsStore, ProfileQuotaCycleStore};
 use crate::limits::{normalize_model_slug, LimitStore};
 use crate::profile::{ProfileAuthStatus, ProfileMeta, ProfileStore};
 use hub_core::{HubError, ProviderId};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::path::Path;
+use std::sync::{Arc, Mutex, RwLock};
 
 /// Cấu hình điều phối failover giữa các profile của cùng provider.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FailoverSettings {
     pub auto_switch_on_quota: bool,
     pub auto_switch_on_auth: bool,
     pub load_balance: bool,
+    /// Danh sách provider được phép auto-switch (rỗng = áp dụng cho mọi provider).
+    #[serde(default)]
+    pub auto_switch_providers: Vec<ProviderId>,
+    /// Danh sách provider được phép load-balance (rỗng = áp dụng cho mọi provider).
+    #[serde(default)]
+    pub load_balance_providers: Vec<ProviderId>,
+}
+
+impl FailoverSettings {
+    pub fn allows_auto_switch(&self, provider: ProviderId) -> bool {
+        self.auto_switch_providers.is_empty() || self.auto_switch_providers.contains(&provider)
+    }
+
+    pub fn allows_load_balance(&self, provider: ProviderId) -> bool {
+        self.load_balance
+            && (self.load_balance_providers.is_empty()
+                || self.load_balance_providers.contains(&provider))
+    }
 }
 
 impl Default for FailoverSettings {
@@ -22,6 +42,8 @@ impl Default for FailoverSettings {
             auto_switch_on_quota: true,
             auto_switch_on_auth: true,
             load_balance: false,
+            auto_switch_providers: Vec::new(),
+            load_balance_providers: Vec::new(),
         }
     }
 }
@@ -80,7 +102,9 @@ impl Drop for InFlightGuard {
 pub struct ProfileFailoverCoordinator {
     profiles: ProfileStore,
     limits: LimitStore,
-    settings: FailoverSettings,
+    settings: Arc<RwLock<FailoverSettings>>,
+    settings_store: Option<ProfileFailoverSettingsStore>,
+    quota_cycles: Option<ProfileQuotaCycleStore>,
     in_flight: Arc<Mutex<HashMap<String, usize>>>,
 }
 
@@ -89,13 +113,46 @@ impl ProfileFailoverCoordinator {
         Self {
             profiles,
             limits,
-            settings,
+            settings: Arc::new(RwLock::new(settings)),
+            settings_store: None,
+            quota_cycles: None,
+            in_flight: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    /// Khởi tạo bộ điều phối kèm lưu trữ bền vững trên đĩa (`failover-settings.json`, `quota-cycles.json`).
+    pub fn with_hub_home(hub_home: &Path, profiles: ProfileStore, limits: LimitStore) -> Self {
+        let settings_store = ProfileFailoverSettingsStore::new(hub_home);
+        let settings = settings_store.load().unwrap_or_default();
+        let quota_cycles = ProfileQuotaCycleStore::new(hub_home);
+        Self {
+            profiles,
+            limits,
+            settings: Arc::new(RwLock::new(settings)),
+            settings_store: Some(settings_store),
+            quota_cycles: Some(quota_cycles),
             in_flight: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
     pub fn settings(&self) -> FailoverSettings {
-        self.settings
+        self.settings.read().map(|g| g.clone()).unwrap_or_default()
+    }
+
+    pub fn update_settings(&self, next: FailoverSettings) -> Result<FailoverSettings, HubError> {
+        if let Some(ref store) = self.settings_store {
+            store.save(&next)?;
+        }
+        let mut guard = self
+            .settings
+            .write()
+            .map_err(|_| HubError::Internal("RwLock failover settings bị poison".into()))?;
+        *guard = next.clone();
+        Ok(next)
+    }
+
+    pub fn quota_cycles(&self) -> Option<&ProfileQuotaCycleStore> {
+        self.quota_cycles.as_ref()
     }
 
     pub fn acquire_in_flight(
@@ -153,8 +210,10 @@ impl ProfileFailoverCoordinator {
             .map(|s| s.trim().to_ascii_lowercase())
             .filter(|s| !s.is_empty());
 
+        let settings = self.settings();
         if let Some(sticky) = &sticky_clean {
-            if eligible_ids.iter().any(|id| id == sticky) && !self.settings.load_balance {
+            if eligible_ids.iter().any(|id| id == sticky) && !settings.allows_load_balance(provider)
+            {
                 return Ok(InitialProfileResolution {
                     profile_id: Some(sticky.clone()),
                     pinned_by_caller: false,
@@ -164,7 +223,7 @@ impl ProfileFailoverCoordinator {
             }
         }
 
-        let selected = if self.settings.load_balance {
+        let selected = if settings.allows_load_balance(provider) {
             eligible_ids
                 .iter()
                 .min_by_key(|id| self.in_flight_count(provider, id, model_slug))
@@ -200,8 +259,19 @@ impl ProfileFailoverCoordinator {
             ctx.summary,
             ctx.now_ms,
         )?;
+        if let Some(ref cycles) = self.quota_cycles {
+            let _ = cycles.record_hit(
+                ctx.provider,
+                &failed,
+                ctx.model_slug,
+                ctx.reset_at_ms,
+                ctx.summary,
+                ctx.now_ms,
+            );
+        }
 
-        if !self.settings.auto_switch_on_quota {
+        let settings = self.settings();
+        if !settings.auto_switch_on_quota || !settings.allows_auto_switch(ctx.provider) {
             return Ok(FailoverDecision {
                 should_failover: false,
                 failed_profile_id: failed,
@@ -241,7 +311,8 @@ impl ProfileFailoverCoordinator {
             .profiles
             .set_auth_status(provider, &failed, ProfileAuthStatus::SignedOut);
 
-        if !self.settings.auto_switch_on_auth {
+        let settings = self.settings();
+        if !settings.auto_switch_on_auth || !settings.allows_auto_switch(provider) {
             return Ok(FailoverDecision {
                 should_failover: false,
                 failed_profile_id: failed,
@@ -271,19 +342,23 @@ impl ProfileFailoverCoordinator {
         excluded_ids: &HashSet<String>,
         now_ms: u64,
     ) -> Result<Vec<ProfileMeta>, HubError> {
+        let settings = self.settings();
+        let auto_switch_allowed = settings.allows_auto_switch(provider);
         let all = self.profiles.list_profiles(Some(provider))?;
         let mut eligible = Vec::new();
         for profile in all {
             if profile.disabled || excluded_ids.contains(&profile.id) {
                 continue;
             }
-            if self.settings.auto_switch_on_auth
+            if settings.auto_switch_on_auth
+                && auto_switch_allowed
                 && (profile.auth_status == ProfileAuthStatus::SignedOut
                     || self.limits.is_signed_out(provider, &profile.id)?)
             {
                 continue;
             }
-            if self.settings.auto_switch_on_quota
+            if settings.auto_switch_on_quota
+                && auto_switch_allowed
                 && self
                     .limits
                     .is_model_in_cooldown(provider, &profile.id, model_slug, now_ms)?
@@ -394,6 +469,8 @@ mod tests {
                 auto_switch_on_quota: true,
                 auto_switch_on_auth: true,
                 load_balance: true,
+                auto_switch_providers: Vec::new(),
+                load_balance_providers: Vec::new(),
             },
         );
         let _g1 = coord.acquire_in_flight(ProviderId::Gemini, "p1", "auto");

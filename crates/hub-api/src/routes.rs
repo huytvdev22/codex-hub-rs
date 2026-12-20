@@ -11,7 +11,19 @@ use crate::codex_routes::{
     ROUTE_ADMIN_CODEX_CONNECT, ROUTE_ADMIN_CODEX_DISCONNECT, ROUTE_ADMIN_CODEX_STATUS,
     ROUTE_ADMIN_CODEX_SUBAGENTS,
 };
-use crate::media::{self, ROUTE_V1BETA_TTS};
+use crate::media::{self, ROUTE_V1BETA_TTS_GENERATE, ROUTE_V1BETA_TTS_STREAM};
+use crate::monitoring_routes::{
+    self, ClearCachesRequest, DiagnosticDetailDto, DiagnosticsRetentionSettingsDto,
+    FailoverSettingsDto, OrphanStorageItemDto, PerformanceSessionDto,
+    PerformanceSessionsListResponse, PerformanceStatusResponse, ProfileStorageItemDto,
+    ResourceSampleDto, StartPerformanceSessionRequest, StorageCleanupResultDto, StorageReportDto,
+    UsageBucketDto, UsageFooterSettingsDto, UsageResponseDto, ROUTE_ADMIN_DIAG_CLEAR,
+    ROUTE_ADMIN_DIAG_DETAIL, ROUTE_ADMIN_DIAG_SETTINGS, ROUTE_ADMIN_FAILOVER,
+    ROUTE_ADMIN_PERF_SESSIONS, ROUTE_ADMIN_PERF_SESSION_GET, ROUTE_ADMIN_PERF_SESSION_START,
+    ROUTE_ADMIN_PERF_SESSION_STOP, ROUTE_ADMIN_PERF_STATUS, ROUTE_ADMIN_STORAGE,
+    ROUTE_ADMIN_STORAGE_CLEAR_CACHES, ROUTE_ADMIN_STORAGE_REMOVE_ORPHANS, ROUTE_ADMIN_USAGE,
+    ROUTE_ADMIN_USAGE_CLEAR, ROUTE_ADMIN_USAGE_SETTINGS,
+};
 use crate::parity_routes::{
     self, AssistantConfigDto, ExportProfilesRequest, ExportProfilesResponse, ImportProfilesRequest,
     ImportProfilesResponse, TelegramConfigUpdateRequest, TelegramStatusDto, ROUTE_ADMIN_ASSISTANT,
@@ -42,7 +54,9 @@ use axum::response::{Html, IntoResponse, Response};
 use axum::Json;
 use hub_core::{HubError, ProviderId};
 use hub_protocol::CodexPayloadNormalizer;
-use hub_turn_engine::{TurnExecutionRequest, TurnStatusEvent};
+use hub_turn_engine::{
+    ResponseStateRecord, TurnExecutionRequest, TurnOutcome, TurnStatusEvent, V2ConversationRecord,
+};
 use serde_json::{json, Value};
 use std::convert::Infallible;
 use std::time::Duration;
@@ -89,7 +103,8 @@ pub const REGISTERED_API_ROUTES: &[(&str, &str)] = &[
     ("get", ROUTE_V1_LIMITS),
     ("post", ROUTE_V1_IMAGES_GENERATIONS),
     ("post", ROUTE_V1_IMAGES_EDITS),
-    ("post", ROUTE_V1BETA_TTS),
+    ("post", ROUTE_V1BETA_TTS_GENERATE),
+    ("post", ROUTE_V1BETA_TTS_STREAM),
     ("post", ROUTE_ADMIN_DRAIN),
     ("post", ROUTE_ADMIN_RESUME),
     ("post", ROUTE_ADMIN_SHUTDOWN),
@@ -120,6 +135,7 @@ pub const REGISTERED_API_ROUTES: &[(&str, &str)] = &[
     ("post", ROUTE_ADMIN_PROFILES_EXPORT),
     ("post", ROUTE_ADMIN_PROFILES_IMPORT),
     ("get", ROUTE_ASSISTANT_MODELS),
+    ("get", ROUTE_ASSISTANT_RESPONSES),
     ("post", ROUTE_ASSISTANT_RESPONSES),
     ("post", ROUTE_ASSISTANT_RESPONSES_COMPACT),
     ("post", ROUTE_ASSISTANT_IMAGES_GEN),
@@ -134,6 +150,23 @@ pub const REGISTERED_API_ROUTES: &[(&str, &str)] = &[
     ("post", ROUTE_ADMIN_CODEX_CONNECT),
     ("post", ROUTE_ADMIN_CODEX_DISCONNECT),
     ("put", ROUTE_ADMIN_CODEX_SUBAGENTS),
+    ("get", ROUTE_ADMIN_STORAGE),
+    ("post", ROUTE_ADMIN_STORAGE_CLEAR_CACHES),
+    ("post", ROUTE_ADMIN_STORAGE_REMOVE_ORPHANS),
+    ("get", ROUTE_ADMIN_FAILOVER),
+    ("put", ROUTE_ADMIN_FAILOVER),
+    ("get", ROUTE_ADMIN_USAGE),
+    ("put", ROUTE_ADMIN_USAGE_SETTINGS),
+    ("post", ROUTE_ADMIN_USAGE_CLEAR),
+    ("get", ROUTE_ADMIN_PERF_STATUS),
+    ("get", ROUTE_ADMIN_PERF_SESSIONS),
+    ("get", ROUTE_ADMIN_PERF_SESSION_GET),
+    ("post", ROUTE_ADMIN_PERF_SESSION_START),
+    ("post", ROUTE_ADMIN_PERF_SESSION_STOP),
+    ("get", ROUTE_ADMIN_DIAG_SETTINGS),
+    ("put", ROUTE_ADMIN_DIAG_SETTINGS),
+    ("post", ROUTE_ADMIN_DIAG_CLEAR),
+    ("get", ROUTE_ADMIN_DIAG_DETAIL),
 ];
 
 /// Khai báo security scheme `BearerAuth` chuẩn OpenAPI 3.0.3 cho nhóm `/admin/*`.
@@ -157,6 +190,30 @@ impl utoipa::Modify for BearerAuthAddon {
                     .build(),
             ),
         );
+
+        // Tách path wildcard /v1beta/models/{model_and_method} thành 2 path rõ ràng trong OpenAPI 3.0.3.
+        if let Some(item) = openapi.paths.paths.remove(crate::media::ROUTE_V1BETA_TTS) {
+            let mut gen_item = item.clone();
+            if let Some(op) = gen_item.post.as_mut() {
+                op.operation_id = Some("gemini_tts_generate_content".to_string());
+                op.description =
+                    Some("Tổng hợp giọng nói Gemini TTS (trả JSON inlineData).".to_string());
+            }
+            let mut stream_item = item;
+            if let Some(op) = stream_item.post.as_mut() {
+                op.operation_id = Some("gemini_tts_stream_generate_content".to_string());
+                op.description =
+                    Some("Tổng hợp giọng nói Gemini TTS dạng SSE (text/event-stream).".to_string());
+            }
+            openapi
+                .paths
+                .paths
+                .insert(ROUTE_V1BETA_TTS_GENERATE.to_string(), gen_item);
+            openapi
+                .paths
+                .paths
+                .insert(ROUTE_V1BETA_TTS_STREAM.to_string(), stream_item);
+        }
     }
 }
 
@@ -210,6 +267,7 @@ impl utoipa::Modify for BearerAuthAddon {
         parity_routes::admin_export_profiles,
         parity_routes::admin_import_profiles,
         parity_routes::assistant_list_models,
+        parity_routes::assistant_responses_unsupported_get,
         parity_routes::assistant_create_response,
         parity_routes::assistant_compact_response,
         parity_routes::assistant_image_generation,
@@ -224,6 +282,23 @@ impl utoipa::Modify for BearerAuthAddon {
         codex_routes::admin_codex_connect,
         codex_routes::admin_codex_disconnect,
         codex_routes::admin_codex_subagents,
+        monitoring_routes::admin_get_storage,
+        monitoring_routes::admin_clear_storage_caches,
+        monitoring_routes::admin_remove_orphan_storage,
+        monitoring_routes::admin_get_failover,
+        monitoring_routes::admin_update_failover,
+        monitoring_routes::admin_get_usage,
+        monitoring_routes::admin_update_usage_settings,
+        monitoring_routes::admin_clear_usage,
+        monitoring_routes::admin_perf_status,
+        monitoring_routes::admin_perf_list_sessions,
+        monitoring_routes::admin_perf_get_session,
+        monitoring_routes::admin_perf_start_session,
+        monitoring_routes::admin_perf_stop_session,
+        monitoring_routes::admin_get_diag_settings,
+        monitoring_routes::admin_update_diag_settings,
+        monitoring_routes::admin_clear_diagnostics,
+        monitoring_routes::admin_get_diagnostic_detail,
     ),
     components(schemas(
         OpenAiErrorBody,
@@ -271,6 +346,22 @@ impl utoipa::Modify for BearerAuthAddon {
         CodexIntegrationStatusDto,
         ConnectCodexRequest,
         SetSubagentProtocolRequest,
+        ProfileStorageItemDto,
+        OrphanStorageItemDto,
+        StorageReportDto,
+        ClearCachesRequest,
+        StorageCleanupResultDto,
+        FailoverSettingsDto,
+        UsageBucketDto,
+        UsageFooterSettingsDto,
+        UsageResponseDto,
+        ResourceSampleDto,
+        PerformanceSessionDto,
+        PerformanceStatusResponse,
+        PerformanceSessionsListResponse,
+        StartPerformanceSessionRequest,
+        DiagnosticsRetentionSettingsDto,
+        DiagnosticDetailDto,
     ))
 )]
 pub struct ApiDoc;
@@ -320,6 +411,7 @@ pub async fn healthz(State(state): State<ApiAppState>) -> Json<HealthzResponse> 
         status: if draining { "draining" } else { "running" }.to_string(),
         draining,
         active_turns: state.engine.active_turn_ids().len(),
+        http_active_turns: state.http_turns.active(),
         version: env!("CARGO_PKG_VERSION").to_string(),
     })
 }
@@ -704,10 +796,22 @@ async fn execute_responses_flow(
     compaction_mode: bool,
     raw_passthrough: bool,
 ) -> Response {
-    let normalized = match CodexPayloadNormalizer::normalize(&raw) {
+    let _http_guard = state.http_turns.enter();
+    let previous_response_id = raw
+        .get("previous_response_id")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    let mut normalized = match CodexPayloadNormalizer::normalize(&raw) {
         Ok(n) => n,
         Err(err) => return error_response(&err),
     };
+    if normalized.thread_id.is_none() {
+        if let Some(ref prev_id) = previous_response_id {
+            if let Some(prev_rec) = state.engine.responses_state().get(prev_id) {
+                normalized.thread_id = prev_rec.thread_id;
+            }
+        }
+    }
     let reasoning_effort = raw
         .get("reasoning")
         .and_then(|r| r.get("effort"))
@@ -720,6 +824,7 @@ async fn execute_responses_flow(
 
     let is_stream = normalized.stream && !raw_passthrough;
     let model = normalized.model.clone();
+    let thread_id_for_state = normalized.thread_id.clone();
     let custom_tools = collect_custom_tool_names(&normalized.tools);
     let turn_id = format!("turn_{}", Uuid::new_v4());
     let response_id = format!("resp_{}", Uuid::new_v4());
@@ -736,14 +841,24 @@ async fn execute_responses_flow(
 
     if !is_stream {
         return match state.engine.execute_turn(req, None).await {
-            Ok(outcome) => Json(build_response_object(
-                &response_id,
-                created_at,
-                &outcome,
-                &custom_tools,
-                compaction_mode,
-            ))
-            .into_response(),
+            Ok(outcome) => {
+                persist_turn_state(
+                    &state,
+                    &response_id,
+                    previous_response_id.as_deref(),
+                    thread_id_for_state.as_deref(),
+                    &outcome,
+                    raw_passthrough,
+                );
+                Json(build_response_object(
+                    &response_id,
+                    created_at,
+                    &outcome,
+                    &custom_tools,
+                    compaction_mode,
+                ))
+                .into_response()
+            }
             Err(err) => error_response(&err),
         };
     }
@@ -752,6 +867,7 @@ async fn execute_responses_flow(
     let (status_tx, mut status_rx) = mpsc::channel::<TurnStatusEvent>(32);
 
     tokio::spawn(async move {
+        let _stream_http_guard = state.http_turns.enter();
         let mut seq = 0u64;
         let _ = sse_tx
             .send(Ok(make_sse_event(
@@ -786,14 +902,24 @@ async fn execute_responses_flow(
         };
 
         let final_events = match result {
-            Ok(outcome) => emit_outcome_sse_events(
-                &mut seq,
-                &response_id,
-                created_at,
-                &outcome,
-                &custom_tools,
-                compaction_mode,
-            ),
+            Ok(outcome) => {
+                persist_turn_state(
+                    &state,
+                    &response_id,
+                    previous_response_id.as_deref(),
+                    thread_id_for_state.as_deref(),
+                    &outcome,
+                    raw_passthrough,
+                );
+                emit_outcome_sse_events(
+                    &mut seq,
+                    &response_id,
+                    created_at,
+                    &outcome,
+                    &custom_tools,
+                    compaction_mode,
+                )
+            }
             Err(err) => emit_error_sse_events(&mut seq, &response_id, created_at, &model, &err),
         };
 
@@ -807,6 +933,73 @@ async fn execute_responses_flow(
     Sse::new(ReceiverStream::new(sse_rx))
         .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
         .into_response()
+}
+
+fn persist_turn_state(
+    state: &ApiAppState,
+    response_id: &str,
+    previous_response_id: Option<&str>,
+    thread_id: Option<&str>,
+    outcome: &TurnOutcome,
+    is_v2: bool,
+) {
+    let (provider, profile_id, model, conv_id, preview) = match outcome {
+        TurnOutcome::FinalAnswer {
+            provider,
+            profile_id,
+            model,
+            conversation_id,
+            content,
+            ..
+        } => (
+            *provider,
+            profile_id.clone(),
+            model.clone(),
+            conversation_id.clone(),
+            content.chars().take(400).collect::<String>(),
+        ),
+        TurnOutcome::ToolCalls {
+            provider,
+            profile_id,
+            model,
+            conversation_id,
+            calls,
+            ..
+        } => (
+            *provider,
+            profile_id.clone(),
+            model.clone(),
+            conversation_id.clone(),
+            format!("tool_calls:{}", calls.len()),
+        ),
+    };
+    let _ = state.engine.responses_state().record(ResponseStateRecord {
+        response_id: response_id.to_string(),
+        previous_response_id: previous_response_id.map(ToOwned::to_owned),
+        thread_id: thread_id.map(ToOwned::to_owned).or_else(|| conv_id.clone()),
+        provider,
+        profile_id: profile_id.clone(),
+        model: model.clone(),
+        output_preview: preview,
+        created_at_ms: 0,
+    });
+    if is_v2 {
+        if let Some(cid) = conv_id.or_else(|| thread_id.map(ToOwned::to_owned)) {
+            let _ = state
+                .engine
+                .v2_conversations()
+                .upsert(V2ConversationRecord {
+                    conversation_id: cid,
+                    thread_id: thread_id.map(ToOwned::to_owned),
+                    provider,
+                    profile_id,
+                    model,
+                    last_response_id: Some(response_id.to_string()),
+                    turn_count: 1,
+                    updated_at_ms: 0,
+                });
+        }
+    }
 }
 
 fn error_response(err: &HubError) -> Response {

@@ -4,12 +4,14 @@
 pub mod bundle;
 pub mod downloader;
 pub mod failover;
+pub mod failover_stores;
 pub mod host;
 pub mod limits;
 pub mod locator;
 pub mod pool;
 pub mod profile;
 pub mod ram_guard;
+pub mod storage;
 
 pub use bundle::{
     export_profiles_bundle, export_profiles_bundle_to_file, import_profiles_bundle,
@@ -24,6 +26,10 @@ pub use failover::{
     FailoverDecision, FailoverSettings, InFlightGuard, InitialProfileResolution,
     ProfileFailoverCoordinator, QuotaFailureContext,
 };
+pub use failover_stores::{
+    ProfileFailoverSettingsStore, ProfileQuotaCycleStore, QuotaCycleRecord, ThreadProfileBinding,
+    ThreadProfileBindingStore,
+};
 pub use host::{ManagedChromeHost, ManagedChromeHostConfig};
 pub use limits::{
     normalize_model_slug, LimitStatus, LimitStore, ProfileLimitRecord, DEFAULT_QUOTA_COOLDOWN_MS,
@@ -37,3 +43,7 @@ pub use profile::{
     default_login_url, validate_profile_id, ProfileAuthStatus, ProfileMeta, ProfileStore,
 };
 pub use ram_guard::{MemoryProbe, RamGuard, RamGuardSnapshot, SystemMemoryProbe};
+pub use storage::{
+    clear_profile_caches, inspect_storage, remove_orphan_storage, OrphanStorageItem,
+    ProfileStorageItem, StorageCleanupResult, StorageReport,
+};

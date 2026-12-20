@@ -9,14 +9,15 @@
 
 | Nhóm | `✅` Đã có | `🟡` Một phần | `❌` Chưa có | `⏭️` Thay thế | Mẫu số tính % | Độ phủ (%) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **1. Launcher Desktop UI & OS (Tauri v2)** | 10 | 7 | 11 | 2 | 28 | **48.2%** |
-| **2. Backend HTTP API (OpenAPI & Middleware)** | 10 | 2 | 0 | 0 | 12 | **91.7%** |
-| **3. Core Engine, Protocol, Browser Host & Codex Integration** | 8 | 3 | 0 | 0 | 11 | **86.4%** |
+| **1. Launcher Desktop UI & OS (Tauri v2)** | 15 | 3 | 10 | 2 | 28 | **58.9%** |
+| **2. Backend HTTP API (OpenAPI & Middleware)** | 12 | 0 | 0 | 0 | 12 | **100.0%** |
+| **3. Core Engine, Protocol, Browser Host & Codex Integration** | 11 | 0 | 0 | 0 | 11 | **100.0%** |
 | **4. 6 Web Adapters & Capabilities** | 1 | 6 | 0 | 0 | 7 | **57.1%** |
-| **5. CLI (`codex-hub`)** | 12 | 0 | 4 | 0 | 16 | **75.0%** |
-| **TỔNG CỘNG** | **41** | **18** | **15** | **2** | **74** | **67.6%** |
+| **5. CLI (`codex-hub`)** | 13 | 0 | 3 | 0 | 16 | **81.3%** |
+| **TỔNG CỘNG** | **52** | **9** | **13** | **2** | **74** | **76.4%** |
 
-> **Cập nhật sau Đợt 7A (v1.1-alpha):** Độ phủ tăng từ **57.5%** → **67.6%** (+10.1%) nhờ hoàn tất `hub-codex-integration` (`connect`/`disconnect`/`status`/rollback journal/subagents/interrupt hook), bảo mật Bearer Auth cho `/admin/*`, 5 lệnh CLI (`setup`, `route`, `subagents`, `browser check`, `uninstall --yes`), tối ưu RAM nền Chrome & Tauri Tray, và đính chính mục `Strict <webResponse> Parser` (đã có `has_collapsed_diff_newlines` / fixture `apply_patch_collapsed_dollar_lines_196` từ Chặng 1).
+> **Cập nhật sau Đợt 7B (v1.1b):** Độ phủ tăng từ **67.6%** → **76.4%** (+8.8%) nhờ hoàn tất **Storage cleanup (giữ cookie)**, **Persistent Failover + UI Auto-Switch & Load Balance**, **Monitoring đầy đủ** (Usage Chat/Image/TTS, Performance Start/Stop session + CPU/RAM, Diagnostics Raw vs Extracted + retention + clear), **`HttpTurnCounter`**, **`GET /clients/assistant/v1/responses` (426)**, tách 2 path **`/v1beta`** + SSE `:streamGenerateContent` (**65 paths** OpenAPI `3.0.3`), **Protocol Polish** (`trim_head_tail`, `skills.describe`, `silent exit 1` guard, local `thread_title` synthesis), 3 state stores bền vững (`ThreadProviderBindingStore`, `V2ConversationStore`, `ResponsesStateStore`), và CLI `codex-hub performance`.
+> **Cập nhật sau Đợt 7A (v1.1a):** Độ phủ tăng từ **57.5%** → **67.6%** (+10.1%) nhờ hoàn tất `hub-codex-integration`, Bearer Auth `/admin/*`, 5 lệnh CLI, tối ưu RAM nền Chrome & Tauri Tray.
 
 ---
 
@@ -42,15 +43,15 @@
 | Desktop/OS | Banner tải *Chrome for Testing* | ✅ Đã có | `downloader.rs`, `admin_extra.rs`, `SetupPage.tsx` | Tự hiện khi máy chưa có Chrome/Edge/Brave/Chromium. |
 | Desktop/OS | Nút **Install / Disconnect Codex CLI** ngay màn `Setup` | ✅ Đã có | `SetupPage.tsx`, `codex_routes.rs`, `crates/hub-codex-integration` | Hiển thị trạng thái `Connected`/`Disconnected`, đường dẫn `config.toml`, chọn `subagents`, toggle `replace_existing_route`. |
 | Desktop/OS | Setup: Multi-Profile Grid (create/rename/delete/switch/pause-resume/toggle provider/smoke test) | 🟡 Khung / Một phần | `SetupPage.tsx`, `admin_extra.rs`, `profile.rs` | Đã có create/delete/pause-resume/sign-in/fetch; **thiếu** rename profile, switch active profile, toggle provider ngay ở Setup, và smoke test từng provider. |
-| Desktop/OS | Auto-Switch (quota + auth + provider list) & Load Balance (toggle + provider list) | 🟡 Khung / Một phần | `crates/hub-browser-host/src/failover.rs` | Đã có `ProfileFailoverCoordinator` in-memory; **thiếu** lưu `FailoverSettings` ra đĩa & UI bật/tắt/chọn danh sách provider. |
-| Desktop/OS | Storage report / clear caches giữ cookie / remove orphans | ❌ Chưa có | *Dự kiến Chặng 7 (v1.1)* | Bản gốc có `launcher:storage-report`, `storage-clear-caches`, `storage-remove-orphans`. |
+| Desktop/OS | Auto-Switch (quota + auth + provider list) & Load Balance (toggle + provider list) | ✅ Đã có | `crates/hub-browser-host/src/failover_stores.rs`, `monitoring_routes.rs`, `SetupPage.tsx` | Lưu bền vững tại `~/.codex-hub/failover-settings.json`, lọc theo danh sách provider và cấu hình trực tiếp trên màn Setup. |
+| Desktop/OS | Storage report / clear caches giữ cookie / remove orphans | ✅ Đã có | `crates/hub-browser-host/src/storage.rs`, `monitoring_routes.rs`, `SetupPage.tsx` | Quét dung lượng, dọn cache thuần Chromium (giữ nguyên Cookies/Session/meta.json), xóa an toàn thư mục mồ côi. |
 | Desktop/OS | Session refresh reminder 48h | ❌ Chưa có | *Dự kiến Chặng 9 (v1.3)* | Bản gốc có `sessionRefreshReminderAt` chu kỳ 48h. |
 | Desktop/OS | Models: auto-discovered per profile, `<provider>/auto` priority 0, toggle provider, override, refresh/reset | ✅ Đã có | `catalog.rs`, `ModelsPage.tsx`, `routes.rs` | Đã hỗ trợ chọn provider để fetch & toggle, luôn giữ `gemini/auto` ở index 0. |
 | Desktop/OS | Disable Codex auto-compact toggle | ❌ Chưa có | *Dự kiến Chặng 8 (v1.2)* | Chưa có công tắc cấu hình auto-compact trong Codex config. |
 | Desktop/OS | Monitoring: Limits (get/refresh, `reset_at`) | ✅ Đã có | `MonitoringPage.tsx`, `limits.rs`, `routes.rs` | Quét và hiển thị `planName`, `exhausted`, `resetAt`, `summary`. |
-| Desktop/OS | Monitoring: Usage (chat/image/tts, footer settings, clear) | 🟡 Khung / Một phần | `MonitoringPage.tsx` | Tab `Usage` hiện mới hiển thị bảng Limits; **thiếu** thống kê token/request tách theo chat/image/tts, footer settings và nút clear. |
-| Desktop/OS | Monitoring: Performance (start/stop session, timing breakdown, CPU/RAM) | 🟡 Khung / Một phần | `MonitoringPage.tsx`, `telemetry.rs` | Mới đọc bảng `performance.jsonl` và trung bình timing; **thiếu** Start/Stop session theo tên và đo CPU/RAM. |
-| Desktop/OS | Monitoring: Diagnostics (`rp_...`, filter category, raw vs extracted, open trace, retention, clear) | 🟡 Khung / Một phần | `MonitoringPage.tsx`, `admin_extra.rs` | Mới liệt kê preview & lọc theo status; **thiếu** panel xem raw vs extracted đầy đủ, mở file trace, cấu hình retention và nút clear. |
+| Desktop/OS | Monitoring: Usage (chat/image/tts, footer settings, clear) | ✅ Đã có | `telemetry.rs`, `monitoring_routes.rs`, `MonitoringPage.tsx` | Thống kê tách Chat/Image/TTS + `by_provider`, footer settings và nút xóa thống kê. |
+| Desktop/OS | Monitoring: Performance (start/stop session, timing breakdown, CPU/RAM) | ✅ Đã có | `telemetry.rs`, `monitoring_routes.rs`, `MonitoringPage.tsx` | Start/Stop session có tên, lấy mẫu CPU/RAM qua `sysinfo`, tự ghi trace vào session đang chạy. |
+| Desktop/OS | Monitoring: Diagnostics (`rp_...`, filter category, raw vs extracted, open trace, retention, clear) | ✅ Đã có | `telemetry.rs`, `monitoring_routes.rs`, `MonitoringPage.tsx` | Lọc theo status & category, panel xem Raw vs Extracted kèm đường dẫn trace, cấu hình retention và clear. |
 | Desktop/OS | MCP Servers (CRUD, toggle, policy, test/inspect, import external, TOML codec) | ❌ Chưa có | *Dự kiến Chặng 8 (v1.2)* | Bản gốc có 8 IPC handlers `launcher:mcp-*` và TOML codec riêng. |
 | Desktop/OS | Personalization & Memory hint | ❌ Chưa có | *Dự kiến Chặng 8 (v1.2)* | Bản gốc có `launcher:personalization-get/save`. |
 | Desktop/OS | Skills (scan, toggle, bundled skill sync, pick/open dir) | ❌ Chưa có | *Dự kiến Chặng 8 (v1.2)* | Bản gốc có `launcher:skills-*` và `src/skills/bundled-skill-sync.ts`. |
@@ -68,14 +69,14 @@
 | HTTP API | `GET /v1/models`, `GET /v1/limits` | ✅ Đã có | `crates/hub-api/src/routes.rs` | Trả `<provider>/auto` priority 0 và hạn mức công khai. |
 | HTTP API | `GET/POST /v1/responses`, `POST /v1/responses/compact`, `POST /v2/responses` | ✅ Đã có | `crates/hub-api/src/routes.rs`, `sse.rs` | Hỗ trợ `426` trên `GET`, SSE streaming/heartbeat và non-stream. |
 | HTTP API | `POST /v1/images/generations`, `POST /v1/images/edits` | ✅ Đã có | `crates/hub-api/src/media.rs` | Hỗ trợ cả JSON base64 lẫn `multipart/form-data`. |
-| HTTP API | `POST /v1beta/models/{model}:generateContent` & `:streamGenerateContent` | 🟡 Khung / Một phần | `crates/hub-api/src/media.rs` | Đã xử lý cả 2 method trên wildcard `/{model_and_method}`, nhưng OpenAPI spec chưa tách 2 path riêng và `:streamGenerateContent` chưa stream chunk thật. |
+| HTTP API | `POST /v1beta/models/{model}:generateContent` & `:streamGenerateContent` | ✅ Đã có | `crates/hub-api/src/media.rs`, `routes.rs` | Đã tách rõ 2 path trong OpenAPI `3.0.3`; `:streamGenerateContent` trả SSE `text/event-stream`. |
 | HTTP API | Assistant Client API (`GET /models`, `POST /responses`, `/compact`, `/images/*`) | ✅ Đã có | `crates/hub-api/src/parity_routes.rs` | Đã đăng ký đủ 5 routes dưới `/clients/assistant/v1/*`, cô lập namespace `assistant:`. |
-| HTTP API | `GET /clients/assistant/v1/responses` (426 Upgrade Required) | 🟡 Khung / Một phần | `crates/hub-api/src/parity_routes.rs` | Hiện chỉ đăng ký `POST`, chưa có `GET` trả `426` đồng nhất với `/v1/responses`. |
+| HTTP API | `GET /clients/assistant/v1/responses` (426 Upgrade Required) | ✅ Đã có | `crates/hub-api/src/parity_routes.rs`, `lib.rs` | Trả `426 Upgrade Required` đồng nhất với `GET /v1/responses`. |
 | HTTP API | Admin lifecycle (`drain`, `resume`, `shutdown`, `cancel-turn`, `interrupt-turn`, `cancel-turns`) | ✅ Đã có | `crates/hub-api/src/routes.rs` | Đầy đủ 6 endpoint điều khiển turn & shutdown êm ái. |
 | HTTP API | Admin models (`GET`, `override`, `provider-toggle`, `reset`, `refresh`) | ✅ Đã có | `crates/hub-api/src/routes.rs` | Đầy đủ 5 endpoint quản trị catalog. |
 | HTTP API | Admin limits (`GET`, `refresh`) | ✅ Đã có | `crates/hub-api/src/routes.rs` | Đầy đủ 2 endpoint hạn mức. |
 | HTTP API | `utoipa` OpenAPI `3.0.3` validation test khớp 100% Axum router | ✅ Đã có | `crates/hub-api/src/lib.rs` | Test `openapi_3_0_3_matches_every_registered_axum_route` pass 100%. |
-| HTTP API | Bearer Auth cho `/admin/*` & `HttpTurnCounter` riêng | ✅ Đã có | `crates/hub-api/src/lib.rs`, `routes.rs`, `crates/hub-core/src/config.rs` | Middleware `require_admin_bearer` dùng `constant_time_eq` với `~/.codex-hub/control-token` (`0600`), khai báo `BearerAuth` trong OpenAPI `3.0.3`, Tauri Desktop tự truyền qua IPC. *(Chưa tách `HttpTurnCounter` riêng ngoài `active_turns`.)* |
+| HTTP API | Bearer Auth cho `/admin/*` & `HttpTurnCounter` riêng | ✅ Đã có | `crates/hub-api/src/lib.rs`, `routes.rs`, `crates/hub-core/src/config.rs` | Middleware `require_admin_bearer` dùng `constant_time_eq` với `~/.codex-hub/control-token` (`0600`), khai báo `BearerAuth` trong OpenAPI `3.0.3`, Tauri Desktop tự truyền qua IPC; `HttpTurnCounter` RAII xuất `httpActiveTurns` qua `/healthz`. |
 
 ---
 
@@ -84,11 +85,11 @@
 | Nhóm | Tính năng | Trạng thái | File hiện có / Chặng dự kiến | Ghi chú thiết kế |
 | :--- | :--- | :---: | :--- | :--- |
 | Core | Normalizer (trailing tool results sau `<command_sessions>`, `call_summary`, `permissionContext` 2 lớp) | ✅ Đã có | `crates/hub-protocol/src/normalizer.rs`, `sanitizer.rs` | Có Golden Parity test (`tests/golden_parity.rs`). |
-| Core | Prompt Compiler (User-first Turn 1, mình-bạn, `tools.describe`, Adaptive Re-Anchor, `conversation-history.txt`) | 🟡 Khung / Một phần | `crates/hub-protocol/src/prompt.rs`, `templates.rs` | Đã có các thành phần cốt lõi; **thiếu** `skills.describe`, `trim_head_tail` theo ngân sách từng mục, **local `thread_title` synthesis**, và **silent `exit 1` no-match guard**. |
+| Core | Prompt Compiler (User-first Turn 1, mình-bạn, `tools.describe`, `skills.describe`, Adaptive Re-Anchor, `conversation-history.txt`, `trim_head_tail`, `thread_title`, `exit 1` guard) | ✅ Đã có | `crates/hub-protocol/src/{prompt,templates,thread_title}.rs` | Đầy đủ `skills.describe`, `trim_head_tail`, `is_silent_search_no_match`, và `synthesize_local_thread_title` (`0ms` không mở Chrome). |
 | Core | Strict `<webResponse>` Parser (18 error codes, nested fence, `webResponse`/`xml`, trailing noise, inline backtick, glued preamble, fenced `<tool_call>` example guard, `apply_patch` `$...$` merge, `CannedRefusal`, `StructuredJsonOutput`) | ✅ Đã có | `crates/hub-protocol/src/parser.rs`, `canned_refusal.rs`, `fixtures/protocol-golden.json` | Đính chính kiểm toán: đã có `has_collapsed_diff_newlines` và golden fixture `apply_patch_collapsed_dollar_lines_196` từ Chặng 1. |
 | Core | `tiktoken-rs` tokenizer & `htmd` HTML-to-Markdown | ✅ Đã có | `crates/hub-protocol/src/tokenizer.rs`, `markdown.rs` | Chạy pure Rust, không nghẽn event loop. |
-| Core | Turn Engine (retained tab, scoped release, SSE heartbeat, `TurnTrace`, `ResponseParseStore`, `PerformanceStore`) | 🟡 Khung / Một phần | `crates/hub-turn-engine/src/engine.rs`, `conversation.rs`, `telemetry.rs` | Đã có retained tab, heartbeat, `TurnTrace`, `performance.jsonl`, `response-parse.jsonl`; **thiếu** `ThreadProviderBindingStore` lưu đĩa, `V2ConversationStore` riêng, và `ResponsesState` cho `previous_response_id`. |
-| Core | Limits & Failover (`LimitStore`, `ProfileFailoverCoordinator` cho chat + image/TTS) | 🟡 Khung / Một phần | `crates/hub-browser-host/src/limits.rs`, `failover.rs` | Đã có failover cho chat, image & TTS và cooldown theo model trong `LimitStore`; **thiếu** persistent `ProfileQuotaCycleStore`, `ThreadProfileBindingStore`, và `ProfileFailoverSettingsStore` trên đĩa. |
+| Core | Turn Engine (retained tab, scoped release, SSE heartbeat, `TurnTrace`, `ResponseParseStore`, `PerformanceStore`, persistent state stores) | ✅ Đã có | `crates/hub-turn-engine/src/{engine,conversation,state_stores,telemetry}.rs` | Đủ `ThreadProviderBindingStore`, `V2ConversationStore`, `ResponsesStateStore` (`0600`, LRU 500) và usage/performance sessions/diagnostics nâng cao. |
+| Core | Limits & Failover (`LimitStore`, `ProfileFailoverCoordinator`, persistent stores) | ✅ Đã có | `crates/hub-browser-host/src/{limits,failover,failover_stores}.rs` | Đủ `ProfileFailoverSettingsStore`, `ProfileQuotaCycleStore`, `ThreadProfileBindingStore` bền vững trên đĩa + lọc provider. |
 | Core | `ManagedChromeHost`, `BrowserLocator`, *Chrome for Testing* downloader | ✅ Đã có | `host.rs`, `locator.rs`, `downloader.rs` | Tự dò Chrome/Edge/Brave/Chromium + fallback CfT đa nền tảng + chống Zip-Slip. |
 | Core | `FreshSurfacePool` + `RamGuard` (`LowResourceConfig`) | ✅ Đã có | `pool.rs`, `ram_guard.rs` | Trần 3 tab / 2 tab idle, TTL, evict theo RAM trống. *(Lưu ý: `FreshPrewarmPolicy` backoff chủ động chưa tách thành scheduler riêng.)* |
 | Core | Rust CDP (`HumanInteractionDriver`, `VerifiedCdpClick` document-level, `GenerationNetworkTracker`, clipboard salvage, in-memory file upload, download intercept) | ✅ Đã có | `crates/hub-cdp/src/*.rs` | Kiểm chứng thực tế qua `codex-hub cdp-smoke` (`1.59s`, 0 orphan PID). |
@@ -126,7 +127,7 @@
 | CLI | `route <status\|connect\|disconnect>` | ✅ Đã có | `crates/hub-cli/src/main.rs` | Gắn/gỡ `openai_base_url` trong `~/.codex/config.toml` kèm rollback journal. |
 | CLI | `subagents <status\|compatibility-v1\|native>` | ✅ Đã có | `crates/hub-cli/src/main.rs` | Chuyển đổi giao thức subagent trong Codex config. |
 | CLI | `browser check` | ✅ Đã có | `crates/hub-cli/src/main.rs` | Kiểm tra nhanh các trình duyệt Chromium khả dụng (`--json`). |
-| CLI | `performance <start\|stop\|status\|list\|get> [--json]` | ❌ Chưa có | *Dự kiến Chặng 7B (v1.1)* | Quản lý session benchmark từ terminal. |
+| CLI | `performance <start\|stop\|status\|list\|get> [--json]` | ✅ Đã có | `crates/hub-cli/src/main.rs` | Quản lý session benchmark kèm mẫu CPU/RAM từ terminal (`TelemetryStore`). |
 | CLI | `service <status\|install\|start\|restart\|stop\|cancel-turns>` | ❌ Chưa có | *Dự kiến Chặng 9 (v1.3)* | Cài `launchd` / Task Scheduler / `systemd --user` chạy nền OS. |
 | CLI | `assistant <serve\|setup\|doctor\|status>` | ❌ Chưa có | *Dự kiến Chặng 8 (v1.2)* | Quản lý/chẩn đoán Assistant & Telegram từ CLI. |
 | CLI | `mcp <schedule\|assistant-telegram\|telegram>` | ❌ Chưa có | *Dự kiến Chặng 8 (v1.2)* | Các MCP stdio server đi kèm cho Codex CLI. |

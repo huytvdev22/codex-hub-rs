@@ -3,6 +3,7 @@
 pub mod admin_extra;
 pub mod codex_routes;
 pub mod media;
+pub mod monitoring_routes;
 pub mod parity_routes;
 pub mod routes;
 pub mod schema;
@@ -21,6 +22,7 @@ use hub_telegram::TelegramBridge;
 use hub_turn_engine::WebTurnEngine;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
@@ -36,7 +38,14 @@ pub use codex_routes::{
     ROUTE_ADMIN_CODEX_CONNECT, ROUTE_ADMIN_CODEX_DISCONNECT, ROUTE_ADMIN_CODEX_STATUS,
     ROUTE_ADMIN_CODEX_SUBAGENTS,
 };
-pub use media::ROUTE_V1BETA_TTS;
+pub use media::{ROUTE_V1BETA_TTS, ROUTE_V1BETA_TTS_GENERATE, ROUTE_V1BETA_TTS_STREAM};
+pub use monitoring_routes::{
+    ROUTE_ADMIN_DIAG_CLEAR, ROUTE_ADMIN_DIAG_DETAIL, ROUTE_ADMIN_DIAG_SETTINGS,
+    ROUTE_ADMIN_FAILOVER, ROUTE_ADMIN_PERF_SESSIONS, ROUTE_ADMIN_PERF_SESSION_GET,
+    ROUTE_ADMIN_PERF_SESSION_START, ROUTE_ADMIN_PERF_SESSION_STOP, ROUTE_ADMIN_PERF_STATUS,
+    ROUTE_ADMIN_STORAGE, ROUTE_ADMIN_STORAGE_CLEAR_CACHES, ROUTE_ADMIN_STORAGE_REMOVE_ORPHANS,
+    ROUTE_ADMIN_USAGE, ROUTE_ADMIN_USAGE_CLEAR, ROUTE_ADMIN_USAGE_SETTINGS,
+};
 pub use parity_routes::{
     ROUTE_ADMIN_ASSISTANT, ROUTE_ADMIN_PROFILES_EXPORT, ROUTE_ADMIN_PROFILES_IMPORT,
     ROUTE_ADMIN_TELEGRAM, ROUTE_ADMIN_TELEGRAM_START, ROUTE_ADMIN_TELEGRAM_STOP,
@@ -75,6 +84,33 @@ impl Default for ApiServerConfig {
     }
 }
 
+/// Bộ đếm độc lập các HTTP request thực thi turn đang bay (RAII `HttpTurnGuard`).
+#[derive(Debug, Default)]
+pub struct HttpTurnCounter(AtomicUsize);
+
+impl HttpTurnCounter {
+    pub fn enter(self: &Arc<Self>) -> HttpTurnGuard {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        HttpTurnGuard {
+            counter: Arc::clone(self),
+        }
+    }
+
+    pub fn active(&self) -> usize {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
+pub struct HttpTurnGuard {
+    counter: Arc<HttpTurnCounter>,
+}
+
+impl Drop for HttpTurnGuard {
+    fn drop(&mut self) {
+        self.counter.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 /// Trạng thái chia sẻ cho toàn bộ Axum handlers.
 #[derive(Clone)]
 pub struct ApiAppState {
@@ -86,6 +122,8 @@ pub struct ApiAppState {
     pub shutdown_tx: Option<watch::Sender<bool>>,
     /// Control token bảo vệ toàn bộ `/admin/*` qua `Authorization: Bearer <token>`.
     pub control_token: String,
+    /// Bộ đếm số HTTP turn đang xử lý song song (báo qua `/healthz`).
+    pub http_turns: Arc<HttpTurnCounter>,
 }
 
 async fn require_admin_bearer(
@@ -155,7 +193,8 @@ pub fn build_router(state: ApiAppState) -> Router {
         )
         .route(
             ROUTE_ASSISTANT_RESPONSES,
-            post(parity_routes::assistant_create_response),
+            get(parity_routes::assistant_responses_unsupported_get)
+                .post(parity_routes::assistant_create_response),
         )
         .route(
             ROUTE_ASSISTANT_RESPONSES_COMPACT,
@@ -283,6 +322,65 @@ pub fn build_router(state: ApiAppState) -> Router {
         .route(
             ROUTE_ADMIN_CODEX_SUBAGENTS,
             put(codex_routes::admin_codex_subagents),
+        )
+        .route(
+            ROUTE_ADMIN_STORAGE,
+            get(monitoring_routes::admin_get_storage),
+        )
+        .route(
+            ROUTE_ADMIN_STORAGE_CLEAR_CACHES,
+            post(monitoring_routes::admin_clear_storage_caches),
+        )
+        .route(
+            ROUTE_ADMIN_STORAGE_REMOVE_ORPHANS,
+            post(monitoring_routes::admin_remove_orphan_storage),
+        )
+        .route(
+            ROUTE_ADMIN_FAILOVER,
+            get(monitoring_routes::admin_get_failover)
+                .put(monitoring_routes::admin_update_failover),
+        )
+        .route(ROUTE_ADMIN_USAGE, get(monitoring_routes::admin_get_usage))
+        .route(
+            ROUTE_ADMIN_USAGE_SETTINGS,
+            put(monitoring_routes::admin_update_usage_settings),
+        )
+        .route(
+            ROUTE_ADMIN_USAGE_CLEAR,
+            post(monitoring_routes::admin_clear_usage),
+        )
+        .route(
+            ROUTE_ADMIN_PERF_STATUS,
+            get(monitoring_routes::admin_perf_status),
+        )
+        .route(
+            ROUTE_ADMIN_PERF_SESSIONS,
+            get(monitoring_routes::admin_perf_list_sessions),
+        )
+        .route(
+            ROUTE_ADMIN_PERF_SESSION_GET,
+            get(monitoring_routes::admin_perf_get_session),
+        )
+        .route(
+            ROUTE_ADMIN_PERF_SESSION_START,
+            post(monitoring_routes::admin_perf_start_session),
+        )
+        .route(
+            ROUTE_ADMIN_PERF_SESSION_STOP,
+            post(monitoring_routes::admin_perf_stop_session),
+        )
+        .route(
+            ROUTE_ADMIN_DIAG_SETTINGS,
+            get(monitoring_routes::admin_get_diag_settings)
+                .put(monitoring_routes::admin_update_diag_settings),
+        )
+        .route(
+            ROUTE_ADMIN_DIAG_CLEAR,
+            post(monitoring_routes::admin_clear_diagnostics),
+        )
+        .route(
+            ROUTE_ADMIN_DIAG_DETAIL,
+            get(monitoring_routes::admin_get_diagnostic_detail),
         )
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
@@ -464,6 +562,7 @@ mod tests {
             chrome_host: None,
             shutdown_tx: Some(tx),
             control_token: "test-control-token-123456".to_string(),
+            http_turns: Arc::new(HttpTurnCounter::default()),
         })
     }
 
@@ -908,6 +1007,164 @@ mod tests {
             .decode(inline)
             .unwrap();
         assert_eq!(String::from_utf8(wav).unwrap(), "wav:Xin chao TTS");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn serves_phase_7b_monitoring_storage_failover_and_sse_tts() {
+        let tmp = std::env::temp_dir().join(format!("codex-hub-api-7b-{}", Uuid::new_v4()));
+        let app = setup_router(&tmp);
+        let auth = "Bearer test-control-token-123456";
+
+        // GET /clients/assistant/v1/responses -> 426 Upgrade Required
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(ROUTE_ASSISTANT_RESPONSES)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::UPGRADE_REQUIRED);
+
+        // POST /v1beta/models/...:streamGenerateContent -> SSE text/event-stream
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1beta/models/gemini-2.5-pro-preview-tts:streamGenerateContent")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "contents": [{ "parts": [{ "text": "Stream TTS" }] }]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let ct = r
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(ct.contains("text/event-stream"));
+        let sse_body = read_body_string(r).await;
+        assert!(sse_body.contains("data:"));
+        assert!(sse_body.contains("inlineData"));
+
+        // Thiếu Bearer token trên /admin/storage -> 401
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(ROUTE_ADMIN_STORAGE)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+
+        // Có Bearer token -> storage, failover, usage, perf sessions, diagnostics settings OK
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(ROUTE_ADMIN_STORAGE)
+                    .header("authorization", auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri(ROUTE_ADMIN_FAILOVER)
+                    .header("authorization", auth)
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "autoSwitchOnQuota": true,
+                            "autoSwitchOnAuth": false,
+                            "loadBalance": true,
+                            "autoSwitchProviders": ["gemini"],
+                            "loadBalanceProviders": ["gemini"]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(ROUTE_ADMIN_PERF_SESSION_START)
+                    .header("authorization", auth)
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({ "name": "api-bench" }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(ROUTE_ADMIN_PERF_SESSION_STOP)
+                    .header("authorization", auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(ROUTE_ADMIN_USAGE)
+                    .header("authorization", auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let usage: Value = serde_json::from_str(&read_body_string(r).await).unwrap();
+        assert_eq!(usage["tts"]["requests"], 1);
+
+        let r = app
+            .oneshot(
+                Request::builder()
+                    .uri(ROUTE_ADMIN_DIAG_SETTINGS)
+                    .header("authorization", auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
 
         let _ = fs::remove_dir_all(&tmp);
     }

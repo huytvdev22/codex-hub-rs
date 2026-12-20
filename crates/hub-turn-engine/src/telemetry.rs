@@ -1,13 +1,22 @@
-//! Lưu trữ telemetry cục bộ (`performance.jsonl`, `response-parse.jsonl`, `turn-traces/`).
+//! Lưu trữ telemetry cục bộ: `performance.jsonl`, `performance-sessions.json`,
+//! `response-parse.jsonl`, `diagnostics-settings.json`, `usage-stats.json`,
+//! `usage-settings.json` và `turn-traces/`.
 
 use hub_core::{
     atomic_write_private_file, ensure_private_dir, HubError, ProviderId, WebProtocolErrorCode,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
+use sysinfo::{Pid, ProcessesToUpdate, System};
+use uuid::Uuid;
+
+const MAX_RAW_RESPONSE_STORED_CHARS: usize = 32_768;
+const MAX_PERFORMANCE_SESSIONS: usize = 50;
+const MAX_SESSION_TRACES: usize = 200;
 
 /// Phân rã thời gian từng pha của một turn để ghi vào `performance.jsonl`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -45,9 +54,115 @@ pub struct ResponseParseLogRecord {
     pub error_code: Option<WebProtocolErrorCode>,
     pub raw_response_preview: String,
     pub raw_response_chars: usize,
+    #[serde(default)]
+    pub category: Option<String>,
+    #[serde(default)]
+    pub trace_id: Option<String>,
+    #[serde(default)]
+    pub raw_response: Option<String>,
+    #[serde(default)]
+    pub extracted_preview: Option<String>,
 }
 
-/// Kho ghi telemetry dưới `<hub_home>/logs/`.
+/// Chi tiết bản ghi chẩn đoán kèm đường dẫn tệp trace (nếu có).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiagnosticDetailRecord {
+    pub entry: ResponseParseLogRecord,
+    pub trace_file_path: Option<String>,
+}
+
+/// Cấu hình lưu trữ & dọn tự động Diagnostics.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiagnosticsRetentionSettings {
+    pub max_entries: usize,
+    pub retention_days: u32,
+}
+
+impl Default for DiagnosticsRetentionSettings {
+    fn default() -> Self {
+        Self {
+            max_entries: 500,
+            retention_days: 14,
+        }
+    }
+}
+
+/// Bộ đếm thống kê usage cho từng loại tác vụ (Chat / Image / TTS).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageBucketStats {
+    pub requests: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub total_tokens: u64,
+    pub items_or_chars: u64,
+}
+
+/// Ảnh chụp toàn bộ usage đã tích lũy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageStatsSnapshot {
+    pub chat: UsageBucketStats,
+    pub image: UsageBucketStats,
+    pub tts: UsageBucketStats,
+    #[serde(default)]
+    pub by_provider: BTreeMap<String, UsageBucketStats>,
+    pub updated_at_ms: u64,
+}
+
+/// Cài đặt hiển thị footer usage trong Desktop UI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageFooterSettings {
+    pub show_usage_footer: bool,
+    pub show_provider: bool,
+    pub show_tokens: bool,
+}
+
+impl Default for UsageFooterSettings {
+    fn default() -> Self {
+        Self {
+            show_usage_footer: true,
+            show_provider: true,
+            show_tokens: true,
+        }
+    }
+}
+
+/// Mẫu tài nguyên CPU/RAM lấy qua `sysinfo` khi start/stop session benchmark.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResourceSample {
+    pub timestamp_ms: u64,
+    pub process_rss_mb: f64,
+    pub system_used_ram_mb: u64,
+    pub system_total_ram_mb: u64,
+    pub cpu_percent: f32,
+}
+
+/// Phiên benchmark hiệu năng (bắt đầu / dừng thủ công từ UI hoặc CLI).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PerformanceSessionRecord {
+    pub id: String,
+    pub name: String,
+    pub active: bool,
+    pub started_at_ms: u64,
+    pub stopped_at_ms: Option<u64>,
+    pub start_sample: ResourceSample,
+    pub end_sample: Option<ResourceSample>,
+    pub turn_count: usize,
+    pub avg_acquire_ms: u64,
+    pub avg_cdp_connect_ms: u64,
+    pub avg_model_select_ms: u64,
+    pub avg_time_to_submit_ms: u64,
+    pub avg_total_turn_ms: u64,
+    pub traces: Vec<TurnTraceRecord>,
+}
+
+/// Kho ghi telemetry dưới `<hub_home>/logs/` và `<hub_home>/`.
 #[derive(Debug, Clone)]
 pub struct TelemetryStore {
     hub_home: PathBuf,
@@ -60,6 +175,10 @@ impl TelemetryStore {
         }
     }
 
+    pub fn hub_home(&self) -> &Path {
+        &self.hub_home
+    }
+
     pub fn logs_dir(&self) -> PathBuf {
         self.hub_home.join("logs")
     }
@@ -68,8 +187,24 @@ impl TelemetryStore {
         self.logs_dir().join("performance.jsonl")
     }
 
+    pub fn performance_sessions_path(&self) -> PathBuf {
+        self.logs_dir().join("performance-sessions.json")
+    }
+
     pub fn response_parse_log_path(&self) -> PathBuf {
         self.logs_dir().join("response-parse.jsonl")
+    }
+
+    pub fn diagnostics_settings_path(&self) -> PathBuf {
+        self.logs_dir().join("diagnostics-settings.json")
+    }
+
+    pub fn usage_stats_path(&self) -> PathBuf {
+        self.logs_dir().join("usage-stats.json")
+    }
+
+    pub fn usage_settings_path(&self) -> PathBuf {
+        self.logs_dir().join("usage-settings.json")
     }
 
     pub fn turn_traces_dir(&self) -> PathBuf {
@@ -79,31 +214,474 @@ impl TelemetryStore {
     pub fn append_performance(&self, record: &TurnTraceRecord) -> Result<(), HubError> {
         let line = serde_json::to_string(record)
             .map_err(|e| HubError::Internal(format!("Serialize performance log lỗi: {e}")))?;
-        append_private_jsonl(&self.performance_log_path(), &line)
+        append_private_jsonl(&self.performance_log_path(), &line)?;
+        let _ = self.record_trace_into_active_session(record);
+        Ok(())
     }
 
     pub fn append_response_parse(&self, record: &ResponseParseLogRecord) -> Result<(), HubError> {
-        let line = serde_json::to_string(record)
+        let mut stored = record.clone();
+        if let Some(raw) = stored.raw_response.take() {
+            stored.raw_response = Some(preview_text(&raw, MAX_RAW_RESPONSE_STORED_CHARS));
+        }
+        let line = serde_json::to_string(&stored)
             .map_err(|e| HubError::Internal(format!("Serialize response-parse log lỗi: {e}")))?;
-        append_private_jsonl(&self.response_parse_log_path(), &line)
+        append_private_jsonl(&self.response_parse_log_path(), &line)?;
+        let _ = self.prune_diagnostics();
+        Ok(())
     }
 
     pub fn write_turn_trace(&self, record: &TurnTraceRecord) -> Result<PathBuf, HubError> {
-        let safe_id: String = record
-            .trace_id
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
-            .collect();
-        let file_name = if safe_id.is_empty() {
-            format!("trace-{}.json", unix_now_ms())
-        } else {
-            format!("{safe_id}.json")
-        };
+        let file_name = sanitize_trace_filename(&record.trace_id);
         let path = self.turn_traces_dir().join(file_name);
         let bytes = serde_json::to_vec_pretty(record)
             .map_err(|e| HubError::Internal(format!("Serialize turn trace lỗi: {e}")))?;
         atomic_write_private_file(&path, &bytes)?;
         Ok(path)
+    }
+
+    // ------------------------------------------------------------------
+    // Usage Stats & Footer Settings
+    // ------------------------------------------------------------------
+
+    pub fn get_usage_stats(&self) -> Result<UsageStatsSnapshot, HubError> {
+        let path = self.usage_stats_path();
+        if !path.is_file() {
+            return Ok(UsageStatsSnapshot::default());
+        }
+        let raw = fs::read_to_string(&path)?;
+        serde_json::from_str(&raw)
+            .map_err(|e| HubError::Internal(format!("Đọc usage-stats.json lỗi: {e}")))
+    }
+
+    pub fn record_chat_usage(
+        &self,
+        provider: ProviderId,
+        input_tokens: usize,
+        output_tokens: usize,
+    ) -> Result<(), HubError> {
+        let mut snap = self.get_usage_stats().unwrap_or_default();
+        let in_tok = input_tokens as u64;
+        let out_tok = output_tokens as u64;
+        let tot = in_tok.saturating_add(out_tok);
+        snap.chat.requests = snap.chat.requests.saturating_add(1);
+        snap.chat.input_tokens = snap.chat.input_tokens.saturating_add(in_tok);
+        snap.chat.output_tokens = snap.chat.output_tokens.saturating_add(out_tok);
+        snap.chat.total_tokens = snap.chat.total_tokens.saturating_add(tot);
+
+        let prov = snap
+            .by_provider
+            .entry(provider.as_slug().to_string())
+            .or_default();
+        prov.requests = prov.requests.saturating_add(1);
+        prov.input_tokens = prov.input_tokens.saturating_add(in_tok);
+        prov.output_tokens = prov.output_tokens.saturating_add(out_tok);
+        prov.total_tokens = prov.total_tokens.saturating_add(tot);
+        snap.updated_at_ms = unix_now_ms();
+        self.save_usage_stats(&snap)
+    }
+
+    pub fn record_image_usage(
+        &self,
+        provider: ProviderId,
+        image_count: u64,
+    ) -> Result<(), HubError> {
+        let mut snap = self.get_usage_stats().unwrap_or_default();
+        snap.image.requests = snap.image.requests.saturating_add(1);
+        snap.image.items_or_chars = snap.image.items_or_chars.saturating_add(image_count.max(1));
+        let prov = snap
+            .by_provider
+            .entry(provider.as_slug().to_string())
+            .or_default();
+        prov.requests = prov.requests.saturating_add(1);
+        prov.items_or_chars = prov.items_or_chars.saturating_add(image_count.max(1));
+        snap.updated_at_ms = unix_now_ms();
+        self.save_usage_stats(&snap)
+    }
+
+    pub fn record_tts_usage(&self, provider: ProviderId, chars: u64) -> Result<(), HubError> {
+        let mut snap = self.get_usage_stats().unwrap_or_default();
+        snap.tts.requests = snap.tts.requests.saturating_add(1);
+        snap.tts.items_or_chars = snap.tts.items_or_chars.saturating_add(chars);
+        let prov = snap
+            .by_provider
+            .entry(provider.as_slug().to_string())
+            .or_default();
+        prov.requests = prov.requests.saturating_add(1);
+        prov.items_or_chars = prov.items_or_chars.saturating_add(chars);
+        snap.updated_at_ms = unix_now_ms();
+        self.save_usage_stats(&snap)
+    }
+
+    pub fn clear_usage_stats(&self) -> Result<(), HubError> {
+        self.save_usage_stats(&UsageStatsSnapshot {
+            updated_at_ms: unix_now_ms(),
+            ..UsageStatsSnapshot::default()
+        })
+    }
+
+    fn save_usage_stats(&self, snap: &UsageStatsSnapshot) -> Result<(), HubError> {
+        let bytes = serde_json::to_vec_pretty(snap)
+            .map_err(|e| HubError::Internal(format!("Serialize usage-stats lỗi: {e}")))?;
+        atomic_write_private_file(&self.usage_stats_path(), &bytes)
+    }
+
+    pub fn get_usage_settings(&self) -> Result<UsageFooterSettings, HubError> {
+        let path = self.usage_settings_path();
+        if !path.is_file() {
+            return Ok(UsageFooterSettings::default());
+        }
+        let raw = fs::read_to_string(&path)?;
+        serde_json::from_str(&raw)
+            .map_err(|e| HubError::Internal(format!("Đọc usage-settings.json lỗi: {e}")))
+    }
+
+    pub fn save_usage_settings(&self, settings: &UsageFooterSettings) -> Result<(), HubError> {
+        let bytes = serde_json::to_vec_pretty(settings)
+            .map_err(|e| HubError::Internal(format!("Serialize usage-settings lỗi: {e}")))?;
+        atomic_write_private_file(&self.usage_settings_path(), &bytes)
+    }
+
+    // ------------------------------------------------------------------
+    // Performance Sessions (Benchmark + CPU/RAM sampling via sysinfo)
+    // ------------------------------------------------------------------
+
+    pub fn start_performance_session(
+        &self,
+        name: Option<&str>,
+    ) -> Result<PerformanceSessionRecord, HubError> {
+        let mut sessions = self.load_performance_sessions()?;
+        let now_ms = unix_now_ms();
+        let end_sample = sample_system_resources(now_ms);
+        for s in &mut sessions {
+            if s.active {
+                s.active = false;
+                s.stopped_at_ms = Some(now_ms);
+                s.end_sample = Some(end_sample.clone());
+            }
+        }
+
+        let label = name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| format!("session-{now_ms}"));
+        let session = PerformanceSessionRecord {
+            id: format!("ps_{}", Uuid::new_v4().simple()),
+            name: label,
+            active: true,
+            started_at_ms: now_ms,
+            stopped_at_ms: None,
+            start_sample: end_sample,
+            end_sample: None,
+            turn_count: 0,
+            avg_acquire_ms: 0,
+            avg_cdp_connect_ms: 0,
+            avg_model_select_ms: 0,
+            avg_time_to_submit_ms: 0,
+            avg_total_turn_ms: 0,
+            traces: Vec::new(),
+        };
+        sessions.insert(0, session.clone());
+        sessions.truncate(MAX_PERFORMANCE_SESSIONS);
+        self.save_performance_sessions(&sessions)?;
+        Ok(session)
+    }
+
+    pub fn stop_performance_session(&self) -> Result<Option<PerformanceSessionRecord>, HubError> {
+        let mut sessions = self.load_performance_sessions()?;
+        let now_ms = unix_now_ms();
+        let sample = sample_system_resources(now_ms);
+        let mut stopped = None;
+        for s in &mut sessions {
+            if s.active {
+                s.active = false;
+                s.stopped_at_ms = Some(now_ms);
+                s.end_sample = Some(sample.clone());
+                recompute_session_avgs(s);
+                stopped = Some(s.clone());
+                break;
+            }
+        }
+        if stopped.is_some() {
+            self.save_performance_sessions(&sessions)?;
+        }
+        Ok(stopped)
+    }
+
+    pub fn performance_session_status(&self) -> Result<Option<PerformanceSessionRecord>, HubError> {
+        let sessions = self.load_performance_sessions()?;
+        Ok(sessions.into_iter().find(|s| s.active))
+    }
+
+    pub fn list_performance_sessions(&self) -> Result<Vec<PerformanceSessionRecord>, HubError> {
+        self.load_performance_sessions()
+    }
+
+    pub fn get_performance_session(
+        &self,
+        id: &str,
+    ) -> Result<Option<PerformanceSessionRecord>, HubError> {
+        let sessions = self.load_performance_sessions()?;
+        Ok(sessions.into_iter().find(|s| s.id == id.trim()))
+    }
+
+    pub fn record_trace_into_active_session(
+        &self,
+        trace: &TurnTraceRecord,
+    ) -> Result<(), HubError> {
+        let path = self.performance_sessions_path();
+        if !path.is_file() {
+            return Ok(());
+        }
+        let mut sessions = self.load_performance_sessions()?;
+        let Some(active) = sessions.iter_mut().find(|s| s.active) else {
+            return Ok(());
+        };
+        active.traces.push(trace.clone());
+        if active.traces.len() > MAX_SESSION_TRACES {
+            let drain = active.traces.len().saturating_sub(MAX_SESSION_TRACES);
+            active.traces.drain(0..drain);
+        }
+        recompute_session_avgs(active);
+        self.save_performance_sessions(&sessions)
+    }
+
+    fn load_performance_sessions(&self) -> Result<Vec<PerformanceSessionRecord>, HubError> {
+        let path = self.performance_sessions_path();
+        if !path.is_file() {
+            return Ok(Vec::new());
+        }
+        let raw = fs::read_to_string(&path)?;
+        Ok(serde_json::from_str::<Vec<PerformanceSessionRecord>>(&raw).unwrap_or_default())
+    }
+
+    fn save_performance_sessions(
+        &self,
+        sessions: &[PerformanceSessionRecord],
+    ) -> Result<(), HubError> {
+        let bytes = serde_json::to_vec_pretty(sessions)
+            .map_err(|e| HubError::Internal(format!("Serialize performance-sessions lỗi: {e}")))?;
+        atomic_write_private_file(&self.performance_sessions_path(), &bytes)
+    }
+
+    // ------------------------------------------------------------------
+    // Diagnostics nâng cao (category filter, raw vs extracted, retention, clear)
+    // ------------------------------------------------------------------
+
+    pub fn get_diagnostics_settings(&self) -> Result<DiagnosticsRetentionSettings, HubError> {
+        let path = self.diagnostics_settings_path();
+        if !path.is_file() {
+            return Ok(DiagnosticsRetentionSettings::default());
+        }
+        let raw = fs::read_to_string(&path)?;
+        serde_json::from_str(&raw)
+            .map_err(|e| HubError::Internal(format!("Đọc diagnostics-settings.json lỗi: {e}")))
+    }
+
+    pub fn save_diagnostics_settings(
+        &self,
+        settings: &DiagnosticsRetentionSettings,
+    ) -> Result<DiagnosticsRetentionSettings, HubError> {
+        let normalized = DiagnosticsRetentionSettings {
+            max_entries: settings.max_entries.clamp(10, 5_000),
+            retention_days: settings.retention_days.clamp(1, 365),
+        };
+        let bytes = serde_json::to_vec_pretty(&normalized)
+            .map_err(|e| HubError::Internal(format!("Serialize diagnostics-settings lỗi: {e}")))?;
+        atomic_write_private_file(&self.diagnostics_settings_path(), &bytes)?;
+        let _ = self.prune_diagnostics();
+        Ok(normalized)
+    }
+
+    pub fn list_diagnostics(
+        &self,
+        status: Option<&str>,
+        category: Option<&str>,
+        limit: usize,
+    ) -> Vec<ResponseParseLogRecord> {
+        let path = self.response_parse_log_path();
+        let Ok(raw) = fs::read_to_string(&path) else {
+            return Vec::new();
+        };
+        let filter_status = status
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty() && s != "all");
+        let filter_cat = category
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty() && s != "all");
+
+        let mut items = Vec::new();
+        for line in raw.lines().rev() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let Ok(rec) = serde_json::from_str::<ResponseParseLogRecord>(line) else {
+                continue;
+            };
+            if let Some(ref wanted) = filter_status {
+                if rec.status.to_ascii_lowercase() != *wanted {
+                    continue;
+                }
+            }
+            if let Some(ref wanted_cat) = filter_cat {
+                let rec_cat = rec
+                    .category
+                    .as_deref()
+                    .unwrap_or(rec.status.as_str())
+                    .to_ascii_lowercase();
+                if rec_cat != *wanted_cat {
+                    continue;
+                }
+            }
+            items.push(rec);
+            if items.len() >= limit {
+                break;
+            }
+        }
+        items
+    }
+
+    pub fn get_diagnostic_by_id(&self, entry_id: &str) -> Option<DiagnosticDetailRecord> {
+        let wanted = entry_id.trim();
+        let path = self.response_parse_log_path();
+        let raw = fs::read_to_string(&path).ok()?;
+        for line in raw.lines().rev() {
+            let Ok(rec) = serde_json::from_str::<ResponseParseLogRecord>(line) else {
+                continue;
+            };
+            if rec.id == wanted {
+                let trace_file_path = rec.trace_id.as_deref().and_then(|tid| {
+                    let candidate = self.turn_traces_dir().join(sanitize_trace_filename(tid));
+                    candidate.is_file().then(|| candidate.display().to_string())
+                });
+                return Some(DiagnosticDetailRecord {
+                    entry: rec,
+                    trace_file_path,
+                });
+            }
+        }
+        None
+    }
+
+    pub fn clear_diagnostics(&self) -> Result<(), HubError> {
+        let path = self.response_parse_log_path();
+        if path.is_file() {
+            atomic_write_private_file(&path, b"")?;
+        }
+        Ok(())
+    }
+
+    pub fn prune_diagnostics(&self) -> Result<usize, HubError> {
+        let path = self.response_parse_log_path();
+        if !path.is_file() {
+            return Ok(0);
+        }
+        let settings = self.get_diagnostics_settings().unwrap_or_default();
+        let cutoff_ms =
+            unix_now_ms().saturating_sub(u64::from(settings.retention_days) * 86_400_000);
+        let raw = fs::read_to_string(&path)?;
+        let mut kept: Vec<String> = Vec::new();
+        let mut total = 0usize;
+        for line in raw.lines() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            total += 1;
+            if let Ok(rec) = serde_json::from_str::<ResponseParseLogRecord>(line) {
+                if rec.timestamp_ms >= cutoff_ms {
+                    kept.push(line.to_string());
+                }
+            }
+        }
+        if kept.len() > settings.max_entries {
+            let drop_n = kept.len().saturating_sub(settings.max_entries);
+            kept.drain(0..drop_n);
+        }
+        let dropped = total.saturating_sub(kept.len());
+        if dropped > 0 {
+            let mut body = kept.join("\n");
+            if !body.is_empty() {
+                body.push('\n');
+            }
+            atomic_write_private_file(&path, body.as_bytes())?;
+        }
+        Ok(dropped)
+    }
+}
+
+pub fn sample_system_resources(timestamp_ms: u64) -> ResourceSample {
+    let mut sys = System::new();
+    sys.refresh_memory();
+    sys.refresh_cpu_usage();
+    let pid = Pid::from_u32(std::process::id());
+    sys.refresh_processes(ProcessesToUpdate::Some(&[pid]), true);
+    let process_rss_mb = sys
+        .process(pid)
+        .map(|p| p.memory() as f64 / (1024.0 * 1024.0))
+        .unwrap_or(0.0);
+    ResourceSample {
+        timestamp_ms,
+        process_rss_mb: (process_rss_mb * 10.0).round() / 10.0,
+        system_used_ram_mb: sys.used_memory() / (1024 * 1024),
+        system_total_ram_mb: sys.total_memory() / (1024 * 1024),
+        cpu_percent: sys.global_cpu_usage(),
+    }
+}
+
+fn recompute_session_avgs(session: &mut PerformanceSessionRecord) {
+    let n = session.traces.len();
+    session.turn_count = n;
+    if n == 0 {
+        session.avg_acquire_ms = 0;
+        session.avg_cdp_connect_ms = 0;
+        session.avg_model_select_ms = 0;
+        session.avg_time_to_submit_ms = 0;
+        session.avg_total_turn_ms = 0;
+        return;
+    }
+    let denom = n as u64;
+    session.avg_acquire_ms = session
+        .traces
+        .iter()
+        .map(|t| t.breakdown.acquire_ms)
+        .sum::<u64>()
+        / denom;
+    session.avg_cdp_connect_ms = session
+        .traces
+        .iter()
+        .map(|t| t.breakdown.cdp_connect_ms)
+        .sum::<u64>()
+        / denom;
+    session.avg_model_select_ms = session
+        .traces
+        .iter()
+        .map(|t| t.breakdown.model_select_ms)
+        .sum::<u64>()
+        / denom;
+    session.avg_time_to_submit_ms = session
+        .traces
+        .iter()
+        .map(|t| t.breakdown.time_to_submit_ms)
+        .sum::<u64>()
+        / denom;
+    session.avg_total_turn_ms = session
+        .traces
+        .iter()
+        .map(|t| t.breakdown.total_turn_ms)
+        .sum::<u64>()
+        / denom;
+}
+
+fn sanitize_trace_filename(trace_id: &str) -> String {
+    let safe_id: String = trace_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        .collect();
+    if safe_id.is_empty() {
+        format!("trace-{}.json", unix_now_ms())
+    } else {
+        format!("{safe_id}.json")
     }
 }
 
@@ -140,4 +718,95 @@ pub(crate) fn unix_now_ms() -> u64 {
 
 pub(crate) fn preview_text(raw: &str, max_chars: usize) -> String {
     raw.chars().take(max_chars).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tracks_usage_performance_sessions_and_diagnostics_lifecycle() {
+        let tmp = std::env::temp_dir().join(format!("codex-hub-tel-7b-{}", Uuid::new_v4()));
+        let store = TelemetryStore::new(&tmp);
+
+        // Usage chat / image / tts + clear.
+        store
+            .record_chat_usage(ProviderId::Gemini, 100, 40)
+            .expect("chat usage");
+        store
+            .record_image_usage(ProviderId::Gemini, 2)
+            .expect("img usage");
+        store
+            .record_tts_usage(ProviderId::AiStudio, 320)
+            .expect("tts usage");
+        let usage = store.get_usage_stats().expect("get usage");
+        assert_eq!(usage.chat.requests, 1);
+        assert_eq!(usage.chat.total_tokens, 140);
+        assert_eq!(usage.image.items_or_chars, 2);
+        assert_eq!(usage.tts.items_or_chars, 320);
+        store.clear_usage_stats().expect("clear usage");
+        assert_eq!(
+            store.get_usage_stats().expect("after clear").chat.requests,
+            0
+        );
+
+        // Performance session start -> append trace -> stop -> get.
+        let started = store
+            .start_performance_session(Some("bench-7b"))
+            .expect("start session");
+        assert!(started.active);
+        let trace = TurnTraceRecord {
+            trace_id: "tr_1".into(),
+            provider: ProviderId::Gemini,
+            profile_id: "main".into(),
+            model_slug: "auto".into(),
+            breakdown: PerformanceMetricsBreakdown {
+                acquire_ms: 100,
+                cdp_connect_ms: 20,
+                model_select_ms: 30,
+                time_to_submit_ms: 50,
+                total_turn_ms: 500,
+            },
+            extraction_source: Some("dom-markdown".into()),
+        };
+        store.append_performance(&trace).expect("append perf");
+        store.write_turn_trace(&trace).expect("write trace");
+        let stopped = store
+            .stop_performance_session()
+            .expect("stop session")
+            .expect("stopped some");
+        assert!(!stopped.active);
+        assert_eq!(stopped.turn_count, 1);
+        assert_eq!(stopped.avg_total_turn_ms, 500);
+        assert!(store
+            .get_performance_session(&started.id)
+            .expect("get session")
+            .is_some());
+
+        // Diagnostics retention, detail & clear.
+        store
+            .append_response_parse(&ResponseParseLogRecord {
+                id: "rp_demo_1".into(),
+                timestamp_ms: unix_now_ms(),
+                provider: ProviderId::Gemini,
+                profile_id: "main".into(),
+                model_slug: "auto".into(),
+                status: "ok".into(),
+                error_code: None,
+                raw_response_preview: "preview".into(),
+                raw_response_chars: 7,
+                category: Some("ok".into()),
+                trace_id: Some("tr_1".into()),
+                raw_response: Some("<webResponse>Xin chào</webResponse>".into()),
+                extracted_preview: Some("Xin chào".into()),
+            })
+            .expect("append diag");
+        let detail = store.get_diagnostic_by_id("rp_demo_1").expect("detail");
+        assert!(detail.trace_file_path.is_some());
+        assert_eq!(detail.entry.extracted_preview.as_deref(), Some("Xin chào"));
+        store.clear_diagnostics().expect("clear diag");
+        assert!(store.list_diagnostics(None, None, 10).is_empty());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }
