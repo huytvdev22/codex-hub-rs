@@ -202,6 +202,7 @@ mod tests {
                 conversation_id: Some("conv-api-1".into()),
                 extraction_source: "dom-markdown".into(),
                 elapsed_ms: 3,
+                timing: Default::default(),
             })
         }
     }

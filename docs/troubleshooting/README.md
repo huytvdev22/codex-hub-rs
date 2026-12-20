@@ -6,3 +6,4 @@
 | ID | Vấn đề / Lỗi | Crate / Adapter | Trạng thái | File chi tiết |
 | :--- | :--- | :--- | :--- | :--- |
 | `001` | Chrome 159 `HeadlessNew`: `Input.dispatchMouseEvent` khựng 5s khi mở WS CDP thứ 2 lên cùng tab | `hub-cdp` / `adapter-gemini` | ⏳ Chờ User Test & Confirm | [001-cdp-reconnect-input-stall.md](./001-cdp-reconnect-input-stall.md) |
+| `002` | Model Discovery trên Gemini Pro chỉ trả về `gemini/auto` (bỏ sót `Helium`, `Neon`) | `adapter-gemini` / `hub-turn-engine` | ⏳ Chờ User Test & Confirm | [002-gemini-pro-model-discovery.md](./002-gemini-pro-model-discovery.md) |

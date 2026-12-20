@@ -2,7 +2,7 @@
 //! Adaptive Re-Anchor (#223) và đóng gói `conversation-history.txt` khi Branch chat mới (#222).
 
 use crate::templates::{
-    build_bridge_refresh_card, build_unified_tool_protocol, PLAN_MODE_PROMPT,
+    build_bridge_refresh_card, build_unified_tool_protocol_with_catalog, PLAN_MODE_PROMPT,
     SHORT_OUTPUT_FORMAT_ANCHOR, TOOL_REMINDER_PROMPT,
 };
 use hub_core::{
@@ -166,7 +166,10 @@ impl WebPromptCompiler {
                 metrics.tool_declaration = catalog.chars().count();
                 sections.push(catalog);
             }
-            sections.push(build_unified_tool_protocol(input.is_windows_shell));
+            sections.push(build_unified_tool_protocol_with_catalog(
+                input.is_windows_shell,
+                !req.tools.is_empty(),
+            ));
         } else if input.include_bridge_refresh {
             sections.push(build_bridge_refresh_card().to_string());
         } else if !has_tool_results {
@@ -199,19 +202,51 @@ fn render_compact_tool_catalog(tools: &[NormalizedTool]) -> String {
     ];
     for tool in tools {
         let name = &tool.identity().qualified_name;
-        let kind = match tool {
-            NormalizedTool::Custom(_) => "freeform",
-            NormalizedTool::Function(_) => "function",
+        let (kind, args_hint) = match tool {
+            NormalizedTool::Custom(_) => ("freeform", String::new()),
+            NormalizedTool::Function(f) => ("function", format_compact_arg_hint(&f.raw_parameters)),
         };
         let desc = tool.description().lines().next().unwrap_or("").trim();
         let short_desc = trim_end_chars(desc, 160);
         if short_desc.is_empty() {
-            lines.push(format!("- `{name}` [{kind}]"));
+            lines.push(format!("- `{name}` [{kind}]{args_hint}"));
         } else {
-            lines.push(format!("- `{name}` [{kind}] — {short_desc}"));
+            lines.push(format!("- `{name}` [{kind}]{args_hint} — {short_desc}"));
         }
     }
     lines.join("\n")
+}
+
+fn format_compact_arg_hint(raw_parameters: &serde_json::Value) -> String {
+    let Some(props) = raw_parameters.get("properties").and_then(|v| v.as_object()) else {
+        return String::new();
+    };
+    if props.is_empty() {
+        return String::new();
+    }
+    let required: Vec<&str> = raw_parameters
+        .get("required")
+        .and_then(|v| v.as_array())
+        .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect())
+        .unwrap_or_default();
+
+    let mut ordered: Vec<String> = Vec::new();
+    for &req in &required {
+        if props.contains_key(req) {
+            ordered.push(format!("{req}*"));
+        }
+    }
+    for key in props.keys() {
+        if !required.contains(&key.as_str()) {
+            ordered.push(key.clone());
+        }
+    }
+    ordered.truncate(8);
+    if ordered.is_empty() {
+        String::new()
+    } else {
+        format!(" (args: {})", ordered.join(", "))
+    }
 }
 
 fn render_history(turns: &[NormalizedTurn]) -> String {

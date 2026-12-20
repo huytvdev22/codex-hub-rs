@@ -3,10 +3,23 @@
 
 /// Bootstrap giao thức ở lượt đầu tiên của mỗi cuộc trò chuyện.
 pub fn build_unified_tool_protocol(is_windows_shell: bool) -> String {
+    build_unified_tool_protocol_with_catalog(is_windows_shell, true)
+}
+
+/// Bootstrap giao thức có phân biệt client đã gửi kèm danh mục `[CÔNG CỤ KHẢ DỤNG]` hay chưa.
+pub fn build_unified_tool_protocol_with_catalog(
+    is_windows_shell: bool,
+    has_tool_catalog: bool,
+) -> String {
     let windows_hint = if is_windows_shell {
         " Trên Windows PowerShell, khi đọc/xuất tiếng Việt UTF-8 nhớ thêm `-Encoding UTF8` vào `Get-Content` và `[Console]::OutputEncoding=[Text.Encoding]::UTF8`."
     } else {
         ""
+    };
+    let tool_name_hint = if has_tool_catalog {
+        "- Chỉ được gọi đúng tên công cụ có trong mục `[CÔNG CỤ KHẢ DỤNG]` (tuyệt đối không tự đoán tên khác như `shell_command` nếu không có trong danh sách) và truyền đúng tên tham số đã liệt kê."
+    } else {
+        "- Khi cần chạy lệnh shell cục bộ, gửi `<tool_call>{\"name\":\"exec_command\",\"arguments\":{\"cmd\":\"...\"}}</tool_call>` (dùng đúng tên `exec_command` và tham số `cmd`, KHÔNG dùng `shell_command`)."
     };
 
     format!(
@@ -15,6 +28,7 @@ Mình dùng một script cầu nối cục bộ để thực thi các khối l�
 \n\
 Mọi câu trả lời phải nằm trong đúng 1 codeblock Markdown, bên trong có đúng 1 cặp `<webResponse>...</webResponse>` với thẻ mở/đóng trên dòng riêng. Sau khi nhận kết quả lệnh, tiếp tục gọi lệnh nếu cần; khi đủ thông tin thì viết câu trả lời Markdown trong `<webResponse>` (nhắc tới file/dòng code thì gắn link tương đối như [app.ts — dòng 25](src/app.ts#L25)).\n\
 - Chỉ đặt các khối `<tool_call>` (có thể gửi song song khi chỉ đọc/kiểm tra) hoặc `<custom_tool_call name=\"apply_patch\">` bên trong `<webResponse>...</webResponse>`. Không viết báo cáo từng phần hay thẻ `<thought>`/`<thinking>` ở lượt gửi lệnh.\n\
+{tool_name_hint}\n\
 - Khi tạo/sửa file: luôn dùng `<custom_tool_call name=\"apply_patch\">` (mỗi lượt ĐÚNG 1 file, không dùng shell `cat`/`echo`/heredoc để ghi file; gộp chỗ sửa gần nhau vào 1 hunk `@@` khớp 100% thụt lề gốc; file mới dùng `*** Add File:` kèm dấu `+` ở từng dòng).\n\
 - Khi khảo sát mã nguồn: bỏ qua thư mục nặng (`node_modules`, `.git`, `dist`, `build`, `target`).{windows_hint}"
     )

@@ -147,6 +147,21 @@ pub fn build_gemini_discovered_models(
         });
     }
 
+    // Nếu menu không có mục Auto riêng (như Gemini Pro hiện Helium/Neon), luôn giữ `auto` làm mặc định ở priority 0.
+    if !results.iter().any(|m| m.slug == "auto") {
+        results.insert(
+            0,
+            DiscoveredModel {
+                provider: ProviderId::Gemini,
+                slug: "auto".to_string(),
+                remote_model_id: None,
+                display_name: "Gemini Web - Auto".to_string(),
+                supports_reasoning: false,
+                priority: 0,
+            },
+        );
+    }
+
     // Đảm bảo `auto` đứng đầu và gán priority liên tục 0, 1, 2...
     results.sort_by_key(|m| if m.slug == "auto" { 0 } else { 1 });
     for (idx, model) in results.iter_mut().enumerate() {
@@ -186,10 +201,9 @@ pub async fn discover_models_on_session(
     let menu_json = serde_json::to_string(GEMINI_MODE_MENU)
         .map_err(|e| HubError::Internal(format!("Serialize menu lỗi: {e}")))?;
 
-    let has_trigger: bool = session
-        .eval_read_state(&format!("Boolean(document.querySelector({trigger_json}))"))
-        .await
-        .unwrap_or(false);
+    // Chờ riêng Mode Picker (trên Gemini Pro SPA nút picker thường hydrate chậm hơn composer 1-3s).
+    let has_trigger =
+        wait_for_selector(session, GEMINI_MODE_PICKER_TRIGGER, Duration::from_secs(5)).await;
     if !has_trigger {
         return Ok(vec![DiscoveredModel {
             provider: ProviderId::Gemini,
@@ -200,6 +214,7 @@ pub async fn discover_models_on_session(
             priority: 0,
         }]);
     }
+    let _ = trigger_json;
 
     let policy = VerifiedClickPolicy {
         max_attempts: 2,
@@ -257,20 +272,29 @@ pub async fn discover_models_on_session(
     ))
 }
 
-async fn wait_for_ready_control(session: &CdpPageSession, timeout: Duration) {
-    let combined = format!("{GEMINI_COMPOSER}, {GEMINI_MODE_PICKER_TRIGGER}");
-    let sel_json = serde_json::to_string(&combined).unwrap_or_else(|_| "\"body\"".to_string());
+async fn wait_for_selector(session: &CdpPageSession, selector: &str, timeout: Duration) -> bool {
+    let sel_json = serde_json::to_string(selector).unwrap_or_else(|_| "\"body\"".to_string());
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
         let ready: bool = session
-            .eval_read_state(&format!("Boolean(document.querySelector({sel_json}))"))
+            .eval_read_state(&format!(
+                "(() => {{ const el = document.querySelector({sel_json}); if (!el) return false; const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; }})()"
+            ))
             .await
             .unwrap_or(false);
-        if ready || tokio::time::Instant::now() >= deadline {
-            break;
+        if ready {
+            return true;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return false;
         }
         tokio::time::sleep(Duration::from_millis(150)).await;
     }
+}
+
+async fn wait_for_ready_control(session: &CdpPageSession, timeout: Duration) {
+    let combined = format!("{GEMINI_COMPOSER}, {GEMINI_MODE_PICKER_TRIGGER}");
+    let _ = wait_for_selector(session, &combined, timeout).await;
 }
 
 fn build_menu_probe_js() -> String {

@@ -157,8 +157,8 @@ impl ModelCatalogStore {
             });
         }
 
-        if added.is_empty() && provider == ProviderId::Gemini {
-            added.push(default_gemini_auto_entry());
+        if provider == ProviderId::Gemini && !added.iter().any(|m| m.slug == "auto") {
+            added.insert(0, default_gemini_auto_entry());
         }
 
         file.models.extend(added);

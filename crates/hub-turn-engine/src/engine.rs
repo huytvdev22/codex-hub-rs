@@ -611,9 +611,9 @@ impl WebTurnEngine {
                         };
                         let breakdown = PerformanceMetricsBreakdown {
                             acquire_ms: surface.acquire_ms,
-                            cdp_connect_ms: 0,
-                            model_select_ms: 0,
-                            time_to_submit_ms: 0,
+                            cdp_connect_ms: output.timing.cdp_connect_ms,
+                            model_select_ms: output.timing.model_select_ms,
+                            time_to_submit_ms: output.timing.time_to_submit_ms,
                             total_turn_ms: turn_start.elapsed().as_millis() as u64,
                         };
                         self.record_success(
@@ -663,9 +663,9 @@ impl WebTurnEngine {
                         };
                         let breakdown = PerformanceMetricsBreakdown {
                             acquire_ms: surface.acquire_ms,
-                            cdp_connect_ms: 0,
-                            model_select_ms: 0,
-                            time_to_submit_ms: 0,
+                            cdp_connect_ms: output.timing.cdp_connect_ms,
+                            model_select_ms: output.timing.model_select_ms,
+                            time_to_submit_ms: output.timing.time_to_submit_ms,
                             total_turn_ms: turn_start.elapsed().as_millis() as u64,
                         };
                         self.record_success(
@@ -888,6 +888,7 @@ mod tests {
                 conversation_id: Some("conv123456".into()),
                 extraction_source: "clipboard-copy".into(),
                 elapsed_ms: 12,
+                timing: Default::default(),
             })
         }
     }
@@ -919,6 +920,7 @@ mod tests {
                 conversation_id: Some("conv999999".into()),
                 extraction_source: "dom-markdown".into(),
                 elapsed_ms: 8,
+                timing: Default::default(),
             })
         }
     }

@@ -54,6 +54,15 @@ pub struct WebTextTurnInput {
     pub fallback_prompt_without_documents: Option<String>,
 }
 
+/// Phân rã thời gian đo thật bên trong từng adapter khi thực thi một turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct TurnTimingBreakdown {
+    pub cdp_connect_ms: u64,
+    pub model_select_ms: u64,
+    pub time_to_submit_ms: u64,
+}
+
 /// Kết quả thô từ lượt chạy Web AI trước khi parse `<webResponse>`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -62,6 +71,8 @@ pub struct WebTextTurnOutput {
     pub conversation_id: Option<String>,
     pub extraction_source: String,
     pub elapsed_ms: u64,
+    #[serde(default)]
+    pub timing: TurnTimingBreakdown,
 }
 
 /// Model được khám phá thực tế từ UI của một profile cụ thể.

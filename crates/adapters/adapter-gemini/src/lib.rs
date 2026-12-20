@@ -18,13 +18,16 @@ use hub_cdp::{
 };
 use hub_core::{
     AcquiredSurfaceDescriptor, DiscoveredModel, HubError, ModelDiscoveryProvider,
-    ProfileUsageSnapshot, ProviderId, UsageLimitProvider, WebTextTurnInput, WebTextTurnOutput,
-    WebTextTurnProvider,
+    ProfileUsageSnapshot, ProviderId, TurnTimingBreakdown, UsageLimitProvider, WebTextTurnInput,
+    WebTextTurnOutput, WebTextTurnProvider,
 };
 use model_discovery::discover_models_on_session;
 use observer::{capture_response_baseline, observe_gemini_response};
 use selectors::{GEMINI_COMPOSER, GEMINI_DOCUMENT_FILE_INPUT, GEMINI_SEND_BUTTON};
+use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tokio::sync::Mutex;
 use url::{
     build_gemini_conversation_url, detect_gemini_signed_out_dom,
     dismiss_discovery_dialog_if_visible, is_gemini_auth_url, read_current_url,
@@ -65,10 +68,19 @@ impl Default for GeminiAdapterConfig {
     }
 }
 
-/// Struct chính của Gemini Web Adapter.
-#[derive(Debug, Clone, Default)]
+/// Struct chính của Gemini Web Adapter (cache `CdpPageSession` theo `cdp_ws_url` tránh khựng 5s trên Chrome 159).
+#[derive(Clone, Default)]
 pub struct GeminiAdapter {
     config: GeminiAdapterConfig,
+    sessions: Arc<Mutex<HashMap<String, CdpPageSession>>>,
+}
+
+impl std::fmt::Debug for GeminiAdapter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GeminiAdapter")
+            .field("config", &self.config)
+            .finish()
+    }
 }
 
 impl GeminiAdapter {
@@ -77,11 +89,48 @@ impl GeminiAdapter {
     }
 
     pub fn with_config(config: GeminiAdapterConfig) -> Self {
-        Self { config }
+        Self {
+            config,
+            sessions: Arc::new(Mutex::new(HashMap::new())),
+        }
     }
 
     pub fn config(&self) -> &GeminiAdapterConfig {
         &self.config
+    }
+
+    async fn get_or_connect_session(
+        &self,
+        surface: &AcquiredSurfaceDescriptor,
+    ) -> Result<(CdpPageSession, u64), HubError> {
+        {
+            let mut map = self.sessions.lock().await;
+            map.retain(|_, s| !s.connection().is_closed());
+            if let Some(cached) = map.get(&surface.cdp_ws_url) {
+                return Ok((cached.clone(), 0));
+            }
+        }
+
+        let t0 = Instant::now();
+        let session =
+            CdpPageSession::connect(&surface.cdp_ws_url, CdpSessionConfig::default()).await?;
+        session.enable_domains(true, true, true, true).await?;
+        let _ = block_downloads(&session, Duration::from_secs(2)).await;
+        let connect_ms = t0.elapsed().as_millis() as u64;
+
+        let mut map = self.sessions.lock().await;
+        map.insert(surface.cdp_ws_url.clone(), session.clone());
+        Ok((session, connect_ms))
+    }
+
+    async fn invalidate_session(&self, ws_url: &str) {
+        let removed = {
+            let mut map = self.sessions.lock().await;
+            map.remove(ws_url)
+        };
+        if let Some(sess) = removed {
+            sess.connection().close();
+        }
     }
 
     fn base_origin(&self) -> String {
@@ -123,18 +172,41 @@ impl WebTextTurnProvider for GeminiAdapter {
         input: WebTextTurnInput,
     ) -> Result<WebTextTurnOutput, HubError> {
         let turn_start = Instant::now();
-        let session =
-            CdpPageSession::connect(&surface.cdp_ws_url, CdpSessionConfig::default()).await?;
-        session.enable_domains(true, true, true, true).await?;
-        let _ = block_downloads(&session, Duration::from_secs(2)).await;
+        let (session, cdp_connect_ms) = self.get_or_connect_session(surface).await?;
 
+        let result = self
+            .run_text_turn_inner(&session, turn_start, cdp_connect_ms, surface, input)
+            .await;
+        if let Err(err) = &result {
+            if matches!(
+                err,
+                HubError::BrowserIdleTimeout { .. }
+                    | HubError::BrowserHardTimeout { .. }
+                    | HubError::Upstream(_)
+            ) {
+                self.invalidate_session(&surface.cdp_ws_url).await;
+            }
+        }
+        result
+    }
+}
+
+impl GeminiAdapter {
+    async fn run_text_turn_inner(
+        &self,
+        session: &CdpPageSession,
+        turn_start: Instant,
+        cdp_connect_ms: u64,
+        surface: &AcquiredSurfaceDescriptor,
+        input: WebTextTurnInput,
+    ) -> Result<WebTextTurnOutput, HubError> {
         let target_url = match input.existing_conversation_id.as_deref() {
             Some(cid) => build_gemini_conversation_url(&self.base_origin(), cid)
                 .unwrap_or_else(|| self.home_url()),
             None => self.home_url(),
         };
 
-        let cur_url = read_current_url(&session).await.unwrap_or_default();
+        let cur_url = read_current_url(session).await.unwrap_or_default();
         if cur_url != target_url {
             session
                 .navigate(&target_url, Duration::from_secs(20))
@@ -142,19 +214,17 @@ impl WebTextTurnProvider for GeminiAdapter {
         }
 
         let _ = install_clipboard_salvage(
-            &session,
+            session,
             Some(&self.base_origin()),
             true,
             Duration::from_secs(2),
         )
         .await;
 
-        wait_for_composer(&session, Duration::from_secs(12)).await?;
-        let after_url = read_current_url(&session).await.unwrap_or_default();
+        wait_for_composer(session, Duration::from_secs(12)).await?;
+        let after_url = read_current_url(session).await.unwrap_or_default();
         if is_gemini_auth_url(&after_url)
-            || detect_gemini_signed_out_dom(&session)
-                .await
-                .unwrap_or(false)
+            || detect_gemini_signed_out_dom(session).await.unwrap_or(false)
         {
             return Err(HubError::AuthRequired {
                 provider: ProviderId::Gemini,
@@ -164,32 +234,34 @@ impl WebTextTurnProvider for GeminiAdapter {
             });
         }
 
-        let _ = dismiss_discovery_dialog_if_visible(&session).await;
+        let _ = dismiss_discovery_dialog_if_visible(session).await;
 
         let driver = HumanInteractionDriver::new(self.config.interaction_profile);
         if self.config.use_temporary_chat_when_ephemeral && input.existing_conversation_id.is_none()
         {
-            let _ = GeminiCapabilityPicker::ensure_temporary_chat(&session, &driver).await;
+            let _ = GeminiCapabilityPicker::ensure_temporary_chat(session, &driver).await;
         }
 
         let target_cap = GeminiCapabilityTarget {
             model_slug: input.model_slug.clone(),
             reasoning_effort: GeminiThinkingEffort::parse(input.reasoning_effort.as_deref()),
         };
+        let model_select_start = Instant::now();
         let _ = GeminiCapabilityPicker::ensure_capability(
-            &session,
+            session,
             &driver,
             &target_cap,
             &surface.profile_id,
         )
         .await?;
+        let model_select_ms = model_select_start.elapsed().as_millis() as u64;
 
         // Đính kèm tệp in-memory nếu có (`conversation-history.txt`...).
         let mut prompt_to_send = input.prompt.clone();
         if !input.documents.is_empty() {
             let files: Vec<InMemoryFile> = input.documents.iter().map(InMemoryFile::from).collect();
             let attached = attach_in_memory_files(
-                &session,
+                session,
                 GEMINI_DOCUMENT_FILE_INPUT,
                 &files,
                 FileAttachMode::DataTransfer,
@@ -204,7 +276,7 @@ impl WebTextTurnProvider for GeminiAdapter {
             }
         }
 
-        let baseline = capture_response_baseline(&session).await?;
+        let baseline = capture_response_baseline(session).await?;
         let tracker = GenerationNetworkTracker::start(
             session.subscribe_events(),
             session.session_id().map(ToOwned::to_owned),
@@ -213,7 +285,7 @@ impl WebTextTurnProvider for GeminiAdapter {
 
         driver
             .insert_text(
-                &session,
+                session,
                 GEMINI_COMPOSER,
                 &prompt_to_send,
                 InsertTextOptions::default(),
@@ -221,10 +293,11 @@ impl WebTextTurnProvider for GeminiAdapter {
             )
             .await?;
 
-        submit_prompt(&session, &driver).await?;
+        submit_prompt(session, &driver).await?;
+        let time_to_submit_ms = turn_start.elapsed().as_millis() as u64;
 
         let observed = observe_gemini_response(
-            &session,
+            session,
             &baseline,
             &tracker,
             Duration::from_millis(self.config.idle_timeout_ms.max(1_000)),
@@ -235,13 +308,18 @@ impl WebTextTurnProvider for GeminiAdapter {
 
         let conversation_id = input
             .existing_conversation_id
-            .or(wait_for_gemini_conversation_id(&session, Duration::from_secs(2)).await);
+            .or(wait_for_gemini_conversation_id(session, Duration::from_secs(2)).await);
 
         Ok(WebTextTurnOutput {
             raw_response: observed.raw_response,
             conversation_id,
             extraction_source: observed.extraction_source,
             elapsed_ms: turn_start.elapsed().as_millis() as u64,
+            timing: TurnTimingBreakdown {
+                cdp_connect_ms,
+                model_select_ms,
+                time_to_submit_ms,
+            },
         })
     }
 }

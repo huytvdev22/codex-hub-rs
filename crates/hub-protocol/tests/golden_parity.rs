@@ -179,3 +179,37 @@ fn prompt_compiler_supports_reanchor_and_history_attachment() {
     assert!(compiled.fallback_prompt_without_documents.is_some());
     assert!(compiled.final_prompt.contains("script cầu nối cục bộ"));
 }
+
+#[test]
+fn compact_tool_catalog_includes_required_and_optional_arg_names() {
+    let payload = serde_json::json!({
+        "model": "gemini/auto",
+        "input": "Kiểm tra thư mục",
+        "tools": [{
+            "type": "function",
+            "name": "exec_command",
+            "description": "Chạy lệnh shell",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "cmd": { "type": "string" },
+                    "workdir": { "type": "string" },
+                    "yield_time_ms": { "type": "integer" }
+                },
+                "required": ["cmd"]
+            }
+        }]
+    });
+    let normalized = CodexPayloadNormalizer::normalize(&payload).expect("normalize");
+    let compiled = WebPromptCompiler::compile(&PromptCompileInput::new(&normalized, true));
+    assert!(
+        compiled
+            .final_prompt
+            .contains("- `exec_command` [function] (args: cmd*, workdir, yield_time_ms)"),
+        "prompt thiếu args hint: {}",
+        compiled.final_prompt
+    );
+    assert!(compiled
+        .final_prompt
+        .contains("tuyệt đối không tự đoán tên khác như `shell_command`"));
+}

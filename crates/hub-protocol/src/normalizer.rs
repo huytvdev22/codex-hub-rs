@@ -39,6 +39,7 @@ impl CodexPayloadNormalizer {
         let thread_id = metadata
             .and_then(|m| m.get("thread_id").or_else(|| m.get("threadId")))
             .and_then(Value::as_str)
+            .or_else(|| obj.get("prompt_cache_key").and_then(Value::as_str))
             .map(ToOwned::to_owned);
         let turn_id = metadata
             .and_then(|m| m.get("turn_id").or_else(|| m.get("turnId")))
