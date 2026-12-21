@@ -102,8 +102,26 @@ pub fn build_output_items(
                     .id
                     .clone()
                     .unwrap_or_else(|| format!("call_{}", Uuid::new_v4()));
+                let is_tool_search = call.name == "tool_search";
                 let is_custom = custom_tools.contains(&call.name) || call.name == "apply_patch";
-                if is_custom {
+                if is_tool_search {
+                    let args_obj = match &call.arguments {
+                        Value::Object(_) => call.arguments.clone(),
+                        Value::String(s) => serde_json::from_str::<Value>(s)
+                            .ok()
+                            .filter(Value::is_object)
+                            .unwrap_or_else(|| json!({})),
+                        _ => json!({}),
+                    };
+                    items.push(json!({
+                        "type": "tool_search_call",
+                        "id": format!("tsc_{}", Uuid::new_v4()),
+                        "call_id": call_id,
+                        "execution": "client",
+                        "arguments": args_obj,
+                        "status": "completed",
+                    }));
+                } else if is_custom {
                     let input_str = call
                         .arguments
                         .get("input")
@@ -281,6 +299,23 @@ pub fn emit_outcome_sse_events(
                     json!({ "output_index": idx, "item": item }),
                 ));
             }
+            "tool_search_call" => {
+                let mut added_item = item.clone();
+                if let Some(obj) = added_item.as_object_mut() {
+                    obj.insert("status".into(), json!("in_progress"));
+                    obj.insert("arguments".into(), json!({}));
+                }
+                events.push(make_sse_event(
+                    "response.output_item.added",
+                    seq,
+                    json!({ "output_index": idx, "item": added_item }),
+                ));
+                events.push(make_sse_event(
+                    "response.output_item.done",
+                    seq,
+                    json!({ "output_index": idx, "item": item }),
+                ));
+            }
             "custom_tool_call" => {
                 let input = item.get("input").and_then(Value::as_str).unwrap_or("");
                 let mut added_item = item.clone();
@@ -352,4 +387,50 @@ pub fn emit_error_sse_events(
         ),
         make_done_event(),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hub_core::ProviderId;
+    use hub_protocol::StrictWebToolCall;
+    use hub_turn_engine::{PerformanceMetricsBreakdown, TokenUsageEstimate};
+
+    #[test]
+    fn emits_tool_search_call_with_client_execution_and_object_arguments() {
+        let outcome = TurnOutcome::ToolCalls {
+            turn_id: "turn_1".to_string(),
+            model: "gemini-2.5-pro".to_string(),
+            provider: ProviderId::Gemini,
+            profile_id: "main".to_string(),
+            conversation_id: None,
+            calls: vec![StrictWebToolCall {
+                id: Some("call_ts_1".to_string()),
+                name: "tool_search".to_string(),
+                arguments: json!({ "query": "mcp__node_repl js" }),
+            }],
+            commentary: None,
+            extraction_source: "envelope".to_string(),
+            usage: TokenUsageEstimate::default(),
+            breakdown: PerformanceMetricsBreakdown::default(),
+        };
+        let custom = HashSet::new();
+        let items = build_output_items(&outcome, &custom, false);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["type"], "tool_search_call");
+        assert_eq!(items[0]["call_id"], "call_ts_1");
+        assert_eq!(items[0]["execution"], "client");
+        assert_eq!(items[0]["status"], "completed");
+        assert_eq!(
+            items[0]["arguments"],
+            json!({ "query": "mcp__node_repl js" })
+        );
+        assert!(items[0]["id"]
+            .as_str()
+            .is_some_and(|id| id.starts_with("tsc_")));
+
+        let mut seq = 0;
+        let events = emit_outcome_sse_events(&mut seq, "resp_1", 1, &outcome, &custom, false);
+        assert_eq!(events.len(), 4); // added + done + completed + [DONE]
+    }
 }
