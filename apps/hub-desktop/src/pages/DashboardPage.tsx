@@ -6,6 +6,7 @@ import {
   Bot,
   Cpu,
   Eye,
+  EyeOff,
   LogIn,
   RefreshCw,
   Square,
@@ -214,6 +215,7 @@ export function DashboardPage({
       if (alert.action === "show_browser" && alert.provider && alert.profileId) {
         const res = await hubApi.setWindowMode(alert.provider, alert.profileId, "headed");
         notify(res.message);
+        await manualRefresh();
       } else if (alert.action === "sign_in" && alert.provider && alert.profileId) {
         const res = await hubApi.loginProfile(alert.provider, alert.profileId);
         notify(res.message);
@@ -288,13 +290,18 @@ export function DashboardPage({
     }
   };
 
-  const handleShowBrowserProfile = async (p: DashboardProfileHealth) => {
-    setBusyKey(`show:${p.provider}/${p.id}`);
+  const handleToggleBrowserProfile = async (p: DashboardProfileHealth) => {
+    const isHeaded = p.windowMode === "headed";
+    const nextMode = isHeaded ? "headless-new" : "headed";
+    setBusyKey(`mode:${p.provider}/${p.id}`);
     try {
-      const res = await hubApi.setWindowMode(p.provider, p.id, "headed");
+      const res = await hubApi.setWindowMode(p.provider, p.id, nextMode);
       notify(res.message);
+      await manualRefresh();
     } catch (e) {
-      notify(`Lỗi mở trình duyệt: ${(e as Error).message}`);
+      notify(
+        `${isHeaded ? "Lỗi ẩn trình duyệt" : "Lỗi mở trình duyệt"}: ${(e as Error).message}`,
+      );
     } finally {
       setBusyKey(null);
     }
@@ -553,12 +560,20 @@ export function DashboardPage({
                   </div>
                   <div className="row" style={{ gap: 6, flexShrink: 0 }}>
                     <button
-                      className="btn"
+                      className={p.windowMode === "headed" ? "btn primary" : "btn"}
                       style={{ height: 26, padding: "0 8px", fontSize: 11 }}
                       disabled={busyKey !== null}
-                      onClick={() => void handleShowBrowserProfile(p)}
+                      onClick={() => void handleToggleBrowserProfile(p)}
                     >
-                      <Eye size={12} /> {t("dash.action.showBrowser")}
+                      {p.windowMode === "headed" ? (
+                        <>
+                          <EyeOff size={12} /> {t("dash.action.hideBrowser")}
+                        </>
+                      ) : (
+                        <>
+                          <Eye size={12} /> {t("dash.action.showBrowser")}
+                        </>
+                      )}
                     </button>
                     <button
                       className="btn"

@@ -29,6 +29,7 @@ export interface ProfileItem {
   lastUsedAtMs: number | null;
   sessionRefreshReminderAtMs?: number | null;
   sessionRefreshDue?: boolean;
+  windowMode?: "headed" | "headless-new" | null;
 }
 
 export interface ModelItem {
@@ -864,6 +865,7 @@ export interface DashboardProfileHealth {
   activeTabs: number;
   lastUsedAtMs: number | null;
   sessionRefreshDue: boolean;
+  windowMode?: "headed" | "headless-new" | null;
 }
 
 export interface DashboardResources {

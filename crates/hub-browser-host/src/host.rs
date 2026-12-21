@@ -182,7 +182,23 @@ impl ManagedChromeHost {
 
     /// Ảnh chụp nhanh số tab / PID / mode của các profile đang chạy nền.
     pub async fn profile_runtime_stats(&self) -> HashMap<(ProviderId, String), ProfileRuntimeInfo> {
-        let guard = self.state.lock().await;
+        let mut guard = self.state.lock().await;
+        let dead_keys: Vec<ProfileKey> = guard
+            .processes
+            .iter_mut()
+            .filter_map(|(key, proc)| (!proc.is_alive()).then(|| key.clone()))
+            .collect();
+        for key in dead_keys {
+            let evicted = guard.pool.invalidate_profile(key.provider, &key.profile_id);
+            for sid in evicted {
+                guard.surface_owner.remove(&sid);
+            }
+            if let Some(proc) = guard.processes.remove(&key) {
+                for tid in proc.targets.keys() {
+                    guard.surface_owner.remove(tid);
+                }
+            }
+        }
         let mut out = HashMap::with_capacity(guard.processes.len());
         for (key, proc) in &guard.processes {
             let in_use_tabs = proc.targets.values().filter(|t| t.in_use).count();

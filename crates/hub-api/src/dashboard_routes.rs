@@ -94,6 +94,9 @@ pub struct DashboardProfileHealthDto {
     pub active_tabs: usize,
     pub last_used_at_ms: Option<u64>,
     pub session_refresh_due: bool,
+    /// Chế độ cửa sổ Chrome đang sống (`headed` | `headless-new` | `null` nếu chưa chạy).
+    #[serde(default)]
+    pub window_mode: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema, Default)]
@@ -537,7 +540,9 @@ pub async fn build_dashboard_snapshot(state: &ApiAppState) -> DashboardSnapshotD
             );
 
         let rt_key = (p.provider, p.id.trim().to_ascii_lowercase());
-        let active_tabs = runtime_stats.get(&rt_key).map_or(0, |r| r.active_tabs);
+        let rt_info = runtime_stats.get(&rt_key);
+        let active_tabs = rt_info.map_or(0, |r| r.active_tabs);
+        let window_mode = rt_info.map(|r| window_mode_slug(r.mode).to_string());
 
         if is_blocked && !p.disabled {
             let summary = lim
@@ -557,6 +562,7 @@ pub async fn build_dashboard_snapshot(state: &ApiAppState) -> DashboardSnapshotD
             active_tabs,
             last_used_at_ms: p.last_used_at_ms,
             session_refresh_due: p.is_session_refresh_due(now_ms),
+            window_mode,
         });
     }
 
@@ -649,6 +655,13 @@ pub async fn build_dashboard_snapshot(state: &ApiAppState) -> DashboardSnapshotD
             telegram_running,
             threads_count,
         },
+    }
+}
+
+fn window_mode_slug(mode: hub_core::BrowserWindowMode) -> &'static str {
+    match mode {
+        hub_core::BrowserWindowMode::Headed => "headed",
+        hub_core::BrowserWindowMode::HeadlessNew => "headless-new",
     }
 }
 

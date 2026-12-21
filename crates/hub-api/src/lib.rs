@@ -1745,6 +1745,7 @@ mod tests {
             active_tabs: 0,
             last_used_at_ms: None,
             session_refresh_due: false,
+            window_mode: None,
         }];
         let blocked = vec![(
             "gemini".to_string(),

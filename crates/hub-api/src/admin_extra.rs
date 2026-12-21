@@ -111,6 +111,10 @@ pub async fn admin_list_profiles(State(state): State<ApiAppState>) -> Response {
         Err(err) => return error_response(&err),
     };
     let now_ms = unix_now_ms();
+    let runtime_stats = match &state.chrome_host {
+        Some(host) => host.profile_runtime_stats().await,
+        None => std::collections::HashMap::new(),
+    };
     let mut items = Vec::with_capacity(profiles.len());
     for p in profiles {
         let lim = state
@@ -126,6 +130,14 @@ pub async fn admin_list_profiles(State(state): State<ApiAppState>) -> Response {
         let (status, reset_at_ms, _, _) =
             resolve_effective_profile_status(&p, lim.as_ref(), login_in_progress, now_ms);
         let session_refresh_due = p.is_session_refresh_due(now_ms);
+        let rt_key = (p.provider, p.id.trim().to_ascii_lowercase());
+        let window_mode = runtime_stats.get(&rt_key).map(|r| {
+            match r.mode {
+                BrowserWindowMode::Headed => "headed",
+                BrowserWindowMode::HeadlessNew => "headless-new",
+            }
+            .to_string()
+        });
         items.push(ProfileItemDto {
             id: p.id,
             provider: p.provider.as_slug().to_string(),
@@ -138,6 +150,7 @@ pub async fn admin_list_profiles(State(state): State<ApiAppState>) -> Response {
             last_used_at_ms: p.last_used_at_ms,
             session_refresh_reminder_at_ms: p.session_refresh_reminder_at_ms,
             session_refresh_due,
+            window_mode,
         });
     }
     Json(ProfilesListResponse {
@@ -181,6 +194,7 @@ pub async fn admin_create_profile(
                 last_used_at_ms: meta.last_used_at_ms,
                 session_refresh_reminder_at_ms: meta.session_refresh_reminder_at_ms,
                 session_refresh_due: false,
+                window_mode: None,
             })
             .into_response()
         }

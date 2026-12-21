@@ -220,6 +220,9 @@ pub struct ProfileItemDto {
     pub session_refresh_reminder_at_ms: Option<u64>,
     #[serde(default)]
     pub session_refresh_due: bool,
+    /// Chế độ cửa sổ Chrome đang sống (`headed` | `headless-new` | `null` nếu chưa chạy).
+    #[serde(default)]
+    pub window_mode: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]

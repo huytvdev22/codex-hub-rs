@@ -75,6 +75,11 @@ export function SetupPage({
         hubApi.getStorage().catch(() => null),
       ]);
       setProfiles(pRes.data);
+      setHeadedMap(
+        Object.fromEntries(
+          pRes.data.map((p) => [`${p.provider}/${p.id}`, p.windowMode === "headed"]),
+        ),
+      );
       setBrowsers(bRes.data);
       if (cRes) {
         setCodexStatus(cRes);
