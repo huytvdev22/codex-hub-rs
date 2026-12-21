@@ -36,16 +36,28 @@ impl CodexPayloadNormalizer {
             .to_string();
         let stream = obj.get("stream").and_then(Value::as_bool).unwrap_or(false);
 
+        let client_metadata = obj.get("client_metadata").and_then(Value::as_object);
         let metadata = obj.get("metadata").and_then(Value::as_object);
-        let thread_id = metadata
-            .and_then(|m| m.get("thread_id").or_else(|| m.get("threadId")))
-            .and_then(Value::as_str)
-            .or_else(|| obj.get("prompt_cache_key").and_then(Value::as_str))
-            .map(ToOwned::to_owned);
-        let turn_id = metadata
-            .and_then(|m| m.get("turn_id").or_else(|| m.get("turnId")))
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned);
+        let primary_meta = client_metadata.or(metadata);
+        let fallback_meta = if client_metadata.is_some() {
+            metadata
+        } else {
+            None
+        };
+        let thread_id = extract_identity_field(
+            primary_meta,
+            fallback_meta,
+            obj,
+            &["thread_id", "threadId", "session_id", "sessionId"],
+            true,
+        );
+        let turn_id = extract_identity_field(
+            primary_meta,
+            fallback_meta,
+            obj,
+            &["turn_id", "turnId"],
+            false,
+        );
 
         let mut system_instructions = Vec::new();
         let mut environment_context: Option<String> = None;
@@ -355,6 +367,65 @@ fn parse_tools(value: Option<&Value>) -> Vec<NormalizedTool> {
     out
 }
 
+fn extract_non_empty_str(map: &Map<String, Value>, keys: &[&str]) -> Option<String> {
+    for key in keys {
+        if let Some(s) = map.get(*key).and_then(Value::as_str) {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() && trimmed != "default" {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn extract_from_turn_metadata_header(map: &Map<String, Value>, keys: &[&str]) -> Option<String> {
+    let raw = map.get("x-codex-turn-metadata")?;
+    let parsed_owned: Value;
+    let obj = if let Some(s) = raw.as_str() {
+        parsed_owned = serde_json::from_str(s).ok()?;
+        parsed_owned.as_object()?
+    } else {
+        raw.as_object()?
+    };
+    extract_non_empty_str(obj, keys)
+}
+
+fn extract_identity_field(
+    primary_meta: Option<&Map<String, Value>>,
+    fallback_meta: Option<&Map<String, Value>>,
+    root: &Map<String, Value>,
+    keys: &[&str],
+    allow_prompt_cache_key: bool,
+) -> Option<String> {
+    if let Some(m) = primary_meta {
+        if let Some(v) = extract_non_empty_str(m, keys) {
+            return Some(v);
+        }
+    }
+    if let Some(m) = fallback_meta {
+        if let Some(v) = extract_non_empty_str(m, keys) {
+            return Some(v);
+        }
+    }
+    if allow_prompt_cache_key {
+        if let Some(v) = extract_non_empty_str(root, &["prompt_cache_key"]) {
+            return Some(v);
+        }
+    }
+    if let Some(m) = primary_meta {
+        if let Some(v) = extract_from_turn_metadata_header(m, keys) {
+            return Some(v);
+        }
+    }
+    if let Some(m) = fallback_meta {
+        if let Some(v) = extract_from_turn_metadata_header(m, keys) {
+            return Some(v);
+        }
+    }
+    None
+}
+
 fn split_tool_identity(raw_name: &str) -> NormalizedToolIdentity {
     if let Some((ns, short)) = raw_name.split_once('.') {
         NormalizedToolIdentity {
@@ -556,5 +627,36 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
         format!("{collected}...")
     } else {
         collected
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_thread_id_from_client_metadata_and_turn_metadata() {
+        let from_client_meta = serde_json::json!({
+            "model": "gemini/auto",
+            "client_metadata": {
+                "thread_id": "thr_client_123",
+                "turn_id": "turn_client_456"
+            },
+            "input": [{ "role": "user", "content": "hi" }]
+        });
+        let norm = CodexPayloadNormalizer::normalize(&from_client_meta).expect("normalize ok");
+        assert_eq!(norm.thread_id.as_deref(), Some("thr_client_123"));
+        assert_eq!(norm.turn_id.as_deref(), Some("turn_client_456"));
+
+        let from_turn_meta = serde_json::json!({
+            "model": "duck-ai/auto",
+            "client_metadata": {
+                "x-codex-turn-metadata": "{\"session_id\":\"sess_nested_789\",\"turn_id\":\"turn_nested_1\"}"
+            },
+            "input": [{ "role": "user", "content": "hi" }]
+        });
+        let norm2 = CodexPayloadNormalizer::normalize(&from_turn_meta).expect("normalize ok");
+        assert_eq!(norm2.thread_id.as_deref(), Some("sess_nested_789"));
+        assert_eq!(norm2.turn_id.as_deref(), Some("turn_nested_1"));
     }
 }

@@ -60,18 +60,26 @@ impl ConversationRegistry {
                 last_turn_had_protocol_warning: false,
                 updated_at_ms: now,
             });
+        let switched_target =
+            entry.provider != input.provider || entry.profile_id != input.profile_id;
         entry.provider = input.provider;
         entry.profile_id = input.profile_id.to_string();
-        if input.remote_conversation_id.is_some() {
+        if switched_target {
             entry.remote_conversation_id = input.remote_conversation_id;
-        }
-        if input.injected_refresh {
             entry.turns_since_refresh = 0;
             entry.tokens_since_refresh = 0;
         } else {
-            entry.turns_since_refresh = entry.turns_since_refresh.saturating_add(1);
-            entry.tokens_since_refresh =
-                entry.tokens_since_refresh.saturating_add(input.turn_tokens);
+            if input.remote_conversation_id.is_some() {
+                entry.remote_conversation_id = input.remote_conversation_id;
+            }
+            if input.injected_refresh {
+                entry.turns_since_refresh = 0;
+                entry.tokens_since_refresh = 0;
+            } else {
+                entry.turns_since_refresh = entry.turns_since_refresh.saturating_add(1);
+                entry.tokens_since_refresh =
+                    entry.tokens_since_refresh.saturating_add(input.turn_tokens);
+            }
         }
         entry.last_turn_had_protocol_warning = input.had_protocol_warning;
         entry.updated_at_ms = now;

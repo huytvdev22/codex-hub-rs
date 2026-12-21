@@ -75,6 +75,12 @@ pub struct PromptCompileInput<'a> {
     pub is_implementing_plan: Option<bool>,
     pub max_prompt_chars: usize,
     pub history_attach_threshold_chars: usize,
+    /// `true` nếu adapter đích hỗ trợ đính kèm file `.txt` (`conversation-history.txt`).
+    pub supports_document_attachments: bool,
+    /// `true` khi chuyển đổi sang provider khác có hỗ trợ `.txt` để đóng gói ngay lịch sử cũ thành tệp đính kèm.
+    pub force_attach_history_as_document: bool,
+    /// Slug provider trước đó khi người dùng đổi model sang provider khác trong cùng thread.
+    pub handoff_from_provider: Option<String>,
     pub skills: Vec<SkillCatalogEntry>,
 }
 
@@ -92,6 +98,9 @@ impl<'a> PromptCompileInput<'a> {
             is_implementing_plan: None,
             max_prompt_chars: DEFAULT_MAX_WEB_PROMPT_CHARS,
             history_attach_threshold_chars: DEFAULT_HISTORY_ATTACH_THRESHOLD_CHARS,
+            supports_document_attachments: true,
+            force_attach_history_as_document: false,
+            handoff_from_provider: None,
             skills: Vec::new(),
         }
     }
@@ -276,8 +285,13 @@ impl WebPromptCompiler {
 
         // 1. Đóng gói lịch sử hội thoại khi mở cuộc trò chuyện mới (PriorHistoryPackager).
         let history_pkg = if input.is_new_conversation && !req.prior_history.is_empty() {
-            let pkg =
-                package_prior_history(&req.prior_history, input.history_attach_threshold_chars);
+            let pkg = package_prior_history(
+                &req.prior_history,
+                input.history_attach_threshold_chars,
+                input.supports_document_attachments,
+                input.force_attach_history_as_document,
+                input.handoff_from_provider.as_deref(),
+            );
             metrics.history = pkg.raw_chars;
             if let Some(doc) = pkg.document_attachment {
                 document_attachments.push(doc);
@@ -672,8 +686,12 @@ impl WebPromptCompiler {
         metrics.final_prompt = final_prompt.chars().count();
 
         if let Some(ref mut fallback) = fallback_prompt_without_documents {
-            let merged = format!("{final_prompt}\n\n{fallback}");
-            *fallback = trim_head_tail(&merged, input.max_prompt_chars, 0.55);
+            let replaced = history_pkg
+                .as_deref()
+                .filter(|h| !h.is_empty() && final_prompt.contains(h))
+                .map(|h| final_prompt.replacen(h, fallback, 1))
+                .unwrap_or_else(|| format!("{final_prompt}\n\n{fallback}"));
+            *fallback = trim_head_tail(&replaced, input.max_prompt_chars, 0.55);
         }
 
         PromptCompileResult {
@@ -1020,6 +1038,9 @@ struct PackagedPriorHistory {
 fn package_prior_history(
     turns: &[NormalizedTurn],
     attach_threshold_chars: usize,
+    supports_document_attachments: bool,
+    force_attach_as_document: bool,
+    handoff_from_provider: Option<&str>,
 ) -> PackagedPriorHistory {
     let mut raw_chars = 0usize;
     let recent_keep_start = turns.len().saturating_sub(RECENT_TOOL_KEEP_TURNS);
@@ -1065,9 +1086,41 @@ fn package_prior_history(
 
     let transcript = entries.join("\n\n");
     let transcript_chars = transcript.chars().count();
-    if transcript_chars <= attach_threshold_chars {
+    let handoff_note = handoff_from_provider.map(|prev| {
+        format!(
+            "[CHUYỂN TIẾP PHIÊN LÀM VIỆC]\nMình vừa chuyển cuộc trò chuyện này từ `{prev}` sang bạn. Hãy tiếp nối liền mạch ngữ cảnh các lượt trước dưới đây rồi xử lý yêu cầu mới nhất của mình."
+        )
+    });
+
+    if !supports_document_attachments {
+        let history_block = if transcript_chars <= attach_threshold_chars {
+            format!("[NGỮ CẢNH CÁC LƯỢT TRƯỚC]\n{transcript}")
+        } else {
+            format!(
+                "[NGỮ CẢNH RÚT GỌN TỪ CÁC LƯỢT TRƯỚC]\n{}",
+                trim_head_tail(&transcript, 12_000, 0.35)
+            )
+        };
+        let inline_text = match handoff_note {
+            Some(note) => format!("{note}\n\n{history_block}"),
+            None => history_block,
+        };
         return PackagedPriorHistory {
-            inline_text: format!("[NGỮ CẢNH CÁC LƯỢT TRƯỚC]\n{transcript}"),
+            inline_text,
+            fallback_text: None,
+            document_attachment: None,
+            raw_chars,
+        };
+    }
+
+    if !force_attach_as_document && transcript_chars <= attach_threshold_chars {
+        let history_block = format!("[NGỮ CẢNH CÁC LƯỢT TRƯỚC]\n{transcript}");
+        let inline_text = match handoff_note {
+            Some(note) => format!("{note}\n\n{history_block}"),
+            None => history_block,
+        };
+        return PackagedPriorHistory {
+            inline_text,
             fallback_text: None,
             document_attachment: None,
             raw_chars,
@@ -1087,11 +1140,15 @@ fn package_prior_history(
     }
     tail_rev.reverse();
 
-    let mut inline_parts = vec![build_history_attachment_pointer(
+    let mut inline_parts = Vec::new();
+    if let Some(note) = &handoff_note {
+        inline_parts.push(note.clone());
+    }
+    inline_parts.push(build_history_attachment_pointer(
         "conversation-history.txt",
         transcript_chars,
         turns.len(),
-    )];
+    ));
     if let Some(anchor) = first_user_anchor {
         inline_parts.push(format!("[Mục tiêu ban đầu]\n{anchor}"));
     }
@@ -1099,10 +1156,18 @@ fn package_prior_history(
         inline_parts.push(format!("[Diễn biến gần nhất]\n{}", tail_rev.join("\n\n")));
     }
 
-    let fallback = format!(
-        "[NGỮ CẢNH RÚT GỌN TỪ CÁC LƯỢT TRƯỚC]\n{}",
-        trim_head_tail(&transcript, 12_000, 0.35)
-    );
+    let fallback_body = if transcript_chars <= 12_000 {
+        format!("[NGỮ CẢNH CÁC LƯỢT TRƯỚC]\n{transcript}")
+    } else {
+        format!(
+            "[NGỮ CẢNH RÚT GỌN TỪ CÁC LƯỢT TRƯỚC]\n{}",
+            trim_head_tail(&transcript, 12_000, 0.35)
+        )
+    };
+    let fallback = match handoff_note {
+        Some(note) => format!("{note}\n\n{fallback_body}"),
+        None => fallback_body,
+    };
     PackagedPriorHistory {
         inline_text: inline_parts.join("\n\n"),
         fallback_text: Some(fallback),
@@ -1740,5 +1805,63 @@ mod tests {
         assert!(codex_out.final_prompt.contains("apply_patch"));
         assert!(codex_out.final_prompt.contains("tools.describe"));
         assert!(!codex_out.final_prompt.contains("[NGỮ CẢNH TRỢ LÝ]"));
+    }
+
+    #[test]
+    fn cross_provider_handoff_attaches_txt_only_when_supported() {
+        let req = NormalizedCodexRequest {
+            thread_id: Some("thr_handoff".into()),
+            prior_history: vec![
+                NormalizedTurn {
+                    id: None,
+                    role: NormalizedTurnRole::User,
+                    content: "Mình đang chọn framework làm app iOS".into(),
+                    tool_name: None,
+                    call_id: None,
+                    is_user_text: true,
+                },
+                NormalizedTurn {
+                    id: None,
+                    role: NormalizedTurnRole::Assistant,
+                    content: "Bạn nên dùng SwiftUI nếu chỉ làm iOS.".into(),
+                    tool_name: None,
+                    call_id: None,
+                    is_user_text: false,
+                },
+            ],
+            latest_user_instruction: Some("chọn swift nhé".into()),
+            ..base_req()
+        };
+
+        // Provider hỗ trợ .txt (Gemini/ChatGPT/Claude/M365) -> ép đính kèm conversation-history.txt khi handoff.
+        let mut with_txt = PromptCompileInput::new(&req, true);
+        with_txt.supports_document_attachments = true;
+        with_txt.force_attach_history_as_document = true;
+        with_txt.handoff_from_provider = Some("gemini".into());
+        let out_txt = WebPromptCompiler::compile(&with_txt);
+        assert_eq!(out_txt.document_attachments.len(), 1);
+        assert_eq!(
+            out_txt.document_attachments[0].name,
+            "conversation-history.txt"
+        );
+        assert!(out_txt
+            .final_prompt
+            .contains("[CHUYỂN TIẾP PHIÊN LÀM VIỆC]"));
+        assert!(out_txt.fallback_prompt_without_documents.is_some());
+
+        // Provider không hỗ trợ .txt (Duck.ai/AI Studio) -> không tạo file giả, nhúng inline.
+        let mut inline_only = PromptCompileInput::new(&req, true);
+        inline_only.supports_document_attachments = false;
+        inline_only.force_attach_history_as_document = true;
+        inline_only.handoff_from_provider = Some("gemini".into());
+        let out_inline = WebPromptCompiler::compile(&inline_only);
+        assert!(out_inline.document_attachments.is_empty());
+        assert!(out_inline
+            .final_prompt
+            .contains("[CHUYỂN TIẾP PHIÊN LÀM VIỆC]"));
+        assert!(out_inline
+            .final_prompt
+            .contains("Bạn nên dùng SwiftUI nếu chỉ làm iOS."));
+        assert!(out_inline.fallback_prompt_without_documents.is_none());
     }
 }

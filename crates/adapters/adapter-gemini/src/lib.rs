@@ -175,6 +175,10 @@ impl WebTextTurnProvider for GeminiAdapter {
         GEMINI_ORIGIN
     }
 
+    fn supports_document_attachments(&self) -> bool {
+        true
+    }
+
     async fn run_text_turn(
         &self,
         surface: &AcquiredSurfaceDescriptor,

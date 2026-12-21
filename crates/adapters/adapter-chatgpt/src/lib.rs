@@ -389,6 +389,10 @@ impl WebTextTurnProvider for ChatGptAdapter {
         CHATGPT_ORIGIN
     }
 
+    fn supports_document_attachments(&self) -> bool {
+        true
+    }
+
     async fn run_text_turn(
         &self,
         surface: &AcquiredSurfaceDescriptor,
@@ -433,6 +437,7 @@ impl WebTextTurnProvider for ChatGptAdapter {
             .select_model_if_needed(&session, &input.model_slug)
             .await;
 
+        let mut prompt_to_send = input.prompt.clone();
         if !input.documents.is_empty() {
             let files: Vec<InMemoryFile> =
                 if let Some(cid) = input.existing_conversation_id.as_deref() {
@@ -442,7 +447,7 @@ impl WebTextTurnProvider for ChatGptAdapter {
                     input.documents.iter().map(InMemoryFile::from).collect()
                 };
             if !files.is_empty() {
-                let _ = attach_in_memory_files(
+                let attach_res = attach_in_memory_files(
                     &session,
                     CHATGPT_DOCUMENT_FILE_INPUT,
                     &files,
@@ -450,6 +455,11 @@ impl WebTextTurnProvider for ChatGptAdapter {
                     Duration::from_secs(10),
                 )
                 .await;
+                if attach_res.is_err() {
+                    if let Some(fallback) = input.fallback_prompt_without_documents.clone() {
+                        prompt_to_send = fallback;
+                    }
+                }
             }
         }
 
@@ -468,7 +478,7 @@ impl WebTextTurnProvider for ChatGptAdapter {
             .insert_text(
                 &session,
                 CHATGPT_COMPOSER,
-                &input.prompt,
+                &prompt_to_send,
                 InsertTextOptions::default(),
                 Duration::from_secs(10),
             )

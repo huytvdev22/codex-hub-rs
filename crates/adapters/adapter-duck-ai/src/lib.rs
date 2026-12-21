@@ -10,7 +10,8 @@ use hub_cdp::{
 };
 use hub_core::{
     AcquiredSurfaceDescriptor, DiscoveredModel, HubError, ModelDiscoveryProvider, ProviderId,
-    TurnTimingBreakdown, WebTextTurnInput, WebTextTurnOutput, WebTextTurnProvider,
+    TurnExecutionPhase, TurnPhaseSink, TurnTimingBreakdown, WebTextTurnInput, WebTextTurnOutput,
+    WebTextTurnProvider,
 };
 use hub_protocol::html_to_clean_markdown;
 use selectors::*;
@@ -21,6 +22,60 @@ use tokio::sync::Mutex;
 
 pub const DUCK_AI_ORIGIN: &str = "https://duck.ai";
 pub const DUCK_AI_DEFAULT_AUTO_MODEL: &str = "duck-ai/auto";
+pub const DUCK_AI_COMPOSER_SAFE_MAX_CHARS: usize = 15_800;
+
+/// Duck.ai giới hạn cứng 16.000 ký tự mỗi tin nhắn trong composer.
+/// Giữ lại 30% phần đầu và 70% phần đuôi (chứa yêu cầu/tool_result và nhắc format) nếu vượt ngưỡng.
+pub fn clamp_duck_ai_prompt_length(prompt: &str, max_chars: usize) -> String {
+    let char_count = prompt.chars().count();
+    if char_count <= max_chars {
+        return prompt.to_string();
+    }
+    let marker = "\n\n... [Đã rút gọn phần giữa để đáp ứng giới hạn 16.000 ký tự/tin nhắn của Duck.ai] ...\n\n";
+    let marker_chars = marker.chars().count();
+    let budget = max_chars.saturating_sub(marker_chars);
+    let head_limit = (budget * 3) / 10;
+    let tail_limit = budget.saturating_sub(head_limit);
+    let head: String = prompt.chars().take(head_limit).collect();
+    let tail: String = if tail_limit > 0 {
+        prompt
+            .chars()
+            .skip(char_count.saturating_sub(tail_limit))
+            .collect()
+    } else {
+        String::new()
+    };
+    format!("{head}{marker}{tail}")
+}
+
+/// Trích xuất `chatID` từ URL Duck.ai (`https://duck.ai/?chatID=...`).
+pub fn parse_duck_ai_conversation_id(raw_url: &str) -> Option<String> {
+    let query = raw_url.split_once('?')?.1.split('#').next().unwrap_or("");
+    for pair in query.split('&') {
+        let Some((k, v)) = pair.split_once('=') else {
+            continue;
+        };
+        if k == "chatID" {
+            let trimmed = v.trim();
+            if (8..=128).contains(&trimmed.len())
+                && trimmed
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+            {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Tạo URL hội thoại Duck.ai chuẩn dạng `https://duck.ai/?chatID=<id>`.
+pub fn build_duck_ai_conversation_url(base_url: &str, conversation_id: &str) -> String {
+    format!(
+        "{}/?chatID={conversation_id}",
+        base_url.trim_end_matches('/')
+    )
+}
 
 pub fn normalize_duck_model_slug(label: &str) -> String {
     let mut out = String::new();
@@ -274,15 +329,42 @@ impl WebTextTurnProvider for DuckAiAdapter {
         surface: &AcquiredSurfaceDescriptor,
         input: WebTextTurnInput,
     ) -> Result<WebTextTurnOutput, HubError> {
+        self.run_text_turn_with_sink(surface, input, None).await
+    }
+
+    async fn run_text_turn_with_sink(
+        &self,
+        surface: &AcquiredSurfaceDescriptor,
+        input: WebTextTurnInput,
+        phase_sink: Option<Arc<dyn TurnPhaseSink>>,
+    ) -> Result<WebTextTurnOutput, HubError> {
+        let notify_phase = |phase: TurnExecutionPhase| {
+            if let Some(sink) = &phase_sink {
+                sink.on_phase(phase);
+            }
+        };
+
         let turn_start = Instant::now();
+        notify_phase(TurnExecutionPhase::Navigating);
         let (session, cdp_connect_ms) = self.get_or_connect_session(surface).await?;
+        let target_url = input
+            .existing_conversation_id
+            .as_deref()
+            .filter(|id| !id.trim().is_empty())
+            .map(|id| build_duck_ai_conversation_url(self.base_url(), id.trim()))
+            .unwrap_or_else(|| self.base_url().to_string());
         let cur_url: String = session
             .eval_json("location.href", Duration::from_secs(3))
             .await
             .unwrap_or_default();
-        if !cur_url.starts_with(self.base_url()) {
+        let need_navigate = if let Some(expected_id) = input.existing_conversation_id.as_deref() {
+            parse_duck_ai_conversation_id(&cur_url).as_deref() != Some(expected_id.trim())
+        } else {
+            !cur_url.starts_with(self.base_url())
+        };
+        if need_navigate {
             session
-                .navigate(self.base_url(), Duration::from_secs(25))
+                .navigate(&target_url, Duration::from_secs(25))
                 .await?;
         }
         wait_for_selector(
@@ -314,21 +396,47 @@ impl WebTextTurnProvider for DuckAiAdapter {
 
         let actions_json =
             serde_json::to_string(DUCK_MESSAGE_ACTIONS).unwrap_or_else(|_| "\"\"".to_string());
-        let baseline_count: usize = session
-            .eval_json(
-                &format!("(() => document.querySelectorAll({actions_json}).length)()"),
-                Duration::from_secs(3),
-            )
+        let copy_json =
+            serde_json::to_string(DUCK_COPY_BUTTON).unwrap_or_else(|_| "\"\"".to_string());
+        let stop_json =
+            serde_json::to_string(DUCK_STOP_BUTTON).unwrap_or_else(|_| "\"\"".to_string());
+        let limit_json =
+            serde_json::to_string(DUCK_USAGE_LIMIT_BANNER).unwrap_or_else(|_| "\"\"".to_string());
+        let err_json =
+            serde_json::to_string(DUCK_ERROR_BANNER).unwrap_or_else(|_| "\"\"".to_string());
+        let live_json =
+            serde_json::to_string(DUCK_LIVE_REGION).unwrap_or_else(|_| "\"\"".to_string());
+
+        let baseline_js = format!(
+            r#"(() => {{
+                const h3s = Array.from(document.querySelectorAll('h3')).filter(el => (el.textContent || '').trim() === 'Duck.ai said');
+                const acts = Array.from(document.querySelectorAll({actions_json}));
+                return {{ h3Count: h3s.length, actCount: acts.length }};
+            }})()"#
+        );
+        let baseline_val = session
+            .eval_value(&baseline_js, Duration::from_secs(3))
             .await
-            .unwrap_or(0);
+            .unwrap_or(serde_json::Value::Null);
+        let baseline_h3_count = baseline_val
+            .get("h3Count")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as usize;
+        let baseline_act_count = baseline_val
+            .get("actCount")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as usize;
 
         let _ = handle_duck_compaction_if_needed(&session).await;
+        notify_phase(TurnExecutionPhase::Submitting);
+        let safe_prompt =
+            clamp_duck_ai_prompt_length(&input.prompt, DUCK_AI_COMPOSER_SAFE_MAX_CHARS);
         let driver = HumanInteractionDriver::new(self.config.interaction_profile);
         driver
             .insert_text(
                 &session,
                 DUCK_COMPOSER,
-                &input.prompt,
+                &safe_prompt,
                 InsertTextOptions::default(),
                 Duration::from_secs(10),
             )
@@ -361,22 +469,28 @@ impl WebTextTurnProvider for DuckAiAdapter {
                 .await;
         }
         let time_to_submit_ms = turn_start.elapsed().as_millis() as u64;
+        notify_phase(TurnExecutionPhase::Generating);
 
-        let stop_json =
-            serde_json::to_string(DUCK_STOP_BUTTON).unwrap_or_else(|_| "\"\"".to_string());
-        let limit_json =
-            serde_json::to_string(DUCK_USAGE_LIMIT_BANNER).unwrap_or_else(|_| "\"\"".to_string());
         let hard_timeout = Duration::from_millis(self.config.hard_timeout_ms);
         let idle_timeout = Duration::from_millis(self.config.idle_timeout_ms);
+        let no_start_timeout = Duration::from_secs(45);
         let mut last_activity = Instant::now();
+        let mut first_response_seen = false;
         let mut last_len = 0usize;
         let mut stable_cycles = 0u32;
+        let poll_started = Instant::now();
 
         let raw_html = loop {
             if turn_start.elapsed() >= hard_timeout {
                 return Err(HubError::BrowserHardTimeout {
                     elapsed_ms: turn_start.elapsed().as_millis() as u64,
                     message: "Quá thời gian tối đa chờ Duck.ai phản hồi.".to_string(),
+                });
+            }
+            if !first_response_seen && poll_started.elapsed() >= no_start_timeout {
+                return Err(HubError::BrowserIdleTimeout {
+                    elapsed_ms: poll_started.elapsed().as_millis() as u64,
+                    message: "Duck.ai không bắt đầu sinh phản hồi sau 45 giây (kiểm tra Show Browser hoặc selector Send/limit).".to_string(),
                 });
             }
             if last_activity.elapsed() >= idle_timeout {
@@ -387,16 +501,82 @@ impl WebTextTurnProvider for DuckAiAdapter {
             }
             let poll_js = format!(
                 r#"(() => {{
-                    const acts = Array.from(document.querySelectorAll({actions_json}));
-                    const generating = Boolean(document.querySelector({stop_json}));
-                    const limitEl = document.querySelector({limit_json});
-                    const limitText = limitEl ? (limitEl.innerText || limitEl.textContent || '').trim() : '';
-                    if (acts.length <= {baseline_count}) {{
-                        return {{ count: acts.length, generating, html: '', len: 0, limitText }};
+                    const isVisible = (el) => {{
+                        if (!el) return false;
+                        const r = el.getBoundingClientRect();
+                        if (r.width <= 0 || r.height <= 0) return false;
+                        const s = window.getComputedStyle(el);
+                        return s.display !== 'none' && s.visibility !== 'hidden';
+                    }};
+                    const generating = Array.from(document.querySelectorAll({stop_json})).some(isVisible);
+                    const liveText = Array.from(document.querySelectorAll({live_json}))
+                        .map(el => (el.textContent || '').trim()).join(' ');
+                    const announcedDone = /response complete/i.test(liveText);
+                    let limitText = '';
+                    for (const el of document.querySelectorAll({limit_json} + ', ' + {err_json})) {{
+                        if (!isVisible(el)) continue;
+                        const t = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
+                        if (t && t.length <= 320 && !/<webResponse|<tool_call|```/.test(t) &&
+                            /daily\s+(?:usage\s+)?limit|rate\s+limit|too\s+many\s+requests|please\s+try\s+a\s+shorter\s+message/i.test(t)) {{
+                            limitText = t;
+                            break;
+                        }}
                     }}
-                    const container = acts[acts.length - 1].parentElement || document.body;
-                    const txt = container.innerText || container.textContent || '';
-                    return {{ count: acts.length, generating, html: container.innerHTML || '', len: txt.length, limitText }};
+                    const findTurnContainer = (heading) => {{
+                        let current = heading.parentElement;
+                        let best = current || heading;
+                        while (current && current !== document.body && current.tagName !== 'MAIN') {{
+                            const allH3 = Array.from(current.querySelectorAll('h3'));
+                            const hasUser = allH3.some(h => (h.textContent || '').trim() === 'You said');
+                            const aiCount = allH3.filter(h => (h.textContent || '').trim() === 'Duck.ai said').length;
+                            if (hasUser || aiCount !== 1) break;
+                            best = current;
+                            if (current.querySelector('button[aria-label="Copy to clipboard"]')) break;
+                            current = current.parentElement;
+                        }}
+                        return best;
+                    }};
+                    const h3s = Array.from(document.querySelectorAll('h3')).filter(el => (el.textContent || '').trim() === 'Duck.ai said');
+                    const acts = Array.from(document.querySelectorAll({actions_json}));
+                    let container = null;
+                    let hasNew = false;
+                    if (h3s.length > {baseline_h3_count}) {{
+                        container = findTurnContainer(h3s[h3s.length - 1]);
+                        hasNew = true;
+                    }} else if (acts.length > {baseline_act_count}) {{
+                        container = acts[acts.length - 1].parentElement || document.body;
+                        hasNew = true;
+                    }}
+                    if (!hasNew || !container) {{
+                        return {{ hasNew: false, generating, announcedDone, hasCopy: false, html: '', len: 0, limitText }};
+                    }}
+                    const hasCopy = Boolean(container.querySelector({copy_json}));
+                    const rawLen = (container.textContent || '').trim().length;
+                    if (generating) {{
+                        return {{ hasNew: true, generating: true, announcedDone, hasCopy, html: '', len: rawLen, limitText }};
+                    }}
+                    const clone = container.cloneNode(true);
+                    for (const h3 of Array.from(clone.querySelectorAll('h3'))) {{
+                        if ((h3.textContent || '').trim() === 'Duck.ai said') {{
+                            const next = h3.nextElementSibling;
+                            if (next && !['P','PRE','UL','OL'].includes(next.tagName) && (next.textContent || '').trim().length <= 40 && !next.querySelector('p, pre, code')) {{
+                                next.remove();
+                            }}
+                            h3.remove();
+                        }}
+                    }}
+                    for (const btn of Array.from(clone.querySelectorAll('button'))) {{
+                        const label = (btn.getAttribute('aria-label') || btn.textContent || '').trim();
+                        if (/^(?:show|hide)\s+reasoning\b/i.test(label)) {{
+                            const pid = btn.getAttribute('aria-controls');
+                            if (pid) clone.querySelector('#' + CSS.escape(pid))?.remove();
+                        }}
+                        btn.remove();
+                    }}
+                    for (const bar of Array.from(clone.querySelectorAll({actions_json}))) bar.remove();
+                    for (const hid of Array.from(clone.querySelectorAll('[aria-hidden="true"]'))) hid.remove();
+                    const cleanedLen = (clone.textContent || '').trim().length;
+                    return {{ hasNew: true, generating: false, announcedDone, hasCopy, html: clone.innerHTML || '', len: cleanedLen, limitText }};
                 }})()"#
             );
             let val = session
@@ -404,27 +584,45 @@ impl WebTextTurnProvider for DuckAiAdapter {
                 .await
                 .unwrap_or(serde_json::Value::Null);
             let limit_text = val.get("limitText").and_then(|v| v.as_str()).unwrap_or("");
-            if let Some(msg) = detect_duck_limit_text(limit_text) {
-                return Err(HubError::QuotaExhausted {
-                    provider: ProviderId::DuckAi,
-                    profile_id: surface.profile_id.clone(),
-                    reset_at: None,
-                    message: msg,
-                });
+            if !limit_text.is_empty() {
+                if limit_text.to_ascii_lowercase().contains("shorter message") {
+                    return Err(HubError::InvalidRequest(format!(
+                        "Duck.ai từ chối tin nhắn quá dài: {limit_text}"
+                    )));
+                }
+                if let Some(msg) = detect_duck_limit_text(limit_text) {
+                    return Err(HubError::QuotaExhausted {
+                        provider: ProviderId::DuckAi,
+                        profile_id: surface.profile_id.clone(),
+                        reset_at: None,
+                        message: msg,
+                    });
+                }
             }
-            let count = val.get("count").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            let has_new = val.get("hasNew").and_then(|v| v.as_bool()).unwrap_or(false);
             let generating = val
                 .get("generating")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
+            let announced_done = val
+                .get("announcedDone")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let has_copy = val
+                .get("hasCopy")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             let len = val.get("len").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-            if generating || len != last_len {
+            if has_new && len > 0 {
+                first_response_seen = true;
+            }
+            if len != last_len {
                 last_activity = Instant::now();
                 last_len = len;
                 stable_cycles = 0;
-            } else if count > baseline_count && len > 0 {
+            } else if has_new && len > 0 && !generating {
                 stable_cycles += 1;
-                if stable_cycles >= 3 {
+                if stable_cycles >= 3 || (announced_done && has_copy && stable_cycles >= 1) {
                     break val
                         .get("html")
                         .and_then(|v| v.as_str())
@@ -435,8 +633,7 @@ impl WebTextTurnProvider for DuckAiAdapter {
             tokio::time::sleep(Duration::from_millis(250)).await;
         };
 
-        let copy_json =
-            serde_json::to_string(DUCK_COPY_BUTTON).unwrap_or_else(|_| "\"\"".to_string());
+        notify_phase(TurnExecutionPhase::Extracting);
         let clicked_copy: bool = session
             .eval_json(
                 &format!(
@@ -477,9 +674,16 @@ impl WebTextTurnProvider for DuckAiAdapter {
             )
         };
 
+        let after_url: String = session
+            .eval_json("location.href", Duration::from_secs(2))
+            .await
+            .unwrap_or_default();
+        let conversation_id =
+            parse_duck_ai_conversation_id(&after_url).or(input.existing_conversation_id);
+
         Ok(WebTextTurnOutput {
             raw_response,
-            conversation_id: None,
+            conversation_id,
             extraction_source,
             elapsed_ms: turn_start.elapsed().as_millis() as u64,
             timing: TurnTimingBreakdown {
@@ -560,5 +764,23 @@ mod tests {
             custom_instructions: Some("Trả lời ngắn gọn".into()),
         };
         assert_eq!(cfg.tone.as_deref(), Some("concise"));
+    }
+
+    #[test]
+    fn clamps_long_prompt_and_parses_duck_chat_id() {
+        let short = "hello duck";
+        assert_eq!(clamp_duck_ai_prompt_length(short, 100), short);
+
+        let long = format!("HEAD-{}TAIL", "x".repeat(200));
+        let clamped = clamp_duck_ai_prompt_length(&long, 120);
+        assert!(clamped.chars().count() <= 120);
+        assert!(clamped.starts_with("HEAD-"));
+        assert!(clamped.ends_with("TAIL"));
+
+        assert_eq!(
+            parse_duck_ai_conversation_id("https://duck.ai/?chatID=abc12345_xyz-99"),
+            Some("abc12345_xyz-99".to_string())
+        );
+        assert_eq!(parse_duck_ai_conversation_id("https://duck.ai/"), None);
     }
 }

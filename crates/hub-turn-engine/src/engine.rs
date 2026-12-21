@@ -996,12 +996,21 @@ impl WebTurnEngine {
             .clone()
             .or_else(|| catalog_entry.and_then(|e| e.reasoning_override));
 
-        let conv_key = req
-            .normalized
-            .thread_id
-            .clone()
-            .filter(|s| !s.trim().is_empty());
-        let prev_conv = conv_key.as_deref().and_then(|k| self.conversations.get(k));
+        let conv_key = req.normalized.thread_id.clone().filter(|s| {
+            let t = s.trim();
+            !t.is_empty() && t != "default"
+        });
+        let raw_prev_conv = conv_key.as_deref().and_then(|k| self.conversations.get(k));
+        let persisted_provider = conv_key
+            .as_deref()
+            .and_then(|k| self.thread_providers.get(k));
+        let previous_provider = raw_prev_conv
+            .as_ref()
+            .map(|c| c.provider)
+            .or(persisted_provider);
+        let switched_from_provider = previous_provider.filter(|prev| *prev != provider);
+        // Chỉ giữ `prev_conv` nếu vẫn cùng provider — tránh rò rỉ profile/refresh khi đổi provider.
+        let prev_conv = raw_prev_conv.filter(|c| c.provider == provider);
         let persisted_profile = if prev_conv.is_none() {
             conv_key
                 .as_deref()
@@ -1139,10 +1148,16 @@ impl WebTurnEngine {
             } else {
                 let mut compile_input =
                     PromptCompileInput::new(&req.normalized, existing_conv_id.is_none());
+                let supports_docs = adapter.supports_document_attachments();
                 compile_input.is_windows_shell = self.config.is_windows_shell;
                 compile_input.include_bridge_refresh = include_refresh;
                 compile_input.has_tool_executor = has_tool_executor;
                 compile_input.include_system_instructions = include_system_instructions;
+                compile_input.supports_document_attachments = supports_docs;
+                compile_input.force_attach_history_as_document =
+                    switched_from_provider.is_some() && supports_docs;
+                compile_input.handoff_from_provider =
+                    switched_from_provider.map(|p| p.as_slug().to_string());
                 if !matches!(req.client_type, TurnClientType::Assistant)
                     && !req.normalized.structured_json_output
                 {
@@ -1395,7 +1410,11 @@ impl WebTurnEngine {
                                 had_protocol_warning: proto_attempt > 0,
                             });
                             let _ = self.thread_profiles.bind(k, provider, &profile_id);
-                            let _ = self.thread_providers.bind(k, provider);
+                            let _ = self.thread_providers.bind_with_model(
+                                k,
+                                provider,
+                                &req.normalized.model,
+                            );
                         }
                         surface_guard.disarm();
                         let _ = self
@@ -1470,7 +1489,11 @@ impl WebTurnEngine {
                                 had_protocol_warning: proto_attempt > 0,
                             });
                             let _ = self.thread_profiles.bind(k, provider, &profile_id);
-                            let _ = self.thread_providers.bind(k, provider);
+                            let _ = self.thread_providers.bind_with_model(
+                                k,
+                                provider,
+                                &req.normalized.model,
+                            );
                         }
                         surface_guard.disarm();
                         let _ = self

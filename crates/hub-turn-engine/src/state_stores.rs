@@ -19,6 +19,8 @@ const RESPONSES_STATE_FILE: &str = "responses-state.json";
 pub struct ThreadProviderBinding {
     pub thread_id: String,
     pub provider: ProviderId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
     pub updated_at_ms: u64,
 }
 
@@ -40,16 +42,43 @@ impl ThreadProviderBindingStore {
     }
 
     pub fn get(&self, thread_id: &str) -> Option<ProviderId> {
-        self.entries
-            .lock()
-            .ok()?
-            .get(thread_id.trim())
-            .map(|b| b.provider)
+        self.get_binding(thread_id).map(|b| b.provider)
+    }
+
+    pub fn get_binding(&self, thread_id: &str) -> Option<ThreadProviderBinding> {
+        let tid = thread_id.trim();
+        if tid.is_empty() || tid == "default" {
+            return None;
+        }
+        self.entries.lock().ok()?.get(tid).cloned()
     }
 
     pub fn bind(&self, thread_id: &str, provider: ProviderId) -> Result<(), HubError> {
+        self.bind_internal(thread_id, provider, None)
+    }
+
+    pub fn bind_with_model(
+        &self,
+        thread_id: &str,
+        provider: ProviderId,
+        model_id: &str,
+    ) -> Result<(), HubError> {
+        let clean_model = model_id.trim();
+        self.bind_internal(
+            thread_id,
+            provider,
+            (!clean_model.is_empty()).then(|| clean_model.to_string()),
+        )
+    }
+
+    fn bind_internal(
+        &self,
+        thread_id: &str,
+        provider: ProviderId,
+        model_id: Option<String>,
+    ) -> Result<(), HubError> {
         let tid = thread_id.trim();
-        if tid.is_empty() {
+        if tid.is_empty() || tid == "default" {
             return Ok(());
         }
         let snapshot = {
@@ -62,6 +91,7 @@ impl ThreadProviderBindingStore {
                 ThreadProviderBinding {
                     thread_id: tid.to_string(),
                     provider,
+                    model_id,
                     updated_at_ms: unix_now_ms(),
                 },
             );

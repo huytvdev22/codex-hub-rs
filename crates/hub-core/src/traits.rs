@@ -205,6 +205,11 @@ pub trait WebTextTurnProvider: Send + Sync {
 
     fn origin_url(&self) -> &'static str;
 
+    /// Cho biết adapter có hỗ trợ đính kèm tệp văn bản (vd `conversation-history.txt`) hay không.
+    fn supports_document_attachments(&self) -> bool {
+        false
+    }
+
     async fn run_text_turn(
         &self,
         surface: &AcquiredSurfaceDescriptor,

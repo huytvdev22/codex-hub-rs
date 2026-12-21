@@ -272,6 +272,10 @@ impl WebTextTurnProvider for M365CopilotAdapter {
         M365_ORIGIN
     }
 
+    fn supports_document_attachments(&self) -> bool {
+        true
+    }
+
     async fn run_text_turn(
         &self,
         surface: &AcquiredSurfaceDescriptor,
@@ -317,9 +321,14 @@ impl WebTextTurnProvider for M365CopilotAdapter {
             .await
             .unwrap_or(0);
 
+        let mut prompt_to_send = input.prompt.clone();
         if !input.documents.is_empty() {
             let files: Vec<InMemoryFile> = input.documents.iter().map(InMemoryFile::from).collect();
-            let _ = attach_files_via_plus_menu(&session, &files).await;
+            if attach_files_via_plus_menu(&session, &files).await.is_err() {
+                if let Some(fallback) = input.fallback_prompt_without_documents.clone() {
+                    prompt_to_send = fallback;
+                }
+            }
         }
 
         let driver = HumanInteractionDriver::new(self.config.interaction_profile);
@@ -327,7 +336,7 @@ impl WebTextTurnProvider for M365CopilotAdapter {
             .insert_text(
                 &session,
                 M365_EDITOR,
-                &input.prompt,
+                &prompt_to_send,
                 InsertTextOptions::default(),
                 Duration::from_secs(10),
             )

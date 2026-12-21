@@ -15,6 +15,7 @@ pub const DUCK_STOP_BUTTON: &str = concat!(
     "button[aria-label=\"Stop generating\"], ",
     "button[aria-label=\"Stop response\"]"
 );
+pub const DUCK_LIVE_REGION: &str = "[aria-live=\"polite\"]";
 pub const DUCK_MODEL_MENU: &str = "[role=\"menu\"][aria-label=\"Choose a model\"]";
 pub const DUCK_MODEL_MENU_ITEM: &str =
     "[role=\"menu\"][aria-label=\"Choose a model\"] [role=\"menuitemradio\"]";

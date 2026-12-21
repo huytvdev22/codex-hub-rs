@@ -320,6 +320,10 @@ impl WebTextTurnProvider for ClaudeAdapter {
         CLAUDE_ORIGIN
     }
 
+    fn supports_document_attachments(&self) -> bool {
+        true
+    }
+
     async fn run_text_turn(
         &self,
         surface: &AcquiredSurfaceDescriptor,
@@ -403,9 +407,10 @@ impl WebTextTurnProvider for ClaudeAdapter {
             let _ = select_claude_effort_level(&session, effort).await;
         }
 
+        let mut prompt_to_send = input.prompt.clone();
         if !input.documents.is_empty() {
             let files: Vec<InMemoryFile> = input.documents.iter().map(InMemoryFile::from).collect();
-            let _ = attach_in_memory_files(
+            let attach_res = attach_in_memory_files(
                 &session,
                 CLAUDE_FILE_INPUT,
                 &files,
@@ -413,6 +418,11 @@ impl WebTextTurnProvider for ClaudeAdapter {
                 Duration::from_secs(10),
             )
             .await;
+            if attach_res.is_err() {
+                if let Some(fallback) = input.fallback_prompt_without_documents.clone() {
+                    prompt_to_send = fallback;
+                }
+            }
         }
 
         let msg_sel_json =
@@ -430,7 +440,7 @@ impl WebTextTurnProvider for ClaudeAdapter {
             .insert_text(
                 &session,
                 CLAUDE_COMPOSER,
-                &input.prompt,
+                &prompt_to_send,
                 InsertTextOptions::default(),
                 Duration::from_secs(10),
             )

@@ -643,8 +643,9 @@ pub async fn responses_unsupported_get() -> Response {
 pub async fn create_response(
     State(state): State<ApiAppState>,
     headers: axum::http::HeaderMap,
-    Json(raw): Json<Value>,
+    Json(mut raw): Json<Value>,
 ) -> Response {
+    inject_header_thread_identity(&headers, &mut raw);
     let client_type = infer_client_type(&headers, &raw);
     execute_responses_flow(state, raw, false, false, client_type).await
 }
@@ -661,8 +662,9 @@ pub async fn create_response(
 pub async fn compact_response(
     State(state): State<ApiAppState>,
     headers: axum::http::HeaderMap,
-    Json(raw): Json<Value>,
+    Json(mut raw): Json<Value>,
 ) -> Response {
+    inject_header_thread_identity(&headers, &mut raw);
     let client_type = infer_client_type(&headers, &raw);
     execute_responses_flow(state, raw, true, false, client_type).await
 }
@@ -1015,6 +1017,50 @@ fn infer_client_type(headers: &axum::http::HeaderMap, raw: &Value) -> TurnClient
         TurnClientType::Codex
     } else {
         TurnClientType::Api
+    }
+}
+
+fn inject_header_thread_identity(headers: &axum::http::HeaderMap, raw: &mut Value) {
+    let Some(obj) = raw.as_object_mut() else {
+        return;
+    };
+    let header_val = |name: &str| {
+        headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "default")
+            .map(ToOwned::to_owned)
+    };
+    let header_turn_meta = header_val("x-codex-turn-metadata");
+    let header_conv_key =
+        header_val("x-codex-conversation-key").or_else(|| header_val("x-codex-thread-id"));
+
+    if header_turn_meta.is_none() && header_conv_key.is_none() {
+        return;
+    }
+
+    let meta_entry = obj
+        .entry("client_metadata".to_string())
+        .or_insert_with(|| serde_json::json!({}));
+    if let Some(meta_obj) = meta_entry.as_object_mut() {
+        if let Some(turn_meta) = header_turn_meta {
+            meta_obj
+                .entry("x-codex-turn-metadata".to_string())
+                .or_insert_with(|| Value::String(turn_meta));
+        }
+        let has_existing_thread = meta_obj
+            .get("thread_id")
+            .or_else(|| meta_obj.get("threadId"))
+            .or_else(|| meta_obj.get("session_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty() && s != "default");
+        if !has_existing_thread {
+            if let Some(conv_key) = header_conv_key {
+                meta_obj.insert("thread_id".to_string(), Value::String(conv_key));
+            }
+        }
     }
 }
 

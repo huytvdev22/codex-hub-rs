@@ -1,0 +1,9 @@
+# `022` — Hỗ trợ cross-provider handoff (đính kèm `.txt` khi provider hỗ trợ) và sửa lỗi treo 300s trên `adapter-duck-ai`
+
+## ⚡ TL;DR
+- **Triệu chứng:** Khi đổi model sang provider khác giữa chừng trên cùng thread Codex (ví dụ `gemini/auto` → `duck-ai/auto`), hệ thống không thực hiện handoff ngữ cảnh sạch (rò rỉ `prev_conv` và bỏ sót `thread_id` trong `client_metadata`), đồng thời `adapter-duck-ai` bị kẹt ở pha `Điều hướng` rồi chạm hard timeout `300s`.
+- **Nguyên nhân gốc rễ:** `WebTextTurnProvider` thiếu capability `supports_document_attachments()` khiến provider không hỗ trợ `.txt` nhận pointer giả; `ThreadProviderBindingStore` chỉ ghi mà chưa đọc để phát hiện chuyển provider; `normalizer.rs` thiếu `client_metadata`/`x-codex-turn-metadata` và header `x-codex-conversation-key`; `adapter-duck-ai` chưa implement `run_text_turn_with_sink`, chưa cắt prompt 16k ký tự của Duck.ai, không kiểm tra visibility của nút `Stop` (làm reset `last_activity` liên tục tới 300s) và chưa đọc theo heading `<h3>Duck.ai said</h3>`.
+- **Cách sửa:** Bổ sung `supports_document_attachments()` (bật cho `gemini`/`chatgpt`/`claude`/`m365`, tắt cho `duck-ai`/`ai-studio`) và `fallback_prompt_without_documents` cho `chatgpt`/`claude`/`m365`; trích đầy đủ `thread_id` từ `client_metadata` + headers; cách ly `prev_conv` theo provider và tự handoff (đóng gói `conversation-history.txt` nếu provider hỗ trợ, ngược lại nhúng inline); nâng cấp `adapter-duck-ai` với `TurnPhaseSink`, clamp 15.800 ký tự, kiểm tra visibility cho `Stop`/`limit`, observer hỗ trợ `<h3>Duck.ai said</h3>`, no-start timeout 45s và trích `?chatID=`.
+
+- **Trạng thái:** ⏳ Chờ User Test & Confirm
+- **Phạm vi ảnh hưởng:** `hub-core`, `hub-protocol`, `hub-turn-engine`, `hub-api`, `adapter-gemini`, `adapter-chatgpt`, `adapter-claude`, `adapter-m365`, `adapter-duck-ai`
