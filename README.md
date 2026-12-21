@@ -39,6 +39,7 @@ Phiên bản **Rust thế hệ mới** của **Codex Hub** — cổng chuyển t
 - [docs/releases/v1.4.1.md](./docs/releases/v1.4.1.md) — Release Notes v1.4.1.
 - [docs/releases/v1.4.0.md](./docs/releases/v1.4.0.md) — Release Notes v1.4.0.
 - [docs/releases/v1.3.0.md](./docs/releases/v1.3.0.md) — Release Notes v1.3.0.
+- [docs/guides/windows-build.md](./docs/guides/windows-build.md) — Hướng dẫn cài đặt, build & phát triển trên Windows (lưu dữ liệu ổ `D:`, không cần quyền Admin).
 - [docs/troubleshooting/README.md](./docs/troubleshooting/README.md) — Tra cứu lỗi nhanh.
 
 ## Bắt đầu nhanh
