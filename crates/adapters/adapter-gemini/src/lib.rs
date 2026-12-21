@@ -329,7 +329,7 @@ impl GeminiAdapter {
                 GEMINI_COMPOSER,
                 &prompt_to_send,
                 InsertTextOptions::default(),
-                Duration::from_secs(8),
+                Duration::from_secs(20),
             )
             .await?;
 

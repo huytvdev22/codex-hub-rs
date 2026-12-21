@@ -42,7 +42,7 @@ impl Default for CdpSessionConfig {
             ws_url: String::new(),
             command_timeout_ms: 15_000,
             // Tránh treo khi menu/dropdown tự detach sau click (AGENTS.md mục 7).
-            read_state_timeout_ms: 1_500,
+            read_state_timeout_ms: 3_500,
         }
     }
 }

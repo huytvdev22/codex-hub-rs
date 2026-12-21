@@ -578,10 +578,8 @@ impl HumanInteractionDriver {
             other => other,
         };
 
-        match strategy {
-            PromptInsertMode::TypeOnly => {
-                self.type_chunked(session, text, timeout).await?;
-            }
+        let insert_res = match strategy {
+            PromptInsertMode::TypeOnly => self.type_chunked(session, text, timeout).await,
             PromptInsertMode::PasteHybrid => {
                 let chars: Vec<char> = text.chars().collect();
                 let head: String = chars.iter().take(6).collect();
@@ -598,20 +596,35 @@ impl HumanInteractionDriver {
                     String::new()
                 };
 
-                self.type_chunked(session, &head, timeout).await?;
-                if !middle.is_empty() {
+                let mut res = self.type_chunked(session, &head, timeout).await;
+                if res.is_ok() && !middle.is_empty() {
                     self.pause(60, 140).await;
-                    session.insert_text_raw(&middle, timeout).await?;
-                    self.pause(50, 120).await;
+                    res = session.insert_text_raw(&middle, timeout).await;
+                    if res.is_ok() {
+                        self.pause(50, 120).await;
+                    }
                 }
-                if !tail.is_empty() {
-                    self.type_chunked(session, &tail, timeout).await?;
+                if res.is_ok() && !tail.is_empty() {
+                    res = self.type_chunked(session, &tail, timeout).await;
                 }
+                res
             }
             PromptInsertMode::BulkInsert | PromptInsertMode::Auto => {
                 let chunk_size = options.chunk_chars.max(512);
                 self.insert_text_bulk(session, text, chunk_size, timeout)
+                    .await
+            }
+        };
+
+        if let Err(err) = insert_res {
+            if matches!(err, HubError::BrowserIdleTimeout { .. }) {
+                // Chrome compositor có thể khựng khi `Input.insertText` chuỗi dài vào `contenteditable`
+                // (vd Quill/Lexical của Gemini); fallback sang gán trực tiếp qua JS để tránh đứt stream.
+                let _ = self.clear_selector_value(session, selector, timeout).await;
+                self.assign_value_fallback(session, selector, text, timeout)
                     .await?;
+            } else {
+                return Err(err);
             }
         }
 
@@ -792,8 +805,23 @@ impl HumanInteractionDriver {
   }}
   if (el.isContentEditable) {{
     el.focus();
-    el.textContent = val;
-    el.dispatchEvent(new InputEvent('input', {{ bubbles: true, inputType: 'insertFromPaste', data: val }}));
+    const sel = window.getSelection();
+    if (sel) {{
+      const range = document.createRange();
+      range.selectNodeContents(el);
+      sel.removeAllRanges();
+      sel.addRange(range);
+    }}
+    let ok = false;
+    try {{
+      ok = document.execCommand('insertText', false, val);
+    }} catch (_e) {{
+      ok = false;
+    }}
+    if (!ok) {{
+      el.textContent = val;
+      el.dispatchEvent(new InputEvent('input', {{ bubbles: true, inputType: 'insertFromPaste', data: val }}));
+    }}
     return true;
   }}
   return false;

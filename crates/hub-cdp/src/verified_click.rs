@@ -78,6 +78,9 @@ impl VerifiedCdpClick {
             .read_state_timeout()
             .min(post_timeout)
             .max(Duration::from_millis(100));
+        let dispatch_timeout = session
+            .read_state_timeout()
+            .max(Duration::from_millis(3_500));
 
         let initial_state = bounded_read_state(&mut read_state, post_timeout).await?;
         match initial_state {
@@ -123,7 +126,7 @@ impl VerifiedCdpClick {
                 VerifiedClickState::Ready => {}
             }
 
-            session
+            if let Err(err) = session
                 .dispatch_mouse_event(
                     MouseEventInput {
                         event_type: "mouseMoved",
@@ -133,9 +136,17 @@ impl VerifiedCdpClick {
                         buttons: 0,
                         click_count: 0,
                     },
-                    state_timeout,
+                    dispatch_timeout,
                 )
-                .await?;
+                .await
+            {
+                if matches!(err, HubError::BrowserIdleTimeout { .. }) && attempt < max_attempts {
+                    last_err = err.to_string();
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                    continue;
+                }
+                return Err(err);
+            }
 
             let after_move = bounded_read_state(&mut read_state, post_timeout).await?;
             match after_move {
@@ -179,10 +190,10 @@ impl VerifiedCdpClick {
                         buttons: 1,
                         click_count: 1,
                     },
-                    state_timeout,
+                    dispatch_timeout,
                 )
                 .await;
-            let release_timeout = Duration::from_millis(500);
+            let release_timeout = Duration::from_millis(1_500);
             let release_res = session
                 .dispatch_mouse_event(
                     MouseEventInput {
@@ -196,8 +207,22 @@ impl VerifiedCdpClick {
                     release_timeout,
                 )
                 .await;
-            press_res?;
-            release_res?;
+            if let Err(err) = press_res {
+                if matches!(err, HubError::BrowserIdleTimeout { .. }) && attempt < max_attempts {
+                    last_err = err.to_string();
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                    continue;
+                }
+                return Err(err);
+            }
+            if let Err(err) = release_res {
+                if matches!(err, HubError::BrowserIdleTimeout { .. }) && attempt < max_attempts {
+                    last_err = err.to_string();
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                    continue;
+                }
+                return Err(err);
+            }
 
             let deadline = Instant::now() + post_timeout;
             loop {
