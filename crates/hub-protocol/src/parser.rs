@@ -821,6 +821,34 @@ fn contains_thought_tag(text: &str) -> bool {
         || lower.contains("</thinking>")
 }
 
+fn extract_current_step_line(note: &str) -> Option<String> {
+    const LABELS: &[&str] = &["bước này:", "buoc nay:", "this step:", "next step:"];
+    for raw_line in note.lines() {
+        let mut line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(rest) = line
+            .strip_prefix("- ")
+            .or_else(|| line.strip_prefix("* "))
+            .or_else(|| line.strip_prefix("• "))
+        {
+            line = rest.trim();
+        }
+        let cleaned = line.replace("**", "").replace('`', "");
+        let lower = cleaned.to_lowercase();
+        for label in LABELS {
+            if lower.starts_with(label) {
+                let value = cleaned[label.len()..].trim();
+                if !value.is_empty() {
+                    return Some(value.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
 fn strip_step_notes(body: &str) -> (String, Option<String>) {
     static RE: OnceLock<Option<Regex>> = OnceLock::new();
     let Some(re) = RE
@@ -833,9 +861,8 @@ fn strip_step_notes(body: &str) -> (String, Option<String>) {
     let mut notes = Vec::new();
     for cap in re.captures_iter(body) {
         if let Some(m) = cap.get(1) {
-            let n = m.as_str().trim();
-            if !n.is_empty() {
-                notes.push(n.to_string());
+            if let Some(step) = extract_current_step_line(m.as_str()) {
+                notes.push(step);
             }
         }
     }
@@ -1178,5 +1205,35 @@ fn parse_structured_json(raw_response: &str, unwrapped: &str) -> StrictWebRespon
             WebProtocolErrorCode::InvalidJsonSchemaOutput,
             format!("Output không phải JSON hợp lệ: {e}"),
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strip_step_notes_keeps_only_current_step_content_without_label() {
+        let body = r#"<step_note>
+- Mục tiêu: Kiểm tra lại các điều kiện cần để build app iOS.
+- Tiến độ: Đang kiểm tra trạng thái Xcode.
+- Bước trước: Đã kiểm tra phần cứng.
+- Bước này: Chạy lệnh kiểm tra Xcode và iOS runtime.
+</step_note>
+<tool_call>{"name":"exec_command","arguments":{"cmd":"xcode-select -p"}}</tool_call>"#;
+        let (cleaned, note) = strip_step_notes(body);
+        assert!(!cleaned.contains("<step_note>"));
+        assert_eq!(
+            note.as_deref(),
+            Some("Chạy lệnh kiểm tra Xcode và iOS runtime.")
+        );
+
+        let bold_en = "<step_note>\n* **This step:** Inspect Cargo.toml\n</step_note>";
+        let (_, note_en) = strip_step_notes(bold_en);
+        assert_eq!(note_en.as_deref(), Some("Inspect Cargo.toml"));
+
+        let no_current = "<step_note>\n- Mục tiêu: Demo\n- Bước trước: Xong\n</step_note>";
+        let (_, note_none) = strip_step_notes(no_current);
+        assert_eq!(note_none, None);
     }
 }
