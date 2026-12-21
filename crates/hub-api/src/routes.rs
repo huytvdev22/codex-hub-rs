@@ -18,19 +18,21 @@ use crate::dashboard_routes::{
     ROUTE_ADMIN_DASHBOARD_SNAPSHOT,
 };
 use crate::ecosystem_routes::{
-    self, AssistantAuditDto, AssistantAuditResponse, AssistantThreadDto, AssistantThreadsResponse,
-    AutoCompactRequest, DoctorReportDto, ExternalMcpServerPreviewDto, ExternalMcpSourceDto,
-    ExternalMcpSourcesResponse, McpCachedInspectDto, McpImportRequest, McpImportSourceRequest,
-    McpInspectResultDto, McpPolicyRequest, McpServerDto, McpServersListResponse, McpToggleRequest,
-    McpToolSummaryDto, PersonalizationDto, SkillDirRequest, SkillItemDto, SkillOpenDirRequest,
+    self, AssistantAuditDto, AssistantAuditResponse, AssistantMemoryFilesDto, AssistantThreadDto,
+    AssistantThreadsResponse, AutoCompactRequest, DoctorReportDto, ExternalMcpServerPreviewDto,
+    ExternalMcpSourceDto, ExternalMcpSourcesResponse, McpCachedInspectDto, McpImportRequest,
+    McpImportSourceRequest, McpInspectResultDto, McpPolicyRequest, McpServerDto,
+    McpServersListResponse, McpToggleRequest, McpToolSummaryDto, PersonalizationDto,
+    SaveAssistantMemoryRequest, SkillDirRequest, SkillItemDto, SkillOpenDirRequest,
     SkillToggleRequest, SkillsSnapshotDto, SuggestedSkillDirDto, TelegramPairingDto,
-    ROUTE_ADMIN_ASSISTANT_AUDIT, ROUTE_ADMIN_ASSISTANT_THREADS, ROUTE_ADMIN_CODEX_AUTO_COMPACT,
-    ROUTE_ADMIN_DOCTOR, ROUTE_ADMIN_MCP, ROUTE_ADMIN_MCP_DELETE, ROUTE_ADMIN_MCP_EXTERNAL,
-    ROUTE_ADMIN_MCP_IMPORT, ROUTE_ADMIN_MCP_IMPORT_SOURCE, ROUTE_ADMIN_MCP_OPEN_CONFIG,
-    ROUTE_ADMIN_MCP_POLICY, ROUTE_ADMIN_MCP_TEST, ROUTE_ADMIN_MCP_TOGGLE,
-    ROUTE_ADMIN_PERSONALIZATION, ROUTE_ADMIN_SKILLS, ROUTE_ADMIN_SKILLS_DIRS,
-    ROUTE_ADMIN_SKILLS_OPEN_DIR, ROUTE_ADMIN_SKILLS_SYNC, ROUTE_ADMIN_SKILLS_TOGGLE,
-    ROUTE_ADMIN_TG_PAIR_CANCEL, ROUTE_ADMIN_TG_PAIR_START, ROUTE_ADMIN_TG_PAIR_STATUS,
+    ROUTE_ADMIN_ASSISTANT_AUDIT, ROUTE_ADMIN_ASSISTANT_MEMORY, ROUTE_ADMIN_ASSISTANT_THREADS,
+    ROUTE_ADMIN_ASSISTANT_THREAD_DELETE, ROUTE_ADMIN_CODEX_AUTO_COMPACT, ROUTE_ADMIN_DOCTOR,
+    ROUTE_ADMIN_MCP, ROUTE_ADMIN_MCP_DELETE, ROUTE_ADMIN_MCP_EXTERNAL, ROUTE_ADMIN_MCP_IMPORT,
+    ROUTE_ADMIN_MCP_IMPORT_SOURCE, ROUTE_ADMIN_MCP_OPEN_CONFIG, ROUTE_ADMIN_MCP_POLICY,
+    ROUTE_ADMIN_MCP_TEST, ROUTE_ADMIN_MCP_TOGGLE, ROUTE_ADMIN_PERSONALIZATION, ROUTE_ADMIN_SKILLS,
+    ROUTE_ADMIN_SKILLS_DIRS, ROUTE_ADMIN_SKILLS_OPEN_DIR, ROUTE_ADMIN_SKILLS_SYNC,
+    ROUTE_ADMIN_SKILLS_TOGGLE, ROUTE_ADMIN_TG_PAIR_CANCEL, ROUTE_ADMIN_TG_PAIR_START,
+    ROUTE_ADMIN_TG_PAIR_STATUS,
 };
 use crate::media::{self, ROUTE_V1BETA_TTS_GENERATE, ROUTE_V1BETA_TTS_STREAM};
 use crate::monitoring_routes::{
@@ -212,6 +214,9 @@ pub const REGISTERED_API_ROUTES: &[(&str, &str)] = &[
     ("post", ROUTE_ADMIN_SKILLS_SYNC),
     ("post", ROUTE_ADMIN_SKILLS_OPEN_DIR),
     ("get", ROUTE_ADMIN_ASSISTANT_THREADS),
+    ("delete", ROUTE_ADMIN_ASSISTANT_THREAD_DELETE),
+    ("get", ROUTE_ADMIN_ASSISTANT_MEMORY),
+    ("put", ROUTE_ADMIN_ASSISTANT_MEMORY),
     ("get", ROUTE_ADMIN_ASSISTANT_AUDIT),
     ("post", ROUTE_ADMIN_TG_PAIR_START),
     ("get", ROUTE_ADMIN_TG_PAIR_STATUS),
@@ -378,6 +383,9 @@ impl utoipa::Modify for BearerAuthAddon {
         ecosystem_routes::admin_sync_bundled_skills,
         ecosystem_routes::admin_open_skill_dir,
         ecosystem_routes::admin_assistant_threads,
+        ecosystem_routes::admin_delete_assistant_thread,
+        ecosystem_routes::admin_get_assistant_memory,
+        ecosystem_routes::admin_save_assistant_memory,
         ecosystem_routes::admin_assistant_audit,
         ecosystem_routes::admin_tg_pair_start,
         ecosystem_routes::admin_tg_pair_status,
@@ -478,6 +486,8 @@ impl utoipa::Modify for BearerAuthAddon {
         SkillOpenDirRequest,
         AssistantThreadDto,
         AssistantThreadsResponse,
+        AssistantMemoryFilesDto,
+        SaveAssistantMemoryRequest,
         AssistantAuditDto,
         AssistantAuditResponse,
         TelegramPairingDto,
@@ -560,6 +570,7 @@ pub async fn list_models(State(state): State<ApiAppState>) -> Response {
         Ok(models) => Json(ModelsListResponse {
             object: "list".to_string(),
             data: models.into_iter().map(ModelObject::from).collect(),
+            provider_enabled: None,
         })
         .into_response(),
         Err(err) => error_response(&err),
@@ -809,10 +820,12 @@ pub async fn admin_cancel_turns(State(state): State<ApiAppState>) -> Json<AdminA
     responses((status = 200, body = ModelsListResponse))
 )]
 pub async fn admin_get_models(State(state): State<ApiAppState>) -> Response {
+    let provider_enabled = state.engine.catalog().list_provider_enabled().ok();
     match state.engine.catalog().list_models() {
         Ok(models) => Json(ModelsListResponse {
             object: "list".to_string(),
             data: models.into_iter().map(ModelObject::from).collect(),
+            provider_enabled,
         })
         .into_response(),
         Err(err) => error_response(&err),
@@ -885,11 +898,15 @@ pub async fn admin_provider_toggle(
 )]
 pub async fn admin_models_reset(State(state): State<ApiAppState>) -> Response {
     match state.engine.catalog().reset_defaults() {
-        Ok(models) => Json(ModelsListResponse {
-            object: "list".to_string(),
-            data: models.into_iter().map(ModelObject::from).collect(),
-        })
-        .into_response(),
+        Ok(models) => {
+            let provider_enabled = state.engine.catalog().list_provider_enabled().ok();
+            Json(ModelsListResponse {
+                object: "list".to_string(),
+                data: models.into_iter().map(ModelObject::from).collect(),
+                provider_enabled,
+            })
+            .into_response()
+        }
         Err(err) => error_response(&err),
     }
 }

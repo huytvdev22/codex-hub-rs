@@ -5,6 +5,7 @@ use hub_core::HubError;
 use hub_turn_engine::ModelCatalogEntry;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::BTreeMap;
 use utoipa::ToSchema;
 
 /// Cấu trúc lỗi thống nhất tương thích OpenAI (`DESIGN.md` mục 5).
@@ -97,6 +98,13 @@ impl From<ModelCatalogEntry> for ModelObject {
 pub struct ModelsListResponse {
     pub object: String,
     pub data: Vec<ModelObject>,
+    /// Trạng thái bật/tắt của từng provider (chỉ trả ở `/admin/models*`, bỏ qua ở `/v1/models`).
+    #[serde(
+        rename = "providerEnabled",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub provider_enabled: Option<BTreeMap<String, bool>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]

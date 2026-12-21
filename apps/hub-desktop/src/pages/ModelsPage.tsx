@@ -16,22 +16,25 @@ export function ModelsPage({ notify }: { notify: (msg: string) => void }) {
   const { t } = useI18n();
   const [models, setModels] = useState<ModelItem[]>([]);
   const [selectedProvider, setSelectedProvider] = useState("gemini");
-  const [providerEnabled, setProviderEnabled] = useState<Record<string, boolean>>({
-    gemini: true,
-    chatgpt: true,
-    claude: true,
-    "ai-studio": true,
-    "duck-ai": true,
-    "m365-copilot": true,
-  });
+  const [providerEnabled, setProviderEnabled] = useState<Record<string, boolean>>({});
   const [busy, setBusy] = useState(false);
+
+  const applyCatalogResponse = (res: {
+    data: ModelItem[];
+    providerEnabled?: Record<string, boolean>;
+  }) => {
+    setModels(res.data);
+    if (res.providerEnabled) {
+      setProviderEnabled(res.providerEnabled);
+    }
+  };
 
   const load = async () => {
     try {
       const res = await hubApi.listModels();
-      setModels(res.data);
+      applyCatalogResponse(res);
     } catch (e) {
-      notify(`Lỗi tải models: ${(e as Error).message}`);
+      notify(t("models.loadErr").replace("{e}", (e as Error).message));
     }
   };
 
@@ -43,10 +46,14 @@ export function ModelsPage({ notify }: { notify: (msg: string) => void }) {
     setBusy(true);
     try {
       const res = await hubApi.refreshModels(selectedProvider);
-      setModels(res.data);
-      notify(`Đã quét lại danh sách model thực tế từ ${selectedProvider}.`);
+      applyCatalogResponse(res);
+      notify(t("models.refreshOk").replace("{p}", selectedProvider));
     } catch (e) {
-      notify(`Lỗi refresh models (${selectedProvider}): ${(e as Error).message}`);
+      notify(
+        t("models.refreshErr")
+          .replace("{p}", selectedProvider)
+          .replace("{e}", (e as Error).message),
+      );
     } finally {
       setBusy(false);
     }
@@ -58,19 +65,19 @@ export function ModelsPage({ notify }: { notify: (msg: string) => void }) {
       await hubApi.toggleProvider(selectedProvider, next);
       setProviderEnabled((prev) => ({ ...prev, [selectedProvider]: next }));
       await load();
-      notify(`Đã ${next ? "bật" : "tắt"} provider ${selectedProvider}.`);
+      notify(t(next ? "models.toggleOkOn" : "models.toggleOkOff").replace("{p}", selectedProvider));
     } catch (e) {
-      notify(`Lỗi bật/tắt provider: ${(e as Error).message}`);
+      notify(t("models.toggleErr").replace("{e}", (e as Error).message));
     }
   };
 
   const handleReset = async () => {
     try {
       const res = await hubApi.resetModels();
-      setModels(res.data);
-      notify("Đã đặt lại catalog model về mặc định.");
+      applyCatalogResponse(res);
+      notify(t("models.resetOk"));
     } catch (e) {
-      notify(`Lỗi reset: ${(e as Error).message}`);
+      notify(t("models.resetErr").replace("{e}", (e as Error).message));
     }
   };
 
@@ -78,9 +85,9 @@ export function ModelsPage({ notify }: { notify: (msg: string) => void }) {
     try {
       await hubApi.overrideModel(id, enabled, reasoningOverride ?? "");
       await load();
-      notify(`Đã cập nhật ${id}`);
+      notify(t("models.overrideOk").replace("{id}", id));
     } catch (e) {
-      notify(`Lỗi cập nhật model: ${(e as Error).message}`);
+      notify(t("models.overrideErr").replace("{e}", (e as Error).message));
     }
   };
 
@@ -88,12 +95,12 @@ export function ModelsPage({ notify }: { notify: (msg: string) => void }) {
 
   return (
     <div className="page-container">
-      <div className="between">
+      <div className="between" style={{ flexWrap: "wrap", gap: 10 }}>
         <div>
           <h1 className="page-title">{t("models.title")}</h1>
           <p className="page-desc">{t("models.desc")}</p>
         </div>
-        <div className="row">
+        <div className="row" style={{ flexWrap: "wrap", gap: 8 }}>
           <select
             className="select"
             value={selectedProvider}
@@ -105,14 +112,18 @@ export function ModelsPage({ notify }: { notify: (msg: string) => void }) {
               </option>
             ))}
           </select>
+          <span className={`badge ${isSelectedOn ? "ready" : "paused"}`}>
+            {isSelectedOn ? t("models.providerOn") : t("models.providerOff")}
+          </span>
           <button className="btn" onClick={() => void handleToggleProvider()}>
-            {isSelectedOn ? "Tắt provider" : "Bật provider"}
+            {isSelectedOn ? t("models.disableProvider") : t("models.enableProvider")}
           </button>
           <button className="btn" onClick={() => void handleReset()}>
-            <RotateCcw size={14} /> Reset
+            <RotateCcw size={14} /> {t("models.reset")}
           </button>
           <button className="btn primary" disabled={busy} onClick={() => void handleRefresh()}>
-            <RefreshCw size={14} /> {busy ? "Đang quét..." : `Fetch ${selectedProvider}`}
+            <RefreshCw size={14} />{" "}
+            {busy ? t("models.scanning") : t("models.fetch").replace("{p}", selectedProvider)}
           </button>
         </div>
       </div>
@@ -121,41 +132,53 @@ export function ModelsPage({ notify }: { notify: (msg: string) => void }) {
         <table className="table">
           <thead>
             <tr>
-              <th>Model ID</th>
-              <th>Tên hiển thị</th>
-              <th>Priority</th>
-              <th>Reasoning Override</th>
-              <th>Trạng thái</th>
+              <th>{t("models.colId")}</th>
+              <th>{t("models.colName")}</th>
+              <th>{t("models.colPriority")}</th>
+              <th>{t("models.colReasoning")}</th>
+              <th>{t("models.colStatus")}</th>
             </tr>
           </thead>
           <tbody>
-            {models.map((m) => (
-              <tr key={m.id}>
-                <td className="mono">{m.id}</td>
-                <td>{m.display_name}</td>
-                <td className="mono">{m.priority}</td>
-                <td>
-                  <select
-                    className="select"
-                    value={m.reasoning_override ?? ""}
-                    onChange={(e) => void handleOverride(m.id, m.enabled, e.target.value)}
-                  >
-                    <option value="">Mặc định</option>
-                    <option value="low">Low / Fast</option>
-                    <option value="medium">Medium</option>
-                    <option value="high">High</option>
-                  </select>
-                </td>
-                <td>
-                  <button
-                    className={`btn ${m.enabled ? "primary" : ""}`}
-                    onClick={() => void handleOverride(m.id, !m.enabled, m.reasoning_override ?? "")}
-                  >
-                    {m.enabled ? "Bật" : "Tắt"}
-                  </button>
-                </td>
-              </tr>
-            ))}
+            {models.map((m) => {
+              const provOn = providerEnabled[m.owned_by] ?? true;
+              return (
+                <tr key={m.id} style={provOn ? undefined : { opacity: 0.52 }}>
+                  <td className="mono">{m.id}</td>
+                  <td>
+                    {m.display_name}
+                    {!provOn && (
+                      <span className="badge paused" style={{ marginLeft: 8 }}>
+                        {t("models.providerOff")}
+                      </span>
+                    )}
+                  </td>
+                  <td className="mono">{m.priority}</td>
+                  <td>
+                    <select
+                      className="select"
+                      value={m.reasoning_override ?? ""}
+                      onChange={(e) => void handleOverride(m.id, m.enabled, e.target.value)}
+                    >
+                      <option value="">{t("models.effortDefault")}</option>
+                      <option value="low">{t("models.effortLow")}</option>
+                      <option value="medium">{t("models.effortMedium")}</option>
+                      <option value="high">{t("models.effortHigh")}</option>
+                    </select>
+                  </td>
+                  <td>
+                    <button
+                      className={`btn ${m.enabled ? "primary" : ""}`}
+                      onClick={() =>
+                        void handleOverride(m.id, !m.enabled, m.reasoning_override ?? "")
+                      }
+                    >
+                      {m.enabled ? t("models.on") : t("models.off")}
+                    </button>
+                  </td>
+                </tr>
+              );
+            })}
           </tbody>
         </table>
       </div>

@@ -7,7 +7,9 @@ use crate::ApiAppState;
 use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use hub_assistant::{PersonalizationConfig, SkillItem, SkillsSnapshot, SuggestedSkillDir};
+use hub_assistant::{
+    MemoryTab, PersonalizationConfig, SkillItem, SkillsSnapshot, SuggestedSkillDir,
+};
 use hub_browser_host::{detect_available_browsers, ProfileStore};
 use hub_codex_integration::{
     delete_mcp_server, detect_external_mcp_sources, import_external_mcp_json,
@@ -41,6 +43,8 @@ pub const ROUTE_ADMIN_SKILLS_SYNC: &str = "/admin/skills/sync-bundled";
 pub const ROUTE_ADMIN_SKILLS_OPEN_DIR: &str = "/admin/skills/open-dir";
 
 pub const ROUTE_ADMIN_ASSISTANT_THREADS: &str = "/admin/assistant/threads";
+pub const ROUTE_ADMIN_ASSISTANT_THREAD_DELETE: &str = "/admin/assistant/threads/{thread_id}";
+pub const ROUTE_ADMIN_ASSISTANT_MEMORY: &str = "/admin/assistant/memory";
 pub const ROUTE_ADMIN_ASSISTANT_AUDIT: &str = "/admin/assistant/audit";
 
 pub const ROUTE_ADMIN_TG_PAIR_START: &str = "/admin/telegram/pair/start";
@@ -372,6 +376,23 @@ pub struct AssistantThreadDto {
 pub struct AssistantThreadsResponse {
     pub object: String,
     pub data: Vec<AssistantThreadDto>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AssistantMemoryFilesDto {
+    pub profile: String,
+    pub preferences: String,
+    pub notes: String,
+    pub memory_dir: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveAssistantMemoryRequest {
+    /// `profile` | `preferences` | `notes`.
+    pub tab: String,
+    pub content: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -901,6 +922,90 @@ pub async fn admin_assistant_threads(
         object: "list".to_string(),
         data,
     })
+}
+
+#[utoipa::path(
+    delete,
+    path = "/admin/assistant/threads/{thread_id}",
+    params(("thread_id" = String, Path, description = "ID thread cần xóa")),
+    security(("BearerAuth" = [])),
+    responses((status = 200, body = AdminActionResponse), (status = 400, body = OpenAiErrorEnvelope))
+)]
+pub async fn admin_delete_assistant_thread(
+    State(state): State<ApiAppState>,
+    Path(thread_id): Path<String>,
+) -> Response {
+    match state.assistant.delete_thread(&thread_id) {
+        Ok(true) => Json(AdminActionResponse {
+            ok: true,
+            message: format!("Đã xóa thread '{thread_id}'."),
+            count: Some(1),
+        })
+        .into_response(),
+        Ok(false) => err_resp(&HubError::InvalidRequest(format!(
+            "Không tìm thấy thread '{thread_id}'."
+        ))),
+        Err(err) => err_resp(&err),
+    }
+}
+
+#[utoipa::path(
+    get,
+    path = "/admin/assistant/memory",
+    security(("BearerAuth" = [])),
+    responses((status = 200, body = AssistantMemoryFilesDto), (status = 500, body = OpenAiErrorEnvelope))
+)]
+pub async fn admin_get_assistant_memory(State(state): State<ApiAppState>) -> Response {
+    let store = state.assistant.memory();
+    match store.read_memories() {
+        Ok(files) => Json(AssistantMemoryFilesDto {
+            profile: files.profile,
+            preferences: files.preferences,
+            notes: files.notes,
+            memory_dir: store.memory_dir().display().to_string(),
+        })
+        .into_response(),
+        Err(err) => err_resp(&err),
+    }
+}
+
+#[utoipa::path(
+    put,
+    path = "/admin/assistant/memory",
+    security(("BearerAuth" = [])),
+    request_body = SaveAssistantMemoryRequest,
+    responses((status = 200, body = AssistantMemoryFilesDto), (status = 400, body = OpenAiErrorEnvelope))
+)]
+pub async fn admin_save_assistant_memory(
+    State(state): State<ApiAppState>,
+    Json(req): Json<SaveAssistantMemoryRequest>,
+) -> Response {
+    let Some(tab) = MemoryTab::parse(&req.tab) else {
+        return err_resp(&HubError::InvalidRequest(format!(
+            "Tab bộ nhớ '{}' không hợp lệ (chỉ chấp nhận profile, preferences, notes).",
+            req.tab
+        )));
+    };
+    let store = state.assistant.memory();
+    if let Err(err) = store.write_memory_file(tab, &req.content) {
+        return err_resp(&err);
+    }
+    state.assistant.append_audit(
+        "admin",
+        "save_memory",
+        &format!("Cập nhật tệp bộ nhớ {}", tab.file_name()),
+        true,
+    );
+    match store.read_memories() {
+        Ok(files) => Json(AssistantMemoryFilesDto {
+            profile: files.profile,
+            preferences: files.preferences,
+            notes: files.notes,
+            memory_dir: store.memory_dir().display().to_string(),
+        })
+        .into_response(),
+        Err(err) => err_resp(&err),
+    }
 }
 
 #[utoipa::path(

@@ -75,6 +75,8 @@ pub struct ImportProfilesResponse {
 pub struct AssistantConfigDto {
     pub enabled: bool,
     pub default_model: String,
+    #[serde(default)]
+    pub default_reasoning_effort: Option<String>,
     pub persona_prompt: Option<String>,
     pub max_history_turns: usize,
     #[serde(default)]
@@ -280,6 +282,7 @@ pub async fn admin_get_assistant(State(state): State<ApiAppState>) -> Response {
         Ok(c) => Json(AssistantConfigDto {
             enabled: c.enabled,
             default_model: c.default_model,
+            default_reasoning_effort: c.default_reasoning_effort,
             persona_prompt: c.persona_prompt,
             max_history_turns: c.max_history_turns,
             codex_mcp_enabled: c.codex_mcp_enabled,
@@ -302,9 +305,26 @@ pub async fn admin_update_assistant(
     State(state): State<ApiAppState>,
     Json(dto): Json<AssistantConfigDto>,
 ) -> Response {
+    let normalized_effort = match dto
+        .default_reasoning_effort
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+    {
+        None => None,
+        Some(ref eff) if matches!(eff.as_str(), "low" | "medium" | "high" | "xhigh") => {
+            Some(eff.clone())
+        }
+        Some(other) => {
+            return err_resp(&HubError::InvalidRequest(format!(
+                "defaultReasoningEffort '{other}' không hợp lệ (chỉ chấp nhận low, medium, high, xhigh)."
+            )));
+        }
+    };
     let cfg = AssistantConfig {
         enabled: dto.enabled,
         default_model: dto.default_model,
+        default_reasoning_effort: normalized_effort,
         persona_prompt: dto.persona_prompt,
         max_history_turns: dto.max_history_turns.max(1),
         codex_mcp_enabled: dto.codex_mcp_enabled,
@@ -316,6 +336,7 @@ pub async fn admin_update_assistant(
         Ok(()) => Json(AssistantConfigDto {
             enabled: cfg.enabled,
             default_model: cfg.default_model,
+            default_reasoning_effort: cfg.default_reasoning_effort,
             persona_prompt: cfg.persona_prompt,
             max_history_turns: cfg.max_history_turns,
             codex_mcp_enabled: cfg.codex_mcp_enabled,

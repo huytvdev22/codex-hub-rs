@@ -43,13 +43,14 @@ pub use codex_routes::{
 };
 pub use dashboard_routes::{ROUTE_ADMIN_DASHBOARD_EVENTS, ROUTE_ADMIN_DASHBOARD_SNAPSHOT};
 pub use ecosystem_routes::{
-    ROUTE_ADMIN_ASSISTANT_AUDIT, ROUTE_ADMIN_ASSISTANT_THREADS, ROUTE_ADMIN_CODEX_AUTO_COMPACT,
-    ROUTE_ADMIN_DOCTOR, ROUTE_ADMIN_MCP, ROUTE_ADMIN_MCP_DELETE, ROUTE_ADMIN_MCP_EXTERNAL,
-    ROUTE_ADMIN_MCP_IMPORT, ROUTE_ADMIN_MCP_IMPORT_SOURCE, ROUTE_ADMIN_MCP_OPEN_CONFIG,
-    ROUTE_ADMIN_MCP_POLICY, ROUTE_ADMIN_MCP_TEST, ROUTE_ADMIN_MCP_TOGGLE,
-    ROUTE_ADMIN_PERSONALIZATION, ROUTE_ADMIN_SKILLS, ROUTE_ADMIN_SKILLS_DIRS,
-    ROUTE_ADMIN_SKILLS_OPEN_DIR, ROUTE_ADMIN_SKILLS_SYNC, ROUTE_ADMIN_SKILLS_TOGGLE,
-    ROUTE_ADMIN_TG_PAIR_CANCEL, ROUTE_ADMIN_TG_PAIR_START, ROUTE_ADMIN_TG_PAIR_STATUS,
+    ROUTE_ADMIN_ASSISTANT_AUDIT, ROUTE_ADMIN_ASSISTANT_MEMORY, ROUTE_ADMIN_ASSISTANT_THREADS,
+    ROUTE_ADMIN_ASSISTANT_THREAD_DELETE, ROUTE_ADMIN_CODEX_AUTO_COMPACT, ROUTE_ADMIN_DOCTOR,
+    ROUTE_ADMIN_MCP, ROUTE_ADMIN_MCP_DELETE, ROUTE_ADMIN_MCP_EXTERNAL, ROUTE_ADMIN_MCP_IMPORT,
+    ROUTE_ADMIN_MCP_IMPORT_SOURCE, ROUTE_ADMIN_MCP_OPEN_CONFIG, ROUTE_ADMIN_MCP_POLICY,
+    ROUTE_ADMIN_MCP_TEST, ROUTE_ADMIN_MCP_TOGGLE, ROUTE_ADMIN_PERSONALIZATION, ROUTE_ADMIN_SKILLS,
+    ROUTE_ADMIN_SKILLS_DIRS, ROUTE_ADMIN_SKILLS_OPEN_DIR, ROUTE_ADMIN_SKILLS_SYNC,
+    ROUTE_ADMIN_SKILLS_TOGGLE, ROUTE_ADMIN_TG_PAIR_CANCEL, ROUTE_ADMIN_TG_PAIR_START,
+    ROUTE_ADMIN_TG_PAIR_STATUS,
 };
 pub use media::{ROUTE_V1BETA_TTS, ROUTE_V1BETA_TTS_GENERATE, ROUTE_V1BETA_TTS_STREAM};
 pub use monitoring_routes::{
@@ -467,6 +468,15 @@ pub fn build_router(state: ApiAppState) -> Router {
         .route(
             ROUTE_ADMIN_ASSISTANT_THREADS,
             get(ecosystem_routes::admin_assistant_threads),
+        )
+        .route(
+            ROUTE_ADMIN_ASSISTANT_THREAD_DELETE,
+            delete(ecosystem_routes::admin_delete_assistant_thread),
+        )
+        .route(
+            ROUTE_ADMIN_ASSISTANT_MEMORY,
+            get(ecosystem_routes::admin_get_assistant_memory)
+                .put(ecosystem_routes::admin_save_assistant_memory),
         )
         .route(
             ROUTE_ADMIN_ASSISTANT_AUDIT,
@@ -1408,9 +1418,10 @@ mod tests {
             .unwrap();
         assert_eq!(r.status(), StatusCode::OK);
 
-        // Assistant threads / audit / doctor
+        // Assistant threads / memory / audit / doctor
         for path in [
             ROUTE_ADMIN_ASSISTANT_THREADS,
+            ROUTE_ADMIN_ASSISTANT_MEMORY,
             ROUTE_ADMIN_ASSISTANT_AUDIT,
             ROUTE_ADMIN_DOCTOR,
         ] {
@@ -1427,6 +1438,134 @@ mod tests {
                 .unwrap();
             assert_eq!(r.status(), StatusCode::OK, "path failed: {path}");
         }
+
+        // PUT /admin/assistant/memory -> GET kiểm chứng lưu đúng nội dung.
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri(ROUTE_ADMIN_ASSISTANT_MEMORY)
+                    .header("authorization", auth)
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "tab": "notes",
+                            "content": "# Ghi chú\n- Test Dot 2"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let mem: Value = serde_json::from_str(&read_body_string(r).await).unwrap();
+        assert!(mem["notes"].as_str().unwrap_or("").contains("Test Dot 2"));
+        assert!(mem["memoryDir"].as_str().is_some());
+
+        // PUT /admin/assistant với defaultReasoningEffort hợp lệ + không hợp lệ.
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri(ROUTE_ADMIN_ASSISTANT)
+                    .header("authorization", auth)
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "enabled": true,
+                            "defaultModel": "gemini/auto",
+                            "defaultReasoningEffort": "high",
+                            "personaPrompt": null,
+                            "maxHistoryTurns": 20,
+                            "codexMcpEnabled": false,
+                            "memoryEnabled": true,
+                            "skillsEnabled": true,
+                            "securityFullAccess": false
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let asst_cfg: Value = serde_json::from_str(&read_body_string(r).await).unwrap();
+        assert_eq!(asst_cfg["defaultReasoningEffort"], "high");
+
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri(ROUTE_ADMIN_ASSISTANT)
+                    .header("authorization", auth)
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "enabled": true,
+                            "defaultModel": "gemini/auto",
+                            "defaultReasoningEffort": "invalid-level",
+                            "personaPrompt": null,
+                            "maxHistoryTurns": 20
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+
+        // GET /admin/models trả providerEnabled map phản ánh đúng trạng thái toggle.
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri(ROUTE_ADMIN_MODELS_PROVIDER_TOGGLE)
+                    .header("authorization", auth)
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({ "provider": "chatgpt", "enabled": false }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(ROUTE_ADMIN_MODELS)
+                    .header("authorization", auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let models_resp: Value = serde_json::from_str(&read_body_string(r).await).unwrap();
+        assert_eq!(models_resp["providerEnabled"]["chatgpt"], false);
+        assert_eq!(models_resp["providerEnabled"]["gemini"], true);
+
+        // DELETE thread không tồn tại -> 400.
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::DELETE)
+                    .uri("/admin/assistant/threads/non-existent")
+                    .header("authorization", auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
 
         let _ = fs::remove_dir_all(&tmp);
     }

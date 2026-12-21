@@ -134,6 +134,20 @@ impl ModelCatalogStore {
             .unwrap_or(true))
     }
 
+    /// Trả về trạng thái bật/tắt của toàn bộ `ProviderId::ALL` (mặc định `true` nếu chưa ghi).
+    pub fn list_provider_enabled(&self) -> Result<BTreeMap<String, bool>, HubError> {
+        let file = self.load_or_default()?;
+        let mut out = BTreeMap::new();
+        for p in ProviderId::ALL {
+            let slug = p.as_slug();
+            out.insert(
+                slug.to_string(),
+                file.provider_enabled.get(slug).copied().unwrap_or(true),
+            );
+        }
+        Ok(out)
+    }
+
     pub fn get_model(&self, model_id: &str) -> Result<Option<ModelCatalogEntry>, HubError> {
         let target = model_id.trim().to_ascii_lowercase();
         let file = self.load_or_default()?;
@@ -270,4 +284,38 @@ fn sort_catalog_models(models: &mut [ModelCatalogEntry]) {
             .then_with(|| a.priority.cmp(&b.priority))
             .then_with(|| a.id.cmp(&b.id))
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use uuid::Uuid;
+
+    #[test]
+    fn persists_and_resets_provider_enabled_map() {
+        let tmp = std::env::temp_dir().join(format!("codex-hub-cat-{}", Uuid::new_v4()));
+        let store = ModelCatalogStore::new(&tmp);
+
+        let initial = store.list_provider_enabled().expect("initial map");
+        assert_eq!(initial.len(), ProviderId::ALL.len());
+        assert_eq!(initial.get("chatgpt"), Some(&true));
+
+        store
+            .set_provider_enabled(ProviderId::ChatGpt, false)
+            .expect("disable chatgpt");
+        let after = store.list_provider_enabled().expect("after disable");
+        assert_eq!(after.get("chatgpt"), Some(&false));
+        assert_eq!(after.get("gemini"), Some(&true));
+        assert!(!store
+            .list_enabled_models()
+            .expect("enabled models")
+            .iter()
+            .any(|m| m.provider == ProviderId::ChatGpt));
+
+        store.reset_defaults().expect("reset");
+        let reset = store.list_provider_enabled().expect("after reset");
+        assert_eq!(reset.get("chatgpt"), Some(&true));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }

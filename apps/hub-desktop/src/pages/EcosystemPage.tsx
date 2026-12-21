@@ -143,7 +143,7 @@ export function EcosystemPage({ notify }: { notify: (msg: string) => void }) {
       if (pRes) setPers(pRes);
       if (sRes) setSkills(sRes);
     } catch (e) {
-      notify(`Lỗi tải Ecosystem: ${(e as Error).message}`);
+      notify(t("ecosystem.loadErr").replace("{e}", (e as Error).message));
     }
   };
 
@@ -155,16 +155,16 @@ export function EcosystemPage({ notify }: { notify: (msg: string) => void }) {
     if (!mcpForm) return;
     const name = mcpForm.name.trim();
     if (!name) {
-      notify("Vui lòng nhập tên MCP server.");
+      notify(t("ecosystem.needName"));
       return;
     }
     const isHttp = mcpForm.transport === "http";
     if (isHttp && !mcpForm.url.trim()) {
-      notify("Vui lòng nhập URL cho MCP HTTP.");
+      notify(t("ecosystem.needUrl"));
       return;
     }
     if (!isHttp && !mcpForm.command.trim()) {
-      notify("Vui lòng nhập command cho MCP stdio.");
+      notify(t("ecosystem.needCommand"));
       return;
     }
     setSavingMcp(true);
@@ -189,11 +189,11 @@ export function EcosystemPage({ notify }: { notify: (msg: string) => void }) {
         timeoutSec: Number.isFinite(timeoutNum) && timeoutNum > 0 ? Math.round(timeoutNum) : null,
         managedByHub: true,
       });
-      notify(`Đã lưu MCP server '${name}'.`);
+      notify(t("ecosystem.mcpSaved").replace("{name}", name));
       setMcpForm(null);
       await load();
     } catch (e) {
-      notify(`Lỗi lưu MCP: ${(e as Error).message}`);
+      notify(t("ecosystem.mcpSaveErr").replace("{e}", (e as Error).message));
     } finally {
       setSavingMcp(false);
     }
@@ -275,12 +275,16 @@ export function EcosystemPage({ notify }: { notify: (msg: string) => void }) {
                 className={`tab-btn ${tab === k ? "active" : ""}`}
                 onClick={() => setTab(k)}
               >
-                {k === "mcp" ? "MCP Servers" : k === "personalization" ? "Personalization" : "Skills"}
+                {k === "mcp"
+                  ? t("ecosystem.tabMcp")
+                  : k === "personalization"
+                    ? t("ecosystem.tabPersonalization")
+                    : t("ecosystem.tabSkills")}
               </button>
             ))}
           </div>
           <button className="btn" onClick={() => void load()}>
-            <RefreshCw size={14} /> Làm mới
+            <RefreshCw size={14} /> {t("common.refresh")}
           </button>
         </div>
       </div>
@@ -289,8 +293,8 @@ export function EcosystemPage({ notify }: { notify: (msg: string) => void }) {
         <>
           <div className="between" style={{ flexWrap: "wrap", gap: 8 }}>
             <div style={{ fontSize: 13, color: "var(--color-text-secondary)" }}>
-              Quản lý MCP trong <span className="mono">~/.codex/config.toml</span> (secret được tự
-              động ẩn <span className="mono">••••••</span>).
+              {t("ecosystem.mcpDescPrefix")} <span className="mono">~/.codex/config.toml</span>{" "}
+              {t("ecosystem.mcpDescSuffix")}
             </div>
             <div className="row" style={{ gap: 8 }}>
               <button
@@ -300,14 +304,14 @@ export function EcosystemPage({ notify }: { notify: (msg: string) => void }) {
                     const res = await hubApi.openMcpConfig();
                     notify(res.message);
                   } catch (e) {
-                    notify(`Không mở được config.toml: ${(e as Error).message}`);
+                    notify(t("ecosystem.openConfigErr").replace("{e}", (e as Error).message));
                   }
                 }}
               >
-                <FileCode2 size={14} /> Mở config.toml
+                <FileCode2 size={14} /> {t("ecosystem.openConfig")}
               </button>
               <button className="btn primary" onClick={() => setMcpForm(emptyMcpForm())}>
-                <Plus size={14} /> Thêm MCP
+                <Plus size={14} /> {t("ecosystem.addMcp")}
               </button>
             </div>
           </div>
@@ -325,17 +329,17 @@ export function EcosystemPage({ notify }: { notify: (msg: string) => void }) {
               <div className="between">
                 <strong>
                   {mcpForm.mode === "edit"
-                    ? `Chỉnh sửa MCP Server: ${mcpForm.name}`
-                    : "Thêm MCP Server mới"}
+                    ? t("ecosystem.editMcpTitle").replace("{name}", mcpForm.name)
+                    : t("ecosystem.addMcpTitle")}
                 </strong>
                 <button className="btn" onClick={() => setMcpForm(null)}>
-                  <X size={13} /> Đóng
+                  <X size={13} /> {t("ecosystem.close")}
                 </button>
               </div>
               <div className="row" style={{ flexWrap: "wrap", gap: 8 }}>
                 <label style={{ display: "flex", flexDirection: "column", gap: 4, width: 190 }}>
                   <span style={{ fontSize: 11, color: "var(--color-text-secondary)" }}>
-                    Tên server (a-z, 0-9, -, _)
+                    {t("ecosystem.serverName")}
                   </span>
                   <input
                     className="input mono"
@@ -347,7 +351,7 @@ export function EcosystemPage({ notify }: { notify: (msg: string) => void }) {
                 </label>
                 <label style={{ display: "flex", flexDirection: "column", gap: 4, width: 110 }}>
                   <span style={{ fontSize: 11, color: "var(--color-text-secondary)" }}>
-                    Transport
+                    {t("ecosystem.transport")}
                   </span>
                   <select
                     className="select"
@@ -361,7 +365,9 @@ export function EcosystemPage({ notify }: { notify: (msg: string) => void }) {
                   </select>
                 </label>
                 <label style={{ display: "flex", flexDirection: "column", gap: 4, width: 110 }}>
-                  <span style={{ fontSize: 11, color: "var(--color-text-secondary)" }}>Policy</span>
+                  <span style={{ fontSize: 11, color: "var(--color-text-secondary)" }}>
+                    {t("ecosystem.policy")}
+                  </span>
                   <select
                     className="select"
                     value={mcpForm.policy}
@@ -379,7 +385,7 @@ export function EcosystemPage({ notify }: { notify: (msg: string) => void }) {
                 </label>
                 <label style={{ display: "flex", flexDirection: "column", gap: 4, width: 110 }}>
                   <span style={{ fontSize: 11, color: "var(--color-text-secondary)" }}>
-                    Timeout (s)
+                    {t("ecosystem.timeout")}
                   </span>
                   <input
                     className="input mono"
@@ -399,7 +405,7 @@ export function EcosystemPage({ notify }: { notify: (msg: string) => void }) {
                     checked={mcpForm.enabled}
                     onChange={(e) => setMcpForm({ ...mcpForm, enabled: e.target.checked })}
                   />
-                  Bật server
+                  {t("ecosystem.enableServer")}
                 </label>
               </div>
 
@@ -410,11 +416,11 @@ export function EcosystemPage({ notify }: { notify: (msg: string) => void }) {
                       style={{ display: "flex", flexDirection: "column", gap: 4, flex: 1, minWidth: 200 }}
                     >
                       <span style={{ fontSize: 11, color: "var(--color-text-secondary)" }}>
-                        Command
+                        {t("ecosystem.command")}
                       </span>
                       <input
                         className="input mono"
-                        placeholder="npx hoặc node"
+                        placeholder={t("ecosystem.commandPlaceholder")}
                         value={mcpForm.command}
                         onChange={(e) => setMcpForm({ ...mcpForm, command: e.target.value })}
                       />
@@ -423,7 +429,7 @@ export function EcosystemPage({ notify }: { notify: (msg: string) => void }) {
                       style={{ display: "flex", flexDirection: "column", gap: 4, flex: 1, minWidth: 200 }}
                     >
                       <span style={{ fontSize: 11, color: "var(--color-text-secondary)" }}>
-                        Thư mục làm việc (CWD — tùy chọn)
+                        {t("ecosystem.cwd")}
                       </span>
                       <input
                         className="input mono"
@@ -435,7 +441,7 @@ export function EcosystemPage({ notify }: { notify: (msg: string) => void }) {
                   </div>
                   <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
                     <span style={{ fontSize: 11, color: "var(--color-text-secondary)" }}>
-                      Args (mỗi dòng 1 tham số — giữ nguyên khoảng trắng bên trong đường dẫn)
+                      {t("ecosystem.argsLabel")}
                     </span>
                     <textarea
                       className="input mono"
@@ -448,8 +454,8 @@ export function EcosystemPage({ notify }: { notify: (msg: string) => void }) {
                   <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
                     <div className="between">
                       <span style={{ fontSize: 12, color: "var(--color-text-secondary)" }}>
-                        Biến môi trường (Env) — giữ <span className="mono">••••••</span> nếu không
-                        muốn đổi secret cũ
+                        {t("ecosystem.envLabel")} <span className="mono">••••••</span>{" "}
+                        {t("ecosystem.envKeepMask")}
                       </span>
                       <button
                         className="btn"
@@ -461,7 +467,7 @@ export function EcosystemPage({ notify }: { notify: (msg: string) => void }) {
                           })
                         }
                       >
-                        <Plus size={12} /> Thêm biến
+                        <Plus size={12} /> {t("ecosystem.addVar")}
                       </button>
                     </div>
                     {mcpForm.envRows.map((row) => (
@@ -499,7 +505,9 @@ export function EcosystemPage({ notify }: { notify: (msg: string) => void }) {
               ) : (
                 <>
                   <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-                    <span style={{ fontSize: 11, color: "var(--color-text-secondary)" }}>URL</span>
+                    <span style={{ fontSize: 11, color: "var(--color-text-secondary)" }}>
+                      {t("ecosystem.urlLabel")}
+                    </span>
                     <input
                       className="input mono"
                       placeholder="https://example.com/mcp"
@@ -510,8 +518,8 @@ export function EcosystemPage({ notify }: { notify: (msg: string) => void }) {
                   <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
                     <div className="between">
                       <span style={{ fontSize: 12, color: "var(--color-text-secondary)" }}>
-                        HTTP Headers — giữ <span className="mono">••••••</span> nếu không muốn đổi
-                        token cũ
+                        {t("ecosystem.headersLabel")} <span className="mono">••••••</span>{" "}
+                        {t("ecosystem.headersKeepMask")}
                       </span>
                       <button
                         className="btn"
@@ -526,7 +534,7 @@ export function EcosystemPage({ notify }: { notify: (msg: string) => void }) {
                           })
                         }
                       >
-                        <Plus size={12} /> Thêm header
+                        <Plus size={12} /> {t("ecosystem.addHeader")}
                       </button>
                     </div>
                     {mcpForm.headerRows.map((row) => (
@@ -569,14 +577,14 @@ export function EcosystemPage({ notify }: { notify: (msg: string) => void }) {
 
               <div className="row" style={{ justifyContent: "flex-end", gap: 8 }}>
                 <button className="btn" onClick={() => setMcpForm(null)}>
-                  Hủy
+                  {t("common.cancel")}
                 </button>
                 <button
                   className="btn primary"
                   disabled={savingMcp}
                   onClick={() => void saveMcpForm()}
                 >
-                  <Save size={14} /> {savingMcp ? "Đang lưu..." : "Lưu MCP"}
+                  <Save size={14} /> {savingMcp ? t("ecosystem.saving") : t("ecosystem.saveMcp")}
                 </button>
               </div>
             </div>
@@ -585,18 +593,18 @@ export function EcosystemPage({ notify }: { notify: (msg: string) => void }) {
           <div className="card table-wrap">
             {servers.length === 0 ? (
               <div style={{ fontSize: 13, color: "var(--color-text-secondary)" }}>
-                Chưa có MCP server nào trong <span className="mono">~/.codex/config.toml</span>.
+                {t("ecosystem.mcpEmptyPrefix")} <span className="mono">~/.codex/config.toml</span>.
               </div>
             ) : (
               <table className="table">
                 <thead>
                   <tr>
-                    <th>Server</th>
-                    <th>Transport</th>
-                    <th>Command / URL</th>
-                    <th>Policy</th>
-                    <th>Bật</th>
-                    <th>Hành động</th>
+                    <th>{t("ecosystem.colServer")}</th>
+                    <th>{t("ecosystem.transport")}</th>
+                    <th>{t("ecosystem.colCommandUrl")}</th>
+                    <th>{t("ecosystem.policy")}</th>
+                    <th>{t("ecosystem.colEnabled")}</th>
+                    <th>{t("ecosystem.colActions")}</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -639,7 +647,7 @@ export function EcosystemPage({ notify }: { notify: (msg: string) => void }) {
                               >
                                 {badge.ok
                                   ? `OK · ${badge.latencyMs}ms · ${badge.count} tools`
-                                  : `Lỗi: ${badge.error}`}
+                                  : t("ecosystem.mcpErrShort").replace("{e}", badge.error ?? "")}
                               </div>
                             )}
                           </td>
@@ -685,7 +693,7 @@ export function EcosystemPage({ notify }: { notify: (msg: string) => void }) {
                                   ) : (
                                     <ChevronRight size={12} />
                                   )}
-                                  Tools ({details.length})
+                                  {t("ecosystem.toolsBtn").replace("{n}", String(details.length))}
                                 </button>
                               )}
                               <button
@@ -701,8 +709,12 @@ export function EcosystemPage({ notify }: { notify: (msg: string) => void }) {
                                     }
                                     notify(
                                       res.ok
-                                        ? `MCP '${s.name}' phản hồi tốt (${res.tools.length} tools).`
-                                        : `MCP '${s.name}' lỗi: ${res.error}`,
+                                        ? t("ecosystem.mcpTestOk")
+                                            .replace("{name}", s.name)
+                                            .replace("{n}", String(res.tools.length))
+                                        : t("ecosystem.mcpTestErr")
+                                            .replace("{name}", s.name)
+                                            .replace("{e}", res.error ?? ""),
                                     );
                                     await load();
                                   } finally {
@@ -710,10 +722,13 @@ export function EcosystemPage({ notify }: { notify: (msg: string) => void }) {
                                   }
                                 }}
                               >
-                                <Play size={12} /> {testingName === s.name ? "Đang test..." : "Test"}
+                                <Play size={12} />{" "}
+                                {testingName === s.name
+                                  ? t("ecosystem.testing")
+                                  : t("ecosystem.test")}
                               </button>
                               <button className="btn" onClick={() => setMcpForm(editMcpForm(s))}>
-                                <Pencil size={12} /> Sửa
+                                <Pencil size={12} /> {t("ecosystem.edit")}
                               </button>
                               {confirmDeleteName === s.name ? (
                                 <>
@@ -722,17 +737,17 @@ export function EcosystemPage({ notify }: { notify: (msg: string) => void }) {
                                     onClick={async () => {
                                       await hubApi.deleteMcp(s.name);
                                       setConfirmDeleteName(null);
-                                      notify(`Đã xóa MCP '${s.name}'.`);
+                                      notify(t("ecosystem.mcpDeleted").replace("{name}", s.name));
                                       await load();
                                     }}
                                   >
-                                    Xác nhận
+                                    {t("ecosystem.confirm")}
                                   </button>
                                   <button
                                     className="btn"
                                     onClick={() => setConfirmDeleteName(null)}
                                   >
-                                    Hủy
+                                    {t("common.cancel")}
                                   </button>
                                 </>
                               ) : (
@@ -754,14 +769,15 @@ export function EcosystemPage({ notify }: { notify: (msg: string) => void }) {
                             >
                               <div className="between" style={{ marginBottom: 8, gap: 8 }}>
                                 <strong style={{ fontSize: 12 }}>
-                                  Danh sách công cụ của <span className="mono">{s.name}</span> (
-                                  {filteredTools.length}/{details.length})
+                                  {t("ecosystem.toolsListTitle")}{" "}
+                                  <span className="mono">{s.name}</span> ({filteredTools.length}/
+                                  {details.length})
                                 </strong>
                                 <div className="row" style={{ gap: 6 }}>
                                   <Search size={13} />
                                   <input
                                     className="input"
-                                    placeholder="Lọc tool..."
+                                    placeholder={t("ecosystem.filterToolPlaceholder")}
                                     value={toolSearch}
                                     onChange={(e) => setToolSearch(e.target.value)}
                                     style={{ width: 200, padding: "4px 8px" }}
@@ -770,7 +786,7 @@ export function EcosystemPage({ notify }: { notify: (msg: string) => void }) {
                               </div>
                               {filteredTools.length === 0 ? (
                                 <div style={{ fontSize: 12, color: "var(--color-text-tertiary)" }}>
-                                  Không có tool khớp từ khóa.
+                                  {t("ecosystem.noMatchingTools")}
                                 </div>
                               ) : (
                                 <div
@@ -820,7 +836,7 @@ export function EcosystemPage({ notify }: { notify: (msg: string) => void }) {
 
           {externalSources.length > 0 && (
             <div className="card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-              <strong>Phát hiện tự động từ ứng dụng khác (1-click Import)</strong>
+              <strong>{t("ecosystem.externalTitle")}</strong>
               {externalSources.map((src) => (
                 <div
                   key={src.sourceId}
@@ -849,14 +865,22 @@ export function EcosystemPage({ notify }: { notify: (msg: string) => void }) {
                       onClick={async () => {
                         try {
                           const res = await hubApi.importMcpFromSource(src.sourceId);
-                          notify(`Đã import ${res.data.length} server từ ${src.label}.`);
+                          notify(
+                            t("ecosystem.importSourceOk")
+                              .replace("{n}", String(res.data.length))
+                              .replace("{label}", src.label),
+                          );
                           await load();
                         } catch (e) {
-                          notify(`Lỗi import từ ${src.label}: ${(e as Error).message}`);
+                          notify(
+                            t("ecosystem.importSourceErr")
+                              .replace("{label}", src.label)
+                              .replace("{e}", (e as Error).message),
+                          );
                         }
                       }}
                     >
-                      <Download size={13} /> Import tất cả
+                      <Download size={13} /> {t("ecosystem.importAll")}
                     </button>
                   </div>
                   <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
@@ -867,21 +891,29 @@ export function EcosystemPage({ notify }: { notify: (msg: string) => void }) {
                           <span style={{ color: "var(--color-text-tertiary)" }}>{sv.summary}</span>
                         </div>
                         {sv.alreadyInstalled ? (
-                          <span className="badge ready">Đã có</span>
+                          <span className="badge ready">{t("ecosystem.alreadyInstalled")}</span>
                         ) : (
                           <button
                             className="btn"
                             onClick={async () => {
                               try {
                                 await hubApi.importMcpFromSource(src.sourceId, [sv.name]);
-                                notify(`Đã import '${sv.name}' từ ${src.label}.`);
+                                notify(
+                                  t("ecosystem.importSourceOneOk")
+                                    .replace("{name}", sv.name)
+                                    .replace("{label}", src.label),
+                                );
                                 await load();
                               } catch (e) {
-                                notify(`Lỗi import '${sv.name}': ${(e as Error).message}`);
+                                notify(
+                                  t("ecosystem.importSourceErr")
+                                    .replace("{label}", src.label)
+                                    .replace("{e}", (e as Error).message),
+                                );
                               }
                             }}
                           >
-                            <Download size={12} /> Import
+                            <Download size={12} /> {t("ecosystem.importOne")}
                           </button>
                         )}
                       </div>
@@ -894,9 +926,9 @@ export function EcosystemPage({ notify }: { notify: (msg: string) => void }) {
 
           <div className="card" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
             <div className="between">
-              <strong>Import JSON thủ công (Claude Desktop / Cursor / VS Code)</strong>
+              <strong>{t("ecosystem.rawImportTitle")}</strong>
               <button className="btn" onClick={() => setShowRawImport((v) => !v)}>
-                {showRawImport ? "Ẩn" : "Mở khung JSON"}
+                {showRawImport ? t("ecosystem.hide") : t("ecosystem.openJsonBox")}
               </button>
             </div>
             {showRawImport && (
@@ -916,14 +948,16 @@ export function EcosystemPage({ notify }: { notify: (msg: string) => void }) {
                       try {
                         const res = await hubApi.importMcp(importJson);
                         setImportJson("");
-                        notify(`Đã import ${res.data.length} MCP server.`);
+                        notify(
+                          t("ecosystem.importJsonOk").replace("{n}", String(res.data.length)),
+                        );
                         await load();
                       } catch (e) {
-                        notify(`Lỗi import MCP: ${(e as Error).message}`);
+                        notify(t("ecosystem.importJsonErr").replace("{e}", (e as Error).message));
                       }
                     }}
                   >
-                    Import JSON
+                    {t("ecosystem.importJsonBtn")}
                   </button>
                 </div>
               </>
@@ -936,7 +970,9 @@ export function EcosystemPage({ notify }: { notify: (msg: string) => void }) {
         <div className="card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
           <div className="row" style={{ gap: 10 }}>
             <label style={{ display: "flex", flexDirection: "column", gap: 4, flex: 1 }}>
-              <span style={{ fontSize: 12, color: "var(--color-text-secondary)" }}>Tên hiển thị</span>
+              <span style={{ fontSize: 12, color: "var(--color-text-secondary)" }}>
+                {t("ecosystem.persName")}
+              </span>
               <input
                 className="input"
                 value={pers.userName}
@@ -944,7 +980,9 @@ export function EcosystemPage({ notify }: { notify: (msg: string) => void }) {
               />
             </label>
             <label style={{ display: "flex", flexDirection: "column", gap: 4, width: 130 }}>
-              <span style={{ fontSize: 12, color: "var(--color-text-secondary)" }}>Ngôn ngữ</span>
+              <span style={{ fontSize: 12, color: "var(--color-text-secondary)" }}>
+                {t("ecosystem.persLang")}
+              </span>
               <select
                 className="select"
                 value={pers.preferredLanguage}
@@ -954,22 +992,24 @@ export function EcosystemPage({ notify }: { notify: (msg: string) => void }) {
                 <option value="en">English</option>
               </select>
             </label>
-            <label style={{ display: "flex", flexDirection: "column", gap: 4, width: 160 }}>
-              <span style={{ fontSize: 12, color: "var(--color-text-secondary)" }}>Phong cách</span>
+            <label style={{ display: "flex", flexDirection: "column", gap: 4, width: 180 }}>
+              <span style={{ fontSize: 12, color: "var(--color-text-secondary)" }}>
+                {t("ecosystem.persTone")}
+              </span>
               <select
                 className="select"
                 value={pers.tone}
                 onChange={(e) => setPers({ ...pers, tone: e.target.value })}
               >
-                <option value="concise">Ngắn gọn</option>
-                <option value="direct">Phản biện thẳng thắn</option>
-                <option value="detailed">Chi tiết</option>
+                <option value="concise">{t("ecosystem.toneConcise")}</option>
+                <option value="direct">{t("ecosystem.toneDirect")}</option>
+                <option value="detailed">{t("ecosystem.toneDetailed")}</option>
               </select>
             </label>
           </div>
           <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
             <span style={{ fontSize: 12, color: "var(--color-text-secondary)" }}>
-              Custom Instructions
+              {t("ecosystem.persCustom")}
             </span>
             <textarea
               className="input"
@@ -979,7 +1019,7 @@ export function EcosystemPage({ notify }: { notify: (msg: string) => void }) {
             />
           </label>
           <label className="between">
-            <span style={{ fontSize: 13 }}>Bật Memory Hint cho Codex &amp; Assistant</span>
+            <span style={{ fontSize: 13 }}>{t("ecosystem.persMemoryToggle")}</span>
             <input
               type="checkbox"
               checked={pers.memoryEnabled}
@@ -988,12 +1028,12 @@ export function EcosystemPage({ notify }: { notify: (msg: string) => void }) {
           </label>
           <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
             <span style={{ fontSize: 12, color: "var(--color-text-secondary)" }}>
-              Memory Hint (ngữ cảnh cố định về máy/môi trường của bạn)
+              {t("ecosystem.persMemoryHint")}
             </span>
             <textarea
               className="input"
               rows={3}
-              placeholder="Ví dụ: Mac M1 16GB, không có Python, chỉ dùng Node.js và Rust."
+              placeholder={t("ecosystem.persMemoryPlaceholder")}
               value={pers.memoryHint}
               onChange={(e) => setPers({ ...pers, memoryHint: e.target.value })}
             />
@@ -1004,10 +1044,10 @@ export function EcosystemPage({ notify }: { notify: (msg: string) => void }) {
               onClick={async () => {
                 const saved = await hubApi.savePersonalization(pers);
                 setPers(saved);
-                notify("Đã lưu Personalization & Memory Hint.");
+                notify(t("ecosystem.persSaved"));
               }}
             >
-              <Save size={14} /> Lưu Personalization
+              <Save size={14} /> {t("ecosystem.persSaveBtn")}
             </button>
           </div>
         </div>
@@ -1018,9 +1058,11 @@ export function EcosystemPage({ notify }: { notify: (msg: string) => void }) {
           <div className="card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
             <div className="between" style={{ flexWrap: "wrap", gap: 8 }}>
               <div>
-                <strong>Skills Directory</strong>{" "}
+                <strong>{t("ecosystem.skillsDirTitle")}</strong>{" "}
                 <span className="badge ready">
-                  {activeSkillsCount}/{skills.skills.length} đang bật
+                  {t("ecosystem.skillsEnabledCount")
+                    .replace("{active}", String(activeSkillsCount))
+                    .replace("{total}", String(skills.skills.length))}
                 </span>
                 <div className="mono" style={{ fontSize: 12, color: "var(--color-text-tertiary)" }}>
                   Bundled: {skills.bundledDir}
@@ -1034,11 +1076,11 @@ export function EcosystemPage({ notify }: { notify: (msg: string) => void }) {
                       const res = await hubApi.openSkillDir(skills.bundledDir);
                       notify(res.message);
                     } catch (e) {
-                      notify(`Lỗi mở thư mục: ${(e as Error).message}`);
+                      notify(t("ecosystem.openDirErr").replace("{e}", (e as Error).message));
                     }
                   }}
                 >
-                  <FolderOpen size={13} /> Mở Bundled
+                  <FolderOpen size={13} /> {t("ecosystem.openBundled")}
                 </button>
                 <button
                   className="btn primary"
@@ -1048,7 +1090,7 @@ export function EcosystemPage({ notify }: { notify: (msg: string) => void }) {
                     await load();
                   }}
                 >
-                  <RefreshCw size={13} /> Sync Bundled Skills
+                  <RefreshCw size={13} /> {t("ecosystem.syncBundled")}
                 </button>
               </div>
             </div>
@@ -1056,7 +1098,7 @@ export function EcosystemPage({ notify }: { notify: (msg: string) => void }) {
             {skills.suggestedDirs && skills.suggestedDirs.length > 0 && (
               <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
                 <span style={{ fontSize: 12, color: "var(--color-text-secondary)" }}>
-                  Thư mục skill phát hiện trên máy:
+                  {t("ecosystem.suggestedDirs")}
                 </span>
                 <div className="row" style={{ flexWrap: "wrap", gap: 8 }}>
                   {skills.suggestedDirs.map((d) => (
@@ -1075,17 +1117,17 @@ export function EcosystemPage({ notify }: { notify: (msg: string) => void }) {
                       <span className="mono">{d.path}</span>
                       <span className="badge neutral">{d.skillCount}</span>
                       {d.alreadyAdded ? (
-                        <span className="badge ready">Đang quét</span>
+                        <span className="badge ready">{t("ecosystem.scanning")}</span>
                       ) : (
                         <button
                           className="btn"
                           onClick={async () => {
                             const next = await hubApi.manageSkillDir("add", d.path);
                             setSkills(next);
-                            notify(`Đã gắn thư mục ${d.path}.`);
+                            notify(t("ecosystem.dirAttached").replace("{path}", d.path));
                           }}
                         >
-                          <Plus size={12} /> Gắn nhanh
+                          <Plus size={12} /> {t("ecosystem.quickAdd")}
                         </button>
                       )}
                       <button
@@ -1094,7 +1136,7 @@ export function EcosystemPage({ notify }: { notify: (msg: string) => void }) {
                           try {
                             await hubApi.openSkillDir(d.path);
                           } catch (e) {
-                            notify(`Lỗi mở thư mục: ${(e as Error).message}`);
+                            notify(t("ecosystem.openDirErr").replace("{e}", (e as Error).message));
                           }
                         }}
                       >
@@ -1109,7 +1151,7 @@ export function EcosystemPage({ notify }: { notify: (msg: string) => void }) {
             <div className="row" style={{ gap: 8 }}>
               <input
                 className="input mono"
-                placeholder="Thêm thư mục chứa SKILL.md (hỗ trợ ~/...)..."
+                placeholder={t("ecosystem.addDirPlaceholder")}
                 value={extraDirInput}
                 onChange={(e) => setExtraDirInput(e.target.value)}
                 style={{ flex: 1 }}
@@ -1121,10 +1163,10 @@ export function EcosystemPage({ notify }: { notify: (msg: string) => void }) {
                   const next = await hubApi.manageSkillDir("add", extraDirInput.trim());
                   setSkills(next);
                   setExtraDirInput("");
-                  notify("Đã thêm thư mục skills.");
+                  notify(t("ecosystem.dirAdded"));
                 }}
               >
-                <Plus size={13} /> Thêm thư mục
+                <Plus size={13} /> {t("ecosystem.addDir")}
               </button>
             </div>
             {skills.extraDirs.length > 0 && (
@@ -1134,14 +1176,14 @@ export function EcosystemPage({ notify }: { notify: (msg: string) => void }) {
                     <span className="mono">{dir}</span>
                     <button
                       style={{ background: "transparent", border: 0, cursor: "pointer", color: "inherit" }}
-                      title="Mở thư mục"
+                      title={t("ecosystem.openFolderTitle")}
                       onClick={() => void hubApi.openSkillDir(dir)}
                     >
                       <FolderOpen size={11} />
                     </button>
                     <button
                       style={{ background: "transparent", border: 0, cursor: "pointer", color: "inherit" }}
-                      title="Gỡ thư mục"
+                      title={t("ecosystem.removeDirTitle")}
                       onClick={async () => {
                         setSkills(await hubApi.manageSkillDir("remove", dir));
                       }}
@@ -1163,7 +1205,7 @@ export function EcosystemPage({ notify }: { notify: (msg: string) => void }) {
                     className={`tab-btn ${skillFilter === f ? "active" : ""}`}
                     onClick={() => setSkillFilter(f)}
                   >
-                    {f === "all" ? "Tất cả" : f}
+                    {f === "all" ? t("ecosystem.filterAll") : f}
                   </button>
                 ))}
               </div>
@@ -1171,7 +1213,7 @@ export function EcosystemPage({ notify }: { notify: (msg: string) => void }) {
                 <Search size={13} />
                 <input
                   className="input"
-                  placeholder="Tìm tên hoặc mô tả skill..."
+                  placeholder={t("ecosystem.searchSkillPlaceholder")}
                   value={skillQuery}
                   onChange={(e) => setSkillQuery(e.target.value)}
                   style={{ width: 240 }}
@@ -1182,11 +1224,11 @@ export function EcosystemPage({ notify }: { notify: (msg: string) => void }) {
             <table className="table">
               <thead>
                 <tr>
-                  <th>Skill</th>
-                  <th>Nguồn</th>
-                  <th>Mô tả</th>
-                  <th>Thư mục</th>
-                  <th>Bật</th>
+                  <th>{t("ecosystem.colSkill")}</th>
+                  <th>{t("ecosystem.colSource")}</th>
+                  <th>{t("ecosystem.colDesc")}</th>
+                  <th>{t("ecosystem.colFolder")}</th>
+                  <th>{t("ecosystem.colEnabled")}</th>
                 </tr>
               </thead>
               <tbody>
@@ -1209,11 +1251,11 @@ export function EcosystemPage({ notify }: { notify: (msg: string) => void }) {
                           try {
                             await hubApi.openSkillDir(parentDirOf(sk.path));
                           } catch (e) {
-                            notify(`Lỗi mở thư mục skill: ${(e as Error).message}`);
+                            notify(t("ecosystem.openDirErr").replace("{e}", (e as Error).message));
                           }
                         }}
                       >
-                        <FolderOpen size={12} /> Mở
+                        <FolderOpen size={12} /> {t("ecosystem.open")}
                       </button>
                     </td>
                     <td>
@@ -1230,7 +1272,7 @@ export function EcosystemPage({ notify }: { notify: (msg: string) => void }) {
                 {visibleSkills.length === 0 && (
                   <tr>
                     <td colSpan={5} style={{ fontSize: 12, color: "var(--color-text-tertiary)" }}>
-                      Không có skill phù hợp bộ lọc.
+                      {t("ecosystem.noMatchingSkills")}
                     </td>
                   </tr>
                 )}
@@ -1240,9 +1282,9 @@ export function EcosystemPage({ notify }: { notify: (msg: string) => void }) {
 
           <div className="card" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
             <div className="between">
-              <strong>Xem trước Prompt Turn 1 (`[KỸ NĂNG KHẢ DỤNG]`)</strong>
+              <strong>{t("ecosystem.previewTitle")}</strong>
               <button className="btn" onClick={() => setShowSkillPreview((v) => !v)}>
-                {showSkillPreview ? "Thu gọn" : "Hiển thị"}
+                {showSkillPreview ? t("ecosystem.collapse") : t("ecosystem.expand")}
               </button>
             </div>
             {showSkillPreview && (
@@ -1258,7 +1300,7 @@ export function EcosystemPage({ notify }: { notify: (msg: string) => void }) {
                   wordBreak: "break-word",
                 }}
               >
-                {skills.promptPreview || "(Chưa có dữ liệu preview)"}
+                {skills.promptPreview || t("ecosystem.noPreview")}
               </pre>
             )}
           </div>

@@ -42,7 +42,7 @@ export function SettingsPage({
       setHealth(h);
       if (u) setUpdater(u);
     } catch (e) {
-      notify(`Lỗi tải settings: ${(e as Error).message}`);
+      notify(t("settings.loadErr").replace("{e}", (e as Error).message));
     }
   };
 
@@ -56,16 +56,16 @@ export function SettingsPage({
     try {
       const saved = await hubApi.saveSettings(settings);
       setSettings(saved);
-      notify("Đã lưu cấu hình `~/.codex-hub/config.json`.");
+      notify(t("settings.saved"));
     } catch (e) {
-      notify(`Lỗi lưu cấu hình: ${(e as Error).message}`);
+      notify(t("settings.saveErr").replace("{e}", (e as Error).message));
     } finally {
       setSaving(false);
     }
   };
 
   if (!settings) {
-    return <div className="page-container">Đang tải cấu hình...</div>;
+    return <div className="page-container">{t("settings.loadingCfg")}</div>;
   }
 
   return (
@@ -78,7 +78,7 @@ export function SettingsPage({
       <div className="card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
         <div className="between" style={{ flexWrap: "wrap", gap: 8 }}>
           <div>
-            <div style={{ fontWeight: 600 }}>Trạng thái Gateway</div>
+            <div style={{ fontWeight: 600 }}>{t("settings.gatewayStatus")}</div>
             <div className="mono" style={{ color: "var(--color-text-tertiary)" }}>
               http://{settings.host}:{settings.port} · activeTurns={health?.activeTurns ?? 0} ·
               httpActiveTurns={health?.httpActiveTurns ?? 0}
@@ -86,7 +86,7 @@ export function SettingsPage({
           </div>
           <div className="row" style={{ flexWrap: "wrap", gap: 8 }}>
             <span className={`badge ${health?.draining ? "cooldown" : "ready"}`}>
-              {health?.draining ? "Draining" : "Running"}
+              {health?.draining ? t("settings.draining") : t("settings.running")}
             </span>
             <button
               className="btn"
@@ -97,7 +97,7 @@ export function SettingsPage({
               }}
             >
               {health?.draining ? <Play size={13} /> : <Pause size={13} />}
-              {health?.draining ? "Resume" : "Drain"}
+              {health?.draining ? t("settings.resume") : t("settings.drain")}
             </button>
             <button
               className="btn danger"
@@ -107,7 +107,7 @@ export function SettingsPage({
                 await load();
               }}
             >
-              <XCircle size={13} /> Cancel all active turns
+              <XCircle size={13} /> {t("settings.cancelAllTurns")}
             </button>
             <button
               className="btn"
@@ -115,13 +115,13 @@ export function SettingsPage({
                 try {
                   const rep = await hubApi.runDoctor();
                   setDoctor(rep);
-                  notify(rep.ok ? "Doctor: Hệ thống khỏe mạnh!" : "Doctor phát hiện cảnh báo.");
+                  notify(rep.ok ? t("settings.doctorOk") : t("settings.doctorWarn"));
                 } catch (e) {
-                  notify(`Lỗi Doctor: ${(e as Error).message}`);
+                  notify(t("settings.doctorErr").replace("{e}", (e as Error).message));
                 }
               }}
             >
-              <Stethoscope size={13} /> Doctor
+              <Stethoscope size={13} /> {t("settings.doctor")}
             </button>
           </div>
         </div>
@@ -132,9 +132,11 @@ export function SettingsPage({
             style={{ background: "var(--color-bg-elevated)", fontSize: 12, lineHeight: 1.6 }}
           >
             <div>
-              <strong>Doctor Report:</strong>{" "}
+              <strong>{t("settings.doctorReport")}</strong>{" "}
               <span className={`badge ${doctor.ok ? "ready" : "cooldown"}`}>
-                {doctor.ok ? "OK" : `${doctor.warnings.length} warning(s)`}
+                {doctor.ok
+                  ? "OK"
+                  : t("settings.doctorWarnings").replace("{n}", String(doctor.warnings.length))}
               </span>
             </div>
             <div className="mono">
@@ -153,9 +155,9 @@ export function SettingsPage({
       <div className="card" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
         <label className="between">
           <div>
-            <div style={{ fontWeight: 500 }}>Low-resource mode</div>
+            <div style={{ fontWeight: 500 }}>{t("settings.lowResource")}</div>
             <div style={{ fontSize: 12, color: "var(--color-text-tertiary)" }}>
-              Giới hạn số tab Chrome và tự evict tab idle khi RAM trống xuống thấp.
+              {t("settings.lowResourceDesc")}
             </div>
           </div>
           <input
@@ -172,7 +174,9 @@ export function SettingsPage({
 
         <div className="row" style={{ flexWrap: "wrap", gap: 10 }}>
           <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-            <span style={{ fontSize: 12, color: "var(--color-text-secondary)" }}>Max total tabs</span>
+            <span style={{ fontSize: 12, color: "var(--color-text-secondary)" }}>
+              {t("settings.maxTotalTabs")}
+            </span>
             <input
               className="input"
               type="number"
@@ -189,7 +193,9 @@ export function SettingsPage({
             />
           </label>
           <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-            <span style={{ fontSize: 12, color: "var(--color-text-secondary)" }}>Max idle tabs</span>
+            <span style={{ fontSize: 12, color: "var(--color-text-secondary)" }}>
+              {t("settings.maxIdleTabs")}
+            </span>
             <input
               className="input"
               type="number"
@@ -206,7 +212,9 @@ export function SettingsPage({
             />
           </label>
           <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-            <span style={{ fontSize: 12, color: "var(--color-text-secondary)" }}>Min free RAM (MB)</span>
+            <span style={{ fontSize: 12, color: "var(--color-text-secondary)" }}>
+              {t("settings.minFreeRam")}
+            </span>
             <input
               className="input"
               type="number"
@@ -225,7 +233,9 @@ export function SettingsPage({
             />
           </label>
           <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-            <span style={{ fontSize: 12, color: "var(--color-text-secondary)" }}>Stall Timeout (s)</span>
+            <span style={{ fontSize: 12, color: "var(--color-text-secondary)" }}>
+              {t("settings.stallTimeout")}
+            </span>
             <input
               className="input"
               type="number"
@@ -242,9 +252,9 @@ export function SettingsPage({
 
         <label className="between">
           <div>
-            <div style={{ fontWeight: 500 }}>Mute browser audio</div>
+            <div style={{ fontWeight: 500 }}>{t("settings.muteAudio")}</div>
             <div style={{ fontSize: 12, color: "var(--color-text-tertiary)" }}>
-              Tắt âm toàn bộ tab trình duyệt chạy nền.
+              {t("settings.muteAudioDesc")}
             </div>
           </div>
           <input
@@ -256,7 +266,9 @@ export function SettingsPage({
 
         <div className="row" style={{ flexWrap: "wrap", gap: 10 }}>
           <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-            <span style={{ fontSize: 12, color: "var(--color-text-secondary)" }}>Server Port</span>
+            <span style={{ fontSize: 12, color: "var(--color-text-secondary)" }}>
+              {t("settings.serverPort")}
+            </span>
             <input
               className="input"
               type="number"
@@ -266,7 +278,9 @@ export function SettingsPage({
             />
           </label>
           <label style={{ display: "flex", flexDirection: "column", gap: 4, flex: 1 }}>
-            <span style={{ fontSize: 12, color: "var(--color-text-secondary)" }}>Default Model</span>
+            <span style={{ fontSize: 12, color: "var(--color-text-secondary)" }}>
+              {t("settings.defaultModel")}
+            </span>
             <input
               className="input"
               value={settings.defaultModel}
@@ -274,7 +288,9 @@ export function SettingsPage({
             />
           </label>
           <label style={{ display: "flex", flexDirection: "column", gap: 4, flex: 1 }}>
-            <span style={{ fontSize: 12, color: "var(--color-text-secondary)" }}>Connector Name</span>
+            <span style={{ fontSize: 12, color: "var(--color-text-secondary)" }}>
+              {t("settings.connectorName")}
+            </span>
             <input
               className="input"
               value={settings.connectorName ?? "Codex Hub"}
@@ -285,9 +301,9 @@ export function SettingsPage({
       </div>
 
       <div className="card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-        <strong>Cài đặt nâng cao &amp; Experimental</strong>
+        <strong>{t("settings.advancedTitle")}</strong>
         <label className="between">
-          <span style={{ fontSize: 13 }}>showBrowserDuringTurns (hiện Chrome khi chạy turn)</span>
+          <span style={{ fontSize: 13 }}>{t("settings.showBrowserDuringTurns")}</span>
           <input
             type="checkbox"
             checked={Boolean(settings.showBrowserDuringTurns)}
@@ -297,7 +313,7 @@ export function SettingsPage({
           />
         </label>
         <label className="between">
-          <span style={{ fontSize: 13 }}>useSavedChats (lưu lịch sử chat trên nền tảng web)</span>
+          <span style={{ fontSize: 13 }}>{t("settings.useSavedChats")}</span>
           <input
             type="checkbox"
             checked={settings.useSavedChats ?? true}
@@ -305,7 +321,7 @@ export function SettingsPage({
           />
         </label>
         <label className="between">
-          <span style={{ fontSize: 13 }}>experimentalBiggerContext</span>
+          <span style={{ fontSize: 13 }}>{t("settings.expBiggerContext")}</span>
           <input
             type="checkbox"
             checked={Boolean(settings.experimentalBiggerContext)}
@@ -315,7 +331,7 @@ export function SettingsPage({
           />
         </label>
         <label className="between">
-          <span style={{ fontSize: 13 }}>experimentalSkillAttachments</span>
+          <span style={{ fontSize: 13 }}>{t("settings.expSkillAttachments")}</span>
           <input
             type="checkbox"
             checked={Boolean(settings.experimentalSkillAttachments)}
@@ -325,7 +341,7 @@ export function SettingsPage({
           />
         </label>
         <label className="between">
-          <span style={{ fontSize: 13 }}>experimentalFreshConversationPerTurn</span>
+          <span style={{ fontSize: 13 }}>{t("settings.expFreshConversation")}</span>
           <input
             type="checkbox"
             checked={Boolean(settings.experimentalFreshConversationPerTurn)}
@@ -336,9 +352,9 @@ export function SettingsPage({
         </label>
         <label className="between">
           <div>
-            <div style={{ fontSize: 13 }}>Disable Codex auto-compact</div>
+            <div style={{ fontSize: 13 }}>{t("settings.disableAutoCompact")}</div>
             <div style={{ fontSize: 12, color: "var(--color-text-tertiary)" }}>
-              Đồng bộ `model_auto_compact_token_limit = 0` trong `~/.codex/config.toml`.
+              {t("settings.disableAutoCompactDesc")}
             </div>
           </div>
           <input
@@ -351,7 +367,7 @@ export function SettingsPage({
                 const res = await hubApi.setCodexAutoCompact(disabled);
                 notify(res.message);
               } catch (err) {
-                notify(`Lỗi cập nhật auto-compact: ${(err as Error).message}`);
+                notify(t("settings.autoCompactErr").replace("{e}", (err as Error).message));
               }
             }}
           />
@@ -365,11 +381,11 @@ export function SettingsPage({
                 const res = await hubApi.disconnectCodex();
                 notify(res.message);
               } catch (e) {
-                notify(`Lỗi gỡ tích hợp Codex: ${(e as Error).message}`);
+                notify(t("settings.uninstallCodexErr").replace("{e}", (e as Error).message));
               }
             }}
           >
-            <Trash2 size={13} /> Uninstall Codex Integration
+            <Trash2 size={13} /> {t("settings.uninstallCodex")}
           </button>
           <button className="btn primary" disabled={saving} onClick={() => void handleSave()}>
             <Save size={14} /> {saving ? t("common.loading") : t("common.save")}
@@ -434,13 +450,14 @@ export function SettingsPage({
                   setUpdateCheck(res);
                   notify(res.statusMessage);
                 } catch (e) {
-                  notify(`Lỗi kiểm tra cập nhật: ${(e as Error).message}`);
+                  notify(t("settings.updateErr").replace("{e}", (e as Error).message));
                 } finally {
                   setCheckingUpdate(false);
                 }
               }}
             >
-              <RefreshCw size={13} /> {checkingUpdate ? t("common.loading") : t("settings.updaterCheck")}
+              <RefreshCw size={13} />{" "}
+              {checkingUpdate ? t("common.loading") : t("settings.updaterCheck")}
             </button>
           </div>
           <div style={{ fontSize: 12, color: "var(--color-text-tertiary)" }}>
@@ -466,7 +483,7 @@ export function SettingsPage({
             </label>
             <label style={{ display: "flex", flexDirection: "column", gap: 4, flex: 1 }}>
               <span style={{ fontSize: 12, color: "var(--color-text-secondary)" }}>
-                GitHub Repo (owner/repo)
+                {t("settings.updateRepo")}
               </span>
               <input
                 className="input"
@@ -491,7 +508,10 @@ export function SettingsPage({
             />
           </label>
           {updateCheck && (
-            <div className="card" style={{ fontSize: 12, display: "flex", flexDirection: "column", gap: 6 }}>
+            <div
+              className="card"
+              style={{ fontSize: 12, display: "flex", flexDirection: "column", gap: 6 }}
+            >
               <div className="between">
                 <span className="mono">
                   v{updateCheck.currentVersion} → {updateCheck.latestVersion ?? "—"}
@@ -520,7 +540,7 @@ export function SettingsPage({
                       const saved = await hubApi.ignoreUpdateVersion(updateCheck.latestVersion);
                       setUpdater(saved);
                       setUpdateCheck({ ...updateCheck, ignored: true, updateAvailable: false });
-                      notify("Đã bỏ qua phiên bản này.");
+                      notify(t("settings.updateIgnored"));
                     }}
                   >
                     {t("settings.updaterIgnore")}

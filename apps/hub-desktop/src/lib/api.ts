@@ -220,7 +220,8 @@ export const hubApi = {
         body: JSON.stringify({ mode }),
       },
     ),
-  listModels: () => request<{ data: ModelItem[] }>("/admin/models"),
+  listModels: () =>
+    request<{ data: ModelItem[]; providerEnabled?: Record<string, boolean> }>("/admin/models"),
   overrideModel: (modelId: string, enabled?: boolean, reasoningOverride?: string) =>
     request<ModelItem>("/admin/models/override", {
       method: "PUT",
@@ -232,12 +233,18 @@ export const hubApi = {
       body: JSON.stringify({ provider, enabled }),
     }),
   refreshModels: (provider = "gemini", profileId?: string) =>
-    request<{ data: ModelItem[] }>("/admin/models/refresh", {
-      method: "POST",
-      body: JSON.stringify({ provider, profile_id: profileId ?? null }),
-    }),
+    request<{ data: ModelItem[]; providerEnabled?: Record<string, boolean> }>(
+      "/admin/models/refresh",
+      {
+        method: "POST",
+        body: JSON.stringify({ provider, profile_id: profileId ?? null }),
+      },
+    ),
   resetModels: () =>
-    request<{ data: ModelItem[] }>("/admin/models/reset", { method: "POST" }),
+    request<{ data: ModelItem[]; providerEnabled?: Record<string, boolean> }>(
+      "/admin/models/reset",
+      { method: "POST" },
+    ),
   listLimits: () => request<{ data: LimitItem[] }>("/admin/limits"),
   refreshLimits: (provider = "gemini", profileId?: string, force = false) =>
     request<{ data: LimitItem[] }>("/admin/limits/refresh", {
@@ -464,6 +471,17 @@ export const hubApi = {
       body: JSON.stringify({ path }),
     }),
   listAssistantThreads: () => request<{ data: AssistantThread[] }>("/admin/assistant/threads"),
+  deleteAssistantThread: (threadId: string) =>
+    request<{ ok: boolean; message: string }>(
+      `/admin/assistant/threads/${encodeURIComponent(threadId)}`,
+      { method: "DELETE" },
+    ),
+  getAssistantMemory: () => request<AssistantMemoryFiles>("/admin/assistant/memory"),
+  saveAssistantMemory: (tab: "profile" | "preferences" | "notes", content: string) =>
+    request<AssistantMemoryFiles>("/admin/assistant/memory", {
+      method: "PUT",
+      body: JSON.stringify({ tab, content }),
+    }),
   listAssistantAudit: () => request<{ data: AssistantAuditEntry[] }>("/admin/assistant/audit"),
   startTelegramPairing: () =>
     request<TelegramPairingState>("/admin/telegram/pair/start", { method: "POST" }),
@@ -537,12 +555,20 @@ export interface UpdateCheckResult {
 export interface AssistantConfig {
   enabled: boolean;
   defaultModel: string;
+  defaultReasoningEffort?: string | null;
   personaPrompt: string | null;
   maxHistoryTurns: number;
   codexMcpEnabled?: boolean;
   memoryEnabled?: boolean;
   skillsEnabled?: boolean;
   securityFullAccess?: boolean;
+}
+
+export interface AssistantMemoryFiles {
+  profile: string;
+  preferences: string;
+  notes: string;
+  memoryDir: string;
 }
 
 export interface McpToolSummary {

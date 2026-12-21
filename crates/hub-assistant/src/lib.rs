@@ -64,6 +64,8 @@ fn default_true() -> bool {
 pub struct AssistantConfig {
     pub enabled: bool,
     pub default_model: String,
+    #[serde(default)]
+    pub default_reasoning_effort: Option<String>,
     pub persona_prompt: Option<String>,
     pub max_history_turns: usize,
     #[serde(default)]
@@ -81,6 +83,7 @@ impl Default for AssistantConfig {
         Self {
             enabled: true,
             default_model: DEFAULT_MODEL_ID.to_string(),
+            default_reasoning_effort: None,
             persona_prompt: None,
             max_history_turns: 20,
             codex_mcp_enabled: false,
@@ -266,6 +269,32 @@ impl AssistantService {
         }
     }
 
+    pub fn delete_thread(&self, thread_id: &str) -> Result<bool, HubError> {
+        let target = thread_id.trim();
+        if target.is_empty() {
+            return Err(HubError::InvalidRequest(
+                "thread_id không được rỗng.".into(),
+            ));
+        }
+        let mut list = self.list_threads();
+        let before = list.len();
+        list.retain(|t| t.thread_id != target);
+        if list.len() == before {
+            return Ok(false);
+        }
+        let bytes = serde_json::to_vec_pretty(&list).map_err(|e| {
+            HubError::Internal(format!("Serialize assistant-threads.json lỗi: {e}"))
+        })?;
+        atomic_write_private_file(&self.hub_home.join(ASSISTANT_THREADS_FILE), &bytes)?;
+        self.append_audit(
+            "admin",
+            "delete_thread",
+            &format!("Xóa thread {target}"),
+            true,
+        );
+        Ok(true)
+    }
+
     pub fn list_audit(&self, limit: usize) -> Vec<AssistantAuditEntry> {
         let p = self.hub_home.join(ASSISTANT_AUDIT_LOG);
         let Ok(raw) = fs::read_to_string(&p) else {
@@ -333,6 +362,30 @@ impl AssistantService {
                     "model".to_string(),
                     Value::String(cfg.default_model.clone()),
                 );
+            }
+            if let Some(default_effort) = cfg
+                .default_reasoning_effort
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let has_effort = obj
+                    .get("reasoning")
+                    .and_then(|r| r.get("effort"))
+                    .and_then(Value::as_str)
+                    .map(|s| !s.trim().is_empty())
+                    .unwrap_or(false);
+                if !has_effort {
+                    let reasoning = obj
+                        .entry("reasoning".to_string())
+                        .or_insert_with(|| json!({}));
+                    if let Some(reasoning_obj) = reasoning.as_object_mut() {
+                        reasoning_obj.insert(
+                            "effort".to_string(),
+                            Value::String(default_effort.to_string()),
+                        );
+                    }
+                }
             }
 
             let has_tools = obj
@@ -455,6 +508,12 @@ impl AssistantService {
             .reasoning_effort
             .map(str::trim)
             .filter(|s| !s.is_empty())
+            .or_else(|| {
+                cfg.default_reasoning_effort
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
             .map(str::to_string);
         let turn_id = opts
             .turn_id
@@ -822,6 +881,7 @@ mod tests {
         let cfg = AssistantConfig {
             enabled: true,
             default_model: "gemini/auto".into(),
+            default_reasoning_effort: Some("high".into()),
             persona_prompt: Some("Bạn là trợ lý ngắn gọn.".into()),
             max_history_turns: 12,
             codex_mcp_enabled: false,
@@ -838,7 +898,18 @@ mod tests {
         let prepared =
             svc.prepare_payload(json!({ "input": "hi", "metadata": { "thread_id": "t1" } }));
         assert_eq!(prepared["model"], "gemini/auto");
+        assert_eq!(prepared["reasoning"]["effort"], "high");
         assert_eq!(prepared["metadata"]["thread_id"], "assistant:t1");
+
+        // Kiểm tra ghi & xóa thread.
+        svc.record_thread("t-del-1", "Thread 1", "gemini/auto");
+        svc.record_thread("t-del-2", "Thread 2", "gemini/auto");
+        assert_eq!(svc.list_threads().len(), 2);
+        assert!(svc.delete_thread("t-del-1").expect("delete existing"));
+        assert!(!svc.delete_thread("t-del-1").expect("delete missing"));
+        let remain = svc.list_threads();
+        assert_eq!(remain.len(), 1);
+        assert_eq!(remain[0].thread_id, "t-del-2");
         let instructions = prepared["instructions"].as_str().expect("instructions str");
         assert!(instructions.contains("Môi trường cục bộ: OS:"));
         assert!(instructions.contains("Bạn là trợ lý ngắn gọn."));
@@ -1029,6 +1100,7 @@ mod tests {
         svc.save_config(&AssistantConfig {
             enabled: true,
             default_model: "gemini/auto".into(),
+            default_reasoning_effort: None,
             persona_prompt: Some("Bạn là trợ lý test.".into()),
             max_history_turns: 10,
             codex_mcp_enabled: true,
