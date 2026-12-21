@@ -613,7 +613,12 @@ export function DashboardPage({
               </span>
             </div>
             <div className="metric-row">
-              <span style={{ color: "var(--color-text-secondary)" }}>{t("dash.res.webview")}</span>
+              <span
+                style={{ color: "var(--color-text-secondary)", cursor: "help" }}
+                title={t("dash.res.webviewHint")}
+              >
+                {t("dash.res.webview")} ⓘ
+              </span>
               <span className="mono">
                 {snap
                   ? `${webviewRssMb.toFixed(1)} MB · ${webviewCpuPct.toFixed(1)}% · ${webviewTabs} tab (${webviewProcs} proc)`

@@ -9,7 +9,8 @@ use hub_cdp::{
 };
 use hub_core::{
     AcquiredSurfaceDescriptor, DiscoveredModel, HubError, ModelDiscoveryProvider, ProviderId,
-    TurnTimingBreakdown, WebTextTurnInput, WebTextTurnOutput, WebTextTurnProvider,
+    TurnExecutionPhase, TurnPhaseSink, TurnTimingBreakdown, WebTextTurnInput, WebTextTurnOutput,
+    WebTextTurnProvider,
 };
 use hub_protocol::html_to_clean_markdown;
 use std::collections::HashMap;
@@ -281,8 +282,23 @@ impl WebTextTurnProvider for M365CopilotAdapter {
         surface: &AcquiredSurfaceDescriptor,
         input: WebTextTurnInput,
     ) -> Result<WebTextTurnOutput, HubError> {
+        self.run_text_turn_with_sink(surface, input, None).await
+    }
+
+    async fn run_text_turn_with_sink(
+        &self,
+        surface: &AcquiredSurfaceDescriptor,
+        input: WebTextTurnInput,
+        phase_sink: Option<Arc<dyn TurnPhaseSink>>,
+    ) -> Result<WebTextTurnOutput, HubError> {
+        let notify_phase = |phase: TurnExecutionPhase| {
+            if let Some(sink) = &phase_sink {
+                sink.on_phase(phase);
+            }
+        };
         let turn_start = Instant::now();
         let (session, cdp_connect_ms) = self.get_or_connect_session(surface).await?;
+        notify_phase(TurnExecutionPhase::Navigating);
         let cur_url: String = session
             .eval_json("location.href", Duration::from_secs(3))
             .await
@@ -322,6 +338,7 @@ impl WebTextTurnProvider for M365CopilotAdapter {
             .unwrap_or(0);
 
         let mut prompt_to_send = input.prompt.clone();
+        notify_phase(TurnExecutionPhase::Submitting);
         if !input.documents.is_empty() {
             let files: Vec<InMemoryFile> = input.documents.iter().map(InMemoryFile::from).collect();
             if attach_files_via_plus_menu(&session, &files).await.is_err() {
@@ -369,6 +386,7 @@ impl WebTextTurnProvider for M365CopilotAdapter {
                 .await;
         }
         let time_to_submit_ms = turn_start.elapsed().as_millis() as u64;
+        notify_phase(TurnExecutionPhase::Generating);
 
         let stop_json =
             serde_json::to_string(M365_STOP_BUTTON).unwrap_or_else(|_| "\"\"".to_string());
@@ -461,6 +479,7 @@ impl WebTextTurnProvider for M365CopilotAdapter {
         };
 
         let cleaned = strip_copilot_leading_prefix(&html_to_clean_markdown(&raw_html));
+        notify_phase(TurnExecutionPhase::Extracting);
         Ok(WebTextTurnOutput {
             raw_response: cleaned,
             conversation_id: None,

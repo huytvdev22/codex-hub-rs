@@ -11,8 +11,8 @@ use hub_cdp::{
 };
 use hub_core::{
     AcquiredSurfaceDescriptor, DiscoveredModel, HubError, ModelDiscoveryProvider,
-    ProfileUsageSnapshot, ProviderId, TurnTimingBreakdown, UsageLimitProvider, WebTextTurnInput,
-    WebTextTurnOutput, WebTextTurnProvider,
+    ProfileUsageSnapshot, ProviderId, TurnExecutionPhase, TurnPhaseSink, TurnTimingBreakdown,
+    UsageLimitProvider, WebTextTurnInput, WebTextTurnOutput, WebTextTurnProvider,
 };
 use hub_protocol::html_to_clean_markdown;
 use selectors::*;
@@ -398,8 +398,23 @@ impl WebTextTurnProvider for ChatGptAdapter {
         surface: &AcquiredSurfaceDescriptor,
         input: WebTextTurnInput,
     ) -> Result<WebTextTurnOutput, HubError> {
+        self.run_text_turn_with_sink(surface, input, None).await
+    }
+
+    async fn run_text_turn_with_sink(
+        &self,
+        surface: &AcquiredSurfaceDescriptor,
+        input: WebTextTurnInput,
+        phase_sink: Option<Arc<dyn TurnPhaseSink>>,
+    ) -> Result<WebTextTurnOutput, HubError> {
+        let notify_phase = |phase: TurnExecutionPhase| {
+            if let Some(sink) = &phase_sink {
+                sink.on_phase(phase);
+            }
+        };
         let turn_start = Instant::now();
         let (session, cdp_connect_ms) = self.get_or_connect_session(surface).await?;
+        notify_phase(TurnExecutionPhase::Navigating);
         let target_url = input
             .existing_conversation_id
             .as_deref()
@@ -433,10 +448,12 @@ impl WebTextTurnProvider for ChatGptAdapter {
             Duration::from_secs(2),
         )
         .await;
+        notify_phase(TurnExecutionPhase::SelectingModel);
         let model_select_ms = self
             .select_model_if_needed(&session, &input.model_slug)
             .await;
 
+        notify_phase(TurnExecutionPhase::Submitting);
         let mut prompt_to_send = input.prompt.clone();
         if !input.documents.is_empty() {
             let files: Vec<InMemoryFile> =
@@ -492,6 +509,7 @@ impl WebTextTurnProvider for ChatGptAdapter {
             press_key(&session, "Enter", "Enter", 13, Some("\r")).await;
         }
         let time_to_submit_ms = turn_start.elapsed().as_millis() as u64;
+        notify_phase(TurnExecutionPhase::Generating);
 
         let stop_sel_json =
             serde_json::to_string(CHATGPT_STOP_BUTTON).unwrap_or_else(|_| "\"\"".to_string());
@@ -589,6 +607,7 @@ impl WebTextTurnProvider for ChatGptAdapter {
 
         let copy_sel_json = serde_json::to_string(CHATGPT_COPY_ASSISTANT_BUTTON)
             .unwrap_or_else(|_| "\"\"".to_string());
+        notify_phase(TurnExecutionPhase::Extracting);
         let clicked_copy: bool = session
             .eval_json(
                 &format!(
