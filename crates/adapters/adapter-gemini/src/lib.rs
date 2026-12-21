@@ -640,6 +640,7 @@ async fn submit_text_prompt(
     let mut last_stop_visible = false;
     let mut last_composer_len: usize = 0;
     let mut last_send_disabled = false;
+    let mut last_click_error: Option<String> = None;
 
     loop {
         attempt = attempt.saturating_add(1);
@@ -672,8 +673,12 @@ async fn submit_text_prompt(
         }
 
         if Instant::now() >= deadline {
+            let err_suffix = last_click_error
+                .as_deref()
+                .map(|e| format!(", clickErr={e}"))
+                .unwrap_or_default();
             return Err(HubError::Upstream(format!(
-                "Không thể xác nhận prompt đã gửi lên Gemini (clickAttempted={click_attempted}, enterFallback={enter_fallback_used}, stopVisible={last_stop_visible}, composerLen={last_composer_len}, sendDisabled={last_send_disabled}, netSeen={})",
+                "Không thể xác nhận prompt đã gửi lên Gemini (clickAttempted={click_attempted}, enterFallback={enter_fallback_used}, stopVisible={last_stop_visible}, composerLen={last_composer_len}, sendDisabled={last_send_disabled}, netSeen={}{err_suffix})",
                 net_snap.total_seen
             )));
         }
@@ -690,11 +695,11 @@ async fn submit_text_prompt(
 
         if probe.send_clickable && !probe.send_disabled {
             click_attempted = true;
-            if driver
-                .click_selector(session, GEMINI_SEND_BUTTON, Duration::from_secs(3))
+            if let Err(err) = driver
+                .click_selector(session, GEMINI_SEND_BUTTON, Duration::from_secs(5))
                 .await
-                .is_err()
             {
+                last_click_error = Some(err.to_string());
                 let after_err = tracker.snapshot();
                 if after_err.in_flight_count == 0
                     && after_err.total_seen == 0
@@ -702,6 +707,24 @@ async fn submit_text_prompt(
                 {
                     enter_fallback_used = true;
                     let _ = press_enter_once(session).await;
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                    let after_enter = tracker.snapshot();
+                    let still_unsent = read_submit_probe_state(session)
+                        .await
+                        .is_ok_and(|p| !p.stop_visible && p.composer_len > 0 && !p.send_disabled);
+                    if after_enter.in_flight_count == 0
+                        && after_enter.total_seen == 0
+                        && still_unsent
+                    {
+                        if let Ok(sel_json) = serde_json::to_string(GEMINI_SEND_BUTTON) {
+                            let dom_click_js = format!(
+                                "(() => {{ const btn = document.querySelector({sel_json}); if (btn && !btn.disabled) {{ btn.click(); return true; }} return false; }})()"
+                            );
+                            let _: Result<bool, _> = session
+                                .eval_json(&dom_click_js, Duration::from_secs(2))
+                                .await;
+                        }
+                    }
                 }
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
