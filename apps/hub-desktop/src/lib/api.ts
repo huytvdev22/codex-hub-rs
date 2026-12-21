@@ -97,6 +97,7 @@ export interface HubSettings {
   useSavedChats?: boolean;
   connectorName?: string;
   disableCodexAutoCompact?: boolean;
+  maxConcurrentTurnsPerProfile?: number;
   browserEngine?: "auto" | "webview" | "chrome";
 }
 

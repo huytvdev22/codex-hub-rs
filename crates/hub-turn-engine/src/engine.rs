@@ -26,7 +26,7 @@ use hub_protocol::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, mpsc, watch};
@@ -318,6 +318,7 @@ pub struct WebTurnEngine {
     responses_state: ResponsesStateStore,
     config: TurnEngineConfig,
     default_headed: AtomicBool,
+    max_concurrent_per_profile: AtomicUsize,
     draining: AtomicBool,
     active_turns: Arc<Mutex<HashMap<String, watch::Sender<bool>>>>,
     live_turns: Arc<Mutex<HashMap<String, LiveTurnInternal>>>,
@@ -347,6 +348,8 @@ impl WebTurnEngine {
     ) -> Self {
         let hub_home = telemetry.hub_home().to_path_buf();
         let default_headed = AtomicBool::new(config.window_mode == BrowserWindowMode::Headed);
+        let max_concurrent_per_profile =
+            AtomicUsize::new(config.max_concurrent_turns_per_profile.clamp(1, 4));
         Self {
             host,
             failover,
@@ -360,6 +363,7 @@ impl WebTurnEngine {
             responses_state: ResponsesStateStore::new(&hub_home),
             config,
             default_headed,
+            max_concurrent_per_profile,
             draining: AtomicBool::new(false),
             active_turns: Arc::new(Mutex::new(HashMap::new())),
             live_turns: Arc::new(Mutex::new(HashMap::new())),
@@ -661,7 +665,34 @@ impl WebTurnEngine {
     }
 
     pub fn max_concurrent_turns_per_profile(&self) -> usize {
-        self.config.max_concurrent_turns_per_profile.clamp(1, 4)
+        self.max_concurrent_per_profile
+            .load(Ordering::Relaxed)
+            .clamp(1, 4)
+    }
+
+    /// Cập nhật nóng số lượt chạy song song tối đa trên mỗi profile (`1..=4`).
+    /// Khi tăng sẽ `add_permits` ngay cho các semaphore hiện có; khi giảm sẽ thay thế semaphore mới.
+    pub fn set_max_concurrent_turns_per_profile(&self, value: usize) {
+        let next = value.clamp(1, 4);
+        let prev = self
+            .max_concurrent_per_profile
+            .swap(next, Ordering::Relaxed)
+            .clamp(1, 4);
+        if next == prev {
+            return;
+        }
+        if let Ok(mut map) = self.profile_semaphores.lock() {
+            if next > prev {
+                let delta = next - prev;
+                for sem in map.values() {
+                    sem.add_permits(delta);
+                }
+            } else {
+                for sem in map.values_mut() {
+                    *sem = Arc::new(tokio::sync::Semaphore::new(next));
+                }
+            }
+        }
     }
 
     pub fn subscribe_live_turns(&self) -> broadcast::Receiver<LiveTurnEvent> {
@@ -1653,7 +1684,7 @@ impl WebTurnEngine {
         provider: ProviderId,
         profile_id: &str,
     ) -> Arc<tokio::sync::Semaphore> {
-        let cap = self.config.max_concurrent_turns_per_profile.clamp(1, 4);
+        let cap = self.max_concurrent_turns_per_profile();
         let key = (provider, profile_id.trim().to_ascii_lowercase());
         if let Ok(mut map) = self.profile_semaphores.lock() {
             return map
@@ -2539,6 +2570,44 @@ mod tests {
             .expect("get record")
             .expect("record exists");
         assert_eq!(rec.status, LimitStatus::Blocked);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn updates_max_concurrent_turns_per_profile_hot_and_wakes_waiter() {
+        let tmp = std::env::temp_dir().join(format!("codex-hub-cap-test-{}", Uuid::new_v4()));
+        let profiles = ProfileStore::new(&tmp);
+        let limits = LimitStore::new(&tmp);
+        let failover =
+            ProfileFailoverCoordinator::new(profiles, limits.clone(), FailoverSettings::default());
+        let engine = WebTurnEngine::new(
+            Arc::new(DummyHost),
+            failover,
+            limits,
+            ModelCatalogStore::new(&tmp),
+            TelemetryStore::new(&tmp),
+            TurnEngineConfig {
+                max_concurrent_turns_per_profile: 1,
+                ..TurnEngineConfig::default()
+            },
+        );
+        assert_eq!(engine.max_concurrent_turns_per_profile(), 1);
+        let sem = engine.profile_semaphore(ProviderId::Gemini, "main");
+        let _p1 = sem.clone().acquire_owned().await.expect("first permit");
+        assert!(sem.clone().try_acquire_owned().is_err());
+
+        engine.set_max_concurrent_turns_per_profile(9);
+        assert_eq!(engine.max_concurrent_turns_per_profile(), 4);
+        let _p2 = sem
+            .clone()
+            .try_acquire_owned()
+            .expect("expanded permits should be available immediately");
+
+        engine.set_max_concurrent_turns_per_profile(0);
+        assert_eq!(engine.max_concurrent_turns_per_profile(), 1);
+        let new_sem = engine.profile_semaphore(ProviderId::Gemini, "main");
+        assert_eq!(new_sem.available_permits(), 1);
 
         let _ = fs::remove_dir_all(&tmp);
     }

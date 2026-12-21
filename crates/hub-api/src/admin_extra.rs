@@ -544,6 +544,9 @@ pub async fn admin_update_settings(
                 } else {
                     BrowserWindowMode::HeadlessNew
                 });
+            state
+                .engine
+                .set_max_concurrent_turns_per_profile(cfg.max_concurrent_turns_per_profile);
             if let Some(host) = &state.chrome_host {
                 host.set_browser_engine(cfg.browser_engine).await;
                 host.update_low_resource(cfg.low_resource.clone()).await;
