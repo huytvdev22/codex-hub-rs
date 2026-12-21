@@ -630,14 +630,12 @@ impl HumanInteractionDriver {
 
         if options.verify_value {
             let current = self.read_selector_text(session, selector, timeout).await?;
-            let normalized_expected = normalize_line_endings(text);
-            let normalized_actual = normalize_line_endings(&current);
-            if normalized_actual != normalized_expected {
-                // Fallback an toàn cho contenteditable / textarea đặc biệt: gán trực tiếp qua JS setter + dispatch event.
+            if !composer_text_matches(&current, text) {
+                // Fallback an toàn cho contenteditable / textarea đặc biệt: gán trực tiếp qua JS setter / execCommand.
                 self.assign_value_fallback(session, selector, text, timeout)
                     .await?;
                 let retried = self.read_selector_text(session, selector, timeout).await?;
-                if normalize_line_endings(&retried) != normalized_expected {
+                if !composer_text_matches(&retried, text) {
                     return Err(HubError::Upstream(format!(
                         "Nội dung sau khi nhập vào {selector} không khớp (độ dài thực {} / kỳ vọng {})",
                         retried.chars().count(),
@@ -849,6 +847,33 @@ fn normalize_line_endings(text: &str) -> String {
     text.replace("\r\n", "\n").replace('\r', "\n")
 }
 
+/// Rút gọn xuống dòng & khoảng trắng NBSP (`\u{00a0}`) để so khớp an toàn với `contenteditable`
+/// (Quill/Lexical thường biến `\n` thành `<p>` khiến `innerText` nhân đôi thành `\n\n`).
+fn compact_composer_text(text: &str) -> String {
+    text.chars()
+        .filter(|c| !matches!(c, '\r' | '\n'))
+        .map(|c| if c == '\u{00a0}' { ' ' } else { c })
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+/// Khớp với chuẩn kiểm tra của `codex-chatgpt-web/src/adapters/gemini/composer-input.ts`:
+/// chấp nhận sai khác xuống dòng / NBSP do editor sinh ra, chỉ báo lỗi khi bị rỗng hoặc cắt cụt (< 90%).
+fn composer_text_matches(actual: &str, expected: &str) -> bool {
+    if normalize_line_endings(actual) == normalize_line_endings(expected) {
+        return true;
+    }
+    let exp_compact = compact_composer_text(expected);
+    let act_compact = compact_composer_text(actual);
+    if act_compact == exp_compact {
+        return true;
+    }
+    let exp_len = exp_compact.chars().count();
+    let act_len = act_compact.chars().count();
+    exp_len > 0 && act_len * 10 >= exp_len * 9
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -885,5 +910,14 @@ mod tests {
     fn counts_newlines_with_early_exit() {
         assert_eq!(count_newlines_up_to("a\nb\nc\nd\ne", 3), 3);
         assert_eq!(count_newlines_up_to("no-newline", 10), 0);
+    }
+
+    #[test]
+    fn composer_text_matches_ignores_editor_newlines_and_nbsp() {
+        let expected = "Dòng một\nDòng hai\nDòng ba";
+        let actual_quill = "Dòng\u{00a0}một\n\nDòng hai\n\nDòng ba\n";
+        assert!(composer_text_matches(actual_quill, expected));
+        assert!(!composer_text_matches("Dòng một", expected));
+        assert!(!composer_text_matches("", expected));
     }
 }

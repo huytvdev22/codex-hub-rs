@@ -12,7 +12,7 @@ pub mod routes;
 pub mod schema;
 pub mod sse;
 
-use axum::extract::{Request, State};
+use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::{header, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -179,6 +179,10 @@ async fn require_admin_bearer(
     }
     next.run(req).await
 }
+
+/// Giới hạn kích thước JSON/body tối đa cho mọi HTTP route (64 MiB).
+/// Mặc định của Axum chỉ là 2 MiB nên dễ gây `413 Payload Too Large` khi Codex đính kèm nhiều ảnh base64.
+pub const MAX_REQUEST_BODY_BYTES: usize = 64 * 1024 * 1024;
 
 /// Khởi tạo Axum Router đầy đủ các route public, admin (bảo vệ Bearer Auth) và OpenAPI docs.
 pub fn build_router(state: ApiAppState) -> Router {
@@ -531,6 +535,7 @@ pub fn build_router(state: ApiAppState) -> Router {
 
     public_routes
         .merge(admin_routes)
+        .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
         .layer(cors)
         .with_state(state)
 }
@@ -1980,6 +1985,58 @@ mod tests {
         let (setup_st2, dash_st2) = get_statuses(app).await;
         assert_eq!(setup_st2, "ready");
         assert_eq!(dash_st2, "ready");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn accepts_request_body_larger_than_axum_2mb_default() {
+        let tmp = std::env::temp_dir().join(format!("hub-api-body-limit-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&tmp).expect("mkdir");
+        let profiles = ProfileStore::new(&tmp);
+        let limits = LimitStore::new(&tmp);
+        let failover =
+            ProfileFailoverCoordinator::new(profiles, limits.clone(), FailoverSettings::default());
+        let engine = Arc::new(WebTurnEngine::new(
+            Arc::new(FakeHost),
+            failover,
+            limits,
+            ModelCatalogStore::new(&tmp),
+            TelemetryStore::new(&tmp),
+            TurnEngineConfig::default(),
+        ));
+        let assistant = Arc::new(AssistantService::new(&tmp, engine.clone()));
+        let telegram = Arc::new(TelegramBridge::new(&tmp, assistant.clone()));
+        let app = build_router(ApiAppState {
+            hub_home: tmp.clone(),
+            engine,
+            assistant,
+            telegram,
+            chrome_host: None,
+            shutdown_tx: None,
+            control_token: "limit-tok".to_string(),
+            http_turns: Arc::new(HttpTurnCounter::default()),
+            started_at: std::time::Instant::now(),
+        });
+
+        // Payload ~3 MiB (> 2 MiB mặc định của Axum) không bị trả 413 Payload Too Large.
+        let large_text = "a".repeat(3 * 1024 * 1024);
+        let body = serde_json::json!({
+            "model": "gemini/auto",
+            "input": [{ "role": "user", "content": large_text }]
+        });
+        let req = Request::builder()
+            .method("POST")
+            .uri(ROUTE_V1_RESPONSES)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .expect("build req");
+        let res = app.oneshot(req).await.expect("response");
+        assert_ne!(
+            res.status(),
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "Request 3 MiB không được trả 413 Payload Too Large"
+        );
 
         let _ = fs::remove_dir_all(&tmp);
     }
