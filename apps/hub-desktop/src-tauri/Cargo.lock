@@ -1679,6 +1679,7 @@ dependencies = [
 name = "hub-assistant"
 version = "1.4.6"
 dependencies = [
+ "async-trait",
  "dirs",
  "futures-util",
  "hub-codex-integration",
@@ -1797,7 +1798,9 @@ dependencies = [
 name = "hub-telegram"
 version = "1.4.6"
 dependencies = [
+ "async-trait",
  "base64 0.22.1",
+ "dirs",
  "hub-assistant",
  "hub-browser-host",
  "hub-codex-integration",

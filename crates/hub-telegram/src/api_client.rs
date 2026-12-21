@@ -533,36 +533,69 @@ impl TelegramApiClient {
         .await
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub async fn send_document_bytes(
+    pub async fn send_plain_message(
         &self,
         bot_token: &str,
+        chat_id: i64,
+        topic_id: Option<i64>,
+        text: &str,
+        disable_web_page_preview: bool,
+    ) -> TelegramApiResult<Value> {
+        let mut body = json!({
+            "chat_id": chat_id,
+            "text": slice_utf8_chars(text, 4_096),
+            "disable_web_page_preview": disable_web_page_preview,
+        });
+        if let Some(tid) = topic_id {
+            if let Some(obj) = body.as_object_mut() {
+                obj.insert("message_thread_id".to_string(), json!(tid));
+            }
+        }
+        self.call_json(
+            bot_token,
+            "sendMessage",
+            body,
+            Some(Duration::from_secs(20)),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn send_multipart_media(
+        &self,
+        bot_token: &str,
+        endpoint: &str,
+        field_name: &str,
         chat_id: i64,
         topic_id: Option<i64>,
         file_name: &str,
         mime_type: &str,
         bytes: Vec<u8>,
-        caption_html: Option<&str>,
+        caption: Option<&str>,
+        parse_mode: Option<&str>,
     ) -> TelegramApiResult<Value> {
         let clean = match validate_bot_token(bot_token) {
             Ok(t) => t,
             Err(e) => return TelegramApiResult::err(e),
         };
-        let url = format!("{}/bot{}/sendDocument", self.api_base_url, clean);
-        let part = Part::bytes(bytes)
-            .file_name(file_name.to_string())
-            .mime_str(mime_type)
-            .unwrap_or_else(|_| Part::bytes(Vec::new()));
+        let url = format!("{}/bot{}/{endpoint}", self.api_base_url, clean);
+        let fallback_bytes = bytes.clone();
+        let base_part = Part::bytes(bytes).file_name(file_name.to_string());
+        let part = match base_part.mime_str(mime_type) {
+            Ok(p) => p,
+            Err(_) => Part::bytes(fallback_bytes).file_name(file_name.to_string()),
+        };
         let mut form = Form::new()
             .text("chat_id", chat_id.to_string())
-            .part("document", part);
+            .part(field_name.to_string(), part);
         if let Some(tid) = topic_id {
             form = form.text("message_thread_id", tid.to_string());
         }
-        if let Some(cap) = caption_html.filter(|s| !s.is_empty()) {
-            form = form
-                .text("caption", slice_utf8_chars(cap, 1_024).to_string())
-                .text("parse_mode", "HTML");
+        if let Some(cap) = caption.filter(|s| !s.is_empty()) {
+            form = form.text("caption", slice_utf8_chars(cap, 1_024).to_string());
+            if let Some(pm) = parse_mode.filter(|s| !s.is_empty()) {
+                form = form.text("parse_mode", pm.to_string());
+            }
         }
         let resp = match self
             .http
@@ -575,7 +608,7 @@ impl TelegramApiClient {
             Ok(r) => r,
             Err(e) => {
                 return TelegramApiResult::err(sanitize_token(
-                    &format!("Không thể gửi tài liệu Telegram: {e}"),
+                    &format!("Không thể gửi media Telegram ({endpoint}): {e}"),
                     &clean,
                 ));
             }
@@ -589,11 +622,12 @@ impl TelegramApiClient {
                 .and_then(Value::as_bool)
                 == Some(true);
         if !ok {
+            let fallback_desc = format!("{endpoint} thất bại");
             let desc = val
                 .as_ref()
                 .and_then(|v| v.get("description"))
                 .and_then(Value::as_str)
-                .unwrap_or("sendDocument thất bại");
+                .unwrap_or(&fallback_desc);
             return TelegramApiResult {
                 ok: false,
                 status_code: Some(status_code),
@@ -609,6 +643,84 @@ impl TelegramApiClient {
             error: None,
             result: val.and_then(|v| v.get("result").cloned()),
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send_document_bytes(
+        &self,
+        bot_token: &str,
+        chat_id: i64,
+        topic_id: Option<i64>,
+        file_name: &str,
+        mime_type: &str,
+        bytes: Vec<u8>,
+        caption_html: Option<&str>,
+    ) -> TelegramApiResult<Value> {
+        self.send_multipart_media(
+            bot_token,
+            "sendDocument",
+            "document",
+            chat_id,
+            topic_id,
+            file_name,
+            mime_type,
+            bytes,
+            caption_html,
+            Some("HTML"),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send_document_bytes_plain(
+        &self,
+        bot_token: &str,
+        chat_id: i64,
+        topic_id: Option<i64>,
+        file_name: &str,
+        mime_type: &str,
+        bytes: Vec<u8>,
+        caption: Option<&str>,
+    ) -> TelegramApiResult<Value> {
+        self.send_multipart_media(
+            bot_token,
+            "sendDocument",
+            "document",
+            chat_id,
+            topic_id,
+            file_name,
+            mime_type,
+            bytes,
+            caption,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send_photo_bytes(
+        &self,
+        bot_token: &str,
+        chat_id: i64,
+        topic_id: Option<i64>,
+        file_name: &str,
+        mime_type: &str,
+        bytes: Vec<u8>,
+        caption: Option<&str>,
+    ) -> TelegramApiResult<Value> {
+        self.send_multipart_media(
+            bot_token,
+            "sendPhoto",
+            "photo",
+            chat_id,
+            topic_id,
+            file_name,
+            mime_type,
+            bytes,
+            caption,
+            None,
+        )
+        .await
     }
 
     pub async fn get_file(&self, bot_token: &str, file_id: &str) -> TelegramApiResult<Value> {

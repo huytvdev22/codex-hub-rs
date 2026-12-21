@@ -6,6 +6,7 @@ pub mod memory;
 pub mod personalization;
 pub mod skills;
 
+pub use mcp_runtime::BuiltinToolProvider;
 pub use memory::{MemoryFiles, MemoryFilesStore, MemoryTab, MEMORY_DIR_NAME};
 pub use personalization::{PersonalizationConfig, PersonalizationStore, PERSONALIZATION_FILE};
 pub use skills::{
@@ -138,7 +139,7 @@ impl AssistantConfig {
 }
 
 /// Tùy chọn chi tiết khi chạy lượt chat trợ lý (dùng cho `hub-telegram`).
-#[derive(Debug, Default, Clone)]
+#[derive(Default, Clone)]
 pub struct AssistantChatOptions<'a> {
     pub turn_id: Option<String>,
     pub model_override: Option<&'a str>,
@@ -148,6 +149,25 @@ pub struct AssistantChatOptions<'a> {
     pub channel_context: Option<&'a str>,
     /// Danh sách ảnh đính kèm thật (ví dụ từ Telegram inbox) để tải lên Web AI.
     pub images: Vec<hub_core::NormalizedImageAttachment>,
+    /// Công cụ nội bộ gắn trực tiếp theo phiên (ưu tiên hơn và có thể shadow MCP bên ngoài).
+    pub builtin_tools: Option<Arc<dyn BuiltinToolProvider>>,
+}
+
+impl std::fmt::Debug for AssistantChatOptions<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AssistantChatOptions")
+            .field("turn_id", &self.turn_id)
+            .field("model_override", &self.model_override)
+            .field("reasoning_effort", &self.reasoning_effort)
+            .field("extra_instructions", &self.extra_instructions)
+            .field("channel_context", &self.channel_context)
+            .field("images_len", &self.images.len())
+            .field(
+                "builtin_server",
+                &self.builtin_tools.as_ref().map(|b| b.server_name()),
+            )
+            .finish()
+    }
 }
 
 /// Kết quả chi tiết của một lượt chat trợ lý kèm metadata hiệu năng.
@@ -532,10 +552,14 @@ impl AssistantService {
             None => prompt.to_string(),
         };
 
-        let mcp_catalog = if cfg.codex_mcp_enabled {
+        let base_catalog = if cfg.codex_mcp_enabled {
             self.get_or_discover_mcp_tools().await
         } else {
             McpToolCatalog::default()
+        };
+        let mcp_catalog = match opts.builtin_tools.as_deref() {
+            Some(builtin) => base_catalog.with_builtin_tools(builtin),
+            None => base_catalog,
         };
 
         let mut base_payload = json!({
@@ -647,16 +671,26 @@ impl AssistantService {
                                 .id
                                 .clone()
                                 .unwrap_or_else(|| format!("mcp_{step}_{idx}"));
-                            let (ok, output) = match execute_mcp_tool(
-                                &mcp_catalog,
-                                &call.name,
-                                call.arguments.clone(),
-                                cfg.security_full_access,
-                            )
-                            .await
-                            {
-                                Ok(out) => (true, out),
-                                Err(err) => (false, format!("Error: {err}")),
+                            let builtin_res = match opts.builtin_tools.as_deref() {
+                                Some(builtin) => {
+                                    builtin.execute(&call.name, call.arguments.clone()).await
+                                }
+                                None => None,
+                            };
+                            let (ok, output) = match builtin_res {
+                                Some(Ok(out)) => (true, out),
+                                Some(Err(err)) => (false, format!("Error: {err}")),
+                                None => match execute_mcp_tool(
+                                    &mcp_catalog,
+                                    &call.name,
+                                    call.arguments.clone(),
+                                    cfg.security_full_access,
+                                )
+                                .await
+                                {
+                                    Ok(out) => (true, out),
+                                    Err(err) => (false, format!("Error: {err}")),
+                                },
                             };
                             self.append_audit(
                                 "assistant",
@@ -1090,7 +1124,7 @@ mod tests {
             TelemetryStore::new(&tmp),
             TurnEngineConfig::default(),
         ));
-        let prompts = Arc::new(Mutex::new(Vec::new()));
+        let prompts = Arc::new(std::sync::Mutex::new(Vec::new()));
         engine.register_text_provider(Arc::new(CaptureProvider {
             prompts: Arc::clone(&prompts),
             step: AtomicUsize::new(0),
@@ -1292,6 +1326,142 @@ mod tests {
         assert!(captured[0].prompt.contains("[HÌNH ẢNH ĐÍNH KÈM]"));
         assert_eq!(captured[0].documents.len(), 1);
         assert_eq!(captured[0].documents[0].name, "err.png");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    struct BuiltinLoopProvider {
+        step: std::sync::atomic::AtomicUsize,
+        prompts: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+    #[async_trait::async_trait]
+    impl WebTextTurnProvider for BuiltinLoopProvider {
+        fn provider_id(&self) -> ProviderId {
+            ProviderId::Gemini
+        }
+        fn origin_url(&self) -> &'static str {
+            "https://gemini.google.com"
+        }
+        async fn run_text_turn(
+            &self,
+            _: &AcquiredSurfaceDescriptor,
+            input: WebTextTurnInput,
+        ) -> Result<WebTextTurnOutput, HubError> {
+            self.prompts.lock().unwrap().push(input.prompt);
+            let n = self.step.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let raw_response = if n == 0 {
+                r#"<webResponse><tool_call>{"id":"tc_1","name":"mcp__assistant_telegram__telegram_send_photo","arguments":{"filePath":"/tmp/a.png"}}</tool_call></webResponse>"#.into()
+            } else {
+                "<webResponse>Đã gửi ảnh về đúng bot!</webResponse>".into()
+            };
+            Ok(WebTextTurnOutput {
+                raw_response,
+                conversation_id: Some("conv-builtin-1".into()),
+                extraction_source: "clipboard-copy".into(),
+                elapsed_ms: 2,
+                timing: Default::default(),
+            })
+        }
+    }
+
+    struct TestBuiltinTool {
+        calls: Arc<std::sync::Mutex<Vec<(String, Value)>>>,
+    }
+    #[async_trait::async_trait]
+    impl BuiltinToolProvider for TestBuiltinTool {
+        fn server_name(&self) -> &str {
+            "assistant_telegram"
+        }
+        fn tool_schemas(&self) -> Vec<Value> {
+            vec![json!({
+                "type": "function",
+                "name": "mcp__assistant_telegram__telegram_send_photo",
+                "description": "Send photo to current chat",
+                "parameters": {
+                    "type": "object",
+                    "required": ["filePath"],
+                    "properties": { "filePath": { "type": "string" } }
+                }
+            })]
+        }
+        fn shadowed_mcp_servers(&self) -> Vec<String> {
+            vec!["codex_telegram".into()]
+        }
+        async fn execute(
+            &self,
+            wire_name: &str,
+            arguments: Value,
+        ) -> Option<Result<String, String>> {
+            if wire_name == "mcp__assistant_telegram__telegram_send_photo" {
+                self.calls
+                    .lock()
+                    .unwrap()
+                    .push((wire_name.to_string(), arguments));
+                return Some(Ok(r#"{"ok":true,"sent":true}"#.into()));
+            }
+            None
+        }
+    }
+
+    #[tokio::test]
+    async fn executes_builtin_tools_without_full_access_or_codex_mcp() {
+        let tmp = std::env::temp_dir().join(format!("codex-hub-asst-builtin-{}", Uuid::new_v4()));
+        let profiles = ProfileStore::new(&tmp);
+        profiles
+            .create_profile(ProviderId::Gemini, "main", Some("Main"))
+            .expect("profile");
+        let limits = LimitStore::new(&tmp);
+        let failover =
+            ProfileFailoverCoordinator::new(profiles, limits.clone(), FailoverSettings::default());
+        let engine = Arc::new(WebTurnEngine::new(
+            Arc::new(MockHost),
+            failover,
+            limits,
+            ModelCatalogStore::new(&tmp),
+            TelemetryStore::new(&tmp),
+            TurnEngineConfig::default(),
+        ));
+        let prompts = Arc::new(std::sync::Mutex::new(Vec::new()));
+        engine.register_text_provider(Arc::new(BuiltinLoopProvider {
+            step: std::sync::atomic::AtomicUsize::new(0),
+            prompts: Arc::clone(&prompts),
+        }));
+
+        let svc = AssistantService::new(&tmp, engine);
+        svc.save_config(&AssistantConfig {
+            codex_mcp_enabled: false,
+            security_full_access: false,
+            ..AssistantConfig::default()
+        })
+        .expect("save cfg");
+
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let builtin = Arc::new(TestBuiltinTool {
+            calls: Arc::clone(&calls),
+        });
+        let res = svc
+            .run_text_chat_with_options(
+                "tg-builtin",
+                "chụp màn hình gửi tôi",
+                AssistantChatOptions {
+                    builtin_tools: Some(builtin),
+                    ..AssistantChatOptions::default()
+                },
+            )
+            .await
+            .expect("builtin chat");
+
+        assert!(res.content.contains("Đã gửi ảnh về đúng bot!"));
+        let recorded = calls.lock().unwrap().clone();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(
+            recorded[0].0,
+            "mcp__assistant_telegram__telegram_send_photo"
+        );
+        let captured_prompts = prompts.lock().unwrap().clone();
+        assert_eq!(captured_prompts.len(), 2);
+        assert!(captured_prompts[0].contains("mcp__assistant_telegram__telegram_send_photo"));
+        assert!(captured_prompts[1].contains(r#"{"ok":true,"sent":true}"#));
 
         let _ = fs::remove_dir_all(&tmp);
     }

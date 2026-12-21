@@ -61,6 +61,22 @@ pub fn compute_mcp_config_fingerprint(hub_home: &Path) -> McpConfigFingerprint {
     }
 }
 
+/// Nhà cung cấp công cụ nội bộ (in-process) gắn trực tiếp vào từng phiên chat của `hub-assistant`
+/// (ví dụ `assistant_telegram` của `hub-telegram` gắn chặt với `bot_token`, `chat_id`, `topic_id`).
+#[async_trait::async_trait]
+pub trait BuiltinToolProvider: Send + Sync {
+    /// Tên server đại diện hiển thị trong `[MCP KHẢ DỤNG]`.
+    fn server_name(&self) -> &str;
+    /// Danh sách schema tool (định dạng OpenAI function tool JSON).
+    fn tool_schemas(&self) -> Vec<Value>;
+    /// Danh sách tên MCP server bên ngoài sẽ bị che (shadow) khi provider này hoạt động.
+    fn shadowed_mcp_servers(&self) -> Vec<String> {
+        Vec::new()
+    }
+    /// Thực thi tool nếu `wire_name` thuộc provider này. Trả `None` để rơi về MCP bên ngoài.
+    async fn execute(&self, wire_name: &str, arguments: Value) -> Option<Result<String, String>>;
+}
+
 #[derive(Debug, Clone)]
 pub struct McpToolBinding {
     pub server: McpServerConfig,
@@ -78,6 +94,84 @@ pub struct McpToolCatalog {
 impl McpToolCatalog {
     pub fn is_empty(&self) -> bool {
         self.tools_json.is_empty()
+    }
+
+    /// Gộp bộ công cụ nội bộ lên đầu catalog và che (shadow) các MCP server bên ngoài trùng vai trò.
+    pub fn with_builtin_tools(&self, builtin: &dyn BuiltinToolProvider) -> McpToolCatalog {
+        let shadowed: std::collections::BTreeSet<String> = builtin
+            .shadowed_mcp_servers()
+            .into_iter()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+
+        let mut out = McpToolCatalog::default();
+        let mut seen_names = std::collections::BTreeSet::new();
+
+        let builtin_schemas = builtin.tool_schemas();
+        let mut added_builtin = false;
+        for schema in builtin_schemas {
+            if out.tools_json.len() >= MAX_MCP_TOOLS_PER_TURN {
+                break;
+            }
+            let Some(name) = schema
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            if seen_names.insert(name.to_string()) {
+                out.tools_json.push(schema);
+                added_builtin = true;
+            }
+        }
+        if added_builtin {
+            let srv_name = builtin.server_name().trim();
+            if !srv_name.is_empty() {
+                out.active_servers.push(srv_name.to_string());
+            }
+        }
+
+        let mut kept_servers = std::collections::BTreeSet::new();
+        for tool in &self.tools_json {
+            if out.tools_json.len() >= MAX_MCP_TOOLS_PER_TURN {
+                break;
+            }
+            let Some(name) = tool.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(binding) = self.bindings.get(name) else {
+                continue;
+            };
+            let srv_lower = binding.server.name.trim().to_ascii_lowercase();
+            if shadowed.contains(&srv_lower) {
+                continue;
+            }
+            if seen_names.insert(name.to_string()) {
+                kept_servers.insert(srv_lower);
+                out.tools_json.push(tool.clone());
+                out.bindings.insert(name.to_string(), binding.clone());
+            }
+        }
+
+        for srv in &self.active_servers {
+            let srv_lower = srv.trim().to_ascii_lowercase();
+            if shadowed.contains(&srv_lower) {
+                continue;
+            }
+            if kept_servers.contains(&srv_lower)
+                && !out
+                    .active_servers
+                    .iter()
+                    .any(|s| s.eq_ignore_ascii_case(srv))
+            {
+                out.active_servers.push(srv.clone());
+            }
+        }
+
+        out
     }
 
     /// Trả khối tóm tắt siêu gọn (không lặp lại toàn bộ 64 tool vì `WebPromptCompiler` đã xuất `[CÔNG CỤ KHẢ DỤNG]`).
@@ -360,5 +454,99 @@ mod tests {
         assert_eq!(allow_ok, "pong:ok");
 
         srv.abort();
+    }
+
+    struct MockBuiltin;
+    #[async_trait::async_trait]
+    impl BuiltinToolProvider for MockBuiltin {
+        fn server_name(&self) -> &str {
+            "assistant_telegram"
+        }
+        fn tool_schemas(&self) -> Vec<Value> {
+            vec![json!({
+                "type": "function",
+                "name": "mcp__assistant_telegram__telegram_send_photo",
+                "description": "Send photo",
+                "parameters": { "type": "object", "properties": {} }
+            })]
+        }
+        fn shadowed_mcp_servers(&self) -> Vec<String> {
+            vec!["codex_telegram".into(), "assistant_telegram".into()]
+        }
+        async fn execute(
+            &self,
+            wire_name: &str,
+            _arguments: Value,
+        ) -> Option<Result<String, String>> {
+            (wire_name == "mcp__assistant_telegram__telegram_send_photo").then(|| Ok("sent".into()))
+        }
+    }
+
+    fn insert_fake_tool(catalog: &mut McpToolCatalog, server: &str, tool: &str) {
+        let wire = make_wire_tool_name(server, tool);
+        let srv = McpServerConfig {
+            name: server.into(),
+            enabled: true,
+            transport: McpTransport::Stdio,
+            command: Some("echo".into()),
+            args: Vec::new(),
+            cwd: None,
+            url: None,
+            env: BTreeMap::new(),
+            headers: BTreeMap::new(),
+            timeout_sec: Some(5),
+            policy: McpToolPolicy::Allow,
+            managed_by_hub: false,
+        };
+        if !catalog.active_servers.iter().any(|s| s == server) {
+            catalog.active_servers.push(server.into());
+        }
+        catalog.tools_json.push(json!({
+            "type": "function",
+            "name": wire,
+            "description": "fake",
+            "parameters": { "type": "object", "properties": {} }
+        }));
+        catalog.bindings.insert(
+            wire,
+            McpToolBinding {
+                server: srv,
+                tool_name: tool.into(),
+                description: "fake".into(),
+            },
+        );
+    }
+
+    #[test]
+    fn with_builtin_tools_shadows_codex_telegram_and_keeps_other_servers() {
+        let mut base = McpToolCatalog::default();
+        insert_fake_tool(&mut base, "codex_telegram", "telegram_send_photo");
+        insert_fake_tool(&mut base, "CODEX_TELEGRAM", "telegram_send_message");
+        insert_fake_tool(&mut base, "agent-desktop", "desktop_screenshot");
+
+        let merged = base.with_builtin_tools(&MockBuiltin);
+        assert_eq!(
+            merged.active_servers,
+            vec!["assistant_telegram", "agent-desktop"]
+        );
+        let names: Vec<&str> = merged
+            .tools_json
+            .iter()
+            .filter_map(|v| v.get("name").and_then(Value::as_str))
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "mcp__assistant_telegram__telegram_send_photo",
+                "mcp__agent-desktop__desktop_screenshot",
+            ]
+        );
+        assert!(!merged
+            .bindings
+            .keys()
+            .any(|k| k.to_ascii_lowercase().contains("codex_telegram")));
+        assert!(merged
+            .bindings
+            .contains_key("mcp__agent-desktop__desktop_screenshot"));
     }
 }

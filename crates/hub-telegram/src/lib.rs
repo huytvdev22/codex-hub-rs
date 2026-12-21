@@ -11,6 +11,7 @@
 //! Tuyệt đối không ghi log hoặc trả về `bot_token` plaintext trong status/API công khai.
 
 pub mod api_client;
+mod builtin_tools;
 pub mod inbox;
 pub mod limits_formatter;
 pub mod markdown_v2;
@@ -2475,6 +2476,12 @@ async fn run_assistant_turn(
     );
     let channel_context =
         build_telegram_channel_context(inner.assistant.hub_home(), chat_id, topic_id);
+    let builtin_tools = Arc::new(builtin_tools::TelegramBuiltinTools::new(
+        api.clone(),
+        token.clone(),
+        chat_id,
+        topic_id,
+    ));
     let outcome = inner
         .assistant
         .run_text_chat_with_options(
@@ -2487,6 +2494,7 @@ async fn run_assistant_turn(
                 extra_instructions: skill_instructions.as_deref(),
                 channel_context: Some(&channel_context),
                 images: inbox_images,
+                builtin_tools: Some(builtin_tools),
             },
         )
         .await;
@@ -2870,11 +2878,11 @@ fn build_telegram_channel_context(hub_home: &Path, chat_id: i64, topic_id: Optio
         memory_dir.display()
     ));
     lines.push(
-        "- Nếu có công cụ MCP gửi ảnh/tệp về Telegram (như `telegram_send_photo`, `telegram_send_file`, `telegram_send_message`), hãy truyền đúng `chatId` là giá trị `chat_id` ở trên."
+        "- Để gửi ảnh/tệp/tin nhắn về đúng cuộc trò chuyện Telegram này (bot codex-hub-rs), hãy gọi trực tiếp các công cụ nội bộ `mcp__assistant_telegram__telegram_send_photo`, `mcp__assistant_telegram__telegram_send_file`, `mcp__assistant_telegram__telegram_send_message` (không cần truyền `chatId` khác và không gọi `codex_telegram`)."
             .to_string(),
     );
     lines.push(
-        "- Khi được nhờ chụp ảnh màn hình hoặc thao tác cửa sổ ứng dụng, nếu trong danh sách công cụ có MCP điều khiển desktop (như `desktop_screenshot`), hãy ưu tiên dùng MCP đó rồi gửi ảnh qua MCP gửi ảnh Telegram."
+        "- Khi được nhờ chụp ảnh màn hình hoặc thao tác cửa sổ ứng dụng, nếu trong danh sách công cụ có MCP điều khiển desktop (như `desktop_screenshot`), hãy ưu tiên dùng MCP đó rồi gửi ảnh qua `mcp__assistant_telegram__telegram_send_photo`."
             .to_string(),
     );
     lines.join("\n")
@@ -3576,7 +3584,8 @@ mod tests {
         assert!(ctx.contains("chat_id: 987654"));
         assert!(ctx.contains("topic_id: 42"));
         assert!(ctx.contains("assistant-inbox"));
-        assert!(ctx.contains("telegram_send_photo"));
+        assert!(ctx.contains("mcp__assistant_telegram__telegram_send_photo"));
+        assert!(ctx.contains("không gọi `codex_telegram`"));
 
         let item = inbox::DownloadedInboxItem {
             kind: "image",

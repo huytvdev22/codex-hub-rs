@@ -6,6 +6,7 @@ license.workspace = true
 authors.workspace = true
 
 [dependencies]
+async-trait.workspace = true
 dirs.workspace = true
 futures-util.workspace = true
 hub-codex-integration.workspace = true
@@ -18,5 +19,4 @@ tokio.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
-async-trait.workspace = true
 hub-browser-host.workspace = true
