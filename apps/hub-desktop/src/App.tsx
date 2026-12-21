@@ -11,6 +11,7 @@ import {
   Puzzle,
   ServerCog,
   Settings,
+  X,
 } from "lucide-react";
 import { OnboardingModal } from "./components/OnboardingModal";
 import { getApiBaseUrl, getGatewayInfo, HealthzResponse, hubApi, UiState } from "./lib/api";
@@ -89,13 +90,17 @@ function AppShell() {
     else saveTimerRef.current = window.setTimeout(writeRemote, 300);
   }, []);
 
+  const isErrorToast =
+    toast !== null && /^(lỗi|error|không)\b/i.test(toast.trim());
+
   const notify = useCallback((msg: string) => {
     setToast(msg);
     if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+    const timeoutMs = /^(lỗi|error|không)\b/i.test(msg.trim()) ? 8000 : 4500;
     toastTimerRef.current = window.setTimeout(() => {
       setToast(null);
       toastTimerRef.current = null;
-    }, 4000);
+    }, timeoutMs);
   }, []);
 
   // Tự động xóa toast ngay khi chuyển tab trong sidebar.
@@ -307,11 +312,7 @@ function AppShell() {
             <div style={{ fontSize: 13, color: "var(--color-text-secondary)" }}>{t(titleKey)}</div>
           </div>
           <div className="row" style={{ gap: 8 }}>
-            {toast ? (
-              <div className="toast">{toast}</div>
-            ) : (
-              <span className="mono">v{health?.version ?? "1.4.2"}</span>
-            )}
+            <span className="mono">v{health?.version ?? "1.4.2"}</span>
             <button
               className="btn"
               style={{ height: 28, padding: "0 8px", fontSize: 12 }}
@@ -387,6 +388,24 @@ function AppShell() {
           onComplete={() => persistUiState({ ...uiState, onboardingCompleted: true }, true)}
           notify={notify}
         />
+      )}
+
+      {toast && (
+        <div
+          className={`toast-floating ${isErrorToast ? "toast-error" : ""}`}
+          role="status"
+          aria-live="polite"
+        >
+          <span className="toast-text">{toast}</span>
+          <button
+            className="toast-close"
+            onClick={() => setToast(null)}
+            aria-label="Close"
+            title="Close"
+          >
+            <X size={14} />
+          </button>
+        </div>
       )}
     </div>
   );

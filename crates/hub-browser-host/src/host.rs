@@ -252,6 +252,7 @@ impl ManagedChromeHost {
 
         self.profiles.ensure_profile(provider, profile_id, None)?;
         let user_data_dir = self.profiles.user_data_dir(provider, profile_id)?;
+        cleanup_orphan_chrome_for_user_data(&user_data_dir).await;
         let browser_exe = self.resolve_browser_executable()?;
 
         let mut cmd = Command::new(&browser_exe);
@@ -553,6 +554,9 @@ impl ManagedChromeHost {
             let wait_deadline = Instant::now() + Duration::from_secs(1);
             while lock_file.exists() && Instant::now() < wait_deadline {
                 tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            if lock_file.symlink_metadata().is_ok() {
+                cleanup_orphan_chrome_for_user_data(&user_data).await;
             }
         }
     }
@@ -1163,6 +1167,111 @@ impl BrowserSurfaceHost for ManagedChromeHost {
 }
 
 /// Khởi chạy Chrome với `--remote-debugging-port=0` và đợi lấy `ws://127.0.0.1:<port>/devtools/browser/...`.
+fn parse_singleton_lock_pid(target: &str) -> Option<u32> {
+    let (_, pid_str) = target.trim().rsplit_once('-')?;
+    let pid: u32 = pid_str.parse().ok()?;
+    (pid > 0).then_some(pid)
+}
+
+#[cfg(unix)]
+async fn is_unix_pid_alive(pid: u32) -> bool {
+    Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .await
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+#[cfg(unix)]
+async fn terminate_unix_pid(pid: u32) {
+    let pid_s = pid.to_string();
+    let _ = Command::new("kill")
+        .args(["-TERM", &pid_s])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .await;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        if !is_unix_pid_alive(pid).await {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let _ = Command::new("kill")
+        .args(["-KILL", &pid_s])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .await;
+}
+
+/// Dọn tiến trình Chrome mồ côi (`PPID = 1`) đang giữ `SingletonLock` của `user_data_dir`
+/// và gỡ symlink lock chết để lần mở `Headed` / `HeadlessNew` kế tiếp không thoát sớm `status: 0`.
+#[cfg(unix)]
+async fn cleanup_orphan_chrome_for_user_data(user_data_dir: &Path) {
+    let flag = format!("--user-data-dir={}", user_data_dir.display());
+    let mut terminated_pids = Vec::<u32>::new();
+
+    let lock_file = user_data_dir.join("SingletonLock");
+    if let Ok(link_target) = std::fs::read_link(&lock_file) {
+        if let Some(pid) = parse_singleton_lock_pid(&link_target.to_string_lossy()) {
+            let args_out = Command::new("ps")
+                .args(["-p", &pid.to_string(), "-o", "args="])
+                .output()
+                .await
+                .ok()
+                .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+                .unwrap_or_default();
+            if args_out.contains(&flag) {
+                tracing::warn!(pid, dir = %user_data_dir.display(), "Phát hiện Chrome mồ côi giữ SingletonLock — đóng êm trước khi mở lại.");
+                terminate_unix_pid(pid).await;
+                terminated_pids.push(pid);
+            }
+        }
+    }
+
+    // Fallback: tìm mọi tiến trình Chrome chính (không chứa `--type=`) dùng đúng `--user-data-dir=...`.
+    if let Ok(out) = Command::new("ps")
+        .args(["-ax", "-o", "pid=,args="])
+        .output()
+        .await
+    {
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        for line in stdout.lines() {
+            let trimmed = line.trim();
+            let Some((pid_str, args)) = trimmed.split_once(char::is_whitespace) else {
+                continue;
+            };
+            let args = args.trim();
+            if args.contains("--type=") || !args.contains(&flag) {
+                continue;
+            }
+            if let Ok(pid) = pid_str.parse::<u32>() {
+                if pid > 0 && pid != std::process::id() && !terminated_pids.contains(&pid) {
+                    tracing::warn!(pid, dir = %user_data_dir.display(), "Phát hiện tiến trình Chrome mồ côi theo user-data-dir — đóng êm.");
+                    terminate_unix_pid(pid).await;
+                    terminated_pids.push(pid);
+                }
+            }
+        }
+    }
+
+    // Xóa SingletonLock / SingletonSocket / SingletonCookie chết nếu không còn process sở hữu.
+    for name in ["SingletonLock", "SingletonSocket", "SingletonCookie"] {
+        let p = user_data_dir.join(name);
+        if p.symlink_metadata().is_ok() {
+            let _ = std::fs::remove_file(&p);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+async fn cleanup_orphan_chrome_for_user_data(_user_data_dir: &Path) {}
+
 async fn spawn_chrome_with_cdp(
     browser_exe: &Path,
     user_data_dir: &Path,
@@ -1173,6 +1282,7 @@ async fn spawn_chrome_with_cdp(
     // Xóa file DevToolsActivePort cũ nếu còn sót từ lần crash trước.
     let active_port_file = user_data_dir.join("DevToolsActivePort");
     let _ = std::fs::remove_file(&active_port_file);
+    cleanup_orphan_chrome_for_user_data(user_data_dir).await;
 
     let mut cmd = Command::new(browser_exe);
     cmd.arg(format!("--user-data-dir={}", user_data_dir.display()))
@@ -1383,5 +1493,16 @@ mod tests {
 
         host.shutdown().await;
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn parses_singleton_lock_symlink_targets() {
+        assert_eq!(
+            parse_singleton_lock_pid("MacBook-Pro.local-15758"),
+            Some(15758)
+        );
+        assert_eq!(parse_singleton_lock_pid("host-with-dashes-42"), Some(42));
+        assert_eq!(parse_singleton_lock_pid("invalid"), None);
+        assert_eq!(parse_singleton_lock_pid("host-0"), None);
     }
 }

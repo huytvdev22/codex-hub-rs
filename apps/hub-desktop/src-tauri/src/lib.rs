@@ -158,6 +158,7 @@ pub fn run() {
     };
 
     let quit_requested = Arc::new(AtomicBool::new(false));
+    let server_shutdown_tx = shutdown_tx.clone();
     let runtime_state = DesktopRuntimeState {
         info,
         startup_error: startup_error.clone(),
@@ -171,14 +172,27 @@ pub fn run() {
     let server_tg = telegram;
     let server_quit = quit_requested;
     let server_err = startup_error;
-    let mut server_slot = Some((api_cfg, app_state, shutdown_rx, server_host, server_tg));
+    let mut server_slot = Some((
+        api_cfg,
+        app_state,
+        server_shutdown_tx,
+        shutdown_rx,
+        server_host,
+        server_tg,
+    ));
 
     let app = tauri::Builder::default()
         .manage(runtime_state)
         .invoke_handler(tauri::generate_handler![get_gateway_info])
         .setup(move |app| {
-            if let Some((api_cfg, app_state, shutdown_rx, server_host, server_tg)) =
-                server_slot.take()
+            if let Some((
+                api_cfg,
+                app_state,
+                server_shutdown_tx,
+                shutdown_rx,
+                server_host,
+                server_tg,
+            )) = server_slot.take()
             {
                 let handle_for_exit = app.handle().clone();
                 let quit_for_exit = server_quit.clone();
@@ -192,6 +206,12 @@ pub fn run() {
                     let host = api_cfg.host.clone();
                     let port = api_cfg.port;
                     rt.block_on(async move {
+                        let ctrl_c_tx = server_shutdown_tx;
+                        tokio::spawn(async move {
+                            if tokio::signal::ctrl_c().await.is_ok() {
+                                let _ = ctrl_c_tx.send(true);
+                            }
+                        });
                         let bind_addr = format!("{host}:{port}");
                         let listener = match tokio::net::TcpListener::bind(&bind_addr).await {
                             Ok(l) => l,
