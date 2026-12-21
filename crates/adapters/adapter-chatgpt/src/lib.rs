@@ -142,14 +142,81 @@ pub fn detect_chatgpt_limit_message(text: &str) -> Option<String> {
         .then(|| trimmed.to_string())
 }
 
-async fn wait_for_selector(
+pub fn detect_chatgpt_cloudflare_challenge(
+    url: &str,
+    title: &str,
+    body_preview: &str,
+    has_challenge_dom: bool,
+) -> Option<String> {
+    if has_challenge_dom {
+        return Some("challenge DOM (Turnstile / Cloudflare)".to_string());
+    }
+    let url_l = url.to_ascii_lowercase();
+    if url_l.contains("challenges.cloudflare.com") || url_l.contains("__cf_chl_") {
+        return Some("Cloudflare challenge URL".to_string());
+    }
+    let title_l = title.to_ascii_lowercase();
+    if title_l.contains("just a moment") || title_l.contains("attention required") {
+        return Some(format!("title={:?}", title.trim()));
+    }
+    let body_l = body_preview.to_ascii_lowercase();
+    for marker in [
+        "verify you are human",
+        "stuck looping",
+        "checking if the site connection is secure",
+    ] {
+        if body_l.contains(marker) {
+            return Some(format!("marker={marker}"));
+        }
+    }
+    None
+}
+
+async fn read_chatgpt_page_diag(session: &CdpPageSession) -> (String, String, String, bool) {
+    let sel_json =
+        serde_json::to_string(CHATGPT_CLOUDFLARE_CHALLENGE).unwrap_or_else(|_| "\"\"".to_string());
+    let js = format!(
+        r#"(() => ({{
+            url: location.href || '',
+            title: document.title || '',
+            body: ((document.body && document.body.innerText) || '').slice(0, 400),
+            hasChallengeDom: Boolean(document.querySelector({sel_json}))
+        }}))()"#
+    );
+    let val = session
+        .eval_value(&js, Duration::from_secs(2))
+        .await
+        .unwrap_or(serde_json::Value::Null);
+    let url = val
+        .get("url")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let title = val
+        .get("title")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let body = val
+        .get("body")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let has_dom = val
+        .get("hasChallengeDom")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    (url, title, body, has_dom)
+}
+
+async fn wait_for_composer(
     session: &CdpPageSession,
-    selector: &str,
+    profile_id: &str,
     timeout: Duration,
-    label: &str,
 ) -> Result<(), HubError> {
-    let sel_json = serde_json::to_string(selector).unwrap_or_else(|_| "\"\"".to_string());
+    let sel_json = serde_json::to_string(CHATGPT_COMPOSER).unwrap_or_else(|_| "\"\"".to_string());
     let deadline = Instant::now() + timeout;
+    let mut last_diag_check: Option<Instant> = None;
     loop {
         let found: bool = session
             .eval_read_state(&format!(
@@ -160,10 +227,34 @@ async fn wait_for_selector(
         if found {
             return Ok(());
         }
+        let should_check_diag = last_diag_check
+            .map(|t| t.elapsed() >= Duration::from_secs(1))
+            .unwrap_or(true);
+        if should_check_diag {
+            last_diag_check = Some(Instant::now());
+            let (url, title, body, has_dom) = read_chatgpt_page_diag(session).await;
+            if is_chatgpt_auth_url(&url) {
+                return Err(HubError::AuthRequired {
+                    provider: ProviderId::ChatGpt,
+                    profile_id: profile_id.to_string(),
+                    message: "Phiên ChatGPT chưa đăng nhập hoặc đã hết hạn.".to_string(),
+                });
+            }
+            if let Some(reason) = detect_chatgpt_cloudflare_challenge(&url, &title, &body, has_dom)
+            {
+                return Err(HubError::SafeguardBlocked {
+                    provider: ProviderId::ChatGpt,
+                    message: format!(
+                        "ChatGPT đang bị Cloudflare chặn xác minh ({reason}; url={url}, title={title}). Đã dừng ngay để tránh treo/retry lặp."
+                    ),
+                });
+            }
+        }
         if Instant::now() >= deadline {
+            let (url, title, _, _) = read_chatgpt_page_diag(session).await;
             return Err(HubError::BrowserIdleTimeout {
                 elapsed_ms: timeout.as_millis() as u64,
-                message: format!("Không tìm thấy {label}"),
+                message: format!("Không tìm thấy khung nhập ChatGPT (url={url}, title={title:?})"),
             });
         }
         tokio::time::sleep(Duration::from_millis(120)).await;
@@ -240,23 +331,15 @@ impl ChatGptAdapter {
     async fn check_cloudflare(
         &self,
         session: &CdpPageSession,
-        profile_id: &str,
+        _profile_id: &str,
     ) -> Result<(), HubError> {
-        let sel_json = serde_json::to_string(CHATGPT_CLOUDFLARE_CHALLENGE)
-            .unwrap_or_else(|_| "\"\"".to_string());
-        let hit: bool = session
-            .eval_read_state(&format!(
-                "(() => Boolean(document.querySelector({sel_json})))()"
-            ))
-            .await
-            .unwrap_or(false);
-        if hit {
-            return Err(HubError::AuthRequired {
+        let (url, title, body, has_dom) = read_chatgpt_page_diag(session).await;
+        if let Some(reason) = detect_chatgpt_cloudflare_challenge(&url, &title, &body, has_dom) {
+            return Err(HubError::SafeguardBlocked {
                 provider: ProviderId::ChatGpt,
-                profile_id: profile_id.to_string(),
-                message:
-                    "ChatGPT đang yêu cầu xác minh Cloudflare. Vui lòng mở chế độ Headed để tự hoàn tất xác minh."
-                        .to_string(),
+                message: format!(
+                    "ChatGPT đang bị Cloudflare chặn xác minh ({reason}; url={url}, title={title}). Đã dừng ngay để tránh treo/retry lặp."
+                ),
             });
         }
         Ok(())
@@ -337,13 +420,7 @@ impl WebTextTurnProvider for ChatGptAdapter {
                 .await?;
         }
         self.check_cloudflare(&session, &surface.profile_id).await?;
-        wait_for_selector(
-            &session,
-            CHATGPT_COMPOSER,
-            Duration::from_secs(15),
-            "khung nhập ChatGPT",
-        )
-        .await?;
+        wait_for_composer(&session, &surface.profile_id, Duration::from_secs(15)).await?;
 
         let _ = install_clipboard_salvage(
             &session,
@@ -621,6 +698,7 @@ impl UsageLimitProvider for ChatGptAdapter {
         surface: &AcquiredSurfaceDescriptor,
     ) -> Result<ProfileUsageSnapshot, HubError> {
         let (session, _) = self.get_or_connect_session(surface).await?;
+        self.check_cloudflare(&session, &surface.profile_id).await?;
         let err_sel_json =
             serde_json::to_string(CHATGPT_ERROR_BANNER).unwrap_or_else(|_| "\"\"".to_string());
         let text: String = session
@@ -683,5 +761,62 @@ mod tests {
         assert!(second.is_empty());
         let other_conv = cache.filter_uncached("conv-2", std::slice::from_ref(&doc));
         assert_eq!(other_conv.len(), 1);
+    }
+
+    #[test]
+    fn detects_cloudflare_turnstile_and_stuck_looping_markers() {
+        assert!(
+            detect_chatgpt_cloudflare_challenge("https://chatgpt.com/", "ChatGPT", "", true)
+                .is_some()
+        );
+        assert!(detect_chatgpt_cloudflare_challenge(
+            "https://challenges.cloudflare.com/cdn-cgi/challenge-platform",
+            "ChatGPT",
+            "",
+            false
+        )
+        .is_some());
+        assert!(detect_chatgpt_cloudflare_challenge(
+            "https://chatgpt.com/?__cf_chl_rt_tk=abc",
+            "ChatGPT",
+            "",
+            false
+        )
+        .is_some());
+        assert!(detect_chatgpt_cloudflare_challenge(
+            "https://chatgpt.com/",
+            "Just a moment...",
+            "",
+            false
+        )
+        .is_some());
+        assert!(detect_chatgpt_cloudflare_challenge(
+            "https://chatgpt.com/",
+            "Attention Required! | Cloudflare",
+            "",
+            false
+        )
+        .is_some());
+        assert!(detect_chatgpt_cloudflare_challenge(
+            "https://chatgpt.com/",
+            "ChatGPT",
+            "Stuck looping? Please troubleshoot.",
+            false
+        )
+        .is_some());
+        assert!(detect_chatgpt_cloudflare_challenge(
+            "https://chatgpt.com/",
+            "ChatGPT",
+            "Verify you are human",
+            false
+        )
+        .is_some());
+        assert!(detect_chatgpt_cloudflare_challenge(
+            "https://chatgpt.com/c/abc",
+            "ChatGPT",
+            "Xin chào! Mình có thể giúp gì?",
+            false
+        )
+        .is_none());
     }
 }

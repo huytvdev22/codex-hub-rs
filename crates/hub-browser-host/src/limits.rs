@@ -51,6 +51,10 @@ pub fn is_unusual_traffic_summary(summary: &str) -> bool {
         "captcha",
         "verify you are human",
         "about this page",
+        "just a moment",
+        "stuck looping",
+        "challenges.cloudflare.com",
+        "cloudflare",
     ]
     .iter()
     .any(|m| lower.contains(m))
@@ -447,6 +451,14 @@ mod tests {
                 false,
                 "About this page | Our systems have detected unusual traffic from your computer network."
             ),
+            LimitStatus::Blocked
+        );
+        assert_eq!(
+            classify_limit_status(false, "Just a moment... Verify you are human"),
+            LimitStatus::Blocked
+        );
+        assert_eq!(
+            classify_limit_status(false, "Stuck looping? Please troubleshoot."),
             LimitStatus::Blocked
         );
         assert_eq!(
