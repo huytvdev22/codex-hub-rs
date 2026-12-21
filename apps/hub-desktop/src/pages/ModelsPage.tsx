@@ -119,6 +119,9 @@ export function ModelsPage({ notify }: { notify: (msg: string) => void }) {
   };
 
   const isSelectedOn = providerEnabled[selectedProvider] ?? true;
+  const enabledProviderCount = PROVIDER_OPTIONS.filter(
+    (p) => providerEnabled[p.id] ?? true,
+  ).length;
 
   return (
     <div className="page-container">
@@ -127,9 +130,21 @@ export function ModelsPage({ notify }: { notify: (msg: string) => void }) {
           <h1 className="page-title">{t("models.title")}</h1>
           <p className="page-desc">{t("models.desc")}</p>
         </div>
-        <div className="row" style={{ flexWrap: "wrap", gap: 8 }}>
+        <div className="row" style={{ gap: 8 }}>
+          <button className="btn" onClick={() => void handleReset()}>
+            <RotateCcw size={14} /> {t("models.reset")}
+          </button>
+        </div>
+      </div>
+
+      <div
+        className="between card"
+        style={{ flexWrap: "wrap", gap: 10, padding: "10px 14px" }}
+      >
+        <div className="row" style={{ flexWrap: "wrap", gap: 10 }}>
           <select
             className="select"
+            style={{ minWidth: 220 }}
             value={selectedProvider}
             onChange={(e) => setSelectedProvider(e.target.value)}
           >
@@ -142,25 +157,48 @@ export function ModelsPage({ notify }: { notify: (msg: string) => void }) {
               </option>
             ))}
           </select>
-          {!isAllProviders && (
-            <>
-              <span className={`badge ${isSelectedOn ? "ready" : "paused"}`}>
-                {isSelectedOn ? t("models.providerOn") : t("models.providerOff")}
-              </span>
-              <button className="btn" onClick={() => void handleToggleProvider()}>
-                {isSelectedOn ? t("models.disableProvider") : t("models.enableProvider")}
-              </button>
-            </>
-          )}
-          <button className="btn" onClick={() => void handleReset()}>
-            <RotateCcw size={14} /> {t("models.reset")}
+          <span
+            className={`badge ${
+              isAllProviders ? "neutral" : isSelectedOn ? "ready" : "paused"
+            }`}
+            style={{ minWidth: 120, justifyContent: "center" }}
+          >
+            {isAllProviders
+              ? t("models.providersActiveCount")
+                  .replace("{on}", String(enabledProviderCount))
+                  .replace("{total}", String(PROVIDER_OPTIONS.length))
+              : isSelectedOn
+                ? t("models.providerOn")
+                : t("models.providerOff")}
+          </span>
+        </div>
+
+        <div className="row" style={{ flexWrap: "wrap", gap: 8 }}>
+          <button
+            className="btn"
+            style={{ minWidth: 112, justifyContent: "center" }}
+            disabled={isAllProviders}
+            title={isAllProviders ? t("models.selectProviderHint") : undefined}
+            onClick={() => void handleToggleProvider()}
+          >
+            {!isAllProviders && !isSelectedOn
+              ? t("models.enableProvider")
+              : t("models.disableProvider")}
           </button>
-          {!isAllProviders && (
-            <button className="btn primary" disabled={busy} onClick={() => void handleRefresh()}>
-              <RefreshCw size={14} />{" "}
-              {busy ? t("models.scanning") : t("models.fetch").replace("{p}", selectedProvider)}
-            </button>
-          )}
+          <button
+            className="btn primary"
+            style={{ minWidth: 140, justifyContent: "center" }}
+            disabled={isAllProviders || busy}
+            title={isAllProviders ? t("models.selectProviderHint") : undefined}
+            onClick={() => void handleRefresh()}
+          >
+            <RefreshCw size={14} />{" "}
+            {busy
+              ? t("models.scanning")
+              : isAllProviders
+                ? t("models.fetchGeneric")
+                : t("models.fetch").replace("{p}", selectedProvider)}
+          </button>
         </div>
       </div>
 
