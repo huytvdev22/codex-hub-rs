@@ -119,17 +119,27 @@ export function ModelsPage({ notify }: { notify: (msg: string) => void }) {
   };
 
   const isSelectedOn = providerEnabled[selectedProvider] ?? true;
+  const selectedProviderLabel =
+    PROVIDER_OPTIONS.find((p) => p.id === selectedProvider)?.label ?? selectedProvider;
 
   return (
     <div className="page-container">
-      <div className="between" style={{ flexWrap: "wrap", gap: 10 }}>
-        <div>
-          <h1 className="page-title">{t("models.title")}</h1>
+      <div className="between">
+        <div style={{ minInlineSize: 0 }}>
+          <h1 id="models-page-title" className="page-title">
+            {t("models.title")}
+          </h1>
           <p className="page-desc">{t("models.desc")}</p>
         </div>
-        <div className="row" style={{ flexWrap: "wrap", gap: 8 }}>
+        <button className="btn" onClick={() => void handleReset()}>
+          <RotateCcw size={14} /> {t("models.reset")}
+        </button>
+      </div>
+
+      <div className="models-toolbar">
+        <div className="models-toolbar-left">
           <select
-            className="select"
+            className="select models-provider-select"
             value={selectedProvider}
             onChange={(e) => setSelectedProvider(e.target.value)}
           >
@@ -143,29 +153,42 @@ export function ModelsPage({ notify }: { notify: (msg: string) => void }) {
             ))}
           </select>
           {!isAllProviders && (
-            <>
-              <span className={`badge ${isSelectedOn ? "ready" : "paused"}`}>
-                {isSelectedOn ? t("models.providerOn") : t("models.providerOff")}
-              </span>
-              <button className="btn" onClick={() => void handleToggleProvider()}>
-                {isSelectedOn ? t("models.disableProvider") : t("models.enableProvider")}
-              </button>
-            </>
-          )}
-          <button className="btn" onClick={() => void handleReset()}>
-            <RotateCcw size={14} /> {t("models.reset")}
-          </button>
-          {!isAllProviders && (
-            <button className="btn primary" disabled={busy} onClick={() => void handleRefresh()}>
-              <RefreshCw size={14} />{" "}
-              {busy ? t("models.scanning") : t("models.fetch").replace("{p}", selectedProvider)}
-            </button>
+            <span className={`badge ${isSelectedOn ? "ready" : "paused"}`}>
+              {isSelectedOn ? t("models.providerOn") : t("models.providerOff")}
+            </span>
           )}
         </div>
+        {!isAllProviders && (
+          <div className="models-toolbar-actions">
+            <button className="btn" onClick={() => void handleToggleProvider()}>
+              {isSelectedOn ? t("models.disableProvider") : t("models.enableProvider")}
+            </button>
+            <button
+              className="btn primary"
+              disabled={busy}
+              title={`${t("models.fetch")} (${selectedProviderLabel})`}
+              onClick={() => void handleRefresh()}
+            >
+              <RefreshCw size={14} /> {busy ? t("models.scanning") : t("models.fetch")}
+            </button>
+          </div>
+        )}
       </div>
 
-      <div className="card table-wrap">
-        <table className="table">
+      <div
+        className="card table-wrap"
+        tabIndex={0}
+        role="region"
+        aria-labelledby="models-page-title"
+      >
+        <table className="table models-table">
+          <colgroup>
+            <col style={{ width: "28%" }} />
+            <col />
+            <col style={{ width: "96px" }} />
+            <col style={{ width: "180px" }} />
+            <col style={{ width: "110px" }} />
+          </colgroup>
           <thead>
             <tr>
               <th>{t("models.colId")}</th>
@@ -188,7 +211,7 @@ export function ModelsPage({ notify }: { notify: (msg: string) => void }) {
                 >
                   {isAllProviders
                     ? t("models.emptyAll")
-                    : t("models.emptyProvider").replace(/\{p\}/g, selectedProvider)}
+                    : t("models.emptyProvider").replace(/\{p\}/g, selectedProviderLabel)}
                 </td>
               </tr>
             ) : (
@@ -208,7 +231,7 @@ export function ModelsPage({ notify }: { notify: (msg: string) => void }) {
                     <td className="mono">{m.priority}</td>
                     <td>
                       <select
-                        className="select"
+                        className="select models-effort-select"
                         value={m.reasoning_override ?? ""}
                         onChange={(e) => void handleOverride(m.id, m.enabled, e.target.value)}
                       >
@@ -220,7 +243,7 @@ export function ModelsPage({ notify }: { notify: (msg: string) => void }) {
                     </td>
                     <td>
                       <button
-                        className={`btn ${m.enabled ? "primary" : ""}`}
+                        className={`btn models-status-btn ${m.enabled ? "primary" : ""}`}
                         onClick={() =>
                           void handleOverride(m.id, !m.enabled, m.reasoning_override ?? "")
                         }
