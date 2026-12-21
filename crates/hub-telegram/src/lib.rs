@@ -760,6 +760,10 @@ async fn handle_message(
     );
 
     let prompt_text = prompt_parts.join("\n");
+    let mut all_attachments = Vec::with_capacity(reply_attachments.len() + attachments.len());
+    all_attachments.extend(reply_attachments.iter());
+    all_attachments.extend(attachments.iter());
+    let inbox_images = load_inbox_images(&all_attachments, hub_core::DEFAULT_MAX_INPUT_IMAGES);
     let model = resolve_thread_model(cfg, &thread);
     let effort = resolve_thread_effort(cfg, &thread);
     let inner_task = inner.clone();
@@ -779,6 +783,7 @@ async fn handle_message(
             effort,
             prompt_text,
             skill_instructions,
+            inbox_images,
         )
         .await;
     });
@@ -2327,6 +2332,7 @@ async fn run_assistant_turn(
     effort: Option<String>,
     prompt_text: String,
     skill_instructions: Option<String>,
+    inbox_images: Vec<hub_core::NormalizedImageAttachment>,
 ) {
     let thread_lock = get_thread_lock(&inner, &thread.thread_key);
     let _guard = thread_lock.lock().await;
@@ -2467,6 +2473,8 @@ async fn run_assistant_turn(
         thread.topic_id.unwrap_or(0),
         thread.epoch
     );
+    let channel_context =
+        build_telegram_channel_context(inner.assistant.hub_home(), chat_id, topic_id);
     let outcome = inner
         .assistant
         .run_text_chat_with_options(
@@ -2477,6 +2485,8 @@ async fn run_assistant_turn(
                 model_override: Some(&model),
                 reasoning_effort: effort.as_deref(),
                 extra_instructions: skill_instructions.as_deref(),
+                channel_context: Some(&channel_context),
+                images: inbox_images,
             },
         )
         .await;
@@ -2832,7 +2842,8 @@ fn collect_turn_skill_instructions(
                 if let Some(dir) = skill_dir.as_deref() {
                     meta.push(format!("- Thư mục gốc skill: {dir}"));
                 }
-                let effective = summarize_skill_body(trimmed, 4_000, &path, skill_dir.as_deref());
+                let effective =
+                    hub_protocol::summarize_skill_body(trimmed, 4_000, &path, skill_dir.as_deref());
                 blocks.push(format!("{}\n\n{effective}", meta.join("\n")));
             }
         }
@@ -2840,46 +2851,81 @@ fn collect_turn_skill_instructions(
     (!blocks.is_empty()).then(|| blocks.join("\n\n---\n\n"))
 }
 
-fn summarize_skill_body(
-    body: &str,
-    max_chars: usize,
-    skill_path: &str,
-    skill_dir: Option<&str>,
-) -> String {
-    let total = body.chars().count();
-    if total <= max_chars {
-        return body.to_string();
+fn build_telegram_channel_context(hub_home: &Path, chat_id: i64, topic_id: Option<i64>) -> String {
+    let inbox_dir = hub_home.join("assistant-inbox");
+    let memory_dir = hub_home.join("assistant-memory");
+    let mut lines = vec![
+        "[KÊNH GIAO TIẾP TELEGRAM]".to_string(),
+        format!("- chat_id: {chat_id}"),
+    ];
+    if let Some(tid) = topic_id {
+        lines.push(format!("- topic_id: {tid}"));
     }
-    let head_budget = ((max_chars as f32) * 0.45).round() as usize;
-    let head_budget = head_budget.max(400);
-    let head: String = body.chars().take(head_budget).collect();
-    let head = head.trim_end();
-    let headings: Vec<String> = body
-        .lines()
-        .map(str::trim)
-        .filter(|line| {
-            let hashes = line.bytes().take_while(|&b| b == b'#').count();
-            (1..=4).contains(&hashes)
-                && line.as_bytes().get(hashes) == Some(&b' ')
-                && !line[hashes..].trim().is_empty()
-        })
-        .take(20)
-        .map(|h| format!("- {h}"))
-        .collect();
-    let toc = if headings.is_empty() {
-        String::new()
-    } else {
-        format!(
-            "\n\n[Mục lục các phần còn lại của SKILL.md]:\n{}",
-            headings.join("\n")
-        )
-    };
-    let dir_note = skill_dir
-        .map(|d| format!(" (thư mục gốc: {d})"))
-        .unwrap_or_default();
-    format!(
-        "{head}{toc}\n\n[Skill dài ({total} ký tự) đã rút gọn; khi cần chi tiết hãy mở {skill_path}{dir_note}]."
-    )
+    lines.push(format!(
+        "- Thư mục inbox tệp đính kèm: {}",
+        inbox_dir.display()
+    ));
+    lines.push(format!(
+        "- Thư mục ghi nhớ dài hạn: {}",
+        memory_dir.display()
+    ));
+    lines.push(
+        "- Nếu có công cụ MCP gửi ảnh/tệp về Telegram (như `telegram_send_photo`, `telegram_send_file`, `telegram_send_message`), hãy truyền đúng `chatId` là giá trị `chat_id` ở trên."
+            .to_string(),
+    );
+    lines.push(
+        "- Khi được nhờ chụp ảnh màn hình hoặc thao tác cửa sổ ứng dụng, nếu trong danh sách công cụ có MCP điều khiển desktop (như `desktop_screenshot`), hãy ưu tiên dùng MCP đó rồi gửi ảnh qua MCP gửi ảnh Telegram."
+            .to_string(),
+    );
+    lines.join("\n")
+}
+
+fn load_inbox_images(
+    items: &[&inbox::DownloadedInboxItem],
+    max_images: usize,
+) -> Vec<hub_core::NormalizedImageAttachment> {
+    use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+    use base64::Engine;
+
+    const MAX_IMAGE_BYTES: u64 = 8 * 1024 * 1024;
+    let mut out = Vec::new();
+    for att in items {
+        if out.len() >= max_images {
+            break;
+        }
+        if att.kind != "image" {
+            continue;
+        }
+        let Ok(meta) = fs::metadata(&att.file_path) else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_IMAGE_BYTES {
+            continue;
+        }
+        let Ok(bytes) = fs::read(&att.file_path) else {
+            continue;
+        };
+        let ext = att
+            .file_path
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let mime_type = match ext.as_str() {
+            "jpg" | "jpeg" => "image/jpeg",
+            "webp" => "image/webp",
+            "gif" => "image/gif",
+            _ => "image/png",
+        };
+        let b64 = BASE64_STANDARD.encode(&bytes);
+        out.push(hub_core::NormalizedImageAttachment {
+            name: att.original_name.clone(),
+            mime_type: mime_type.to_string(),
+            data_url: format!("data:{mime_type};base64,{b64}"),
+            detail: None,
+        });
+    }
+    out
 }
 
 fn phase_label_vi(phase: LiveTurnPhase) -> &'static str {
@@ -3498,7 +3544,7 @@ mod tests {
         let mut long_body = String::from("# Tiêu đề chính\n\n");
         long_body.push_str(&"Nội dung dài ".repeat(350));
         long_body.push_str("\n\n## Mục cấu hình\nChi tiết A\n\n### Mục kiểm thử\nChi tiết B\n");
-        let short = summarize_skill_body(
+        let short = hub_protocol::summarize_skill_body(
             "ngắn gọn",
             4_000,
             "/skills/demo/SKILL.md",
@@ -3506,7 +3552,7 @@ mod tests {
         );
         assert_eq!(short, "ngắn gọn");
 
-        let summarized = summarize_skill_body(
+        let summarized = hub_protocol::summarize_skill_body(
             &long_body,
             1_200,
             "/skills/demo/SKILL.md",
@@ -3517,5 +3563,32 @@ mod tests {
         assert!(summarized.contains("- ### Mục kiểm thử"));
         assert!(summarized.contains("/skills/demo/SKILL.md"));
         assert!(summarized.contains("thư mục gốc: /skills/demo"));
+    }
+
+    #[test]
+    fn builds_telegram_channel_context_and_loads_inbox_images() {
+        let tmp = std::env::temp_dir().join(format!("codex-hub-tg-img-{}", Uuid::new_v4()));
+        fs::create_dir_all(&tmp).expect("mkdir");
+        let img_path = tmp.join("photo.png");
+        fs::write(&img_path, b"\x89PNG\r\n\x1a\n").expect("write png");
+
+        let ctx = build_telegram_channel_context(&tmp, 987654, Some(42));
+        assert!(ctx.contains("chat_id: 987654"));
+        assert!(ctx.contains("topic_id: 42"));
+        assert!(ctx.contains("assistant-inbox"));
+        assert!(ctx.contains("telegram_send_photo"));
+
+        let item = inbox::DownloadedInboxItem {
+            kind: "image",
+            original_name: "photo.png".into(),
+            file_path: img_path,
+            size_bytes: 8,
+        };
+        let loaded = load_inbox_images(&[&item], 3);
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].mime_type, "image/png");
+        assert!(loaded[0].data_url.starts_with("data:image/png;base64,"));
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

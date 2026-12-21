@@ -995,10 +995,12 @@ name = "hub-telegram"
 version = "1.4.1"
 dependencies = [
  "async-trait",
+ "base64 0.22.1",
  "hub-assistant",
  "hub-browser-host",
  "hub-codex-integration",
  "hub-core",
+ "hub-protocol",
  "hub-turn-engine",
  "reqwest",
  "serde",
@@ -1013,6 +1015,8 @@ name = "hub-turn-engine"
 version = "1.4.1"
 dependencies = [
  "async-trait",
+ "base64 0.22.1",
+ "dirs",
  "hub-browser-host",
  "hub-core",
  "hub-protocol",

@@ -4,6 +4,7 @@
 pub mod catalog;
 pub mod conversation;
 pub mod engine;
+pub mod prompt_context;
 pub mod state_stores;
 pub mod telemetry;
 

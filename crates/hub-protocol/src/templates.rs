@@ -119,6 +119,105 @@ Bạn ơi, với yêu cầu này mình muốn cùng bạn khảo sát kỹ và l
 pub const IMPLEMENT_PLAN_PROMPT: &str = "[KẾ HOẠCH ĐÃ ĐƯỢC DUYỆT - BẮT TAY VÀO LÀM THÔI!]\n\
 Mình duyệt kế hoạch rồi nhé. Bạn xuất thẳng `<custom_tool_call name=\"apply_patch\">` (mỗi lượt ĐÚNG 1 file) cho bước đầu tiên để script chạy hộ, sau đó kiểm tra build/test trước khi chốt xong.";
 
+/// Lời nhắc khi đang tiếp tục các bước kế tiếp của kế hoạch đã được duyệt.
+pub const IMPLEMENT_PLAN_CONTINUATION_PROMPT: &str = "Kết quả bước vừa rồi đã đính kèm bên dưới (mã thoát `0` hoặc output trống = thành công). Bạn cập nhật ngắn `<step_note>` (Mục tiêu / Tiến độ / Bước trước / Bước này) rồi tiếp tục bước kế tiếp của kế hoạch (mỗi lượt tối đa 1 file qua `apply_patch`, hoặc chạy check bằng `exec_command`), xong hết thì tổng kết kèm link [tên_file](đường_dẫn).";
+
+/// Lời nhắc khi đang khảo sát mã nguồn trong Plan Mode (nhận kết quả tool).
+pub const PLAN_SURVEY_CONTINUATION_PROMPT: &str = "[KẾT QUẢ KHẢO SÁT MÃ NGUỒN - PLAN MODE]\n\
+Mình gửi bạn kết quả đọc file / khảo sát lệnh trên máy bên dưới nhé.\n\
+Lưu ý là tụi mình vẫn đang ở CHẾ ĐỘ LẬP KẾ HOẠCH (PLAN MODE) nên chưa sửa code (chưa dùng `apply_patch`).\n\
+- Nếu cần khảo sát tiếp: chủ động dùng các công cụ đọc/tìm kiếm đang có.\n\
+- Nếu đã đủ thông tin: xuất kế hoạch hoàn chỉnh bọc trong `<proposed_plan>...</proposed_plan>` và đặt trọn trong `<webResponse>...</webResponse>` bằng tiếng Việt để mình duyệt nhé.";
+
+/// Lời nhắc khi người dùng vừa trả lời wizard khảo sát trong Plan Mode.
+pub const PLAN_USER_INPUT_ANSWER_PROMPT: &str =
+    "MÌNH ĐÃ CHỌN XONG CÁC PHƯƠNG ÁN - BẮT ĐẦU XUẤT BẢN KẾ HOẠCH\n\
+Cảm ơn bạn đã hỏi ý kiến! Dưới đây là các lựa chọn cụ thể của mình:";
+
+/// Lời nhắc khi người dùng trả lời câu hỏi trong Default Mode.
+pub const USER_INPUT_ANSWER_PROMPT: &str = "CÂU TRẢ LỜI CỦA MÌNH CHO CÂU HỎI CỦA BẠN\n\
+Mình gửi bạn các câu trả lời / phương án mình đã chọn:";
+
+/// Lời nhắc định dạng chốt cho Plan Mode.
+pub const SHORT_OUTPUT_FORMAT_PLAN_ANCHOR: &str = "Format Plan Mode: bọc toàn bộ trong codeblock chứa `<webResponse>...</webResponse>` (khảo sát thì đặt `<tool_call>`, chốt kế hoạch thì đặt `<proposed_plan>...</proposed_plan>`, chưa sửa file).";
+
+/// Lời nhắc khi có hình ảnh đính kèm trong lượt hội thoại.
+pub const WEB_IMAGE_ATTACHMENT_HINT: &str = "[HÌNH ẢNH ĐÍNH KÈM]\n\
+Tin nhắn này có đính kèm hình ảnh thực tế trong khung chat.\n\
+Bạn quan sát trực tiếp hình ảnh đính kèm để phân tích giao diện, mã nguồn, biểu đồ hoặc lỗi giúp mình nhé.";
+
+/// Lời nhắc định dạng chốt cho Structured JSON Output.
+pub const STRUCTURED_JSON_OUTPUT_ANCHOR: &str =
+    "Chỉ trả về DUY NHẤT 1 codeblock ```json ... ``` hợp lệ theo schema, không kèm lời giải thích hay thẻ XML.";
+
+/// Giao thức gọn nhẹ cho lượt `json_schema` / `json_object` (không bơm bridge tool protocol).
+pub fn build_structured_json_output_protocol(
+    schema_name: Option<&str>,
+    properties: &[String],
+) -> String {
+    let label = schema_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("JSON");
+    let props_hint = if properties.is_empty() {
+        String::new()
+    } else {
+        format!(" Các khóa chính: {}.", properties.join(", "))
+    };
+    format!(
+        "Bạn giúp mình trả lời yêu cầu bên dưới bằng ĐÚNG 1 đối tượng JSON hợp lệ theo schema \"{label}\".{props_hint} Đặt JSON trong codeblock ```json ... ``` và không viết thêm nội dung ngoài codeblock."
+    )
+}
+
+/// Dòng chỉ dẫn ngắn khi lịch sử trao đổi cũ được đính kèm thành file `.txt`.
+pub fn build_history_attachment_pointer(
+    file_name: &str,
+    char_count: usize,
+    turns_count: usize,
+) -> String {
+    format!("[LỊCH SỬ ĐÍNH KÈM]: Toàn bộ {turns_count} lượt trao đổi trước đó ({char_count} ký tự) đã được đính kèm trong file `{file_name}` để tránh bị cắt. Bạn chỉ tham khảo file khi cần chi tiết cũ, không chạy lại các lệnh/bước đã xong trước đó nhé.")
+}
+
+/// Lời báo khi công cụ hoặc câu lệnh trên máy trả lỗi / exit code khác 0.
+pub const TOOL_ERROR_FEEDBACK_PROMPT: &str = "Kết quả chạy trên máy mình ở bên dưới có lệnh báo lỗi hoặc trả mã thoát khác 0 nhé. Bạn kiểm tra chi tiết (phân biệt lỗi thật với trường hợp lệnh tìm kiếm không có kết quả khớp), rồi chủ động gọi `<tool_call>` xử lý hoặc đi tiếp bước kế tiếp luôn nha!";
+
+/// Gợi ý phục hồi chuyên biệt khi `apply_patch` lệch dòng ngữ cảnh trên đĩa.
+pub fn build_apply_patch_error_recovery_hint(
+    is_windows_shell: bool,
+    has_read_file_tool: bool,
+) -> String {
+    let read_cmd = if is_windows_shell {
+        "`exec_command` với `Get-Content -Encoding UTF8 -LiteralPath ...` kèm đánh số dòng"
+    } else {
+        "`exec_command` với `nl -ba <file>` hoặc `sed -n 'a,bp' <file>`"
+    };
+    let tool_hint = if has_read_file_tool {
+        format!("`read_file` hoặc {read_cmd}")
+    } else {
+        read_cmd.to_string()
+    };
+    format!(
+        "[LỖI ĐỐI CHIẾU apply_patch]: Patch vừa bị từ chối vì dòng ngữ cảnh (expected lines, số dòng trống, thụt lề hoặc ký tự đặc biệt) không khớp nội dung file thật trên đĩa.\n\
+- Bạn giúp mình đừng gửi lại nguyên patch cũ hay đoán lại dòng ngữ cảnh nhé.\n\
+- Nhờ bạn đọc lại chính xác vùng cần sửa trong file thật (dùng {tool_hint}) để đối chiếu đúng từng ký tự/dòng trống, hoặc thu nhỏ phạm vi hunk trước khi gọi lại `apply_patch`."
+    )
+}
+
+/// Gợi ý động khi lệnh bị sandbox chặn ở chế độ hỏi người dùng duyệt.
+pub const SANDBOX_ESCALATION_HINT: &str = "Mình thấy lệnh vừa rồi có vẻ bị sandbox trên máy chặn quyền hoặc mạng rồi. Nếu lệnh đó cần thiết để làm tiếp, bạn gọi lại `exec_command` kèm `\"sandbox_permissions\": \"require_escalated\"` và `\"justification\": \"<câu hỏi ngắn xin phép mình>\"` để app trên máy mình bật nút cho mình duyệt nha.";
+
+/// Gợi ý động khi lệnh bị sandbox chặn ở chế độ `auto_review`.
+pub const SANDBOX_AUTO_REVIEW_ESCALATION_HINT: &str = "Mình thấy lệnh vừa rồi có vẻ bị sandbox trên máy chặn quyền hoặc mạng rồi. Nếu lệnh đó cần thiết để làm tiếp, bạn gọi lại `exec_command` kèm `\"sandbox_permissions\": \"require_escalated\"` và `\"justification\": \"<câu hỏi ngắn xin phép mình>\"` để hệ thống tự duyệt hoặc bật hỏi mình nha.";
+
+/// Gợi ý động khi lệnh bị sandbox chặn ở chế độ granular có tool `request_permissions`.
+pub const SANDBOX_REQUEST_PERMISSIONS_HINT: &str = "Mình thấy lệnh vừa rồi bị sandbox chặn quyền/mạng, mà phiên này tắt xin quyền trực tiếp trên `exec_command`. Bạn gọi tool `request_permissions` để xin đúng quyền mạng hoặc thư mục cần thiết trước rồi hãy chạy lại lệnh nhé.";
+
+/// Gợi ý động khi lệnh bị sandbox chặn nhưng phiên khóa xin quyền (`never` / `granular_blocked`).
+pub const SANDBOX_BLOCKED_NO_ESCALATION_HINT: &str = "Lệnh vừa rồi bị sandbox chặn và phiên này đang khóa hộp thoại xin quyền, nên bạn đừng truyền `sandbox_permissions` (sẽ bị từ chối lệnh). Hãy thử cách làm trong phạm vi thư mục dự án hoặc báo lại giới hạn này để mình tự xử lý nhé.";
+
+/// Gợi ý động khi lệnh bị từ chối duyệt bởi user hoặc `auto_review`.
+pub const APPROVAL_REJECTED_HINT: &str = "Lệnh vừa rồi không được duyệt rồi, bạn đừng tự chạy lại y hệt nhé — hãy thử phương án an toàn hơn hoặc nhắn giải thích ngắn để mình xem và tự quyết nha.";
+
 /// Tạo prompt yêu cầu web AI phát lại đúng định dạng giao thức theo từng mã lỗi `WebProtocolErrorCode`.
 pub fn build_format_retry_prompt(
     code: hub_core::WebProtocolErrorCode,

@@ -139,6 +139,10 @@ pub struct AssistantChatOptions<'a> {
     pub model_override: Option<&'a str>,
     pub reasoning_effort: Option<&'a str>,
     pub extra_instructions: Option<&'a str>,
+    /// Ngữ cảnh kênh giao tiếp (ví dụ Telegram `chat_id`, `topic_id`, thư mục `inbox`/`memory`).
+    pub channel_context: Option<&'a str>,
+    /// Danh sách ảnh đính kèm thật (ví dụ từ Telegram inbox) để tải lên Web AI.
+    pub images: Vec<hub_core::NormalizedImageAttachment>,
 }
 
 /// Kết quả chi tiết của một lượt chat trợ lý kèm metadata hiệu năng.
@@ -488,19 +492,38 @@ impl AssistantService {
             }
         }
         let mut payload = self.prepare_payload(base_payload);
-        if !mcp_catalog.is_empty() {
-            if let Some(obj) = payload.as_object_mut() {
+        if let Some(obj) = payload.as_object_mut() {
+            let mut extra_sys_parts = Vec::new();
+            if let Some(ch) = opts
+                .channel_context
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                extra_sys_parts.push(ch.to_string());
+            }
+            if !mcp_catalog.is_empty() {
                 if let Some(mcp_block) = mcp_catalog.build_instruction_block() {
-                    let merged = match obj.get("instructions").and_then(Value::as_str) {
-                        Some(prev) if !prev.trim().is_empty() => format!("{prev}\n\n{mcp_block}"),
-                        _ => mcp_block,
-                    };
-                    obj.insert("instructions".to_string(), Value::String(merged));
+                    extra_sys_parts.push(mcp_block);
                 }
+            }
+            if !extra_sys_parts.is_empty() {
+                let tail = extra_sys_parts.join("\n\n");
+                let merged = match obj.get("instructions").and_then(Value::as_str) {
+                    Some(prev) if !prev.trim().is_empty() => format!("{prev}\n\n{tail}"),
+                    _ => tail,
+                };
+                obj.insert("instructions".to_string(), Value::String(merged));
             }
         }
 
-        let normalized = CodexPayloadNormalizer::normalize(&payload)?;
+        let mut normalized = CodexPayloadNormalizer::normalize(&payload)?;
+        if !opts.images.is_empty() {
+            normalized.images = opts
+                .images
+                .into_iter()
+                .take(hub_core::DEFAULT_MAX_INPUT_IMAGES)
+                .collect();
+        }
         let is_text_only = normalized.tools.is_empty();
         self.record_thread(&format!("assistant:{chat_key}"), prompt, &model);
         let started = Instant::now();
@@ -1112,6 +1135,89 @@ mod tests {
         assert!(captured2[3].contains("[Yêu cầu gốc]: chụp màn hình macOS giúp mình"));
 
         srv.abort();
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn forwards_channel_context_and_images_to_adapter() {
+        use std::sync::Mutex;
+
+        struct ImgCaptureProvider {
+            inputs: Arc<Mutex<Vec<WebTextTurnInput>>>,
+        }
+        #[async_trait::async_trait]
+        impl WebTextTurnProvider for ImgCaptureProvider {
+            fn provider_id(&self) -> ProviderId {
+                ProviderId::Gemini
+            }
+            fn origin_url(&self) -> &'static str {
+                "https://gemini.google.com"
+            }
+            async fn run_text_turn(
+                &self,
+                _: &AcquiredSurfaceDescriptor,
+                input: WebTextTurnInput,
+            ) -> Result<WebTextTurnOutput, HubError> {
+                if let Ok(mut g) = self.inputs.lock() {
+                    g.push(input);
+                }
+                Ok(WebTextTurnOutput {
+                    raw_response: "<webResponse>Đã xem ảnh!</webResponse>".into(),
+                    conversation_id: Some("conv-img".into()),
+                    extraction_source: "mock".into(),
+                    elapsed_ms: 1,
+                    timing: Default::default(),
+                })
+            }
+        }
+
+        let tmp = std::env::temp_dir().join(format!("codex-hub-asst-img-{}", Uuid::new_v4()));
+        let profiles = ProfileStore::new(&tmp);
+        profiles
+            .create_profile(ProviderId::Gemini, "main", Some("Main"))
+            .expect("profile");
+        let limits = LimitStore::new(&tmp);
+        let failover =
+            ProfileFailoverCoordinator::new(profiles, limits.clone(), FailoverSettings::default());
+        let engine = Arc::new(WebTurnEngine::new(
+            Arc::new(MockHost),
+            failover,
+            limits,
+            ModelCatalogStore::new(&tmp),
+            TelemetryStore::new(&tmp),
+            TurnEngineConfig::default(),
+        ));
+        let inputs = Arc::new(Mutex::new(Vec::new()));
+        engine.register_text_provider(Arc::new(ImgCaptureProvider {
+            inputs: Arc::clone(&inputs),
+        }));
+        let svc = AssistantService::new(&tmp, engine);
+
+        let res = svc
+            .run_text_chat_with_options(
+                "img-thread",
+                "Ảnh này có lỗi gì?",
+                AssistantChatOptions {
+                    channel_context: Some("[KÊNH TELEGRAM]\n- chat_id: 123456"),
+                    images: vec![hub_core::NormalizedImageAttachment {
+                        name: "err.png".into(),
+                        mime_type: "image/png".into(),
+                        data_url: "data:image/png;base64,iVBORw0KGgo=".into(),
+                        detail: None,
+                    }],
+                    ..AssistantChatOptions::default()
+                },
+            )
+            .await
+            .expect("img chat");
+        assert!(res.content.contains("Đã xem ảnh"));
+        let captured = inputs.lock().unwrap().clone();
+        assert_eq!(captured.len(), 1);
+        assert!(captured[0].prompt.contains("chat_id: 123456"));
+        assert!(captured[0].prompt.contains("[HÌNH ẢNH ĐÍNH KÈM]"));
+        assert_eq!(captured[0].documents.len(), 1);
+        assert_eq!(captured[0].documents[0].name, "err.png");
+
         let _ = fs::remove_dir_all(&tmp);
     }
 }

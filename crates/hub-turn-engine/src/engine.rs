@@ -1124,7 +1124,12 @@ impl WebTurnEngine {
             let has_tool_executor = !matches!(req.client_type, TurnClientType::Assistant)
                 || !req.normalized.tools.is_empty();
             let include_system_instructions = matches!(req.client_type, TurnClientType::Assistant);
-            let (mut current_prompt, docs, fallback_prompt) = if req.raw_passthrough {
+            let image_docs = if !req.normalized.images.is_empty() {
+                crate::prompt_context::decode_input_images_to_documents(&req.normalized.images)
+            } else {
+                Vec::new()
+            };
+            let (mut current_prompt, mut docs, fallback_prompt) = if req.raw_passthrough {
                 let raw_text = req
                     .normalized
                     .latest_user_instruction
@@ -1138,6 +1143,23 @@ impl WebTurnEngine {
                 compile_input.include_bridge_refresh = include_refresh;
                 compile_input.has_tool_executor = has_tool_executor;
                 compile_input.include_system_instructions = include_system_instructions;
+                if !matches!(req.client_type, TurnClientType::Assistant)
+                    && !req.normalized.structured_json_output
+                {
+                    let hub_home = self.telemetry.hub_home();
+                    if existing_conv_id.is_none() {
+                        compile_input.personalization_text =
+                            crate::prompt_context::load_personalization_prompt(hub_home);
+                    }
+                    let (skills, selected_skills_text) =
+                        crate::prompt_context::load_codex_skills_context(
+                            hub_home,
+                            existing_conv_id.is_none(),
+                            req.normalized.latest_user_instruction.as_deref(),
+                        );
+                    compile_input.skills = skills;
+                    compile_input.selected_skills_text = selected_skills_text;
+                }
                 let compiled = WebPromptCompiler::compile(&compile_input);
                 (
                     compiled.final_prompt,
@@ -1145,6 +1167,9 @@ impl WebTurnEngine {
                     compiled.fallback_prompt_without_documents,
                 )
             };
+            if !image_docs.is_empty() {
+                docs.extend(image_docs);
+            }
 
             let input_tokens = count_tokens(&current_prompt);
             if prompt_preview_for_trace.is_none() {
@@ -2280,6 +2305,124 @@ mod tests {
         let _ = engine.cancel_turn("hold-1");
         let _ = tokio::time::timeout(Duration::from_millis(500), t1).await;
         assert!(engine.snapshot_live_turns().is_empty());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn codex_turn_receives_personalization_skills_dev_rules_env_and_images() {
+        let tmp = std::env::temp_dir().join(format!("codex-hub-ctx-{}", Uuid::new_v4()));
+        let profiles = ProfileStore::new(&tmp);
+        profiles
+            .create_profile(ProviderId::Gemini, "main", Some("Main"))
+            .expect("profile");
+        fs::write(
+            tmp.join("personalization.json"),
+            r#"{"userName":"Huy","preferredLanguage":"vi","tone":"concise","customInstructions":"Ưu tiên code gọn.","memoryHint":"Đang phát triển codex-hub-rs","memoryEnabled":true}"#,
+        )
+        .expect("write personalization");
+        let skill_dir = tmp.join("skills").join("my-check");
+        fs::create_dir_all(&skill_dir).expect("mkdir skill");
+        fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: my-check\ndescription: Kiểm tra dự án.\n---\n# Quy trình kiểm tra\nChạy cargo test.",
+        )
+        .expect("write skill");
+
+        struct CaptureAdapter {
+            captured: Arc<Mutex<Vec<WebTextTurnInput>>>,
+        }
+        #[async_trait::async_trait]
+        impl WebTextTurnProvider for CaptureAdapter {
+            fn provider_id(&self) -> ProviderId {
+                ProviderId::Gemini
+            }
+            fn origin_url(&self) -> &'static str {
+                "https://gemini.google.com"
+            }
+            async fn run_text_turn(
+                &self,
+                _: &AcquiredSurfaceDescriptor,
+                input: WebTextTurnInput,
+            ) -> Result<WebTextTurnOutput, HubError> {
+                if let Ok(mut g) = self.captured.lock() {
+                    g.push(input);
+                }
+                Ok(WebTextTurnOutput {
+                    raw_response: "<webResponse>OK</webResponse>".into(),
+                    conversation_id: Some("conv-ctx-1".into()),
+                    extraction_source: "mock".into(),
+                    elapsed_ms: 1,
+                    timing: Default::default(),
+                })
+            }
+        }
+
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let limits = LimitStore::new(&tmp);
+        let failover =
+            ProfileFailoverCoordinator::new(profiles, limits.clone(), FailoverSettings::default());
+        let engine = WebTurnEngine::new(
+            Arc::new(DummyHost),
+            failover,
+            limits,
+            ModelCatalogStore::new(&tmp),
+            TelemetryStore::new(&tmp),
+            TurnEngineConfig::default(),
+        );
+        engine.register_text_provider(Arc::new(CaptureAdapter {
+            captured: Arc::clone(&captured),
+        }));
+
+        let payload = serde_json::json!({
+            "model": "gemini/auto",
+            "metadata": { "thread_id": "codex-ctx-thread" },
+            "input": [
+                {
+                    "role": "developer",
+                    "content": "Luôn commit bằng tiếng Việt.\n<environment_context><cwd>/Users/demo/app</cwd><shell>zsh</shell></environment_context>"
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        { "type": "input_text", "text": "Dùng $my-check xem ảnh lỗi giúp mình" },
+                        { "type": "input_image", "image_url": "data:image/png;base64,iVBORw0KGgo=" }
+                    ]
+                }
+            ]
+        });
+        let normalized = hub_protocol::CodexPayloadNormalizer::normalize(&payload).expect("norm");
+        let _ = engine
+            .execute_turn(
+                TurnExecutionRequest {
+                    turn_id: "t-ctx-1".into(),
+                    normalized,
+                    explicit_profile_id: None,
+                    reasoning_effort: None,
+                    retain_surface: true,
+                    raw_passthrough: false,
+                    client_type: TurnClientType::Codex,
+                },
+                None,
+            )
+            .await
+            .expect("turn ok");
+
+        let items = captured.lock().unwrap().clone();
+        assert_eq!(items.len(), 1);
+        let p = &items[0].prompt;
+        assert!(p.contains("[HÌNH ẢNH ĐÍNH KÈM]"));
+        assert!(p.contains("Môi trường làm việc:"));
+        assert!(p.contains("/Users/demo/app"));
+        assert!(p.contains("Luôn commit bằng tiếng Việt."));
+        assert!(p.contains("[CÁ NHÂN HÓA]"));
+        assert!(p.contains("Người dùng: Huy."));
+        assert!(p.contains("`my-check`"));
+        assert!(p.contains("Quy trình kiểm tra"));
+        assert_eq!(items[0].documents.len(), 1);
+        assert_eq!(items[0].documents[0].kind.as_deref(), Some("input_image"));
+        assert_eq!(items[0].documents[0].mime_type, "image/png");
+        assert!(!items[0].documents[0].bytes.is_empty());
+
         let _ = fs::remove_dir_all(&tmp);
     }
 }

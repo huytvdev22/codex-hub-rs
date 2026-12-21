@@ -1,7 +1,8 @@
 //! Chuẩn hóa payload OpenAI Responses API từ Codex CLI sang `NormalizedCodexRequest`.
 
 use crate::sanitizer::{
-    extract_permission_context, is_codex_auxiliary_developer_message, sanitize_codex_boilerplate,
+    extract_deferred_tool_namespaces, extract_environment_context, extract_permission_context,
+    extract_workspace_cwd, is_codex_auxiliary_developer_message, sanitize_codex_boilerplate,
 };
 use hub_core::{
     CollaborationMode, HubError, NormalizedCodexRequest, NormalizedCustomTool,
@@ -47,7 +48,20 @@ impl CodexPayloadNormalizer {
             .map(ToOwned::to_owned);
 
         let mut system_instructions = Vec::new();
+        let mut environment_context: Option<String> = None;
+        let mut deferred_namespaces: Vec<String> = Vec::new();
+        let mut push_unique_ns = |items: Vec<String>| {
+            for ns in items {
+                if !deferred_namespaces.iter().any(|existing| existing == &ns) {
+                    deferred_namespaces.push(ns);
+                }
+            }
+        };
         if let Some(inst) = obj.get("instructions").and_then(Value::as_str) {
+            if environment_context.is_none() {
+                environment_context = extract_environment_context(inst);
+            }
+            push_unique_ns(extract_deferred_tool_namespaces(inst));
             let sanitized = sanitize_codex_boilerplate(inst);
             if !sanitized.is_empty() {
                 system_instructions.push(sanitized);
@@ -115,7 +129,11 @@ impl CodexPayloadNormalizer {
                         record_call_metadata(item_obj, &mut call_meta);
                         if let Some(role) = item_obj.get("role").and_then(Value::as_str) {
                             let text = extract_message_text(item_obj.get("content"));
+                            if environment_context.is_none() {
+                                environment_context = extract_environment_context(&text);
+                            }
                             if role == "developer" || role == "system" {
+                                push_unique_ns(extract_deferred_tool_namespaces(&text));
                                 permission_candidates.push(text.clone());
                                 if !is_codex_auxiliary_developer_message(&text) {
                                     let cleaned = sanitize_codex_boilerplate(&text);
@@ -179,6 +197,40 @@ impl CodexPayloadNormalizer {
                         }
                         _ => {}
                     }
+                } else if let Some(kind @ ("function_call" | "custom_tool_call")) =
+                    item_obj.get("type").and_then(Value::as_str)
+                {
+                    let call_id = item_obj
+                        .get("call_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let tool_name = item_obj
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("tool")
+                        .to_string();
+                    let body_raw = if kind == "custom_tool_call" {
+                        item_obj
+                            .get("input")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string()
+                    } else {
+                        match item_obj.get("arguments") {
+                            Some(Value::String(s)) => s.clone(),
+                            Some(v) => v.to_string(),
+                            None => String::new(),
+                        }
+                    };
+                    all_turns.push(NormalizedTurn {
+                        id: None,
+                        role: NormalizedTurnRole::Assistant,
+                        content: truncate_chars(&body_raw, 500),
+                        is_user_text: false,
+                        call_id: (!call_id.is_empty()).then_some(call_id),
+                        tool_name: Some(tool_name),
+                    });
                 } else if let Some("function_call_output" | "custom_tool_call_output") =
                     item_obj.get("type").and_then(Value::as_str)
                 {
@@ -228,6 +280,9 @@ impl CodexPayloadNormalizer {
 
         let permission_context =
             extract_permission_context(&permission_candidates, has_request_permissions_tool);
+        let workspace_cwd = environment_context
+            .as_deref()
+            .and_then(extract_workspace_cwd);
 
         Ok(NormalizedCodexRequest {
             model,
@@ -235,15 +290,15 @@ impl CodexPayloadNormalizer {
             thread_id,
             turn_id,
             system_instructions,
-            environment_context: None,
+            environment_context,
             permission_context,
-            workspace_cwd: None,
+            workspace_cwd,
             developer_instructions,
             prior_history: all_turns,
             latest_user_instruction,
             trailing_tool_results,
             tools,
-            deferred_namespaces: Vec::new(),
+            deferred_namespaces,
             execution_policy,
             collaboration_mode,
             images,
