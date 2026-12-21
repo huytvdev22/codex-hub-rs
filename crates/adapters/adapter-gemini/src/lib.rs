@@ -2,6 +2,7 @@
 //! Hỗ trợ Dual-UI (Angular/Quill cũ & React Base UI/Lexical mới), nhãn song ngữ EN/VI,
 //! 0-click Capability Picker, Thinking hover, Model Discovery, Usage Limit checker & Clipboard salvage.
 
+pub mod attachments;
 pub mod capability;
 pub mod image;
 pub mod model_discovery;
@@ -11,11 +12,12 @@ pub mod url;
 pub mod usage_limit;
 
 use async_trait::async_trait;
+use attachments::attach_turn_documents;
 use capability::{GeminiCapabilityPicker, GeminiCapabilityTarget, GeminiThinkingEffort};
 use hub_cdp::{
-    attach_in_memory_files, block_downloads, install_clipboard_salvage, CdpPageSession,
-    CdpSessionConfig, FileAttachMode, GenerationNetworkTracker, HumanInteractionDriver,
-    HumanInteractionProfileName, InMemoryFile, InsertTextOptions,
+    block_downloads, install_clipboard_salvage, CdpPageSession, CdpSessionConfig,
+    GenerationNetworkTracker, HumanInteractionDriver, HumanInteractionProfileName,
+    InsertTextOptions,
 };
 use hub_core::{
     AcquiredSurfaceDescriptor, DiscoveredModel, HubError, ImageGenerationProvider, ImageTurnInput,
@@ -25,7 +27,10 @@ use hub_core::{
 };
 use model_discovery::discover_models_on_session;
 use observer::{capture_response_baseline, observe_gemini_response};
-use selectors::{GEMINI_COMPOSER, GEMINI_DOCUMENT_FILE_INPUT, GEMINI_SEND_BUTTON};
+use selectors::{
+    GEMINI_ASSISTANT_RESPONSE, GEMINI_COMPOSER, GEMINI_SEND_BUTTON, GEMINI_STOP_BUTTON,
+};
+use serde::Deserialize;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -33,7 +38,8 @@ use tokio::sync::Mutex;
 use url::{
     build_gemini_conversation_url, detect_gemini_signed_out_dom,
     dismiss_discovery_dialog_if_visible, is_gemini_auth_url, read_current_url,
-    wait_for_gemini_conversation_id, GEMINI_HOME_URL, GEMINI_ORIGIN, GEMINI_USAGE_URL,
+    should_navigate_to_gemini_target, wait_for_gemini_conversation_id, GEMINI_HOME_URL,
+    GEMINI_ORIGIN, GEMINI_USAGE_URL,
 };
 use usage_limit::check_usage_limit_on_session;
 
@@ -240,7 +246,12 @@ impl GeminiAdapter {
         };
 
         let cur_url = read_current_url(session).await.unwrap_or_default();
-        if cur_url != target_url {
+        let should_nav = should_navigate_to_gemini_target(
+            &cur_url,
+            &self.base_origin(),
+            input.existing_conversation_id.as_deref(),
+        );
+        if should_nav {
             session
                 .navigate(&target_url, Duration::from_secs(20))
                 .await?;
@@ -268,6 +279,10 @@ impl GeminiAdapter {
         }
 
         let _ = dismiss_discovery_dialog_if_visible(session).await;
+        wait_for_composer_idle(session, Duration::from_secs(15)).await?;
+        if should_nav && input.existing_conversation_id.is_some() {
+            wait_for_existing_conversation_hydrated(session, Duration::from_secs(4)).await;
+        }
 
         let driver = HumanInteractionDriver::new(self.config.interaction_profile);
         if self.config.use_temporary_chat_when_ephemeral && input.existing_conversation_id.is_none()
@@ -296,32 +311,24 @@ impl GeminiAdapter {
             sink.on_phase(TurnExecutionPhase::Submitting);
         }
 
-        // Đính kèm tệp in-memory nếu có (`conversation-history.txt`...).
+        // Đính kèm đúng input cho ảnh (`input_image`) và tài liệu (`conversation-history.txt`...) kèm chờ upload hoàn tất.
         let mut prompt_to_send = input.prompt.clone();
         if !input.documents.is_empty() {
-            let files: Vec<InMemoryFile> = input.documents.iter().map(InMemoryFile::from).collect();
-            let attached = attach_in_memory_files(
-                session,
-                GEMINI_DOCUMENT_FILE_INPUT,
-                &files,
-                FileAttachMode::DataTransfer,
-                Duration::from_secs(5),
-            )
-            .await
-            .unwrap_or(0);
-            if attached == 0 {
+            let has_non_image_docs = input.documents.iter().any(|d| {
+                d.kind.as_deref() != Some("input_image")
+                    && !d
+                        .mime_type
+                        .trim()
+                        .to_ascii_lowercase()
+                        .starts_with("image/")
+            });
+            let attach_out = attach_turn_documents(session, &driver, &input.documents).await?;
+            if has_non_image_docs && attach_out.documents_attached == 0 {
                 if let Some(fallback) = input.fallback_prompt_without_documents {
                     prompt_to_send = fallback;
                 }
             }
         }
-
-        let baseline = capture_response_baseline(session).await?;
-        let tracker = GenerationNetworkTracker::start(
-            session.subscribe_events(),
-            session.session_id().map(ToOwned::to_owned),
-            vec!["StreamGenerate".to_string(), "streamgenerate".to_string()],
-        );
 
         driver
             .insert_text(
@@ -333,7 +340,15 @@ impl GeminiAdapter {
             )
             .await?;
 
-        submit_prompt(session, &driver).await?;
+        // Chụp baseline & gắn tracker NGAY TRƯỚC khi gửi để tránh lệch baseline do hydrate/reflow khi chèn prompt.
+        let baseline = capture_response_baseline(session).await?;
+        let tracker = GenerationNetworkTracker::start(
+            session.subscribe_events(),
+            session.session_id().map(ToOwned::to_owned),
+            vec!["StreamGenerate".to_string(), "streamgenerate".to_string()],
+        );
+
+        submit_text_prompt(session, &driver, &tracker, Duration::from_secs(15)).await?;
         let time_to_submit_ms = turn_start.elapsed().as_millis() as u64;
 
         if let Some(sink) = phase_sink {
@@ -497,17 +512,96 @@ async fn wait_for_composer(session: &CdpPageSession, timeout: Duration) -> Resul
     }
 }
 
-async fn submit_prompt(
+async fn wait_for_composer_idle(
     session: &CdpPageSession,
-    driver: &HumanInteractionDriver,
+    timeout: Duration,
 ) -> Result<(), HubError> {
-    if driver
-        .click_selector(session, GEMINI_SEND_BUTTON, Duration::from_secs(3))
-        .await
-        .is_ok()
-    {
-        return Ok(());
+    let stop_sel = serde_json::to_string(GEMINI_STOP_BUTTON).unwrap_or_default();
+    let deadline = Instant::now() + timeout;
+    loop {
+        let stop_visible: bool = session
+            .eval_read_state(&format!(
+                "(() => {{ const isVisible = (el) => {{ if (!el) return false; const r = el.getBoundingClientRect(); if (r.width <= 0 || r.height <= 0) return false; const st = getComputedStyle(el); return st.display !== 'none' && st.visibility !== 'hidden'; }}; return Array.from(document.querySelectorAll({stop_sel})).some(isVisible); }})()"
+            ))
+            .await
+            .unwrap_or(false);
+        if !stop_visible {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(HubError::Upstream(
+                "Gemini vẫn đang sinh câu trả lời từ lượt trước (nút Stop còn hiển thị)."
+                    .to_string(),
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
     }
+}
+
+async fn wait_for_existing_conversation_hydrated(session: &CdpPageSession, timeout: Duration) {
+    let resp_sel = serde_json::to_string(GEMINI_ASSISTANT_RESPONSE).unwrap_or_default();
+    let deadline = Instant::now() + timeout;
+    let mut prev_count: usize = 0;
+    let mut stable_cycles: u8 = 0;
+    loop {
+        let count: usize = session
+            .eval_read_state(&format!("document.querySelectorAll({resp_sel}).length"))
+            .await
+            .unwrap_or(0);
+        if count > 0 && count == prev_count {
+            stable_cycles = stable_cycles.saturating_add(1);
+            if stable_cycles >= 2 {
+                return;
+            }
+        } else {
+            prev_count = count;
+            stable_cycles = 0;
+        }
+        if Instant::now() >= deadline {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SubmitProbeState {
+    stop_visible: bool,
+    composer_len: usize,
+    send_clickable: bool,
+    send_disabled: bool,
+}
+
+async fn read_submit_probe_state(session: &CdpPageSession) -> Result<SubmitProbeState, HubError> {
+    let stop_sel = serde_json::to_string(GEMINI_STOP_BUTTON).unwrap_or_default();
+    let comp_sel = serde_json::to_string(GEMINI_COMPOSER).unwrap_or_default();
+    let send_sel = serde_json::to_string(GEMINI_SEND_BUTTON).unwrap_or_default();
+    let js = format!(
+        r#"(() => {{
+  const isVisible = (el) => {{
+    if (!el) return false;
+    const r = el.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) return false;
+    const st = getComputedStyle(el);
+    return st.display !== 'none' && st.visibility !== 'hidden';
+  }};
+  const stopVisible = Array.from(document.querySelectorAll({stop_sel})).some(isVisible);
+  const comp = Array.from(document.querySelectorAll({comp_sel})).find(isVisible)
+    || document.querySelector({comp_sel});
+  const composerLen = comp ? String(comp.innerText || comp.textContent || '').trim().length : 0;
+  const sendBtn = Array.from(document.querySelectorAll({send_sel})).find(isVisible);
+  const sendDisabled = Boolean(
+    sendBtn && (sendBtn.disabled || sendBtn.getAttribute('aria-disabled') === 'true')
+  );
+  const sendClickable = Boolean(sendBtn && !sendDisabled);
+  return {{ stopVisible, composerLen, sendClickable, sendDisabled }};
+}})()"#
+    );
+    session.eval_read_state(&js).await
+}
+
+async fn press_enter_once(session: &CdpPageSession) -> Result<(), HubError> {
     session
         .dispatch_key_event(
             "keyDown",
@@ -529,6 +623,153 @@ async fn submit_prompt(
         )
         .await?;
     Ok(())
+}
+
+/// Gửi prompt text trên Gemini Web kèm chống gửi đúp và xác nhận post-condition
+/// (composer trống, nút Stop hiện, hoặc request `StreamGenerate` đã khởi phát).
+async fn submit_text_prompt(
+    session: &CdpPageSession,
+    driver: &HumanInteractionDriver,
+    tracker: &GenerationNetworkTracker,
+    timeout: Duration,
+) -> Result<(), HubError> {
+    let deadline = Instant::now() + timeout;
+    let mut attempt: u32 = 0;
+    let mut click_attempted = false;
+    let mut enter_fallback_used = false;
+    let mut last_stop_visible = false;
+    let mut last_composer_len: usize = 0;
+    let mut last_send_disabled = false;
+
+    loop {
+        attempt = attempt.saturating_add(1);
+        let probe = read_submit_probe_state(session)
+            .await
+            .unwrap_or(SubmitProbeState {
+                stop_visible: last_stop_visible,
+                composer_len: last_composer_len,
+                send_clickable: false,
+                send_disabled: last_send_disabled,
+            });
+        last_stop_visible = probe.stop_visible;
+        last_composer_len = probe.composer_len;
+        last_send_disabled = probe.send_disabled;
+
+        let net_snap = tracker.snapshot();
+        let is_submitted = probe.stop_visible
+            || probe.composer_len == 0
+            || net_snap.in_flight_count > 0
+            || net_snap.total_seen > 0;
+
+        if click_attempted && is_submitted {
+            return Ok(());
+        }
+
+        if !click_attempted && probe.composer_len == 0 {
+            return Err(HubError::Upstream(
+                "Composer trống trước khi bấm nút Send trên Gemini.".to_string(),
+            ));
+        }
+
+        if Instant::now() >= deadline {
+            return Err(HubError::Upstream(format!(
+                "Không thể xác nhận prompt đã gửi lên Gemini (clickAttempted={click_attempted}, enterFallback={enter_fallback_used}, stopVisible={last_stop_visible}, composerLen={last_composer_len}, sendDisabled={last_send_disabled}, netSeen={})",
+                net_snap.total_seen
+            )));
+        }
+
+        if !click_attempted && probe.stop_visible {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            continue;
+        }
+
+        if click_attempted {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            continue;
+        }
+
+        if probe.send_clickable && !probe.send_disabled {
+            click_attempted = true;
+            if driver
+                .click_selector(session, GEMINI_SEND_BUTTON, Duration::from_secs(3))
+                .await
+                .is_err()
+            {
+                let after_err = tracker.snapshot();
+                if after_err.in_flight_count == 0
+                    && after_err.total_seen == 0
+                    && !enter_fallback_used
+                {
+                    enter_fallback_used = true;
+                    let _ = press_enter_once(session).await;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            continue;
+        }
+
+        if attempt >= 2 && attempt.is_multiple_of(2) {
+            let _ = driver
+                .focus_selector(session, GEMINI_COMPOSER, Duration::from_secs(2))
+                .await;
+            let _ = session
+                .dispatch_key_event(
+                    "keyDown",
+                    " ",
+                    "Space",
+                    Some(32),
+                    Some(" "),
+                    Duration::from_millis(500),
+                )
+                .await;
+            let _ = session
+                .dispatch_key_event(
+                    "keyUp",
+                    " ",
+                    "Space",
+                    Some(32),
+                    None,
+                    Duration::from_millis(500),
+                )
+                .await;
+            let _ = session
+                .dispatch_key_event(
+                    "keyDown",
+                    "Backspace",
+                    "Backspace",
+                    Some(8),
+                    None,
+                    Duration::from_millis(500),
+                )
+                .await;
+            let _ = session
+                .dispatch_key_event(
+                    "keyUp",
+                    "Backspace",
+                    "Backspace",
+                    Some(8),
+                    None,
+                    Duration::from_millis(500),
+                )
+                .await;
+        }
+
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+}
+
+async fn submit_prompt(
+    session: &CdpPageSession,
+    driver: &HumanInteractionDriver,
+) -> Result<(), HubError> {
+    if driver
+        .click_selector(session, GEMINI_SEND_BUTTON, Duration::from_secs(3))
+        .await
+        .is_ok()
+    {
+        return Ok(());
+    }
+    press_enter_once(session).await
 }
 
 #[async_trait]
@@ -1338,6 +1579,357 @@ mod tests {
             .await
             .expect("len2");
         assert_eq!(len2, p2.chars().count(), "không được nhân đôi prompt 2x");
+
+        host.shutdown().await;
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn live_mock_gemini_retained_tab_with_query_url_never_returns_previous_response() {
+        let Some(_) = hub_browser_host::select_best_browser(&std::env::temp_dir()) else {
+            eprintln!("Bỏ qua mock test retained tab: máy không có Chrome/Brave/Edge");
+            return;
+        };
+        let tmp =
+            std::env::temp_dir().join(format!("codex-hub-gem-retain-{}", uuid::Uuid::new_v4()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let base_url = format!("http://127.0.0.1:{port}");
+
+        let app_html = r#"<!doctype html>
+<html lang="vi"><head><meta charset="utf-8"><title>Gemini Retained Mock</title></head>
+<body>
+  <button data-test-id="bard-mode-menu-button" type="button">
+    <span data-test-id="logo-pill-label-container"><span class="picker-primary-text">Auto</span></span>
+  </button>
+  <div id="messages"></div>
+  <rich-textarea><div class="ql-editor" contenteditable="true" role="textbox" style="width:320px;height:60px;border:1px solid #999;"></div></rich-textarea>
+  <button aria-label="Send message" class="send-button" type="button">Send</button>
+  <script>
+    window.__pageLoadCount = (window.__pageLoadCount || 0) + 1;
+    let turnNum = 0;
+    document.querySelector('.send-button').addEventListener('click', () => {
+      turnNum += 1;
+      const currentTurn = turnNum;
+      const editor = document.querySelector('.ql-editor');
+      const prompt = editor.innerText || editor.textContent || '';
+      editor.replaceChildren();
+      if (currentTurn === 2) {
+        // Cố tình thay đổi nhẹ DOM của phản hồi cũ trước khi StreamGenerate của lượt 2 khởi phát.
+        const oldPanel = document.querySelector('#resp-1 .markdown-main-panel');
+        if (oldPanel) {
+          oldPanel.setAttribute('data-touched', '1');
+        }
+        setTimeout(() => {
+          fetch('/_/BardChatUi/data/assistant.lamda.BardFrontendService/StreamGenerate', { method: 'POST', body: prompt });
+          const msgBox = document.getElementById('messages');
+          const resp = document.createElement('model-response');
+          resp.innerHTML = `
+            <message-content id="resp-2">
+              <div class="markdown-main-panel" id="panel-2">
+                <p>&lt;webResponse&gt;Tra loi luot 2&lt;/webResponse&gt;</p>
+              </div>
+            </message-content>
+            <copy-button><button aria-label="Copy response" type="button">Copy</button></copy-button>`;
+          resp.querySelector('copy-button button').addEventListener('click', () => {
+            navigator.clipboard.writeText('<webResponse>Tra loi luot 2</webResponse>');
+          });
+          msgBox.appendChild(resp);
+        }, 300);
+        return;
+      }
+      fetch('/_/BardChatUi/data/assistant.lamda.BardFrontendService/StreamGenerate', { method: 'POST', body: prompt });
+      const msgBox = document.getElementById('messages');
+      const resp = document.createElement('model-response');
+      resp.id = 'resp-1';
+      resp.innerHTML = `
+        <message-content>
+          <div class="markdown-main-panel" id="panel-1">
+            <p>&lt;webResponse&gt;Tra loi luot 1&lt;/webResponse&gt;</p>
+          </div>
+        </message-content>
+        <copy-button><button aria-label="Copy response" type="button">Copy</button></copy-button>`;
+      resp.querySelector('copy-button button').addEventListener('click', () => {
+        navigator.clipboard.writeText('<webResponse>Tra loi luot 1</webResponse>');
+      });
+      msgBox.appendChild(resp);
+      history.replaceState({}, '', '/u/0/app/conv999888?hl=vi');
+    });
+  </script>
+</body></html>"#;
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let app = app_html.to_string();
+                tokio::spawn(async move {
+                    let req_head = read_full_http_request(&mut sock).await;
+                    let line = req_head.lines().next().unwrap_or("");
+                    let (ctype, body) = if line.contains("StreamGenerate") {
+                        tokio::time::sleep(Duration::from_millis(120)).await;
+                        ("application/json", r#"{"ok":true}"#.to_string())
+                    } else {
+                        ("text/html; charset=utf-8", app)
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        let host = ManagedChromeHost::new(ManagedChromeHostConfig::new(&tmp, HubConfig::default()));
+        host.profiles()
+            .create_profile(ProviderId::Gemini, "ret", Some("Retained"))
+            .expect("profile");
+        let surface = host
+            .acquire_surface(SurfaceAcquireRequest {
+                provider: ProviderId::Gemini,
+                profile_id: "ret".into(),
+                conversation_key: Some("k-ret".into()),
+                existing_conversation_id: None,
+                mode: BrowserWindowMode::HeadlessNew,
+            })
+            .await
+            .expect("surface");
+
+        let adapter = GeminiAdapter::with_config(GeminiAdapterConfig {
+            idle_timeout_ms: 10_000,
+            hard_timeout_ms: 20_000,
+            interaction_profile: HumanInteractionProfileName::Instant,
+            use_temporary_chat_when_ephemeral: false,
+            custom_base_url: Some(base_url),
+        });
+
+        let out1 = adapter
+            .run_text_turn(
+                &surface,
+                WebTextTurnInput {
+                    prompt: "Luot 1".into(),
+                    model_slug: "auto".into(),
+                    reasoning_effort: None,
+                    conversation_key: Some("k-ret".into()),
+                    existing_conversation_id: None,
+                    documents: vec![],
+                    fallback_prompt_without_documents: None,
+                },
+            )
+            .await
+            .expect("turn 1");
+        assert!(out1.raw_response.contains("Tra loi luot 1"));
+        assert_eq!(out1.conversation_id.as_deref(), Some("conv999888"));
+
+        let out2 = adapter
+            .run_text_turn(
+                &surface,
+                WebTextTurnInput {
+                    prompt: "Luot 2".into(),
+                    model_slug: "auto".into(),
+                    reasoning_effort: None,
+                    conversation_key: Some("k-ret".into()),
+                    existing_conversation_id: Some("conv999888".into()),
+                    documents: vec![],
+                    fallback_prompt_without_documents: None,
+                },
+            )
+            .await
+            .expect("turn 2");
+        assert!(
+            out2.raw_response.contains("Tra loi luot 2"),
+            "turn 2 phải trả đúng phản hồi mới, không được lặp turn 1: {}",
+            out2.raw_response
+        );
+
+        let (session, _) = adapter
+            .get_or_connect_session_pub(&surface)
+            .await
+            .expect("session");
+        let load_count: u64 = session
+            .eval_json("window.__pageLoadCount || 0", Duration::from_secs(2))
+            .await
+            .expect("load count");
+        assert_eq!(
+            load_count, 1,
+            "tab retained /u/0/app/<id>?hl=vi không được bị reload"
+        );
+
+        host.shutdown().await;
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn live_mock_gemini_attaches_image_via_image_input_and_waits_for_loading() {
+        let Some(_) = hub_browser_host::select_best_browser(&std::env::temp_dir()) else {
+            eprintln!("Bỏ qua mock test image attach: máy không có Chrome/Brave/Edge");
+            return;
+        };
+        let tmp = std::env::temp_dir().join(format!("codex-hub-gem-timg-{}", uuid::Uuid::new_v4()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let base_url = format!("http://127.0.0.1:{port}");
+
+        let app_html = r#"<!doctype html>
+<html lang="vi"><head><meta charset="utf-8"><title>Gemini Image Attach Mock</title></head>
+<body>
+  <button data-test-id="bard-mode-menu-button" type="button">
+    <span data-test-id="logo-pill-label-container"><span class="picker-primary-text">Auto</span></span>
+  </button>
+  <button aria-label="Upload &amp; tools" type="button" id="upload-btn">Upload</button>
+  <div id="attach-host"></div>
+  <div id="messages"></div>
+  <rich-textarea><div class="ql-editor" contenteditable="true" role="textbox" style="width:320px;height:60px;"></div></rich-textarea>
+  <button aria-label="Send message" class="send-button" type="button" id="send-btn">Send</button>
+  <script>
+    window.__imageAttached = false;
+    window.__submittedAfterReady = false;
+    let uploadReady = false;
+
+    document.getElementById('upload-btn').addEventListener('click', () => {
+      if (document.getElementById('img-input')) return;
+      const inp = document.createElement('input');
+      inp.id = 'img-input';
+      inp.type = 'file';
+      inp.accept = 'image/*';
+      inp.style.display = 'none';
+      inp.addEventListener('change', () => {
+        if (!inp.files || inp.files.length === 0) return;
+        window.__imageAttached = true;
+        const sendBtn = document.getElementById('send-btn');
+        sendBtn.disabled = true;
+        const host = document.getElementById('attach-host');
+        host.innerHTML = '<span class="gem-attachment-content loading">Đang tải ảnh...</span>';
+        setTimeout(() => {
+          uploadReady = true;
+          host.innerHTML = '<uploader-file-preview>shot.png</uploader-file-preview>';
+          sendBtn.disabled = false;
+        }, 350);
+      });
+      document.body.appendChild(inp);
+    });
+
+    document.getElementById('send-btn').addEventListener('click', () => {
+      if (document.getElementById('send-btn').disabled) return;
+      window.__submittedAfterReady = uploadReady;
+      const editor = document.querySelector('.ql-editor');
+      const prompt = editor.innerText || editor.textContent || '';
+      editor.replaceChildren();
+      fetch('/_/BardChatUi/data/assistant.lamda.BardFrontendService/StreamGenerate', { method: 'POST', body: prompt });
+      const resp = document.createElement('model-response');
+      resp.innerHTML = '<message-content><div class="markdown-main-panel"><p>&lt;webResponse&gt;Da nhan anh thanh cong&lt;/webResponse&gt;</p></div></message-content><copy-button><button aria-label="Copy response" type="button">Copy</button></copy-button>';
+      resp.querySelector('copy-button button').addEventListener('click', () => {
+        navigator.clipboard.writeText('<webResponse>Da nhan anh thanh cong</webResponse>');
+      });
+      document.getElementById('messages').appendChild(resp);
+    });
+  </script>
+</body></html>"#;
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let app = app_html.to_string();
+                tokio::spawn(async move {
+                    let req_head = read_full_http_request(&mut sock).await;
+                    let line = req_head.lines().next().unwrap_or("");
+                    let (ctype, body) = if line.contains("StreamGenerate") {
+                        tokio::time::sleep(Duration::from_millis(80)).await;
+                        ("application/json", r#"{"ok":true}"#.to_string())
+                    } else {
+                        ("text/html; charset=utf-8", app)
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        let host = ManagedChromeHost::new(ManagedChromeHostConfig::new(&tmp, HubConfig::default()));
+        host.profiles()
+            .create_profile(ProviderId::Gemini, "timg", Some("TurnImg"))
+            .expect("profile");
+        let surface = host
+            .acquire_surface(SurfaceAcquireRequest {
+                provider: ProviderId::Gemini,
+                profile_id: "timg".into(),
+                conversation_key: Some("k-timg".into()),
+                existing_conversation_id: None,
+                mode: BrowserWindowMode::HeadlessNew,
+            })
+            .await
+            .expect("surface");
+
+        let adapter = GeminiAdapter::with_config(GeminiAdapterConfig {
+            idle_timeout_ms: 10_000,
+            hard_timeout_ms: 20_000,
+            interaction_profile: HumanInteractionProfileName::Instant,
+            use_temporary_chat_when_ephemeral: false,
+            custom_base_url: Some(base_url),
+        });
+
+        let png_bytes = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        let out = adapter
+            .run_text_turn(
+                &surface,
+                WebTextTurnInput {
+                    prompt: "Phân tích ảnh này".into(),
+                    model_slug: "auto".into(),
+                    reasoning_effort: None,
+                    conversation_key: Some("k-timg".into()),
+                    existing_conversation_id: None,
+                    documents: vec![hub_core::NormalizedDocumentAttachment {
+                        name: "shot.png".into(),
+                        mime_type: "image/png".into(),
+                        bytes: png_bytes,
+                        kind: Some("input_image".into()),
+                        original_chars: None,
+                    }],
+                    fallback_prompt_without_documents: None,
+                },
+            )
+            .await
+            .expect("text turn with image");
+        assert!(out.raw_response.contains("Da nhan anh thanh cong"));
+
+        let (session, _) = adapter
+            .get_or_connect_session_pub(&surface)
+            .await
+            .expect("session");
+        let attached: bool = session
+            .eval_json("Boolean(window.__imageAttached)", Duration::from_secs(2))
+            .await
+            .expect("attached");
+        let submitted_after_ready: bool = session
+            .eval_json(
+                "Boolean(window.__submittedAfterReady)",
+                Duration::from_secs(2),
+            )
+            .await
+            .expect("ready");
+        assert!(
+            attached,
+            "phải gắn ảnh qua GEMINI_IMAGE_FILE_INPUT sau khi mở menu Upload & tools"
+        );
+        assert!(
+            submitted_after_ready,
+            "phải chờ loading xong và preview hiện mới submit"
+        );
 
         host.shutdown().await;
         srv.abort();

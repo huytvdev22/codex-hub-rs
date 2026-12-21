@@ -83,6 +83,29 @@ pub fn parse_gemini_conversation_id(raw_url: &str) -> Option<String> {
     normalize_gemini_conversation_id(id)
 }
 
+/// Quyết định có cần điều hướng tab tới `target_url` hay không.
+/// - Nếu có `existing_conversation_id`: chỉ điều hướng khi ID trên URL hiện tại không khớp
+///   (chấp nhận `/u/0/app/<id>`, query `?hl=vi`, fragment `#...`, dấu `/` cuối).
+/// - Nếu là cuộc trò chuyện mới (`None`): điều hướng khi đang ngoài `base_origin` hoặc đang ở 1 hội thoại cũ.
+pub fn should_navigate_to_gemini_target(
+    cur_url: &str,
+    base_origin: &str,
+    existing_conversation_id: Option<&str>,
+) -> bool {
+    let trimmed_url = cur_url.trim();
+    let trimmed_origin = base_origin.trim().trim_end_matches('/');
+    let cur_conv_id = parse_gemini_conversation_id(trimmed_url);
+
+    if let Some(expected_id) = existing_conversation_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return cur_conv_id.as_deref() != Some(expected_id);
+    }
+
+    !trimmed_url.starts_with(trimmed_origin) || cur_conv_id.is_some()
+}
+
 /// Kiểm tra URL có phải trang đăng nhập Google hay không.
 pub fn is_gemini_auth_url(raw_url: &str) -> bool {
     let lower = raw_url.trim().to_ascii_lowercase();
@@ -218,5 +241,29 @@ mod tests {
         ));
         assert!(is_gemini_auth_url("https://myaccount.google.com/intro"));
         assert!(!is_gemini_auth_url("https://gemini.google.com/app"));
+    }
+
+    #[test]
+    fn avoids_unnecessary_navigation_for_retained_conversation_urls() {
+        assert!(!should_navigate_to_gemini_target(
+            "https://gemini.google.com/u/0/app/abc123456?hl=vi",
+            "https://gemini.google.com",
+            Some("abc123456"),
+        ));
+        assert!(should_navigate_to_gemini_target(
+            "https://gemini.google.com/app/other12345",
+            "https://gemini.google.com",
+            Some("abc123456"),
+        ));
+        assert!(should_navigate_to_gemini_target(
+            "https://gemini.google.com/app/abc123456",
+            "https://gemini.google.com",
+            None,
+        ));
+        assert!(!should_navigate_to_gemini_target(
+            "https://gemini.google.com/app?hl=vi",
+            "https://gemini.google.com",
+            None,
+        ));
     }
 }

@@ -1,10 +1,10 @@
 //! Quan sát DOM câu trả lời Gemini Web kèm loại bỏ khối suy nghĩ, cứu hộ clipboard & fallback Markdown.
 
 use crate::selectors::{
-    GEMINI_ASSISTANT_MESSAGE, GEMINI_ASSISTANT_RESPONSE, GEMINI_CODE_BLOCK,
-    GEMINI_CODE_COPY_BUTTON, GEMINI_ERROR_BANNER, GEMINI_FOOTER_COPY_BUTTON, GEMINI_REDO_BUTTON,
-    GEMINI_STOP_BUTTON, GEMINI_THINKING_ACTIVITY, GEMINI_THINKING_CONTAINERS,
-    GEMINI_USAGE_LIMIT_BANNER, GEMINI_USAGE_LIMIT_BANNER_SR_TEXT, GEMINI_USAGE_LIMIT_BANNER_TEXT,
+    GEMINI_ASSISTANT_RESPONSE, GEMINI_CODE_BLOCK, GEMINI_CODE_COPY_BUTTON, GEMINI_ERROR_BANNER,
+    GEMINI_FOOTER_COPY_BUTTON, GEMINI_REDO_BUTTON, GEMINI_STOP_BUTTON, GEMINI_THINKING_ACTIVITY,
+    GEMINI_THINKING_CONTAINERS, GEMINI_USAGE_LIMIT_BANNER, GEMINI_USAGE_LIMIT_BANNER_SR_TEXT,
+    GEMINI_USAGE_LIMIT_BANNER_TEXT,
 };
 use crate::url::detect_gemini_signed_out_dom;
 use crate::usage_limit::{detect_gemini_limit_reached_error, extract_reset_at_hint};
@@ -83,13 +83,97 @@ pub fn select_preferred_gemini_response(
     (clean_copied, "clipboard-copy")
 }
 
-/// Dựng script chọn nút Copy an toàn cho phản hồi cuối cùng (tách riêng `codeCopyBtn` và `footerCopyBtn`,
+/// Dựng đoạn JS helper dùng chung để nhận diện ID, panel nội dung, dọn rác UI và tìm phản hồi mới.
+fn js_response_helpers() -> String {
+    let think_box_sel = serde_json::to_string(GEMINI_THINKING_CONTAINERS).unwrap_or_default();
+    format!(
+        r#"const __getResponseId = (resp) => {{
+    if (!resp) return null;
+    return resp.querySelector('.markdown-main-panel')?.id
+      || resp.querySelector('[data-model-response-turn-id]')?.getAttribute('data-model-response-turn-id')
+      || resp.closest('[data-testid="latest-turn-exchange"]')?.id
+      || resp.getAttribute('data-response-id')
+      || null;
+  }};
+  const __getAnswerPanel = (resp) => {{
+    if (!resp) return null;
+    return resp.querySelector('message-content .markdown-main-panel')
+      || resp.querySelector('message-content')
+      || resp.querySelector('[data-model-response-turn-id]')
+      || null;
+  }};
+  const __cleanResponseClone = (panel) => {{
+    const clone = panel.cloneNode(true);
+    clone.querySelectorAll({think_box_sel} + ', [data-testid="chat-response-action-bar"], .code-block-decoration, button, [aria-hidden="true"]').forEach((n) => n.remove());
+    for (const cb of Array.from(clone.querySelectorAll('code-block'))) {{
+      const headerSpan = cb.querySelector('.code-block-decoration span');
+      const lang = (headerSpan?.textContent || '').trim().toLowerCase().replace(/[^a-z0-9_+-]/g, '');
+      const pre = cb.querySelector('pre');
+      if (pre) {{
+        const code = pre.querySelector('code');
+        if (code && lang && !/\blanguage-/.test(code.className)) {{
+          code.classList.add('language-' + lang);
+        }}
+        cb.replaceWith(pre);
+      }}
+    }}
+    for (const cb of Array.from(clone.querySelectorAll('div[data-testid="code-block"]'))) {{
+      const pre = cb.querySelector('pre');
+      if (!pre) continue;
+      const headerChildren = Array.from(cb.children).filter((child) => !child.contains(pre));
+      const rawHeader = headerChildren.map((child) => child.textContent || '').join(' ').trim();
+      const lang = rawHeader.toLowerCase().replace(/[^a-z0-9_+-]/g, '');
+      for (const headerChild of headerChildren) {{
+        headerChild.remove();
+      }}
+      const code = pre.querySelector('code');
+      if (code && lang && !/\blanguage-/.test(code.className)) {{
+        code.classList.add('language-' + lang);
+      }}
+      cb.replaceWith(pre);
+    }}
+    return clone;
+  }};
+  const __readCleanText = (resp) => {{
+    if (!resp) return '';
+    const panel = __getAnswerPanel(resp) || resp;
+    const clone = __cleanResponseClone(panel);
+    return (clone.textContent || '').trim();
+  }};
+  const __findNewResponse = (responses, baselineIds, baselineCount, baselineLatestText) => {{
+    const knownIds = new Set(Array.isArray(baselineIds) ? baselineIds : []);
+    const newResponses = responses.filter((resp, index) => {{
+      const respId = __getResponseId(resp);
+      return respId ? !knownIds.has(respId) : index >= baselineCount;
+    }});
+    if (newResponses.length > 0) {{
+      return {{ resp: newResponses[newResponses.length - 1], matchedByIdOrCount: true }};
+    }}
+    if (responses.length > 0) {{
+      const latestExisting = responses[responses.length - 1];
+      const existingText = __readCleanText(latestExisting);
+      if (existingText && existingText !== baselineLatestText) {{
+        return {{ resp: latestExisting, matchedByIdOrCount: false }};
+      }}
+    }}
+    return {{ resp: null, matchedByIdOrCount: false }};
+  }};"#
+    )
+}
+
+/// Dựng script chọn nút Copy an toàn cho phản hồi mới khớp `baseline` (tách riêng `codeCopyBtn` và `footerCopyBtn`,
 /// lọc `isVisible` thật, chỉ dùng `codeCopyBtn` khi có đúng 1 code block ngoài cùng và không có SVG preview).
-pub(crate) fn build_copy_click_js() -> String {
+pub(crate) fn build_copy_click_js_for_baseline(baseline: &GeminiResponseBaseline) -> String {
     let resp_sel = serde_json::to_string(GEMINI_ASSISTANT_RESPONSE).unwrap_or_default();
     let code_block_sel = serde_json::to_string(GEMINI_CODE_BLOCK).unwrap_or_default();
     let code_copy_sel = serde_json::to_string(GEMINI_CODE_COPY_BUTTON).unwrap_or_default();
     let footer_copy_sel = serde_json::to_string(GEMINI_FOOTER_COPY_BUTTON).unwrap_or_default();
+    let baseline_ids =
+        serde_json::to_string(&baseline.response_ids).unwrap_or_else(|_| "[]".into());
+    let baseline_count = baseline.response_count;
+    let baseline_text =
+        serde_json::to_string(&baseline.latest_text).unwrap_or_else(|_| "\"\"".into());
+    let helpers = js_response_helpers();
 
     format!(
         r#"(() => {{
@@ -100,15 +184,14 @@ pub(crate) fn build_copy_click_js() -> String {
     const st = getComputedStyle(el);
     return st.display !== 'none' && st.visibility !== 'hidden' && st.opacity !== '0';
   }};
+  {helpers}
 
   const responses = Array.from(document.querySelectorAll({resp_sel}));
-  const latestResp = responses.length > 0 ? responses[responses.length - 1] : null;
+  const found = __findNewResponse(responses, {baseline_ids}, {baseline_count}, {baseline_text});
+  const latestResp = found.resp;
   if (!latestResp) return {{ clicked: false, usedCodeCopy: false, singleCodeBlock: false }};
 
-  const panel = latestResp.querySelector('message-content .markdown-main-panel')
-    || latestResp.querySelector('message-content')
-    || latestResp.querySelector('[data-model-response-turn-id]')
-    || latestResp;
+  const panel = __getAnswerPanel(latestResp) || latestResp;
 
   const outerCodeBlocks = Array.from(panel.querySelectorAll({code_block_sel}))
     .filter((el) => !el.parentElement || !el.parentElement.closest('code-block, div[data-testid="code-block"]'));
@@ -147,6 +230,8 @@ pub(crate) fn build_copy_click_js() -> String {
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GeminiResponseBaseline {
+    #[serde(default)]
+    pub response_ids: Vec<String>,
     pub response_count: usize,
     pub latest_text: String,
 }
@@ -162,6 +247,10 @@ pub struct GeminiObservedOutput {
 #[serde(rename_all = "camelCase")]
 struct DomStatusSnapshot {
     response_count: usize,
+    has_new_response: bool,
+    matched_by_id_or_count: bool,
+    #[allow(dead_code)]
+    response_id: Option<String>,
     is_generating: bool,
     is_busy: bool,
     is_thinking: bool,
@@ -169,19 +258,78 @@ struct DomStatusSnapshot {
     has_copy_control: bool,
     raw_html: String,
     raw_text: String,
+    single_code_block_text: Option<String>,
     limit_banner_text: Option<String>,
     error_banner_text: Option<String>,
 }
 
-/// Chụp baseline trước khi nhấn Send.
+/// Chụp baseline ngay trước khi nhấn Send.
 pub async fn capture_response_baseline(
     session: &CdpPageSession,
 ) -> Result<GeminiResponseBaseline, HubError> {
-    let snap = read_dom_status(session).await?;
-    Ok(GeminiResponseBaseline {
-        response_count: snap.response_count,
-        latest_text: snap.raw_text,
-    })
+    let resp_sel = serde_json::to_string(GEMINI_ASSISTANT_RESPONSE).unwrap_or_default();
+    let helpers = js_response_helpers();
+    let js = format!(
+        r#"(() => {{
+  {helpers}
+  const responses = Array.from(document.querySelectorAll({resp_sel}));
+  const responseIds = responses.map(__getResponseId).filter((v) => Boolean(v));
+  const latest = responses.length > 0 ? responses[responses.length - 1] : null;
+  const latestText = latest ? __readCleanText(latest) : '';
+  return {{
+    responseIds,
+    responseCount: responses.length,
+    latestText,
+  }};
+}})()"#
+    );
+    session.eval_read_state(&js).await
+}
+
+/// Hàm thuần quyết định phản hồi mới có hợp lệ để cập nhật/chốt hay không.
+fn is_valid_new_response(
+    has_new_response: bool,
+    matched_by_id_or_count: bool,
+    raw_text: &str,
+    baseline_latest_text: &str,
+    seen_generating: bool,
+    net_seen: bool,
+) -> bool {
+    if !has_new_response {
+        return false;
+    }
+    let has_activity_signal = seen_generating || net_seen;
+    if !matched_by_id_or_count && !has_activity_signal {
+        return false;
+    }
+    if !baseline_latest_text.is_empty() && raw_text == baseline_latest_text && !has_activity_signal
+    {
+        return false;
+    }
+    true
+}
+
+/// Hàm thuần quyết định phản hồi mới đã ổn định và hoàn tất hay chưa.
+fn is_response_completed(
+    has_valid_new: bool,
+    effective_generating: bool,
+    has_copy_control: bool,
+    candidate_text: &str,
+    stable_cycles: u8,
+    seen_generating_or_net: bool,
+) -> bool {
+    if !has_valid_new || effective_generating || candidate_text.trim().is_empty() {
+        return false;
+    }
+    let has_unclosed_envelope =
+        candidate_text.contains("<webResponse>") && !candidate_text.contains("</webResponse>");
+    if has_unclosed_envelope {
+        return false;
+    }
+    let completed_with_copy = has_copy_control && stable_cycles >= 1;
+    let required_stability = if seen_generating_or_net { 3 } else { 6 };
+    let completed_by_stability = stable_cycles >= required_stability;
+    completed_with_copy || completed_by_stability
 }
 
 /// Theo dõi DOM cho tới khi Gemini hoàn tất câu trả lời (hoặc phát hiện limit / auth / timeout).
@@ -200,6 +348,10 @@ pub async fn observe_gemini_response(
     let mut stable_cycles = 0u8;
     let mut seen_generating = false;
 
+    // Nhịp mở đầu tương ứng `shouldDelayFirstObservation()` ở bản cũ: cho Gemini thời gian
+    // khởi phát `StreamGenerate` / mount trạng thái generating trước vòng poll đầu tiên.
+    tokio::time::sleep(Duration::from_millis(180)).await;
+
     loop {
         let hard_elapsed = hard_start.elapsed();
         if hard_elapsed >= hard_timeout {
@@ -209,7 +361,7 @@ pub async fn observe_gemini_response(
             });
         }
 
-        let snap = read_dom_status(session).await?;
+        let snap = read_dom_status(session, baseline).await?;
 
         // 1. Kiểm tra sớm banner hết hạn mức.
         if let Some(limit_text) = snap
@@ -239,11 +391,12 @@ pub async fn observe_gemini_response(
             });
         }
 
-        let net_in_flight = network_tracker.has_in_flight();
-        let has_new_response = snap.response_count > baseline.response_count
-            || (!snap.raw_text.is_empty() && snap.raw_text != baseline.latest_text);
+        let net_snap = network_tracker.snapshot();
+        let net_in_flight = net_snap.in_flight_count > 0;
+        let net_seen = net_snap.total_seen > 0;
+        let effective_generating = snap.is_generating || snap.is_busy || net_in_flight;
 
-        if snap.is_generating || snap.is_busy || net_in_flight {
+        if effective_generating {
             seen_generating = true;
             last_activity = Instant::now();
         }
@@ -252,26 +405,58 @@ pub async fn observe_gemini_response(
             last_activity = Instant::now();
         }
 
-        if has_new_response && snap.raw_text != last_text {
-            last_text = snap.raw_text.clone();
+        let has_valid_new = is_valid_new_response(
+            snap.has_new_response,
+            snap.matched_by_id_or_count,
+            &snap.raw_text,
+            &baseline.latest_text,
+            seen_generating,
+            net_seen,
+        );
+
+        let candidate_text = if has_valid_new {
+            if let Some(code_only) = snap
+                .single_code_block_text
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+            {
+                normalize_copied_gemini_snippet(code_only)
+            } else if !snap.raw_html.trim().is_empty() {
+                let md = html_to_clean_markdown(&snap.raw_html);
+                normalize_copied_gemini_snippet(if md.trim().is_empty() {
+                    &snap.raw_text
+                } else {
+                    &md
+                })
+            } else {
+                normalize_copied_gemini_snippet(&snap.raw_text)
+            }
+        } else {
+            String::new()
+        };
+
+        if !candidate_text.is_empty() && candidate_text != last_text {
+            last_text = candidate_text.clone();
             last_activity = Instant::now();
             stable_cycles = 0;
-        } else if has_new_response && !snap.is_generating && !snap.is_busy && !net_in_flight {
+        } else if effective_generating || candidate_text.is_empty() {
+            stable_cycles = 0;
+        } else if has_valid_new {
             stable_cycles = stable_cycles.saturating_add(1);
         }
 
-        let done_by_stability = has_new_response
-            && !snap.is_generating
-            && !snap.is_busy
-            && !net_in_flight
-            && !last_text.trim().is_empty()
-            && (snap.has_copy_control
-                || stable_cycles >= 2
-                || (seen_generating && stable_cycles >= 1));
+        let done_by_stability = is_response_completed(
+            has_valid_new,
+            effective_generating,
+            snap.has_copy_control,
+            &candidate_text,
+            stable_cycles,
+            seen_generating || net_seen,
+        );
 
         if done_by_stability {
             // Ưu tiên 1: kiểm tra xem nội dung cuối có phải thông báo limit ngắn không.
-            if let Some(limit_msg) = detect_gemini_limit_reached_error(&last_text) {
+            if let Some(limit_msg) = detect_gemini_limit_reached_error(&candidate_text) {
                 return Err(HubError::QuotaExhausted {
                     provider: ProviderId::Gemini,
                     profile_id: profile_id.to_string(),
@@ -280,18 +465,14 @@ pub async fn observe_gemini_response(
                 });
             }
 
-            // Ưu tiên 2 & 3: lấy đồng thời `dom-markdown` và `clipboard-copy` rồi chọn bản đầy đủ hơn.
-            let dom_md = if !snap.raw_html.trim().is_empty() {
-                html_to_clean_markdown(&snap.raw_html)
-            } else {
-                String::new()
-            };
+            // Ưu tiên 2 & 3: chỉ copy từ phản hồi mới khớp baseline, chọn bản đầy đủ hơn.
             let copied = if snap.has_copy_control {
-                try_copy_latest_response(session).await
+                try_copy_new_response(session, baseline).await
             } else {
                 None
             };
-            let (selected, source) = select_preferred_gemini_response(copied.as_deref(), &dom_md);
+            let (selected, source) =
+                select_preferred_gemini_response(copied.as_deref(), &candidate_text);
 
             let has_envelope =
                 selected.contains("<webResponse>") && selected.contains("</webResponse>");
@@ -299,7 +480,7 @@ pub async fn observe_gemini_response(
                 tracing::warn!(
                     raw_html_len = snap.raw_html.len(),
                     copied_len = copied.as_ref().map(|s| s.len()).unwrap_or(0),
-                    dom_md_len = dom_md.len(),
+                    dom_md_len = candidate_text.len(),
                     selected_source = source,
                     "Gemini response dài nhưng thiếu <webResponse>...</webResponse> ở cả clipboard lẫn dom-markdown"
                 );
@@ -313,7 +494,7 @@ pub async fn observe_gemini_response(
             }
 
             return Ok(GeminiObservedOutput {
-                raw_response: last_text,
+                raw_response: snap.raw_text,
                 extraction_source: "dom-text".to_string(),
             });
         }
@@ -323,9 +504,12 @@ pub async fn observe_gemini_response(
             return Err(HubError::BrowserIdleTimeout {
                 elapsed_ms: idle_elapsed.as_millis() as u64,
                 message: format!(
-                    "Quá thời gian chờ phản hồi mới từ Gemini Web (response_count={}, baseline={}, is_generating={}, is_busy={}, net_in_flight={}, last_text_len={})",
+                    "Quá thời gian chờ phản hồi mới từ Gemini Web (response_count={}, baseline={}, has_new={}, matched_by_id={}, net_seen={}, is_generating={}, is_busy={}, net_in_flight={}, last_text_len={})",
                     snap.response_count,
                     baseline.response_count,
+                    snap.has_new_response,
+                    snap.matched_by_id_or_count,
+                    net_seen,
                     snap.is_generating,
                     snap.is_busy,
                     net_in_flight,
@@ -338,9 +522,12 @@ pub async fn observe_gemini_response(
     }
 }
 
-pub(crate) async fn try_copy_latest_response(session: &CdpPageSession) -> Option<String> {
+pub(crate) async fn try_copy_new_response(
+    session: &CdpPageSession,
+    baseline: &GeminiResponseBaseline,
+) -> Option<String> {
     let _ = clear_salvaged_clipboard(session, Duration::from_millis(500)).await;
-    let click_js = build_copy_click_js();
+    let click_js = build_copy_click_js_for_baseline(baseline);
     let click_res: serde_json::Value = session.eval_read_state(&click_js).await.ok()?;
     let clicked = click_res
         .get("clicked")
@@ -374,11 +561,17 @@ pub(crate) async fn try_copy_latest_response(session: &CdpPageSession) -> Option
     None
 }
 
-async fn read_dom_status(session: &CdpPageSession) -> Result<DomStatusSnapshot, HubError> {
+#[cfg(test)]
+pub(crate) async fn try_copy_latest_response(session: &CdpPageSession) -> Option<String> {
+    try_copy_new_response(session, &GeminiResponseBaseline::default()).await
+}
+
+async fn read_dom_status(
+    session: &CdpPageSession,
+    baseline: &GeminiResponseBaseline,
+) -> Result<DomStatusSnapshot, HubError> {
     let resp_sel = serde_json::to_string(GEMINI_ASSISTANT_RESPONSE).unwrap_or_default();
-    let msg_sel = serde_json::to_string(GEMINI_ASSISTANT_MESSAGE).unwrap_or_default();
     let stop_sel = serde_json::to_string(GEMINI_STOP_BUTTON).unwrap_or_default();
-    let think_box_sel = serde_json::to_string(GEMINI_THINKING_CONTAINERS).unwrap_or_default();
     let think_act_sel = serde_json::to_string(GEMINI_THINKING_ACTIVITY).unwrap_or_default();
     let copy_sel = serde_json::to_string(GEMINI_FOOTER_COPY_BUTTON).unwrap_or_default();
     let code_copy_sel = serde_json::to_string(GEMINI_CODE_COPY_BUTTON).unwrap_or_default();
@@ -387,6 +580,12 @@ async fn read_dom_status(session: &CdpPageSession) -> Result<DomStatusSnapshot, 
     let lim_sel = serde_json::to_string(GEMINI_USAGE_LIMIT_BANNER).unwrap_or_default();
     let lim_sr_sel = serde_json::to_string(GEMINI_USAGE_LIMIT_BANNER_SR_TEXT).unwrap_or_default();
     let lim_txt_sel = serde_json::to_string(GEMINI_USAGE_LIMIT_BANNER_TEXT).unwrap_or_default();
+    let baseline_ids =
+        serde_json::to_string(&baseline.response_ids).unwrap_or_else(|_| "[]".into());
+    let baseline_count = baseline.response_count;
+    let baseline_text =
+        serde_json::to_string(&baseline.latest_text).unwrap_or_else(|_| "\"\"".into());
+    let helpers = js_response_helpers();
 
     let js = format!(
         r#"(() => {{
@@ -397,34 +596,12 @@ async fn read_dom_status(session: &CdpPageSession) -> Result<DomStatusSnapshot, 
     const st = getComputedStyle(el);
     return st.display !== 'none' && st.visibility !== 'hidden';
   }};
+  {helpers}
 
   const responses = Array.from(document.querySelectorAll({resp_sel}));
-  const latestResp = responses.length > 0 ? responses[responses.length - 1] : null;
-  const msgScope = latestResp || document;
-  const msgs = Array.from(msgScope.querySelectorAll({msg_sel}));
-  const latestMsg = msgs.length > 0 ? msgs[msgs.length - 1] : null;
-
-  let rawHtml = '';
-  let rawText = '';
-  if (latestMsg) {{
-    const clone = latestMsg.cloneNode(true);
-    clone.querySelectorAll({think_box_sel} + ', .code-block-decoration').forEach((n) => n.remove());
-    rawHtml = clone.innerHTML || '';
-    rawText = (clone.innerText || clone.textContent || '').trim();
-  }}
-
-  const isGenerating = Array.from(document.querySelectorAll({stop_sel})).some(isVisible);
-  const isBusy = Boolean(latestMsg && latestMsg.getAttribute('aria-busy') === 'true');
-
-  const thoughtScope = latestResp || document;
-  const thoughtNodes = Array.from(thoughtScope.querySelectorAll({think_act_sel}));
-  const isThinking = thoughtNodes.some(isVisible) && !rawText;
-  const thoughtSignature = thoughtNodes.map((n) => (n.textContent || '').slice(0, 120)).join('|');
-
-  const footerScope = latestResp || document;
-  const hasCopyControl = Array.from(footerScope.querySelectorAll({copy_sel})).some(isVisible)
-    || Array.from(footerScope.querySelectorAll({code_copy_sel})).some(isVisible)
-    || Array.from(footerScope.querySelectorAll({redo_sel})).some(isVisible);
+  const found = __findNewResponse(responses, {baseline_ids}, {baseline_count}, {baseline_text});
+  const latestResp = found.resp;
+  const stopVisible = Array.from(document.querySelectorAll({stop_sel})).some(isVisible);
 
   let limitBannerText = null;
   for (const b of document.querySelectorAll({lim_sel})) {{
@@ -440,6 +617,7 @@ async fn read_dom_status(session: &CdpPageSession) -> Result<DomStatusSnapshot, 
 
   let errorBannerText = null;
   for (const b of document.querySelectorAll({err_sel})) {{
+    if (b.closest({resp_sel})) continue;
     if (!isVisible(b)) continue;
     const txt = (b.innerText || b.textContent || '').trim();
     if (txt) {{
@@ -448,8 +626,70 @@ async fn read_dom_status(session: &CdpPageSession) -> Result<DomStatusSnapshot, 
     }}
   }}
 
+  if (!latestResp) {{
+    const thoughtNodes = Array.from(document.querySelectorAll({think_act_sel}));
+    const isThinking = stopVisible && thoughtNodes.some(isVisible);
+    const thoughtSignature = stopVisible
+      ? thoughtNodes.map((n) => (n.textContent || '').slice(0, 120)).join('|')
+      : '';
+    return {{
+      responseCount: responses.length,
+      hasNewResponse: false,
+      matchedByIdOrCount: false,
+      responseId: null,
+      isGenerating: stopVisible,
+      isBusy: false,
+      isThinking,
+      thoughtSignature,
+      hasCopyControl: false,
+      rawHtml: '',
+      rawText: '',
+      singleCodeBlockText: null,
+      limitBannerText,
+      errorBannerText,
+    }};
+  }}
+
+  const answerPanel = __getAnswerPanel(latestResp);
+  const panel = answerPanel || latestResp;
+  const responseId = __getResponseId(latestResp);
+  const turnStatus = latestResp.getAttribute('data-turn-status');
+  const isBusy = panel.getAttribute('aria-busy') === 'true'
+    || (turnStatus !== null && turnStatus !== 'settled');
+  const isGenerating = stopVisible || isBusy;
+
+  const clone = __cleanResponseClone(panel);
+  let singleCodeBlockText = null;
+  const preBlocks = Array.from(clone.querySelectorAll('pre'));
+  if (preBlocks.length === 1) {{
+    const singlePre = preBlocks[0];
+    const codeEl = singlePre.querySelector('code') || singlePre;
+    const extractedCode = (codeEl.textContent || '').trim();
+    const outsideClone = clone.cloneNode(true);
+    for (const blk of outsideClone.querySelectorAll('pre')) {{
+      blk.remove();
+    }}
+    const outsideText = (outsideClone.textContent || '').trim();
+    if (!outsideText && extractedCode) {{
+      singleCodeBlockText = extractedCode;
+    }}
+  }}
+  const rawHtml = (clone.innerHTML || '').trim();
+  const rawText = (clone.innerText || clone.textContent || '').trim();
+
+  const thoughtNodes = Array.from(latestResp.querySelectorAll({think_act_sel}));
+  const isThinking = isGenerating && thoughtNodes.some(isVisible) && !rawText;
+  const thoughtSignature = thoughtNodes.map((n) => (n.textContent || '').slice(0, 120)).join('|');
+
+  const hasCopyControl = Array.from(latestResp.querySelectorAll({copy_sel})).some(isVisible)
+    || Array.from(latestResp.querySelectorAll({code_copy_sel})).some(isVisible)
+    || Array.from(latestResp.querySelectorAll({redo_sel})).some(isVisible);
+
   return {{
     responseCount: responses.length,
+    hasNewResponse: true,
+    matchedByIdOrCount: found.matchedByIdOrCount,
+    responseId,
     isGenerating,
     isBusy,
     isThinking,
@@ -457,6 +697,7 @@ async fn read_dom_status(session: &CdpPageSession) -> Result<DomStatusSnapshot, 
     hasCopyControl,
     rawHtml,
     rawText,
+    singleCodeBlockText,
     limitBannerText,
     errorBannerText,
   }};
@@ -505,5 +746,81 @@ mod tests {
         let (chosen_empty, source_empty) = select_preferred_gemini_response(Some(""), dom_full);
         assert_eq!(source_empty, "dom-markdown");
         assert!(chosen_empty.contains("<webResponse>"));
+    }
+
+    #[test]
+    fn rejects_stale_in_place_text_without_generation_signal() {
+        assert!(!is_valid_new_response(
+            true,
+            false,
+            "old text slightly changed",
+            "old text",
+            false,
+            false
+        ));
+        assert!(is_valid_new_response(
+            true,
+            false,
+            "new streamed text",
+            "old text",
+            true,
+            false
+        ));
+        assert!(is_valid_new_response(
+            true,
+            false,
+            "new streamed text",
+            "old text",
+            false,
+            true
+        ));
+        assert!(!is_valid_new_response(
+            true,
+            true,
+            "same text as old",
+            "same text as old",
+            false,
+            false
+        ));
+        assert!(is_valid_new_response(
+            true,
+            true,
+            "fresh reply",
+            "old reply",
+            false,
+            false
+        ));
+    }
+
+    #[test]
+    fn requires_stability_and_closed_envelope_before_completion() {
+        assert!(!is_response_completed(
+            true,
+            false,
+            true,
+            "<webResponse>hi</webResponse>",
+            0,
+            false
+        ));
+        assert!(is_response_completed(
+            true,
+            false,
+            true,
+            "<webResponse>hi</webResponse>",
+            1,
+            false
+        ));
+        assert!(!is_response_completed(
+            true,
+            false,
+            true,
+            "<webResponse>streaming...",
+            5,
+            true
+        ));
+        assert!(!is_response_completed(true, false, false, "hi", 2, true));
+        assert!(is_response_completed(true, false, false, "hi", 3, true));
+        assert!(!is_response_completed(true, false, false, "hi", 5, false));
+        assert!(is_response_completed(true, false, false, "hi", 6, false));
     }
 }
