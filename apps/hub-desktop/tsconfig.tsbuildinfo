@@ -1,1 +1,1 @@
-{"root":["./src/app.tsx","./src/main.tsx","./src/lib/api.ts","./src/pages/modelspage.tsx","./src/pages/monitoringpage.tsx","./src/pages/settingspage.tsx","./src/pages/setuppage.tsx"],"version":"5.9.3"}
+{"root":["./src/app.tsx","./src/main.tsx","./src/components/onboardingmodal.tsx","./src/lib/api.ts","./src/lib/i18n.ts","./src/pages/assistantpage.tsx","./src/pages/dashboardpage.tsx","./src/pages/ecosystempage.tsx","./src/pages/modelspage.tsx","./src/pages/monitoringpage.tsx","./src/pages/settingspage.tsx","./src/pages/setuppage.tsx"],"version":"5.9.3"}

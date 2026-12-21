@@ -44,11 +44,12 @@ pub use codex_routes::{
 pub use dashboard_routes::{ROUTE_ADMIN_DASHBOARD_EVENTS, ROUTE_ADMIN_DASHBOARD_SNAPSHOT};
 pub use ecosystem_routes::{
     ROUTE_ADMIN_ASSISTANT_AUDIT, ROUTE_ADMIN_ASSISTANT_THREADS, ROUTE_ADMIN_CODEX_AUTO_COMPACT,
-    ROUTE_ADMIN_DOCTOR, ROUTE_ADMIN_MCP, ROUTE_ADMIN_MCP_DELETE, ROUTE_ADMIN_MCP_IMPORT,
+    ROUTE_ADMIN_DOCTOR, ROUTE_ADMIN_MCP, ROUTE_ADMIN_MCP_DELETE, ROUTE_ADMIN_MCP_EXTERNAL,
+    ROUTE_ADMIN_MCP_IMPORT, ROUTE_ADMIN_MCP_IMPORT_SOURCE, ROUTE_ADMIN_MCP_OPEN_CONFIG,
     ROUTE_ADMIN_MCP_POLICY, ROUTE_ADMIN_MCP_TEST, ROUTE_ADMIN_MCP_TOGGLE,
     ROUTE_ADMIN_PERSONALIZATION, ROUTE_ADMIN_SKILLS, ROUTE_ADMIN_SKILLS_DIRS,
-    ROUTE_ADMIN_SKILLS_SYNC, ROUTE_ADMIN_SKILLS_TOGGLE, ROUTE_ADMIN_TG_PAIR_CANCEL,
-    ROUTE_ADMIN_TG_PAIR_START, ROUTE_ADMIN_TG_PAIR_STATUS,
+    ROUTE_ADMIN_SKILLS_OPEN_DIR, ROUTE_ADMIN_SKILLS_SYNC, ROUTE_ADMIN_SKILLS_TOGGLE,
+    ROUTE_ADMIN_TG_PAIR_CANCEL, ROUTE_ADMIN_TG_PAIR_START, ROUTE_ADMIN_TG_PAIR_STATUS,
 };
 pub use media::{ROUTE_V1BETA_TTS, ROUTE_V1BETA_TTS_GENERATE, ROUTE_V1BETA_TTS_STREAM};
 pub use monitoring_routes::{
@@ -417,6 +418,18 @@ pub fn build_router(state: ApiAppState) -> Router {
             post(ecosystem_routes::admin_import_mcp),
         )
         .route(
+            ROUTE_ADMIN_MCP_EXTERNAL,
+            get(ecosystem_routes::admin_list_external_mcp),
+        )
+        .route(
+            ROUTE_ADMIN_MCP_IMPORT_SOURCE,
+            post(ecosystem_routes::admin_import_external_mcp_source),
+        )
+        .route(
+            ROUTE_ADMIN_MCP_OPEN_CONFIG,
+            post(ecosystem_routes::admin_open_mcp_config),
+        )
+        .route(
             ROUTE_ADMIN_MCP_DELETE,
             delete(ecosystem_routes::admin_delete_mcp),
         )
@@ -446,6 +459,10 @@ pub fn build_router(state: ApiAppState) -> Router {
         .route(
             ROUTE_ADMIN_SKILLS_SYNC,
             post(ecosystem_routes::admin_sync_bundled_skills),
+        )
+        .route(
+            ROUTE_ADMIN_SKILLS_OPEN_DIR,
+            post(ecosystem_routes::admin_open_skill_dir),
         )
         .route(
             ROUTE_ADMIN_ASSISTANT_THREADS,

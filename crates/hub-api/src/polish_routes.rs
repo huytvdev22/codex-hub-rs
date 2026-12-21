@@ -129,7 +129,7 @@ fn updater_settings_from_cfg(cfg: &HubConfig) -> UpdaterSettings {
     }
 }
 
-fn open_path_with_os(path: &std::path::Path) -> Result<(), HubError> {
+pub(crate) fn open_path_with_os(path: &std::path::Path) -> Result<(), HubError> {
     #[cfg(target_os = "macos")]
     let mut cmd = {
         let mut c = Command::new("open");

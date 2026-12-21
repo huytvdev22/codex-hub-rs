@@ -428,6 +428,15 @@ export const hubApi = {
       method: "POST",
       body: JSON.stringify({ rawJson }),
     }),
+  listExternalMcpSources: () =>
+    request<{ data: ExternalMcpSource[] }>("/admin/mcp/external-sources"),
+  importMcpFromSource: (sourceId: string, serverNames?: string[]) =>
+    request<{ data: McpServer[] }>("/admin/mcp/import-source", {
+      method: "POST",
+      body: JSON.stringify({ sourceId, serverNames: serverNames ?? null }),
+    }),
+  openMcpConfig: () =>
+    request<{ ok: boolean; message: string }>("/admin/mcp/open-config", { method: "POST" }),
   getPersonalization: () => request<PersonalizationConfig>("/admin/personalization"),
   savePersonalization: (cfg: PersonalizationConfig) =>
     request<PersonalizationConfig>("/admin/personalization", {
@@ -448,6 +457,11 @@ export const hubApi = {
   syncBundledSkills: () =>
     request<{ ok: boolean; message: string; count?: number }>("/admin/skills/sync-bundled", {
       method: "POST",
+    }),
+  openSkillDir: (path: string) =>
+    request<{ ok: boolean; message: string }>("/admin/skills/open-dir", {
+      method: "POST",
+      body: JSON.stringify({ path }),
     }),
   listAssistantThreads: () => request<{ data: AssistantThread[] }>("/admin/assistant/threads"),
   listAssistantAudit: () => request<{ data: AssistantAuditEntry[] }>("/admin/assistant/audit"),
@@ -531,18 +545,34 @@ export interface AssistantConfig {
   securityFullAccess?: boolean;
 }
 
+export interface McpToolSummary {
+  name: string;
+  description: string;
+}
+
+export interface McpCachedInspect {
+  ok: boolean;
+  serverInfo: string | null;
+  tools: McpToolSummary[];
+  error: string | null;
+  latencyMs: number;
+  checkedAtMs: number;
+}
+
 export interface McpServer {
   name: string;
   enabled: boolean;
   transport: "stdio" | "http";
   command: string | null;
   args: string[];
+  cwd?: string | null;
   url: string | null;
   env: Record<string, string>;
   headers: Record<string, string>;
   policy: "ask" | "allow" | "deny";
   timeoutSec: number | null;
   managedByHub: boolean;
+  lastInspect?: McpCachedInspect | null;
 }
 
 export interface McpInspectResult {
@@ -551,8 +581,21 @@ export interface McpInspectResult {
   transport: string;
   serverInfo: string | null;
   tools: string[];
+  toolDetails?: McpToolSummary[];
   error: string | null;
   latencyMs: number;
+}
+
+export interface ExternalMcpSource {
+  sourceId: string;
+  label: string;
+  path: string;
+  servers: Array<{
+    name: string;
+    transport: "stdio" | "http";
+    summary: string;
+    alreadyInstalled: boolean;
+  }>;
 }
 
 export interface PersonalizationConfig {
@@ -576,6 +619,13 @@ export interface SkillsSnapshot {
   }>;
   extraDirs: string[];
   bundledDir: string;
+  suggestedDirs?: Array<{
+    path: string;
+    expandedPath: string;
+    skillCount: number;
+    alreadyAdded: boolean;
+  }>;
+  promptPreview?: string;
 }
 
 export interface AssistantThread {

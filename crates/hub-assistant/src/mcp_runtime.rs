@@ -282,6 +282,7 @@ mod tests {
             transport: McpTransport::Http,
             command: None,
             args: Vec::new(),
+            cwd: None,
             url: Some(url),
             env: BTreeMap::new(),
             headers: BTreeMap::new(),

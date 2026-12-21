@@ -20,6 +20,37 @@ use tokio::process::Command;
 const MCP_META_FILE: &str = "mcp-meta.json";
 const MAX_MCP_TOOL_RESULT_CHARS: usize = 24_000;
 const MCP_HTTP_ACCEPT: &str = "application/json, text/event-stream";
+pub const MCP_SECRET_MASK: &str = "••••••";
+
+/// Kiểm tra key môi trường/header có nhạy cảm (cần mask khi trả ra UI).
+pub fn is_sensitive_mcp_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    [
+        "key",
+        "token",
+        "secret",
+        "password",
+        "passwd",
+        "auth",
+        "cookie",
+        "credential",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+}
+
+/// Mask các giá trị nhạy cảm trong map `env` / `headers` bằng `MCP_SECRET_MASK`.
+pub fn mask_sensitive_map(map: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    map.iter()
+        .map(|(k, v)| {
+            if is_sensitive_mcp_key(k) && !v.is_empty() {
+                (k.clone(), MCP_SECRET_MASK.to_string())
+            } else {
+                (k.clone(), v.clone())
+            }
+        })
+        .collect()
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -49,6 +80,8 @@ pub struct McpServerConfig {
     pub command: Option<String>,
     #[serde(default)]
     pub args: Vec<String>,
+    #[serde(default)]
+    pub cwd: Option<String>,
     pub url: Option<String>,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
@@ -67,14 +100,53 @@ fn default_true() -> bool {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct McpToolSummary {
+    pub name: String,
+    pub description: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpCachedInspect {
+    pub ok: bool,
+    pub server_info: Option<String>,
+    #[serde(default)]
+    pub tools: Vec<McpToolSummary>,
+    pub error: Option<String>,
+    pub latency_ms: u64,
+    pub checked_at_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct McpInspectResult {
     pub ok: bool,
     pub server_name: String,
     pub transport: McpTransport,
     pub server_info: Option<String>,
     pub tools: Vec<String>,
+    #[serde(default)]
+    pub tool_details: Vec<McpToolSummary>,
     pub error: Option<String>,
     pub latency_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExternalMcpServerPreview {
+    pub name: String,
+    pub transport: McpTransport,
+    pub summary: String,
+    pub already_installed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExternalMcpSource {
+    pub source_id: String,
+    pub label: String,
+    pub path: String,
+    pub servers: Vec<ExternalMcpServerPreview>,
 }
 
 /// Mô tả đầy đủ 1 tool khám phá từ MCP server qua `tools/list`.
@@ -94,6 +166,37 @@ struct McpMetaStore {
     policies: BTreeMap<String, McpToolPolicy>,
     #[serde(default)]
     disabled_configs: BTreeMap<String, McpServerConfig>,
+    #[serde(default)]
+    last_inspects: BTreeMap<String, McpCachedInspect>,
+}
+
+fn unix_now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Đọc cache kết quả inspect MCP đã lưu tại `mcp-meta.json`.
+pub fn load_mcp_inspect_cache(hub_home: &Path) -> BTreeMap<String, McpCachedInspect> {
+    load_meta(hub_home).last_inspects
+}
+
+/// Lưu kết quả inspect MCP vào `mcp-meta.json` để reload trang không bị mất danh sách tools.
+pub fn save_mcp_inspect_cache(hub_home: &Path, result: &McpInspectResult) -> Result<(), HubError> {
+    let mut meta = load_meta(hub_home);
+    meta.last_inspects.insert(
+        result.server_name.clone(),
+        McpCachedInspect {
+            ok: result.ok,
+            server_info: result.server_info.clone(),
+            tools: result.tool_details.clone(),
+            error: result.error.clone(),
+            latency_ms: result.latency_ms,
+            checked_at_ms: unix_now_ms(),
+        },
+    );
+    save_meta(hub_home, &meta)
 }
 
 fn meta_path(hub_home: &Path) -> PathBuf {
@@ -191,6 +294,31 @@ pub fn upsert_mcp_server(
 ) -> Result<McpServerConfig, HubError> {
     cfg.name = validate_mcp_name(&cfg.name)?;
     let mut meta = load_meta(hub_home);
+
+    // Giữ nguyên giá trị secret cũ nếu UI gửi lại placeholder `MCP_SECRET_MASK`.
+    if let Ok(existing_list) = list_mcp_servers(hub_home, codex_home_override) {
+        if let Some(prev) = existing_list.into_iter().find(|s| s.name == cfg.name) {
+            for (k, v) in cfg.env.iter_mut() {
+                if v == MCP_SECRET_MASK {
+                    if let Some(orig) = prev.env.get(k) {
+                        *v = orig.clone();
+                    }
+                }
+            }
+            for (k, v) in cfg.headers.iter_mut() {
+                if v == MCP_SECRET_MASK {
+                    if let Some(orig) = prev.headers.get(k) {
+                        *v = orig.clone();
+                    }
+                }
+            }
+        }
+    }
+
+    cfg.cwd = cfg
+        .cwd
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     meta.policies.insert(cfg.name.clone(), cfg.policy);
 
     let config_path = resolve_codex_config_path(codex_home_override);
@@ -344,9 +472,279 @@ pub fn import_external_mcp_json(
                 transport,
                 command,
                 args,
+                cwd: val
+                    .get("cwd")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned),
                 url,
                 env,
                 headers,
+                policy: McpToolPolicy::Ask,
+                timeout_sec: val.get("timeout").and_then(Value::as_u64),
+                managed_by_hub: true,
+            },
+        )?;
+        imported.push(saved);
+    }
+    Ok(imported)
+}
+
+fn external_source_defs(home_dir: &Path) -> Vec<(&'static str, &'static str, Vec<PathBuf>)> {
+    let app_data = std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home_dir.join("AppData").join("Roaming"));
+    let claude_desktop = if cfg!(target_os = "macos") {
+        vec![home_dir
+            .join("Library")
+            .join("Application Support")
+            .join("Claude")
+            .join("claude_desktop_config.json")]
+    } else if cfg!(target_os = "windows") {
+        vec![app_data.join("Claude").join("claude_desktop_config.json")]
+    } else {
+        vec![home_dir
+            .join(".config")
+            .join("Claude")
+            .join("claude_desktop_config.json")]
+    };
+    vec![
+        (
+            "antigravity",
+            "Antigravity",
+            vec![
+                home_dir
+                    .join(".gemini")
+                    .join("config")
+                    .join("mcp_config.json"),
+                home_dir
+                    .join(".gemini")
+                    .join("antigravity")
+                    .join("mcp_config.json"),
+            ],
+        ),
+        ("claude-desktop", "Claude Desktop", claude_desktop),
+        (
+            "claude-code",
+            "Claude Code",
+            vec![home_dir.join(".claude.json")],
+        ),
+        (
+            "cursor",
+            "Cursor",
+            vec![home_dir.join(".cursor").join("mcp.json")],
+        ),
+    ]
+}
+
+fn resolve_home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+}
+
+fn extract_external_servers_map(path: &Path) -> Option<serde_json::Map<String, Value>> {
+    let raw = fs::read_to_string(path).ok()?;
+    let val: Value = serde_json::from_str(&raw).ok()?;
+    val.get("mcpServers")
+        .or_else(|| val.get("servers"))
+        .and_then(Value::as_object)
+        .cloned()
+}
+
+/// Quét read-only các ứng dụng ngoài (Antigravity, Claude Desktop, Claude Code, Cursor) để gợi ý 1-click import.
+pub fn detect_external_mcp_sources(
+    hub_home: &Path,
+    codex_home_override: Option<&Path>,
+) -> Vec<ExternalMcpSource> {
+    let Some(home) = resolve_home_dir() else {
+        return Vec::new();
+    };
+    detect_external_mcp_sources_in_home(hub_home, codex_home_override, &home)
+}
+
+fn detect_external_mcp_sources_in_home(
+    hub_home: &Path,
+    codex_home_override: Option<&Path>,
+    home_dir: &Path,
+) -> Vec<ExternalMcpSource> {
+    let installed: BTreeSet<String> = list_mcp_servers(hub_home, codex_home_override)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|s| s.name)
+        .collect();
+    let mut out = Vec::new();
+
+    for (source_id, label, paths) in external_source_defs(home_dir) {
+        let Some(found_path) = paths.into_iter().find(|p| p.is_file()) else {
+            continue;
+        };
+        let Some(map) = extract_external_servers_map(&found_path) else {
+            continue;
+        };
+        let mut servers = Vec::new();
+        for (raw_name, val) in map {
+            let Ok(name) = validate_mcp_name(&raw_name) else {
+                continue;
+            };
+            let command = val
+                .get("command")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let url = val
+                .get("url")
+                .or_else(|| val.get("serverUrl"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if command.is_none() && url.is_none() {
+                continue;
+            }
+            let (transport, summary) = if let (None, Some(u)) = (command, url) {
+                (McpTransport::Http, u.to_string())
+            } else {
+                let args: Vec<&str> = val
+                    .get("args")
+                    .and_then(Value::as_array)
+                    .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+                    .unwrap_or_default();
+                let mut parts = vec![command.unwrap_or("")];
+                parts.extend(args);
+                (McpTransport::Stdio, parts.join(" ").trim().to_string())
+            };
+            servers.push(ExternalMcpServerPreview {
+                already_installed: installed.contains(&name),
+                name,
+                transport,
+                summary,
+            });
+        }
+        servers.sort_by(|a, b| a.name.cmp(&b.name));
+        if !servers.is_empty() {
+            out.push(ExternalMcpSource {
+                source_id: source_id.to_string(),
+                label: label.to_string(),
+                path: found_path.display().to_string(),
+                servers,
+            });
+        }
+    }
+    out
+}
+
+/// Import trực tiếp MCP server từ file nguồn ngoài (giữ nguyên env/headers gốc mà không trả secret qua HTTP).
+pub fn import_from_external_source(
+    hub_home: &Path,
+    codex_home_override: Option<&Path>,
+    source_id: &str,
+    selected_names: Option<&[String]>,
+) -> Result<Vec<McpServerConfig>, HubError> {
+    let home = resolve_home_dir().ok_or_else(|| {
+        HubError::Internal("Không xác định được thư mục HOME của người dùng.".to_string())
+    })?;
+    import_from_external_source_in_home(
+        hub_home,
+        codex_home_override,
+        &home,
+        source_id,
+        selected_names,
+    )
+}
+
+fn import_from_external_source_in_home(
+    hub_home: &Path,
+    codex_home_override: Option<&Path>,
+    home_dir: &Path,
+    source_id: &str,
+    selected_names: Option<&[String]>,
+) -> Result<Vec<McpServerConfig>, HubError> {
+    let target_id = source_id.trim().to_ascii_lowercase();
+    let (_, _, paths) = external_source_defs(home_dir)
+        .into_iter()
+        .find(|(id, _, _)| *id == target_id)
+        .ok_or_else(|| {
+            HubError::InvalidRequest(format!("Nguồn MCP '{source_id}' không hợp lệ."))
+        })?;
+    let found_path = paths.into_iter().find(|p| p.is_file()).ok_or_else(|| {
+        HubError::InvalidRequest(format!("Không tìm thấy file cấu hình của '{source_id}'."))
+    })?;
+    let map = extract_external_servers_map(&found_path).ok_or_else(|| {
+        HubError::InvalidRequest(format!(
+            "File cấu hình '{source_id}' không chứa object 'mcpServers'."
+        ))
+    })?;
+
+    let filter_set: Option<BTreeSet<String>> = selected_names.map(|list| {
+        list.iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect()
+    });
+    let mut imported = Vec::new();
+    for (raw_name, val) in map {
+        let Ok(name) = validate_mcp_name(&raw_name) else {
+            continue;
+        };
+        if let Some(ref set) = filter_set {
+            if !set.contains(&name) {
+                continue;
+            }
+        }
+        let command = val
+            .get("command")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let url = val
+            .get("url")
+            .or_else(|| val.get("serverUrl"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        if command.is_none() && url.is_none() {
+            continue;
+        }
+        let transport = if url.is_some() && command.is_none() {
+            McpTransport::Http
+        } else {
+            McpTransport::Stdio
+        };
+        let args = val
+            .get("args")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(ToOwned::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let saved = upsert_mcp_server(
+            hub_home,
+            codex_home_override,
+            McpServerConfig {
+                name,
+                enabled: val.get("enabled").and_then(Value::as_bool).unwrap_or(true)
+                    && !val
+                        .get("disabled")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                transport,
+                command,
+                args,
+                cwd: val
+                    .get("cwd")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned),
+                url,
+                env: extract_string_map(val.get("env")),
+                headers: extract_string_map(val.get("headers")),
                 policy: McpToolPolicy::Ask,
                 timeout_sec: val.get("timeout").and_then(Value::as_u64),
                 managed_by_hub: true,
@@ -361,17 +759,18 @@ pub fn import_external_mcp_json(
 pub async fn test_mcp_server(cfg: &McpServerConfig) -> McpInspectResult {
     let start = std::time::Instant::now();
     let res = match cfg.transport {
-        McpTransport::Stdio => inspect_stdio(cfg).await,
-        McpTransport::Http => inspect_http(cfg).await,
+        McpTransport::Stdio => inspect_stdio_detailed(cfg).await,
+        McpTransport::Http => inspect_http_detailed(cfg).await,
     };
     let latency_ms = start.elapsed().as_millis() as u64;
     match res {
-        Ok((server_info, tools)) => McpInspectResult {
+        Ok((server_info, tool_details)) => McpInspectResult {
             ok: true,
             server_name: cfg.name.clone(),
             transport: cfg.transport,
             server_info,
-            tools,
+            tools: tool_details.iter().map(|t| t.name.clone()).collect(),
+            tool_details,
             error: None,
             latency_ms,
         },
@@ -381,139 +780,40 @@ pub async fn test_mcp_server(cfg: &McpServerConfig) -> McpInspectResult {
             transport: cfg.transport,
             server_info: None,
             tools: Vec::new(),
+            tool_details: Vec::new(),
             error: Some(err),
             latency_ms,
         },
     }
 }
 
-async fn inspect_stdio(cfg: &McpServerConfig) -> Result<(Option<String>, Vec<String>), String> {
-    let command = cfg
-        .command
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .ok_or_else(|| "Thiếu trường command cho MCP stdio.".to_string())?;
-    let mut cmd = Command::new(command);
-    cmd.args(&cfg.args)
-        .envs(&cfg.env)
-        .kill_on_drop(true)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("Không chạy được '{command}': {e}"))?;
-    let mut stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| "Không mở được stdin MCP".to_string())?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| "Không mở được stdout MCP".to_string())?;
-    let mut reader = BufReader::new(stdout).lines();
-
-    let init_req = json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "initialize",
-        "params": {
-            "protocolVersion": "2024-11-05",
-            "capabilities": {},
-            "clientInfo": { "name": "codex-hub-rs", "version": env!("CARGO_PKG_VERSION") }
-        }
-    });
-    let line = format!("{init_req}\n");
-    let outcome = tokio::time::timeout(Duration::from_secs(5), async {
-        stdin
-            .write_all(line.as_bytes())
-            .await
-            .map_err(|e| e.to_string())?;
-        stdin.flush().await.map_err(|e| e.to_string())?;
-        let init_line = reader
-            .next_line()
-            .await
-            .map_err(|e| e.to_string())?
-            .ok_or_else(|| "MCP đóng stdout trước khi phản hồi initialize.".to_string())?;
-        let init_json: Value = serde_json::from_str(&init_line)
-            .map_err(|e| format!("Phản hồi initialize không phải JSON: {e}"))?;
-        let info = init_json
-            .pointer("/result/serverInfo/name")
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned);
-
-        let list_req = json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {} });
-        let list_line = format!("{list_req}\n");
-        stdin
-            .write_all(list_line.as_bytes())
-            .await
-            .map_err(|e| e.to_string())?;
-        stdin.flush().await.map_err(|e| e.to_string())?;
-
-        let mut tools = Vec::new();
-        if let Ok(Some(resp_line)) = reader.next_line().await {
-            if let Ok(val) = serde_json::from_str::<Value>(&resp_line) {
-                if let Some(arr) = val.pointer("/result/tools").and_then(Value::as_array) {
-                    for t in arr {
-                        if let Some(name) = t.get("name").and_then(Value::as_str) {
-                            tools.push(name.to_string());
-                        }
-                    }
-                }
-            }
-        }
-        Ok::<_, String>((info, tools))
-    })
-    .await;
-
-    let _ = child.kill().await;
-    let _ = child.wait().await;
-    outcome.map_err(|_| "Timeout 5s chờ MCP stdio phản hồi.".to_string())?
+async fn inspect_stdio_detailed(
+    cfg: &McpServerConfig,
+) -> Result<(Option<String>, Vec<McpToolSummary>), String> {
+    let descriptors = list_tools_stdio(cfg, cfg.timeout_sec.unwrap_or(5).clamp(2, 30)).await?;
+    let details = descriptors
+        .into_iter()
+        .map(|d| McpToolSummary {
+            name: d.tool_name,
+            description: d.description,
+        })
+        .collect();
+    Ok((None, details))
 }
 
-async fn inspect_http(cfg: &McpServerConfig) -> Result<(Option<String>, Vec<String>), String> {
-    let url = cfg
-        .url
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .ok_or_else(|| "Thiếu trường url cho MCP HTTP.".to_string())?;
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(5))
-        .build()
-        .map_err(|e| e.to_string())?;
-    let mut req = client
-        .post(url)
-        .header("Accept", MCP_HTTP_ACCEPT)
-        .json(&json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "initialize",
-            "params": {
-                "protocolVersion": "2024-11-05",
-                "capabilities": {},
-                "clientInfo": { "name": "codex-hub-rs", "version": env!("CARGO_PKG_VERSION") }
-            }
-        }));
-    for (k, v) in &cfg.headers {
-        req = req.header(k, v);
-    }
-    let resp = req.send().await.map_err(|e| e.to_string())?;
-    let content_type = resp
-        .headers()
-        .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_string();
-    if !resp.status().is_success() {
-        return Err(format!("HTTP {}", resp.status()));
-    }
-    let body = resp.text().await.map_err(|e| e.to_string())?;
-    let val = parse_jsonrpc_http_body(&content_type, &body, 1)?;
-    let info = val
-        .pointer("/result/serverInfo/name")
-        .and_then(Value::as_str)
-        .map(ToOwned::to_owned);
-    Ok((info, Vec::new()))
+async fn inspect_http_detailed(
+    cfg: &McpServerConfig,
+) -> Result<(Option<String>, Vec<McpToolSummary>), String> {
+    let (info, descriptors) =
+        list_tools_http_with_info(cfg, cfg.timeout_sec.unwrap_or(5).clamp(2, 30)).await?;
+    let details = descriptors
+        .into_iter()
+        .map(|d| McpToolSummary {
+            name: d.tool_name,
+            description: d.description,
+        })
+        .collect();
+    Ok((info, details))
 }
 
 /// Liệt kê đầy đủ schema tool (`name`, `description`, `inputSchema`) từ 1 MCP server.
@@ -933,7 +1233,7 @@ async fn init_http_mcp_session(
     client: &reqwest::Client,
     url: &str,
     headers: &BTreeMap<String, String>,
-) -> Result<Option<String>, String> {
+) -> Result<(Option<String>, Option<String>), String> {
     let mut init_req = client
         .post(url)
         .header("Accept", MCP_HTTP_ACCEPT)
@@ -956,10 +1256,23 @@ async fn init_http_mcp_session(
         .get("mcp-session-id")
         .and_then(|v| v.to_str().ok())
         .map(ToOwned::to_owned);
+    let content_type = init_resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
     if !init_resp.status().is_success() {
         return Err(format!("HTTP {}", init_resp.status()));
     }
-    let _ = init_resp.text().await;
+    let init_body = init_resp.text().await.unwrap_or_default();
+    let server_info = parse_jsonrpc_http_body(&content_type, &init_body, 1)
+        .ok()
+        .and_then(|v| {
+            v.pointer("/result/serverInfo/name")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned)
+        });
 
     // Best-effort theo chuẩn Streamable HTTP MCP.
     let mut notif_req = client
@@ -974,13 +1287,21 @@ async fn init_http_mcp_session(
     }
     let _ = notif_req.send().await;
 
-    Ok(session_id)
+    Ok((session_id, server_info))
 }
 
 async fn list_tools_http(
     cfg: &McpServerConfig,
     timeout_secs: u64,
 ) -> Result<Vec<McpToolDescriptor>, String> {
+    let (_, tools) = list_tools_http_with_info(cfg, timeout_secs).await?;
+    Ok(tools)
+}
+
+async fn list_tools_http_with_info(
+    cfg: &McpServerConfig,
+    timeout_secs: u64,
+) -> Result<(Option<String>, Vec<McpToolDescriptor>), String> {
     let url = cfg
         .url
         .as_deref()
@@ -991,7 +1312,7 @@ async fn list_tools_http(
         .build()
         .map_err(|e| e.to_string())?;
 
-    let session_id = init_http_mcp_session(&client, url, &cfg.headers).await?;
+    let (session_id, server_info) = init_http_mcp_session(&client, url, &cfg.headers).await?;
 
     let mut list_req = client
         .post(url)
@@ -1020,7 +1341,7 @@ async fn list_tools_http(
     }
     let body = resp.text().await.map_err(|e| e.to_string())?;
     let val = parse_jsonrpc_http_body(&content_type, &body, 2)?;
-    Ok(parse_tool_descriptors(&cfg.name, &val))
+    Ok((server_info, parse_tool_descriptors(&cfg.name, &val)))
 }
 
 async fn call_tool_http(
@@ -1039,7 +1360,7 @@ async fn call_tool_http(
         .build()
         .map_err(|e| e.to_string())?;
 
-    let session_id = init_http_mcp_session(&client, url, &cfg.headers).await?;
+    let (session_id, _) = init_http_mcp_session(&client, url, &cfg.headers).await?;
 
     let mut call_req = client
         .post(url)
@@ -1081,6 +1402,7 @@ fn parse_single_server(lines: &[String], name: &str) -> McpServerConfig {
 
     let mut command = None;
     let mut args = Vec::new();
+    let mut cwd = None;
     let mut url = None;
     let mut timeout_sec = None;
     let mut managed_by_hub = false;
@@ -1092,6 +1414,8 @@ fn parse_single_server(lines: &[String], name: &str) -> McpServerConfig {
             }
             if let Some(v) = parse_assignment_value(line, "command") {
                 command = Some(v);
+            } else if let Some(v) = parse_assignment_value(line, "cwd") {
+                cwd = Some(v);
             } else if let Some(v) = parse_assignment_value(line, "url") {
                 url = Some(v);
             } else if let Some(v) = parse_assignment_value(line, "startup_timeout_sec") {
@@ -1116,6 +1440,7 @@ fn parse_single_server(lines: &[String], name: &str) -> McpServerConfig {
         transport,
         command,
         args,
+        cwd,
         url,
         env,
         headers,
@@ -1233,6 +1558,12 @@ fn append_mcp_server_tables(lines: &mut Vec<String>, cfg: &McpServerConfig) {
                     .map(|a| serde_json::to_string(a).unwrap_or_else(|_| "\"\"".into()))
                     .collect();
                 lines.push(format!("args = [{}]", rendered.join(", ")));
+            }
+            if let Some(cwd) = cfg.cwd.as_deref().filter(|s| !s.trim().is_empty()) {
+                lines.push(format!(
+                    "cwd = {}",
+                    serde_json::to_string(cwd).unwrap_or_else(|_| "\"\"".into())
+                ));
             }
         }
         McpTransport::Http => {
@@ -1482,6 +1813,7 @@ mod tests {
             transport: McpTransport::Http,
             command: None,
             args: Vec::new(),
+            cwd: None,
             url: Some(format!("http://{addr}/mcp")),
             env: BTreeMap::new(),
             headers: BTreeMap::new(),
@@ -1535,6 +1867,7 @@ rl.on('line', (line) => {
             transport: McpTransport::Stdio,
             command: Some("node".into()),
             args: vec!["-e".into(), script.into()],
+            cwd: None,
             url: None,
             env: BTreeMap::new(),
             headers: BTreeMap::new(),
@@ -1550,5 +1883,59 @@ rl.on('line', (line) => {
             .await
             .expect("call stdio tool");
         assert_eq!(sum, "42");
+    }
+
+    #[test]
+    fn preserves_masked_secrets_cwd_and_imports_from_external_sources() {
+        let base = std::env::temp_dir().join(format!("codex-hub-mcp-ext-{}", Uuid::new_v4()));
+        let hub = base.join("hub");
+        let codex = base.join("codex");
+        let fake_home = base.join("home");
+        fs::create_dir_all(&codex).unwrap();
+        fs::create_dir_all(fake_home.join(".cursor")).unwrap();
+        fs::write(
+            fake_home.join(".cursor").join("mcp.json"),
+            r#"{"mcpServers":{"cursor-docs":{"command":"node","args":["s.js"],"cwd":"/tmp","env":{"API_KEY":"super-secret","MODE":"dev"}}}}"#,
+        )
+        .unwrap();
+
+        let detected = detect_external_mcp_sources_in_home(&hub, Some(&codex), &fake_home);
+        assert_eq!(detected.len(), 1);
+        assert_eq!(detected[0].source_id, "cursor");
+        assert_eq!(detected[0].servers[0].name, "cursor-docs");
+        assert!(!detected[0].servers[0].already_installed);
+
+        let imported = import_from_external_source_in_home(
+            &hub,
+            Some(&codex),
+            &fake_home,
+            "cursor",
+            Some(&["cursor-docs".to_string()]),
+        )
+        .expect("import from cursor");
+        assert_eq!(imported.len(), 1);
+        assert_eq!(imported[0].cwd.as_deref(), Some("/tmp"));
+
+        let masked_env = mask_sensitive_map(&imported[0].env);
+        assert_eq!(
+            masked_env.get("API_KEY").map(String::as_str),
+            Some(MCP_SECRET_MASK)
+        );
+        assert_eq!(masked_env.get("MODE").map(String::as_str), Some("dev"));
+
+        let mut updated = imported[0].clone();
+        updated.env = masked_env;
+        updated.env.insert("MODE".into(), "prod".into());
+        let saved = upsert_mcp_server(&hub, Some(&codex), updated).expect("upsert masked");
+        assert_eq!(
+            saved.env.get("API_KEY").map(String::as_str),
+            Some("super-secret")
+        );
+        assert_eq!(saved.env.get("MODE").map(String::as_str), Some("prod"));
+
+        let detected2 = detect_external_mcp_sources_in_home(&hub, Some(&codex), &fake_home);
+        assert!(detected2[0].servers[0].already_installed);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

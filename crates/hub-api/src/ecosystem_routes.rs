@@ -7,12 +7,15 @@ use crate::ApiAppState;
 use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use hub_assistant::{PersonalizationConfig, SkillItem, SkillsSnapshot};
+use hub_assistant::{PersonalizationConfig, SkillItem, SkillsSnapshot, SuggestedSkillDir};
 use hub_browser_host::{detect_available_browsers, ProfileStore};
 use hub_codex_integration::{
-    delete_mcp_server, import_external_mcp_json, inspect_codex_integration, list_mcp_servers,
+    delete_mcp_server, detect_external_mcp_sources, import_external_mcp_json,
+    import_from_external_source, inspect_codex_integration, list_mcp_servers,
+    load_mcp_inspect_cache, mask_sensitive_map, resolve_codex_config_path, save_mcp_inspect_cache,
     set_codex_auto_compact_disabled, set_mcp_policy, test_mcp_server, toggle_mcp_server,
-    upsert_mcp_server, McpServerConfig, McpToolPolicy, McpTransport,
+    upsert_mcp_server, ExternalMcpSource, McpCachedInspect, McpServerConfig, McpToolPolicy,
+    McpToolSummary, McpTransport,
 };
 use hub_core::{HubConfig, HubError};
 use serde::{Deserialize, Serialize};
@@ -21,6 +24,9 @@ use utoipa::ToSchema;
 
 pub const ROUTE_ADMIN_MCP: &str = "/admin/mcp";
 pub const ROUTE_ADMIN_MCP_IMPORT: &str = "/admin/mcp/import";
+pub const ROUTE_ADMIN_MCP_EXTERNAL: &str = "/admin/mcp/external-sources";
+pub const ROUTE_ADMIN_MCP_IMPORT_SOURCE: &str = "/admin/mcp/import-source";
+pub const ROUTE_ADMIN_MCP_OPEN_CONFIG: &str = "/admin/mcp/open-config";
 pub const ROUTE_ADMIN_MCP_DELETE: &str = "/admin/mcp/{name}";
 pub const ROUTE_ADMIN_MCP_TOGGLE: &str = "/admin/mcp/{name}/toggle";
 pub const ROUTE_ADMIN_MCP_POLICY: &str = "/admin/mcp/{name}/policy";
@@ -32,6 +38,7 @@ pub const ROUTE_ADMIN_SKILLS: &str = "/admin/skills";
 pub const ROUTE_ADMIN_SKILLS_TOGGLE: &str = "/admin/skills/toggle";
 pub const ROUTE_ADMIN_SKILLS_DIRS: &str = "/admin/skills/dirs";
 pub const ROUTE_ADMIN_SKILLS_SYNC: &str = "/admin/skills/sync-bundled";
+pub const ROUTE_ADMIN_SKILLS_OPEN_DIR: &str = "/admin/skills/open-dir";
 
 pub const ROUTE_ADMIN_ASSISTANT_THREADS: &str = "/admin/assistant/threads";
 pub const ROUTE_ADMIN_ASSISTANT_AUDIT: &str = "/admin/assistant/audit";
@@ -45,6 +52,47 @@ pub const ROUTE_ADMIN_CODEX_AUTO_COMPACT: &str = "/admin/codex/auto-compact";
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
+pub struct McpToolSummaryDto {
+    pub name: String,
+    pub description: String,
+}
+
+impl From<McpToolSummary> for McpToolSummaryDto {
+    fn from(t: McpToolSummary) -> Self {
+        Self {
+            name: t.name,
+            description: t.description,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct McpCachedInspectDto {
+    pub ok: bool,
+    pub server_info: Option<String>,
+    #[serde(default)]
+    pub tools: Vec<McpToolSummaryDto>,
+    pub error: Option<String>,
+    pub latency_ms: u64,
+    pub checked_at_ms: u64,
+}
+
+impl From<McpCachedInspect> for McpCachedInspectDto {
+    fn from(c: McpCachedInspect) -> Self {
+        Self {
+            ok: c.ok,
+            server_info: c.server_info,
+            tools: c.tools.into_iter().map(Into::into).collect(),
+            error: c.error,
+            latency_ms: c.latency_ms,
+            checked_at_ms: c.checked_at_ms,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
 pub struct McpServerDto {
     pub name: String,
     #[serde(default = "default_true")]
@@ -53,6 +101,8 @@ pub struct McpServerDto {
     pub command: Option<String>,
     #[serde(default)]
     pub args: Vec<String>,
+    #[serde(default)]
+    pub cwd: Option<String>,
     pub url: Option<String>,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
@@ -63,6 +113,8 @@ pub struct McpServerDto {
     pub timeout_sec: Option<u64>,
     #[serde(default)]
     pub managed_by_hub: bool,
+    #[serde(default)]
+    pub last_inspect: Option<McpCachedInspectDto>,
 }
 
 fn default_true() -> bool {
@@ -73,8 +125,8 @@ fn default_policy() -> String {
     "ask".to_string()
 }
 
-impl From<McpServerConfig> for McpServerDto {
-    fn from(c: McpServerConfig) -> Self {
+impl McpServerDto {
+    fn from_config_masked(c: McpServerConfig, last_inspect: Option<McpCachedInspect>) -> Self {
         Self {
             name: c.name,
             enabled: c.enabled,
@@ -85,9 +137,10 @@ impl From<McpServerConfig> for McpServerDto {
             .to_string(),
             command: c.command,
             args: c.args,
+            cwd: c.cwd,
             url: c.url,
-            env: c.env,
-            headers: c.headers,
+            env: mask_sensitive_map(&c.env),
+            headers: mask_sensitive_map(&c.headers),
             policy: match c.policy {
                 McpToolPolicy::Ask => "ask",
                 McpToolPolicy::Allow => "allow",
@@ -96,8 +149,76 @@ impl From<McpServerConfig> for McpServerDto {
             .to_string(),
             timeout_sec: c.timeout_sec,
             managed_by_hub: c.managed_by_hub,
+            last_inspect: last_inspect.map(Into::into),
         }
     }
+}
+
+impl From<McpServerConfig> for McpServerDto {
+    fn from(c: McpServerConfig) -> Self {
+        Self::from_config_masked(c, None)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ExternalMcpServerPreviewDto {
+    pub name: String,
+    pub transport: String,
+    pub summary: String,
+    pub already_installed: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ExternalMcpSourceDto {
+    pub source_id: String,
+    pub label: String,
+    pub path: String,
+    pub servers: Vec<ExternalMcpServerPreviewDto>,
+}
+
+impl From<ExternalMcpSource> for ExternalMcpSourceDto {
+    fn from(src: ExternalMcpSource) -> Self {
+        Self {
+            source_id: src.source_id,
+            label: src.label,
+            path: src.path,
+            servers: src
+                .servers
+                .into_iter()
+                .map(|s| ExternalMcpServerPreviewDto {
+                    name: s.name,
+                    transport: match s.transport {
+                        McpTransport::Stdio => "stdio",
+                        McpTransport::Http => "http",
+                    }
+                    .to_string(),
+                    summary: s.summary,
+                    already_installed: s.already_installed,
+                })
+                .collect(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ExternalMcpSourcesResponse {
+    pub object: String,
+    pub data: Vec<ExternalMcpSourceDto>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct McpImportSourceRequest {
+    pub source_id: String,
+    #[serde(default)]
+    pub server_names: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct SkillOpenDirRequest {
+    pub path: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -130,6 +251,8 @@ pub struct McpInspectResultDto {
     pub transport: String,
     pub server_info: Option<String>,
     pub tools: Vec<String>,
+    #[serde(default)]
+    pub tool_details: Vec<McpToolSummaryDto>,
     pub error: Option<String>,
     pub latency_ms: u64,
 }
@@ -173,19 +296,51 @@ impl From<SkillItem> for SkillItemDto {
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
+pub struct SuggestedSkillDirDto {
+    pub path: String,
+    pub expanded_path: String,
+    pub skill_count: usize,
+    pub already_added: bool,
+}
+
+impl From<SuggestedSkillDir> for SuggestedSkillDirDto {
+    fn from(s: SuggestedSkillDir) -> Self {
+        Self {
+            path: s.path,
+            expanded_path: s.expanded_path,
+            skill_count: s.skill_count,
+            already_added: s.already_added,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
 pub struct SkillsSnapshotDto {
     pub skills: Vec<SkillItemDto>,
     pub extra_dirs: Vec<String>,
     pub bundled_dir: String,
+    #[serde(default)]
+    pub suggested_dirs: Vec<SuggestedSkillDirDto>,
+    #[serde(default)]
+    pub prompt_preview: String,
 }
 
-impl From<SkillsSnapshot> for SkillsSnapshotDto {
-    fn from(s: SkillsSnapshot) -> Self {
+impl SkillsSnapshotDto {
+    fn from_snapshot(s: SkillsSnapshot, prompt_preview: String) -> Self {
         Self {
             skills: s.skills.into_iter().map(Into::into).collect(),
             extra_dirs: s.extra_dirs,
             bundled_dir: s.bundled_dir,
+            suggested_dirs: s.suggested_dirs.into_iter().map(Into::into).collect(),
+            prompt_preview,
         }
+    }
+}
+
+impl From<SkillsSnapshot> for SkillsSnapshotDto {
+    fn from(s: SkillsSnapshot) -> Self {
+        Self::from_snapshot(s, String::new())
     }
 }
 
@@ -292,10 +447,17 @@ fn parse_transport(raw: &str) -> McpTransport {
     responses((status = 200, body = McpServersListResponse))
 )]
 pub async fn admin_list_mcp(State(state): State<ApiAppState>) -> Response {
+    let cache = load_mcp_inspect_cache(&state.hub_home);
     match list_mcp_servers(&state.hub_home, None) {
         Ok(list) => Json(McpServersListResponse {
             object: "list".to_string(),
-            data: list.into_iter().map(Into::into).collect(),
+            data: list
+                .into_iter()
+                .map(|c| {
+                    let cached = cache.get(&c.name).cloned();
+                    McpServerDto::from_config_masked(c, cached)
+                })
+                .collect(),
         })
         .into_response(),
         Err(err) => err_resp(&err),
@@ -319,6 +481,7 @@ pub async fn admin_upsert_mcp(
         transport: parse_transport(&dto.transport),
         command: dto.command,
         args: dto.args,
+        cwd: dto.cwd,
         url: dto.url,
         env: dto.env,
         headers: dto.headers,
@@ -431,6 +594,7 @@ pub async fn admin_test_mcp(
         )));
     };
     let res = test_mcp_server(&target).await;
+    let _ = save_mcp_inspect_cache(&state.hub_home, &res);
     Json(McpInspectResultDto {
         ok: res.ok,
         server_name: res.server_name,
@@ -441,10 +605,87 @@ pub async fn admin_test_mcp(
         .to_string(),
         server_info: res.server_info,
         tools: res.tools,
+        tool_details: res.tool_details.into_iter().map(Into::into).collect(),
         error: res.error,
         latency_ms: res.latency_ms,
     })
     .into_response()
+}
+
+#[utoipa::path(
+    get,
+    path = "/admin/mcp/external-sources",
+    security(("BearerAuth" = [])),
+    responses((status = 200, body = ExternalMcpSourcesResponse))
+)]
+pub async fn admin_list_external_mcp(State(state): State<ApiAppState>) -> Response {
+    let data = detect_external_mcp_sources(&state.hub_home, None)
+        .into_iter()
+        .map(Into::into)
+        .collect();
+    Json(ExternalMcpSourcesResponse {
+        object: "list".to_string(),
+        data,
+    })
+    .into_response()
+}
+
+#[utoipa::path(
+    post,
+    path = "/admin/mcp/import-source",
+    security(("BearerAuth" = [])),
+    request_body = McpImportSourceRequest,
+    responses((status = 200, body = McpServersListResponse), (status = 400, body = OpenAiErrorEnvelope))
+)]
+pub async fn admin_import_external_mcp_source(
+    State(state): State<ApiAppState>,
+    Json(req): Json<McpImportSourceRequest>,
+) -> Response {
+    match import_from_external_source(
+        &state.hub_home,
+        None,
+        &req.source_id,
+        req.server_names.as_deref(),
+    ) {
+        Ok(list) => {
+            state.assistant.invalidate_mcp_cache().await;
+            Json(McpServersListResponse {
+                object: "list".to_string(),
+                data: list.into_iter().map(Into::into).collect(),
+            })
+            .into_response()
+        }
+        Err(err) => err_resp(&err),
+    }
+}
+
+#[utoipa::path(
+    post,
+    path = "/admin/mcp/open-config",
+    security(("BearerAuth" = [])),
+    responses((status = 200, body = AdminActionResponse), (status = 400, body = OpenAiErrorEnvelope))
+)]
+pub async fn admin_open_mcp_config() -> Response {
+    let cfg_path = resolve_codex_config_path(None);
+    let target = if cfg_path.is_file() {
+        cfg_path.clone()
+    } else if let Some(parent) = cfg_path.parent().filter(|p| p.is_dir()) {
+        parent.to_path_buf()
+    } else {
+        return err_resp(&HubError::InvalidRequest(format!(
+            "Chưa tìm thấy file cấu hình: {}",
+            cfg_path.display()
+        )));
+    };
+    match crate::polish_routes::open_path_with_os(&target) {
+        Ok(()) => Json(AdminActionResponse {
+            ok: true,
+            message: format!("Đã mở: {}", target.display()),
+            count: None,
+        })
+        .into_response(),
+        Err(err) => err_resp(&err),
+    }
 }
 
 #[utoipa::path(
@@ -532,8 +773,12 @@ pub async fn admin_update_personalization(
     responses((status = 200, body = SkillsSnapshotDto))
 )]
 pub async fn admin_list_skills(State(state): State<ApiAppState>) -> Response {
-    match state.assistant.skills().scan_skills() {
-        Ok(snap) => Json(SkillsSnapshotDto::from(snap)).into_response(),
+    let mgr = state.assistant.skills();
+    match mgr.scan_skills() {
+        Ok(snap) => {
+            let preview = mgr.build_prompt_preview(&snap);
+            Json(SkillsSnapshotDto::from_snapshot(snap, preview)).into_response()
+        }
         Err(err) => err_resp(&err),
     }
 }
@@ -549,12 +794,12 @@ pub async fn admin_toggle_skill(
     State(state): State<ApiAppState>,
     Json(req): Json<SkillToggleRequest>,
 ) -> Response {
-    match state
-        .assistant
-        .skills()
-        .toggle_skill(&req.skill_id, req.enabled)
-    {
-        Ok(snap) => Json(SkillsSnapshotDto::from(snap)).into_response(),
+    let mgr = state.assistant.skills();
+    match mgr.toggle_skill(&req.skill_id, req.enabled) {
+        Ok(snap) => {
+            let preview = mgr.build_prompt_preview(&snap);
+            Json(SkillsSnapshotDto::from_snapshot(snap, preview)).into_response()
+        }
         Err(err) => err_resp(&err),
     }
 }
@@ -570,15 +815,45 @@ pub async fn admin_manage_skill_dirs(
     State(state): State<ApiAppState>,
     Json(req): Json<SkillDirRequest>,
 ) -> Response {
+    let mgr = state.assistant.skills();
     let res = match req.action.trim().to_ascii_lowercase().as_str() {
-        "add" => state.assistant.skills().add_dir(&req.path),
-        "remove" => state.assistant.skills().remove_dir(&req.path),
+        "add" => mgr.add_dir(&req.path),
+        "remove" => mgr.remove_dir(&req.path),
         other => Err(HubError::InvalidRequest(format!(
             "Action '{other}' không hợp lệ (dùng 'add' hoặc 'remove')."
         ))),
     };
     match res {
-        Ok(snap) => Json(SkillsSnapshotDto::from(snap)).into_response(),
+        Ok(snap) => {
+            let preview = mgr.build_prompt_preview(&snap);
+            Json(SkillsSnapshotDto::from_snapshot(snap, preview)).into_response()
+        }
+        Err(err) => err_resp(&err),
+    }
+}
+
+#[utoipa::path(
+    post,
+    path = "/admin/skills/open-dir",
+    security(("BearerAuth" = [])),
+    request_body = SkillOpenDirRequest,
+    responses((status = 200, body = AdminActionResponse), (status = 400, body = OpenAiErrorEnvelope))
+)]
+pub async fn admin_open_skill_dir(
+    State(state): State<ApiAppState>,
+    Json(req): Json<SkillOpenDirRequest>,
+) -> Response {
+    let target = match state.assistant.skills().resolve_allowed_open_dir(&req.path) {
+        Ok(p) => p,
+        Err(err) => return err_resp(&err),
+    };
+    match crate::polish_routes::open_path_with_os(&target) {
+        Ok(()) => Json(AdminActionResponse {
+            ok: true,
+            message: format!("Đã mở thư mục: {}", target.display()),
+            count: None,
+        })
+        .into_response(),
         Err(err) => err_resp(&err),
     }
 }

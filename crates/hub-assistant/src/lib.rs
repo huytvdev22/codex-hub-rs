@@ -8,7 +8,9 @@ pub mod skills;
 
 pub use memory::{MemoryFiles, MemoryFilesStore, MemoryTab, MEMORY_DIR_NAME};
 pub use personalization::{PersonalizationConfig, PersonalizationStore, PERSONALIZATION_FILE};
-pub use skills::{SkillItem, SkillsConfig, SkillsManager, SkillsSnapshot, SKILLS_CONFIG_FILE};
+pub use skills::{
+    SkillItem, SkillsConfig, SkillsManager, SkillsSnapshot, SuggestedSkillDir, SKILLS_CONFIG_FILE,
+};
 
 use hub_core::{
     atomic_write_private_file, ensure_private_dir, HubError, ImageTurnInput, ImageTurnOutput,
@@ -1054,6 +1056,7 @@ mod tests {
                     transport: hub_codex_integration::McpTransport::Http,
                     command: None,
                     args: Vec::new(),
+                    cwd: None,
                     url: Some(format!("http://{addr}/mcp")),
                     env: std::collections::BTreeMap::new(),
                     headers: std::collections::BTreeMap::new(),
