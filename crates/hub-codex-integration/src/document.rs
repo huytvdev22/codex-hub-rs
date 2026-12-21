@@ -265,10 +265,11 @@ pub fn parse_assignment_value(line: &str, key: &str) -> Option<String> {
     }
     let val_no_comment = strip_inline_comment(rhs.trim());
     let cleaned = val_no_comment.trim();
-    if cleaned.len() >= 2
-        && ((cleaned.starts_with('"') && cleaned.ends_with('"'))
-            || (cleaned.starts_with('\'') && cleaned.ends_with('\'')))
-    {
+    if cleaned.len() >= 2 && cleaned.starts_with('"') && cleaned.ends_with('"') {
+        let unescaped = serde_json::from_str::<String>(cleaned)
+            .unwrap_or_else(|_| cleaned[1..cleaned.len() - 1].to_string());
+        Some(unescaped)
+    } else if cleaned.len() >= 2 && cleaned.starts_with('\'') && cleaned.ends_with('\'') {
         Some(cleaned[1..cleaned.len() - 1].to_string())
     } else {
         Some(cleaned.to_string())

@@ -1167,6 +1167,34 @@ impl BrowserSurfaceHost for ManagedChromeHost {
 }
 
 /// Khởi chạy Chrome với `--remote-debugging-port=0` và đợi lấy `ws://127.0.0.1:<port>/devtools/browser/...`.
+fn cmdline_matches_orphan_chrome_root(cmdline: &str, user_data_dir: &Path) -> bool {
+    let lower_cmd = cmdline.replace('\\', "/").to_ascii_lowercase();
+    if lower_cmd.contains("--type=") {
+        return false;
+    }
+    let norm_dir = user_data_dir
+        .to_string_lossy()
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_ascii_lowercase();
+    if norm_dir.is_empty() {
+        return false;
+    }
+    let plain_flag = format!("--user-data-dir={norm_dir}");
+    let quoted_flag = format!("--user-data-dir=\"{norm_dir}");
+    for candidate in [&plain_flag, &quoted_flag] {
+        if let Some(pos) = lower_cmd.find(candidate.as_str()) {
+            let after = &lower_cmd[pos + candidate.len()..];
+            let next = after.chars().next();
+            if matches!(next, None | Some(' ') | Some('\t') | Some('"') | Some('/')) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
 fn parse_singleton_lock_pid(target: &str) -> Option<u32> {
     let (_, pid_str) = target.trim().rsplit_once('-')?;
     let pid: u32 = pid_str.parse().ok()?;
@@ -1247,7 +1275,7 @@ async fn cleanup_orphan_chrome_for_user_data(user_data_dir: &Path) {
                 continue;
             };
             let args = args.trim();
-            if args.contains("--type=") || !args.contains(&flag) {
+            if !cmdline_matches_orphan_chrome_root(args, user_data_dir) {
                 continue;
             }
             if let Ok(pid) = pid_str.parse::<u32>() {
@@ -1269,7 +1297,57 @@ async fn cleanup_orphan_chrome_for_user_data(user_data_dir: &Path) {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+async fn cleanup_orphan_chrome_for_user_data(user_data_dir: &Path) {
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+
+    let self_pid = Pid::from_u32(std::process::id());
+    let mut sys = System::new();
+    sys.refresh_processes_specifics(
+        ProcessesToUpdate::All,
+        true,
+        ProcessRefreshKind::nothing().with_cmd(UpdateKind::OnlyIfNotSet),
+    );
+    let mut killed = Vec::<Pid>::new();
+    for (&pid, proc_info) in sys.processes() {
+        if pid == self_pid {
+            continue;
+        }
+        let cmdline = proc_info
+            .cmd()
+            .iter()
+            .map(|os| os.to_string_lossy())
+            .collect::<Vec<_>>()
+            .join(" ");
+        if cmdline_matches_orphan_chrome_root(&cmdline, user_data_dir) {
+            tracing::warn!(pid = pid.as_u32(), dir = %user_data_dir.display(), "Phát hiện Chrome mồ côi trên Windows — kết thúc tiến trình trước khi mở lại.");
+            let _ = proc_info.kill();
+            killed.push(pid);
+        }
+    }
+    if !killed.is_empty() {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            sys.refresh_processes_specifics(
+                ProcessesToUpdate::Some(&killed),
+                true,
+                ProcessRefreshKind::nothing(),
+            );
+            if killed.iter().all(|p| sys.process(*p).is_none()) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+    for name in ["SingletonLock", "lockfile"] {
+        let p = user_data_dir.join(name);
+        if p.exists() {
+            let _ = std::fs::remove_file(&p);
+        }
+    }
+}
+
+#[cfg(all(not(unix), not(windows)))]
 async fn cleanup_orphan_chrome_for_user_data(_user_data_dir: &Path) {}
 
 async fn spawn_chrome_with_cdp(
@@ -1504,5 +1582,36 @@ mod tests {
         assert_eq!(parse_singleton_lock_pid("host-with-dashes-42"), Some(42));
         assert_eq!(parse_singleton_lock_pid("invalid"), None);
         assert_eq!(parse_singleton_lock_pid("host-0"), None);
+    }
+
+    #[test]
+    fn matches_orphan_chrome_cmdline_cross_platform() {
+        let unix_dir = Path::new("/Users/huy/.codex-hub/profiles/gemini/main/user-data");
+        assert!(cmdline_matches_orphan_chrome_root(
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome --user-data-dir=/Users/huy/.codex-hub/profiles/gemini/main/user-data --headless=new",
+            unix_dir
+        ));
+        assert!(!cmdline_matches_orphan_chrome_root(
+            "Google Chrome Helper --type=renderer --user-data-dir=/Users/huy/.codex-hub/profiles/gemini/main/user-data",
+            unix_dir
+        ));
+        assert!(!cmdline_matches_orphan_chrome_root(
+            "Google Chrome --user-data-dir=/Users/huy/.codex-hub/profiles/gemini/main/user-data-2",
+            unix_dir
+        ));
+
+        let win_dir = Path::new(r"C:\Users\huy\.codex-hub\profiles\chatgpt\main\user-data");
+        assert!(cmdline_matches_orphan_chrome_root(
+            r#""C:\Program Files\Google\Chrome\Application\chrome.exe" "--user-data-dir=C:\Users\huy\.codex-hub\profiles\chatgpt\main\user-data" --headless=new"#,
+            win_dir
+        ));
+        assert!(cmdline_matches_orphan_chrome_root(
+            r#"chrome.exe --user-data-dir="c:/users/huy/.codex-hub/profiles/chatgpt/main/user-data" --headless=new"#,
+            win_dir
+        ));
+        assert!(!cmdline_matches_orphan_chrome_root(
+            r#"chrome.exe --type=gpu-process --user-data-dir="C:\Users\huy\.codex-hub\profiles\chatgpt\main\user-data""#,
+            win_dir
+        ));
     }
 }

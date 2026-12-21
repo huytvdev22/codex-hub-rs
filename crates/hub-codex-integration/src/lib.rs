@@ -749,4 +749,47 @@ openai_base_url = "http://127.0.0.1:17841/v1"
 
         let _ = fs::remove_dir_all(hub.parent().unwrap());
     }
+
+    #[test]
+    fn handles_windows_escaped_paths_and_crlf_in_catalog_sync_and_restore() {
+        let win_expected = r"C:\Users\huy\.codex-hub\catalog.json";
+        let basic_line = r#"model_catalog_json = "C:\\Users\\huy\\.codex-hub\\catalog.json""#;
+        let literal_line = r#"model_catalog_json = 'C:\Users\huy\.codex-hub\catalog.json'"#;
+        assert_eq!(
+            document::parse_assignment_value(basic_line, "model_catalog_json").as_deref(),
+            Some(win_expected)
+        );
+        assert_eq!(
+            document::parse_assignment_value(literal_line, "model_catalog_json").as_deref(),
+            Some(win_expected)
+        );
+
+        let mut lines = vec![basic_line.to_string()];
+        restore_top_level_key(
+            &mut lines,
+            "model_catalog_json",
+            win_expected,
+            &PreviousLine::default(),
+        );
+        assert!(lines.is_empty(), "phải gỡ đúng dòng Windows escaped");
+
+        let (hub, codex) = temp_pair();
+        fs::create_dir_all(&codex).unwrap();
+        let cfg_path = codex.join("config.toml");
+        let crlf_cfg = "model_catalog_json = \"C:\\\\Users\\\\huy\\\\.codex-m365-copilot\\\\catalog.json\"\r\nopenai_base_url = \"http://127.0.0.1:17841/v1\"\r\n";
+        fs::write(&cfg_path, crlf_cfg).unwrap();
+
+        let changed =
+            sync_codex_model_catalog_config(&hub, Some(&codex), "http://127.0.0.1:17841/v1")
+                .expect("sync crlf");
+        assert!(changed);
+        let updated = fs::read_to_string(&cfg_path).unwrap();
+        assert!(updated.contains("\r\n"), "phải giữ nguyên CRLF");
+        assert!(
+            !sync_codex_model_catalog_config(&hub, Some(&codex), "http://127.0.0.1:17841/v1")
+                .expect("idempotent crlf")
+        );
+
+        let _ = fs::remove_dir_all(hub.parent().unwrap());
+    }
 }
