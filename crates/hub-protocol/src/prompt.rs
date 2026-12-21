@@ -1369,6 +1369,28 @@ fn render_compact_tool_catalog(
             lines.push(format!("- `{name}` [{kind}]{args_hint} — {short_desc}"));
         }
     }
+    let has_node_repl = tools.iter().any(|t| {
+        let name = t.identity().qualified_name.as_str();
+        name == "mcp__node_repl"
+            || name.starts_with("mcp__node_repl__")
+            || name.starts_with("mcp__node_repl.")
+    });
+    if has_node_repl {
+        let has_cua_driver = tools.iter().any(|t| {
+            let name = t.identity().qualified_name.as_str();
+            name == "mcp__cua_driver"
+                || name.starts_with("mcp__cua_driver__")
+                || name.starts_with("mcp__cua_driver.")
+        });
+        let fallback_hint = if has_cua_driver {
+            " Nếu extension không kết nối được, có thể dùng `mcp__cua_driver`."
+        } else {
+            ""
+        };
+        lines.push(format!(
+            "- Lưu ý trình duyệt: `mcp__node_repl` là cổng chạy trusted service cho `@Browser` (`browser@openai-bundled`, in-app browser) và `@Chrome` (`chrome@openai-bundled`, Chrome/Brave qua extension — gọi `agent.browsers.list()`).{fallback_hint}"
+        ));
+    }
     if !deferred_namespaces.is_empty() {
         lines.push(format!(
             "- Nhóm lệnh ẩn (mở khóa qua `tool_search`): {}.",
@@ -1644,6 +1666,42 @@ mod tests {
         // Không có tool `tools.describe` / `skills.describe` trong inventory -> KHÔNG được lừa model gọi chúng.
         assert!(!compiled.final_prompt.contains("tools.describe"));
         assert!(!compiled.final_prompt.contains("skills.describe"));
+    }
+
+    #[test]
+    fn adds_browser_plugin_hint_only_when_node_repl_present() {
+        let mut req = base_req();
+        req.tools
+            .push(NormalizedTool::Function(hub_core::NormalizedFunctionTool {
+                identity: hub_core::NormalizedToolIdentity {
+                    name: "exec".into(),
+                    namespace: Some("mcp__node_repl".into()),
+                    qualified_name: "mcp__node_repl__exec".into(),
+                },
+                description: "Run JS".into(),
+                raw_parameters: serde_json::json!({ "type": "object", "properties": {} }),
+                strict: None,
+                is_tool_search: false,
+            }));
+        let without_cua = WebPromptCompiler::compile(&PromptCompileInput::new(&req, true));
+        assert!(without_cua.final_prompt.contains("browser@openai-bundled"));
+        assert!(without_cua.final_prompt.contains("chrome@openai-bundled"));
+        assert!(!without_cua.final_prompt.contains("mcp__cua_driver"));
+
+        req.tools
+            .push(NormalizedTool::Function(hub_core::NormalizedFunctionTool {
+                identity: hub_core::NormalizedToolIdentity {
+                    name: "click".into(),
+                    namespace: Some("mcp__cua_driver".into()),
+                    qualified_name: "mcp__cua_driver__click".into(),
+                },
+                description: "Click UI element".into(),
+                raw_parameters: serde_json::json!({ "type": "object", "properties": {} }),
+                strict: None,
+                is_tool_search: false,
+            }));
+        let with_cua = WebPromptCompiler::compile(&PromptCompileInput::new(&req, true));
+        assert!(with_cua.final_prompt.contains("mcp__cua_driver"));
     }
 
     #[test]
