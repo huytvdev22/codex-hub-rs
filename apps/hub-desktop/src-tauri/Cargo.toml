@@ -26,9 +26,11 @@ adapter-claude = { path = "../../../crates/adapters/adapter-claude" }
 adapter-duck-ai = { path = "../../../crates/adapters/adapter-duck-ai" }
 adapter-gemini = { path = "../../../crates/adapters/adapter-gemini" }
 adapter-m365 = { path = "../../../crates/adapters/adapter-m365" }
+async-trait = "0.1"
 hub-api = { path = "../../../crates/hub-api" }
 hub-assistant = { path = "../../../crates/hub-assistant" }
 hub-browser-host = { path = "../../../crates/hub-browser-host" }
+hub-cdp = { path = "../../../crates/hub-cdp" }
 hub-codex-integration = { path = "../../../crates/hub-codex-integration" }
 hub-core = { path = "../../../crates/hub-core" }
 hub-telegram = { path = "../../../crates/hub-telegram" }
@@ -38,4 +40,4 @@ serde_json = "1"
 tauri = { version = "2", features = ["tray-icon"] }
 tauri-plugin-process = "2"
 tauri-plugin-updater = "2"
-tokio = { version = "1", features = ["rt-multi-thread", "sync", "signal"] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "signal", "time"] }

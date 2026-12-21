@@ -19,7 +19,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use hub_assistant::AssistantService;
-use hub_browser_host::ManagedChromeHost;
+use hub_browser_host::ManagedBrowserController;
 use hub_core::{constant_time_eq, HubError, DEFAULT_API_PORT};
 use hub_telegram::TelegramBridge;
 use hub_turn_engine::WebTurnEngine;
@@ -136,7 +136,7 @@ pub struct ApiAppState {
     pub engine: Arc<WebTurnEngine>,
     pub assistant: Arc<AssistantService>,
     pub telegram: Arc<TelegramBridge>,
-    pub chrome_host: Option<Arc<ManagedChromeHost>>,
+    pub chrome_host: Option<Arc<dyn ManagedBrowserController>>,
     pub shutdown_tx: Option<watch::Sender<bool>>,
     /// Control token bảo vệ toàn bộ `/admin/*` qua `Authorization: Bearer <token>`.
     pub control_token: String,
@@ -1755,6 +1755,7 @@ mod tests {
             last_used_at_ms: None,
             session_refresh_due: false,
             window_mode: None,
+            prefer_headed: false,
         }];
         let blocked = vec![(
             "gemini".to_string(),

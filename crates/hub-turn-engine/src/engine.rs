@@ -317,6 +317,7 @@ pub struct WebTurnEngine {
     v2_conversations: V2ConversationStore,
     responses_state: ResponsesStateStore,
     config: TurnEngineConfig,
+    default_headed: AtomicBool,
     draining: AtomicBool,
     active_turns: Arc<Mutex<HashMap<String, watch::Sender<bool>>>>,
     live_turns: Arc<Mutex<HashMap<String, LiveTurnInternal>>>,
@@ -345,6 +346,7 @@ impl WebTurnEngine {
         config: TurnEngineConfig,
     ) -> Self {
         let hub_home = telemetry.hub_home().to_path_buf();
+        let default_headed = AtomicBool::new(config.window_mode == BrowserWindowMode::Headed);
         Self {
             host,
             failover,
@@ -357,6 +359,7 @@ impl WebTurnEngine {
             v2_conversations: V2ConversationStore::new(&hub_home),
             responses_state: ResponsesStateStore::new(&hub_home),
             config,
+            default_headed,
             draining: AtomicBool::new(false),
             active_turns: Arc::new(Mutex::new(HashMap::new())),
             live_turns: Arc::new(Mutex::new(HashMap::new())),
@@ -487,7 +490,7 @@ impl WebTurnEngine {
                     profile_id: profile_id.clone(),
                     conversation_key: None,
                     existing_conversation_id: None,
-                    mode: self.config.window_mode,
+                    mode: self.window_mode(),
                 })
                 .await?;
             let res = adapter.generate_image(&surface, input.clone()).await;
@@ -553,7 +556,7 @@ impl WebTurnEngine {
                     profile_id: profile_id.clone(),
                     conversation_key: None,
                     existing_conversation_id: None,
-                    mode: self.config.window_mode,
+                    mode: self.window_mode(),
                 })
                 .await?;
             let res = adapter.synthesize_speech(&surface, input.clone()).await;
@@ -642,6 +645,19 @@ impl WebTurnEngine {
             .lock()
             .map(|m| m.keys().cloned().collect())
             .unwrap_or_default()
+    }
+
+    pub fn window_mode(&self) -> BrowserWindowMode {
+        if self.default_headed.load(Ordering::Relaxed) {
+            BrowserWindowMode::Headed
+        } else {
+            BrowserWindowMode::HeadlessNew
+        }
+    }
+
+    pub fn set_window_mode(&self, mode: BrowserWindowMode) {
+        self.default_headed
+            .store(mode == BrowserWindowMode::Headed, Ordering::Relaxed);
     }
 
     pub fn max_concurrent_turns_per_profile(&self) -> usize {
@@ -816,7 +832,7 @@ impl WebTurnEngine {
                 profile_id: selected_profile,
                 conversation_key: None,
                 existing_conversation_id: None,
-                mode: self.config.window_mode,
+                mode: self.window_mode(),
             })
             .await?;
 
@@ -893,13 +909,28 @@ impl WebTurnEngine {
                 profile_id: selected_profile.clone(),
                 conversation_key: None,
                 existing_conversation_id: None,
-                mode: self.config.window_mode,
+                mode: self.window_mode(),
             })
             .await?;
 
         let res = checker.check_usage_limit(&surface).await;
         let _ = self.host.release_surface(&surface.surface_id, false).await;
-        let snap = res?;
+        let snap = match res {
+            Ok(s) => s,
+            Err(err) => {
+                let msg = err.to_string();
+                if matches!(err, HubError::SafeguardBlocked { .. })
+                    || hub_browser_host::is_unusual_traffic_summary(&msg)
+                {
+                    let _ = self.limits.record_blocked(
+                        provider,
+                        &selected_profile,
+                        &preview_text(&msg, 240),
+                    );
+                }
+                return Err(err);
+            }
+        };
 
         let record = ProfileLimitRecord {
             provider,
@@ -1100,7 +1131,7 @@ impl WebTurnEngine {
                     profile_id: profile_id.clone(),
                     conversation_key: conv_key.clone(),
                     existing_conversation_id: existing_conv_id.clone(),
-                    mode: self.config.window_mode,
+                    mode: self.window_mode(),
                 })
                 .await
             {
@@ -2445,6 +2476,69 @@ mod tests {
         assert_eq!(items[0].documents[0].kind.as_deref(), Some("input_image"));
         assert_eq!(items[0].documents[0].mime_type, "image/png");
         assert!(!items[0].documents[0].bytes.is_empty());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn updates_window_mode_dynamically_and_records_blocked_limit_check() {
+        let tmp =
+            std::env::temp_dir().join(format!("codex-hub-engine-mode-{}", uuid::Uuid::new_v4()));
+        let profiles = ProfileStore::new(&tmp);
+        profiles
+            .create_profile(ProviderId::Claude, "main", Some("Main"))
+            .expect("create profile");
+        profiles
+            .set_auth_status(
+                ProviderId::Claude,
+                "main",
+                hub_browser_host::ProfileAuthStatus::SignedIn,
+            )
+            .expect("sign in");
+
+        struct BlockedLimitProvider;
+        #[async_trait::async_trait]
+        impl UsageLimitProvider for BlockedLimitProvider {
+            async fn check_usage_limit(
+                &self,
+                _surface: &hub_core::AcquiredSurfaceDescriptor,
+            ) -> Result<ProfileUsageSnapshot, HubError> {
+                Err(HubError::SafeguardBlocked {
+                    provider: ProviderId::Claude,
+                    message: "Claude đang bị Cloudflare chặn xác minh".into(),
+                })
+            }
+        }
+
+        let limits = LimitStore::new(&tmp);
+        let failover =
+            ProfileFailoverCoordinator::new(profiles, limits.clone(), FailoverSettings::default());
+        let engine = WebTurnEngine::new(
+            Arc::new(DummyHost),
+            failover,
+            limits.clone(),
+            ModelCatalogStore::new(&tmp),
+            TelemetryStore::new(&tmp),
+            TurnEngineConfig::default(),
+        );
+        assert_eq!(engine.window_mode(), BrowserWindowMode::HeadlessNew);
+        engine.set_window_mode(BrowserWindowMode::Headed);
+        assert_eq!(engine.window_mode(), BrowserWindowMode::Headed);
+        engine.set_window_mode(BrowserWindowMode::HeadlessNew);
+        assert_eq!(engine.window_mode(), BrowserWindowMode::HeadlessNew);
+
+        engine.register_usage_limit(ProviderId::Claude, Arc::new(BlockedLimitProvider));
+        let err = engine
+            .refresh_limits_with_options(ProviderId::Claude, Some("main"), true)
+            .await
+            .expect_err("should fail blocked");
+        assert!(matches!(err, HubError::SafeguardBlocked { .. }));
+
+        let rec = limits
+            .get_record(ProviderId::Claude, "main")
+            .expect("get record")
+            .expect("record exists");
+        assert_eq!(rec.status, LimitStatus::Blocked);
 
         let _ = fs::remove_dir_all(&tmp);
     }

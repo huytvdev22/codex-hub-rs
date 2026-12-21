@@ -33,6 +33,8 @@ pub struct ProfileMeta {
     pub last_used_at_ms: Option<u64>,
     #[serde(default)]
     pub session_refresh_reminder_at_ms: Option<u64>,
+    #[serde(default)]
+    pub prefer_headed: bool,
 }
 
 impl ProfileMeta {
@@ -150,6 +152,7 @@ impl ProfileStore {
             updated_at_ms: now,
             last_used_at_ms: None,
             session_refresh_reminder_at_ms: None,
+            prefer_headed: false,
         };
         self.save_meta(&meta_path, &meta)?;
         Ok(meta)
@@ -278,6 +281,20 @@ impl ProfileStore {
         })
     }
 
+    /// Lưu tùy chọn ưu tiên chạy cửa sổ thật (`Headed`) cho profile để các turn sau không tự hạ xuống `HeadlessNew`.
+    pub fn set_prefer_headed(
+        &self,
+        provider: ProviderId,
+        profile_id: &str,
+        prefer_headed: bool,
+    ) -> Result<ProfileMeta, HubError> {
+        let now = unix_now_ms();
+        self.update_meta(provider, profile_id, |meta| {
+            meta.prefer_headed = prefer_headed;
+            meta.updated_at_ms = now;
+        })
+    }
+
     pub fn touch_last_used(
         &self,
         provider: ProviderId,
@@ -389,6 +406,20 @@ mod tests {
             .expect("resume");
         assert!(!resumed.disabled);
 
+        let headed = store
+            .set_prefer_headed(ProviderId::Gemini, "main", true)
+            .expect("prefer headed");
+        assert!(headed.prefer_headed);
+        let loaded = store
+            .get_profile(ProviderId::Gemini, "main")
+            .expect("get")
+            .expect("some");
+        assert!(loaded.prefer_headed);
+        let unheaded = store
+            .set_prefer_headed(ProviderId::Gemini, "main", false)
+            .expect("clear prefer headed");
+        assert!(!unheaded.prefer_headed);
+
         assert!(store
             .delete_profile(ProviderId::Gemini, "main")
             .expect("delete"));
@@ -398,5 +429,21 @@ mod tests {
         assert!(store.list_profiles(None).expect("list empty").is_empty());
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn legacy_meta_json_defaults_prefer_headed_to_false() {
+        let raw = r#"{
+            "id": "legacy",
+            "provider": "chat-gpt",
+            "displayName": "Legacy",
+            "disabled": false,
+            "authStatus": "signed_in",
+            "createdAtMs": 1,
+            "updatedAtMs": 1,
+            "lastUsedAtMs": null
+        }"#;
+        let meta: ProfileMeta = serde_json::from_str(raw).expect("deserialize legacy meta");
+        assert!(!meta.prefer_headed);
     }
 }

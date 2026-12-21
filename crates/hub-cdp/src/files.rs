@@ -62,6 +62,10 @@ pub async fn attach_in_memory_files(
         return Ok(0);
     }
 
+    if session.is_webview() {
+        return attach_via_data_transfer(session, input_selector, files, timeout).await;
+    }
+
     match mode {
         FileAttachMode::DataTransfer => {
             attach_via_data_transfer(session, input_selector, files, timeout).await

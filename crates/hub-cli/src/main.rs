@@ -466,6 +466,7 @@ fn build_gemini_runtime(
     headed: bool,
 ) -> (Arc<ManagedChromeHost>, Arc<WebTurnEngine>) {
     let max_per_profile = hub_config.max_concurrent_turns_per_profile.clamp(1, 4);
+    let effective_headed = headed || hub_config.show_browser_during_turns;
     let host = Arc::new(ManagedChromeHost::new(ManagedChromeHostConfig::new(
         hub_home, hub_config,
     )));
@@ -479,7 +480,7 @@ fn build_gemini_runtime(
         ModelCatalogStore::new(hub_home),
         TelemetryStore::new(hub_home),
         TurnEngineConfig {
-            window_mode: if headed {
+            window_mode: if effective_headed {
                 BrowserWindowMode::Headed
             } else {
                 BrowserWindowMode::HeadlessNew

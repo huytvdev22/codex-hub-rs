@@ -11,8 +11,8 @@ use hub_cdp::{
 };
 use hub_core::{
     AcquiredSurfaceDescriptor, DiscoveredModel, HubError, ModelDiscoveryProvider,
-    ProfileUsageSnapshot, ProviderId, TurnTimingBreakdown, UsageLimitProvider, WebTextTurnInput,
-    WebTextTurnOutput, WebTextTurnProvider,
+    ProfileUsageSnapshot, ProviderId, TurnExecutionPhase, TurnPhaseSink, TurnTimingBreakdown,
+    UsageLimitProvider, WebTextTurnInput, WebTextTurnOutput, WebTextTurnProvider,
 };
 use hub_protocol::html_to_clean_markdown;
 use selectors::*;
@@ -245,7 +245,7 @@ async fn wait_for_composer(
                 return Err(HubError::SafeguardBlocked {
                     provider: ProviderId::ChatGpt,
                     message: format!(
-                        "ChatGPT đang bị Cloudflare chặn xác minh ({reason}; url={url}, title={title}). Đã dừng ngay để tránh treo/retry lặp."
+                        "ChatGPT đang bị Cloudflare chặn xác minh ({reason}; url={url}, title={title}). Hãy bấm Show Browser trên Dashboard/Setup để tự xác minh và giữ chế độ Headed."
                     ),
                 });
             }
@@ -312,7 +312,7 @@ impl ChatGptAdapter {
     ) -> Result<(CdpPageSession, u64), HubError> {
         {
             let mut map = self.sessions.lock().await;
-            map.retain(|_, s| !s.connection().is_closed());
+            map.retain(|_, s| !s.is_closed());
             if let Some(cached) = map.get(&surface.cdp_ws_url) {
                 return Ok((cached.clone(), 0));
             }
@@ -338,7 +338,7 @@ impl ChatGptAdapter {
             return Err(HubError::SafeguardBlocked {
                 provider: ProviderId::ChatGpt,
                 message: format!(
-                    "ChatGPT đang bị Cloudflare chặn xác minh ({reason}; url={url}, title={title}). Đã dừng ngay để tránh treo/retry lặp."
+                    "ChatGPT đang bị Cloudflare chặn xác minh ({reason}; url={url}, title={title}). Hãy bấm Show Browser trên Dashboard/Setup để tự xác minh và giữ chế độ Headed."
                 ),
             });
         }
@@ -398,8 +398,23 @@ impl WebTextTurnProvider for ChatGptAdapter {
         surface: &AcquiredSurfaceDescriptor,
         input: WebTextTurnInput,
     ) -> Result<WebTextTurnOutput, HubError> {
+        self.run_text_turn_with_sink(surface, input, None).await
+    }
+
+    async fn run_text_turn_with_sink(
+        &self,
+        surface: &AcquiredSurfaceDescriptor,
+        input: WebTextTurnInput,
+        phase_sink: Option<Arc<dyn TurnPhaseSink>>,
+    ) -> Result<WebTextTurnOutput, HubError> {
+        let notify_phase = |phase: TurnExecutionPhase| {
+            if let Some(sink) = &phase_sink {
+                sink.on_phase(phase);
+            }
+        };
         let turn_start = Instant::now();
         let (session, cdp_connect_ms) = self.get_or_connect_session(surface).await?;
+        notify_phase(TurnExecutionPhase::Navigating);
         let target_url = input
             .existing_conversation_id
             .as_deref()
@@ -433,10 +448,12 @@ impl WebTextTurnProvider for ChatGptAdapter {
             Duration::from_secs(2),
         )
         .await;
+        notify_phase(TurnExecutionPhase::SelectingModel);
         let model_select_ms = self
             .select_model_if_needed(&session, &input.model_slug)
             .await;
 
+        notify_phase(TurnExecutionPhase::Submitting);
         let mut prompt_to_send = input.prompt.clone();
         if !input.documents.is_empty() {
             let files: Vec<InMemoryFile> =
@@ -492,6 +509,7 @@ impl WebTextTurnProvider for ChatGptAdapter {
             press_key(&session, "Enter", "Enter", 13, Some("\r")).await;
         }
         let time_to_submit_ms = turn_start.elapsed().as_millis() as u64;
+        notify_phase(TurnExecutionPhase::Generating);
 
         let stop_sel_json =
             serde_json::to_string(CHATGPT_STOP_BUTTON).unwrap_or_else(|_| "\"\"".to_string());
@@ -502,6 +520,7 @@ impl WebTextTurnProvider for ChatGptAdapter {
         let mut last_activity = Instant::now();
         let mut last_len = 0usize;
         let mut stable_cycles = 0u32;
+        let mut consecutive_eval_errors = 0u32;
 
         let raw_html = loop {
             if turn_start.elapsed() >= hard_timeout {
@@ -515,6 +534,11 @@ impl WebTextTurnProvider for ChatGptAdapter {
                     elapsed_ms: last_activity.elapsed().as_millis() as u64,
                     message: "ChatGPT ngừng cập nhật quá thời gian chờ.".to_string(),
                 });
+            }
+            if session.is_closed() {
+                return Err(HubError::Upstream(
+                    "Cửa sổ/phiên trình duyệt ChatGPT đã bị đóng giữa chừng.".to_string(),
+                ));
             }
             let poll_js = format!(
                 r#"(() => {{
@@ -531,10 +555,24 @@ impl WebTextTurnProvider for ChatGptAdapter {
                     return {{ count: msgs.length, generating, html, len: txt.length, errText }};
                 }})()"#
             );
-            let val = session
-                .eval_value(&poll_js, Duration::from_secs(5))
-                .await
-                .unwrap_or(serde_json::Value::Null);
+            let val = match session.eval_value(&poll_js, Duration::from_secs(5)).await {
+                Ok(v) => {
+                    consecutive_eval_errors = 0;
+                    v
+                }
+                Err(err) => {
+                    if session.is_closed() {
+                        return Err(HubError::Upstream(
+                            "Cửa sổ/phiên trình duyệt ChatGPT đã bị đóng giữa chừng.".to_string(),
+                        ));
+                    }
+                    consecutive_eval_errors += 1;
+                    if consecutive_eval_errors >= 3 {
+                        return Err(err);
+                    }
+                    serde_json::Value::Null
+                }
+            };
             let err_text = val.get("errText").and_then(|v| v.as_str()).unwrap_or("");
             if let Some(limit_msg) = detect_chatgpt_limit_message(err_text) {
                 return Err(HubError::QuotaExhausted {
@@ -569,6 +607,7 @@ impl WebTextTurnProvider for ChatGptAdapter {
 
         let copy_sel_json = serde_json::to_string(CHATGPT_COPY_ASSISTANT_BUTTON)
             .unwrap_or_else(|_| "\"\"".to_string());
+        notify_phase(TurnExecutionPhase::Extracting);
         let clicked_copy: bool = session
             .eval_json(
                 &format!(
@@ -708,6 +747,26 @@ impl UsageLimitProvider for ChatGptAdapter {
         surface: &AcquiredSurfaceDescriptor,
     ) -> Result<ProfileUsageSnapshot, HubError> {
         let (session, _) = self.get_or_connect_session(surface).await?;
+        let cur_url: String = session
+            .eval_json("location.href", Duration::from_secs(3))
+            .await
+            .unwrap_or_default();
+        if !cur_url.starts_with(self.base_url()) {
+            session
+                .navigate(self.base_url(), Duration::from_secs(20))
+                .await?;
+        }
+        let after_url: String = session
+            .eval_json("location.href", Duration::from_secs(3))
+            .await
+            .unwrap_or_default();
+        if is_chatgpt_auth_url(&after_url) {
+            return Err(HubError::AuthRequired {
+                provider: ProviderId::ChatGpt,
+                profile_id: surface.profile_id.clone(),
+                message: "Phiên ChatGPT chưa đăng nhập hoặc đã hết hạn.".to_string(),
+            });
+        }
         self.check_cloudflare(&session, &surface.profile_id).await?;
         let err_sel_json =
             serde_json::to_string(CHATGPT_ERROR_BANNER).unwrap_or_else(|_| "\"\"".to_string());

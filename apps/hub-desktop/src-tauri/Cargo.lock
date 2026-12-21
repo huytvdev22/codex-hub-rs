@@ -1720,6 +1720,7 @@ dependencies = [
 name = "hub-cdp"
 version = "1.4.7"
 dependencies = [
+ "async-trait",
  "base64 0.22.1",
  "futures-util",
  "hub-core",
@@ -1766,9 +1767,11 @@ dependencies = [
  "adapter-duck-ai",
  "adapter-gemini",
  "adapter-m365",
+ "async-trait",
  "hub-api",
  "hub-assistant",
  "hub-browser-host",
+ "hub-cdp",
  "hub-codex-integration",
  "hub-core",
  "hub-telegram",

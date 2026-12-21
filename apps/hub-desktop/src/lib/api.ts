@@ -30,6 +30,7 @@ export interface ProfileItem {
   sessionRefreshReminderAtMs?: number | null;
   sessionRefreshDue?: boolean;
   windowMode?: "headed" | "headless-new" | null;
+  preferHeaded?: boolean;
 }
 
 export interface ModelItem {
@@ -96,6 +97,7 @@ export interface HubSettings {
   useSavedChats?: boolean;
   connectorName?: string;
   disableCodexAutoCompact?: boolean;
+  browserEngine?: "auto" | "webview" | "chrome";
 }
 
 export interface DetectedBrowser {
@@ -866,6 +868,7 @@ export interface DashboardProfileHealth {
   lastUsedAtMs: number | null;
   sessionRefreshDue: boolean;
   windowMode?: "headed" | "headless-new" | null;
+  preferHeaded?: boolean;
 }
 
 export interface DashboardResources {
@@ -879,6 +882,10 @@ export interface DashboardResources {
   extensionProcs: number;
   defunctCount: number;
   cacheBytes: number;
+  webviewRssMb?: number;
+  webviewCpuPct?: number;
+  webviewProcs?: number;
+  webviewTabs?: number;
 }
 
 export interface DashboardTodayStats {

@@ -30,7 +30,9 @@ pub use failover_stores::{
     ProfileFailoverSettingsStore, ProfileQuotaCycleStore, QuotaCycleRecord, ThreadProfileBinding,
     ThreadProfileBindingStore,
 };
-pub use host::{ManagedChromeHost, ManagedChromeHostConfig, ProfileRuntimeInfo};
+pub use host::{
+    ManagedBrowserController, ManagedChromeHost, ManagedChromeHostConfig, ProfileRuntimeInfo,
+};
 pub use limits::{
     classify_limit_status, is_active_blocked_record, is_unusual_traffic_summary,
     normalize_model_slug, LimitStatus, LimitStore, ProfileLimitRecord, BLOCKED_STATUS_TTL_MS,

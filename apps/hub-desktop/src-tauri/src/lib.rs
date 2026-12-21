@@ -1,6 +1,8 @@
-//! Tauri v2 Control Center cho `codex-hub-rs` — chạy gateway & `ManagedChromeHost` in-process.
-//! Khi đóng cửa sổ xuống System Tray, hủy cửa sổ WebView để giải phóng ~118 MB WebKit helper
-//! trong khi giữ nguyên Axum Gateway, `ManagedChromeHost` và `TelegramBridge` hoạt động 100%.
+//! Tauri v2 Control Center cho `codex-hub-rs` — chạy gateway, `TauriWebviewHost` & `ManagedChromeHost` in-process.
+//! Khi đóng cửa sổ chính xuống System Tray, hủy cửa sổ WebView chính để giải phóng RAM WebKit helper
+//! trong khi giữ nguyên Axum Gateway, `HybridDesktopHost` và `TelegramBridge` hoạt động 100%.
+
+mod webview_host;
 
 use adapter_ai_studio::AiStudioAdapter;
 use adapter_chatgpt::ChatGptAdapter;
@@ -11,8 +13,8 @@ use adapter_m365::M365CopilotAdapter;
 use hub_api::{serve_api_with_listener, ApiAppState, ApiServerConfig, HttpTurnCounter};
 use hub_assistant::AssistantService;
 use hub_browser_host::{
-    LimitStore, ManagedChromeHost, ManagedChromeHostConfig, ProfileFailoverCoordinator,
-    ProfileStore,
+    LimitStore, ManagedBrowserController, ManagedChromeHost, ManagedChromeHostConfig,
+    ProfileFailoverCoordinator, ProfileStore,
 };
 use hub_core::{
     ensure_private_dir, load_or_create_control_token, resolve_hub_home, BrowserWindowMode,
@@ -27,6 +29,7 @@ use tauri::menu::{Menu, MenuItem};
 use tauri::tray::TrayIconBuilder;
 use tauri::{Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder};
 use tokio::sync::watch;
+use webview_host::{HybridDesktopHost, TauriWebviewHost};
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -41,7 +44,7 @@ pub struct GatewayInfo {
 struct DesktopRuntimeState {
     info: GatewayInfo,
     startup_error: Arc<std::sync::Mutex<Option<String>>>,
-    chrome_host: Arc<ManagedChromeHost>,
+    browser_host: Arc<dyn ManagedBrowserController>,
     telegram: Arc<TelegramBridge>,
     shutdown_tx: watch::Sender<bool>,
     quit_requested: Arc<AtomicBool>,
@@ -84,21 +87,37 @@ pub fn run() {
         port: config.port,
     };
 
+    let webview_host = Arc::new(TauriWebviewHost::new(
+        &hub_home,
+        config.low_resource.clone(),
+    ));
     let chrome_host = Arc::new(ManagedChromeHost::new(ManagedChromeHostConfig::new(
         &hub_home,
         config.clone(),
     )));
+    let hybrid_host = Arc::new(HybridDesktopHost::new(
+        webview_host.clone(),
+        chrome_host.clone(),
+        config.browser_engine,
+    ));
+    let controller: Arc<dyn ManagedBrowserController> = hybrid_host.clone();
+    let initial_engine_mode = config.browser_engine;
+
     let profiles = ProfileStore::new(&hub_home);
     let limits = LimitStore::new(&hub_home);
     let failover = ProfileFailoverCoordinator::with_hub_home(&hub_home, profiles, limits.clone());
     let engine = Arc::new(WebTurnEngine::new(
-        chrome_host.clone(),
+        hybrid_host.clone(),
         failover,
         limits,
         ModelCatalogStore::new(&hub_home),
         TelemetryStore::new(&hub_home),
         TurnEngineConfig {
-            window_mode: BrowserWindowMode::HeadlessNew,
+            window_mode: if config.show_browser_during_turns {
+                BrowserWindowMode::Headed
+            } else {
+                BrowserWindowMode::HeadlessNew
+            },
             max_concurrent_turns_per_profile: config.max_concurrent_turns_per_profile.clamp(1, 4),
             ..TurnEngineConfig::default()
         },
@@ -150,7 +169,7 @@ pub fn run() {
         engine,
         assistant,
         telegram: telegram.clone(),
-        chrome_host: Some(chrome_host.clone()),
+        chrome_host: Some(controller.clone()),
         shutdown_tx: Some(shutdown_tx.clone()),
         control_token,
         http_turns: Arc::new(HttpTurnCounter::default()),
@@ -162,13 +181,15 @@ pub fn run() {
     let runtime_state = DesktopRuntimeState {
         info,
         startup_error: startup_error.clone(),
-        chrome_host: chrome_host.clone(),
+        browser_host: controller.clone(),
         telegram: telegram.clone(),
         shutdown_tx,
         quit_requested: quit_requested.clone(),
     };
 
-    let server_host = chrome_host;
+    let server_host = controller;
+    let server_wv = webview_host;
+    let server_chrome = chrome_host;
     let server_tg = telegram;
     let server_quit = quit_requested;
     let server_err = startup_error;
@@ -178,7 +199,10 @@ pub fn run() {
         server_shutdown_tx,
         shutdown_rx,
         server_host,
+        server_wv,
+        server_chrome,
         server_tg,
+        initial_engine_mode,
     ));
 
     let app = tauri::Builder::default()
@@ -193,9 +217,15 @@ pub fn run() {
                 server_shutdown_tx,
                 shutdown_rx,
                 server_host,
+                server_wv,
+                server_chrome,
                 server_tg,
+                initial_engine_mode,
             )) = server_slot.take()
             {
+                // Gắn AppHandle vào TauriWebviewHost trước khi mở HTTP listener để mọi request dùng được ngay.
+                server_wv.attach_app_handle(app.handle().clone());
+
                 let handle_for_exit = app.handle().clone();
                 let quit_for_exit = server_quit.clone();
                 let err_store = server_err.clone();
@@ -205,6 +235,7 @@ pub fn run() {
                     };
                     let handle_for_emit = handle_for_exit.clone();
                     let rx_check = shutdown_rx.clone();
+                    let mut reaper_shutdown = shutdown_rx.clone();
                     let host = api_cfg.host.clone();
                     let port = api_cfg.port;
                     rt.block_on(async move {
@@ -239,7 +270,6 @@ pub fn run() {
                             }
                         };
 
-                        // Đồng bộ nóng catalog.json và model_catalog_json cho Codex Desktop (nếu đang trỏ về gateway này).
                         let _ = app_state.engine.catalog().sync_codex_catalog_file();
                         let _ = hub_codex_integration::sync_codex_model_catalog_config(
                             &app_state.hub_home,
@@ -247,7 +277,34 @@ pub fn run() {
                             &format!("http://{host}:{port}/v1"),
                         );
 
-                        // Chỉ khởi động TelegramBridge sau khi bind cổng thành công để tránh `409 Conflict` khi mở trùng app.
+                        // Dọn nền các tiến trình Chrome mồ côi của những provider đang chạy Native WebView.
+                        let startup_chrome = server_chrome.clone();
+                        tokio::spawn(async move {
+                            startup_chrome
+                                .cleanup_chrome_for_engine(initial_engine_mode)
+                                .await;
+                        });
+
+                        // Thu hồi định kỳ các tab Native WebView ẩn đã idle quá TTL.
+                        let reaper_wv = server_wv.clone();
+                        tokio::spawn(async move {
+                            let mut ticker = tokio::time::interval(std::time::Duration::from_secs(30));
+                            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                            ticker.tick().await;
+                            loop {
+                                tokio::select! {
+                                    _ = ticker.tick() => {
+                                        let _ = reaper_wv.reap_idle_surfaces().await;
+                                    }
+                                    res = reaper_shutdown.changed() => {
+                                        if res.is_err() || *reaper_shutdown.borrow() {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        });
+
                         if let Ok(tg_cfg) = server_tg.get_config() {
                             if tg_cfg.enabled && !tg_cfg.bot_token.trim().is_empty() {
                                 if let Err(err) = server_tg.start() {
@@ -291,9 +348,9 @@ pub fn run() {
                             st.quit_requested.store(true, Ordering::Release);
                             st.telegram.stop();
                             let _ = st.shutdown_tx.send(true);
-                            let ch = st.chrome_host.clone();
+                            let bh = st.browser_host.clone();
                             let _ =
-                                tokio::runtime::Runtime::new().map(|rt| rt.block_on(ch.shutdown()));
+                                tokio::runtime::Runtime::new().map(|rt| rt.block_on(bh.shutdown()));
                         }
                         app_handle.exit(0);
                     }
@@ -305,7 +362,7 @@ pub fn run() {
             let _ = tray.build(app)?;
             Ok(())
         })
-        // Không prevent_close ở WindowEvent để WKWebView tự destroy, giải phóng RAM WebKit helpers.
+        // Không prevent_close ở WindowEvent để WKWebView cửa sổ chính tự destroy, giải phóng RAM WebKit helpers.
         .build(tauri::generate_context!());
 
     if let Ok(built) = app {
@@ -320,8 +377,8 @@ pub fn run() {
                 } else if let Some(st) = app_handle.try_state::<DesktopRuntimeState>() {
                     st.telegram.stop();
                     let _ = st.shutdown_tx.send(true);
-                    let ch = st.chrome_host.clone();
-                    let _ = tokio::runtime::Runtime::new().map(|rt| rt.block_on(ch.shutdown()));
+                    let bh = st.browser_host.clone();
+                    let _ = tokio::runtime::Runtime::new().map(|rt| rt.block_on(bh.shutdown()));
                 }
             }
         });

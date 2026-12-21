@@ -341,6 +341,25 @@ export function SettingsPage({
 
       <div className="card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
         <strong>{t("settings.advancedTitle")}</strong>
+        <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+          <span className="mono" style={{ fontSize: 12, color: "var(--color-text-secondary)" }}>
+            {t("settings.browserEngine")}
+          </span>
+          <select
+            className="input"
+            value={settings.browserEngine ?? "webview"}
+            onChange={(e) =>
+              setSettings({
+                ...settings,
+                browserEngine: e.target.value as "auto" | "webview" | "chrome",
+              })
+            }
+          >
+            <option value="webview">{t("settings.browserEngineWebview")}</option>
+            <option value="auto">{t("settings.browserEngineAuto")}</option>
+            <option value="chrome">{t("settings.browserEngineChrome")}</option>
+          </select>
+        </label>
         <label className="between">
           <span style={{ fontSize: 13 }}>{t("settings.showBrowserDuringTurns")}</span>
           <input
