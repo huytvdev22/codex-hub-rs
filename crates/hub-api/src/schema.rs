@@ -98,6 +98,9 @@ impl From<ModelCatalogEntry> for ModelObject {
 pub struct ModelsListResponse {
     pub object: String,
     pub data: Vec<ModelObject>,
+    /// Danh sách model chuẩn Codex Desktop/CLI (chỉ trả ở `/v1/models` và `/clients/assistant/v1/models`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub models: Option<Vec<Value>>,
     /// Trạng thái bật/tắt của từng provider (chỉ trả ở `/admin/models*`, bỏ qua ở `/v1/models`).
     #[serde(
         rename = "providerEnabled",

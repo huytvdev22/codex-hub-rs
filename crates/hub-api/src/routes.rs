@@ -566,13 +566,42 @@ pub async fn healthz(State(state): State<ApiAppState>) -> Json<HealthzResponse> 
     responses((status = 200, description = "Danh sách model khả dụng", body = ModelsListResponse))
 )]
 pub async fn list_models(State(state): State<ApiAppState>) -> Response {
+    let codex_models = state
+        .engine
+        .catalog()
+        .sync_codex_catalog_file()
+        .unwrap_or_default();
     match state.engine.catalog().list_enabled_models() {
-        Ok(models) => Json(ModelsListResponse {
-            object: "list".to_string(),
-            data: models.into_iter().map(ModelObject::from).collect(),
-            provider_enabled: None,
-        })
-        .into_response(),
+        Ok(models) => {
+            let payload = ModelsListResponse {
+                object: "list".to_string(),
+                data: models.into_iter().map(ModelObject::from).collect(),
+                models: Some(codex_models),
+                provider_enabled: None,
+            };
+            let body = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string());
+            let mut hasher = <sha2::Sha256 as sha2::Digest>::new();
+            sha2::Digest::update(&mut hasher, body.as_bytes());
+            let digest = sha2::Digest::finalize(hasher);
+            let mut etag_hex = String::with_capacity(32);
+            for b in &digest[..16] {
+                use std::fmt::Write;
+                let _ = write!(&mut etag_hex, "{b:02x}");
+            }
+            let etag = format!("W/\"{etag_hex}\"");
+            (
+                axum::http::StatusCode::OK,
+                [
+                    (
+                        axum::http::header::CONTENT_TYPE,
+                        "application/json".to_string(),
+                    ),
+                    (axum::http::header::ETAG, etag),
+                ],
+                body,
+            )
+                .into_response()
+        }
         Err(err) => error_response(&err),
     }
 }
@@ -825,6 +854,7 @@ pub async fn admin_get_models(State(state): State<ApiAppState>) -> Response {
         Ok(models) => Json(ModelsListResponse {
             object: "list".to_string(),
             data: models.into_iter().map(ModelObject::from).collect(),
+            models: None,
             provider_enabled,
         })
         .into_response(),
@@ -903,6 +933,7 @@ pub async fn admin_models_reset(State(state): State<ApiAppState>) -> Response {
             Json(ModelsListResponse {
                 object: "list".to_string(),
                 data: models.into_iter().map(ModelObject::from).collect(),
+                models: None,
                 provider_enabled,
             })
             .into_response()

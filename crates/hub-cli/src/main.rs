@@ -533,6 +533,12 @@ async fn run_serve(
     };
 
     let (chrome_host, engine) = build_gemini_runtime(&hub_home, config, headed);
+    let _ = engine.catalog().sync_codex_catalog_file();
+    let _ = hub_codex_integration::sync_codex_model_catalog_config(
+        &hub_home,
+        None,
+        &format!("http://{}:{}/v1", api_cfg.host, api_cfg.port),
+    );
     let gemini_profiles = chrome_host
         .profiles()
         .list_profiles(Some(ProviderId::Gemini))?

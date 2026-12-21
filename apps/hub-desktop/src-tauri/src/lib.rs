@@ -237,6 +237,14 @@ pub fn run() {
                             }
                         };
 
+                        // Đồng bộ nóng catalog.json và model_catalog_json cho Codex Desktop (nếu đang trỏ về gateway này).
+                        let _ = app_state.engine.catalog().sync_codex_catalog_file();
+                        let _ = hub_codex_integration::sync_codex_model_catalog_config(
+                            &app_state.hub_home,
+                            None,
+                            &format!("http://{host}:{port}/v1"),
+                        );
+
                         // Chỉ khởi động TelegramBridge sau khi bind cổng thành công để tránh `409 Conflict` khi mở trùng app.
                         if let Ok(tg_cfg) = server_tg.get_config() {
                             if tg_cfg.enabled && !tg_cfg.bot_token.trim().is_empty() {

@@ -786,9 +786,13 @@ mod tests {
             )
             .await
             .unwrap();
+        let has_etag = r.headers().get("etag").is_some();
         let models: Value = serde_json::from_str(&read_body_string(r).await).unwrap();
+        assert!(has_etag, "/v1/models phải trả header ETag");
         assert_eq!(models["data"][0]["id"], "gemini/auto");
         assert_eq!(models["data"][0]["priority"], 0);
+        assert_eq!(models["models"][0]["slug"], "gemini/auto");
+        assert!(tmp.join("catalog.json").is_file());
 
         // GET /v1/responses -> 426
         let r = app

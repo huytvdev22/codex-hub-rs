@@ -49,6 +49,8 @@ pub struct InstalledIntegrationState {
     pub subagent_protocol: SubagentProtocol,
     pub agent_max_depth: Option<u32>,
     pub interrupt_hook_command: Option<String>,
+    #[serde(default)]
+    pub model_catalog_json: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -64,6 +66,8 @@ pub struct CodexIntegrationJournal {
     pub previous_multi_agent: PreviousLine,
     pub previous_multi_agent_v2: PreviousLine,
     pub previous_agent_max_depth: PreviousLine,
+    #[serde(default)]
+    pub previous_model_catalog_json: PreviousLine,
     pub line_ending: String,
     pub trailing_newline: bool,
 }

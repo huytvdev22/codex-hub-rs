@@ -9,6 +9,8 @@ use std::fs;
 use std::path::PathBuf;
 
 const CATALOG_FILE_NAME: &str = "models-catalog.json";
+pub const CODEX_CATALOG_FILE_NAME: &str = "catalog.json";
+const CODEX_AUTO_COMPACT_DISABLED_LIMIT: u64 = 999_999_999;
 
 /// Một mục model trong catalog trung tâm.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -99,6 +101,30 @@ impl ModelCatalogStore {
 
     pub fn file_path(&self) -> PathBuf {
         self.hub_home.join(CATALOG_FILE_NAME)
+    }
+
+    pub fn codex_catalog_path(&self) -> PathBuf {
+        self.hub_home.join(CODEX_CATALOG_FILE_NAME)
+    }
+
+    /// Dựng mảng model JSON chuẩn Codex Desktop/CLI (`{ "models": [...] }`) từ các model đang bật.
+    pub fn build_codex_catalog_entries(&self) -> Result<Vec<serde_json::Value>, HubError> {
+        let enabled = self.list_enabled_models()?;
+        Ok(enabled.iter().map(entry_to_codex_catalog_json).collect())
+    }
+
+    /// Ghi đồng bộ `<hub_home>/catalog.json` (atomic `0600`) khi nội dung thay đổi.
+    pub fn sync_codex_catalog_file(&self) -> Result<Vec<serde_json::Value>, HubError> {
+        let entries = self.build_codex_catalog_entries()?;
+        let payload = serde_json::json!({ "models": entries });
+        let bytes = serde_json::to_vec_pretty(&payload)
+            .map_err(|e| HubError::Internal(format!("Serialize catalog.json lỗi: {e}")))?;
+        let path = self.codex_catalog_path();
+        let unchanged = fs::read(&path).map(|old| old == bytes).unwrap_or(false);
+        if !unchanged {
+            atomic_write_private_file(&path, &bytes)?;
+        }
+        Ok(entries)
     }
 
     pub fn list_models(&self) -> Result<Vec<ModelCatalogEntry>, HubError> {
@@ -204,6 +230,7 @@ impl ModelCatalogStore {
             .entry(provider.as_slug().to_string())
             .or_insert(true);
         self.save(&file)?;
+        let _ = self.sync_codex_catalog_file();
         Ok(file.models)
     }
 
@@ -230,6 +257,7 @@ impl ModelCatalogStore {
         }
         let cloned = entry.clone();
         self.save(&file)?;
+        let _ = self.sync_codex_catalog_file();
         Ok(cloned)
     }
 
@@ -241,12 +269,15 @@ impl ModelCatalogStore {
         let mut file = self.load_or_default()?;
         file.provider_enabled
             .insert(provider.as_slug().to_string(), enabled);
-        self.save(&file)
+        self.save(&file)?;
+        let _ = self.sync_codex_catalog_file();
+        Ok(())
     }
 
     pub fn reset_defaults(&self) -> Result<Vec<ModelCatalogEntry>, HubError> {
         let default = CatalogFile::default();
         self.save(&default)?;
+        let _ = self.sync_codex_catalog_file();
         Ok(default.models)
     }
 
@@ -270,6 +301,72 @@ impl ModelCatalogStore {
             .map_err(|e| HubError::Internal(format!("Serialize models-catalog.json lỗi: {e}")))?;
         atomic_write_private_file(&self.file_path(), &bytes)
     }
+}
+
+fn entry_to_codex_catalog_json(m: &ModelCatalogEntry) -> serde_json::Value {
+    let default_level = m.reasoning_override.clone().unwrap_or_else(|| {
+        if m.supports_reasoning {
+            "medium"
+        } else {
+            "low"
+        }
+        .to_string()
+    });
+    let supported_levels = if m.supports_reasoning {
+        serde_json::json!([
+            { "effort": "low", "description": "Quick" },
+            { "effort": "medium", "description": "Balanced" },
+            { "effort": "high", "description": "Deeper" }
+        ])
+    } else {
+        serde_json::json!([
+            { "effort": "low", "description": "Quick" },
+            { "effort": "medium", "description": "Balanced" }
+        ])
+    };
+    serde_json::json!({
+        "base_instructions": "You are Codex, a coding assistant. Answer the user's questions and help them solve tasks.",
+        "shell_type": "unified_exec",
+        "visibility": "list",
+        "supported_in_api": true,
+        "priority": m.priority,
+        "additional_speed_tiers": [],
+        "service_tiers": [],
+        "available_access_programs": { "cyber": ["standard"] },
+        "availability_nux": null,
+        "upgrade": null,
+        "model_messages": null,
+        "include_skills_usage_instructions": false,
+        "include_plugin_usage_instructions": false,
+        "include_apps_usage_instructions": false,
+        "default_reasoning_summary": "none",
+        "support_verbosity": true,
+        "default_verbosity": "low",
+        "apply_patch_tool_type": "freeform",
+        "web_search_tool_type": "text_and_image",
+        "truncation_policy": { "mode": "tokens", "limit": 10000 },
+        "supports_image_detail_original": true,
+        "supports_search_tool": true,
+        "supports_experimental_context": false,
+        "use_responses_lite": true,
+        "supports_reasoning_effort_updates": true,
+        "node_repl_auto_review_required": false,
+        "node_repl_disabled": false,
+        "tool_mode": null,
+        "experimental_supported_tools": [],
+        "default_service_tier": null,
+        "slug": m.id,
+        "display_name": m.display_name,
+        "description": format!("{} via Codex Hub", m.display_name),
+        "input_modalities": ["text", "image"],
+        "multi_agent_version": "v1",
+        "default_reasoning_level": default_level,
+        "supported_reasoning_levels": supported_levels,
+        "context_window": 1_000_000,
+        "max_context_window": 1_000_000,
+        "effective_context_window_percent": 90,
+        "auto_compact_token_limit": CODEX_AUTO_COMPACT_DISABLED_LIMIT
+    })
 }
 
 fn sort_catalog_models(models: &mut [ModelCatalogEntry]) {
@@ -315,6 +412,39 @@ mod tests {
         store.reset_defaults().expect("reset");
         let reset = store.list_provider_enabled().expect("after reset");
         assert_eq!(reset.get("chatgpt"), Some(&true));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn writes_codex_catalog_json_only_with_enabled_models() {
+        let tmp = std::env::temp_dir().join(format!("codex-hub-codex-cat-{}", Uuid::new_v4()));
+        let store = ModelCatalogStore::new(&tmp);
+
+        let entries = store.sync_codex_catalog_file().expect("sync catalog");
+        assert!(entries.iter().any(|e| e["slug"] == "gemini/auto"));
+        assert!(entries.iter().any(|e| e["slug"] == "m365-copilot/auto"));
+
+        let raw = fs::read_to_string(store.codex_catalog_path()).expect("read catalog.json");
+        let parsed: serde_json::Value = serde_json::from_str(&raw).expect("parse catalog.json");
+        assert_eq!(
+            parsed["models"].as_array().map(|a| a.len()),
+            Some(entries.len())
+        );
+
+        store
+            .set_provider_enabled(ProviderId::M365Copilot, false)
+            .expect("disable m365");
+        let raw_after = fs::read_to_string(store.codex_catalog_path()).expect("re-read");
+        let parsed_after: serde_json::Value = serde_json::from_str(&raw_after).expect("parse");
+        let slugs: Vec<&str> = parsed_after["models"]
+            .as_array()
+            .expect("models arr")
+            .iter()
+            .filter_map(|v| v["slug"].as_str())
+            .collect();
+        assert!(!slugs.contains(&"m365-copilot/auto"));
+        assert!(slugs.contains(&"gemini/auto"));
 
         let _ = fs::remove_dir_all(&tmp);
     }

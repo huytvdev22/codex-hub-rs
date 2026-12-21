@@ -31,6 +31,13 @@ use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+pub const CODEX_CATALOG_FILE_NAME: &str = "catalog.json";
+
+/// Đường dẫn chuẩn của file catalog Codex do `codex-hub-rs` quản lý (`<hub_home>/catalog.json`).
+pub fn managed_codex_catalog_path(hub_home: &Path) -> PathBuf {
+    hub_home.join(CODEX_CATALOG_FILE_NAME)
+}
+
 /// Tùy chọn kết nối route `codex-hub-rs` vào `config.toml` của Codex CLI.
 #[derive(Debug, Clone)]
 pub struct ConnectCodexOptions {
@@ -195,6 +202,7 @@ pub fn connect_codex_route(
 
     let prev_rt =
         find_top_level_assignment(&doc.lines, "experimental_realtime_webrtc_call_base_url");
+    let prev_catalog = find_top_level_assignment(&doc.lines, "model_catalog_json");
     let prev_ma = find_table_assignment(&doc.lines, "features", "multi_agent");
     let prev_ma_v2 = find_table_assignment(&doc.lines, "features", "multi_agent_v2");
     let prev_depth = find_table_assignment(&doc.lines, "agents", "max_depth");
@@ -231,6 +239,19 @@ pub fn connect_codex_route(
             .map(|a| a.index + 1)
             .unwrap_or(0);
         doc.lines.insert(ins, rt_line);
+    }
+
+    let catalog_path = managed_codex_catalog_path(hub_home).display().to_string();
+    let catalog_json_literal = serde_json::to_string(&catalog_path)
+        .map_err(|e| HubError::Internal(format!("Escape catalog_path lỗi: {e}")))?;
+    let catalog_line = format!("model_catalog_json = {catalog_json_literal}");
+    if let Some(found) = find_top_level_assignment(&doc.lines, "model_catalog_json") {
+        doc.lines[found.index] = catalog_line;
+    } else {
+        let ins = find_top_level_assignment(&doc.lines, "openai_base_url")
+            .map(|a| a.index + 1)
+            .unwrap_or(0);
+        doc.lines.insert(ins, catalog_line);
     }
 
     // Chèn comment quản lý ngay phía trên `openai_base_url`.
@@ -288,12 +309,14 @@ pub fn connect_codex_route(
             subagent_protocol: opts.subagent_protocol,
             agent_max_depth: installed_agent_max_depth,
             interrupt_hook_command: hook_cmd,
+            model_catalog_json: Some(catalog_path),
         },
         previous_openai_base_url: to_prev_line(prev_base),
         previous_realtime_webrtc_call_base_url: to_prev_line(prev_rt),
         previous_multi_agent: to_prev_line(prev_ma),
         previous_multi_agent_v2: to_prev_line(prev_ma_v2),
         previous_agent_max_depth: to_prev_line(prev_depth),
+        previous_model_catalog_json: to_prev_line(prev_catalog),
         line_ending: doc.line_ending.as_str().to_string(),
         trailing_newline: if config_exists {
             TomlDocument::parse(&baseline_text).trailing_newline
@@ -462,6 +485,14 @@ fn restore_document_text(current_text: &str, journal: &CodexIntegrationJournal) 
         }
     }
 
+    if let Some(ref installed_cat) = journal.installed.model_catalog_json {
+        restore_top_level_key(
+            &mut doc.lines,
+            "model_catalog_json",
+            installed_cat,
+            &journal.previous_model_catalog_json,
+        );
+    }
     restore_top_level_key(
         &mut doc.lines,
         "experimental_realtime_webrtc_call_base_url",
@@ -509,6 +540,63 @@ fn to_prev_line(found: Option<document::FoundAssignment>) -> PreviousLine {
         },
         None => PreviousLine::default(),
     }
+}
+
+/// Tự động đồng bộ `model_catalog_json` trong `~/.codex/config.toml` sang `<hub_home>/catalog.json`
+/// khi Codex đang trỏ về gateway này (kể cả qua `[model_providers.<name>].base_url` cũ).
+/// Tôn trọng file tùy chỉnh không liên quan tới `codex-m365-copilot` hoặc `codex-hub`.
+pub fn sync_codex_model_catalog_config(
+    hub_home: &Path,
+    codex_home_override: Option<&Path>,
+    expected_base_url: &str,
+) -> Result<bool, HubError> {
+    let config_path = resolve_codex_config_path(codex_home_override);
+    if !config_path.is_file() {
+        return Ok(false);
+    }
+    let text = fs::read_to_string(&config_path)?;
+    let mut doc = TomlDocument::parse(&text);
+    let norm_expected = normalize_v1_base_url(expected_base_url);
+
+    let journal_active = read_journal(hub_home)?.is_some_and(|j| j.active);
+    let top_url_matches = find_top_level_assignment(&doc.lines, "openai_base_url")
+        .is_some_and(|a| normalize_v1_base_url(&a.value) == norm_expected);
+    let custom_provider_matches = find_top_level_assignment(&doc.lines, "model_provider")
+        .and_then(|prov| {
+            let table = format!("model_providers.{}", prov.value.trim());
+            find_table_assignment(&doc.lines, &table, "base_url")
+        })
+        .is_some_and(|a| normalize_v1_base_url(&a.value) == norm_expected);
+
+    if !journal_active && !top_url_matches && !custom_provider_matches {
+        return Ok(false);
+    }
+
+    let managed_path = managed_codex_catalog_path(hub_home).display().to_string();
+    let escaped = serde_json::to_string(&managed_path)
+        .map_err(|e| HubError::Internal(format!("Escape catalog_path lỗi: {e}")))?;
+    let managed_line = format!("model_catalog_json = {escaped}");
+
+    if let Some(existing) = find_top_level_assignment(&doc.lines, "model_catalog_json") {
+        let cur = existing.value.trim();
+        if cur == managed_path {
+            return Ok(false);
+        }
+        let lower = cur.to_ascii_lowercase();
+        let is_legacy_or_hub = lower.contains("codex-m365-copilot") || lower.contains("codex-hub");
+        if !is_legacy_or_hub {
+            return Ok(false);
+        }
+        doc.lines[existing.index] = managed_line;
+    } else {
+        let insert_pos = find_top_level_assignment(&doc.lines, "openai_base_url")
+            .map(|a| a.index + 1)
+            .unwrap_or_else(|| first_table_index(&doc.lines));
+        doc.lines.insert(insert_pos, managed_line);
+    }
+
+    atomic_write_private_file(&config_path, doc.render().as_bytes())?;
+    Ok(true)
 }
 
 pub fn normalize_v1_base_url(raw: &str) -> String {
@@ -612,6 +700,53 @@ mod tests {
             },
         );
         assert!(res.is_err());
+        let _ = fs::remove_dir_all(hub.parent().unwrap());
+    }
+
+    #[test]
+    fn syncs_legacy_model_catalog_json_for_local_provider_and_respects_custom() {
+        let (hub, codex) = temp_pair();
+        fs::create_dir_all(&codex).unwrap();
+        let cfg_path = codex.join("config.toml");
+
+        let legacy_cfg = r#"model_catalog_json = "/Users/x/.codex-m365-copilot/catalog.json"
+openai_base_url = "http://127.0.0.1:17841/v1"
+model_provider = "local"
+
+[model_providers.local]
+name = "local"
+base_url = "http://127.0.0.1:17841/v1"
+"#;
+        fs::write(&cfg_path, legacy_cfg).unwrap();
+
+        let changed =
+            sync_codex_model_catalog_config(&hub, Some(&codex), "http://127.0.0.1:17841/v1")
+                .expect("sync legacy");
+        assert!(changed);
+        let updated = fs::read_to_string(&cfg_path).unwrap();
+        let expected_path = managed_codex_catalog_path(&hub).display().to_string();
+        assert!(updated.contains(&expected_path));
+        assert!(!updated.contains("codex-m365-copilot/catalog.json"));
+
+        // Gọi lại lần 2 -> không ghi thừa.
+        let changed_again =
+            sync_codex_model_catalog_config(&hub, Some(&codex), "http://127.0.0.1:17841/v1")
+                .expect("idempotent");
+        assert!(!changed_again);
+
+        // Nếu user trỏ sang file tùy chỉnh riêng -> giữ nguyên không ghi đè.
+        let custom_cfg = r#"model_catalog_json = "/Users/x/custom-models.json"
+openai_base_url = "http://127.0.0.1:17841/v1"
+"#;
+        fs::write(&cfg_path, custom_cfg).unwrap();
+        let changed_custom =
+            sync_codex_model_catalog_config(&hub, Some(&codex), "http://127.0.0.1:17841/v1")
+                .expect("respect custom");
+        assert!(!changed_custom);
+        assert!(fs::read_to_string(&cfg_path)
+            .unwrap()
+            .contains("/Users/x/custom-models.json"));
+
         let _ = fs::remove_dir_all(hub.parent().unwrap());
     }
 }
