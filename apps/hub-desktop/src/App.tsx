@@ -312,7 +312,7 @@ function AppShell() {
             <div style={{ fontSize: 13, color: "var(--color-text-secondary)" }}>{t(titleKey)}</div>
           </div>
           <div className="row" style={{ gap: 8 }}>
-            <span className="mono">v{health?.version ?? "1.4.6"}</span>
+            <span className="mono">v{health?.version ?? "1.4.7"}</span>
             <button
               className="btn"
               style={{ height: 28, padding: "0 8px", fontSize: 12 }}
