@@ -87,17 +87,21 @@ pub fn run() {
         port: config.port,
     };
 
-    let webview_host = Arc::new(TauriWebviewHost::new(&hub_home));
+    let webview_host = Arc::new(TauriWebviewHost::new(
+        &hub_home,
+        config.low_resource.clone(),
+    ));
     let chrome_host = Arc::new(ManagedChromeHost::new(ManagedChromeHostConfig::new(
         &hub_home,
         config.clone(),
     )));
     let hybrid_host = Arc::new(HybridDesktopHost::new(
         webview_host.clone(),
-        chrome_host,
+        chrome_host.clone(),
         config.browser_engine,
     ));
     let controller: Arc<dyn ManagedBrowserController> = hybrid_host.clone();
+    let initial_engine_mode = config.browser_engine;
 
     let profiles = ProfileStore::new(&hub_home);
     let limits = LimitStore::new(&hub_home);
@@ -185,6 +189,7 @@ pub fn run() {
 
     let server_host = controller;
     let server_wv = webview_host;
+    let server_chrome = chrome_host;
     let server_tg = telegram;
     let server_quit = quit_requested;
     let server_err = startup_error;
@@ -195,7 +200,9 @@ pub fn run() {
         shutdown_rx,
         server_host,
         server_wv,
+        server_chrome,
         server_tg,
+        initial_engine_mode,
     ));
 
     let app = tauri::Builder::default()
@@ -211,7 +218,9 @@ pub fn run() {
                 shutdown_rx,
                 server_host,
                 server_wv,
+                server_chrome,
                 server_tg,
+                initial_engine_mode,
             )) = server_slot.take()
             {
                 // Gắn AppHandle vào TauriWebviewHost trước khi mở HTTP listener để mọi request dùng được ngay.
@@ -226,6 +235,7 @@ pub fn run() {
                     };
                     let handle_for_emit = handle_for_exit.clone();
                     let rx_check = shutdown_rx.clone();
+                    let mut reaper_shutdown = shutdown_rx.clone();
                     let host = api_cfg.host.clone();
                     let port = api_cfg.port;
                     rt.block_on(async move {
@@ -266,6 +276,34 @@ pub fn run() {
                             None,
                             &format!("http://{host}:{port}/v1"),
                         );
+
+                        // Dọn nền các tiến trình Chrome mồ côi của những provider đang chạy Native WebView.
+                        let startup_chrome = server_chrome.clone();
+                        tokio::spawn(async move {
+                            startup_chrome
+                                .cleanup_chrome_for_engine(initial_engine_mode)
+                                .await;
+                        });
+
+                        // Thu hồi định kỳ các tab Native WebView ẩn đã idle quá TTL.
+                        let reaper_wv = server_wv.clone();
+                        tokio::spawn(async move {
+                            let mut ticker = tokio::time::interval(std::time::Duration::from_secs(30));
+                            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                            ticker.tick().await;
+                            loop {
+                                tokio::select! {
+                                    _ = ticker.tick() => {
+                                        let _ = reaper_wv.reap_idle_surfaces().await;
+                                    }
+                                    res = reaper_shutdown.changed() => {
+                                        if res.is_err() || *reaper_shutdown.borrow() {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        });
 
                         if let Ok(tg_cfg) = server_tg.get_config() {
                             if tg_cfg.enabled && !tg_cfg.bot_token.trim().is_empty() {

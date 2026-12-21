@@ -323,8 +323,14 @@ export function DashboardPage({
   const liveTurns: DashboardLiveTurn[] = snap?.liveTurns ?? [];
   const runningCount = liveTurns.filter((x) => x.state !== "queued").length;
   const queuedCount = liveTurns.filter((x) => x.state === "queued").length;
-  const totalRamMb = (snap?.resources.rustRssMb ?? 0) + (snap?.resources.chromeRssMb ?? 0);
-  const totalCpuPct = (snap?.resources.rustCpuPct ?? 0) + (snap?.resources.chromeCpuPct ?? 0);
+  const webviewRssMb = snap?.resources.webviewRssMb ?? 0;
+  const webviewCpuPct = snap?.resources.webviewCpuPct ?? 0;
+  const webviewProcs = snap?.resources.webviewProcs ?? 0;
+  const webviewTabs = snap?.resources.webviewTabs ?? 0;
+  const totalRamMb =
+    (snap?.resources.rustRssMb ?? 0) + webviewRssMb + (snap?.resources.chromeRssMb ?? 0);
+  const totalCpuPct =
+    (snap?.resources.rustCpuPct ?? 0) + webviewCpuPct + (snap?.resources.chromeCpuPct ?? 0);
 
   const streamBadgeClass =
     streamState === "live"
@@ -425,7 +431,9 @@ export function DashboardPage({
           </div>
           <div className="dash-kpi-sub">
             {snap
-              ? `CPU ${totalCpuPct.toFixed(1)}% (Rust ${snap.resources.rustCpuPct.toFixed(1)}% · Chrome ${snap.resources.chromeCpuPct.toFixed(1)}%)`
+              ? webviewProcs > 0
+                ? `CPU ${totalCpuPct.toFixed(1)}% (Rust ${snap.resources.rustCpuPct.toFixed(1)}% · WebView ${webviewCpuPct.toFixed(1)}% · Chrome ${snap.resources.chromeCpuPct.toFixed(1)}%)`
+                : `CPU ${totalCpuPct.toFixed(1)}% (Rust ${snap.resources.rustCpuPct.toFixed(1)}% · Chrome ${snap.resources.chromeCpuPct.toFixed(1)}%)`
               : "—"}
           </div>
         </div>
@@ -602,6 +610,14 @@ export function DashboardPage({
               <span style={{ color: "var(--color-text-secondary)" }}>{t("dash.res.rust")}</span>
               <span className="mono">
                 {snap ? `${snap.resources.rustRssMb.toFixed(1)} MB · ${snap.resources.rustCpuPct.toFixed(1)}% CPU` : "—"}
+              </span>
+            </div>
+            <div className="metric-row">
+              <span style={{ color: "var(--color-text-secondary)" }}>{t("dash.res.webview")}</span>
+              <span className="mono">
+                {snap
+                  ? `${webviewRssMb.toFixed(1)} MB · ${webviewCpuPct.toFixed(1)}% · ${webviewTabs} tab (${webviewProcs} proc)`
+                  : "—"}
               </span>
             </div>
             <div className="metric-row">

@@ -349,7 +349,7 @@ fn default_max_concurrent_turns_dto() -> usize {
 }
 
 fn default_browser_engine_dto() -> String {
-    "auto".to_string()
+    "webview".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]

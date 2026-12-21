@@ -882,6 +882,10 @@ export interface DashboardResources {
   extensionProcs: number;
   defunctCount: number;
   cacheBytes: number;
+  webviewRssMb?: number;
+  webviewCpuPct?: number;
+  webviewProcs?: number;
+  webviewTabs?: number;
 }
 
 export interface DashboardTodayStats {

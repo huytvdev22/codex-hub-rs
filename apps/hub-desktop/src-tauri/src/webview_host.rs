@@ -13,7 +13,7 @@ use hub_cdp::{
 };
 use hub_core::{
     AcquiredSurfaceDescriptor, BrowserEngineMode, BrowserSurfaceHost, BrowserWindowMode, HubError,
-    ProviderId, SurfaceAcquireRequest,
+    LowResourceConfig, ProviderId, SurfaceAcquireRequest,
 };
 use serde_json::Value;
 use std::collections::HashMap;
@@ -26,6 +26,125 @@ use tokio::sync::{oneshot, Mutex as AsyncMutex};
 
 const DEFAULT_WEBVIEW_URL: &str = "about:blank";
 const INITIAL_LOAD_WAIT: Duration = Duration::from_secs(5);
+const DEFAULT_MAX_TOTAL_WEBVIEW_TABS: usize = 4;
+const DEFAULT_MAX_IDLE_WEBVIEW_TABS: usize = 2;
+const DEFAULT_WEBVIEW_IDLE_TTL: Duration = Duration::from_secs(8 * 60);
+const LOW_RESOURCE_WEBVIEW_IDLE_TTL: Duration = Duration::from_secs(4 * 60);
+
+/// Script giữ `document.visibilityState` = `'visible'` và duy trì `requestAnimationFrame`
+/// qua `setTimeout` khi cửa sổ worker WebView bị ẩn trên macOS/Windows để tránh đóng băng streaming UI.
+const WEBVIEW_BG_KEEPALIVE_INIT_SCRIPT: &str = r#"(() => {
+  if (window.__codexHubBgKeepAliveInstalled) return;
+  window.__codexHubBgKeepAliveInstalled = true;
+
+  const origHiddenDesc = Object.getOwnPropertyDescriptor(Document.prototype, 'hidden');
+  const isNativelyHidden = () => {
+    try {
+      if (origHiddenDesc && typeof origHiddenDesc.get === 'function') {
+        return Boolean(origHiddenDesc.get.call(document));
+      }
+    } catch {}
+    return false;
+  };
+
+  const defineVisibleGetter = (prop, value) => {
+    try {
+      Object.defineProperty(Document.prototype, prop, {
+        configurable: true,
+        enumerable: true,
+        get: () => value,
+      });
+    } catch {}
+  };
+
+  defineVisibleGetter('hidden', false);
+  defineVisibleGetter('visibilityState', 'visible');
+  defineVisibleGetter('webkitHidden', false);
+  defineVisibleGetter('webkitVisibilityState', 'visible');
+
+  try {
+    document.addEventListener(
+      'visibilitychange',
+      (e) => {
+        if (isNativelyHidden()) {
+          e.stopImmediatePropagation();
+        }
+      },
+      true
+    );
+  } catch {}
+
+  const origRaf = typeof window.requestAnimationFrame === 'function'
+    ? window.requestAnimationFrame.bind(window)
+    : null;
+  const origCaf = typeof window.cancelAnimationFrame === 'function'
+    ? window.cancelAnimationFrame.bind(window)
+    : null;
+
+  if (origRaf && origCaf) {
+    let nextFakeId = -1;
+    const fakeTimers = new Map();
+
+    window.requestAnimationFrame = (cb) => {
+      if (!isNativelyHidden()) {
+        return origRaf(cb);
+      }
+      const fakeId = nextFakeId--;
+      const timer = setTimeout(() => {
+        fakeTimers.delete(fakeId);
+        if (typeof cb === 'function') {
+          cb(performance.now());
+        }
+      }, 16);
+      fakeTimers.set(fakeId, timer);
+      return fakeId;
+    };
+
+    window.cancelAnimationFrame = (id) => {
+      if (fakeTimers.has(id)) {
+        const timer = fakeTimers.get(id);
+        fakeTimers.delete(id);
+        clearTimeout(timer);
+        return;
+      }
+      origCaf(id);
+    };
+  }
+
+  try {
+    if (navigator.locks && typeof navigator.locks.request === 'function') {
+      navigator.locks
+        .request('codex-hub-bg-keepalive', () => new Promise(() => {}))
+        .catch(() => {});
+    }
+  } catch {}
+})();"#;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WebviewPoolLimits {
+    max_total_tabs: usize,
+    max_idle_tabs: usize,
+    idle_ttl: Duration,
+}
+
+impl WebviewPoolLimits {
+    fn from_low_resource(cfg: &LowResourceConfig) -> Self {
+        if cfg.enabled {
+            let max_total = cfg.max_total_tabs.max(1);
+            Self {
+                max_total_tabs: max_total,
+                max_idle_tabs: cfg.max_idle_tabs.min(max_total),
+                idle_ttl: LOW_RESOURCE_WEBVIEW_IDLE_TTL,
+            }
+        } else {
+            Self {
+                max_total_tabs: DEFAULT_MAX_TOTAL_WEBVIEW_TABS,
+                max_idle_tabs: DEFAULT_MAX_IDLE_WEBVIEW_TABS,
+                idle_ttl: DEFAULT_WEBVIEW_IDLE_TTL,
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct ProfileKey {
@@ -384,6 +503,7 @@ struct WebviewSurfaceEntry {
     key: ProfileKey,
     conversation_key: Option<String>,
     in_use: bool,
+    last_used_at: Instant,
     page: Arc<TauriWebviewPage>,
 }
 
@@ -399,11 +519,12 @@ pub struct TauriWebviewHost {
     profiles: ProfileStore,
     state: Arc<AsyncMutex<WebviewHostState>>,
     window_modes: Arc<Mutex<HashMap<ProfileKey, BrowserWindowMode>>>,
+    limits: Arc<RwLock<WebviewPoolLimits>>,
     seq: AtomicU64,
 }
 
 impl TauriWebviewHost {
-    pub fn new(hub_home: &std::path::Path) -> Self {
+    pub fn new(hub_home: &std::path::Path, initial_low_resource: LowResourceConfig) -> Self {
         Self {
             app_handle: Mutex::new(None),
             profiles: ProfileStore::new(hub_home),
@@ -413,7 +534,265 @@ impl TauriWebviewHost {
                 login_windows: HashMap::new(),
             })),
             window_modes: Arc::new(Mutex::new(HashMap::new())),
+            limits: Arc::new(RwLock::new(WebviewPoolLimits::from_low_resource(
+                &initial_low_resource,
+            ))),
             seq: AtomicU64::new(1),
+        }
+    }
+
+    fn current_limits(&self) -> WebviewPoolLimits {
+        self.limits
+            .read()
+            .map(|g| *g)
+            .unwrap_or_else(|_| WebviewPoolLimits::from_low_resource(&LowResourceConfig::default()))
+    }
+
+    fn is_window_visible(&self, label: &str) -> bool {
+        self.app_handle
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .and_then(|app| app.get_webview_window(label))
+            .and_then(|w| w.is_visible().ok())
+            .unwrap_or(false)
+    }
+
+    fn remove_surface_locked(
+        st: &mut WebviewHostState,
+        surface_id: &str,
+    ) -> Option<Arc<TauriWebviewPage>> {
+        let removed = st.surfaces.remove(surface_id)?;
+        if let Some(conv) = &removed.conversation_key {
+            let ck = (removed.key.clone(), conv.clone());
+            if st.retained_by_conv.get(&ck).map(String::as_str) == Some(surface_id) {
+                st.retained_by_conv.remove(&ck);
+            }
+        }
+        st.retained_by_conv.retain(|_, sid| sid != surface_id);
+        Some(removed.page)
+    }
+
+    /// Đóng các tab WebView đang rảnh đã quá hạn `idle_ttl` hoặc vượt trần `max_idle_tabs`.
+    pub async fn reap_idle_surfaces(&self) -> usize {
+        self.evict_idle_surfaces(None, false).await
+    }
+
+    /// Đóng toàn bộ WebView của danh sách `providers` chỉ định (dùng khi đổi `BrowserEngineMode`).
+    pub async fn stop_providers(&self, providers: &[ProviderId]) {
+        if providers.is_empty() {
+            return;
+        }
+        let (pages, login_labels) = {
+            let mut st = self.state.lock().await;
+            let ids: Vec<String> = st
+                .surfaces
+                .values()
+                .filter(|e| providers.contains(&e.key.provider))
+                .map(|e| e.surface_id.clone())
+                .collect();
+            let mut closing = Vec::new();
+            for id in ids {
+                if let Some(page) = Self::remove_surface_locked(&mut st, &id) {
+                    closing.push(page);
+                }
+            }
+            st.retained_by_conv
+                .retain(|(k, _), _| !providers.contains(&k.provider));
+            let login_keys: Vec<ProfileKey> = st
+                .login_windows
+                .keys()
+                .filter(|k| providers.contains(&k.provider))
+                .cloned()
+                .collect();
+            let mut logins = Vec::new();
+            for k in login_keys {
+                if let Some(label) = st.login_windows.remove(&k) {
+                    logins.push(label);
+                }
+            }
+            (closing, logins)
+        };
+        for page in pages {
+            page.close();
+        }
+        if !login_labels.is_empty() {
+            if let Ok(app) = self.require_app_handle() {
+                for label in login_labels {
+                    unregister_webview_page(&label);
+                    if let Some(win) = app.get_webview_window(&label) {
+                        let _ = win.close();
+                    }
+                }
+            }
+        }
+    }
+
+    async fn evict_idle_surfaces(
+        &self,
+        protect_surface_id: Option<&str>,
+        allow_visible: bool,
+    ) -> usize {
+        let limits = self.current_limits();
+        let idle_candidates: Vec<(String, Duration)> = {
+            let mut st = self.state.lock().await;
+            st.surfaces.retain(|sid, entry| {
+                if entry.page.is_closed() {
+                    unregister_webview_page(sid);
+                    false
+                } else {
+                    true
+                }
+            });
+            let state_ref = &mut *st;
+            let surfaces_ref = &state_ref.surfaces;
+            state_ref
+                .retained_by_conv
+                .retain(|_, sid| surfaces_ref.contains_key(sid));
+            st.surfaces
+                .values()
+                .filter(|e| !e.in_use)
+                .map(|e| (e.surface_id.clone(), e.last_used_at.elapsed()))
+                .collect()
+        };
+
+        if idle_candidates.is_empty() {
+            return 0;
+        }
+
+        // Đánh dấu cửa sổ đang hiển thị bên ngoài AsyncMutex để tránh deadlock.
+        let mut hidden_idle: Vec<(String, Duration)> = Vec::new();
+        let mut visible_idle: Vec<(String, Duration)> = Vec::new();
+        for (sid, age) in idle_candidates {
+            if protect_surface_id == Some(sid.as_str()) {
+                continue;
+            }
+            if self.is_window_visible(&sid) {
+                visible_idle.push((sid, age));
+            } else {
+                hidden_idle.push((sid, age));
+            }
+        }
+        hidden_idle.sort_by_key(|a| std::cmp::Reverse(a.1));
+        visible_idle.sort_by_key(|a| std::cmp::Reverse(a.1));
+
+        let mut victims: Vec<String> = Vec::new();
+        for (sid, age) in &hidden_idle {
+            if *age >= limits.idle_ttl {
+                victims.push(sid.clone());
+            }
+        }
+
+        let protected_count = usize::from(protect_surface_id.is_some_and(|pid| {
+            !hidden_idle.iter().any(|(s, _)| s == pid)
+                && !visible_idle.iter().any(|(s, _)| s == pid)
+        }));
+        let remaining_idle =
+            hidden_idle.len() + visible_idle.len() + protected_count - victims.len();
+        if remaining_idle > limits.max_idle_tabs {
+            let mut need_drop = remaining_idle - limits.max_idle_tabs;
+            for (sid, _) in &hidden_idle {
+                if need_drop == 0 {
+                    break;
+                }
+                if !victims.contains(sid) {
+                    victims.push(sid.clone());
+                    need_drop -= 1;
+                }
+            }
+            if allow_visible && need_drop > 0 {
+                for (sid, _) in &visible_idle {
+                    if need_drop == 0 {
+                        break;
+                    }
+                    if !victims.contains(sid) {
+                        victims.push(sid.clone());
+                        need_drop -= 1;
+                    }
+                }
+            }
+        }
+
+        if victims.is_empty() {
+            return 0;
+        }
+
+        let pages_to_close: Vec<(String, Arc<TauriWebviewPage>)> = {
+            let mut st = self.state.lock().await;
+            let mut out = Vec::new();
+            for sid in victims {
+                let still_idle = st.surfaces.get(&sid).is_some_and(|e| !e.in_use);
+                if !still_idle {
+                    continue;
+                }
+                if let Some(page) = Self::remove_surface_locked(&mut st, &sid) {
+                    out.push((sid, page));
+                }
+            }
+            out
+        };
+
+        let closed_count = pages_to_close.len();
+        for (sid, page) in pages_to_close {
+            eprintln!(
+                "[codex-hub-desktop] Thu hồi tab Native WebView idle '{sid}' để giải phóng RAM"
+            );
+            page.close();
+        }
+        closed_count
+    }
+
+    async fn evict_one_for_capacity(&self) {
+        let limits = self.current_limits();
+        let (total_count, idle_candidates): (usize, Vec<(String, Duration)>) = {
+            let st = self.state.lock().await;
+            (
+                st.surfaces.len(),
+                st.surfaces
+                    .values()
+                    .filter(|e| !e.in_use)
+                    .map(|e| (e.surface_id.clone(), e.last_used_at.elapsed()))
+                    .collect(),
+            )
+        };
+        if total_count < limits.max_total_tabs || idle_candidates.is_empty() {
+            return;
+        }
+        let mut need_drop = total_count + 1 - limits.max_total_tabs;
+        let mut hidden = Vec::new();
+        let mut visible = Vec::new();
+        for (sid, age) in idle_candidates {
+            if self.is_window_visible(&sid) {
+                visible.push((sid, age));
+            } else {
+                hidden.push((sid, age));
+            }
+        }
+        hidden.sort_by_key(|a| std::cmp::Reverse(a.1));
+        visible.sort_by_key(|a| std::cmp::Reverse(a.1));
+
+        let mut victims = Vec::new();
+        for (sid, _) in hidden.into_iter().chain(visible) {
+            if need_drop == 0 {
+                break;
+            }
+            victims.push(sid);
+            need_drop -= 1;
+        }
+        let pages_to_close: Vec<Arc<TauriWebviewPage>> = {
+            let mut st = self.state.lock().await;
+            let mut out = Vec::new();
+            for sid in victims {
+                if st.surfaces.get(&sid).is_some_and(|e| !e.in_use) {
+                    if let Some(page) = Self::remove_surface_locked(&mut st, &sid) {
+                        out.push(page);
+                    }
+                }
+            }
+            out
+        };
+        for page in pages_to_close {
+            page.close();
         }
     }
 
@@ -473,18 +852,23 @@ impl TauriWebviewHost {
         let key_cb = ProfileKey::new(provider, profile_id);
         let profile_id_cb = profile_id.to_string();
 
-        let win = WebviewWindowBuilder::new(app, label, WebviewUrl::External(parsed))
+        let mut builder = WebviewWindowBuilder::new(app, label, WebviewUrl::External(parsed))
             .title(title)
             .inner_size(1200.0, 820.0)
             .min_inner_size(800.0, 560.0)
             .visible(visible)
             .focused(focused)
             .profile_identifier(store_id)
+            .background_throttling(tauri::utils::config::BackgroundThrottlingPolicy::Disabled)
             .on_page_load(move |_w, payload| {
                 if payload.event() == PageLoadEvent::Finished {
                     loaded_cb.store(true, Ordering::Release);
                 }
-            })
+            });
+        if hide_on_close {
+            builder = builder.initialization_script(WEBVIEW_BG_KEEPALIVE_INIT_SCRIPT);
+        }
+        let win = builder
             .build()
             .map_err(|e| HubError::Upstream(format!("Không tạo được Native WebView: {e}")))?;
 
@@ -558,6 +942,9 @@ impl BrowserSurfaceHost for TauriWebviewHost {
             BrowserWindowMode::HeadlessNew
         };
 
+        // Đảm bảo có slot trống trước khi tạo cửa sổ mới (evict tab idle cũ nhất nếu chạm trần).
+        self.evict_one_for_capacity().await;
+
         let mut st = self.state.lock().await;
         st.surfaces.retain(|sid, entry| {
             if entry.page.is_closed() {
@@ -573,12 +960,14 @@ impl BrowserSurfaceHost for TauriWebviewHost {
             .retained_by_conv
             .retain(|_, sid| surfaces_ref.contains_key(sid));
 
+        // Ưu tiên 1: khớp chính xác `(profile, conversation_key)`.
         if let Some(conv_key) = &req.conversation_key {
             let ck = (key.clone(), conv_key.clone());
             if let Some(sid) = st.retained_by_conv.get(&ck).cloned() {
                 if let Some(entry) = st.surfaces.get_mut(&sid) {
                     if !entry.page.is_closed() {
                         entry.in_use = true;
+                        entry.last_used_at = Instant::now();
                         if effective_mode == BrowserWindowMode::Headed {
                             if let Some(w) = app.get_webview_window(&sid) {
                                 let _ = w.unminimize();
@@ -599,6 +988,66 @@ impl BrowserSurfaceHost for TauriWebviewHost {
                     }
                 }
             }
+        }
+
+        // Ưu tiên 2: tái sử dụng tab rảnh cùng `ProfileKey` (ưu tiên cửa sổ Show Browser chưa gắn hội thoại).
+        let reusable_sid: Option<String> = {
+            let mut unbound: Vec<(String, Instant)> = Vec::new();
+            let mut bound: Vec<(String, Instant)> = Vec::new();
+            for entry in st.surfaces.values() {
+                if entry.key == key && !entry.in_use && !entry.page.is_closed() {
+                    if entry.conversation_key.is_none() {
+                        unbound.push((entry.surface_id.clone(), entry.last_used_at));
+                    } else {
+                        bound.push((entry.surface_id.clone(), entry.last_used_at));
+                    }
+                }
+            }
+            unbound.sort_by_key(|(_, ts)| *ts);
+            bound.sort_by_key(|(_, ts)| *ts);
+            unbound
+                .into_iter()
+                .next()
+                .or_else(|| bound.into_iter().next())
+                .map(|(sid, _)| sid)
+        };
+        if let Some(sid) = reusable_sid {
+            let old_conv = st
+                .surfaces
+                .get(&sid)
+                .and_then(|e| e.conversation_key.clone());
+            if let Some(conv) = old_conv {
+                let old_ck = (key.clone(), conv);
+                if st.retained_by_conv.get(&old_ck).map(String::as_str) == Some(sid.as_str()) {
+                    st.retained_by_conv.remove(&old_ck);
+                }
+            }
+            if let Some(entry) = st.surfaces.get_mut(&sid) {
+                entry.in_use = true;
+                entry.last_used_at = Instant::now();
+                entry.conversation_key = req.conversation_key.clone();
+            }
+            if let Some(conv_key) = &req.conversation_key {
+                st.retained_by_conv
+                    .insert((key.clone(), conv_key.clone()), sid.clone());
+            }
+            if effective_mode == BrowserWindowMode::Headed {
+                if let Some(w) = app.get_webview_window(&sid) {
+                    let _ = w.unminimize();
+                    let _ = w.show();
+                }
+                self.set_cached_window_mode(key.clone(), BrowserWindowMode::Headed);
+            }
+            let _ = self.profiles.touch_last_used(key.provider, &key.profile_id);
+            return Ok(AcquiredSurfaceDescriptor {
+                surface_id: sid.clone(),
+                provider: req.provider,
+                profile_id: key.profile_id,
+                cdp_ws_url: format!("{WEBVIEW_URL_PREFIX}{sid}"),
+                target_url: DEFAULT_WEBVIEW_URL.to_string(),
+                reused: true,
+                acquire_ms: start.elapsed().as_millis() as u64,
+            });
         }
 
         let seq = self.seq.fetch_add(1, Ordering::Relaxed);
@@ -628,6 +1077,7 @@ impl BrowserSurfaceHost for TauriWebviewHost {
                 key: key.clone(),
                 conversation_key: req.conversation_key.clone(),
                 in_use: true,
+                last_used_at: Instant::now(),
                 page,
             },
         );
@@ -654,21 +1104,17 @@ impl BrowserSurfaceHost for TauriWebviewHost {
             if retain {
                 if let Some(entry) = st.surfaces.get_mut(surface_id) {
                     entry.in_use = false;
+                    entry.last_used_at = Instant::now();
                 }
                 None
             } else {
-                let removed = st.surfaces.remove(surface_id);
-                if let Some(entry) = &removed {
-                    if let Some(conv) = &entry.conversation_key {
-                        st.retained_by_conv
-                            .remove(&(entry.key.clone(), conv.clone()));
-                    }
-                }
-                removed.map(|e| e.page)
+                Self::remove_surface_locked(&mut st, surface_id)
             }
         };
         if let Some(page) = to_close {
             page.close();
+        } else if retain {
+            let _ = self.evict_idle_surfaces(Some(surface_id), false).await;
         }
         Ok(())
     }
@@ -748,6 +1194,7 @@ impl BrowserSurfaceHost for TauriWebviewHost {
                     key,
                     conversation_key: None,
                     in_use: false,
+                    last_used_at: Instant::now(),
                     page,
                 },
             );
@@ -902,6 +1349,26 @@ impl ManagedBrowserController for TauriWebviewHost {
 
     async fn all_managed_pids(&self) -> Vec<u32> {
         Vec::new()
+    }
+
+    async fn active_webview_tabs(&self) -> usize {
+        let mut st = self.state.lock().await;
+        st.surfaces.retain(|sid, entry| {
+            if entry.page.is_closed() {
+                unregister_webview_page(sid);
+                false
+            } else {
+                true
+            }
+        });
+        st.surfaces.len()
+    }
+
+    async fn update_low_resource(&self, cfg: LowResourceConfig) {
+        if let Ok(mut guard) = self.limits.write() {
+            *guard = WebviewPoolLimits::from_low_resource(&cfg);
+        }
+        let _ = self.reap_idle_surfaces().await;
     }
 
     async fn shutdown(&self) {
@@ -1081,10 +1548,68 @@ impl ManagedBrowserController for HybridDesktopHost {
         if let Ok(mut guard) = self.engine_mode.write() {
             *guard = mode;
         }
+        // Dọn tiến trình Chrome cũ của các provider chuyển sang WebView.
+        self.chrome.cleanup_chrome_for_engine(mode).await;
+        // Đóng các cửa sổ WebView thuộc provider không còn dùng WebView.
+        let chrome_providers: Vec<ProviderId> = [
+            ProviderId::Gemini,
+            ProviderId::ChatGpt,
+            ProviderId::Claude,
+            ProviderId::AiStudio,
+            ProviderId::DuckAi,
+            ProviderId::M365Copilot,
+        ]
+        .into_iter()
+        .filter(|p| !mode.uses_native_webview(*p))
+        .collect();
+        if chrome_providers.len() == 6 {
+            self.webview.shutdown().await;
+        } else if !chrome_providers.is_empty() {
+            self.webview.stop_providers(&chrome_providers).await;
+        }
+    }
+
+    async fn active_webview_tabs(&self) -> usize {
+        self.webview.active_webview_tabs().await
+    }
+
+    async fn update_low_resource(&self, cfg: LowResourceConfig) {
+        self.webview.update_low_resource(cfg).await;
     }
 
     async fn shutdown(&self) {
         self.webview.shutdown().await;
         self.chrome.shutdown().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn computes_webview_pool_limits_from_low_resource() {
+        let normal = WebviewPoolLimits::from_low_resource(&LowResourceConfig::default());
+        assert_eq!(normal.max_total_tabs, DEFAULT_MAX_TOTAL_WEBVIEW_TABS);
+        assert_eq!(normal.max_idle_tabs, DEFAULT_MAX_IDLE_WEBVIEW_TABS);
+        assert_eq!(normal.idle_ttl, DEFAULT_WEBVIEW_IDLE_TTL);
+
+        let low = WebviewPoolLimits::from_low_resource(&LowResourceConfig {
+            enabled: true,
+            max_total_tabs: 2,
+            max_idle_tabs: 5,
+            min_free_ram_mb: 1024,
+        });
+        assert_eq!(low.max_total_tabs, 2);
+        assert_eq!(low.max_idle_tabs, 2);
+        assert_eq!(low.idle_ttl, LOW_RESOURCE_WEBVIEW_IDLE_TTL);
+    }
+
+    #[test]
+    fn background_keepalive_script_patches_visibility_and_raf() {
+        assert!(WEBVIEW_BG_KEEPALIVE_INIT_SCRIPT.contains("__codexHubBgKeepAliveInstalled"));
+        assert!(WEBVIEW_BG_KEEPALIVE_INIT_SCRIPT.contains("visibilityState"));
+        assert!(WEBVIEW_BG_KEEPALIVE_INIT_SCRIPT.contains("requestAnimationFrame"));
+        assert!(WEBVIEW_BG_KEEPALIVE_INIT_SCRIPT.contains("cancelAnimationFrame"));
     }
 }

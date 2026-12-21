@@ -115,6 +115,14 @@ pub struct DashboardResourcesDto {
     pub extension_procs: usize,
     pub defunct_count: usize,
     pub cache_bytes: u64,
+    #[serde(default)]
+    pub webview_rss_mb: f64,
+    #[serde(default)]
+    pub webview_cpu_pct: f32,
+    #[serde(default)]
+    pub webview_procs: usize,
+    #[serde(default)]
+    pub webview_tabs: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema, Default)]
@@ -229,6 +237,7 @@ fn live_phase_slug(phase: LiveTurnPhase) -> &'static str {
 fn sample_resources_blocking(
     hub_home: &std::path::Path,
     managed_pids: &[u32],
+    webview_tabs: usize,
 ) -> DashboardResourcesDto {
     let Ok(mut st) = resource_sampler().lock() else {
         return DashboardResourcesDto::default();
@@ -250,6 +259,7 @@ fn sample_resources_blocking(
         if now.duration_since(prev_at) < RESOURCE_SAMPLE_MIN_INTERVAL {
             let mut cached = st.last_sample.clone();
             cached.cache_bytes = st.last_cache_bytes;
+            cached.webview_tabs = webview_tabs;
             return cached;
         }
     }
@@ -268,10 +278,35 @@ fn sample_resources_blocking(
     let profiles_marker = hub_home.join("profiles").display().to_string();
     let procs = st.system.processes();
 
-    let (rust_rss_mb, rust_cpu_pct) = procs
+    let (rust_rss_mb, rust_cpu_pct, self_start_time) = procs
         .get(&self_pid)
-        .map(|p| (p.memory() as f64 / (1024.0 * 1024.0), p.cpu_usage()))
-        .unwrap_or((0.0, 0.0));
+        .map(|p| {
+            (
+                p.memory() as f64 / (1024.0 * 1024.0),
+                p.cpu_usage(),
+                p.start_time(),
+            )
+        })
+        .unwrap_or((0.0, 0.0, 0));
+
+    let is_descendant_of_self = |mut pid: Pid| -> bool {
+        for _ in 0..8 {
+            let Some(proc_info) = procs.get(&pid) else {
+                return false;
+            };
+            let Some(parent) = proc_info.parent() else {
+                return false;
+            };
+            if parent == self_pid {
+                return true;
+            }
+            if parent == pid {
+                return false;
+            }
+            pid = parent;
+        }
+        false
+    };
 
     let is_descendant_of_managed = |mut pid: Pid| -> bool {
         if managed_set.contains(&pid) {
@@ -298,6 +333,9 @@ fn sample_resources_blocking(
     let mut chrome_rss_mb = 0.0f64;
     let mut chrome_cpu_pct = 0.0f32;
     let mut chrome_procs = 0usize;
+    let mut webview_rss_mb = 0.0f64;
+    let mut webview_cpu_pct = 0.0f32;
+    let mut webview_procs = 0usize;
     let mut renderers = 0usize;
     let mut heavy_renderers = 0usize;
     let mut extension_procs = 0usize;
@@ -313,6 +351,11 @@ fn sample_resources_blocking(
             .map(|os| os.to_string_lossy())
             .collect::<Vec<_>>()
             .join(" ");
+        let proc_name_lower = proc_info.name().to_string_lossy().to_ascii_lowercase();
+        let exe_lower = proc_info
+            .exe()
+            .map(|p| p.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
         let is_chrome_owned = is_descendant_of_managed(pid)
             || (!profiles_marker.is_empty() && cmdline.contains(&profiles_marker));
         let is_direct_child_zombie =
@@ -325,6 +368,24 @@ fn sample_resources_blocking(
             continue;
         }
         if !is_chrome_owned {
+            let cmdline_lower = cmdline.to_ascii_lowercase();
+            let is_webview_owned = if cfg!(target_os = "macos") {
+                webview_tabs > 0
+                    && (cmdline_lower.contains("com.apple.webkit.")
+                        || exe_lower.contains("com.apple.webkit."))
+                    && proc_info.start_time() >= self_start_time.saturating_sub(1)
+            } else if cfg!(target_os = "windows") {
+                is_descendant_of_self(pid)
+                    && (proc_name_lower.contains("msedgewebview2")
+                        || exe_lower.contains("msedgewebview2"))
+            } else {
+                false
+            };
+            if is_webview_owned {
+                webview_rss_mb += proc_info.memory() as f64 / (1024.0 * 1024.0);
+                webview_cpu_pct += proc_info.cpu_usage();
+                webview_procs = webview_procs.saturating_add(1);
+            }
             continue;
         }
 
@@ -333,11 +394,6 @@ fn sample_resources_blocking(
         chrome_cpu_pct += proc_info.cpu_usage();
         chrome_procs = chrome_procs.saturating_add(1);
 
-        let proc_name_lower = proc_info.name().to_string_lossy().to_ascii_lowercase();
-        let exe_lower = proc_info
-            .exe()
-            .map(|p| p.to_string_lossy().to_ascii_lowercase())
-            .unwrap_or_default();
         let is_renderer = cmdline.contains("--type=renderer")
             || proc_name_lower.contains("renderer")
             || exe_lower.contains("renderer");
@@ -363,6 +419,10 @@ fn sample_resources_blocking(
         extension_procs,
         defunct_count,
         cache_bytes: st.last_cache_bytes,
+        webview_rss_mb: round1_f64(webview_rss_mb),
+        webview_cpu_pct: round1_f32(webview_cpu_pct),
+        webview_procs,
+        webview_tabs,
     };
     st.last_sampled_at = Some(now);
     st.last_sample = sample.clone();
@@ -497,25 +557,37 @@ pub async fn build_dashboard_snapshot(state: &ApiAppState) -> DashboardSnapshotD
         max_concurrent_turns_per_profile: state.engine.max_concurrent_turns_per_profile(),
     };
 
-    let (runtime_stats, managed_pids): (
+    let (runtime_stats, managed_pids, webview_tabs): (
         HashMap<(ProviderId, String), ProfileRuntimeInfo>,
         Vec<u32>,
+        usize,
     ) = match &state.chrome_host {
         Some(host) => (
             host.profile_runtime_stats().await,
             host.all_managed_pids().await,
+            host.active_webview_tabs().await,
         ),
-        None => (HashMap::new(), Vec::new()),
+        None => (HashMap::new(), Vec::new(), 0),
     };
 
     let hub_home_for_sample = state.hub_home.clone();
     let resources = tokio::task::spawn_blocking(move || {
-        sample_resources_blocking(&hub_home_for_sample, &managed_pids)
+        sample_resources_blocking(&hub_home_for_sample, &managed_pids, webview_tabs)
     })
     .await
     .unwrap_or_default();
 
-    let chrome_missing = detect_available_browsers(&state.hub_home).is_empty();
+    let needs_chrome = [
+        ProviderId::Gemini,
+        ProviderId::ChatGpt,
+        ProviderId::Claude,
+        ProviderId::AiStudio,
+        ProviderId::DuckAi,
+        ProviderId::M365Copilot,
+    ]
+    .into_iter()
+    .any(|p| !cfg.browser_engine.uses_native_webview(p));
+    let chrome_missing = needs_chrome && detect_available_browsers(&state.hub_home).is_empty();
 
     let profile_store = ProfileStore::new(&state.hub_home);
     let raw_profiles = profile_store.list_profiles(None).unwrap_or_default();

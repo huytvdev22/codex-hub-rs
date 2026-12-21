@@ -347,7 +347,7 @@ export function SettingsPage({
           </span>
           <select
             className="input"
-            value={settings.browserEngine ?? "auto"}
+            value={settings.browserEngine ?? "webview"}
             onChange={(e) =>
               setSettings({
                 ...settings,
@@ -355,8 +355,8 @@ export function SettingsPage({
               })
             }
           >
-            <option value="auto">{t("settings.browserEngineAuto")}</option>
             <option value="webview">{t("settings.browserEngineWebview")}</option>
+            <option value="auto">{t("settings.browserEngineAuto")}</option>
             <option value="chrome">{t("settings.browserEngineChrome")}</option>
           </select>
         </label>

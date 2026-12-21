@@ -140,6 +140,12 @@ pub trait ManagedBrowserController: BrowserSurfaceHost + Send + Sync {
 
     async fn set_browser_engine(&self, _mode: hub_core::BrowserEngineMode) {}
 
+    async fn active_webview_tabs(&self) -> usize {
+        0
+    }
+
+    async fn update_low_resource(&self, _cfg: hub_core::LowResourceConfig) {}
+
     async fn shutdown(&self);
 }
 
@@ -417,6 +423,71 @@ impl ManagedChromeHost {
         let p_lock = self.lock_for_profile(&key).await;
         let _guard = p_lock.lock().await;
         self.stop_profile_internal(&key).await;
+    }
+
+    /// Đóng các tiến trình Chrome managed và Chrome mồ côi của những provider đang chạy Native WebView.
+    pub async fn cleanup_chrome_for_engine(&self, mode: hub_core::BrowserEngineMode) {
+        let all_providers = [
+            ProviderId::Gemini,
+            ProviderId::ChatGpt,
+            ProviderId::Claude,
+            ProviderId::AiStudio,
+            ProviderId::DuckAi,
+            ProviderId::M365Copilot,
+        ];
+        let webview_providers: Vec<ProviderId> = all_providers
+            .into_iter()
+            .filter(|p| mode.uses_native_webview(*p))
+            .collect();
+        if webview_providers.is_empty() {
+            return;
+        }
+
+        let keys_to_stop: Vec<ProfileKey> = {
+            let guard = self.state.lock().await;
+            guard
+                .processes
+                .keys()
+                .filter(|k| webview_providers.contains(&k.provider))
+                .cloned()
+                .collect()
+        };
+        for key in keys_to_stop {
+            let p_lock = self.lock_for_profile(&key).await;
+            let _guard = p_lock.lock().await;
+            self.stop_profile_internal(&key).await;
+        }
+
+        // Thu thập mọi thư mục `user-data` dưới `~/.codex-hub/profiles/<provider>/` để dọn cả Chrome mồ côi cũ.
+        let mut user_data_dirs = Vec::<PathBuf>::new();
+        for provider in &webview_providers {
+            if let Ok(profiles) = self.profiles.list_profiles(Some(*provider)) {
+                for meta in profiles {
+                    if let Ok(dir) = self.profiles.user_data_dir(*provider, &meta.id) {
+                        if !user_data_dirs.contains(&dir) {
+                            user_data_dirs.push(dir);
+                        }
+                    }
+                }
+            }
+            let provider_root = self.profiles.profiles_root().join(provider.as_slug());
+            if let Ok(entries) = std::fs::read_dir(&provider_root) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if !path.is_dir() {
+                        continue;
+                    }
+                    let ud = path.join("user-data");
+                    if ud.is_dir() && !user_data_dirs.contains(&ud) {
+                        user_data_dirs.push(ud);
+                    }
+                }
+            }
+        }
+
+        for dir in user_data_dirs {
+            cleanup_orphan_chrome_for_user_data(&dir).await;
+        }
     }
 
     async fn lock_for_profile(&self, key: &ProfileKey) -> Arc<Mutex<()>> {

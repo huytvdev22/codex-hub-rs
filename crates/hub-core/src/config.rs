@@ -46,14 +46,14 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-/// Chế độ chọn engine trình duyệt trên Desktop (`auto` | `webview` | `chrome`).
+/// Chế độ chọn engine trình duyệt trên Desktop (`webview` | `auto` | `chrome`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum BrowserEngineMode {
     /// Tự động: Native WebView cho AI Studio / ChatGPT / Claude, Chrome CDP cho provider còn lại.
-    #[default]
     Auto,
     /// Dùng Native WebView của hệ điều hành (Tauri `WKWebView` / `WebView2`) cho mọi provider.
+    #[default]
     Webview,
     /// Luôn dùng Chrome/Chromium bên ngoài qua CDP.
     Chrome,
@@ -420,5 +420,29 @@ mod tests {
             assert_eq!(mode, 0o600);
         }
         let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn defaults_to_native_webview_browser_engine() {
+        assert_eq!(BrowserEngineMode::default(), BrowserEngineMode::Webview);
+        assert_eq!(
+            HubConfig::default().browser_engine,
+            BrowserEngineMode::Webview
+        );
+        let expected_webview = cfg!(any(target_os = "macos", target_os = "windows"));
+        for provider in [
+            crate::ProviderId::Gemini,
+            crate::ProviderId::ChatGpt,
+            crate::ProviderId::Claude,
+            crate::ProviderId::AiStudio,
+            crate::ProviderId::DuckAi,
+            crate::ProviderId::M365Copilot,
+        ] {
+            assert_eq!(
+                BrowserEngineMode::Webview.uses_native_webview(provider),
+                expected_webview
+            );
+            assert!(!BrowserEngineMode::Chrome.uses_native_webview(provider));
+        }
     }
 }
