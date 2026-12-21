@@ -369,10 +369,12 @@ impl NativeWebviewPage for TauriWebviewPage {
     async fn click_at(&self, x: f64, y: f64, timeout: Duration) -> Result<(), HubError> {
         let js = format!(
             r#"(() => {{
-  const el = document.elementFromPoint({x}, {y});
-  if (!el) return false;
+  const rawEl = document.elementFromPoint({x}, {y});
+  if (!rawEl) return false;
+  const el = (typeof rawEl.closest === 'function' && rawEl.closest('button, a, [role="button"], [role="option"], [role="menuitem"], [role="menuitemradio"], input, textarea, [contenteditable="true"]')) || rawEl;
+  if (el.disabled || (typeof el.getAttribute === 'function' && el.getAttribute('aria-disabled') === 'true')) return false;
   if (typeof el.scrollIntoView === 'function') el.scrollIntoView({{ block: 'nearest', inline: 'nearest' }});
-  const opts = {{ bubbles: true, cancelable: true, view: window, clientX: {x}, clientY: {y} }};
+  const opts = {{ bubbles: true, cancelable: true, view: window, button: 0, clientX: {x}, clientY: {y} }};
   try {{ el.dispatchEvent(new PointerEvent('pointerdown', opts)); }} catch {{}}
   el.dispatchEvent(new MouseEvent('mousedown', opts));
   if (typeof el.focus === 'function') el.focus();
@@ -451,7 +453,8 @@ impl NativeWebviewPage for TauriWebviewPage {
   const key = {key_json};
   const code = {code_json};
   const txt = {text_json};
-  const init = {{ key, code, bubbles: true, cancelable: true }};
+  const keyCode = key === 'Enter' ? 13 : (key === 'Escape' ? 27 : 0);
+  const init = {{ key, code, keyCode, which: keyCode, bubbles: true, cancelable: true }};
   el.dispatchEvent(new KeyboardEvent('keydown', init));
   if (key === 'Enter' && el.tagName === 'TEXTAREA') {{
     const form = el.closest('form');

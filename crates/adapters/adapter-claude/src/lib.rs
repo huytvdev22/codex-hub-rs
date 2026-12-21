@@ -221,6 +221,221 @@ async fn press_key(session: &CdpPageSession, key: &str, code: &str, vk: u32, tex
         .await;
 }
 
+/// Kiểm tra thuần điều kiện đã gửi tin nhắn thành công trên Claude Web.
+pub fn is_claude_submit_confirmed(
+    composer_text_len: usize,
+    stop_visible: bool,
+    streaming_visible: bool,
+    assistant_count: usize,
+    baseline_assistant_count: usize,
+    user_count: usize,
+    baseline_user_count: usize,
+) -> bool {
+    composer_text_len == 0
+        || stop_visible
+        || streaming_visible
+        || assistant_count > baseline_assistant_count
+        || user_count > baseline_user_count
+}
+
+struct ClaudeSubmitProbe {
+    composer_text_len: usize,
+    stop_visible: bool,
+    streaming_visible: bool,
+    assistant_count: usize,
+    user_count: usize,
+    send_visible_enabled: bool,
+    limit_text: String,
+}
+
+async fn read_claude_submit_state(session: &CdpPageSession) -> ClaudeSubmitProbe {
+    let composer_json =
+        serde_json::to_string(CLAUDE_COMPOSER).unwrap_or_else(|_| "\"\"".to_string());
+    let send_json =
+        serde_json::to_string(CLAUDE_SEND_BUTTON).unwrap_or_else(|_| "\"\"".to_string());
+    let stop_json =
+        serde_json::to_string(CLAUDE_STOP_BUTTON).unwrap_or_else(|_| "\"\"".to_string());
+    let stream_json =
+        serde_json::to_string(CLAUDE_ASSISTANT_STREAMING).unwrap_or_else(|_| "\"\"".to_string());
+    let assistant_json =
+        serde_json::to_string(CLAUDE_ASSISTANT_MESSAGE).unwrap_or_else(|_| "\"\"".to_string());
+    let user_json =
+        serde_json::to_string(CLAUDE_USER_MESSAGE).unwrap_or_else(|_| "\"\"".to_string());
+    let limit_json =
+        serde_json::to_string(CLAUDE_USAGE_LIMIT_BANNER).unwrap_or_else(|_| "\"\"".to_string());
+    let js = format!(
+        r#"(() => {{
+            const isVis = (el) => {{
+                if (!el) return false;
+                const r = el.getBoundingClientRect();
+                return r.width > 0 && r.height > 0;
+            }};
+            const comp = Array.from(document.querySelectorAll({composer_json})).find(isVis)
+                || document.querySelector({composer_json});
+            const compText = comp ? (comp.innerText || comp.textContent || '').trim() : '';
+            const sendBtn = Array.from(document.querySelectorAll({send_json})).find(isVis);
+            const sendEnabled = Boolean(
+                sendBtn && !sendBtn.disabled && sendBtn.getAttribute('aria-disabled') !== 'true'
+            );
+            const stopVisible = Array.from(document.querySelectorAll({stop_json})).some(isVis);
+            const streamingVisible = Boolean(document.querySelector({stream_json}));
+            const limitEl = document.querySelector({limit_json});
+            const limitText = limitEl ? (limitEl.innerText || limitEl.textContent || '').trim().slice(0, 300) : '';
+            return {{
+                composerTextLen: compText.length,
+                stopVisible,
+                streamingVisible,
+                assistantCount: document.querySelectorAll({assistant_json}).length,
+                userCount: document.querySelectorAll({user_json}).length,
+                sendVisibleEnabled: sendEnabled,
+                limitText
+            }};
+        }})()"#
+    );
+    let val = session
+        .eval_value(&js, Duration::from_secs(3))
+        .await
+        .unwrap_or(serde_json::Value::Null);
+    ClaudeSubmitProbe {
+        composer_text_len: val
+            .get("composerTextLen")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(1) as usize,
+        stop_visible: val
+            .get("stopVisible")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+        streaming_visible: val
+            .get("streamingVisible")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+        assistant_count: val
+            .get("assistantCount")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as usize,
+        user_count: val.get("userCount").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
+        send_visible_enabled: val
+            .get("sendVisibleEnabled")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+        limit_text: val
+            .get("limitText")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
+    }
+}
+
+async fn submit_claude_prompt_verified(
+    session: &CdpPageSession,
+    driver: &HumanInteractionDriver,
+    profile_id: &str,
+    baseline_assistant_count: usize,
+    baseline_user_count: usize,
+) -> Result<(), HubError> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let send_json =
+        serde_json::to_string(CLAUDE_SEND_BUTTON).unwrap_or_else(|_| "\"\"".to_string());
+    let composer_json =
+        serde_json::to_string(CLAUDE_COMPOSER).unwrap_or_else(|_| "\"\"".to_string());
+    let mut attempt = 0u32;
+
+    while Instant::now() < deadline {
+        if session.is_closed() {
+            return Err(HubError::Upstream(
+                "Cửa sổ/phiên trình duyệt Claude đã bị đóng khi gửi tin nhắn.".to_string(),
+            ));
+        }
+        let state = read_claude_submit_state(session).await;
+        if is_claude_submit_confirmed(
+            state.composer_text_len,
+            state.stop_visible,
+            state.streaming_visible,
+            state.assistant_count,
+            baseline_assistant_count,
+            state.user_count,
+            baseline_user_count,
+        ) {
+            return Ok(());
+        }
+        if !state.limit_text.is_empty() {
+            if let Some(limit_msg) = detect_claude_limit_notice(&state.limit_text) {
+                return Err(HubError::QuotaExhausted {
+                    provider: ProviderId::Claude,
+                    profile_id: profile_id.to_string(),
+                    reset_at: None,
+                    message: limit_msg,
+                });
+            }
+        }
+
+        if state.send_visible_enabled {
+            match attempt {
+                0 => {
+                    let _ = driver
+                        .click_selector(session, CLAUDE_SEND_BUTTON, Duration::from_secs(2))
+                        .await;
+                }
+                1 => {
+                    let _ = session
+                        .eval_value(
+                            &format!(
+                                r#"(() => {{
+                                    const btns = Array.from(document.querySelectorAll({send_json}));
+                                    const btn = btns.find(el => {{
+                                        const r = el.getBoundingClientRect();
+                                        return r.width > 0 && r.height > 0 && !el.disabled && el.getAttribute('aria-disabled') !== 'true';
+                                    }});
+                                    if (!btn) return false;
+                                    btn.click();
+                                    return true;
+                                }})()"#
+                            ),
+                            Duration::from_secs(2),
+                        )
+                        .await;
+                }
+                _ => {
+                    let _ = session
+                        .eval_value(
+                            &format!(
+                                r#"(() => {{
+                                    const el = document.querySelector({composer_json});
+                                    if (el && typeof el.focus === 'function') el.focus();
+                                    return Boolean(el);
+                                }})()"#
+                            ),
+                            Duration::from_secs(1),
+                        )
+                        .await;
+                    press_key(session, "Enter", "Enter", 13, Some("\r")).await;
+                }
+            }
+            attempt = attempt.saturating_add(1);
+            tokio::time::sleep(Duration::from_millis(450)).await;
+        } else {
+            tokio::time::sleep(Duration::from_millis(180)).await;
+        }
+    }
+
+    let final_state = read_claude_submit_state(session).await;
+    if is_claude_submit_confirmed(
+        final_state.composer_text_len,
+        final_state.stop_visible,
+        final_state.streaming_visible,
+        final_state.assistant_count,
+        baseline_assistant_count,
+        final_state.user_count,
+        baseline_user_count,
+    ) {
+        return Ok(());
+    }
+    Err(HubError::Upstream(
+        "Không gửi được tin nhắn trên Claude Web (composer vẫn giữ nội dung sau khi bấm gửi)."
+            .to_string(),
+    ))
+}
+
 /// Mức suy luận (Effort level) trên Claude Web.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClaudeEffortLevel {
@@ -520,9 +735,18 @@ impl WebTextTurnProvider for ClaudeAdapter {
 
         let msg_sel_json =
             serde_json::to_string(CLAUDE_ASSISTANT_MESSAGE).unwrap_or_else(|_| "\"\"".to_string());
+        let user_msg_sel_json =
+            serde_json::to_string(CLAUDE_USER_MESSAGE).unwrap_or_else(|_| "\"\"".to_string());
         let baseline_count: usize = session
             .eval_json(
                 &format!("(() => document.querySelectorAll({msg_sel_json}).length)()"),
+                Duration::from_secs(3),
+            )
+            .await
+            .unwrap_or(0);
+        let baseline_user_count: usize = session
+            .eval_json(
+                &format!("(() => document.querySelectorAll({user_msg_sel_json}).length)()"),
                 Duration::from_secs(3),
             )
             .await
@@ -539,13 +763,14 @@ impl WebTextTurnProvider for ClaudeAdapter {
             )
             .await?;
 
-        if driver
-            .click_selector(&session, CLAUDE_SEND_BUTTON, Duration::from_secs(3))
-            .await
-            .is_err()
-        {
-            press_key(&session, "Enter", "Enter", 13, Some("\r")).await;
-        }
+        submit_claude_prompt_verified(
+            &session,
+            &driver,
+            &surface.profile_id,
+            baseline_count,
+            baseline_user_count,
+        )
+        .await?;
         let time_to_submit_ms = turn_start.elapsed().as_millis() as u64;
         notify_phase(TurnExecutionPhase::Generating);
 
@@ -944,5 +1169,15 @@ mod tests {
             false
         )
         .is_none());
+    }
+
+    #[test]
+    fn confirms_claude_submit_via_composer_clear_stream_or_message_count() {
+        assert!(!is_claude_submit_confirmed(120, false, false, 1, 1, 1, 1));
+        assert!(is_claude_submit_confirmed(0, false, false, 1, 1, 1, 1));
+        assert!(is_claude_submit_confirmed(120, true, false, 1, 1, 1, 1));
+        assert!(is_claude_submit_confirmed(120, false, true, 1, 1, 1, 1));
+        assert!(is_claude_submit_confirmed(120, false, false, 2, 1, 1, 1));
+        assert!(is_claude_submit_confirmed(120, false, false, 1, 1, 2, 1));
     }
 }
