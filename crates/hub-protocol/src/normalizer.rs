@@ -80,7 +80,7 @@ impl CodexPayloadNormalizer {
             }
         }
 
-        let tools = parse_tools(obj.get("tools"));
+        let mut tools = parse_tools(obj.get("tools"));
         let has_request_permissions_tool = tools
             .iter()
             .any(|t| t.identity().name == "request_permissions");
@@ -139,6 +139,11 @@ impl CodexPayloadNormalizer {
                     input_items.push(item);
                     if let Some(item_obj) = item.as_object() {
                         record_call_metadata(item_obj, &mut call_meta);
+                        if item_obj.get("type").and_then(Value::as_str)
+                            == Some("tool_search_output")
+                        {
+                            merge_tools_from_value(item_obj.get("tools"), &mut tools);
+                        }
                         if let Some(role) = item_obj.get("role").and_then(Value::as_str) {
                             let text = extract_message_text(item_obj.get("content"));
                             if environment_context.is_none() {
@@ -209,19 +214,25 @@ impl CodexPayloadNormalizer {
                         }
                         _ => {}
                     }
-                } else if let Some(kind @ ("function_call" | "custom_tool_call")) =
-                    item_obj.get("type").and_then(Value::as_str)
+                } else if let Some(
+                    kind @ ("function_call" | "custom_tool_call" | "tool_search_call"),
+                ) = item_obj.get("type").and_then(Value::as_str)
                 {
                     let call_id = item_obj
                         .get("call_id")
+                        .or_else(|| item_obj.get("id"))
                         .and_then(Value::as_str)
                         .unwrap_or("")
                         .to_string();
-                    let tool_name = item_obj
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .unwrap_or("tool")
-                        .to_string();
+                    let tool_name = if kind == "tool_search_call" {
+                        "tool_search".to_string()
+                    } else {
+                        item_obj
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or("tool")
+                            .to_string()
+                    };
                     let body_raw = if kind == "custom_tool_call" {
                         item_obj
                             .get("input")
@@ -259,6 +270,23 @@ impl CodexPayloadNormalizer {
                         is_user_text: false,
                         call_id: (!call_id.is_empty()).then_some(call_id.clone()),
                         tool_name: call_meta.get(&call_id).map(|m| m.tool_name.clone()),
+                    });
+                } else if item_obj.get("type").and_then(Value::as_str) == Some("tool_search_output")
+                {
+                    let call_id = item_obj
+                        .get("call_id")
+                        .or_else(|| item_obj.get("id"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let output = format_tool_search_output(item_obj);
+                    all_turns.push(NormalizedTurn {
+                        id: None,
+                        role: NormalizedTurnRole::Tool,
+                        content: output,
+                        is_user_text: false,
+                        call_id: (!call_id.is_empty()).then_some(call_id),
+                        tool_name: Some("tool_search".to_string()),
                     });
                 }
             }
@@ -321,6 +349,19 @@ impl CodexPayloadNormalizer {
     }
 }
 
+fn merge_tools_from_value(value: Option<&Value>, out: &mut Vec<NormalizedTool>) {
+    let parsed = parse_tools(value);
+    for tool in parsed {
+        let qualified = tool.identity().qualified_name.clone();
+        if !out
+            .iter()
+            .any(|existing| existing.identity().qualified_name == qualified)
+        {
+            out.push(tool);
+        }
+    }
+}
+
 fn parse_tools(value: Option<&Value>) -> Vec<NormalizedTool> {
     let Some(items) = value.and_then(Value::as_array) else {
         return Vec::new();
@@ -334,37 +375,91 @@ fn parse_tools(value: Option<&Value>) -> Vec<NormalizedTool> {
             .get("type")
             .and_then(Value::as_str)
             .unwrap_or("function");
-        let raw_name = obj.get("name").and_then(Value::as_str).unwrap_or("").trim();
-        if raw_name.is_empty() {
+        if tool_type == "namespace" {
+            let ns_name = obj.get("name").and_then(Value::as_str).unwrap_or("").trim();
+            if let Some(sub_tools) = obj.get("tools").and_then(Value::as_array) {
+                for sub in sub_tools {
+                    if let Some(mut sub_obj) = sub.as_object().cloned() {
+                        if !ns_name.is_empty() {
+                            if let Some(raw_sub) = sub_obj.get("name").and_then(Value::as_str) {
+                                let sub_trimmed = raw_sub.trim();
+                                if !sub_trimmed.is_empty() && !sub_trimmed.contains('.') {
+                                    sub_obj.insert(
+                                        "name".to_string(),
+                                        Value::String(format!("{ns_name}.{sub_trimmed}")),
+                                    );
+                                }
+                            }
+                        }
+                        if let Some(parsed) = parse_single_tool(&sub_obj) {
+                            out.push(parsed);
+                        }
+                    }
+                }
+            }
             continue;
         }
-        let identity = split_tool_identity(raw_name);
-        let description = obj
-            .get("description")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-
-        if tool_type == "custom" {
-            out.push(NormalizedTool::Custom(NormalizedCustomTool {
-                identity,
-                description,
-                format: obj.get("format").cloned(),
-            }));
-        } else {
-            out.push(NormalizedTool::Function(NormalizedFunctionTool {
-                is_tool_search: identity.name == "tool_search",
-                identity,
-                description,
-                strict: obj.get("strict").and_then(Value::as_bool),
-                raw_parameters: obj
-                    .get("parameters")
-                    .cloned()
-                    .unwrap_or_else(|| Value::Object(Map::new())),
-            }));
+        if let Some(parsed) = parse_single_tool(obj) {
+            out.push(parsed);
         }
     }
     out
+}
+
+fn parse_single_tool(obj: &Map<String, Value>) -> Option<NormalizedTool> {
+    let tool_type = obj
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or("function");
+    let raw_name = obj.get("name").and_then(Value::as_str).unwrap_or("").trim();
+    if tool_type == "tool_search" {
+        return Some(NormalizedTool::Function(NormalizedFunctionTool {
+            is_tool_search: true,
+            identity: NormalizedToolIdentity {
+                namespace: None,
+                name: "tool_search".to_string(),
+                qualified_name: "tool_search".to_string(),
+            },
+            description: obj
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or("Tìm kiếm và mở khóa các công cụ ẩn.")
+                .to_string(),
+            strict: None,
+            raw_parameters: obj
+                .get("parameters")
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!({ "type": "object", "properties": { "query": { "type": "string" } } })),
+        }));
+    }
+    if raw_name.is_empty() {
+        return None;
+    }
+    let identity = split_tool_identity(raw_name);
+    let description = obj
+        .get("description")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+
+    if tool_type == "custom" {
+        Some(NormalizedTool::Custom(NormalizedCustomTool {
+            identity,
+            description,
+            format: obj.get("format").cloned(),
+        }))
+    } else {
+        Some(NormalizedTool::Function(NormalizedFunctionTool {
+            is_tool_search: identity.name == "tool_search",
+            identity,
+            description,
+            strict: obj.get("strict").and_then(Value::as_bool),
+            raw_parameters: obj
+                .get("parameters")
+                .cloned()
+                .unwrap_or_else(|| Value::Object(Map::new())),
+        }))
+    }
 }
 
 fn extract_non_empty_str(map: &Map<String, Value>, keys: &[&str]) -> Option<String> {
@@ -447,17 +542,24 @@ fn record_call_metadata(
     call_meta: &mut HashMap<String, RecordedCallMeta>,
 ) {
     let kind = obj.get("type").and_then(Value::as_str).unwrap_or("");
-    if kind != "function_call" && kind != "custom_tool_call" {
+    if kind != "function_call" && kind != "custom_tool_call" && kind != "tool_search_call" {
         return;
     }
-    let Some(call_id) = obj.get("call_id").and_then(Value::as_str) else {
+    let Some(call_id) = obj
+        .get("call_id")
+        .or_else(|| obj.get("id"))
+        .and_then(Value::as_str)
+    else {
         return;
     };
-    let tool_name = obj
-        .get("name")
-        .and_then(Value::as_str)
-        .unwrap_or("unknown")
-        .to_string();
+    let tool_name = if kind == "tool_search_call" {
+        "tool_search".to_string()
+    } else {
+        obj.get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown")
+            .to_string()
+    };
     let call_summary = build_call_summary(kind, &tool_name, obj);
     call_meta.insert(
         call_id.to_string(),
@@ -529,6 +631,23 @@ fn collect_trailing_tool_results(
                     call_summary: meta.and_then(|m| m.call_summary.clone()),
                     kind,
                     output: value_to_output_string(obj.get("output")),
+                });
+                consumed.push(idx);
+            }
+            "tool_search_output" => {
+                let call_id = obj
+                    .get("call_id")
+                    .or_else(|| obj.get("id"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let meta = call_meta.get(&call_id);
+                results.push(NormalizedToolResult {
+                    call_id,
+                    tool_name: Some("tool_search".to_string()),
+                    call_summary: meta.and_then(|m| m.call_summary.clone()),
+                    kind: ToolResultKind::Function,
+                    output: format_tool_search_output(obj),
                 });
                 consumed.push(idx);
             }
@@ -612,6 +731,54 @@ fn collect_images(content: Option<&Value>, out: &mut Vec<NormalizedImageAttachme
     }
 }
 
+fn format_tool_search_output(obj: &Map<String, Value>) -> String {
+    let status = obj
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("completed");
+    let unlocked = parse_tools(obj.get("tools"));
+    if unlocked.is_empty() {
+        if let Some(raw_out) = obj.get("output") {
+            return value_to_output_string(Some(raw_out));
+        }
+        return format!("status: {status}\n(Không tìm thấy tool phù hợp)");
+    }
+
+    let mut lines = vec![format!(
+        "status: {status}\nĐã mở khóa {} tool:",
+        unlocked.len()
+    )];
+    for tool in unlocked {
+        let id = tool.identity();
+        let desc = match &tool {
+            NormalizedTool::Function(f) => f.description.trim(),
+            NormalizedTool::Custom(c) => c.description.trim(),
+        };
+        let params = match &tool {
+            NormalizedTool::Function(f) => {
+                serde_json::to_string(&f.raw_parameters).unwrap_or_else(|_| "{}".to_string())
+            }
+            NormalizedTool::Custom(c) => c
+                .format
+                .as_ref()
+                .and_then(|v| serde_json::to_string(v).ok())
+                .unwrap_or_else(|| "{}".to_string()),
+        };
+        if desc.is_empty() {
+            lines.push(format!(
+                "- `{}` — parameters: `{params}`",
+                id.qualified_name
+            ));
+        } else {
+            lines.push(format!(
+                "- `{}`: {desc} — parameters: `{params}`",
+                id.qualified_name
+            ));
+        }
+    }
+    lines.join("\n")
+}
+
 fn value_to_output_string(value: Option<&Value>) -> String {
     match value {
         Some(Value::String(s)) => s.clone(),
@@ -658,5 +825,111 @@ mod tests {
         let norm2 = CodexPayloadNormalizer::normalize(&from_turn_meta).expect("normalize ok");
         assert_eq!(norm2.thread_id.as_deref(), Some("sess_nested_789"));
         assert_eq!(norm2.turn_id.as_deref(), Some("turn_nested_1"));
+    }
+
+    #[test]
+    fn collects_parallel_tool_search_outputs_with_exec_command_and_merges_tools() {
+        let payload = serde_json::json!({
+            "model": "gemini/auto",
+            "tools": [
+                { "type": "tool_search" },
+                {
+                    "type": "function",
+                    "name": "exec_command",
+                    "description": "Chạy lệnh shell",
+                    "parameters": { "type": "object", "properties": { "cmd": { "type": "string" } } }
+                }
+            ],
+            "input": [
+                { "role": "user", "content": "Kiểm tra schedule, telegram và CI run" },
+                { "type": "tool_search_call", "call_id": "call_s1", "arguments": { "query": "codex_schedule schedule" } },
+                { "type": "tool_search_call", "call_id": "call_s2", "arguments": { "query": "codex_telegram telegram" } },
+                { "type": "function_call", "call_id": "call_e1", "name": "exec_command", "arguments": "{\"cmd\":\"gh run view 123\"}" },
+                {
+                    "type": "tool_search_output",
+                    "call_id": "call_s1",
+                    "status": "completed",
+                    "tools": [
+                        {
+                            "type": "namespace",
+                            "name": "mcp__codex_schedule",
+                            "tools": [
+                                {
+                                    "type": "function",
+                                    "name": "create",
+                                    "description": "Tạo lịch tự động",
+                                    "parameters": { "type": "object", "properties": { "cron": { "type": "string" } } }
+                                }
+                            ]
+                        }
+                    ]
+                },
+                {
+                    "type": "tool_search_output",
+                    "call_id": "call_s2",
+                    "status": "completed",
+                    "tools": [
+                        {
+                            "type": "function",
+                            "name": "mcp__codex_telegram.send_message",
+                            "description": "Gửi tin nhắn Telegram",
+                            "parameters": { "type": "object", "properties": { "text": { "type": "string" } } }
+                        }
+                    ]
+                },
+                { "type": "function_call_output", "call_id": "call_e1", "output": "status: completed" }
+            ]
+        });
+
+        let norm = CodexPayloadNormalizer::normalize(&payload).expect("normalize ok");
+        assert_eq!(norm.trailing_tool_results.len(), 3);
+        assert_eq!(
+            norm.trailing_tool_results[0].tool_name.as_deref(),
+            Some("tool_search")
+        );
+        assert_eq!(norm.trailing_tool_results[0].call_id, "call_s1");
+        assert!(norm.trailing_tool_results[0]
+            .output
+            .contains("mcp__codex_schedule.create"));
+        assert!(norm.trailing_tool_results[0].output.contains("\"cron\""));
+
+        assert_eq!(
+            norm.trailing_tool_results[1].tool_name.as_deref(),
+            Some("tool_search")
+        );
+        assert_eq!(norm.trailing_tool_results[1].call_id, "call_s2");
+        assert!(norm.trailing_tool_results[1]
+            .output
+            .contains("mcp__codex_telegram.send_message"));
+
+        assert_eq!(
+            norm.trailing_tool_results[2].tool_name.as_deref(),
+            Some("exec_command")
+        );
+        assert_eq!(norm.trailing_tool_results[2].call_id, "call_e1");
+
+        // Xác nhận các tool mới mở khóa đã được hợp nhất vào `norm.tools`.
+        assert!(norm
+            .tools
+            .iter()
+            .any(|t| t.identity().qualified_name == "mcp__codex_schedule.create"));
+        assert!(norm
+            .tools
+            .iter()
+            .any(|t| t.identity().qualified_name == "mcp__codex_telegram.send_message"));
+
+        // Xác nhận prompt compiler xuất đầy đủ 3 khối `<tool_result>`.
+        let compiled =
+            crate::WebPromptCompiler::compile(&crate::PromptCompileInput::new(&norm, false));
+        assert_eq!(compiled.final_prompt.matches("<tool_result ").count(), 3);
+        assert!(compiled
+            .final_prompt
+            .contains("id=\"call_s1\" name=\"tool_search\""));
+        assert!(compiled
+            .final_prompt
+            .contains("id=\"call_s2\" name=\"tool_search\""));
+        assert!(compiled
+            .final_prompt
+            .contains("id=\"call_e1\" name=\"exec_command\""));
     }
 }
