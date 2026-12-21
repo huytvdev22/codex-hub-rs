@@ -277,6 +277,57 @@ impl CdpPageSession {
         Ok(())
     }
 
+    /// Chọn toàn bộ nội dung trong phần tử đang focus và xóa bằng phím trusted CDP
+    /// (`selectAll` + chờ `selectionchange` + `Backspace`), không đụng clipboard hay focus OS.
+    pub async fn select_all_and_delete(&self, timeout: Duration) -> Result<(), HubError> {
+        let modifiers: u32 = if cfg!(target_os = "macos") { 4 } else { 2 };
+        self.send_with_timeout(
+            "Input.dispatchKeyEvent",
+            json!({
+                "type": "rawKeyDown",
+                "modifiers": modifiers,
+                "key": "a",
+                "code": "KeyA",
+                "windowsVirtualKeyCode": 65,
+                "nativeVirtualKeyCode": 65,
+                "commands": ["selectAll"],
+            }),
+            timeout,
+        )
+        .await?;
+        let _ = self
+            .send_with_timeout(
+                "Input.dispatchKeyEvent",
+                json!({
+                    "type": "keyUp",
+                    "modifiers": modifiers,
+                    "key": "a",
+                    "code": "KeyA",
+                    "windowsVirtualKeyCode": 65,
+                    "nativeVirtualKeyCode": 65,
+                }),
+                Duration::from_millis(500),
+            )
+            .await;
+
+        // Chờ listener `selectionchange` của React Lexical đồng bộ RangeSelection trước khi xóa.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        self.dispatch_key_event("keyDown", "Backspace", "Backspace", Some(8), None, timeout)
+            .await?;
+        let _ = self
+            .dispatch_key_event(
+                "keyUp",
+                "Backspace",
+                "Backspace",
+                Some(8),
+                None,
+                Duration::from_millis(500),
+            )
+            .await;
+        Ok(())
+    }
+
     /// Chèn chuỗi trực tiếp vào element đang focus bằng `Input.insertText` (không đụng clipboard OS).
     pub async fn insert_text_raw(&self, text: &str, timeout: Duration) -> Result<(), HubError> {
         self.send_with_timeout("Input.insertText", json!({ "text": text }), timeout)

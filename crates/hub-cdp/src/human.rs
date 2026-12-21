@@ -230,6 +230,40 @@ struct ElementBox {
     height: f64,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SelectorReadState {
+    found: bool,
+    tag: String,
+    editor_kind: String,
+    data_test_id: String,
+    value: String,
+    inner_text_len: usize,
+    text_content_len: usize,
+}
+
+fn js_resolve_visible_element_helper() -> &'static str {
+    r#"const __resolveEl = (sel) => {
+  const all = Array.from(document.querySelectorAll(sel));
+  return all.find((el) => {
+    if (!el || !el.isConnected) return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
+  }) || all[0] || null;
+};
+const __detectEditorKind = (el) => {
+  if (!el) return 'none';
+  if ('value' in el && (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT')) return 'input';
+  if (el.isContentEditable) {
+    if (el.classList && (el.classList.contains('ql-editor') || Boolean(el.closest && el.closest('rich-textarea')))) {
+      return 'quill';
+    }
+    return 'contenteditable';
+  }
+  return 'other';
+};"#
+}
+
 /// Driver tương tác người dùng trên `CdpPageSession`.
 pub struct HumanInteractionDriver {
     profile: HumanInteractionProfileConfig,
@@ -287,7 +321,7 @@ impl HumanInteractionDriver {
         self.wait_raw(scaled_min, scaled_max).await;
     }
 
-    /// Cuộn và lấy bounding box của phần tử ở mức `document` (kèm timeout ngắn).
+    /// Cuộn và lấy bounding box của phần tử hiển thị đầu tiên ở mức `document` (kèm timeout ngắn).
     async fn scroll_and_read_box(
         &self,
         session: &CdpPageSession,
@@ -296,9 +330,11 @@ impl HumanInteractionDriver {
     ) -> Result<Option<ElementBox>, HubError> {
         let sel = serde_json::to_string(selector)
             .map_err(|e| HubError::Internal(format!("Serialize selector lỗi: {e}")))?;
+        let helper = js_resolve_visible_element_helper();
         let js = format!(
             r#"(() => {{
-  const el = document.querySelector({sel});
+{helper}
+  const el = __resolveEl({sel});
   if (!el || !el.isConnected) return null;
   if (typeof el.scrollIntoView === 'function') {{
     el.scrollIntoView({{ block: 'center', inline: 'center', behavior: 'instant' }});
@@ -400,8 +436,9 @@ impl HumanInteractionDriver {
         let sel = serde_json::to_string(selector)
             .map_err(|e| HubError::Internal(format!("Serialize selector lỗi: {e}")))?;
         let offset = self.hover_selector(session, selector, timeout).await?;
-        let probe_js =
-            build_click_point_probe_js(&format!("document.querySelector({sel})"), offset);
+        let helper = js_resolve_visible_element_helper();
+        let el_expr = format!("(() => {{ {helper} return __resolveEl({sel}); }})()");
+        let probe_js = build_click_point_probe_js(&el_expr, offset);
         let point: Option<ClickPoint> = session.eval_json(&probe_js, timeout).await.unwrap_or(None);
         if let Some(coords) = point {
             let press = session
@@ -435,7 +472,8 @@ impl HumanInteractionDriver {
 
         let focus_js = format!(
             r#"(() => {{
-  const el = document.querySelector({sel});
+{helper}
+  const el = __resolveEl({sel});
   if (!el) return false;
   if (document.activeElement !== el && typeof el.focus === 'function') {{
     el.focus({{ preventScroll: true }});
@@ -629,17 +667,23 @@ impl HumanInteractionDriver {
         }
 
         if options.verify_value {
-            let current = self.read_selector_text(session, selector, timeout).await?;
-            if !composer_text_matches(&current, text) {
-                // Fallback an toàn cho contenteditable / textarea đặc biệt: gán trực tiếp qua JS setter / execCommand.
+            let state = self.read_selector_state(session, selector, timeout).await?;
+            if !composer_text_matches(&state.value, text) {
+                // Fallback an toàn cho contenteditable / textarea đặc biệt (Quill / Lexical / React).
                 self.assign_value_fallback(session, selector, text, timeout)
                     .await?;
-                let retried = self.read_selector_text(session, selector, timeout).await?;
-                if !composer_text_matches(&retried, text) {
+                let retried = self.read_selector_state(session, selector, timeout).await?;
+                if !composer_text_matches(&retried.value, text) {
                     return Err(HubError::Upstream(format!(
-                        "Nội dung sau khi nhập vào {selector} không khớp (độ dài thực {} / kỳ vọng {})",
-                        retried.chars().count(),
-                        char_count
+                        "Nội dung sau khi nhập vào {selector} không khớp (độ dài thực {} / kỳ vọng {}, editorKind={}, tag={}, dataTestId={}, found={}, innerTextLen={}, textContentLen={})",
+                        retried.value.chars().count(),
+                        char_count,
+                        retried.editor_kind,
+                        retried.tag,
+                        retried.data_test_id,
+                        retried.found,
+                        retried.inner_text_len,
+                        retried.text_content_len,
                     )));
                 }
             }
@@ -733,21 +777,98 @@ impl HumanInteractionDriver {
         selector: &str,
         timeout: Duration,
     ) -> Result<(), HubError> {
+        let state = self.read_selector_state(session, selector, timeout).await?;
+        if !state.found || state.value.trim().is_empty() {
+            return Ok(());
+        }
+
         let sel = serde_json::to_string(selector)
             .map_err(|e| HubError::Internal(format!("Serialize selector lỗi: {e}")))?;
+        let helper = js_resolve_visible_element_helper();
+
+        if state.editor_kind == "contenteditable" {
+            // Focus phần tử hiển thị rồi dùng trusted CDP `selectAll` + chờ `selectionchange` + `Backspace`
+            // để React Lexical xóa đúng `EditorState` nội bộ (tránh cộng dồn +10 chars hoặc nhân đôi 2x).
+            let focus_js = format!(
+                r#"(() => {{
+{helper}
+  const el = __resolveEl({sel});
+  if (!el) return false;
+  el.focus({{ preventScroll: true }});
+  return true;
+}})()"#
+            );
+            let _: bool = session.eval_json(&focus_js, timeout).await?;
+            session.select_all_and_delete(timeout).await?;
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            let after = self.read_selector_state(session, selector, timeout).await?;
+            if after.value.trim().is_empty() {
+                return Ok(());
+            }
+
+            // Fallback: chọn toàn bộ bằng Range, chờ 30ms rồi `execCommand('delete')` / `replaceChildren()`.
+            let select_js = format!(
+                r#"(() => {{
+{helper}
+  const el = __resolveEl({sel});
+  if (!el) return false;
+  el.focus({{ preventScroll: true }});
+  const selObj = window.getSelection();
+  if (selObj) {{
+    const range = document.createRange();
+    range.selectNodeContents(el);
+    selObj.removeAllRanges();
+    selObj.addRange(range);
+  }}
+  return true;
+}})()"#
+            );
+            let _: bool = session.eval_json(&select_js, timeout).await?;
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            let delete_js = format!(
+                r#"(() => {{
+{helper}
+  const el = __resolveEl({sel});
+  if (!el) return false;
+  try {{
+    document.execCommand('delete', false, undefined);
+  }} catch {{}}
+  const remaining = String(el.innerText ?? el.textContent ?? '').trim();
+  if (remaining.length > 0) {{
+    el.replaceChildren();
+    el.dispatchEvent(new InputEvent('input', {{ bubbles: true, inputType: 'deleteContentBackward' }}));
+  }}
+  const selObj = window.getSelection();
+  if (selObj) {{
+    const caret = document.createRange();
+    caret.selectNodeContents(el);
+    caret.collapse(false);
+    selObj.removeAllRanges();
+    selObj.addRange(caret);
+  }}
+  return true;
+}})()"#
+            );
+            let _: bool = session.eval_json(&delete_js, timeout).await?;
+            return Ok(());
+        }
+
         let js = format!(
             r#"(() => {{
-  const el = document.querySelector({sel});
+{helper}
+  const el = __resolveEl({sel});
   if (!el) return false;
-  if ('value' in el && (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT')) {{
+  const kind = __detectEditorKind(el);
+  if (kind === 'input') {{
     el.value = '';
     el.dispatchEvent(new Event('input', {{ bubbles: true }}));
     el.dispatchEvent(new Event('change', {{ bubbles: true }}));
     return true;
   }}
-  if (el.isContentEditable) {{
-    el.textContent = '';
-    el.dispatchEvent(new InputEvent('input', {{ bubbles: true, inputType: 'deleteContentBackward' }}));
+  if (kind === 'quill') {{
+    el.focus({{ preventScroll: true }});
+    el.replaceChildren();
+    el.dispatchEvent(new Event('input', {{ bubbles: true }}));
     return true;
   }}
   return false;
@@ -757,20 +878,136 @@ impl HumanInteractionDriver {
         Ok(())
     }
 
-    async fn read_selector_text(
+    async fn read_selector_state(
         &self,
         session: &CdpPageSession,
         selector: &str,
         timeout: Duration,
-    ) -> Result<String, HubError> {
+    ) -> Result<SelectorReadState, HubError> {
         let sel = serde_json::to_string(selector)
             .map_err(|e| HubError::Internal(format!("Serialize selector lỗi: {e}")))?;
+        let helper = js_resolve_visible_element_helper();
         let js = format!(
             r#"(() => {{
-  const el = document.querySelector({sel});
-  if (!el) return '';
-  if ('value' in el && (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT')) return String(el.value ?? '');
-  return String(el.innerText ?? el.textContent ?? '');
+{helper}
+  const el = __resolveEl({sel});
+  if (!el) {{
+    return {{
+      found: false,
+      tag: '',
+      editorKind: 'none',
+      dataTestId: '',
+      value: '',
+      innerTextLen: 0,
+      textContentLen: 0,
+    }};
+  }}
+  const kind = __detectEditorKind(el);
+  const tag = String(el.tagName || '').toLowerCase();
+  const dataTestId = String(el.getAttribute && (el.getAttribute('data-test-id') || el.getAttribute('data-testid')) || '');
+  if (kind === 'input') {{
+    const val = String(el.value ?? '');
+    return {{
+      found: true,
+      tag,
+      editorKind: kind,
+      dataTestId,
+      value: val,
+      innerTextLen: val.length,
+      textContentLen: val.length,
+    }};
+  }}
+  const inner = String(el.innerText ?? '');
+  const text = String(el.textContent ?? '');
+  return {{
+    found: true,
+    tag,
+    editorKind: kind,
+    dataTestId,
+    value: inner.length > 0 ? inner : text,
+    innerTextLen: inner.length,
+    textContentLen: text.length,
+  }};
+}})()"#
+        );
+        session.eval_json(&js, timeout).await
+    }
+
+    async fn apply_contenteditable_strategy(
+        &self,
+        session: &CdpPageSession,
+        selector: &str,
+        text: &str,
+        strategy: &str,
+        timeout: Duration,
+    ) -> Result<bool, HubError> {
+        let sel = serde_json::to_string(selector)
+            .map_err(|e| HubError::Internal(format!("Serialize selector lỗi: {e}")))?;
+        let text_json = serde_json::to_string(text)
+            .map_err(|e| HubError::Internal(format!("Serialize text lỗi: {e}")))?;
+        let strat_json = serde_json::to_string(strategy)
+            .map_err(|e| HubError::Internal(format!("Serialize strategy lỗi: {e}")))?;
+        let helper = js_resolve_visible_element_helper();
+        let js = format!(
+            r#"(() => {{
+{helper}
+  const el = __resolveEl({sel});
+  if (!el || !el.isContentEditable) return false;
+  const val = {text_json};
+  const strategy = {strat_json};
+  el.focus({{ preventScroll: true }});
+
+  if (strategy === 'quill_fragment') {{
+    const fragment = document.createDocumentFragment();
+    for (const line of val.split(/\r?\n/)) {{
+      const p = document.createElement('p');
+      if (line.length > 0) p.textContent = line;
+      else p.appendChild(document.createElement('br'));
+      fragment.appendChild(p);
+    }}
+    el.replaceChildren(fragment);
+    el.dispatchEvent(new InputEvent('input', {{ bubbles: true, inputType: 'insertText' }}));
+    el.dispatchEvent(new Event('input', {{ bubbles: true }}));
+    el.dispatchEvent(new Event('change', {{ bubbles: true }}));
+    return true;
+  }}
+
+  if (strategy === 'exec_command_insert') {{
+    let ok = false;
+    try {{
+      ok = document.execCommand('insertText', false, val);
+    }} catch (_e) {{
+      ok = false;
+    }}
+    el.dispatchEvent(new InputEvent('input', {{ bubbles: true, inputType: 'insertText' }}));
+    el.dispatchEvent(new Event('input', {{ bubbles: true }}));
+    el.dispatchEvent(new Event('change', {{ bubbles: true }}));
+    return ok;
+  }}
+
+  if (strategy === 'paste_event') {{
+    try {{
+      const dt = new DataTransfer();
+      dt.setData('text/plain', val);
+      const evt = new ClipboardEvent('paste', {{
+        bubbles: true,
+        cancelable: true,
+        clipboardData: dt,
+      }});
+      const notCanceled = el.dispatchEvent(evt);
+      return !notCanceled;
+    }} catch (_e) {{
+      return false;
+    }}
+  }}
+
+  if (strategy === 'raw_text_content') {{
+    el.textContent = val;
+    el.dispatchEvent(new InputEvent('input', {{ bubbles: true, inputType: 'insertFromPaste', data: val }}));
+    return true;
+  }}
+
+  return false;
 }})()"#
         );
         session.eval_json(&js, timeout).await
@@ -783,13 +1020,21 @@ impl HumanInteractionDriver {
         text: &str,
         timeout: Duration,
     ) -> Result<(), HubError> {
-        let sel = serde_json::to_string(selector)
-            .map_err(|e| HubError::Internal(format!("Serialize selector lỗi: {e}")))?;
-        let text_json = serde_json::to_string(text)
-            .map_err(|e| HubError::Internal(format!("Serialize text lỗi: {e}")))?;
-        let js = format!(
-            r#"(() => {{
-  const el = document.querySelector({sel});
+        let state = self.read_selector_state(session, selector, timeout).await?;
+        if !state.found {
+            return Ok(());
+        }
+
+        if state.editor_kind == "input" {
+            let sel = serde_json::to_string(selector)
+                .map_err(|e| HubError::Internal(format!("Serialize selector lỗi: {e}")))?;
+            let text_json = serde_json::to_string(text)
+                .map_err(|e| HubError::Internal(format!("Serialize text lỗi: {e}")))?;
+            let helper = js_resolve_visible_element_helper();
+            let js = format!(
+                r#"(() => {{
+{helper}
+  const el = __resolveEl({sel});
   if (!el) return false;
   const val = {text_json};
   if ('value' in el && (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT')) {{
@@ -801,31 +1046,43 @@ impl HumanInteractionDriver {
     el.dispatchEvent(new Event('change', {{ bubbles: true }}));
     return true;
   }}
-  if (el.isContentEditable) {{
-    el.focus();
-    const sel = window.getSelection();
-    if (sel) {{
-      const range = document.createRange();
-      range.selectNodeContents(el);
-      sel.removeAllRanges();
-      sel.addRange(range);
-    }}
-    let ok = false;
-    try {{
-      ok = document.execCommand('insertText', false, val);
-    }} catch (_e) {{
-      ok = false;
-    }}
-    if (!ok) {{
-      el.textContent = val;
-      el.dispatchEvent(new InputEvent('input', {{ bubbles: true, inputType: 'insertFromPaste', data: val }}));
-    }}
-    return true;
-  }}
   return false;
 }})()"#
-        );
-        let _: bool = session.eval_json(&js, timeout).await?;
+            );
+            let _: bool = session.eval_json(&js, timeout).await?;
+            return Ok(());
+        }
+
+        if state.editor_kind == "quill" || state.editor_kind == "contenteditable" {
+            let strategies: &[(&str, u64)] = if state.editor_kind == "quill" {
+                &[
+                    ("quill_fragment", 60),
+                    ("exec_command_insert", 60),
+                    ("paste_event", 80),
+                    ("raw_text_content", 30),
+                ]
+            } else {
+                &[
+                    ("exec_command_insert", 60),
+                    ("paste_event", 80),
+                    ("raw_text_content", 30),
+                ]
+            };
+
+            for (strat, wait_ms) in strategies {
+                // Luôn xóa sạch trước mỗi lớp fallback để tuyệt đối không nối đuôi `head+tail` hay nhân đôi `2x`.
+                self.clear_selector_value(session, selector, timeout)
+                    .await?;
+                self.apply_contenteditable_strategy(session, selector, text, strat, timeout)
+                    .await?;
+                tokio::time::sleep(Duration::from_millis(*wait_ms)).await;
+                let check = self.read_selector_state(session, selector, timeout).await?;
+                if composer_text_matches(&check.value, text) {
+                    return Ok(());
+                }
+            }
+        }
+
         Ok(())
     }
 }
@@ -858,8 +1115,16 @@ fn compact_composer_text(text: &str) -> String {
         .to_string()
 }
 
+/// Loại bỏ toàn bộ khoảng trắng và ký tự zero-width để dung thứ sai lệch nhỏ của Lexical/Quill.
+fn strip_whitespace_and_zero_width(text: &str) -> String {
+    text.chars()
+        .filter(|c| !c.is_whitespace() && !matches!(c, '\u{200B}' | '\u{FEFF}'))
+        .collect()
+}
+
 /// Khớp với chuẩn kiểm tra của `codex-chatgpt-web/src/adapters/gemini/composer-input.ts`:
-/// chấp nhận sai khác xuống dòng / NBSP do editor sinh ra, chỉ báo lỗi khi bị rỗng hoặc cắt cụt (< 90%).
+/// chấp nhận sai khác xuống dòng / NBSP / zero-width do editor sinh ra, chỉ báo lỗi khi bị rỗng,
+/// cắt cụt (< 90%) hoặc nhân đôi / dư bất thường (> 125%).
 fn composer_text_matches(actual: &str, expected: &str) -> bool {
     if normalize_line_endings(actual) == normalize_line_endings(expected) {
         return true;
@@ -869,9 +1134,14 @@ fn composer_text_matches(actual: &str, expected: &str) -> bool {
     if act_compact == exp_compact {
         return true;
     }
-    let exp_len = exp_compact.chars().count();
-    let act_len = act_compact.chars().count();
-    exp_len > 0 && act_len * 10 >= exp_len * 9
+    let exp_no_ws = strip_whitespace_and_zero_width(expected);
+    let act_no_ws = strip_whitespace_and_zero_width(actual);
+    if !exp_no_ws.is_empty() && act_no_ws == exp_no_ws {
+        return true;
+    }
+    let exp_len = exp_no_ws.chars().count();
+    let act_len = act_no_ws.chars().count();
+    exp_len > 0 && act_len * 10 >= exp_len * 9 && act_len * 4 <= exp_len * 5
 }
 
 #[cfg(test)]
@@ -917,7 +1187,19 @@ mod tests {
         let expected = "Dòng một\nDòng hai\nDòng ba";
         let actual_quill = "Dòng\u{00a0}một\n\nDòng hai\n\nDòng ba\n";
         assert!(composer_text_matches(actual_quill, expected));
+        assert!(composer_text_matches(
+            "  Dòng một\u{200B}  \n\tDòng hai\u{FEFF}\nDòng ba ",
+            expected
+        ));
         assert!(!composer_text_matches("Dòng một", expected));
         assert!(!composer_text_matches("", expected));
+        // Chặn tuyệt đối cắt cụt và nhân đôi 2x trên Lexical.
+        assert!(!composer_text_matches(&"x".repeat(25), &"x".repeat(606)));
+        assert!(!composer_text_matches(&"x".repeat(75), &"x".repeat(606)));
+        assert!(!composer_text_matches(&"x".repeat(1212), &"x".repeat(606)));
+        assert!(!composer_text_matches(
+            &"x".repeat(10351),
+            &"x".repeat(5177)
+        ));
     }
 }

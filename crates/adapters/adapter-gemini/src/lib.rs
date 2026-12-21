@@ -1150,4 +1150,197 @@ mod tests {
         srv.abort();
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    #[tokio::test]
+    async fn live_mock_gemini_inserts_into_strict_lexical_via_paste_event_and_clears_between_turns()
+    {
+        let Some(_) = hub_browser_host::select_best_browser(&std::env::temp_dir()) else {
+            eprintln!("Bỏ qua mock test strict Lexical: máy không có Chrome/Brave/Edge");
+            return;
+        };
+        let tmp = std::env::temp_dir().join(format!("codex-hub-gem-slex-{}", uuid::Uuid::new_v4()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let base_url = format!("http://127.0.0.1:{port}");
+
+        // Mô phỏng chính xác hành vi React Lexical thực tế trên Gemini Windows:
+        // - `Input.insertText` nhiều dòng và `execCommand('insertText')` nhiều dòng bị bỏ qua.
+        // - `el.textContent = ''` bị revert về `editorState` cũ (gây cộng dồn +10 chars qua các lượt).
+        // - Chỉ xóa được `editorState` qua phím `selectAll` + `Backspace` (trusted keydown).
+        // - Chỉ chèn nhiều dòng được qua `ClipboardEvent('paste')` (`text/plain`).
+        let strict_lexical_html = r#"<!doctype html><html><body>
+  <div data-test-id="prompt-input" contenteditable="true" role="textbox" style="width:400px;height:120px;display:block;white-space:pre-wrap">stale 25 chars already in</div>
+  <script>
+    const ed = document.querySelector('[data-test-id="prompt-input"]');
+    let editorState = 'stale 25 chars already in';
+    let selectedAll = false;
+    let syncing = false;
+    const syncDom = () => {
+      syncing = true;
+      ed.textContent = editorState;
+      queueMicrotask(() => { syncing = false; });
+    };
+    syncDom();
+
+    ed.addEventListener('keydown', (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a') {
+        selectedAll = true;
+        return;
+      }
+      if (e.key === 'Backspace') {
+        e.preventDefault();
+        if (selectedAll) {
+          editorState = '';
+          selectedAll = false;
+        } else {
+          editorState = editorState.slice(0, -1);
+        }
+        syncDom();
+      }
+    });
+
+    ed.addEventListener('beforeinput', (e) => {
+      if (e.inputType === 'insertText' && typeof e.data === 'string' && e.data.includes('\n')) {
+        e.preventDefault();
+      } else if (e.inputType === 'insertText' && typeof e.data === 'string') {
+        e.preventDefault();
+        editorState += e.data;
+        syncDom();
+      }
+    });
+
+    ed.addEventListener('paste', (e) => {
+      const txt = e.clipboardData ? e.clipboardData.getData('text/plain') : '';
+      if (!txt) return;
+      e.preventDefault();
+      if (selectedAll) {
+        editorState = txt;
+        selectedAll = false;
+      } else {
+        editorState += txt;
+      }
+      syncDom();
+    });
+
+    const origExec = document.execCommand.bind(document);
+    document.execCommand = (cmd, ui, val) => {
+      if (cmd === 'insertText' && typeof val === 'string' && val.includes('\n')) {
+        return false;
+      }
+      return origExec(cmd, ui, val);
+    };
+
+    const observer = new MutationObserver(() => {
+      if (!syncing && ed.textContent !== editorState) {
+        syncDom();
+      }
+    });
+    observer.observe(ed, { childList: true, subtree: true, characterData: true });
+  </script>
+</body></html>"#;
+
+        let body_html = strict_lexical_html.to_string();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let body = body_html.clone();
+                tokio::spawn(async move {
+                    let _ = read_full_http_request(&mut sock).await;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        let host = ManagedChromeHost::new(ManagedChromeHostConfig::new(&tmp, HubConfig::default()));
+        host.profiles()
+            .create_profile(ProviderId::Gemini, "slex", Some("StrictLex"))
+            .expect("profile");
+        let surface = host
+            .acquire_surface(SurfaceAcquireRequest {
+                provider: ProviderId::Gemini,
+                profile_id: "slex".into(),
+                conversation_key: Some("slex-1".into()),
+                existing_conversation_id: None,
+                mode: BrowserWindowMode::HeadlessNew,
+            })
+            .await
+            .expect("surface");
+        let session = CdpPageSession::connect(&surface.cdp_ws_url, CdpSessionConfig::default())
+            .await
+            .expect("connect");
+        session
+            .enable_domains(true, true, false, false)
+            .await
+            .expect("domains");
+        session
+            .navigate(&format!("{base_url}/lexical"), Duration::from_secs(5))
+            .await
+            .expect("nav lexical");
+
+        let driver = HumanInteractionDriver::new(HumanInteractionProfileName::Balanced);
+
+        // Turn 1: prompt vừa (~606 ký tự, nhiều dòng -> đi vào PasteHybrid rồi fallback paste_event)
+        let mut p1 = "Dòng mở đầu Turn 1\n".repeat(31);
+        while p1.chars().count() < 606 {
+            p1.push('a');
+        }
+        driver
+            .insert_text(
+                &session,
+                GEMINI_COMPOSER,
+                &p1,
+                InsertTextOptions::default(),
+                Duration::from_secs(10),
+            )
+            .await
+            .expect("strict lexical turn 1 (606 chars) phải chèn đủ qua paste_event");
+
+        let len1: usize = session
+            .eval_json(
+                r#"document.querySelector('[data-test-id="prompt-input"]').textContent.length"#,
+                Duration::from_secs(2),
+            )
+            .await
+            .expect("len1");
+        assert_eq!(len1, p1.chars().count(), "không được cộng dồn stale text");
+
+        // Turn 2: prompt dài (~5200 ký tự, nhiều dòng -> BulkInsert fallback paste_event)
+        let p2 = (0..80)
+            .map(|i| format!("Turn 2 dòng #{i}: kiểm tra xóa sạch EditorState trước khi dán dài."))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(p2.chars().count() > 5_000);
+        driver
+            .insert_text(
+                &session,
+                GEMINI_COMPOSER,
+                &p2,
+                InsertTextOptions::default(),
+                Duration::from_secs(10),
+            )
+            .await
+            .expect("strict lexical turn 2 (>5000 chars) phải xóa sạch và chèn đủ 1x");
+
+        let len2: usize = session
+            .eval_json(
+                r#"document.querySelector('[data-test-id="prompt-input"]').textContent.length"#,
+                Duration::from_secs(2),
+            )
+            .await
+            .expect("len2");
+        assert_eq!(len2, p2.chars().count(), "không được nhân đôi prompt 2x");
+
+        host.shutdown().await;
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }
