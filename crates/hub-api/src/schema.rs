@@ -226,6 +226,9 @@ pub struct ProfileItemDto {
     /// Chế độ cửa sổ Chrome đang sống (`headed` | `headless-new` | `null` nếu chưa chạy).
     #[serde(default)]
     pub window_mode: Option<String>,
+    /// Profile đang ghim ưu tiên chạy ở chế độ cửa sổ thật (`Headed`).
+    #[serde(default)]
+    pub prefer_headed: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -328,6 +331,9 @@ pub struct HubSettingsDto {
     pub disable_codex_auto_compact: bool,
     #[serde(default = "default_max_concurrent_turns_dto")]
     pub max_concurrent_turns_per_profile: usize,
+    /// Chế độ chọn engine trình duyệt (`auto` | `webview` | `chrome`).
+    #[serde(default = "default_browser_engine_dto")]
+    pub browser_engine: String,
 }
 
 fn default_true_dto() -> bool {
@@ -340,6 +346,10 @@ fn default_connector_dto() -> String {
 
 fn default_max_concurrent_turns_dto() -> usize {
     1
+}
+
+fn default_browser_engine_dto() -> String {
+    "auto".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]

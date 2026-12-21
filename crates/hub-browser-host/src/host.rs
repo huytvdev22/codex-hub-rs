@@ -114,6 +114,35 @@ pub struct ProfileRuntimeInfo {
     pub mode: BrowserWindowMode,
 }
 
+/// Giao diện thống nhất để `hub-api` và `hub-desktop` điều khiển cả Chrome CDP lẫn Native WebView.
+#[async_trait]
+pub trait ManagedBrowserController: BrowserSurfaceHost + Send + Sync {
+    async fn start_managed_login(
+        &self,
+        provider: ProviderId,
+        profile_id: &str,
+        url: &str,
+    ) -> Result<(), HubError>;
+
+    async fn complete_managed_login(
+        &self,
+        provider: ProviderId,
+        profile_id: &str,
+    ) -> Result<bool, HubError>;
+
+    async fn is_login_in_progress(&self, provider: ProviderId, profile_id: &str) -> bool;
+
+    async fn stop_profile(&self, provider: ProviderId, profile_id: &str);
+
+    async fn profile_runtime_stats(&self) -> HashMap<(ProviderId, String), ProfileRuntimeInfo>;
+
+    async fn all_managed_pids(&self) -> Vec<u32>;
+
+    async fn set_browser_engine(&self, _mode: hub_core::BrowserEngineMode) {}
+
+    async fn shutdown(&self);
+}
+
 /// Quản lý trình duyệt nhân Chromium bên ngoài qua Rust CDP WebSocket.
 pub struct ManagedChromeHost {
     config: ManagedChromeHostConfig,
@@ -400,7 +429,8 @@ impl ManagedChromeHost {
     async fn ensure_profile_process(
         &self,
         key: &ProfileKey,
-        mode: BrowserWindowMode,
+        requested_mode: BrowserWindowMode,
+        strict_mode: bool,
     ) -> Result<(), HubError> {
         let meta = self
             .profiles
@@ -427,11 +457,16 @@ impl ManagedChromeHost {
             ));
         }
 
-        let alive_and_same_mode = {
+        let effective_mode =
+            resolve_effective_window_mode(requested_mode, meta.prefer_headed, strict_mode);
+
+        let alive_and_reusable = {
             let mut st = self.state.lock().await;
             match st.processes.get_mut(key) {
                 Some(proc) => {
-                    if proc.is_alive() && proc.mode == mode {
+                    if proc.is_alive()
+                        && can_reuse_process_mode(proc.mode, effective_mode, strict_mode)
+                    {
                         Some(Arc::clone(&proc.cdp))
                     } else {
                         None
@@ -441,7 +476,7 @@ impl ManagedChromeHost {
             }
         };
 
-        if let Some(cdp) = alive_and_same_mode {
+        if let Some(cdp) = alive_and_reusable {
             // Bảo vệ khỏi trạng thái Chrome macOS --headless=new rơi về 0 tab (json/list == []).
             if Self::count_page_targets(&cdp).await > 0 {
                 return Ok(());
@@ -459,7 +494,7 @@ impl ManagedChromeHost {
         hub_core::ensure_private_dir(&user_data_dir)?;
         let browser_exe = self.resolve_browser_executable()?;
 
-        let initial_url = if mode == BrowserWindowMode::Headed {
+        let initial_url = if effective_mode == BrowserWindowMode::Headed {
             crate::profile::default_login_url(key.provider)
         } else {
             "about:blank"
@@ -467,7 +502,7 @@ impl ManagedChromeHost {
         let (child, ws_url, debug_port) = spawn_chrome_with_cdp(
             &browser_exe,
             &user_data_dir,
-            mode,
+            effective_mode,
             self.config.hub_config.mute_browser_audio,
             initial_url,
         )
@@ -503,7 +538,7 @@ impl ManagedChromeHost {
             ProfileProcess {
                 child,
                 pid,
-                mode,
+                mode: effective_mode,
                 debug_port,
                 cdp,
                 targets: HashMap::new(),
@@ -783,7 +818,7 @@ impl BrowserSurfaceHost for ManagedChromeHost {
         let p_lock = self.lock_for_profile(&key).await;
         let _guard = p_lock.lock().await;
 
-        self.ensure_profile_process(&key, req.mode).await?;
+        self.ensure_profile_process(&key, req.mode, false).await?;
         let now_ms = unix_now_ms();
 
         // 1. Thử tái sử dụng retained tab gắn với `conversation_key`.
@@ -1103,7 +1138,12 @@ impl BrowserSurfaceHost for ManagedChromeHost {
         let key = ProfileKey::new(provider, profile_id);
         let p_lock = self.lock_for_profile(&key).await;
         let _guard = p_lock.lock().await;
-        self.ensure_profile_process(&key, mode).await?;
+        let _ = self.profiles.set_prefer_headed(
+            provider,
+            profile_id,
+            mode == BrowserWindowMode::Headed,
+        )?;
+        self.ensure_profile_process(&key, mode, true).await?;
 
         if mode == BrowserWindowMode::Headed {
             let cdp_opt = {
@@ -1163,6 +1203,73 @@ impl BrowserSurfaceHost for ManagedChromeHost {
             }
         }
         Ok(())
+    }
+}
+
+#[async_trait]
+impl ManagedBrowserController for ManagedChromeHost {
+    async fn start_managed_login(
+        &self,
+        provider: ProviderId,
+        profile_id: &str,
+        url: &str,
+    ) -> Result<(), HubError> {
+        ManagedChromeHost::start_managed_login(self, provider, profile_id, url).await
+    }
+
+    async fn complete_managed_login(
+        &self,
+        provider: ProviderId,
+        profile_id: &str,
+    ) -> Result<bool, HubError> {
+        ManagedChromeHost::complete_managed_login(self, provider, profile_id).await
+    }
+
+    async fn is_login_in_progress(&self, provider: ProviderId, profile_id: &str) -> bool {
+        ManagedChromeHost::is_login_in_progress(self, provider, profile_id).await
+    }
+
+    async fn stop_profile(&self, provider: ProviderId, profile_id: &str) {
+        ManagedChromeHost::stop_profile(self, provider, profile_id).await
+    }
+
+    async fn profile_runtime_stats(&self) -> HashMap<(ProviderId, String), ProfileRuntimeInfo> {
+        ManagedChromeHost::profile_runtime_stats(self).await
+    }
+
+    async fn all_managed_pids(&self) -> Vec<u32> {
+        ManagedChromeHost::all_managed_pids(self).await
+    }
+
+    async fn shutdown(&self) {
+        ManagedChromeHost::shutdown(self).await
+    }
+}
+
+fn resolve_effective_window_mode(
+    requested_mode: BrowserWindowMode,
+    prefer_headed: bool,
+    strict_mode: bool,
+) -> BrowserWindowMode {
+    if strict_mode {
+        return requested_mode;
+    }
+    if requested_mode == BrowserWindowMode::Headed || prefer_headed {
+        BrowserWindowMode::Headed
+    } else {
+        BrowserWindowMode::HeadlessNew
+    }
+}
+
+fn can_reuse_process_mode(
+    current_mode: BrowserWindowMode,
+    effective_mode: BrowserWindowMode,
+    strict_mode: bool,
+) -> bool {
+    if strict_mode {
+        current_mode == effective_mode
+    } else {
+        current_mode == effective_mode || current_mode == BrowserWindowMode::Headed
     }
 }
 
@@ -1368,13 +1475,8 @@ async fn spawn_chrome_with_cdp(
         .arg("--no-first-run")
         .arg("--no-default-browser-check")
         .arg("--disable-extensions")
-        .arg("--disable-component-extensions-with-background-pages")
         .arg("--disable-default-apps")
         .arg("--disable-sync")
-        .arg("--disable-background-networking")
-        .arg("--disable-domain-reliability")
-        .arg("--disable-client-side-phishing-detection")
-        .arg("--no-pings")
         .arg("--disable-background-timer-throttling")
         .arg("--disable-backgrounding-occluded-windows")
         .arg("--disable-renderer-backgrounding")
@@ -1612,6 +1714,44 @@ mod tests {
         assert!(!cmdline_matches_orphan_chrome_root(
             r#"chrome.exe --type=gpu-process --user-data-dir="C:\Users\huy\.codex-hub\profiles\chatgpt\main\user-data""#,
             win_dir
+        ));
+    }
+
+    #[test]
+    fn resolves_and_protects_headed_window_mode() {
+        // 1. strict_mode = true cho phép hạ cấp Headed -> HeadlessNew khi user bấm Ẩn Browser.
+        assert_eq!(
+            resolve_effective_window_mode(BrowserWindowMode::HeadlessNew, true, true),
+            BrowserWindowMode::HeadlessNew
+        );
+        assert!(!can_reuse_process_mode(
+            BrowserWindowMode::Headed,
+            BrowserWindowMode::HeadlessNew,
+            true
+        ));
+
+        // 2. strict_mode = false giữ nguyên tiến trình Headed đang sống khi turn xin HeadlessNew.
+        assert!(can_reuse_process_mode(
+            BrowserWindowMode::Headed,
+            BrowserWindowMode::HeadlessNew,
+            false
+        ));
+
+        // 3. prefer_headed = true tự nâng HeadlessNew -> Headed ở acquire_surface.
+        assert_eq!(
+            resolve_effective_window_mode(BrowserWindowMode::HeadlessNew, true, false),
+            BrowserWindowMode::Headed
+        );
+
+        // 4. requested_mode = Headed nâng từ HeadlessNew -> Headed (không tái sử dụng HeadlessNew).
+        assert_eq!(
+            resolve_effective_window_mode(BrowserWindowMode::Headed, false, false),
+            BrowserWindowMode::Headed
+        );
+        assert!(!can_reuse_process_mode(
+            BrowserWindowMode::HeadlessNew,
+            BrowserWindowMode::Headed,
+            false
         ));
     }
 }

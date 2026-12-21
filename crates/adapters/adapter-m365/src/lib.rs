@@ -245,7 +245,7 @@ impl M365CopilotAdapter {
     ) -> Result<(CdpPageSession, u64), HubError> {
         {
             let mut map = self.sessions.lock().await;
-            map.retain(|_, s| !s.connection().is_closed());
+            map.retain(|_, s| !s.is_closed());
             if let Some(cached) = map.get(&surface.cdp_ws_url) {
                 return Ok((cached.clone(), 0));
             }
@@ -377,6 +377,7 @@ impl WebTextTurnProvider for M365CopilotAdapter {
         let mut last_activity = Instant::now();
         let mut last_len = 0usize;
         let mut stable_cycles = 0u32;
+        let mut consecutive_eval_errors = 0u32;
 
         let raw_html = loop {
             if turn_start.elapsed() >= hard_timeout {
@@ -391,6 +392,11 @@ impl WebTextTurnProvider for M365CopilotAdapter {
                     message: "M365 Copilot ngừng cập nhật quá thời gian chờ.".to_string(),
                 });
             }
+            if session.is_closed() {
+                return Err(HubError::Upstream(
+                    "Cửa sổ/phiên trình duyệt M365 Copilot đã bị đóng giữa chừng.".to_string(),
+                ));
+            }
             let poll_js = format!(
                 r#"(() => {{
                     const msgs = Array.from(document.querySelectorAll({content_json}));
@@ -403,10 +409,25 @@ impl WebTextTurnProvider for M365CopilotAdapter {
                     return {{ count: msgs.length, generating, html: last.innerHTML || '', txt, len: txt.length }};
                 }})()"#
             );
-            let val = session
-                .eval_value(&poll_js, Duration::from_secs(5))
-                .await
-                .unwrap_or(serde_json::Value::Null);
+            let val = match session.eval_value(&poll_js, Duration::from_secs(5)).await {
+                Ok(v) => {
+                    consecutive_eval_errors = 0;
+                    v
+                }
+                Err(err) => {
+                    if session.is_closed() {
+                        return Err(HubError::Upstream(
+                            "Cửa sổ/phiên trình duyệt M365 Copilot đã bị đóng giữa chừng."
+                                .to_string(),
+                        ));
+                    }
+                    consecutive_eval_errors += 1;
+                    if consecutive_eval_errors >= 3 {
+                        return Err(err);
+                    }
+                    serde_json::Value::Null
+                }
+            };
             let txt = val.get("txt").and_then(|v| v.as_str()).unwrap_or("");
             if let Some(quota_msg) = detect_m365_message_quota_error(txt) {
                 return Err(HubError::QuotaExhausted {

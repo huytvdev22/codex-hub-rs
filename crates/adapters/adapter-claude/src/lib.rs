@@ -94,14 +94,81 @@ pub fn detect_claude_limit_notice(text: &str) -> Option<String> {
         .then(|| trimmed.to_string())
 }
 
-async fn wait_for_selector(
+pub fn detect_claude_cloudflare_challenge(
+    url: &str,
+    title: &str,
+    body_preview: &str,
+    has_challenge_dom: bool,
+) -> Option<String> {
+    if has_challenge_dom {
+        return Some("challenge DOM (Turnstile / Cloudflare)".to_string());
+    }
+    let url_l = url.to_ascii_lowercase();
+    if url_l.contains("challenges.cloudflare.com") || url_l.contains("__cf_chl_") {
+        return Some("Cloudflare challenge URL".to_string());
+    }
+    let title_l = title.to_ascii_lowercase();
+    if title_l.contains("just a moment") || title_l.contains("attention required") {
+        return Some(format!("title={:?}", title.trim()));
+    }
+    let body_l = body_preview.to_ascii_lowercase();
+    for marker in [
+        "verify you are human",
+        "stuck looping",
+        "checking if the site connection is secure",
+    ] {
+        if body_l.contains(marker) {
+            return Some(format!("marker={marker}"));
+        }
+    }
+    None
+}
+
+async fn read_claude_page_diag(session: &CdpPageSession) -> (String, String, String, bool) {
+    let sel_json =
+        serde_json::to_string(CLAUDE_CLOUDFLARE_CHALLENGE).unwrap_or_else(|_| "\"\"".to_string());
+    let js = format!(
+        r#"(() => ({{
+            url: location.href || '',
+            title: document.title || '',
+            body: ((document.body && document.body.innerText) || '').slice(0, 400),
+            hasChallengeDom: Boolean(document.querySelector({sel_json}))
+        }}))()"#
+    );
+    let val = session
+        .eval_value(&js, Duration::from_secs(2))
+        .await
+        .unwrap_or(serde_json::Value::Null);
+    let url = val
+        .get("url")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let title = val
+        .get("title")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let body = val
+        .get("body")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let has_dom = val
+        .get("hasChallengeDom")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    (url, title, body, has_dom)
+}
+
+async fn wait_for_composer(
     session: &CdpPageSession,
-    selector: &str,
+    profile_id: &str,
     timeout: Duration,
-    label: &str,
 ) -> Result<(), HubError> {
-    let sel_json = serde_json::to_string(selector).unwrap_or_else(|_| "\"\"".to_string());
+    let sel_json = serde_json::to_string(CLAUDE_COMPOSER).unwrap_or_else(|_| "\"\"".to_string());
     let deadline = Instant::now() + timeout;
+    let mut last_diag_check: Option<Instant> = None;
     loop {
         let found: bool = session
             .eval_read_state(&format!(
@@ -112,10 +179,33 @@ async fn wait_for_selector(
         if found {
             return Ok(());
         }
+        let should_check_diag = last_diag_check
+            .map(|t| t.elapsed() >= Duration::from_secs(1))
+            .unwrap_or(true);
+        if should_check_diag {
+            last_diag_check = Some(Instant::now());
+            let (url, title, body, has_dom) = read_claude_page_diag(session).await;
+            if is_claude_auth_url(&url) {
+                return Err(HubError::AuthRequired {
+                    provider: ProviderId::Claude,
+                    profile_id: profile_id.to_string(),
+                    message: "Phiên Claude chưa đăng nhập hoặc đã hết hạn.".to_string(),
+                });
+            }
+            if let Some(reason) = detect_claude_cloudflare_challenge(&url, &title, &body, has_dom) {
+                return Err(HubError::SafeguardBlocked {
+                    provider: ProviderId::Claude,
+                    message: format!(
+                        "Claude đang bị Cloudflare chặn xác minh ({reason}; url={url}, title={title}). Hãy bấm Show Browser trên Dashboard/Setup để tự xác minh và giữ chế độ Headed."
+                    ),
+                });
+            }
+        }
         if Instant::now() >= deadline {
+            let (url, title, _, _) = read_claude_page_diag(session).await;
             return Err(HubError::BrowserIdleTimeout {
                 elapsed_ms: timeout.as_millis() as u64,
-                message: format!("Không tìm thấy {label}"),
+                message: format!("Không tìm thấy khung nhập Claude (url={url}, title={title:?})"),
             });
         }
         tokio::time::sleep(Duration::from_millis(120)).await;
@@ -268,7 +358,7 @@ impl ClaudeAdapter {
     ) -> Result<(CdpPageSession, u64), HubError> {
         {
             let mut map = self.sessions.lock().await;
-            map.retain(|_, s| !s.connection().is_closed());
+            map.retain(|_, s| !s.is_closed());
             if let Some(cached) = map.get(&surface.cdp_ws_url) {
                 return Ok((cached.clone(), 0));
             }
@@ -287,23 +377,15 @@ impl ClaudeAdapter {
     async fn check_cloudflare(
         &self,
         session: &CdpPageSession,
-        profile_id: &str,
+        _profile_id: &str,
     ) -> Result<(), HubError> {
-        let sel_json = serde_json::to_string(CLAUDE_CLOUDFLARE_CHALLENGE)
-            .unwrap_or_else(|_| "\"\"".to_string());
-        let hit: bool = session
-            .eval_read_state(&format!(
-                "(() => Boolean(document.querySelector({sel_json})))()"
-            ))
-            .await
-            .unwrap_or(false);
-        if hit {
-            return Err(HubError::AuthRequired {
+        let (url, title, body, has_dom) = read_claude_page_diag(session).await;
+        if let Some(reason) = detect_claude_cloudflare_challenge(&url, &title, &body, has_dom) {
+            return Err(HubError::SafeguardBlocked {
                 provider: ProviderId::Claude,
-                profile_id: profile_id.to_string(),
-                message:
-                    "Claude đang hiển thị thử thách Cloudflare. Vui lòng mở chế độ Headed để tự xác minh."
-                        .to_string(),
+                message: format!(
+                    "Claude đang bị Cloudflare chặn xác minh ({reason}; url={url}, title={title}). Hãy bấm Show Browser trên Dashboard/Setup để tự xác minh và giữ chế độ Headed."
+                ),
             });
         }
         Ok(())
@@ -355,13 +437,7 @@ impl WebTextTurnProvider for ClaudeAdapter {
                 .await?;
         }
         self.check_cloudflare(&session, &surface.profile_id).await?;
-        wait_for_selector(
-            &session,
-            CLAUDE_COMPOSER,
-            Duration::from_secs(15),
-            "khung nhập Claude",
-        )
-        .await?;
+        wait_for_composer(&session, &surface.profile_id, Duration::from_secs(15)).await?;
 
         let _ = install_clipboard_salvage(
             &session,
@@ -466,6 +542,7 @@ impl WebTextTurnProvider for ClaudeAdapter {
         let mut last_activity = Instant::now();
         let mut last_len = 0usize;
         let mut stable_cycles = 0u32;
+        let mut consecutive_eval_errors = 0u32;
 
         let raw_html = loop {
             if turn_start.elapsed() >= hard_timeout {
@@ -479,6 +556,11 @@ impl WebTextTurnProvider for ClaudeAdapter {
                     elapsed_ms: last_activity.elapsed().as_millis() as u64,
                     message: "Claude ngừng cập nhật quá thời gian chờ.".to_string(),
                 });
+            }
+            if session.is_closed() {
+                return Err(HubError::Upstream(
+                    "Cửa sổ/phiên trình duyệt Claude đã bị đóng giữa chừng.".to_string(),
+                ));
             }
             let poll_js = format!(
                 r#"(() => {{
@@ -494,10 +576,24 @@ impl WebTextTurnProvider for ClaudeAdapter {
                     return {{ count: msgs.length, streaming, html: last.innerHTML || '', len: txt.length, noticeText }};
                 }})()"#
             );
-            let val = session
-                .eval_value(&poll_js, Duration::from_secs(5))
-                .await
-                .unwrap_or(serde_json::Value::Null);
+            let val = match session.eval_value(&poll_js, Duration::from_secs(5)).await {
+                Ok(v) => {
+                    consecutive_eval_errors = 0;
+                    v
+                }
+                Err(err) => {
+                    if session.is_closed() {
+                        return Err(HubError::Upstream(
+                            "Cửa sổ/phiên trình duyệt Claude đã bị đóng giữa chừng.".to_string(),
+                        ));
+                    }
+                    consecutive_eval_errors += 1;
+                    if consecutive_eval_errors >= 3 {
+                        return Err(err);
+                    }
+                    serde_json::Value::Null
+                }
+            };
             let notice_text = val.get("noticeText").and_then(|v| v.as_str()).unwrap_or("");
             if let Some(limit_msg) = detect_claude_limit_notice(notice_text) {
                 return Err(HubError::QuotaExhausted {
@@ -667,6 +763,27 @@ impl UsageLimitProvider for ClaudeAdapter {
         surface: &AcquiredSurfaceDescriptor,
     ) -> Result<ProfileUsageSnapshot, HubError> {
         let (session, _) = self.get_or_connect_session(surface).await?;
+        let cur_url: String = session
+            .eval_json("location.href", Duration::from_secs(3))
+            .await
+            .unwrap_or_default();
+        if !cur_url.starts_with(self.base_url()) {
+            session
+                .navigate(&format!("{}/new", self.base_url()), Duration::from_secs(20))
+                .await?;
+        }
+        let after_url: String = session
+            .eval_json("location.href", Duration::from_secs(3))
+            .await
+            .unwrap_or_default();
+        if is_claude_auth_url(&after_url) {
+            return Err(HubError::AuthRequired {
+                provider: ProviderId::Claude,
+                profile_id: surface.profile_id.clone(),
+                message: "Phiên Claude chưa đăng nhập hoặc đã hết hạn.".to_string(),
+            });
+        }
+        self.check_cloudflare(&session, &surface.profile_id).await?;
         let sel_json =
             serde_json::to_string(CLAUDE_USAGE_LIMIT_BANNER).unwrap_or_else(|_| "\"\"".to_string());
         let notice_json =
@@ -751,5 +868,62 @@ mod tests {
             ClaudeEffortLevel::from_str_lossy("xhigh"),
             Some(ClaudeEffortLevel::Max)
         );
+    }
+
+    #[test]
+    fn detects_cloudflare_turnstile_and_stuck_looping_markers() {
+        assert!(
+            detect_claude_cloudflare_challenge("https://claude.ai/new", "Claude", "", true)
+                .is_some()
+        );
+        assert!(detect_claude_cloudflare_challenge(
+            "https://challenges.cloudflare.com/cdn-cgi/challenge-platform",
+            "Claude",
+            "",
+            false
+        )
+        .is_some());
+        assert!(detect_claude_cloudflare_challenge(
+            "https://claude.ai/new?__cf_chl_rt_tk=abc",
+            "Claude",
+            "",
+            false
+        )
+        .is_some());
+        assert!(detect_claude_cloudflare_challenge(
+            "https://claude.ai/new",
+            "Just a moment...",
+            "",
+            false
+        )
+        .is_some());
+        assert!(detect_claude_cloudflare_challenge(
+            "https://claude.ai/new",
+            "Attention Required! | Cloudflare",
+            "",
+            false
+        )
+        .is_some());
+        assert!(detect_claude_cloudflare_challenge(
+            "https://claude.ai/new",
+            "Claude",
+            "Please verify you are human to continue",
+            false
+        )
+        .is_some());
+        assert!(detect_claude_cloudflare_challenge(
+            "https://claude.ai/new",
+            "Claude",
+            "Stuck looping? Try clearing cookies",
+            false
+        )
+        .is_some());
+        assert!(detect_claude_cloudflare_challenge(
+            "https://claude.ai/new",
+            "Claude",
+            "How can I help you today?",
+            false
+        )
+        .is_none());
     }
 }

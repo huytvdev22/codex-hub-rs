@@ -35,6 +35,24 @@ pub const AI_STUDIO_MODEL_TURN: &str = ".chat-session-content .chat-turn-contain
 pub const AI_STUDIO_THOUGHT_PANEL: &str = "mat-expansion-panel.thought-panel";
 pub const AI_STUDIO_TURN_FOOTER: &str = ".turn-footer";
 pub const AI_STUDIO_STOP_BUTTON: &str = "button[aria-label*=\"Stop\" i]";
+pub const AI_STUDIO_LIVE_STATUS: &str = "[aria-live=\"polite\"][aria-atomic=\"true\"]";
+
+/// Chuẩn hóa nội dung trích xuất từ Google AI Studio:
+/// ưu tiên mã nguồn trong `<ms-code-block>` đơn (giữ nguyên wrapper 4-backtick khi chứa `<webResponse>`),
+/// ngược lại chuyển HTML đã lọc nhiễu sang Markdown sạch.
+pub fn format_ai_studio_extracted_response(raw_html: &str, single_code_text: &str) -> String {
+    let trimmed_code = single_code_text.trim();
+    if !trimmed_code.is_empty() {
+        if trimmed_code.starts_with("```") {
+            return trimmed_code.to_string();
+        }
+        if trimmed_code.to_ascii_lowercase().contains("<webresponse") {
+            return format!("````markdown\n{trimmed_code}\n````");
+        }
+        return trimmed_code.to_string();
+    }
+    html_to_clean_markdown(raw_html)
+}
 
 /// Quyết định bơm thẳng giá trị vào `<textarea>` để tránh treo `cdkTextareaAutosize`.
 pub fn should_use_fast_dom_insert(prompt: &str) -> bool {
@@ -195,7 +213,7 @@ impl AiStudioAdapter {
     ) -> Result<(CdpPageSession, u64), HubError> {
         {
             let mut map = self.sessions.lock().await;
-            map.retain(|_, s| !s.connection().is_closed());
+            map.retain(|_, s| !s.is_closed());
             if let Some(cached) = map.get(&surface.cdp_ws_url) {
                 return Ok((cached.clone(), 0));
             }
@@ -260,12 +278,18 @@ impl WebTextTurnProvider for AiStudioAdapter {
             serde_json::to_string(AI_STUDIO_THOUGHT_PANEL).unwrap_or_else(|_| "\"\"".to_string());
         let footer_sel_json =
             serde_json::to_string(AI_STUDIO_TURN_FOOTER).unwrap_or_else(|_| "\"\"".to_string());
+        let run_sel_json =
+            serde_json::to_string(AI_STUDIO_RUN_BUTTON).unwrap_or_else(|_| "\"\"".to_string());
         let stop_sel_json =
             serde_json::to_string(AI_STUDIO_STOP_BUTTON).unwrap_or_else(|_| "\"\"".to_string());
+        let live_sel_json =
+            serde_json::to_string(AI_STUDIO_LIVE_STATUS).unwrap_or_else(|_| "\"\"".to_string());
 
         let baseline_count: usize = session
             .eval_json(
-                &format!("(() => document.querySelectorAll({turn_sel_json}).length)()"),
+                &format!(
+                    "(() => Array.from(document.querySelectorAll({turn_sel_json})).filter(el => !el.querySelector({thought_sel_json})).length)()"
+                ),
                 Duration::from_secs(3),
             )
             .await
@@ -332,9 +356,11 @@ impl WebTextTurnProvider for AiStudioAdapter {
         let idle_timeout = Duration::from_millis(self.config.idle_timeout_ms);
         let mut last_activity = Instant::now();
         let mut last_len = 0usize;
+        let mut last_thought_len = 0usize;
         let mut stable_cycles = 0u32;
+        let mut consecutive_eval_errors = 0u32;
 
-        let raw_html = loop {
+        let (raw_html, single_code_text) = loop {
             if turn_start.elapsed() >= hard_timeout {
                 return Err(HubError::BrowserHardTimeout {
                     elapsed_ms: turn_start.elapsed().as_millis() as u64,
@@ -347,24 +373,150 @@ impl WebTextTurnProvider for AiStudioAdapter {
                     message: "AI Studio ngừng cập nhật quá thời gian chờ.".to_string(),
                 });
             }
+            if session.is_closed() {
+                return Err(HubError::Upstream(
+                    "Cửa sổ/phiên trình duyệt AI Studio đã bị đóng giữa chừng.".to_string(),
+                ));
+            }
             let poll_js = format!(
                 r#"(() => {{
-                    const turns = Array.from(document.querySelectorAll({turn_sel_json}))
-                        .filter(el => !el.querySelector({thought_sel_json}));
-                    const generating = Boolean(document.querySelector({stop_sel_json}));
+                    const btnCandidates = [
+                        ...Array.from(document.querySelectorAll({run_sel_json})),
+                        ...Array.from(document.querySelectorAll({stop_sel_json})),
+                        ...Array.from(document.querySelectorAll('button[aria-label*="Cancel" i]'))
+                    ];
+                    const isStopVisible = btnCandidates.some((el) => {{
+                        const r = el.getBoundingClientRect();
+                        if (r.width <= 0 && r.height <= 0) return false;
+                        const label = (
+                            el.getAttribute('aria-label') ||
+                            el.getAttribute('mattooltip') ||
+                            el.textContent ||
+                            ''
+                        ).trim().toLowerCase();
+                        return label.includes('stop') || label.includes('cancel');
+                    }});
+                    const liveText = Array.from(document.querySelectorAll({live_sel_json}))
+                        .map(el => (el.textContent || el.getAttribute('aria-label') || '').trim())
+                        .join(' ');
+                    const isLiveRunning = /running/i.test(liveText);
+
+                    let detectedWebError = '';
+                    const errRe = /Failed to generate content|permission denied|quota exceeded|daily limit|rate limit|service unavailable|unauthenticated|session has expired/i;
+                    for (const alertEl of document.querySelectorAll('[role="alert"], mat-snack-bar-container, simple-snack-bar')) {{
+                        const t = (alertEl.textContent || '').replace(/\s+/g, ' ').trim();
+                        if (t && errRe.test(t)) {{
+                            detectedWebError = t.slice(0, 300);
+                            break;
+                        }}
+                    }}
+
+                    const allTurns = Array.from(document.querySelectorAll({turn_sel_json}));
+                    const thoughtTurns = allTurns.filter(el => Boolean(el.querySelector({thought_sel_json})));
+                    const thoughtLen = thoughtTurns.reduce((sum, el) => sum + ((el.textContent || '').trim().length), 0);
+                    const turns = allTurns.filter(el => !el.querySelector({thought_sel_json}));
                     if (turns.length <= {baseline_count}) {{
-                        return {{ count: turns.length, generating, hasFooter: false, html: '', len: 0 }};
+                        return {{
+                            count: turns.length,
+                            generating: isStopVisible || isLiveRunning,
+                            hasFooter: false,
+                            thoughtLen,
+                            len: 0,
+                            html: '',
+                            singleCodeText: '',
+                            detectedWebError
+                        }};
                     }}
                     const last = turns[turns.length - 1];
                     const hasFooter = Boolean(last.querySelector({footer_sel_json}));
-                    const txt = last.innerText || last.textContent || '';
-                    return {{ count: turns.length, generating, hasFooter, html: last.innerHTML || '', len: txt.length }};
+                    const hasLoading = Boolean(last.querySelector('ms-chat-loading-indicator, [class*="loading-indicator" i]'));
+                    const clone = last.cloneNode(true);
+                    const noiseSel = [
+                        '.author-label',
+                        'h3.author-label',
+                        'ms-chat-loading-indicator',
+                        '[class*="loading-indicator" i]',
+                        '.actions',
+                        '.actions-container',
+                        '.turn-footer',
+                        'mat-accordion',
+                        'mat-expansion-panel.thought-panel',
+                        'ms-code-block mat-expansion-panel-header',
+                        '.code-block-header',
+                        '[class*="code-block-decoration" i]',
+                        'button.mat-mdc-menu-trigger',
+                        '[role="status"]'
+                    ].join(', ');
+                    for (const noise of clone.querySelectorAll(noiseSel)) noise.remove();
+
+                    let singleCodeText = '';
+                    const origBlocks = Array.from(last.querySelectorAll('ms-code-block'));
+                    if (origBlocks.length === 1) {{
+                        const preCode = clone.querySelector('ms-code-block pre code, pre code');
+                        const checkClone = clone.cloneNode(true);
+                        for (const b of checkClone.querySelectorAll('ms-code-block')) b.remove();
+                        const outside = (checkClone.innerText || checkClone.textContent || '').trim();
+                        if (!outside && preCode) {{
+                            singleCodeText = (preCode.textContent || '').trim();
+                        }}
+                    }}
+
+                    const cleanText = (clone.innerText || clone.textContent || '').trim();
+                    const isThinkingOnly = /^(?:thinking(?:\.{{1,3}}|…)?|model\s*thinking(?:\.{{1,3}}|…)?)$/i.test(cleanText);
+                    const generating = isStopVisible || isLiveRunning || hasLoading || isThinkingOnly;
+                    const len = isThinkingOnly ? 0 : Math.max(cleanText.length, singleCodeText.length);
+                    return {{
+                        count: turns.length,
+                        generating,
+                        hasFooter,
+                        thoughtLen,
+                        len,
+                        html: clone.innerHTML || '',
+                        singleCodeText,
+                        detectedWebError
+                    }};
                 }})()"#
             );
-            let val = session
-                .eval_value(&poll_js, Duration::from_secs(5))
-                .await
-                .unwrap_or(serde_json::Value::Null);
+            let val = match session.eval_value(&poll_js, Duration::from_secs(5)).await {
+                Ok(v) => {
+                    consecutive_eval_errors = 0;
+                    v
+                }
+                Err(err) => {
+                    if session.is_closed() {
+                        return Err(HubError::Upstream(
+                            "Cửa sổ/phiên trình duyệt AI Studio đã bị đóng giữa chừng.".to_string(),
+                        ));
+                    }
+                    consecutive_eval_errors += 1;
+                    if consecutive_eval_errors >= 3 {
+                        return Err(err);
+                    }
+                    serde_json::Value::Null
+                }
+            };
+            let web_err = val
+                .get("detectedWebError")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            if !web_err.is_empty() {
+                let lower = web_err.to_ascii_lowercase();
+                if lower.contains("quota")
+                    || lower.contains("daily limit")
+                    || lower.contains("rate limit")
+                {
+                    return Err(HubError::QuotaExhausted {
+                        provider: ProviderId::AiStudio,
+                        profile_id: surface.profile_id.clone(),
+                        reset_at: None,
+                        message: web_err.to_string(),
+                    });
+                }
+                return Err(HubError::Upstream(format!(
+                    "[AI Studio Web Error] {web_err}"
+                )));
+            }
             let count = val.get("count").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
             let generating = val
                 .get("generating")
@@ -374,30 +526,42 @@ impl WebTextTurnProvider for AiStudioAdapter {
                 .get("hasFooter")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
+            let thought_len = val.get("thoughtLen").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
             let len = val.get("len").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-            if generating || len != last_len {
+            if generating || len != last_len || thought_len != last_thought_len {
                 last_activity = Instant::now();
                 last_len = len;
+                last_thought_len = thought_len;
                 stable_cycles = 0;
-            } else if count > baseline_count && len > 0 && (has_footer || stable_cycles >= 2) {
-                stable_cycles += 1;
-                if stable_cycles >= 3 {
-                    break val
-                        .get("html")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string();
-                }
             } else if count > baseline_count && len > 0 {
                 stable_cycles += 1;
+                if (has_footer && stable_cycles >= 2) || stable_cycles >= 5 {
+                    break (
+                        val.get("html")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                        val.get("singleCodeText")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                    );
+                }
             }
             tokio::time::sleep(Duration::from_millis(250)).await;
         };
 
+        let raw_response = format_ai_studio_extracted_response(&raw_html, &single_code_text);
+        let extraction_source = if single_code_text.trim().is_empty() {
+            "dom-markdown".to_string()
+        } else {
+            "code-block".to_string()
+        };
+
         Ok(WebTextTurnOutput {
-            raw_response: html_to_clean_markdown(&raw_html),
+            raw_response,
             conversation_id: None,
-            extraction_source: "dom-markdown".to_string(),
+            extraction_source,
             elapsed_ms: turn_start.elapsed().as_millis() as u64,
             timing: TurnTimingBreakdown {
                 cdp_connect_ms,
@@ -471,5 +635,29 @@ mod tests {
         assert_eq!(parse_token_count_text("1,234 tokens"), Some(1_234));
         assert_eq!(parse_token_count_text("2M / 2M"), Some(2_000_000));
         assert_eq!(parse_token_count_text("n/a"), None);
+    }
+
+    #[test]
+    fn formats_single_code_block_with_four_backtick_envelope() {
+        let wrapped = format_ai_studio_extracted_response(
+            "<p>ignored</p>",
+            "<webResponse>\nXin chào\n</webResponse>",
+        );
+        assert_eq!(
+            wrapped,
+            "````markdown\n<webResponse>\nXin chào\n</webResponse>\n````"
+        );
+
+        let already_fenced = format_ai_studio_extracted_response(
+            "<p>ignored</p>",
+            "````markdown\n<webResponse>OK</webResponse>\n````",
+        );
+        assert_eq!(
+            already_fenced,
+            "````markdown\n<webResponse>OK</webResponse>\n````"
+        );
+
+        let fallback = format_ai_studio_extracted_response("<p>Hello world</p>", "");
+        assert!(fallback.contains("Hello world"));
     }
 }

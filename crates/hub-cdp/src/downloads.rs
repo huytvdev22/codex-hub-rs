@@ -8,6 +8,9 @@ use std::time::Duration;
 
 /// Chặn toàn bộ hành vi tải xuống để tránh bật hộp thoại hệ điều hành hoặc ghi file rác.
 pub async fn block_downloads(session: &CdpPageSession, timeout: Duration) -> Result<(), HubError> {
+    if session.is_webview() {
+        return Ok(());
+    }
     let browser_res = session
         .send_with_timeout(
             "Browser.setDownloadBehavior",
@@ -41,6 +44,9 @@ pub async fn allow_downloads_to(
     download_dir: &Path,
     timeout: Duration,
 ) -> Result<(), HubError> {
+    if session.is_webview() {
+        return Ok(());
+    }
     let path_str = download_dir.to_string_lossy().to_string();
     let browser_res = session
         .send_with_timeout(

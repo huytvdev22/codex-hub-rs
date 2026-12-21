@@ -97,6 +97,9 @@ pub struct DashboardProfileHealthDto {
     /// Chế độ cửa sổ Chrome đang sống (`headed` | `headless-new` | `null` nếu chưa chạy).
     #[serde(default)]
     pub window_mode: Option<String>,
+    /// Profile đang ghim ưu tiên chạy ở chế độ cửa sổ thật (`Headed`).
+    #[serde(default)]
+    pub prefer_headed: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema, Default)]
@@ -563,6 +566,7 @@ pub async fn build_dashboard_snapshot(state: &ApiAppState) -> DashboardSnapshotD
             last_used_at_ms: p.last_used_at_ms,
             session_refresh_due: p.is_session_refresh_due(now_ms),
             window_mode,
+            prefer_headed: p.prefer_headed,
         });
     }
 

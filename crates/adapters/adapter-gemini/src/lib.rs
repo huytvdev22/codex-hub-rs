@@ -120,7 +120,7 @@ impl GeminiAdapter {
     ) -> Result<(CdpPageSession, u64), HubError> {
         {
             let mut map = self.sessions.lock().await;
-            map.retain(|_, s| !s.connection().is_closed());
+            map.retain(|_, s| !s.is_closed());
             if let Some(cached) = map.get(&surface.cdp_ws_url) {
                 return Ok((cached.clone(), 0));
             }
@@ -144,7 +144,7 @@ impl GeminiAdapter {
             map.remove(ws_url)
         };
         if let Some(sess) = removed {
-            sess.connection().close();
+            sess.close();
         }
     }
 
