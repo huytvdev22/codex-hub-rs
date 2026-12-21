@@ -1,7 +1,9 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { RefreshCw, RotateCcw } from "lucide-react";
 import { hubApi, ModelItem } from "../lib/api";
 import { useI18n } from "../lib/i18n";
+
+const ALL_PROVIDERS = "all";
 
 const PROVIDER_OPTIONS = [
   { id: "gemini", label: "Google Gemini" },
@@ -12,10 +14,17 @@ const PROVIDER_OPTIONS = [
   { id: "m365-copilot", label: "M365 Copilot" },
 ];
 
+function getModelProvider(model: ModelItem): string {
+  const owned = model.owned_by?.trim().toLowerCase();
+  if (owned) return owned;
+  const slashIdx = model.id.indexOf("/");
+  return slashIdx > 0 ? model.id.slice(0, slashIdx).toLowerCase() : "";
+}
+
 export function ModelsPage({ notify }: { notify: (msg: string) => void }) {
   const { t } = useI18n();
   const [models, setModels] = useState<ModelItem[]>([]);
-  const [selectedProvider, setSelectedProvider] = useState("gemini");
+  const [selectedProvider, setSelectedProvider] = useState(ALL_PROVIDERS);
   const [providerEnabled, setProviderEnabled] = useState<Record<string, boolean>>({});
   const [busy, setBusy] = useState(false);
 
@@ -42,7 +51,24 @@ export function ModelsPage({ notify }: { notify: (msg: string) => void }) {
     void load();
   }, []);
 
+  const isAllProviders = selectedProvider === ALL_PROVIDERS;
+
+  const modelCountByProvider = useMemo(() => {
+    const counts: Record<string, number> = {};
+    for (const m of models) {
+      const p = getModelProvider(m);
+      counts[p] = (counts[p] ?? 0) + 1;
+    }
+    return counts;
+  }, [models]);
+
+  const filteredModels = useMemo(() => {
+    if (isAllProviders) return models;
+    return models.filter((m) => getModelProvider(m) === selectedProvider);
+  }, [isAllProviders, models, selectedProvider]);
+
   const handleRefresh = async () => {
+    if (isAllProviders) return;
     setBusy(true);
     try {
       const res = await hubApi.refreshModels(selectedProvider);
@@ -60,6 +86,7 @@ export function ModelsPage({ notify }: { notify: (msg: string) => void }) {
   };
 
   const handleToggleProvider = async () => {
+    if (isAllProviders) return;
     const next = !(providerEnabled[selectedProvider] ?? true);
     try {
       await hubApi.toggleProvider(selectedProvider, next);
@@ -106,25 +133,34 @@ export function ModelsPage({ notify }: { notify: (msg: string) => void }) {
             value={selectedProvider}
             onChange={(e) => setSelectedProvider(e.target.value)}
           >
+            <option value={ALL_PROVIDERS}>
+              {t("models.allProviders")} ({models.length})
+            </option>
             {PROVIDER_OPTIONS.map((p) => (
               <option key={p.id} value={p.id}>
-                {p.label}
+                {p.label} ({modelCountByProvider[p.id] ?? 0})
               </option>
             ))}
           </select>
-          <span className={`badge ${isSelectedOn ? "ready" : "paused"}`}>
-            {isSelectedOn ? t("models.providerOn") : t("models.providerOff")}
-          </span>
-          <button className="btn" onClick={() => void handleToggleProvider()}>
-            {isSelectedOn ? t("models.disableProvider") : t("models.enableProvider")}
-          </button>
+          {!isAllProviders && (
+            <>
+              <span className={`badge ${isSelectedOn ? "ready" : "paused"}`}>
+                {isSelectedOn ? t("models.providerOn") : t("models.providerOff")}
+              </span>
+              <button className="btn" onClick={() => void handleToggleProvider()}>
+                {isSelectedOn ? t("models.disableProvider") : t("models.enableProvider")}
+              </button>
+            </>
+          )}
           <button className="btn" onClick={() => void handleReset()}>
             <RotateCcw size={14} /> {t("models.reset")}
           </button>
-          <button className="btn primary" disabled={busy} onClick={() => void handleRefresh()}>
-            <RefreshCw size={14} />{" "}
-            {busy ? t("models.scanning") : t("models.fetch").replace("{p}", selectedProvider)}
-          </button>
+          {!isAllProviders && (
+            <button className="btn primary" disabled={busy} onClick={() => void handleRefresh()}>
+              <RefreshCw size={14} />{" "}
+              {busy ? t("models.scanning") : t("models.fetch").replace("{p}", selectedProvider)}
+            </button>
+          )}
         </div>
       </div>
 
@@ -140,45 +176,62 @@ export function ModelsPage({ notify }: { notify: (msg: string) => void }) {
             </tr>
           </thead>
           <tbody>
-            {models.map((m) => {
-              const provOn = providerEnabled[m.owned_by] ?? true;
-              return (
-                <tr key={m.id} style={provOn ? undefined : { opacity: 0.52 }}>
-                  <td className="mono">{m.id}</td>
-                  <td>
-                    {m.display_name}
-                    {!provOn && (
-                      <span className="badge paused" style={{ marginLeft: 8 }}>
-                        {t("models.providerOff")}
-                      </span>
-                    )}
-                  </td>
-                  <td className="mono">{m.priority}</td>
-                  <td>
-                    <select
-                      className="select"
-                      value={m.reasoning_override ?? ""}
-                      onChange={(e) => void handleOverride(m.id, m.enabled, e.target.value)}
-                    >
-                      <option value="">{t("models.effortDefault")}</option>
-                      <option value="low">{t("models.effortLow")}</option>
-                      <option value="medium">{t("models.effortMedium")}</option>
-                      <option value="high">{t("models.effortHigh")}</option>
-                    </select>
-                  </td>
-                  <td>
-                    <button
-                      className={`btn ${m.enabled ? "primary" : ""}`}
-                      onClick={() =>
-                        void handleOverride(m.id, !m.enabled, m.reasoning_override ?? "")
-                      }
-                    >
-                      {m.enabled ? t("models.on") : t("models.off")}
-                    </button>
-                  </td>
-                </tr>
-              );
-            })}
+            {filteredModels.length === 0 ? (
+              <tr>
+                <td
+                  colSpan={5}
+                  style={{
+                    textAlign: "center",
+                    padding: "24px 12px",
+                    color: "var(--color-text-tertiary)",
+                  }}
+                >
+                  {isAllProviders
+                    ? t("models.emptyAll")
+                    : t("models.emptyProvider").replace(/\{p\}/g, selectedProvider)}
+                </td>
+              </tr>
+            ) : (
+              filteredModels.map((m) => {
+                const provOn = providerEnabled[getModelProvider(m)] ?? true;
+                return (
+                  <tr key={m.id} style={provOn ? undefined : { opacity: 0.52 }}>
+                    <td className="mono">{m.id}</td>
+                    <td>
+                      {m.display_name}
+                      {!provOn && (
+                        <span className="badge paused" style={{ marginLeft: 8 }}>
+                          {t("models.providerOff")}
+                        </span>
+                      )}
+                    </td>
+                    <td className="mono">{m.priority}</td>
+                    <td>
+                      <select
+                        className="select"
+                        value={m.reasoning_override ?? ""}
+                        onChange={(e) => void handleOverride(m.id, m.enabled, e.target.value)}
+                      >
+                        <option value="">{t("models.effortDefault")}</option>
+                        <option value="low">{t("models.effortLow")}</option>
+                        <option value="medium">{t("models.effortMedium")}</option>
+                        <option value="high">{t("models.effortHigh")}</option>
+                      </select>
+                    </td>
+                    <td>
+                      <button
+                        className={`btn ${m.enabled ? "primary" : ""}`}
+                        onClick={() =>
+                          void handleOverride(m.id, !m.enabled, m.reasoning_override ?? "")
+                        }
+                      >
+                        {m.enabled ? t("models.on") : t("models.off")}
+                      </button>
+                    </td>
+                  </tr>
+                );
+              })
+            )}
           </tbody>
         </table>
       </div>
