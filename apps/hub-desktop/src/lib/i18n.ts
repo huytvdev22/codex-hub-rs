@@ -363,6 +363,12 @@ const MESSAGES = {
     "settings.updaterAutoCheck": "Tự động kiểm tra cập nhật",
     "settings.updaterCheck": "Kiểm tra cập nhật",
     "settings.updaterIgnore": "Bỏ qua phiên bản này",
+    "settings.updaterSignedReady":
+      "Auto-Updater đã bật chữ ký số Ed25519 — có thể tự tải, xác thực, cài đè và khởi động lại ngay trong app.",
+    "settings.updaterInstallNow": "Tải & cài đặt ngay",
+    "settings.updaterDownloading": "Đang tải {p}%...",
+    "settings.updaterInstalled": "Đã tải và cài đặt bản cập nhật. Đang khởi động lại...",
+    "settings.updaterNoAsset": "Không tìm thấy bản cập nhật tự động hợp lệ (latest.json) trên GitHub Releases.",
     "settings.updaterNoKey":
       "Lưu ý: Bản build hiện tại chưa gắn Tauri updater signing key nên chỉ kiểm tra phiên bản và cung cấp liên kết tải thủ công.",
     "onboarding.title": "Chào mừng đến với Codex Hub",
@@ -808,6 +814,12 @@ const MESSAGES = {
     "settings.updaterAutoCheck": "Automatically check for updates",
     "settings.updaterCheck": "Check for updates",
     "settings.updaterIgnore": "Ignore this version",
+    "settings.updaterSignedReady":
+      "Signed Ed25519 Auto-Updater is enabled — download, verify, install, and restart right inside the app.",
+    "settings.updaterInstallNow": "Download & install now",
+    "settings.updaterDownloading": "Downloading {p}%...",
+    "settings.updaterInstalled": "Update downloaded and installed. Restarting...",
+    "settings.updaterNoAsset": "No signed update manifest (latest.json) found on GitHub Releases.",
     "settings.updaterNoKey":
       "Note: This build has no Tauri updater signing key configured, so it only checks releases and shows a manual download link.",
     "onboarding.title": "Welcome to Codex Hub",

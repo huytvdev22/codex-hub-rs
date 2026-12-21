@@ -182,6 +182,8 @@ pub fn run() {
     ));
 
     let app = tauri::Builder::default()
+        .plugin(tauri_plugin_process::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(runtime_state)
         .invoke_handler(tauri::generate_handler![get_gateway_info])
         .setup(move |app| {

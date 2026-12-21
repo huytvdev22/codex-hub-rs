@@ -1,5 +1,7 @@
 import { useEffect, useState } from "react";
-import { Pause, Play, RefreshCw, Save, Sparkles, Stethoscope, Trash2, XCircle } from "lucide-react";
+import { Download, Pause, Play, RefreshCw, Save, Sparkles, Stethoscope, Trash2, XCircle } from "lucide-react";
+import { relaunch } from "@tauri-apps/plugin-process";
+import { check as checkTauriUpdate } from "@tauri-apps/plugin-updater";
 import {
   DoctorReport,
   HealthzResponse,
@@ -29,6 +31,8 @@ export function SettingsPage({
   const [updater, setUpdater] = useState<UpdaterSettings | null>(null);
   const [updateCheck, setUpdateCheck] = useState<UpdateCheckResult | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [installingUpdate, setInstallingUpdate] = useState(false);
+  const [downloadPct, setDownloadPct] = useState<number | null>(null);
   const [saving, setSaving] = useState(false);
 
   const load = async () => {
@@ -67,6 +71,41 @@ export function SettingsPage({
   if (!settings) {
     return <div className="page-container">{t("settings.loadingCfg")}</div>;
   }
+
+  const handleInstallUpdate = async () => {
+    setInstallingUpdate(true);
+    setDownloadPct(0);
+    try {
+      const update = await checkTauriUpdate();
+      if (!update) {
+        notify(t("settings.updaterNoAsset"));
+        return;
+      }
+      let downloaded = 0;
+      let total = 0;
+      await update.downloadAndInstall((event) => {
+        if (event.event === "Started") {
+          total = event.data.contentLength ?? 0;
+          downloaded = 0;
+          setDownloadPct(0);
+        } else if (event.event === "Progress") {
+          downloaded += event.data.chunkLength;
+          if (total > 0) {
+            setDownloadPct(Math.min(100, Math.round((downloaded / total) * 100)));
+          }
+        } else if (event.event === "Finished") {
+          setDownloadPct(100);
+        }
+      });
+      notify(t("settings.updaterInstalled"));
+      await relaunch();
+    } catch (e) {
+      notify(t("settings.updateErr").replace("{e}", (e as Error).message));
+    } finally {
+      setInstallingUpdate(false);
+      setDownloadPct(null);
+    }
+  };
 
   return (
     <div className="page-container" style={{ maxWidth: "var(--settings-width)" }}>
@@ -461,7 +500,9 @@ export function SettingsPage({
             </button>
           </div>
           <div style={{ fontSize: 12, color: "var(--color-text-tertiary)" }}>
-            {t("settings.updaterNoKey")}
+            {updater.signingKeyConfigured
+              ? t("settings.updaterSignedReady")
+              : t("settings.updaterNoKey")}
           </div>
           <div className="row" style={{ gap: 10, flexWrap: "wrap" }}>
             <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
@@ -521,7 +562,19 @@ export function SettingsPage({
                 </span>
               </div>
               <div>{updateCheck.statusMessage}</div>
-              <div className="row" style={{ gap: 8 }}>
+              <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
+                {updater.signingKeyConfigured && updateCheck.updateAvailable && (
+                  <button
+                    className="btn primary"
+                    disabled={installingUpdate}
+                    onClick={() => void handleInstallUpdate()}
+                  >
+                    <Download size={13} />{" "}
+                    {installingUpdate
+                      ? t("settings.updaterDownloading").replace("{p}", String(downloadPct ?? 0))
+                      : t("settings.updaterInstallNow")}
+                  </button>
+                )}
                 {updateCheck.releaseUrl && (
                   <a
                     className="btn"

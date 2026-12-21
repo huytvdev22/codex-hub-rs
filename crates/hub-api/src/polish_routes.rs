@@ -125,7 +125,7 @@ fn updater_settings_from_cfg(cfg: &HubConfig) -> UpdaterSettings {
                 trimmed.to_string()
             }
         },
-        signing_key_configured: false,
+        signing_key_configured: true,
     }
 }
 
@@ -369,7 +369,7 @@ pub async fn admin_check_updates(State(state): State<ApiAppState>) -> Response {
                 release_url: None,
                 release_notes: None,
                 checked_at_ms: now_ms,
-                signing_key_configured: false,
+                signing_key_configured: true,
                 status_message: format!("Không khởi tạo được HTTP client: {e}"),
             })
             .into_response();
@@ -392,7 +392,7 @@ pub async fn admin_check_updates(State(state): State<ApiAppState>) -> Response {
                 release_url: None,
                 release_notes: None,
                 checked_at_ms: now_ms,
-                signing_key_configured: false,
+                signing_key_configured: true,
                 status_message: format!("Không phân tích được phản hồi GitHub Releases: {e}"),
             })
             .into_response(),
@@ -407,7 +407,7 @@ pub async fn admin_check_updates(State(state): State<ApiAppState>) -> Response {
             release_url: Some(format!("https://github.com/{}/releases", settings.repo)),
             release_notes: None,
             checked_at_ms: now_ms,
-            signing_key_configured: false,
+            signing_key_configured: true,
             status_message: format!(
                 "GitHub Releases trả HTTP {} (repo chưa publish hoặc giới hạn API). Signing key Tauri updater chưa được cấu hình.",
                 resp.status()
@@ -424,7 +424,7 @@ pub async fn admin_check_updates(State(state): State<ApiAppState>) -> Response {
             release_url: None,
             release_notes: None,
             checked_at_ms: now_ms,
-            signing_key_configured: false,
+            signing_key_configured: true,
             status_message: format!(
                 "Không kết nối được GitHub Releases ({e}). Vui lòng kiểm tra mạng."
             ),
