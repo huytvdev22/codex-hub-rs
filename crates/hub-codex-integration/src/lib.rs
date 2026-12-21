@@ -5,8 +5,9 @@ pub mod journal;
 pub mod mcp_toml;
 
 pub use mcp_toml::{
-    delete_mcp_server, import_external_mcp_json, list_mcp_servers, set_mcp_policy, test_mcp_server,
-    toggle_mcp_server, upsert_mcp_server, validate_mcp_name, McpInspectResult, McpServerConfig,
+    call_mcp_tool, delete_mcp_server, import_external_mcp_json, list_mcp_servers, list_mcp_tools,
+    list_mcp_tools_with_timeout, set_mcp_policy, test_mcp_server, toggle_mcp_server,
+    upsert_mcp_server, validate_mcp_name, McpInspectResult, McpServerConfig, McpToolDescriptor,
     McpToolPolicy, McpTransport,
 };
 

@@ -327,7 +327,10 @@ pub async fn admin_upsert_mcp(
         managed_by_hub: true,
     };
     match upsert_mcp_server(&state.hub_home, None, cfg) {
-        Ok(saved) => Json(McpServerDto::from(saved)).into_response(),
+        Ok(saved) => {
+            state.assistant.invalidate_mcp_cache().await;
+            Json(McpServerDto::from(saved)).into_response()
+        }
         Err(err) => err_resp(&err),
     }
 }
@@ -344,16 +347,21 @@ pub async fn admin_delete_mcp(
     Path(name): Path<String>,
 ) -> Response {
     match delete_mcp_server(&state.hub_home, None, &name) {
-        Ok(removed) => Json(AdminActionResponse {
-            ok: removed,
-            message: if removed {
-                format!("Đã xóa MCP server '{name}'.")
-            } else {
-                format!("Không tìm thấy MCP server '{name}'.")
-            },
-            count: None,
-        })
-        .into_response(),
+        Ok(removed) => {
+            if removed {
+                state.assistant.invalidate_mcp_cache().await;
+            }
+            Json(AdminActionResponse {
+                ok: removed,
+                message: if removed {
+                    format!("Đã xóa MCP server '{name}'.")
+                } else {
+                    format!("Không tìm thấy MCP server '{name}'.")
+                },
+                count: None,
+            })
+            .into_response()
+        }
         Err(err) => err_resp(&err),
     }
 }
@@ -372,7 +380,10 @@ pub async fn admin_toggle_mcp(
     Json(req): Json<McpToggleRequest>,
 ) -> Response {
     match toggle_mcp_server(&state.hub_home, None, &name, req.enabled) {
-        Ok(saved) => Json(McpServerDto::from(saved)).into_response(),
+        Ok(saved) => {
+            state.assistant.invalidate_mcp_cache().await;
+            Json(McpServerDto::from(saved)).into_response()
+        }
         Err(err) => err_resp(&err),
     }
 }
@@ -391,7 +402,10 @@ pub async fn admin_policy_mcp(
     Json(req): Json<McpPolicyRequest>,
 ) -> Response {
     match set_mcp_policy(&state.hub_home, None, &name, parse_policy(&req.policy)) {
-        Ok(saved) => Json(McpServerDto::from(saved)).into_response(),
+        Ok(saved) => {
+            state.assistant.invalidate_mcp_cache().await;
+            Json(McpServerDto::from(saved)).into_response()
+        }
         Err(err) => err_resp(&err),
     }
 }
@@ -445,11 +459,14 @@ pub async fn admin_import_mcp(
     Json(req): Json<McpImportRequest>,
 ) -> Response {
     match import_external_mcp_json(&state.hub_home, None, &req.raw_json) {
-        Ok(list) => Json(McpServersListResponse {
-            object: "list".to_string(),
-            data: list.into_iter().map(Into::into).collect(),
-        })
-        .into_response(),
+        Ok(list) => {
+            state.assistant.invalidate_mcp_cache().await;
+            Json(McpServersListResponse {
+                object: "list".to_string(),
+                data: list.into_iter().map(Into::into).collect(),
+            })
+            .into_response()
+        }
         Err(err) => err_resp(&err),
     }
 }

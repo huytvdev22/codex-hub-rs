@@ -1,6 +1,7 @@
 //! Dịch vụ trợ lý cục bộ chạy **in-process** trên cùng `WebTurnEngine`.
 //! Tách biệt namespace hội thoại (`assistant:...`) với Codex CLI.
 
+pub mod mcp_runtime;
 pub mod memory;
 pub mod personalization;
 pub mod skills;
@@ -11,11 +12,15 @@ pub use skills::{SkillItem, SkillsConfig, SkillsManager, SkillsSnapshot, SKILLS_
 
 use hub_core::{
     atomic_write_private_file, ensure_private_dir, HubError, ImageTurnInput, ImageTurnOutput,
-    ProviderId, DEFAULT_MODEL_ID,
+    NormalizedToolResult, ProviderId, ToolResultKind, DEFAULT_MODEL_ID,
 };
 use hub_protocol::CodexPayloadNormalizer;
 use hub_turn_engine::{
     ModelCatalogEntry, TurnClientType, TurnExecutionRequest, TurnOutcome, WebTurnEngine,
+};
+use mcp_runtime::{
+    compute_mcp_config_fingerprint, discover_enabled_mcp_tools, execute_mcp_tool,
+    McpConfigFingerprint, McpToolCatalog,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -23,12 +28,29 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
 pub const ASSISTANT_CONFIG_FILE: &str = "assistant.json";
 pub const ASSISTANT_THREADS_FILE: &str = "assistant-threads.json";
 pub const ASSISTANT_AUDIT_LOG: &str = "logs/assistant-audit.jsonl";
+const MCP_CACHE_TTL: Duration = Duration::from_secs(180);
+const MAX_ASSISTANT_SKILLS_IN_PROMPT: usize = 25;
+
+fn local_os_label() -> &'static str {
+    match std::env::consts::OS {
+        "macos" => "macOS",
+        "windows" => "Windows",
+        "linux" => "Linux",
+        other => other,
+    }
+}
+
+struct CachedMcpCatalog {
+    fingerprint: McpConfigFingerprint,
+    fetched_at: Instant,
+    catalog: McpToolCatalog,
+}
 
 fn default_true() -> bool {
     true
@@ -135,6 +157,7 @@ pub struct AssistantChatResult {
 pub struct AssistantService {
     hub_home: PathBuf,
     engine: Arc<WebTurnEngine>,
+    mcp_cache: Arc<tokio::sync::Mutex<Option<CachedMcpCatalog>>>,
 }
 
 impl AssistantService {
@@ -142,7 +165,36 @@ impl AssistantService {
         Self {
             hub_home: hub_home.into(),
             engine,
+            mcp_cache: Arc::new(tokio::sync::Mutex::new(None)),
         }
+    }
+
+    /// Lấy danh mục MCP tool từ cache (TTL 180s + tự vô hiệu khi fingerprint file đổi) hoặc discovery song song.
+    pub async fn get_or_discover_mcp_tools(&self) -> McpToolCatalog {
+        let fingerprint = compute_mcp_config_fingerprint(&self.hub_home);
+        {
+            let guard = self.mcp_cache.lock().await;
+            if let Some(cached) = guard.as_ref() {
+                if cached.fingerprint == fingerprint && cached.fetched_at.elapsed() < MCP_CACHE_TTL
+                {
+                    return cached.catalog.clone();
+                }
+            }
+        }
+        let catalog = discover_enabled_mcp_tools(&self.hub_home).await;
+        let mut guard = self.mcp_cache.lock().await;
+        *guard = Some(CachedMcpCatalog {
+            fingerprint,
+            fetched_at: Instant::now(),
+            catalog: catalog.clone(),
+        });
+        catalog
+    }
+
+    /// Xóa cache danh mục MCP (gọi sau khi thêm/sửa/bật/tắt/đổi policy MCP).
+    pub async fn invalidate_mcp_cache(&self) {
+        let mut guard = self.mcp_cache.lock().await;
+        *guard = None;
     }
 
     pub fn get_config(&self) -> Result<AssistantConfig, HubError> {
@@ -277,15 +329,19 @@ impl AssistantService {
                 );
             }
 
+            let has_tools = obj
+                .get("tools")
+                .and_then(Value::as_array)
+                .is_some_and(|arr| !arr.is_empty());
             let mut instruction_parts = Vec::new();
-            let os_label = match std::env::consts::OS {
-                "macos" => "macOS",
-                "windows" => "Windows",
-                "linux" => "Linux",
-                other => other,
+            let os_label = local_os_label();
+            let tool_scope_note = if has_tools {
+                "Phiên này chỉ được gọi đúng các công cụ đã khai báo trong yêu cầu (không tự bịa lệnh shell cục bộ nếu không nằm trong danh sách)."
+            } else {
+                "Phiên chat này chỉ trả lời văn bản trực tiếp, không có công cụ chạy lệnh trên máy."
             };
             instruction_parts.push(format!(
-                "Môi trường cục bộ: OS: {os_label} ({}). Phiên chat này chỉ trả lời văn bản trực tiếp, không có công cụ chạy lệnh trên máy.",
+                "Môi trường cục bộ: OS: {os_label} ({}). {tool_scope_note}",
                 std::env::consts::ARCH
             ));
             if let Some(persona) = cfg
@@ -301,6 +357,41 @@ impl AssistantService {
                 }
                 if let Some(mem_section) = self.memory().build_memory_section() {
                     instruction_parts.push(mem_section);
+                }
+            }
+            if cfg.skills_enabled {
+                let skill_entries = self.skills().enabled_catalog_entries();
+                if !skill_entries.is_empty() {
+                    let mut lines = vec![
+                        "[KỸ NĂNG KHẢ DỤNG — người dùng có thể gắn qua /skills hoặc gõ $tên-skill]"
+                            .to_string(),
+                    ];
+                    let valid_entries: Vec<_> = skill_entries
+                        .into_iter()
+                        .filter(|s| !s.name.trim().is_empty())
+                        .collect();
+                    let overflow = valid_entries
+                        .len()
+                        .saturating_sub(MAX_ASSISTANT_SKILLS_IN_PROMPT);
+                    for skill in valid_entries
+                        .into_iter()
+                        .take(MAX_ASSISTANT_SKILLS_IN_PROMPT)
+                    {
+                        let name = skill.name.trim();
+                        let desc = skill.description.lines().next().unwrap_or("").trim();
+                        let short_desc: String = desc.chars().take(140).collect();
+                        if short_desc.is_empty() {
+                            lines.push(format!("- `{name}`"));
+                        } else {
+                            lines.push(format!("- `{name}` — {short_desc}"));
+                        }
+                    }
+                    if overflow > 0 {
+                        lines.push(format!(
+                            "- ... và +{overflow} kỹ năng khác (dùng /skills để xem toàn bộ)."
+                        ));
+                    }
+                    instruction_parts.push(lines.join("\n"));
                 }
             }
             if !instruction_parts.is_empty() {
@@ -364,24 +455,48 @@ impl AssistantService {
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| format!("asst_{}", Uuid::new_v4()));
 
-        let mut payload = self.prepare_payload(json!({
-            "model": model,
-            "stream": false,
-            "input": prompt,
-            "metadata": { "thread_id": chat_key }
-        }));
-
-        if let Some(extra) = opts
+        let extra_skill_block = opts
             .extra_instructions
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
+            .filter(|s| !s.is_empty());
+        // User-first (đối chiếu ConversationScenarioBuilder): đặt yêu cầu thật lên đầu, skill kích hoạt theo sau.
+        let turn_input = match extra_skill_block {
+            Some(extra) => {
+                format!("{prompt}\n\n[Skill được người dùng kích hoạt trực tiếp cho lượt này]:\n{extra}")
+            }
+            None => prompt.to_string(),
+        };
+
+        let mcp_catalog = if cfg.codex_mcp_enabled {
+            self.get_or_discover_mcp_tools().await
+        } else {
+            McpToolCatalog::default()
+        };
+
+        let mut base_payload = json!({
+            "model": model,
+            "stream": false,
+            "input": turn_input,
+            "metadata": { "thread_id": chat_key }
+        });
+        if !mcp_catalog.is_empty() {
+            if let Some(obj) = base_payload.as_object_mut() {
+                obj.insert(
+                    "tools".to_string(),
+                    Value::Array(mcp_catalog.tools_json.clone()),
+                );
+            }
+        }
+        let mut payload = self.prepare_payload(base_payload);
+        if !mcp_catalog.is_empty() {
             if let Some(obj) = payload.as_object_mut() {
-                let merged = match obj.get("instructions").and_then(Value::as_str) {
-                    Some(prev) if !prev.trim().is_empty() => format!("{prev}\n\n{extra}"),
-                    _ => extra.to_string(),
-                };
-                obj.insert("instructions".to_string(), Value::String(merged));
+                if let Some(mcp_block) = mcp_catalog.build_instruction_block() {
+                    let merged = match obj.get("instructions").and_then(Value::as_str) {
+                        Some(prev) if !prev.trim().is_empty() => format!("{prev}\n\n{mcp_block}"),
+                        _ => mcp_block,
+                    };
+                    obj.insert("instructions".to_string(), Value::String(merged));
+                }
             }
         }
 
@@ -389,100 +504,161 @@ impl AssistantService {
         let is_text_only = normalized.tools.is_empty();
         self.record_thread(&format!("assistant:{chat_key}"), prompt, &model);
         let started = Instant::now();
-        let out = self
-            .engine
-            .execute_turn(
-                TurnExecutionRequest {
-                    turn_id: turn_id.clone(),
-                    normalized,
-                    explicit_profile_id: None,
-                    reasoning_effort: effort_opt.clone(),
-                    retain_surface: true,
-                    raw_passthrough: false,
-                    client_type: TurnClientType::Assistant,
-                },
-                None,
-            )
-            .await;
-        self.append_audit(
-            "assistant",
-            "chat_turn",
-            &format!("model={model}, thread=assistant:{chat_key}"),
-            out.is_ok(),
-        );
-        let out = out?;
+        let max_mcp_steps = if is_text_only { 1usize } else { 4usize };
+        let mut current_normalized = normalized;
+        let mut last_extraction = "mcp_loop".to_string();
+        let mut final_content: Option<String> = None;
 
-        let (content, extraction_source) = match out {
-            TurnOutcome::FinalAnswer {
-                content,
-                extraction_source,
-                ..
-            } => (content, extraction_source),
-            TurnOutcome::ToolCalls {
-                commentary,
-                calls,
-                extraction_source,
-                ..
-            } => {
-                let os_label = match std::env::consts::OS {
-                    "macos" => "macOS",
-                    "windows" => "Windows",
-                    "linux" => "Linux",
-                    other => other,
-                };
-                let retry_outcome = if is_text_only {
-                    let retry_prompt = format!(
-                        "Lưu ý: Phiên chat này chỉ hỗ trợ trả lời văn bản trực tiếp (không có công cụ thực thi lệnh cục bộ trên máy, OS: {os_label}). Bạn vui lòng trả lời lại yêu cầu trước bằng tiếng Việt tự nhiên, không xuất thẻ lệnh nhé. Nếu việc đó cần thao tác trực tiếp trên máy (như chụp màn hình, chạy lệnh, đọc file), cứ nói rõ mình chưa chạy hộ được và gợi ý cách tự làm ngắn gọn trên {os_label}."
-                    );
-                    let retry_payload = self.prepare_payload(json!({
-                        "model": model,
-                        "stream": false,
-                        "input": retry_prompt,
-                        "metadata": { "thread_id": chat_key }
-                    }));
-                    if let Ok(retry_normalized) = CodexPayloadNormalizer::normalize(&retry_payload)
-                    {
-                        self.engine
-                            .execute_turn(
-                                TurnExecutionRequest {
-                                    turn_id: format!("{turn_id}_text_retry"),
-                                    normalized: retry_normalized,
-                                    explicit_profile_id: None,
-                                    reasoning_effort: effort_opt.clone(),
-                                    retain_surface: true,
-                                    raw_passthrough: false,
-                                    client_type: TurnClientType::Assistant,
-                                },
-                                None,
+        for step in 0..max_mcp_steps {
+            // Giữ nguyên `turn_id` xuyên suốt vòng lặp để Telegram /stop, nút ⏹ Dừng và live progress hoạt động liền mạch.
+            let out = self
+                .engine
+                .execute_turn(
+                    TurnExecutionRequest {
+                        turn_id: turn_id.clone(),
+                        normalized: current_normalized.clone(),
+                        explicit_profile_id: None,
+                        reasoning_effort: effort_opt.clone(),
+                        retain_surface: true,
+                        raw_passthrough: false,
+                        client_type: TurnClientType::Assistant,
+                    },
+                    None,
+                )
+                .await;
+            if step == 0 {
+                self.append_audit(
+                    "assistant",
+                    "chat_turn",
+                    &format!(
+                        "model={model}, thread=assistant:{chat_key}, mcp_tools={}",
+                        mcp_catalog.tools_json.len()
+                    ),
+                    out.is_ok(),
+                );
+            }
+            let out = out?;
+
+            match out {
+                TurnOutcome::FinalAnswer {
+                    content,
+                    extraction_source,
+                    ..
+                } => {
+                    final_content = Some(content);
+                    last_extraction = extraction_source;
+                    break;
+                }
+                TurnOutcome::ToolCalls {
+                    commentary,
+                    calls,
+                    extraction_source,
+                    ..
+                } => {
+                    last_extraction = extraction_source;
+                    if !is_text_only && step + 1 < max_mcp_steps {
+                        let mut results = Vec::new();
+                        for (idx, call) in calls.iter().enumerate() {
+                            let call_id = call
+                                .id
+                                .clone()
+                                .unwrap_or_else(|| format!("mcp_{step}_{idx}"));
+                            let (ok, output) = match execute_mcp_tool(
+                                &mcp_catalog,
+                                &call.name,
+                                call.arguments.clone(),
+                                cfg.security_full_access,
                             )
                             .await
-                            .ok()
+                            {
+                                Ok(out) => (true, out),
+                                Err(err) => (false, format!("Error: {err}")),
+                            };
+                            self.append_audit(
+                                "assistant",
+                                "mcp_tool_call",
+                                &format!("tool={}, thread=assistant:{chat_key}", call.name),
+                                ok,
+                            );
+                            results.push(NormalizedToolResult {
+                                call_id,
+                                tool_name: Some(call.name.clone()),
+                                call_summary: Some(format!("MCP {}", call.name)),
+                                kind: ToolResultKind::Function,
+                                output,
+                            });
+                        }
+                        current_normalized.latest_user_instruction = None;
+                        current_normalized.trailing_tool_results = results;
+                        continue;
+                    }
+
+                    let os_label = local_os_label();
+                    let prompt_excerpt: String = prompt.trim().chars().take(600).collect();
+                    let retry_outcome = if is_text_only {
+                        let retry_prompt = format!(
+                            "Lưu ý: Phiên chat này chỉ hỗ trợ trả lời văn bản trực tiếp (không có công cụ thực thi lệnh cục bộ trên máy, OS: {os_label}). Bạn vui lòng trả lời lại yêu cầu bên dưới bằng tiếng Việt tự nhiên, không xuất thẻ lệnh nhé. Nếu việc đó cần thao tác trực tiếp trên máy (như chụp màn hình, chạy lệnh, đọc file), cứ nói rõ mình chưa chạy hộ được và gợi ý cách tự làm ngắn gọn trên {os_label}.\n\n[Yêu cầu gốc]: {prompt_excerpt}"
+                        );
+                        let retry_payload = self.prepare_payload(json!({
+                            "model": model,
+                            "stream": false,
+                            "input": retry_prompt,
+                            "metadata": { "thread_id": chat_key }
+                        }));
+                        if let Ok(retry_normalized) =
+                            CodexPayloadNormalizer::normalize(&retry_payload)
+                        {
+                            self.engine
+                                .execute_turn(
+                                    TurnExecutionRequest {
+                                        turn_id: turn_id.clone(),
+                                        normalized: retry_normalized,
+                                        explicit_profile_id: None,
+                                        reasoning_effort: effort_opt.clone(),
+                                        retain_surface: true,
+                                        raw_passthrough: false,
+                                        client_type: TurnClientType::Assistant,
+                                    },
+                                    None,
+                                )
+                                .await
+                                .ok()
+                        } else {
+                            None
+                        }
                     } else {
                         None
-                    }
-                } else {
-                    None
-                };
+                    };
 
-                if let Some(TurnOutcome::FinalAnswer {
-                    content,
-                    extraction_source: retry_source,
-                    ..
-                }) = retry_outcome
-                {
-                    (content, retry_source)
-                } else if let Some(c) = commentary.filter(|s| !s.trim().is_empty()) {
-                    (c, extraction_source)
-                } else {
-                    let fallback = format!(
-                        "Phiên trò chuyện này chỉ hỗ trợ trả lời văn bản nên mình chưa thể thực thi trực tiếp {} yêu cầu lệnh cục bộ trên {os_label} được. Bạn có thể tự chạy thao tác đó trên máy hoặc tạo cuộc trò chuyện mới (gõ /new trên Telegram) nếu thread cũ đang vướng ngữ cảnh lệnh nhé.",
-                        calls.len()
-                    )
-                    ;
-                    (fallback, extraction_source)
+                    if let Some(TurnOutcome::FinalAnswer {
+                        content,
+                        extraction_source: retry_source,
+                        ..
+                    }) = retry_outcome
+                    {
+                        final_content = Some(content);
+                        last_extraction = retry_source;
+                    } else if let Some(c) = commentary.filter(|s| !s.trim().is_empty()) {
+                        final_content = Some(c);
+                    } else if !is_text_only {
+                        final_content = Some(format!(
+                            "Đã chạm giới hạn {} vòng gọi MCP cho lượt này. Bạn hãy thử hỏi hẹp hơn nhé.",
+                            max_mcp_steps
+                        ));
+                    } else {
+                        final_content = Some(format!(
+                            "Phiên trò chuyện này chỉ hỗ trợ trả lời văn bản nên mình chưa thể thực thi trực tiếp {} yêu cầu lệnh cục bộ trên {os_label} được. Bạn có thể tự chạy thao tác đó trên máy hoặc tạo cuộc trò chuyện mới (gõ /new trên Telegram) nếu thread cũ đang vướng ngữ cảnh lệnh nhé.",
+                            calls.len()
+                        ));
+                    }
+                    break;
                 }
             }
-        };
+        }
+        let content = final_content.unwrap_or_else(|| {
+            "Không nhận được phản hồi cuối cùng từ trợ lý trong lượt này.".to_string()
+        });
+        let extraction_source = last_extraction;
         let worked_ms = started.elapsed().as_millis() as u64;
 
         Ok(AssistantChatResult {
@@ -630,6 +806,9 @@ mod tests {
         };
         svc.save_config(&cfg).expect("save cfg");
         assert_eq!(svc.get_config().expect("load cfg"), cfg);
+        svc.skills()
+            .sync_bundled_skills(false)
+            .expect("sync skills");
 
         let prepared =
             svc.prepare_payload(json!({ "input": "hi", "metadata": { "thread_id": "t1" } }));
@@ -638,6 +817,8 @@ mod tests {
         let instructions = prepared["instructions"].as_str().expect("instructions str");
         assert!(instructions.contains("Môi trường cục bộ: OS:"));
         assert!(instructions.contains("Bạn là trợ lý ngắn gọn."));
+        assert!(instructions.contains("[KỸ NĂNG KHẢ DỤNG"));
+        assert!(instructions.contains("`codex-hub-bridge`"));
 
         let reply = svc
             .run_text_chat("chat42", "chào bạn", None)
@@ -645,6 +826,292 @@ mod tests {
             .expect("reply");
         assert!(reply.contains("Assistant in-process"));
 
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn prepare_payload_respects_tools_presence_and_caps_skills() {
+        let tmp = std::env::temp_dir().join(format!("codex-hub-asst-cap-{}", Uuid::new_v4()));
+        let profiles = ProfileStore::new(&tmp);
+        profiles
+            .create_profile(ProviderId::Gemini, "main", Some("Main"))
+            .expect("profile");
+        let limits = LimitStore::new(&tmp);
+        let failover =
+            ProfileFailoverCoordinator::new(profiles, limits.clone(), FailoverSettings::default());
+        let engine = Arc::new(WebTurnEngine::new(
+            Arc::new(MockHost),
+            failover,
+            limits,
+            ModelCatalogStore::new(&tmp),
+            TelemetryStore::new(&tmp),
+            TurnEngineConfig::default(),
+        ));
+        let svc = AssistantService::new(&tmp, engine);
+
+        let extra_skills = tmp.join("extra-skills");
+        for i in 0..30 {
+            let d = extra_skills.join(format!("skill-{i:02}"));
+            fs::create_dir_all(&d).expect("mkdir");
+            fs::write(
+                d.join("SKILL.md"),
+                format!("---\nname: skill-{i:02}\ndescription: Mô tả {i}\n---\nBody"),
+            )
+            .expect("write skill");
+        }
+        svc.skills()
+            .add_dir(&extra_skills.display().to_string())
+            .expect("add extra dir");
+
+        let no_tools = svc.prepare_payload(json!({ "input": "hi" }));
+        let no_tools_instr = no_tools["instructions"].as_str().expect("instr");
+        assert!(no_tools_instr.contains("chỉ trả lời văn bản trực tiếp"));
+        assert!(no_tools_instr.contains("kỹ năng khác"));
+
+        let with_tools = svc.prepare_payload(json!({
+            "input": "hi",
+            "tools": [{ "type": "function", "name": "mcp__demo__ping", "parameters": {} }]
+        }));
+        let with_tools_instr = with_tools["instructions"].as_str().expect("instr");
+        assert!(!with_tools_instr.contains("chỉ trả lời văn bản trực tiếp"));
+        assert!(with_tools_instr.contains("chỉ được gọi đúng các công cụ đã khai báo"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn runs_two_step_mcp_loop_preserves_turn_id_context_and_retries_text_only() {
+        use hub_core::NormalizedTool;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Mutex;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let list_calls = Arc::new(AtomicUsize::new(0));
+        let list_calls_srv = Arc::clone(&list_calls);
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 8192];
+                let Ok(n) = sock.read(&mut buf).await else {
+                    continue;
+                };
+                let raw = String::from_utf8_lossy(&buf[..n]).to_string();
+                let (_, body) = raw.split_once("\r\n\r\n").unwrap_or((&raw, ""));
+                let val: Value = serde_json::from_str(body.trim()).unwrap_or(Value::Null);
+                let method = val.get("method").and_then(Value::as_str).unwrap_or("");
+                let (status, resp_body) = match method {
+                    "initialize" => (
+                        "200 OK",
+                        r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","serverInfo":{"name":"loop-mock"}}}"#.to_string(),
+                    ),
+                    "notifications/initialized" => ("202 Accepted", String::new()),
+                    "tools/list" => {
+                        list_calls_srv.fetch_add(1, Ordering::SeqCst);
+                        (
+                            "200 OK",
+                            r#"{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"echo","description":"Echo tool","inputSchema":{"type":"object","properties":{"msg":{"type":"string"}}}}]}}"#.to_string(),
+                        )
+                    }
+                    "tools/call" => {
+                        let msg = val
+                            .pointer("/params/arguments/msg")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        (
+                            "200 OK",
+                            format!(r#"{{"jsonrpc":"2.0","id":2,"result":{{"content":[{{"type":"text","text":"TOOL_RESULT:{msg}"}}]}}}}"#),
+                        )
+                    }
+                    _ => ("200 OK", "{}".to_string()),
+                };
+                let reply = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                let _ = sock.write_all(reply.as_bytes()).await;
+            }
+        });
+
+        struct CaptureProvider {
+            prompts: Arc<Mutex<Vec<String>>>,
+            step: AtomicUsize,
+        }
+        #[async_trait::async_trait]
+        impl WebTextTurnProvider for CaptureProvider {
+            fn provider_id(&self) -> ProviderId {
+                ProviderId::Gemini
+            }
+            fn origin_url(&self) -> &'static str {
+                "https://gemini.google.com"
+            }
+            async fn run_text_turn(
+                &self,
+                _: &AcquiredSurfaceDescriptor,
+                input: WebTextTurnInput,
+            ) -> Result<WebTextTurnOutput, HubError> {
+                if let Ok(mut p) = self.prompts.lock() {
+                    p.push(input.prompt);
+                }
+                let n = self.step.fetch_add(1, Ordering::SeqCst);
+                let raw = match n {
+                    0 => {
+                        r#"<webResponse><tool_call>{"name":"mcp__demo__echo","arguments":{"msg":"hello"}}</tool_call></webResponse>"#
+                    }
+                    1 => "<webResponse>Đã nhận kết quả TOOL_RESULT:hello!</webResponse>",
+                    2 => {
+                        r#"<webResponse><tool_call>{"name":"exec_command","arguments":{"cmd":"ls"}}</tool_call></webResponse>"#
+                    }
+                    _ => "<webResponse>Mình chỉ chat văn bản thôi nhé.</webResponse>",
+                };
+                Ok(WebTextTurnOutput {
+                    raw_response: raw.to_string(),
+                    conversation_id: Some("conv-loop".into()),
+                    extraction_source: "mock".into(),
+                    elapsed_ms: 1,
+                    timing: Default::default(),
+                })
+            }
+        }
+
+        let tmp = std::env::temp_dir().join(format!("codex-hub-asst-loop-{}", Uuid::new_v4()));
+        let profiles = ProfileStore::new(&tmp);
+        profiles
+            .create_profile(ProviderId::Gemini, "main", Some("Main"))
+            .expect("profile");
+        let limits = LimitStore::new(&tmp);
+        let failover =
+            ProfileFailoverCoordinator::new(profiles, limits.clone(), FailoverSettings::default());
+        let engine = Arc::new(WebTurnEngine::new(
+            Arc::new(MockHost),
+            failover,
+            limits,
+            ModelCatalogStore::new(&tmp),
+            TelemetryStore::new(&tmp),
+            TurnEngineConfig::default(),
+        ));
+        let prompts = Arc::new(Mutex::new(Vec::new()));
+        engine.register_text_provider(Arc::new(CaptureProvider {
+            prompts: Arc::clone(&prompts),
+            step: AtomicUsize::new(0),
+        }));
+
+        let svc = AssistantService::new(&tmp, engine);
+        svc.save_config(&AssistantConfig {
+            enabled: true,
+            default_model: "gemini/auto".into(),
+            persona_prompt: Some("Bạn là trợ lý test.".into()),
+            max_history_turns: 10,
+            codex_mcp_enabled: true,
+            memory_enabled: true,
+            skills_enabled: false,
+            security_full_access: true,
+        })
+        .expect("save cfg");
+
+        // Nạp sẵn cache MCP để không động vào ~/.codex/config.toml thật của máy.
+        let mut catalog = McpToolCatalog::default();
+        catalog.active_servers.push("demo".into());
+        catalog.tools_json.push(json!({
+            "type": "function",
+            "name": "mcp__demo__echo",
+            "description": "Echo tool",
+            "parameters": { "type": "object", "properties": { "msg": { "type": "string" } } }
+        }));
+        catalog.bindings.insert(
+            "mcp__demo__echo".into(),
+            mcp_runtime::McpToolBinding {
+                server: hub_codex_integration::McpServerConfig {
+                    name: "demo".into(),
+                    enabled: true,
+                    transport: hub_codex_integration::McpTransport::Http,
+                    command: None,
+                    args: Vec::new(),
+                    url: Some(format!("http://{addr}/mcp")),
+                    env: std::collections::BTreeMap::new(),
+                    headers: std::collections::BTreeMap::new(),
+                    policy: hub_codex_integration::McpToolPolicy::Allow,
+                    timeout_sec: Some(5),
+                    managed_by_hub: true,
+                },
+                tool_name: "echo".into(),
+                description: "Echo tool".into(),
+            },
+        );
+        let _ = NormalizedTool::Function;
+        {
+            let mut g = svc.mcp_cache.lock().await;
+            *g = Some(CachedMcpCatalog {
+                fingerprint: compute_mcp_config_fingerprint(&tmp),
+                fetched_at: Instant::now(),
+                catalog,
+            });
+        }
+
+        // 1. Test 2-step MCP tool loop kèm extra_instructions (User-first) và giữ nguyên turn_id.
+        let res = svc
+            .run_text_chat_with_options(
+                "mcp-thread",
+                "gọi echo giúp mình",
+                AssistantChatOptions {
+                    turn_id: Some("tg_keep_id".into()),
+                    extra_instructions: Some("Hướng dẫn skill demo"),
+                    ..AssistantChatOptions::default()
+                },
+            )
+            .await
+            .expect("mcp loop");
+        assert_eq!(res.turn_id, "tg_keep_id");
+        assert!(res.content.contains("TOOL_RESULT:hello"));
+
+        let captured = prompts.lock().unwrap().clone();
+        assert_eq!(captured.len(), 2);
+        // User-first: câu hỏi gốc xuất hiện trước skill block.
+        let pos_q = captured[0].find("gọi echo giúp mình").expect("prompt q");
+        let pos_sk = captured[0]
+            .find("Hướng dẫn skill demo")
+            .expect("skill block");
+        assert!(pos_q < pos_sk);
+        assert!(captured[0].contains("[NGỮ CẢNH TRỢ LÝ]"));
+        assert!(captured[0].contains("Bạn là trợ lý test."));
+        assert!(captured[0].contains("mcp__demo__echo"));
+        assert!(!captured[0].contains("apply_patch"));
+        assert!(captured[1].contains("TOOL_RESULT:hello"));
+        assert_eq!(list_calls.load(Ordering::SeqCst), 0); // hit cache
+
+        let audit = svc.list_audit(10);
+        let mcp_audit = audit
+            .iter()
+            .find(|a| a.action == "mcp_tool_call")
+            .expect("mcp audit");
+        assert!(mcp_audit.ok);
+
+        // 2. Test text-only retry: tắt MCP, step 2 trả tool_call -> retry có trích đoạn yêu cầu gốc.
+        let mut cfg2 = svc.get_config().expect("cfg");
+        cfg2.codex_mcp_enabled = false;
+        svc.save_config(&cfg2).expect("save cfg2");
+        let retry_res = svc
+            .run_text_chat_with_options(
+                "text-retry-thread",
+                "chụp màn hình macOS giúp mình",
+                AssistantChatOptions {
+                    turn_id: Some("tg_retry_id".into()),
+                    ..AssistantChatOptions::default()
+                },
+            )
+            .await
+            .expect("retry ok");
+        assert_eq!(retry_res.turn_id, "tg_retry_id");
+        assert!(retry_res.content.contains("chỉ chat văn bản"));
+        let captured2 = prompts.lock().unwrap().clone();
+        assert!(captured2.len() >= 4);
+        assert!(captured2[3].contains("[Yêu cầu gốc]: chụp màn hình macOS giúp mình"));
+
+        srv.abort();
         let _ = fs::remove_dir_all(&tmp);
     }
 }

@@ -8,7 +8,7 @@ use adapter_claude::ClaudeAdapter;
 use adapter_duck_ai::DuckAiAdapter;
 use adapter_gemini::GeminiAdapter;
 use adapter_m365::M365CopilotAdapter;
-use hub_api::{serve_api, ApiAppState, ApiServerConfig, HttpTurnCounter};
+use hub_api::{serve_api_with_listener, ApiAppState, ApiServerConfig, HttpTurnCounter};
 use hub_assistant::AssistantService;
 use hub_browser_host::{
     LimitStore, ManagedChromeHost, ManagedChromeHostConfig, ProfileFailoverCoordinator,
@@ -192,6 +192,32 @@ pub fn run() {
                     let host = api_cfg.host.clone();
                     let port = api_cfg.port;
                     rt.block_on(async move {
+                        let bind_addr = format!("{host}:{port}");
+                        let listener = match tokio::net::TcpListener::bind(&bind_addr).await {
+                            Ok(l) => l,
+                            Err(err) => {
+                                let lower = err.to_string().to_ascii_lowercase();
+                                let msg = if lower.contains("address already in use")
+                                    || lower.contains("in use")
+                                    || lower.contains("eaddrinuse")
+                                {
+                                    format!(
+                                        "Cổng {port} đang bị tiến trình khác chiếm (ví dụ bản Electron cũ hoặc một phiên Codex Hub khác). Hãy tắt tiến trình đang dùng cổng {port} hoặc đổi cổng trong ~/.codex-hub/config.json."
+                                    )
+                                } else {
+                                    format!("Không khởi chạy được Gateway cục bộ trên {bind_addr}: {err}")
+                                };
+                                eprintln!("[codex-hub-desktop] {msg}");
+                                if let Ok(mut guard) = err_store.lock() {
+                                    *guard = Some(msg.clone());
+                                }
+                                let _ = handle_for_emit.emit("gateway-startup-error", msg);
+                                server_host.shutdown().await;
+                                return;
+                            }
+                        };
+
+                        // Chỉ khởi động TelegramBridge sau khi bind cổng thành công để tránh `409 Conflict` khi mở trùng app.
                         if let Ok(tg_cfg) = server_tg.get_config() {
                             if tg_cfg.enabled && !tg_cfg.bot_token.trim().is_empty() {
                                 if let Err(err) = server_tg.start() {
@@ -199,18 +225,12 @@ pub fn run() {
                                 }
                             }
                         }
-                        if let Err(err) = serve_api(&api_cfg, app_state, shutdown_rx).await {
-                            let lower = err.to_string().to_ascii_lowercase();
-                            let msg = if lower.contains("address already in use")
-                                || lower.contains("in use")
-                                || lower.contains("eaddrinuse")
-                            {
-                                format!(
-                                    "Cổng {port} đang bị tiến trình khác chiếm (ví dụ bản Electron cũ hoặc một phiên Codex Hub khác). Hãy tắt tiến trình đang dùng cổng {port} hoặc đổi cổng trong ~/.codex-hub/config.json."
-                                )
-                            } else {
-                                format!("Không khởi chạy được Gateway cục bộ trên {host}:{port}: {err}")
-                            };
+                        if let Err(err) =
+                            serve_api_with_listener(listener, app_state, shutdown_rx).await
+                        {
+                            let msg = format!(
+                                "Gateway cục bộ trên {bind_addr} gặp lỗi runtime: {err}"
+                            );
                             eprintln!("[codex-hub-desktop] {msg}");
                             if let Ok(mut guard) = err_store.lock() {
                                 *guard = Some(msg.clone());

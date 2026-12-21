@@ -7,6 +7,8 @@ authors.workspace = true
 
 [dependencies]
 dirs.workspace = true
+futures-util.workspace = true
+hub-codex-integration.workspace = true
 hub-core.workspace = true
 hub-protocol.workspace = true
 hub-turn-engine.workspace = true

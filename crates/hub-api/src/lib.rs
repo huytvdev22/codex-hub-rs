@@ -508,14 +508,12 @@ pub fn build_router(state: ApiAppState) -> Router {
         .with_state(state)
 }
 
-/// Khởi chạy HTTP server và dừng êm ái khi `shutdown_rx` được kích hoạt.
-pub async fn serve_api(
-    config: &ApiServerConfig,
+/// Khởi chạy HTTP server trên `TcpListener` đã bind sẵn và dừng êm ái khi `shutdown_rx` được kích hoạt.
+pub async fn serve_api_with_listener(
+    listener: TcpListener,
     state: ApiAppState,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<(), HubError> {
-    let addr = format!("{}:{}", config.host, config.port);
-    let listener = TcpListener::bind(&addr).await?;
     let router = build_router(state);
 
     axum::serve(listener, router)
@@ -528,6 +526,17 @@ pub async fn serve_api(
         })
         .await
         .map_err(|e| HubError::Internal(format!("HTTP server lỗi: {e}")))
+}
+
+/// Khởi chạy HTTP server và dừng êm ái khi `shutdown_rx` được kích hoạt.
+pub async fn serve_api(
+    config: &ApiServerConfig,
+    state: ApiAppState,
+    shutdown_rx: watch::Receiver<bool>,
+) -> Result<(), HubError> {
+    let addr = format!("{}:{}", config.host, config.port);
+    let listener = TcpListener::bind(&addr).await?;
+    serve_api_with_listener(listener, state, shutdown_rx).await
 }
 
 #[cfg(test)]

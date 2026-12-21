@@ -1123,6 +1123,7 @@ impl WebTurnEngine {
 
             let has_tool_executor = !matches!(req.client_type, TurnClientType::Assistant)
                 || !req.normalized.tools.is_empty();
+            let include_system_instructions = matches!(req.client_type, TurnClientType::Assistant);
             let (mut current_prompt, docs, fallback_prompt) = if req.raw_passthrough {
                 let raw_text = req
                     .normalized
@@ -1136,6 +1137,7 @@ impl WebTurnEngine {
                 compile_input.is_windows_shell = self.config.is_windows_shell;
                 compile_input.include_bridge_refresh = include_refresh;
                 compile_input.has_tool_executor = has_tool_executor;
+                compile_input.include_system_instructions = include_system_instructions;
                 let compiled = WebPromptCompiler::compile(&compile_input);
                 (
                     compiled.final_prompt,

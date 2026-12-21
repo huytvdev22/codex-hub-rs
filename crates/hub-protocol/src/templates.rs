@@ -53,6 +53,29 @@ pub fn build_bridge_refresh_card() -> &'static str {
     "Nhắc nhẹ: Cầu nối cục bộ vẫn đang bật sẵn (không giới hạn số lượt). Bạn cứ bọc phản hồi trong 1 codeblock Markdown chứa đúng 1 cặp `<webResponse>...</webResponse>` và gửi `<tool_call>` / `<custom_tool_call name=\"apply_patch\">` nếu cần thao tác thêm."
 }
 
+/// Bootstrap giao thức chỉ dành cho MCP/function tool (không có `apply_patch` hay shell cục bộ).
+pub fn build_mcp_only_tool_protocol() -> String {
+    "Lưu ý:\n\
+Mình dùng một cầu nối cục bộ để chạy giúp các công cụ MCP đã liệt kê trong mục `[CÔNG CỤ KHẢ DỤNG]`. Khi cần dùng công cụ, bạn hãy gửi `<tool_call>{\"name\":\"<tên-tool-đúng-trong-danh-sách>\",\"arguments\":{...}}</tool_call>` đúng tên và tham số đã khai báo để mình chạy rồi gửi lại kết quả cho bạn.\n\
+\n\
+Phiên này không có công cụ chạy shell hay sửa file cục bộ — chỉ gọi đúng các công cụ MCP trong danh sách (nếu người dùng yêu cầu thao tác ngoài phạm vi MCP thì trả lời thẳng bằng tiếng Việt tự nhiên và gợi ý ngắn gọn). Mọi câu trả lời phải nằm trong đúng 1 codeblock 4-backtick ````markdown chứa đúng 1 cặp `<webResponse>...</webResponse>` với thẻ mở/đóng trên dòng riêng:\n\
+````markdown\n\
+<webResponse>\n\
+Nội dung trả lời Markdown hoặc các khối <tool_call>{\"name\":\"...\",\"arguments\":{...}}</tool_call>.\n\
+</webResponse>\n\
+````\n\
+Không viết thêm ký tự nào bên ngoài codeblock bọc này."
+        .to_string()
+}
+
+/// Thẻ nhắc ngắn khi hội thoại chỉ có MCP tool kéo dài (Adaptive Re-Anchor).
+pub fn build_mcp_bridge_refresh_card() -> &'static str {
+    "Nhắc nhẹ: Cầu nối MCP vẫn đang bật sẵn. Bạn cứ bọc phản hồi trong 1 codeblock ````markdown chứa đúng 1 cặp `<webResponse>...</webResponse>` và chỉ gọi đúng tên công cụ MCP trong danh sách nếu cần thêm dữ liệu."
+}
+
+/// Nhắc ngắn sau khi gửi `<tool_result>` cho luồng chỉ có MCP tool.
+pub const MCP_TOOL_REMINDER_PROMPT: &str = "Kết quả chạy công cụ MCP lượt trước. Tiếp tục gọi công cụ MCP (chỉ dùng tên trong danh sách) hoặc tổng kết câu trả lời Markdown tự nhiên bằng tiếng Việt nếu đã đủ thông tin.";
+
 /// Bootstrap giao thức trò chuyện văn bản thuần (KHÔNG có tool executor — dùng cho Assistant/Telegram).
 /// Tuyệt đối không nhắc tới `<tool_call>`, `exec_command` hay `apply_patch` để tránh model tự bịa lệnh.
 pub fn build_text_only_chat_protocol() -> String {

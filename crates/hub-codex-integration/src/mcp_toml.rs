@@ -18,6 +18,8 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 
 const MCP_META_FILE: &str = "mcp-meta.json";
+const MAX_MCP_TOOL_RESULT_CHARS: usize = 24_000;
+const MCP_HTTP_ACCEPT: &str = "application/json, text/event-stream";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -73,6 +75,16 @@ pub struct McpInspectResult {
     pub tools: Vec<String>,
     pub error: Option<String>,
     pub latency_ms: u64,
+}
+
+/// Mô tả đầy đủ 1 tool khám phá từ MCP server qua `tools/list`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpToolDescriptor {
+    pub server_name: String,
+    pub tool_name: String,
+    pub description: String,
+    pub input_schema: Value,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -408,7 +420,7 @@ async fn inspect_stdio(cfg: &McpServerConfig) -> Result<(Option<String>, Vec<Str
         "params": {
             "protocolVersion": "2024-11-05",
             "capabilities": {},
-            "clientInfo": { "name": "codex-hub-rs", "version": "1.0.0" }
+            "clientInfo": { "name": "codex-hub-rs", "version": env!("CARGO_PKG_VERSION") }
         }
     });
     let line = format!("{init_req}\n");
@@ -469,29 +481,597 @@ async fn inspect_http(cfg: &McpServerConfig) -> Result<(Option<String>, Vec<Stri
         .timeout(Duration::from_secs(5))
         .build()
         .map_err(|e| e.to_string())?;
-    let mut req = client.post(url).json(&json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "initialize",
-        "params": {
-            "protocolVersion": "2024-11-05",
-            "capabilities": {},
-            "clientInfo": { "name": "codex-hub-rs", "version": "1.0.0" }
-        }
-    }));
+    let mut req = client
+        .post(url)
+        .header("Accept", MCP_HTTP_ACCEPT)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": { "name": "codex-hub-rs", "version": env!("CARGO_PKG_VERSION") }
+            }
+        }));
     for (k, v) in &cfg.headers {
         req = req.header(k, v);
     }
     let resp = req.send().await.map_err(|e| e.to_string())?;
+    let content_type = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
     if !resp.status().is_success() {
         return Err(format!("HTTP {}", resp.status()));
     }
-    let val: Value = resp.json().await.map_err(|e| e.to_string())?;
+    let body = resp.text().await.map_err(|e| e.to_string())?;
+    let val = parse_jsonrpc_http_body(&content_type, &body, 1)?;
     let info = val
         .pointer("/result/serverInfo/name")
         .and_then(Value::as_str)
         .map(ToOwned::to_owned);
     Ok((info, Vec::new()))
+}
+
+/// Liệt kê đầy đủ schema tool (`name`, `description`, `inputSchema`) từ 1 MCP server.
+pub async fn list_mcp_tools(cfg: &McpServerConfig) -> Result<Vec<McpToolDescriptor>, String> {
+    list_mcp_tools_with_timeout(cfg, 8).await
+}
+
+/// Liệt kê schema tool với timeout mặc định tùy chọn (khi `cfg.timeout_sec` chưa cấu hình).
+pub async fn list_mcp_tools_with_timeout(
+    cfg: &McpServerConfig,
+    default_timeout_secs: u64,
+) -> Result<Vec<McpToolDescriptor>, String> {
+    let effective_timeout = cfg.timeout_sec.unwrap_or(default_timeout_secs).clamp(2, 60);
+    match cfg.transport {
+        McpTransport::Stdio => list_tools_stdio(cfg, effective_timeout).await,
+        McpTransport::Http => list_tools_http(cfg, effective_timeout).await,
+    }
+}
+
+/// Gọi 1 tool cụ thể trên MCP server qua JSON-RPC 2.0 `tools/call`.
+pub async fn call_mcp_tool(
+    cfg: &McpServerConfig,
+    tool_name: &str,
+    arguments: Value,
+) -> Result<String, String> {
+    match cfg.transport {
+        McpTransport::Stdio => call_tool_stdio(cfg, tool_name, arguments).await,
+        McpTransport::Http => call_tool_http(cfg, tool_name, arguments).await,
+    }
+}
+
+fn parse_tool_descriptors(server_name: &str, val: &Value) -> Vec<McpToolDescriptor> {
+    let mut out = Vec::new();
+    if let Some(arr) = val.pointer("/result/tools").and_then(Value::as_array) {
+        for t in arr {
+            let Some(name) = t
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let description = t
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let input_schema = t
+                .get("inputSchema")
+                .cloned()
+                .unwrap_or_else(|| json!({ "type": "object", "properties": {} }));
+            out.push(McpToolDescriptor {
+                server_name: server_name.to_string(),
+                tool_name: name.to_string(),
+                description,
+                input_schema,
+            });
+        }
+    }
+    out
+}
+
+fn approx_base64_bytes(b64: &str) -> usize {
+    let compact_len = b64.chars().filter(|c| !c.is_ascii_whitespace()).count();
+    let pad = b64
+        .trim_end()
+        .chars()
+        .rev()
+        .take(2)
+        .filter(|&c| c == '=')
+        .count();
+    (compact_len * 3) / 4 - pad.min((compact_len * 3) / 4)
+}
+
+fn redact_large_binary_fields(val: &Value) -> Value {
+    match val {
+        Value::Object(map) => {
+            let mut next = serde_json::Map::with_capacity(map.len());
+            for (k, v) in map {
+                if matches!(k.as_str(), "data" | "blob") {
+                    if let Some(s) = v.as_str() {
+                        if s.len() > 512 {
+                            next.insert(
+                                k.clone(),
+                                Value::String(format!(
+                                    "[đã lược ~{} bytes dữ liệu nhị phân]",
+                                    approx_base64_bytes(s)
+                                )),
+                            );
+                            continue;
+                        }
+                    }
+                }
+                next.insert(k.clone(), redact_large_binary_fields(v));
+            }
+            Value::Object(next)
+        }
+        Value::Array(arr) => Value::Array(arr.iter().map(redact_large_binary_fields).collect()),
+        other => other.clone(),
+    }
+}
+
+fn truncate_mcp_output(text: String, max_chars: usize) -> String {
+    let total = text.chars().count();
+    if total <= max_chars || max_chars < 240 {
+        return text;
+    }
+    let budget = max_chars.saturating_sub(120);
+    let head_len = ((budget as f32) * 0.35).round() as usize;
+    let tail_len = budget.saturating_sub(head_len);
+    let head: String = text.chars().take(head_len).collect();
+    let tail: String = text.chars().skip(total.saturating_sub(tail_len)).collect();
+    let omitted = total.saturating_sub(head.chars().count() + tail.chars().count());
+    format!("{head}\n\n[... Đã lược bớt {omitted} ký tự kết quả MCP ở giữa ...]\n\n{tail}")
+}
+
+fn format_tool_call_result(val: &Value) -> Result<String, String> {
+    if let Some(err) = val.get("error") {
+        let msg = err
+            .get("message")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| err.to_string());
+        return Err(format!("MCP error: {msg}"));
+    }
+    let result = val.get("result").unwrap_or(val);
+    let is_error = result
+        .get("isError")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let text = if let Some(content) = result.get("content").and_then(Value::as_array) {
+        let mut parts = Vec::new();
+        for item in content {
+            let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
+            if matches!(item_type, "image" | "audio") {
+                let mime = item
+                    .get("mimeType")
+                    .and_then(Value::as_str)
+                    .unwrap_or("application/octet-stream");
+                let b64 = item.get("data").and_then(Value::as_str).unwrap_or("");
+                let bytes = approx_base64_bytes(b64);
+                parts.push(format!(
+                    "[MCP {item_type}: mime={mime}, ~{bytes} bytes — đã lược dữ liệu nhị phân]"
+                ));
+            } else if item_type == "resource" {
+                if let Some(res_text) = item.pointer("/resource/text").and_then(Value::as_str) {
+                    parts.push(res_text.to_string());
+                } else {
+                    let uri = item
+                        .pointer("/resource/uri")
+                        .and_then(Value::as_str)
+                        .unwrap_or("(không rõ)");
+                    let mime = item
+                        .pointer("/resource/mimeType")
+                        .and_then(Value::as_str)
+                        .unwrap_or("application/octet-stream");
+                    let blob = item
+                        .pointer("/resource/blob")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let bytes = approx_base64_bytes(blob);
+                    parts.push(format!(
+                        "[MCP resource: uri={uri}, mime={mime}, ~{bytes} bytes]"
+                    ));
+                }
+            } else if let Some(t) = item.get("text").and_then(Value::as_str) {
+                parts.push(t.to_string());
+            } else {
+                let redacted = redact_large_binary_fields(item);
+                parts.push(
+                    serde_json::to_string(&redacted).unwrap_or_else(|_| redacted.to_string()),
+                );
+            }
+        }
+        parts.join("\n")
+    } else {
+        let redacted = redact_large_binary_fields(result);
+        serde_json::to_string_pretty(&redacted).unwrap_or_else(|_| redacted.to_string())
+    };
+    let text = truncate_mcp_output(text, MAX_MCP_TOOL_RESULT_CHARS);
+    if is_error {
+        Err(text)
+    } else {
+        Ok(text)
+    }
+}
+
+fn parse_jsonrpc_http_body(
+    content_type: &str,
+    body: &str,
+    expected_id: i64,
+) -> Result<Value, String> {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return Err("Phản hồi MCP HTTP trống.".to_string());
+    }
+    let is_sse = content_type
+        .to_ascii_lowercase()
+        .contains("text/event-stream")
+        || trimmed.starts_with("event:")
+        || trimmed.starts_with("data:");
+    if !is_sse {
+        return serde_json::from_str::<Value>(trimmed)
+            .map_err(|e| format!("Phản hồi MCP HTTP không phải JSON hợp lệ: {e}"));
+    }
+
+    let mut data_lines: Vec<&str> = Vec::new();
+    let mut fallback: Option<Value> = None;
+
+    let mut flush_event = |lines: &mut Vec<&str>| -> Option<Value> {
+        if lines.is_empty() {
+            return None;
+        }
+        let joined = lines.join("\n");
+        lines.clear();
+        let payload = joined.trim();
+        if payload.is_empty() || payload == "[DONE]" {
+            return None;
+        }
+        let val = serde_json::from_str::<Value>(payload).ok()?;
+        if val.get("id").and_then(Value::as_i64) == Some(expected_id) {
+            return Some(val);
+        }
+        if val.get("result").is_some() || val.get("error").is_some() {
+            fallback = Some(val);
+        }
+        None
+    };
+
+    for line in body.lines() {
+        let l = line.trim_end_matches('\r');
+        if l.is_empty() {
+            if let Some(matched) = flush_event(&mut data_lines) {
+                return Ok(matched);
+            }
+            continue;
+        }
+        if let Some(rest) = l.strip_prefix("data:") {
+            data_lines.push(rest.strip_prefix(' ').unwrap_or(rest));
+        }
+    }
+    if let Some(matched) = flush_event(&mut data_lines) {
+        return Ok(matched);
+    }
+    fallback.ok_or_else(|| {
+        format!("Không tìm thấy JSON-RPC response id={expected_id} trong luồng SSE MCP HTTP.")
+    })
+}
+
+async fn read_jsonrpc_by_id(
+    reader: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
+    expected_id: i64,
+) -> Result<Value, String> {
+    while let Some(line) = reader.next_line().await.map_err(|e| e.to_string())? {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+            if val.get("id").and_then(Value::as_i64) == Some(expected_id) {
+                return Ok(val);
+            }
+        }
+    }
+    Err(format!(
+        "MCP stdio đóng luồng trước khi trả lời id={expected_id}."
+    ))
+}
+
+async fn list_tools_stdio(
+    cfg: &McpServerConfig,
+    timeout_secs: u64,
+) -> Result<Vec<McpToolDescriptor>, String> {
+    let command = cfg
+        .command
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| "Thiếu trường command cho MCP stdio.".to_string())?;
+    let mut cmd = Command::new(command);
+    cmd.args(&cfg.args)
+        .envs(&cfg.env)
+        .kill_on_drop(true)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Không chạy được '{command}': {e}"))?;
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| "Không mở được stdin MCP".to_string())?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "Không mở được stdout MCP".to_string())?;
+    let mut reader = BufReader::new(stdout).lines();
+
+    let outcome = tokio::time::timeout(Duration::from_secs(timeout_secs), async {
+        let init_req = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": { "name": "codex-hub-rs", "version": env!("CARGO_PKG_VERSION") }
+            }
+        });
+        stdin
+            .write_all(format!("{init_req}\n").as_bytes())
+            .await
+            .map_err(|e| e.to_string())?;
+        stdin.flush().await.map_err(|e| e.to_string())?;
+        let _ = read_jsonrpc_by_id(&mut reader, 1).await?;
+
+        let notif = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
+        let _ = stdin.write_all(format!("{notif}\n").as_bytes()).await;
+        let _ = stdin.flush().await;
+
+        let list_req = json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {} });
+        stdin
+            .write_all(format!("{list_req}\n").as_bytes())
+            .await
+            .map_err(|e| e.to_string())?;
+        stdin.flush().await.map_err(|e| e.to_string())?;
+        let list_val = read_jsonrpc_by_id(&mut reader, 2).await?;
+        Ok::<_, String>(parse_tool_descriptors(&cfg.name, &list_val))
+    })
+    .await;
+
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+    outcome.map_err(|_| format!("Timeout {timeout_secs}s chờ MCP stdio tools/list."))?
+}
+
+async fn call_tool_stdio(
+    cfg: &McpServerConfig,
+    tool_name: &str,
+    arguments: Value,
+) -> Result<String, String> {
+    let command = cfg
+        .command
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| "Thiếu trường command cho MCP stdio.".to_string())?;
+    let timeout_secs = cfg.timeout_sec.unwrap_or(30).clamp(5, 120);
+    let mut cmd = Command::new(command);
+    cmd.args(&cfg.args)
+        .envs(&cfg.env)
+        .kill_on_drop(true)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Không chạy được '{command}': {e}"))?;
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| "Không mở được stdin MCP".to_string())?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "Không mở được stdout MCP".to_string())?;
+    let mut reader = BufReader::new(stdout).lines();
+
+    let outcome = tokio::time::timeout(Duration::from_secs(timeout_secs), async {
+        let init_req = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": { "name": "codex-hub-rs", "version": env!("CARGO_PKG_VERSION") }
+            }
+        });
+        stdin
+            .write_all(format!("{init_req}\n").as_bytes())
+            .await
+            .map_err(|e| e.to_string())?;
+        stdin.flush().await.map_err(|e| e.to_string())?;
+        let _ = read_jsonrpc_by_id(&mut reader, 1).await?;
+
+        let notif = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
+        let _ = stdin.write_all(format!("{notif}\n").as_bytes()).await;
+        let _ = stdin.flush().await;
+
+        let call_req = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": tool_name,
+                "arguments": arguments
+            }
+        });
+        stdin
+            .write_all(format!("{call_req}\n").as_bytes())
+            .await
+            .map_err(|e| e.to_string())?;
+        stdin.flush().await.map_err(|e| e.to_string())?;
+        let resp_val = read_jsonrpc_by_id(&mut reader, 2).await?;
+        format_tool_call_result(&resp_val)
+    })
+    .await;
+
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+    outcome.map_err(|_| format!("Timeout {timeout_secs}s chờ MCP stdio tools/call."))?
+}
+
+async fn init_http_mcp_session(
+    client: &reqwest::Client,
+    url: &str,
+    headers: &BTreeMap<String, String>,
+) -> Result<Option<String>, String> {
+    let mut init_req = client
+        .post(url)
+        .header("Accept", MCP_HTTP_ACCEPT)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": { "name": "codex-hub-rs", "version": env!("CARGO_PKG_VERSION") }
+            }
+        }));
+    for (k, v) in headers {
+        init_req = init_req.header(k, v);
+    }
+    let init_resp = init_req.send().await.map_err(|e| e.to_string())?;
+    let session_id = init_resp
+        .headers()
+        .get("mcp-session-id")
+        .and_then(|v| v.to_str().ok())
+        .map(ToOwned::to_owned);
+    if !init_resp.status().is_success() {
+        return Err(format!("HTTP {}", init_resp.status()));
+    }
+    let _ = init_resp.text().await;
+
+    // Best-effort theo chuẩn Streamable HTTP MCP.
+    let mut notif_req = client
+        .post(url)
+        .header("Accept", MCP_HTTP_ACCEPT)
+        .json(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }));
+    for (k, v) in headers {
+        notif_req = notif_req.header(k, v);
+    }
+    if let Some(sid) = &session_id {
+        notif_req = notif_req.header("mcp-session-id", sid);
+    }
+    let _ = notif_req.send().await;
+
+    Ok(session_id)
+}
+
+async fn list_tools_http(
+    cfg: &McpServerConfig,
+    timeout_secs: u64,
+) -> Result<Vec<McpToolDescriptor>, String> {
+    let url = cfg
+        .url
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| "Thiếu trường url cho MCP HTTP.".to_string())?;
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(timeout_secs))
+        .build()
+        .map_err(|e| e.to_string())?;
+
+    let session_id = init_http_mcp_session(&client, url, &cfg.headers).await?;
+
+    let mut list_req = client
+        .post(url)
+        .header("Accept", MCP_HTTP_ACCEPT)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/list",
+            "params": {}
+        }));
+    for (k, v) in &cfg.headers {
+        list_req = list_req.header(k, v);
+    }
+    if let Some(sid) = &session_id {
+        list_req = list_req.header("mcp-session-id", sid);
+    }
+    let resp = list_req.send().await.map_err(|e| e.to_string())?;
+    let content_type = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    if !resp.status().is_success() {
+        return Err(format!("HTTP {}", resp.status()));
+    }
+    let body = resp.text().await.map_err(|e| e.to_string())?;
+    let val = parse_jsonrpc_http_body(&content_type, &body, 2)?;
+    Ok(parse_tool_descriptors(&cfg.name, &val))
+}
+
+async fn call_tool_http(
+    cfg: &McpServerConfig,
+    tool_name: &str,
+    arguments: Value,
+) -> Result<String, String> {
+    let url = cfg
+        .url
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| "Thiếu trường url cho MCP HTTP.".to_string())?;
+    let timeout_secs = cfg.timeout_sec.unwrap_or(30).clamp(5, 120);
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(timeout_secs))
+        .build()
+        .map_err(|e| e.to_string())?;
+
+    let session_id = init_http_mcp_session(&client, url, &cfg.headers).await?;
+
+    let mut call_req = client
+        .post(url)
+        .header("Accept", MCP_HTTP_ACCEPT)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": tool_name,
+                "arguments": arguments
+            }
+        }));
+    for (k, v) in &cfg.headers {
+        call_req = call_req.header(k, v);
+    }
+    if let Some(sid) = &session_id {
+        call_req = call_req.header("mcp-session-id", sid);
+    }
+    let resp = call_req.send().await.map_err(|e| e.to_string())?;
+    let content_type = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    if !resp.status().is_success() {
+        return Err(format!("HTTP {}", resp.status()));
+    }
+    let body = resp.text().await.map_err(|e| e.to_string())?;
+    let val = parse_jsonrpc_http_body(&content_type, &body, 2)?;
+    format_tool_call_result(&val)
 }
 
 fn parse_single_server(lines: &[String], name: &str) -> McpServerConfig {
@@ -749,5 +1329,226 @@ mod tests {
         assert!(list_mcp_servers(&hub, Some(&codex)).unwrap().is_empty());
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn formats_redacts_images_and_truncates_tool_results() {
+        let big_b64 = "A".repeat(4_000);
+        let img_resp = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "result": {
+                "content": [
+                    { "type": "text", "text": "Ảnh đã chụp" },
+                    { "type": "image", "mimeType": "image/png", "data": big_b64 },
+                    { "type": "resource", "resource": { "uri": "file:///a.bin", "mimeType": "application/octet-stream", "blob": "BBBBBBBB" } }
+                ]
+            }
+        });
+        let formatted = format_tool_call_result(&img_resp).expect("ok");
+        assert!(formatted.contains("Ảnh đã chụp"));
+        assert!(formatted.contains("[MCP image: mime=image/png"));
+        assert!(formatted.contains("[MCP resource: uri=file:///a.bin"));
+        assert!(!formatted.contains(&"A".repeat(200)));
+
+        let err_resp = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "result": { "isError": true, "content": [{ "type": "text", "text": "boom" }] }
+        });
+        assert_eq!(format_tool_call_result(&err_resp), Err("boom".to_string()));
+
+        let rpc_err = json!({ "jsonrpc": "2.0", "id": 2, "error": { "code": -32602, "message": "bad args" } });
+        assert!(format_tool_call_result(&rpc_err)
+            .unwrap_err()
+            .contains("bad args"));
+
+        let huge = format!(
+            "{}{}{}",
+            "H".repeat(5_000),
+            "M".repeat(25_000),
+            "T".repeat(5_000)
+        );
+        let huge_resp = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "result": { "content": [{ "type": "text", "text": huge }] }
+        });
+        let trunc = format_tool_call_result(&huge_resp).expect("trunc ok");
+        assert!(trunc.chars().count() <= MAX_MCP_TOOL_RESULT_CHARS + 200);
+        assert!(trunc.starts_with("HHH"));
+        assert!(trunc.ends_with("TTT"));
+        assert!(trunc.contains("Đã lược bớt"));
+    }
+
+    #[test]
+    fn parses_json_and_sse_http_bodies() {
+        let json_body = r#"{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"ping"}]}}"#;
+        let parsed = parse_jsonrpc_http_body("application/json", json_body, 2).expect("json");
+        assert_eq!(parsed["result"]["tools"][0]["name"], "ping");
+
+        let sse_body = concat!(
+            "event: message\r\n",
+            "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"p\":1}}\r\n",
+            "\r\n",
+            "event: message\r\n",
+            "data: {\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"sse-ok\"}]}}\r\n",
+            "\r\n"
+        );
+        let parsed_sse = parse_jsonrpc_http_body("text/event-stream", sse_body, 2).expect("sse");
+        assert_eq!(parsed_sse["result"]["content"][0]["text"], "sse-ok");
+    }
+
+    #[tokio::test]
+    async fn http_mcp_supports_sse_session_and_initialized_notification() {
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let seen = Arc::new(Mutex::new(Vec::<(String, String, String)>::new()));
+        let seen_srv = Arc::clone(&seen);
+
+        let srv = tokio::spawn(async move {
+            for _ in 0..6 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 8192];
+                let Ok(n) = sock.read(&mut buf).await else {
+                    break;
+                };
+                let raw = String::from_utf8_lossy(&buf[..n]).to_string();
+                let (head, body) = raw.split_once("\r\n\r\n").unwrap_or((&raw, ""));
+                let accept = head
+                    .lines()
+                    .find(|l| l.to_ascii_lowercase().starts_with("accept:"))
+                    .unwrap_or("")
+                    .to_string();
+                let sid = head
+                    .lines()
+                    .find(|l| l.to_ascii_lowercase().starts_with("mcp-session-id:"))
+                    .unwrap_or("")
+                    .to_string();
+                let val: Value = serde_json::from_str(body.trim()).unwrap_or(Value::Null);
+                let method = val
+                    .get("method")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                if let Ok(mut g) = seen_srv.lock() {
+                    g.push((method.clone(), accept, sid));
+                }
+
+                let (ct, resp_body) = match method.as_str() {
+                    "initialize" => (
+                        "application/json",
+                        r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","serverInfo":{"name":"mock-http"}}}"#.to_string(),
+                    ),
+                    "notifications/initialized" => ("text/plain", String::new()),
+                    "tools/list" => (
+                        "text/event-stream",
+                        "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"echo\",\"description\":\"Echo text\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"msg\":{\"type\":\"string\"}}}}]}}\n\n".to_string(),
+                    ),
+                    "tools/call" => {
+                        let msg = val
+                            .pointer("/params/arguments/msg")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        (
+                            "text/event-stream",
+                            format!("event: message\ndata: {{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{{\"content\":[{{\"type\":\"text\",\"text\":\"echo:{msg}\"}}]}}}}\n\n"),
+                        )
+                    }
+                    _ => ("application/json", "{}".to_string()),
+                };
+                let status = if method == "notifications/initialized" {
+                    "202 Accepted"
+                } else {
+                    "200 OK"
+                };
+                let reply = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {ct}\r\nMcp-Session-Id: sess-42\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                let _ = sock.write_all(reply.as_bytes()).await;
+            }
+        });
+
+        let cfg = McpServerConfig {
+            name: "mockhttp".into(),
+            enabled: true,
+            transport: McpTransport::Http,
+            command: None,
+            args: Vec::new(),
+            url: Some(format!("http://{addr}/mcp")),
+            env: BTreeMap::new(),
+            headers: BTreeMap::new(),
+            policy: McpToolPolicy::Allow,
+            timeout_sec: Some(5),
+            managed_by_hub: true,
+        };
+
+        let tools = list_mcp_tools(&cfg).await.expect("list http tools");
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].tool_name, "echo");
+
+        let out = call_mcp_tool(&cfg, "echo", json!({ "msg": "xin-chao" }))
+            .await
+            .expect("call http tool");
+        assert_eq!(out, "echo:xin-chao");
+
+        srv.abort();
+        let records = seen.lock().unwrap().clone();
+        assert!(records
+            .iter()
+            .any(|(m, a, _)| m == "initialize" && a.contains("text/event-stream")));
+        assert!(records
+            .iter()
+            .any(|(m, _, sid)| m == "notifications/initialized" && sid.contains("sess-42")));
+        assert!(records
+            .iter()
+            .any(|(m, _, sid)| m == "tools/call" && sid.contains("sess-42")));
+    }
+
+    #[tokio::test]
+    async fn stdio_mcp_roundtrip_with_node_mock_server() {
+        let script = r#"
+const readline = require('readline');
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('line', (line) => {
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: '2024-11-05', serverInfo: { name: 'node-mock' } } }) + '\n');
+  } else if (msg.method === 'tools/list') {
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { tools: [{ name: 'add', description: 'Add two numbers', inputSchema: { type: 'object', properties: { a: { type: 'number' }, b: { type: 'number' } } } }] } }) + '\n');
+  } else if (msg.method === 'tools/call') {
+    const sum = (msg.params.arguments.a || 0) + (msg.params.arguments.b || 0);
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { content: [{ type: 'text', text: String(sum) }] } }) + '\n');
+  }
+});
+"#;
+        let cfg = McpServerConfig {
+            name: "nodemock".into(),
+            enabled: true,
+            transport: McpTransport::Stdio,
+            command: Some("node".into()),
+            args: vec!["-e".into(), script.into()],
+            url: None,
+            env: BTreeMap::new(),
+            headers: BTreeMap::new(),
+            policy: McpToolPolicy::Allow,
+            timeout_sec: Some(5),
+            managed_by_hub: true,
+        };
+
+        let tools = list_mcp_tools(&cfg).await.expect("list stdio tools");
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].tool_name, "add");
+        let sum = call_mcp_tool(&cfg, "add", json!({ "a": 19, "b": 23 }))
+            .await
+            .expect("call stdio tool");
+        assert_eq!(sum, "42");
     }
 }

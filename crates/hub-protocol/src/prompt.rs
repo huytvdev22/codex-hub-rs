@@ -2,9 +2,10 @@
 //! Adaptive Re-Anchor (#223) và đóng gói `conversation-history.txt` khi Branch chat mới (#222).
 
 use crate::templates::{
-    build_bridge_refresh_card, build_text_only_bridge_refresh_card, build_text_only_chat_protocol,
-    build_unified_tool_protocol_with_catalog, PLAN_MODE_PROMPT, SHORT_OUTPUT_FORMAT_ANCHOR,
-    TEXT_ONLY_OUTPUT_FORMAT_ANCHOR, TOOL_REMINDER_PROMPT,
+    build_bridge_refresh_card, build_mcp_bridge_refresh_card, build_mcp_only_tool_protocol,
+    build_text_only_bridge_refresh_card, build_text_only_chat_protocol,
+    build_unified_tool_protocol_with_catalog, MCP_TOOL_REMINDER_PROMPT, PLAN_MODE_PROMPT,
+    SHORT_OUTPUT_FORMAT_ANCHOR, TEXT_ONLY_OUTPUT_FORMAT_ANCHOR, TOOL_REMINDER_PROMPT,
 };
 use hub_core::{
     CollaborationMode, NormalizedCodexRequest, NormalizedDocumentAttachment,
@@ -45,6 +46,8 @@ pub struct PromptCompileInput<'a> {
     pub include_bridge_refresh: bool,
     /// `true` khi client có tool executor (ví dụ Codex CLI); `false` cho chat văn bản thuần (Assistant/Telegram).
     pub has_tool_executor: bool,
+    /// `true` để giữ `req.system_instructions` ở Turn 1 ngay cả khi có tool (ví dụ Assistant + MCP tools).
+    pub include_system_instructions: bool,
     pub max_prompt_chars: usize,
     pub history_attach_threshold_chars: usize,
     pub skills: Vec<SkillCatalogEntry>,
@@ -58,6 +61,7 @@ impl<'a> PromptCompileInput<'a> {
             is_windows_shell: false,
             include_bridge_refresh: false,
             has_tool_executor: true,
+            include_system_instructions: false,
             max_prompt_chars: DEFAULT_MAX_WEB_PROMPT_CHARS,
             history_attach_threshold_chars: DEFAULT_HISTORY_ATTACH_THRESHOLD_CHARS,
             skills: Vec::new(),
@@ -98,6 +102,8 @@ impl WebPromptCompiler {
         let mut fallback_prompt_without_documents = None;
 
         let has_tool_results = !req.trailing_tool_results.is_empty();
+        let use_tool_protocol = input.has_tool_executor || !req.tools.is_empty();
+        let has_coding_shell_or_patch = has_coding_shell_or_patch_tool(&req.tools);
 
         // 1. User-first ở Turn 1: đưa yêu cầu chính của người dùng lên mở đầu tự nhiên.
         if !has_tool_results {
@@ -138,7 +144,12 @@ impl WebPromptCompiler {
             let block = lines.join("\n\n");
             metrics.tool_results = block.chars().count();
             sections.push(block);
-            sections.push(TOOL_REMINDER_PROMPT.to_string());
+            let reminder = if has_coding_shell_or_patch {
+                TOOL_REMINDER_PROMPT
+            } else {
+                MCP_TOOL_REMINDER_PROMPT
+            };
+            sections.push(reminder.to_string());
         }
 
         // 3. Lịch sử hội thoại khi mở cuộc trò chuyện mới kế thừa phiên cũ (Branch #222).
@@ -182,8 +193,7 @@ impl WebPromptCompiler {
             sections.push(PLAN_MODE_PROMPT.to_string());
         }
 
-        // 6. Phân tách rõ chế độ có tool executor vs chat văn bản thuần (tránh bơm nhầm `exec_command` khi không có tool).
-        let use_tool_protocol = input.has_tool_executor || !req.tools.is_empty();
+        // 6. Phân tách rõ chế độ có tool executor vs chat văn bản thuần, và luôn giữ ngữ cảnh trợ lý khi được yêu cầu.
         if !use_tool_protocol {
             if input.is_new_conversation && !req.system_instructions.is_empty() {
                 let sys_block = format!(
@@ -202,7 +212,7 @@ impl WebPromptCompiler {
             }
         } else if input.is_new_conversation {
             if !req.tools.is_empty() {
-                let catalog = render_compact_tool_catalog(&req.tools);
+                let catalog = render_compact_tool_catalog(&req.tools, has_coding_shell_or_patch);
                 metrics.tool_declaration = catalog.chars().count();
                 sections.push(catalog);
             }
@@ -211,12 +221,29 @@ impl WebPromptCompiler {
                 metrics.developer_instructions += skills_catalog.chars().count();
                 sections.push(skills_catalog);
             }
-            sections.push(build_unified_tool_protocol_with_catalog(
-                input.is_windows_shell,
-                !req.tools.is_empty(),
-            ));
+            if has_coding_shell_or_patch {
+                sections.push(build_unified_tool_protocol_with_catalog(
+                    input.is_windows_shell,
+                    !req.tools.is_empty(),
+                ));
+            } else {
+                sections.push(build_mcp_only_tool_protocol());
+            }
+            if input.include_system_instructions && !req.system_instructions.is_empty() {
+                let sys_block = format!(
+                    "[NGỮ CẢNH TRỢ LÝ]\n{}",
+                    req.system_instructions.join("\n\n")
+                );
+                metrics.developer_instructions += sys_block.chars().count();
+                sections.push(sys_block);
+            }
         } else if input.include_bridge_refresh {
-            sections.push(build_bridge_refresh_card().to_string());
+            let card = if has_coding_shell_or_patch {
+                build_bridge_refresh_card()
+            } else {
+                build_mcp_bridge_refresh_card()
+            };
+            sections.push(card.to_string());
         } else if !has_tool_results {
             sections.push(SHORT_OUTPUT_FORMAT_ANCHOR.to_string());
         }
@@ -241,10 +268,32 @@ impl WebPromptCompiler {
     }
 }
 
-fn render_compact_tool_catalog(tools: &[NormalizedTool]) -> String {
-    let mut lines = vec![
-        "[CÔNG CỤ KHẢ DỤNG — tra cứu schema chi tiết qua `tools.describe` khi cần]".to_string(),
-    ];
+fn has_coding_shell_or_patch_tool(tools: &[NormalizedTool]) -> bool {
+    if tools.is_empty() {
+        return true;
+    }
+    tools.iter().any(|tool| {
+        let ident = tool.identity();
+        [ident.name.as_str(), ident.qualified_name.as_str()]
+            .iter()
+            .any(|raw| {
+                let lower = raw.trim().to_ascii_lowercase();
+                let bare = lower.strip_prefix("functions.").unwrap_or(&lower);
+                matches!(
+                    bare,
+                    "apply_patch" | "exec_command" | "shell" | "shell_command" | "write_stdin"
+                )
+            })
+    })
+}
+
+fn render_compact_tool_catalog(tools: &[NormalizedTool], include_describe_hint: bool) -> String {
+    let header = if include_describe_hint {
+        "[CÔNG CỤ KHẢ DỤNG — tra cứu schema chi tiết qua `tools.describe` khi cần]"
+    } else {
+        "[CÔNG CỤ KHẢ DỤNG]"
+    };
+    let mut lines = vec![header.to_string()];
     for tool in tools {
         let name = &tool.identity().qualified_name;
         let (kind, args_hint) = match tool {
@@ -570,5 +619,96 @@ mod tests {
         let compiled_with_exec = WebPromptCompiler::compile(&input_with_exec);
         assert!(compiled_with_exec.final_prompt.contains("<tool_call>"));
         assert!(compiled_with_exec.final_prompt.contains("exec_command"));
+    }
+
+    #[test]
+    fn preserves_system_instructions_and_uses_mcp_only_protocol_for_assistant_tools() {
+        let mcp_tool = NormalizedTool::Function(hub_core::NormalizedFunctionTool {
+            identity: hub_core::NormalizedToolIdentity {
+                name: "mcp__demo__ping".into(),
+                namespace: None,
+                qualified_name: "mcp__demo__ping".into(),
+            },
+            description: "Kiểm tra kết nối MCP server.".into(),
+            raw_parameters: serde_json::json!({
+                "type": "object",
+                "properties": { "msg": { "type": "string" } }
+            }),
+            strict: None,
+            is_tool_search: false,
+        });
+        let req = NormalizedCodexRequest {
+            model: "gemini/auto".into(),
+            stream: false,
+            thread_id: Some("assistant:tg_mcp".into()),
+            turn_id: None,
+            workspace_cwd: None,
+            environment_context: None,
+            permission_context: None,
+            system_instructions: vec![
+                "Môi trường cục bộ: OS: macOS (aarch64).".into(),
+                "Ghi nhớ: user thích trả lời ngắn gọn.".into(),
+            ],
+            developer_instructions: Vec::new(),
+            prior_history: Vec::new(),
+            latest_user_instruction: Some("ping thử server demo".into()),
+            trailing_tool_results: Vec::new(),
+            tools: vec![mcp_tool],
+            deferred_namespaces: Vec::new(),
+            execution_policy: hub_core::NormalizedExecutionPolicy::default(),
+            collaboration_mode: CollaborationMode::Default,
+            images: Vec::new(),
+            structured_json_output: false,
+            structured_json_schema_name: None,
+            structured_json_schema_properties: Vec::new(),
+        };
+
+        // Assistant + MCP tools: giữ system_instructions, dùng MCP-only protocol.
+        let mut assistant_in = PromptCompileInput::new(&req, true);
+        assistant_in.include_system_instructions = true;
+        let out = WebPromptCompiler::compile(&assistant_in);
+        assert!(out.final_prompt.contains("[NGỮ CẢNH TRỢ LÝ]"));
+        assert!(out.final_prompt.contains("user thích trả lời ngắn gọn"));
+        assert!(out.final_prompt.contains("[CÔNG CỤ KHẢ DỤNG]"));
+        assert!(out.final_prompt.contains("mcp__demo__ping"));
+        assert!(!out.final_prompt.contains("apply_patch"));
+        assert!(!out.final_prompt.contains("exec_command"));
+        assert!(!out.final_prompt.contains("tools.describe"));
+
+        // Assistant MCP tool_result: dùng MCP_TOOL_REMINDER_PROMPT (không nhắc sửa file).
+        let mut res_req = req.clone();
+        res_req.latest_user_instruction = None;
+        res_req.trailing_tool_results.push(NormalizedToolResult {
+            call_id: "call_1".into(),
+            tool_name: Some("mcp__demo__ping".into()),
+            kind: hub_core::ToolResultKind::Function,
+            output: "pong".into(),
+            call_summary: Some("MCP ping".into()),
+        });
+        let mut res_in = PromptCompileInput::new(&res_req, false);
+        res_in.include_system_instructions = true;
+        let res_out = WebPromptCompiler::compile(&res_in);
+        assert!(!res_out.final_prompt.contains("sửa file mỗi lượt 1 file"));
+        assert!(res_out.final_prompt.contains("công cụ MCP"));
+
+        // Đối chứng Codex CLI: include_system_instructions = false, có exec_command/apply_patch.
+        let mut codex_req = req;
+        codex_req
+            .tools
+            .push(NormalizedTool::Function(hub_core::NormalizedFunctionTool {
+                identity: hub_core::NormalizedToolIdentity {
+                    name: "exec_command".into(),
+                    namespace: None,
+                    qualified_name: "exec_command".into(),
+                },
+                description: "Chạy lệnh shell".into(),
+                raw_parameters: serde_json::json!({"type": "object", "properties": {}}),
+                strict: None,
+                is_tool_search: false,
+            }));
+        let codex_out = WebPromptCompiler::compile(&PromptCompileInput::new(&codex_req, true));
+        assert!(codex_out.final_prompt.contains("apply_patch"));
+        assert!(codex_out.final_prompt.contains("tools.describe"));
+        assert!(!codex_out.final_prompt.contains("[NGỮ CẢNH TRỢ LÝ]"));
     }
 }

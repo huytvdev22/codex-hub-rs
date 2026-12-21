@@ -873,7 +873,9 @@ version = "1.4.1"
 dependencies = [
  "async-trait",
  "dirs",
+ "futures-util",
  "hub-browser-host",
+ "hub-codex-integration",
  "hub-core",
  "hub-protocol",
  "hub-turn-engine",

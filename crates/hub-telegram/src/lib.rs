@@ -2819,13 +2819,67 @@ fn collect_turn_skill_instructions(
     let mut blocks = Vec::new();
     for (name, path) in selected {
         if let Ok(body) = fs::read_to_string(&path) {
-            let trimmed: String = body.trim().chars().take(4_000).collect();
+            let trimmed = body.trim();
             if !trimmed.is_empty() {
-                blocks.push(format!("--- SKILL: {name} ---\n{trimmed}"));
+                let skill_dir = Path::new(&path)
+                    .parent()
+                    .map(|p| p.display().to_string())
+                    .filter(|s| !s.is_empty() && s != ".");
+                let mut meta = vec![
+                    format!("- Tên skill: {name}"),
+                    format!("- Đường dẫn SKILL.md: {path}"),
+                ];
+                if let Some(dir) = skill_dir.as_deref() {
+                    meta.push(format!("- Thư mục gốc skill: {dir}"));
+                }
+                let effective = summarize_skill_body(trimmed, 4_000, &path, skill_dir.as_deref());
+                blocks.push(format!("{}\n\n{effective}", meta.join("\n")));
             }
         }
     }
-    (!blocks.is_empty()).then(|| blocks.join("\n\n"))
+    (!blocks.is_empty()).then(|| blocks.join("\n\n---\n\n"))
+}
+
+fn summarize_skill_body(
+    body: &str,
+    max_chars: usize,
+    skill_path: &str,
+    skill_dir: Option<&str>,
+) -> String {
+    let total = body.chars().count();
+    if total <= max_chars {
+        return body.to_string();
+    }
+    let head_budget = ((max_chars as f32) * 0.45).round() as usize;
+    let head_budget = head_budget.max(400);
+    let head: String = body.chars().take(head_budget).collect();
+    let head = head.trim_end();
+    let headings: Vec<String> = body
+        .lines()
+        .map(str::trim)
+        .filter(|line| {
+            let hashes = line.bytes().take_while(|&b| b == b'#').count();
+            (1..=4).contains(&hashes)
+                && line.as_bytes().get(hashes) == Some(&b' ')
+                && !line[hashes..].trim().is_empty()
+        })
+        .take(20)
+        .map(|h| format!("- {h}"))
+        .collect();
+    let toc = if headings.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\n\n[Mục lục các phần còn lại của SKILL.md]:\n{}",
+            headings.join("\n")
+        )
+    };
+    let dir_note = skill_dir
+        .map(|d| format!(" (thư mục gốc: {d})"))
+        .unwrap_or_default();
+    format!(
+        "{head}{toc}\n\n[Skill dài ({total} ký tự) đã rút gọn; khi cần chi tiết hãy mở {skill_path}{dir_note}]."
+    )
 }
 
 fn phase_label_vi(phase: LiveTurnPhase) -> &'static str {
@@ -3437,5 +3491,31 @@ mod tests {
         srv.abort();
         assert!(!calls.lock().unwrap().is_empty());
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn summarizes_long_skill_body_with_heading_toc() {
+        let mut long_body = String::from("# Tiêu đề chính\n\n");
+        long_body.push_str(&"Nội dung dài ".repeat(350));
+        long_body.push_str("\n\n## Mục cấu hình\nChi tiết A\n\n### Mục kiểm thử\nChi tiết B\n");
+        let short = summarize_skill_body(
+            "ngắn gọn",
+            4_000,
+            "/skills/demo/SKILL.md",
+            Some("/skills/demo"),
+        );
+        assert_eq!(short, "ngắn gọn");
+
+        let summarized = summarize_skill_body(
+            &long_body,
+            1_200,
+            "/skills/demo/SKILL.md",
+            Some("/skills/demo"),
+        );
+        assert!(summarized.contains("[Mục lục các phần còn lại của SKILL.md]"));
+        assert!(summarized.contains("- ## Mục cấu hình"));
+        assert!(summarized.contains("- ### Mục kiểm thử"));
+        assert!(summarized.contains("/skills/demo/SKILL.md"));
+        assert!(summarized.contains("thư mục gốc: /skills/demo"));
     }
 }
