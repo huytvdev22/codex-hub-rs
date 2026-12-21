@@ -1,4 +1,4 @@
-# codex-hub-rs (v1.4.3 — Đồng bộ Catalog Codex Desktop, Toggle Browser & Tương thích Windows)
+# codex-hub-rs (v1.4.4 — Handoff Liên Provider, Sửa Treo Duck.ai & Gọn `step_note`)
 
 Phiên bản **Rust thế hệ mới** của **Codex Hub** — cổng chuyển tiếp OpenAI Responses API cục bộ điều khiển **6 Web AI adapters**, **Image API**, **AI Studio Parallel TTS**, **Desktop Tauri v2 Control Center**, và **Assistant / Telegram in-process** thông qua **Rust CDP** và **Managed Chrome/Edge Multi-Profile**.
 
@@ -33,6 +33,7 @@ Phiên bản **Rust thế hệ mới** của **Codex Hub** — cổng chuyển t
 - [ARCHITECTURE.md](./ARCHITECTURE.md) — Kiến trúc tổng thể, sơ đồ Mermaid, HTTP API contract.
 - [DESIGN.md](./DESIGN.md) — Design Tokens, bố cục Desktop Tauri v2, CLI UX.
 - [docs/plans/ROADMAP.md](./docs/plans/ROADMAP.md) — Lộ trình 6 chặng (6/6 hoàn tất).
+- [docs/releases/v1.4.4.md](./docs/releases/v1.4.4.md) — Release Notes v1.4.4.
 - [docs/releases/v1.4.3.md](./docs/releases/v1.4.3.md) — Release Notes v1.4.3.
 - [docs/releases/v1.4.2.md](./docs/releases/v1.4.2.md) — Release Notes v1.4.2.
 - [docs/releases/v1.4.1.md](./docs/releases/v1.4.1.md) — Release Notes v1.4.1.
