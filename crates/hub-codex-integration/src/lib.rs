@@ -725,7 +725,10 @@ base_url = "http://127.0.0.1:17841/v1"
         assert!(changed);
         let updated = fs::read_to_string(&cfg_path).unwrap();
         let expected_path = managed_codex_catalog_path(&hub).display().to_string();
-        assert!(updated.contains(&expected_path));
+        let actual_path = updated
+            .lines()
+            .find_map(|line| document::parse_assignment_value(line, "model_catalog_json"));
+        assert_eq!(actual_path.as_deref(), Some(expected_path.as_str()));
         assert!(!updated.contains("codex-m365-copilot/catalog.json"));
 
         // Gọi lại lần 2 -> không ghi thừa.
