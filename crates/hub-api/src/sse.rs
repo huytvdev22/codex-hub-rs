@@ -16,6 +16,15 @@ pub fn unix_now_sec() -> u64 {
         .unwrap_or(0)
 }
 
+fn split_qualified_tool_name(raw_name: &str) -> (Option<&str>, &str) {
+    if let Some((ns, name)) = raw_name.rsplit_once('.') {
+        if !ns.is_empty() && !name.is_empty() {
+            return (Some(ns), name);
+        }
+    }
+    (None, raw_name)
+}
+
 /// Rút tập tên các công cụ `Custom` (ví dụ `apply_patch`) để phát đúng `custom_tool_call`.
 pub fn collect_custom_tool_names(tools: &[NormalizedTool]) -> HashSet<String> {
     tools
@@ -102,8 +111,11 @@ pub fn build_output_items(
                     .id
                     .clone()
                     .unwrap_or_else(|| format!("call_{}", Uuid::new_v4()));
-                let is_tool_search = call.name == "tool_search";
-                let is_custom = custom_tools.contains(&call.name) || call.name == "apply_patch";
+                let (namespace, tool_name) = split_qualified_tool_name(&call.name);
+                let is_tool_search = tool_name == "tool_search";
+                let is_custom = custom_tools.contains(&call.name)
+                    || custom_tools.contains(tool_name)
+                    || tool_name == "apply_patch";
                 if is_tool_search {
                     let args_obj = match &call.arguments {
                         Value::Object(_) => call.arguments.clone(),
@@ -131,25 +143,33 @@ pub fn build_output_items(
                         .unwrap_or_else(|| {
                             serde_json::to_string(&call.arguments).unwrap_or_default()
                         });
-                    items.push(json!({
+                    let mut item = json!({
                         "type": "custom_tool_call",
                         "id": format!("ctc_{}", Uuid::new_v4()),
                         "call_id": call_id,
-                        "name": call.name,
+                        "name": tool_name,
                         "input": input_str,
                         "status": "completed",
-                    }));
+                    });
+                    if let (Some(ns), Some(obj)) = (namespace, item.as_object_mut()) {
+                        obj.insert("namespace".to_string(), Value::String(ns.to_string()));
+                    }
+                    items.push(item);
                 } else {
                     let args_str =
                         serde_json::to_string(&call.arguments).unwrap_or_else(|_| "{}".to_string());
-                    items.push(json!({
+                    let mut item = json!({
                         "type": "function_call",
                         "id": format!("fc_{}", Uuid::new_v4()),
                         "call_id": call_id,
-                        "name": call.name,
+                        "name": tool_name,
                         "arguments": args_str,
                         "status": "completed",
-                    }));
+                    });
+                    if let (Some(ns), Some(obj)) = (namespace, item.as_object_mut()) {
+                        obj.insert("namespace".to_string(), Value::String(ns.to_string()));
+                    }
+                    items.push(item);
                 }
             }
             items
@@ -432,5 +452,40 @@ mod tests {
         let mut seq = 0;
         let events = emit_outcome_sse_events(&mut seq, "resp_1", 1, &outcome, &custom, false);
         assert_eq!(events.len(), 4); // added + done + completed + [DONE]
+    }
+
+    #[test]
+    fn splits_namespace_and_name_for_namespaced_tool_calls() {
+        let outcome = TurnOutcome::ToolCalls {
+            turn_id: "turn_2".to_string(),
+            model: "gemini-2.5-pro".to_string(),
+            provider: ProviderId::Gemini,
+            profile_id: "main".to_string(),
+            conversation_id: None,
+            calls: vec![
+                StrictWebToolCall {
+                    id: Some("call_ns_1".to_string()),
+                    name: "mcp__node_repl.js".to_string(),
+                    arguments: json!({ "code": "1 + 1" }),
+                },
+                StrictWebToolCall {
+                    id: Some("call_plain_1".to_string()),
+                    name: "exec_command".to_string(),
+                    arguments: json!({ "cmd": "echo hi" }),
+                },
+            ],
+            commentary: None,
+            extraction_source: "envelope".to_string(),
+            usage: TokenUsageEstimate::default(),
+            breakdown: PerformanceMetricsBreakdown::default(),
+        };
+        let items = build_output_items(&outcome, &HashSet::new(), false);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["type"], "function_call");
+        assert_eq!(items[0]["namespace"], "mcp__node_repl");
+        assert_eq!(items[0]["name"], "js");
+        assert_eq!(items[1]["type"], "function_call");
+        assert!(items[1].get("namespace").is_none());
+        assert_eq!(items[1]["name"], "exec_command");
     }
 }
