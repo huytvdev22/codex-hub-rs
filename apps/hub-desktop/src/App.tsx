@@ -362,7 +362,11 @@ function AppShell() {
           </div>
 
           {route !== "chat" && (
-            <div className={`page-scroll ${route === "settings" ? "page-scroll-settings" : ""}`}>
+            <div
+              className={`page-scroll ${
+                route === "settings" || route === "assistant" ? "page-scroll-settings" : ""
+              }`}
+            >
               {route === "monitor" && (
                 <MonitorPage
                   notify={notify}

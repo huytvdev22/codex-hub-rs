@@ -1,5 +1,10 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { ExternalLink, Play, RefreshCw, Search, Square, Trash2 } from "lucide-react";
+import {
+  PhaseBreakdownBar,
+  RecentLatencyChart,
+  UsageDistributionBars,
+} from "../components/MonitorCharts";
 import { PaginationBar } from "../components/PaginationBar";
 import {
   DiagnosticDetail,
@@ -19,12 +24,14 @@ type Tab = "usage" | "performance" | "diagnostics";
 export function MonitoringPage({
   notify,
   embedded = false,
+  refreshSeq = 0,
   activeTabOverride,
   deepLink,
   onConsumeDeepLink,
 }: {
   notify: (msg: string) => void;
   embedded?: boolean;
+  refreshSeq?: number;
   activeTabOverride?: Tab;
   deepLink?: { tab: Tab; diagId?: string } | null;
   onConsumeDeepLink?: () => void;
@@ -79,6 +86,13 @@ export function MonitoringPage({
   useEffect(() => {
     void load();
   }, []);
+
+  const initialRefreshRef = useRef(refreshSeq);
+  useEffect(() => {
+    if (refreshSeq === initialRefreshRef.current) return;
+    initialRefreshRef.current = refreshSeq;
+    void load();
+  }, [refreshSeq]);
 
   useEffect(() => {
     if (activeTabOverride) setTab(activeTabOverride);
@@ -143,13 +157,7 @@ export function MonitoringPage({
 
   return (
     <div className={embedded ? "monitor-embedded-body" : "page-container"}>
-      {embedded ? (
-        <div className="row" style={{ justifyContent: "flex-end" }}>
-          <button type="button" className="btn" onClick={() => void load()}>
-            <RefreshCw size={14} /> {t("common.refresh")}
-          </button>
-        </div>
-      ) : (
+      {!embedded && (
         <div className="between">
           <div>
             <h1 className="page-title">{t("monitoring.title")}</h1>
@@ -197,11 +205,13 @@ export function MonitoringPage({
                 <div className="stat-card">
                   <div className="stat-label">TTS Requests</div>
                   <div className="stat-value">{usage.tts.requests}</div>
-                  <div style={{ fontSize: 11, color: "var(--color-text-tertiary)" }}>
+                  <div style={{ fontSize: 11, color: "var(--text-tertiary)" }}>
                     {usage.tts.itemsOrChars} ký tự
                   </div>
                 </div>
               </div>
+
+              <UsageDistributionBars usage={usage} isVi={isVi} />
 
               <div className="card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
                 <div className="between">
@@ -429,6 +439,25 @@ export function MonitoringPage({
             <div className="stat-card">
               <div className="stat-label">{isVi ? "TB Tổng lượt" : "Avg Total Turn"}</div>
               <div className="stat-value">{avg((x) => x.totalTurnMs)}ms</div>
+            </div>
+          </div>
+
+          <div className="perf-charts-grid">
+            <div className="chart-card">
+              <div className="chart-card-header">
+                <span className="chart-card-title">
+                  {isVi ? "Phân rã độ trễ trung bình" : "Average latency breakdown"}
+                </span>
+              </div>
+              <PhaseBreakdownBar entries={perf} isVi={isVi} />
+            </div>
+            <div className="chart-card">
+              <div className="chart-card-header">
+                <span className="chart-card-title">
+                  {isVi ? "Độ trễ 20 lượt gần nhất" : "Recent 20 turns latency"}
+                </span>
+              </div>
+              <RecentLatencyChart entries={perf} isVi={isVi} />
             </div>
           </div>
 

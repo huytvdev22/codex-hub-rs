@@ -8,6 +8,8 @@ import "./styles/chat.css";
 import "./styles/workspace.css";
 import "./styles/syntax.css";
 import "./styles/pages.css";
+import "./styles/monitor.css";
+import "./styles/assistant.css";
 import "./styles/settings.css";
 import { App } from "./App";
 import { applyAppearance, applyThemeMode, loadAppearance, loadThemeMode } from "./lib/theme";

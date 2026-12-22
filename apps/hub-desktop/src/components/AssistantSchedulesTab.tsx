@@ -56,11 +56,15 @@ function formatTime(ms?: number | null, isVi = true): string {
 export function AssistantSchedulesTab({
   models,
   defaultModel,
+  embedded = false,
+  onCountChange,
   onOpenCronThread,
   notify,
 }: {
   models: ModelItem[];
   defaultModel: string;
+  embedded?: boolean;
+  onCountChange?: (enabledCount: number, totalCount: number) => void;
   onOpenCronThread: (scheduleId: string) => void;
   notify: (msg: string) => void;
 }) {
@@ -88,6 +92,10 @@ export function AssistantSchedulesTab({
   useEffect(() => {
     void load();
   }, [load]);
+
+  useEffect(() => {
+    onCountChange?.(items.filter((x) => x.enabled).length, items.length);
+  }, [items, onCountChange]);
 
   const modelOptions = useMemo(() => {
     const map = new Map<string, string>();
@@ -158,10 +166,10 @@ export function AssistantSchedulesTab({
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
-      <div className="card between" style={{ flexWrap: "wrap", gap: 10 }}>
+      <div className={embedded ? "cron-header-flat" : "card between"} style={{ flexWrap: "wrap", gap: 10 }}>
         <div>
           <strong>{t("assistant.cron.title")}</strong>
-          <div style={{ fontSize: 12, color: "var(--color-text-tertiary)", marginTop: 2 }}>
+          <div style={{ fontSize: 12, color: "var(--text-tertiary)", marginTop: 2 }}>
             {t("assistant.cron.desc")}
           </div>
         </div>
@@ -191,7 +199,7 @@ export function AssistantSchedulesTab({
           </div>
 
           <div className="row" style={{ gap: 6 }}>
-            <span style={{ fontSize: 12, color: "var(--color-text-secondary)" }}>
+            <span style={{ fontSize: 12, color: "var(--text-secondary)" }}>
               {t("assistant.cron.presets")}:
             </span>
             {PRESETS.map((p) => (
@@ -308,7 +316,7 @@ export function AssistantSchedulesTab({
               />
               {t("assistant.enabled")}
             </label>
-            <label className="row" style={{ gap: 6, color: "var(--color-text-warning)" }}>
+            <label className="row" style={{ gap: 6, color: "var(--warning)" }}>
               <input
                 type="checkbox"
                 checked={form.allowExec}
@@ -349,7 +357,7 @@ export function AssistantSchedulesTab({
 
       <div className="card table-wrap">
         {items.length === 0 ? (
-          <div style={{ fontSize: 13, color: "var(--color-text-tertiary)", padding: "8px 0" }}>
+          <div style={{ fontSize: 13, color: "var(--text-tertiary)", padding: "8px 0" }}>
             {t("assistant.cron.empty")}
           </div>
         ) : (
@@ -387,14 +395,14 @@ export function AssistantSchedulesTab({
                         {job.preScript && <span className="badge neutral mono">{job.preScript}</span>}
                       </div>
                       {job.lastError && (
-                        <div style={{ fontSize: 11, color: "var(--color-text-error)", marginTop: 4 }}>
+                        <div style={{ fontSize: 11, color: "var(--danger)", marginTop: 4 }}>
                           {job.lastError}
                         </div>
                       )}
                     </td>
                     <td className="mono">
                       <div>{job.cronOrTime}</div>
-                      <div style={{ fontSize: 11, color: "var(--color-text-tertiary)" }}>
+                      <div style={{ fontSize: 11, color: "var(--text-tertiary)" }}>
                         {job.timezone}
                       </div>
                     </td>
@@ -403,10 +411,24 @@ export function AssistantSchedulesTab({
                       {formatTime(job.nextRunAtMs, isVi)}
                     </td>
                     <td>
-                      <div className="row" style={{ gap: 5 }}>
-                        <span className={`badge ${job.enabled ? "ready" : "paused"}`}>
-                          {job.enabled ? t("models.on") : t("models.off")}
-                        </span>
+                      <div className="row" style={{ gap: 8, flexWrap: "nowrap" }}>
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={job.enabled}
+                          className={`ui-switch ${job.enabled ? "checked" : ""}`}
+                          title={job.enabled ? t("setup.pause") : t("setup.resume")}
+                          onClick={async () => {
+                            try {
+                              await hubApi.toggleSchedule(job.id, !job.enabled);
+                              await load();
+                            } catch (e) {
+                              notify((e as Error).message);
+                            }
+                          }}
+                        >
+                          <span className="ui-switch-thumb" />
+                        </button>
                         {job.lastStatus && (
                           <span className={`badge ${statusBadge}`}>{job.lastStatus}</span>
                         )}
@@ -419,23 +441,7 @@ export function AssistantSchedulesTab({
                       <div className="row" style={{ gap: 5, flexWrap: "nowrap" }}>
                         <button
                           type="button"
-                          className="btn"
-                          style={{ height: 28, fontSize: 12 }}
-                          onClick={async () => {
-                            try {
-                              await hubApi.toggleSchedule(job.id, !job.enabled);
-                              await load();
-                            } catch (e) {
-                              notify((e as Error).message);
-                            }
-                          }}
-                        >
-                          {job.enabled ? t("setup.pause") : t("setup.resume")}
-                        </button>
-                        <button
-                          type="button"
-                          className="btn"
-                          style={{ height: 28, fontSize: 12 }}
+                          className="cron-icon-btn"
                           title={t("assistant.cron.runNow")}
                           disabled={runningId === job.id}
                           onClick={async () => {
@@ -455,8 +461,7 @@ export function AssistantSchedulesTab({
                         </button>
                         <button
                           type="button"
-                          className="btn"
-                          style={{ height: 28, fontSize: 12 }}
+                          className="cron-icon-btn"
                           title={t("assistant.cron.openResult")}
                           onClick={() => onOpenCronThread(job.id)}
                         >
@@ -464,8 +469,7 @@ export function AssistantSchedulesTab({
                         </button>
                         <button
                           type="button"
-                          className="btn"
-                          style={{ height: 28, fontSize: 12 }}
+                          className="cron-icon-btn"
                           title={t("ecosystem.edit")}
                           onClick={() => openEdit(job)}
                         >
@@ -502,8 +506,7 @@ export function AssistantSchedulesTab({
                         ) : (
                           <button
                             type="button"
-                            className="btn danger"
-                            style={{ height: 28, fontSize: 12 }}
+                            className="cron-icon-btn danger"
                             title={t("assistant.deleteThread")}
                             onClick={() => setConfirmDeleteId(job.id)}
                           >

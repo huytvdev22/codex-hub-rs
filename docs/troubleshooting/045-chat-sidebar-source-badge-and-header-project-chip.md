@@ -1,6 +1,6 @@
 # 045 — Ẩn badge nguồn ở danh sách hội thoại và sửa lỗi hiển thị chip Project trên thanh tiêu đề
 
-> **Trạng thái:** `⏳ Chờ User Test & Confirm`  
+> **Trạng thái:** `✅ Đã Confirm`  
 > **Phạm vi:** `apps/hub-desktop` (`AssistantChatTab.tsx`, `chat.css`, `workspace.css`)
 
 ## ⚡ TL;DR
