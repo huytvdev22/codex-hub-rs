@@ -18,14 +18,19 @@ body,
 
 .app-shell {
   display: grid;
-  grid-template-columns: var(--sidebar-width) 1fr;
+  grid-template-columns: var(--sidebar-width) minmax(0, 1fr);
   height: 100%;
   overflow: hidden;
   position: relative;
+  transition: grid-template-columns var(--duration-panel) var(--ease-enter);
+}
+
+.app-shell.resizing {
+  transition: none;
 }
 
 .app-shell.sidebar-collapsed {
-  grid-template-columns: 0px 1fr;
+  grid-template-columns: 0px minmax(0, 1fr);
 }
 
 .sidebar {
@@ -37,6 +42,16 @@ body,
   gap: 16px;
   position: relative;
   overflow: hidden;
+  min-width: 0;
+  transition: opacity var(--duration-micro) var(--ease-enter);
+}
+
+.app-shell.sidebar-collapsed .sidebar {
+  padding: 0;
+  border-right: none;
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
 }
 
 .sidebar-resizer {
@@ -130,6 +145,7 @@ body,
   display: flex;
   flex-direction: column;
   overflow: hidden;
+  min-width: 0;
   background: var(--color-background-surface);
 }
 
@@ -1577,6 +1593,51 @@ body,
   flex: 1;
   height: 100%;
   min-height: 0;
+  transition: grid-template-columns var(--duration-panel) var(--ease-enter);
+}
+
+.chat-layout.threads-collapsed {
+  grid-template-columns: 0px minmax(0, 1fr);
+}
+
+.chat-layout .chat-sidebar {
+  min-width: 0;
+  overflow: hidden;
+  transition: opacity var(--duration-micro) var(--ease-enter);
+}
+
+.chat-layout.threads-collapsed .chat-sidebar {
+  padding: 0;
+  border-right: none;
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+}
+
+.chat-threads-toggle-btn {
+  width: 26px;
+  height: 26px;
+  flex-shrink: 0;
+}
+
+.chat-msg-meta-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.chat-msg-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  opacity: 0;
+  transition: opacity var(--duration-micro) var(--ease-enter);
+}
+
+.chat-bubble:hover .chat-msg-actions,
+.chat-bubble:focus-within .chat-msg-actions {
+  opacity: 1;
 }
 
 .chat-messages-stage {
@@ -1690,6 +1751,7 @@ body,
 
 /* Composer 2 tầng kiểu Chatbot */
 .chat-composer-card {
+  position: relative;
   border: 1px solid var(--color-border-heavy);
   border-radius: var(--radius-md);
   background: var(--gray-900);
@@ -1708,9 +1770,10 @@ body,
   border: none;
   background: transparent;
   padding: 2px 2px 0;
-  min-height: 44px;
-  max-height: 160px;
-  resize: vertical;
+  min-height: 42px;
+  max-height: 180px;
+  resize: none;
+  overflow-y: auto;
   width: 100%;
 }
 
@@ -1746,7 +1809,7 @@ body,
 }
 
 .picker-anchor {
-  position: relative;
+  position: static;
 }
 
 .picker-pill {
@@ -1804,15 +1867,18 @@ body,
 }
 
 .picker-popover.model {
+  left: 36px;
   width: 340px;
-  max-height: 380px;
+  max-height: 360px;
 }
 
 .picker-popover.thinking {
-  width: 270px;
+  left: 110px;
+  width: 280px;
 }
 
 .picker-popover.skills {
+  left: 180px;
   width: 300px;
   max-height: 300px;
 }

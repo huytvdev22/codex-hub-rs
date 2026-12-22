@@ -90,8 +90,11 @@ function AppShell() {
   const [remoteUiLoaded, setRemoteUiLoaded] = useState(false);
   const saveTimerRef = useRef<number | null>(null);
   const draggingRef = useRef(false);
+  const userMutatedUiRef = useRef(false);
+  const [isResizingSidebar, setIsResizingSidebar] = useState(false);
 
   const persistUiState = useCallback((next: UiState, immediate = false) => {
+    userMutatedUiRef.current = true;
     setUiState(next);
     try {
       window.localStorage.setItem(LS_KEY, JSON.stringify(next));
@@ -105,6 +108,28 @@ function AppShell() {
     if (immediate) writeRemote();
     else saveTimerRef.current = window.setTimeout(writeRemote, 300);
   }, []);
+
+  const updateUiState = useCallback(
+    (updater: (curr: UiState) => UiState, immediate = false) => {
+      userMutatedUiRef.current = true;
+      setUiState((curr) => {
+        const next = updater(curr);
+        try {
+          window.localStorage.setItem(LS_KEY, JSON.stringify(next));
+        } catch {
+          // Bỏ qua lỗi quota.
+        }
+        const writeRemote = () => {
+          void hubApi.saveUiState(next).catch(() => undefined);
+        };
+        if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
+        if (immediate) writeRemote();
+        else saveTimerRef.current = window.setTimeout(writeRemote, 300);
+        return next;
+      });
+    },
+    [],
+  );
 
   const isErrorToast =
     toast !== null && /^(lỗi|error|không)\b/i.test(toast.trim());
@@ -140,13 +165,16 @@ function AppShell() {
           sidebarWidth: Math.min(420, Math.max(240, Number(remote.sidebarWidth) || 248)),
           autoStart: Boolean(remote.autoStart),
         };
-        setUiState(normalized);
-        setLang(normalized.language);
         setRemoteUiLoaded(true);
-        try {
-          window.localStorage.setItem(LS_KEY, JSON.stringify(normalized));
-        } catch {
-          // Bỏ qua.
+        // Không ghi đè nếu người dùng đã tự thao tác sidebar/ngôn ngữ trước khi API trả về.
+        if (!userMutatedUiRef.current) {
+          setUiState(normalized);
+          setLang(normalized.language);
+          try {
+            window.localStorage.setItem(LS_KEY, JSON.stringify(normalized));
+          } catch {
+            // Bỏ qua.
+          }
         }
       })
       .catch(() => {
@@ -185,10 +213,8 @@ function AppShell() {
     const onUp = () => {
       if (!draggingRef.current) return;
       draggingRef.current = false;
-      setUiState((curr) => {
-        persistUiState(curr);
-        return curr;
-      });
+      setIsResizingSidebar(false);
+      updateUiState((curr) => curr, false);
     };
     window.addEventListener("mousemove", onMove);
     window.addEventListener("mouseup", onUp);
@@ -196,7 +222,19 @@ function AppShell() {
       window.removeEventListener("mousemove", onMove);
       window.removeEventListener("mouseup", onUp);
     };
-  }, [persistUiState]);
+  }, [updateUiState]);
+
+  // Phím tắt Cmd/Ctrl + B bật/tắt nhanh Side Menu.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "b") {
+        e.preventDefault();
+        updateUiState((curr) => ({ ...curr, sidebarOpen: !curr.sidebarOpen }), true);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [updateUiState]);
 
   const handleLangChange = (nextLang: Lang) => {
     setLang(nextLang);
@@ -222,14 +260,16 @@ function AppShell() {
 
   return (
     <div
-      className={`app-shell ${uiState.sidebarOpen ? "" : "sidebar-collapsed"}`}
+      className={`app-shell ${uiState.sidebarOpen ? "" : "sidebar-collapsed"} ${
+        isResizingSidebar ? "resizing" : ""
+      }`}
       style={
         uiState.sidebarOpen
           ? ({ ["--sidebar-width" as string]: `${uiState.sidebarWidth}px` } as React.CSSProperties)
           : undefined
       }
     >
-      <aside className="sidebar">
+      <aside className="sidebar" aria-hidden={!uiState.sidebarOpen}>
         <div className="brand">
           <div className="brand-mark">CH</div>
           <div>
@@ -318,6 +358,7 @@ function AppShell() {
           title="Drag to resize sidebar (240px–420px)"
           onMouseDown={() => {
             draggingRef.current = true;
+            setIsResizingSidebar(true);
           }}
         />
       </aside>
@@ -328,8 +369,10 @@ function AppShell() {
             <button
               className="btn"
               style={{ height: 28, padding: "0 8px" }}
-              title={t("sidebar.toggle")}
-              onClick={() => persistUiState({ ...uiState, sidebarOpen: !uiState.sidebarOpen }, true)}
+              title={`${t("sidebar.toggle")} (⌘B / Ctrl+B)`}
+              onClick={() =>
+                updateUiState((curr) => ({ ...curr, sidebarOpen: !curr.sidebarOpen }), true)
+              }
             >
               {uiState.sidebarOpen ? <PanelLeftClose size={14} /> : <PanelLeftOpen size={14} />}
             </button>

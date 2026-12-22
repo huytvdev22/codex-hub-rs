@@ -16,13 +16,17 @@ import {
   ChevronDown,
   ChevronRight,
   Clock,
+  Copy,
   FileText,
   ImagePlus,
   Loader2,
   MessageSquarePlus,
+  PanelLeftClose,
+  PanelLeftOpen,
   Pencil,
   Pin,
   PinOff,
+  RotateCcw,
   Search,
   Send,
   ShieldAlert,
@@ -242,17 +246,59 @@ const ToolCallsCard = memo(function ToolCallsCard({
 
 const MessageRow = memo(function MessageRow({
   m,
+  isLastAssistant,
+  sending,
   onPreview,
+  onRegenerate,
+  onReusePrompt,
 }: {
   m: AssistantMessageItem;
+  isLastAssistant: boolean;
+  sending: boolean;
   onPreview: (url: string, name: string) => void;
+  onRegenerate: (messageId: number) => void;
+  onReusePrompt: (text: string) => void;
 }) {
+  const { t } = useI18n();
+  const [copied, setCopied] = useState(false);
   const isUser = m.role === "user";
   const tools = useMemo(() => (isUser ? [] : parseToolSummary(m.toolSummary)), [isUser, m.toolSummary]);
   const workedLabel =
     typeof m.workedMs === "number" && m.workedMs > 0
       ? `Worked ${(m.workedMs / 1000).toFixed(1)}s`
       : null;
+  const clockText = useMemo(() => {
+    try {
+      return new Date(m.createdAtMs).toLocaleTimeString([], {
+        hour: "2-digit",
+        minute: "2-digit",
+      });
+    } catch {
+      return "";
+    }
+  }, [m.createdAtMs]);
+  const fullDateText = useMemo(() => {
+    try {
+      return new Date(m.createdAtMs).toLocaleString();
+    } catch {
+      return "";
+    }
+  }, [m.createdAtMs]);
+
+  const handleCopy = async () => {
+    try {
+      await navigator.clipboard.writeText(m.content);
+    } catch {
+      const ta = document.createElement("textarea");
+      ta.value = m.content;
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand("copy");
+      document.body.removeChild(ta);
+    }
+    setCopied(true);
+    window.setTimeout(() => setCopied(false), 1500);
+  };
 
   return (
     <div className={`chat-msg-row ${isUser ? "user" : "assistant"}`}>
@@ -277,11 +323,45 @@ const MessageRow = memo(function MessageRow({
           </div>
         )}
 
-        <div className="chat-msg-footer mono">
-          {!isUser && m.model && <span>{m.model}</span>}
-          {!isUser && m.reasoningEffort && <span>· {m.reasoningEffort}</span>}
-          {!isUser && workedLabel && <span>· {workedLabel}</span>}
-          {isUser && m.source && m.source !== "desktop" && <span>{m.source}</span>}
+        <div className="chat-msg-meta-row">
+          <div className="chat-msg-footer mono">
+            {clockText && <span title={fullDateText}>{clockText}</span>}
+            {!isUser && m.model && <span>· {m.model}</span>}
+            {!isUser && m.reasoningEffort && <span>· {m.reasoningEffort}</span>}
+            {!isUser && workedLabel && <span>· {workedLabel}</span>}
+            {isUser && m.source && m.source !== "desktop" && <span>· {m.source}</span>}
+          </div>
+
+          <div className="chat-msg-actions">
+            <button
+              type="button"
+              className="chat-icon-btn"
+              title={copied ? t("assistant.chat.copiedMsg") : t("assistant.chat.copyMsg")}
+              onClick={() => void handleCopy()}
+            >
+              {copied ? <Check size={12} /> : <Copy size={12} />}
+            </button>
+            {isUser && (
+              <button
+                type="button"
+                className="chat-icon-btn"
+                title={t("assistant.chat.editResend")}
+                onClick={() => onReusePrompt(m.content)}
+              >
+                <Pencil size={12} />
+              </button>
+            )}
+            {!isUser && isLastAssistant && !sending && (
+              <button
+                type="button"
+                className="chat-icon-btn"
+                title={t("assistant.chat.regenerate")}
+                onClick={() => onRegenerate(m.id)}
+              >
+                <RotateCcw size={12} />
+              </button>
+            )}
+          </div>
         </div>
       </div>
     </div>
@@ -315,6 +395,24 @@ export function AssistantChatTab({
   const isVi = lang === "vi";
 
   const [threads, setThreads] = useState<AssistantThread[]>([]);
+  const [threadListOpen, setThreadListOpen] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem("codex_hub_chat_threads_open_v1") !== "0";
+    } catch {
+      return true;
+    }
+  });
+  const toggleThreadList = useCallback(() => {
+    setThreadListOpen((prev) => {
+      const next = !prev;
+      try {
+        window.localStorage.setItem("codex_hub_chat_threads_open_v1", next ? "1" : "0");
+      } catch {
+        // Bỏ qua lỗi quota.
+      }
+      return next;
+    });
+  }, []);
   const [sourceFilter, setSourceFilter] = useState<SourceFilter>("all");
   const [searchInput, setSearchInput] = useState("");
   const [debouncedQuery, setDebouncedQuery] = useState("");
@@ -1151,15 +1249,58 @@ export function AssistantChatTab({
     }
   };
 
+  const handleReusePrompt = useCallback((text: string) => {
+    setComposerText(text);
+    setSlashDismissed(true);
+    textareaRef.current?.focus();
+  }, []);
+
+  // Auto-resize textarea mượt theo nội dung (42px–180px).
+  useLayoutEffect(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = `${Math.min(180, Math.max(42, el.scrollHeight))}px`;
+  }, [composerText]);
+
+  const lastAssistantMessageId = useMemo(() => {
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+      if (messages[i].role !== "user") return messages[i].id;
+    }
+    return null;
+  }, [messages]);
+
+  const messagesRef = useRef<AssistantMessageItem[]>(messages);
+  messagesRef.current = messages;
+
   const activeSource = (activeThread?.source || "").toLowerCase();
   const isTelegramThread =
     activeSource === "telegram" || (activeThreadId?.includes("tg:") ?? false);
   const isCronThread =
     activeSource === "cron" || (activeThreadId?.includes("cron:") ?? false);
 
+  const handleRegenerate = useCallback(
+    (assistantMsgId: number) => {
+      if (sending) return;
+      const list = messagesRef.current;
+      const idx = list.findIndex((x) => x.id === assistantMsgId);
+      if (idx <= 0) return;
+      for (let i = idx - 1; i >= 0; i -= 1) {
+        if (list[i].role === "user" && list[i].content.trim()) {
+          void handleSend(list[i].content);
+          return;
+        }
+      }
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [sending],
+  );
+
   return (
     <div
-      className={`chat-layout ${fullBleed ? "full-bleed" : ""} ${isDragging ? "dragging" : ""}`}
+      className={`chat-layout ${fullBleed ? "full-bleed" : ""} ${
+        threadListOpen ? "" : "threads-collapsed"
+      } ${isDragging ? "dragging" : ""}`}
       onDragOver={(e) => {
         e.preventDefault();
         setIsDragging(true);
@@ -1168,7 +1309,7 @@ export function AssistantChatTab({
       onDrop={handleDrop}
     >
       {/* Cột trái: Danh sách luồng hội thoại hợp nhất */}
-      <aside className="chat-sidebar">
+      <aside className="chat-sidebar" aria-hidden={!threadListOpen}>
         <button className="btn primary" style={{ width: "100%" }} onClick={() => void createNewThread()}>
           <MessageSquarePlus size={14} /> {t("assistant.chat.newThread")}
         </button>
@@ -1354,6 +1495,15 @@ export function AssistantChatTab({
         {/* Header tối giản */}
         <header className="chat-header">
           <div className="chat-header-title">
+            <button
+              type="button"
+              className="chat-icon-btn chat-threads-toggle-btn"
+              title={t("assistant.chat.toggleThreads")}
+              aria-label={t("assistant.chat.toggleThreads")}
+              onClick={toggleThreadList}
+            >
+              {threadListOpen ? <PanelLeftClose size={15} /> : <PanelLeftOpen size={15} />}
+            </button>
             {activeThread && (
               <span className={sourceBadgeClass(activeThread.source)}>
                 {sourceLabel(activeThread.source)}
@@ -1448,7 +1598,15 @@ export function AssistantChatTab({
               </div>
             ) : (
               messages.map((m) => (
-                <MessageRow key={m.id} m={m} onPreview={handlePreview} />
+                <MessageRow
+                  key={m.id}
+                  m={m}
+                  isLastAssistant={m.id === lastAssistantMessageId}
+                  sending={sending}
+                  onPreview={handlePreview}
+                  onRegenerate={handleRegenerate}
+                  onReusePrompt={handleReusePrompt}
+                />
               ))
             )}
 
