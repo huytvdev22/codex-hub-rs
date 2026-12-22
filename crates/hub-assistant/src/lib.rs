@@ -41,7 +41,6 @@ pub const ASSISTANT_CONFIG_FILE: &str = "assistant.json";
 pub const ASSISTANT_THREADS_FILE: &str = "assistant-threads.json";
 pub const ASSISTANT_AUDIT_LOG: &str = "logs/assistant-audit.jsonl";
 const MCP_CACHE_TTL: Duration = Duration::from_secs(180);
-const MAX_ASSISTANT_SKILLS_IN_PROMPT: usize = 25;
 const MAX_ASSISTANT_TOOL_STEPS: usize = 12;
 const VN_UTC_OFFSET_SECS: i64 = 7 * 3_600;
 
@@ -436,7 +435,7 @@ impl AssistantService {
             ));
             if has_tools || cfg.security_full_access {
                 instruction_parts.push(
-                    "Vùng cấm cứng (TUYỆT ĐỐI không đọc/sửa/gửi ra ngoài): ~/.ssh, ~/.gnupg, ~/.aws, ~/.kube, ~/.codex, ~/.codex-hub/telegram.json, ~/Library/Keychains, .env*, *.pem, *.key, id_rsa*."
+                    "Vùng cấm cứng (TUYỆT ĐỐI không đọc/sửa/gửi ra ngoài): ~/.ssh, ~/.gnupg, ~/.aws, ~/.kube, ~/.codex (trừ ~/.codex/skills), ~/.codex-hub/telegram.json, ~/Library/Keychains, .env*, *.pem, *.key, id_rsa*."
                         .to_string(),
                 );
             }
@@ -453,41 +452,8 @@ impl AssistantService {
                     instruction_parts.push(mem_section);
                 }
             }
-            if cfg.skills_enabled {
-                let skill_entries = self.skills().enabled_assistant_catalog_entries();
-                if !skill_entries.is_empty() {
-                    let mut lines = vec![
-                        "[KỸ NĂNG KHẢ DỤNG — người dùng có thể gắn qua /skills hoặc gõ $tên-skill]"
-                            .to_string(),
-                    ];
-                    let valid_entries: Vec<_> = skill_entries
-                        .into_iter()
-                        .filter(|s| !s.name.trim().is_empty())
-                        .collect();
-                    let overflow = valid_entries
-                        .len()
-                        .saturating_sub(MAX_ASSISTANT_SKILLS_IN_PROMPT);
-                    for skill in valid_entries
-                        .into_iter()
-                        .take(MAX_ASSISTANT_SKILLS_IN_PROMPT)
-                    {
-                        let name = skill.name.trim();
-                        let desc = skill.description.lines().next().unwrap_or("").trim();
-                        let short_desc: String = desc.chars().take(140).collect();
-                        if short_desc.is_empty() {
-                            lines.push(format!("- `{name}`"));
-                        } else {
-                            lines.push(format!("- `{name}` — {short_desc}"));
-                        }
-                    }
-                    if overflow > 0 {
-                        lines.push(format!(
-                            "- ... và +{overflow} kỹ năng khác (dùng /skills để xem toàn bộ)."
-                        ));
-                    }
-                    instruction_parts.push(lines.join("\n"));
-                }
-            }
+            // Danh mục skills của Assistant được `AssistantPromptCompiler` (hub-turn-engine) biên dịch thống nhất
+            // từ `scan_unified_skills` — không bơm lặp `[KỸ NĂNG KHẢ DỤNG]` tại đây.
             if !instruction_parts.is_empty() {
                 let has_instructions = obj
                     .get("instructions")
@@ -1101,8 +1067,7 @@ mod tests {
         let instructions = prepared["instructions"].as_str().expect("instructions str");
         assert!(instructions.contains("Môi trường cục bộ: OS:"));
         assert!(instructions.contains("Bạn là trợ lý ngắn gọn."));
-        assert!(instructions.contains("[KỸ NĂNG KHẢ DỤNG"));
-        assert!(instructions.contains("`codex-hub-bridge`"));
+        assert!(!instructions.contains("[KỸ NĂNG KHẢ DỤNG"));
 
         let reply = svc
             .run_text_chat("chat42", "chào bạn", None)
@@ -1158,8 +1123,12 @@ mod tests {
         let no_tools = svc.prepare_payload(json!({ "input": "hi" }));
         let no_tools_instr = no_tools["instructions"].as_str().expect("instr");
         assert!(no_tools_instr.contains("chỉ trả lời văn bản trực tiếp"));
-        assert!(no_tools_instr.contains("kỹ năng khác"));
-        assert!(!no_tools_instr.contains("codex-only-skill"));
+        assert!(!no_tools_instr.contains("[KỸ NĂNG KHẢ DỤNG"));
+        assert!(svc
+            .skills()
+            .enabled_assistant_catalog_entries()
+            .iter()
+            .any(|s| s.name == "codex-only-skill"));
 
         let with_tools = svc.prepare_payload(json!({
             "input": "hi",

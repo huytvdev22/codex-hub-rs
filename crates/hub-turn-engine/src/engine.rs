@@ -1253,8 +1253,10 @@ impl WebTurnEngine {
                 (raw_text, Vec::new(), None)
             } else if is_assistant {
                 let hub_home = self.telemetry.hub_home();
+                let assistant_skills_enabled =
+                    crate::prompt_context::is_assistant_skills_enabled(hub_home);
                 let (avail_skills, sel_skills_text, avail_digest, sel_digest) =
-                    if !req.normalized.structured_json_output {
+                    if assistant_skills_enabled && !req.normalized.structured_json_output {
                         crate::prompt_context::load_assistant_skills_context(
                             hub_home,
                             req.normalized.latest_user_instruction.as_deref(),
@@ -1281,6 +1283,7 @@ impl WebTurnEngine {
                 let mut compile_input =
                     AssistantPromptCompileInput::new(&req.normalized, effective_is_new_assistant);
                 compile_input.has_tool_executor = has_tool_executor;
+                compile_input.allow_skills_describe = assistant_skills_enabled;
                 compile_input.max_prompt_chars = assistant_max_chars;
                 compile_input.directives = directives;
                 compile_input.available_skills = avail_skills;

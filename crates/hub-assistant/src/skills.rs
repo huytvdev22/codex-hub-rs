@@ -156,21 +156,24 @@ impl SkillsManager {
         atomic_write_private_file(&self.config_path(), &bytes)
     }
 
-    /// Quét đệ quy `SKILL.md` (tối đa 3 tầng) trong `~/.codex-hub/skills/`, `~/.codex/skills/` và các `extra_dirs`.
+    /// Quét đệ quy `SKILL.md` (tối đa 3 tầng) từ nguồn chân lý thống nhất (`hub-turn-engine::prompt_context`).
+    /// Thứ tự ưu tiên: `~/CodexAssistant/skills/` > `~/.codex-hub/skills/` > `extra_dirs` > `~/.codex/skills/` (bỏ `.system/`).
     pub fn scan_skills(&self) -> Result<SkillsSnapshot, HubError> {
         let cfg = self.load_config()?;
-        let disabled: BTreeSet<String> = cfg.disabled_skills.iter().cloned().collect();
         let bundled_names: BTreeSet<&str> = BUNDLED_SKILLS.iter().map(|(n, _)| *n).collect();
+        let home = dirs::home_dir();
 
-        let mut roots: Vec<(PathBuf, String)> = vec![(self.bundled_dir(), "hub".to_string())];
         let mut active_root_keys = BTreeSet::new();
+        if let Some(ws_dir) =
+            hub_turn_engine::prompt_context::resolve_assistant_workspace_skills_dir(home.as_deref())
+        {
+            active_root_keys.insert(normalize_path_key(&ws_dir));
+        }
         active_root_keys.insert(normalize_path_key(&self.bundled_dir()));
-
-        if let Some(home) = dirs::home_dir() {
-            let codex_skills = home.join(".codex").join("skills");
+        if let Some(ref h) = home {
+            let codex_skills = h.join(".codex").join("skills");
             if codex_skills.is_dir() {
                 active_root_keys.insert(normalize_path_key(&codex_skills));
-                roots.push((codex_skills, "codex".to_string()));
             }
         }
         for raw in &cfg.extra_dirs {
@@ -178,51 +181,29 @@ impl SkillsManager {
             if !trimmed.is_empty() {
                 let expanded = expand_tilde_path(trimmed);
                 active_root_keys.insert(normalize_path_key(&expanded));
-                roots.push((expanded, "custom".to_string()));
             }
         }
 
-        let mut skills = Vec::new();
-        let mut seen_ids = BTreeSet::new();
-        let mut seen_paths = BTreeSet::new();
-        for (root, source) in roots {
-            if !root.is_dir() {
-                continue;
-            }
-            let mut found = Vec::new();
-            collect_skill_files(&root, 0, MAX_SCAN_DEPTH, MAX_SKILLS_PER_DIR, &mut found);
-            for skill_md in found {
-                let path_key = normalize_path_key(&skill_md);
-                if !seen_paths.insert(path_key) {
-                    continue;
-                }
-                let slug = skill_md
-                    .parent()
-                    .and_then(|p| p.file_name())
-                    .map(|n| n.to_string_lossy().to_string())
-                    .unwrap_or_else(|| "skill".to_string());
-                let content = fs::read_to_string(&skill_md).unwrap_or_default();
-                let (parsed_name, parsed_desc) = parse_frontmatter(&content, &slug);
-                let mut id = format!("{source}:{slug}");
-                if !seen_ids.insert(id.clone()) {
-                    id = format!("{source}:{parsed_name}:{slug}");
-                    if !seen_ids.insert(id.clone()) {
-                        continue;
+        let skills: Vec<SkillItem> =
+            hub_turn_engine::prompt_context::scan_unified_skills(&self.hub_home, false)
+                .into_iter()
+                .map(|s| {
+                    let slug = Path::new(&s.path)
+                        .parent()
+                        .and_then(|p| p.file_name())
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_else(|| s.name.clone());
+                    SkillItem {
+                        bundled: s.source == "hub" && bundled_names.contains(slug.as_str()),
+                        id: s.id,
+                        name: s.name,
+                        description: s.description,
+                        path: s.path.display().to_string(),
+                        source: s.source,
+                        enabled: s.enabled,
                     }
-                }
-                skills.push(SkillItem {
-                    enabled: !disabled.contains(&id) && !disabled.contains(&parsed_name),
-                    bundled: source == "hub" && bundled_names.contains(slug.as_str()),
-                    id,
-                    name: parsed_name,
-                    description: parsed_desc,
-                    path: skill_md.display().to_string(),
-                    source: source.clone(),
-                });
-            }
-        }
-
-        skills.sort_by(|a, b| a.name.cmp(&b.name));
+                })
+                .collect();
 
         let mut suggested_dirs = Vec::new();
         for raw_sug in SUGGESTED_SKILL_PATHS {
@@ -294,6 +275,11 @@ impl SkillsManager {
         let mut allowed_keys = BTreeSet::new();
         allowed_keys.insert(normalize_path_key(&self.bundled_dir()));
         if let Some(home) = dirs::home_dir() {
+            if let Some(ws_dir) =
+                hub_turn_engine::prompt_context::resolve_assistant_workspace_skills_dir(Some(&home))
+            {
+                allowed_keys.insert(normalize_path_key(&ws_dir));
+            }
             allowed_keys.insert(normalize_path_key(&home.join(".codex").join("skills")));
         }
         for d in &snap.extra_dirs {
@@ -394,13 +380,13 @@ impl SkillsManager {
             .unwrap_or_default()
     }
 
-    /// Xuất danh sách skill cách ly riêng cho Assistant (chỉ nguồn `hub`, bỏ `codex` và `custom`).
+    /// Xuất danh sách skill đang bật cho Assistant (đồng bộ 100% với `scan_skills()`).
     pub fn enabled_assistant_catalog_entries(&self) -> Vec<SkillCatalogEntry> {
         self.scan_skills()
             .map(|snap| {
                 snap.skills
                     .into_iter()
-                    .filter(|s| s.enabled && s.source == "hub")
+                    .filter(|s| s.enabled)
                     .map(|s| SkillCatalogEntry {
                         name: s.name,
                         description: s.description,
@@ -441,7 +427,7 @@ fn collect_skill_files(
             continue;
         }
         let name = entry.file_name().to_string_lossy().to_string();
-        if IGNORED_DIR_NAMES.contains(&name.as_str()) {
+        if IGNORED_DIR_NAMES.contains(&name.as_str()) || name.eq_ignore_ascii_case(".system") {
             continue;
         }
         subdirs.push(path);
@@ -453,29 +439,6 @@ fn collect_skill_files(
             break;
         }
     }
-}
-
-fn parse_frontmatter(raw: &str, fallback_name: &str) -> (String, String) {
-    let mut name = fallback_name.to_string();
-    let mut description = String::new();
-    let trimmed = raw.trim_start();
-    if let Some(rest) = trimmed.strip_prefix("---") {
-        if let Some((front, _)) = rest.split_once("\n---") {
-            for line in front.lines() {
-                let l = line.trim();
-                if let Some(v) = l.strip_prefix("name:") {
-                    let val = v.trim().trim_matches('"').trim_matches('\'');
-                    if !val.is_empty() {
-                        name = val.to_string();
-                    }
-                } else if let Some(v) = l.strip_prefix("description:") {
-                    let val = v.trim().trim_matches('"').trim_matches('\'');
-                    description = val.to_string();
-                }
-            }
-        }
-    }
-    (name, description)
 }
 
 #[cfg(test)]

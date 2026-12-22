@@ -204,7 +204,7 @@ pub fn render_assistant_available_skills(
         }
         match src.as_str() {
             "workspace" | "project" => workspace.push(name.to_string()),
-            "custom" | "user" | "hub" | "personal" => personal.push(name.to_string()),
+            "custom" | "user" | "hub" | "personal" | "codex" => personal.push(name.to_string()),
             _ => plugin_or_other.push(name.to_string()),
         }
     }
@@ -1056,5 +1056,42 @@ mod tests {
             "Dùng $daily-podcast và /agent-desktop. Rồi gọi lại $DAILY-PODCAST!",
         );
         assert_eq!(got, vec!["daily-podcast", "agent-desktop"]);
+    }
+
+    #[test]
+    fn groups_workspace_under_project_and_codex_under_personal() {
+        let rendered = render_assistant_available_skills(
+            &[
+                AssistantSkillEntry {
+                    name: "agy".into(),
+                    description: "ws".into(),
+                    source: "workspace".into(),
+                },
+                AssistantSkillEntry {
+                    name: "hub-skill".into(),
+                    description: "hub".into(),
+                    source: "hub".into(),
+                },
+                AssistantSkillEntry {
+                    name: "custom-skill".into(),
+                    description: "custom".into(),
+                    source: "custom".into(),
+                },
+                AssistantSkillEntry {
+                    name: "gemini-image".into(),
+                    description: "codex".into(),
+                    source: "codex".into(),
+                },
+                AssistantSkillEntry {
+                    name: "openai-docs".into(),
+                    description: "sys".into(),
+                    source: "system".into(),
+                },
+            ],
+            true,
+        );
+        assert!(rendered.contains("- Dự án: agy"));
+        assert!(rendered.contains("- Cá nhân: hub-skill, custom-skill, gemini-image"));
+        assert!(!rendered.contains("openai-docs"));
     }
 }

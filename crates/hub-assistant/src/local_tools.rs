@@ -15,12 +15,13 @@ const MAX_EXEC_OUTPUT_CHARS: usize = 16_000;
 const EXEC_TIMEOUT_SECS: u64 = 30;
 
 /// Các phân đoạn đường dẫn / tên tệp nhạy cảm bị chặn cứng.
+/// Riêng `~/.codex/` được kiểm tra chi tiết trong `is_path_denied` / `is_command_denied`
+/// để cho phép đọc & chạy script trong `~/.codex/skills/` (ngoại trừ path traversal và file nhạy cảm).
 pub const HARD_DENYLIST_SEGMENTS: &[&str] = &[
     ".ssh",
     ".gnupg",
     ".aws",
     ".kube",
-    ".codex/",
     ".codex-assistant",
     ".codex-m365-copilot",
     ".codex-hub/telegram.json",
@@ -33,6 +34,33 @@ pub const HARD_DENYLIST_SEGMENTS: &[&str] = &[
 ];
 
 const HARD_DENYLIST_FILE_TOKENS: &[&str] = &[".env", ".key", "secret", "credential"];
+const CODEX_SENSITIVE_FILES: &[&str] = &["auth.json", "config.toml"];
+
+fn is_allowed_codex_skill_ref(normalized_lower: &str) -> bool {
+    if normalized_lower.contains("..") {
+        return false;
+    }
+    let has_skills_prefix = normalized_lower.contains("/.codex/skills/")
+        || normalized_lower.ends_with("/.codex/skills")
+        || normalized_lower.starts_with(".codex/skills/")
+        || normalized_lower == ".codex/skills";
+    if !has_skills_prefix {
+        return false;
+    }
+    let file_name = normalized_lower
+        .rsplit('/')
+        .next()
+        .unwrap_or(normalized_lower);
+    !CODEX_SENSITIVE_FILES.contains(&file_name)
+}
+
+fn is_denied_codex_path(normalized_lower: &str) -> bool {
+    let touches_codex = normalized_lower.contains("/.codex/")
+        || normalized_lower.ends_with("/.codex")
+        || normalized_lower.starts_with(".codex/")
+        || normalized_lower == ".codex";
+    touches_codex && !is_allowed_codex_skill_ref(normalized_lower)
+}
 
 /// Ưu tiên `~/CodexAssistant` nếu tồn tại để giữ cùng không gian làm việc với bản Electron cũ,
 /// ngược lại dùng `hub_home`.
@@ -56,7 +84,7 @@ pub fn is_path_denied(path: &Path) -> bool {
     if trimmed.is_empty() {
         return true;
     }
-    if trimmed.ends_with("/.codex") || trimmed == ".codex" {
+    if is_denied_codex_path(trimmed) {
         return true;
     }
     if HARD_DENYLIST_SEGMENTS
@@ -89,17 +117,19 @@ pub fn is_command_denied(cmd: &str) -> bool {
     if HARD_DENYLIST_SEGMENTS.iter().any(|seg| lower.contains(seg)) {
         return true;
     }
-    if lower.contains("~/.codex ")
-        || lower.ends_with("~/.codex")
-        || lower.contains("library/keychains")
-        || lower.contains("telegram.json")
-    {
+    if lower.contains("library/keychains") || lower.contains("telegram.json") {
         return true;
     }
     for tok in lower
         .split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ';' | '|' | '&' | '(' | ')'))
     {
         let t = tok.trim();
+        if t.is_empty() {
+            continue;
+        }
+        if is_denied_codex_path(t) {
+            return true;
+        }
         let name = t.rsplit('/').next().unwrap_or(t);
         if name == ".env"
             || name.starts_with(".env.")
@@ -109,6 +139,7 @@ pub fn is_command_denied(cmd: &str) -> bool {
             || name.ends_with(".pfx")
             || name.contains("id_rsa")
             || name.contains("id_ed25519")
+            || CODEX_SENSITIVE_FILES.contains(&name)
         {
             return true;
         }
@@ -354,7 +385,27 @@ mod tests {
         assert!(is_command_denied("cat ~/.ssh/config"));
         assert!(is_command_denied("cat .env"));
         assert!(is_command_denied("cat ~/.codex-hub/telegram.json"));
+        assert!(is_command_denied("cat ~/.codex/auth.json"));
+        assert!(is_command_denied("ls ~/.codex"));
+        assert!(is_command_denied("cat ~/.codex/skills/../auth.json"));
+        assert!(is_command_denied("cat ~/.codex/skills/gemini-image/.env"));
+        assert!(!is_command_denied(
+            "node ~/.codex/skills/gemini-image/scripts/gemini-image.mjs --help"
+        ));
         assert!(!is_command_denied("echo xin chao"));
+
+        assert!(is_path_denied(Path::new("/Users/demo/.codex")));
+        assert!(is_path_denied(Path::new("/Users/demo/.codex/auth.json")));
+        assert!(is_path_denied(Path::new("/Users/demo/.codex/config.toml")));
+        assert!(is_path_denied(Path::new(
+            "/Users/demo/.codex/skills/../auth.json"
+        )));
+        assert!(is_path_denied(Path::new(
+            "/Users/demo/.codex/skills/gemini-image/.env"
+        )));
+        assert!(!is_path_denied(Path::new(
+            "/Users/demo/.codex/skills/gemini-image/SKILL.md"
+        )));
 
         let tmp = std::env::temp_dir().join(format!("codex-hub-lt-{}", Uuid::new_v4()));
         fs::create_dir_all(&tmp).expect("mkdir");

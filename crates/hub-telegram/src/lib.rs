@@ -1702,6 +1702,24 @@ async fn send_skills_view(
     let kb_back = InlineKeyboardMarkup {
         inline_keyboard: vec![vec![menu_back_button()]],
     };
+    let skills_enabled = inner
+        .assistant
+        .get_config()
+        .map(|c| c.skills_enabled)
+        .unwrap_or(true);
+    if !skills_enabled {
+        send_menu_view(
+            api,
+            token,
+            chat_id,
+            topic_id,
+            edit_message_id,
+            "ℹ️ Tính năng Skills cho Assistant đang tắt trong cài đặt (Assistant → Skills).",
+            &kb_back,
+        )
+        .await;
+        return;
+    }
     let snap = match inner.assistant.skills().scan_skills() {
         Ok(s) => s,
         Err(e) => {
@@ -2800,6 +2818,14 @@ fn collect_turn_skill_instructions(
     thread_key: &str,
     raw_text: &str,
 ) -> Option<String> {
+    if !inner
+        .assistant
+        .get_config()
+        .map(|c| c.skills_enabled)
+        .unwrap_or(true)
+    {
+        return None;
+    }
     let mut selected: Vec<(String, String)> = Vec::new();
     let mut seen = BTreeSet::new();
     let now = unix_now_ms();
