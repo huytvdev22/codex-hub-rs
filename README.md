@@ -1,4 +1,4 @@
-# codex-hub-rs (v1.5.0 — Native WebView làm engine chính, tối ưu RAM & hoàn thiện AI Studio TTS)
+# codex-hub-rs (v1.6.0 — Assistant Parity, Smart Deferred MCP & Kiến trúc Skills 2 nguồn)
 
 Phiên bản **Rust thế hệ mới** của **Codex Hub** — cổng chuyển tiếp OpenAI Responses API cục bộ điều khiển **6 Web AI adapters**, **Image API**, **AI Studio Parallel TTS**, **Desktop Tauri v2 Control Center**, và **Assistant / Telegram in-process** thông qua **Rust CDP** và **Managed Chrome/Edge Multi-Profile**.
 
@@ -33,6 +33,7 @@ Phiên bản **Rust thế hệ mới** của **Codex Hub** — cổng chuyển t
 - [ARCHITECTURE.md](./ARCHITECTURE.md) — Kiến trúc tổng thể, sơ đồ Mermaid, HTTP API contract.
 - [DESIGN.md](./DESIGN.md) — Design Tokens, bố cục Desktop Tauri v2, CLI UX.
 - [docs/plans/ROADMAP.md](./docs/plans/ROADMAP.md) — Lộ trình 6 chặng (6/6 hoàn tất).
+- [docs/releases/v1.6.0.md](./docs/releases/v1.6.0.md) — Release Notes v1.6.0.
 - [docs/releases/v1.5.0.md](./docs/releases/v1.5.0.md) — Release Notes v1.5.0.
 - [docs/releases/v1.4.7.md](./docs/releases/v1.4.7.md) — Release Notes v1.4.7.
 - [docs/releases/v1.4.6.md](./docs/releases/v1.4.6.md) — Release Notes v1.4.6.
