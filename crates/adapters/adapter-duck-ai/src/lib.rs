@@ -297,7 +297,7 @@ impl DuckAiAdapter {
     ) -> Result<(CdpPageSession, u64), HubError> {
         {
             let mut map = self.sessions.lock().await;
-            map.retain(|_, s| !s.connection().is_closed());
+            map.retain(|_, s| !s.is_closed());
             if let Some(cached) = map.get(&surface.cdp_ws_url) {
                 return Ok((cached.clone(), 0));
             }
@@ -476,6 +476,7 @@ impl WebTextTurnProvider for DuckAiAdapter {
         let no_start_timeout = Duration::from_secs(45);
         let mut last_activity = Instant::now();
         let mut first_response_seen = false;
+        let mut consecutive_eval_errors = 0u32;
         let mut last_len = 0usize;
         let mut stable_cycles = 0u32;
         let poll_started = Instant::now();
@@ -498,6 +499,11 @@ impl WebTextTurnProvider for DuckAiAdapter {
                     elapsed_ms: last_activity.elapsed().as_millis() as u64,
                     message: "Duck.ai ngừng cập nhật quá thời gian chờ.".to_string(),
                 });
+            }
+            if session.is_closed() {
+                return Err(HubError::Upstream(
+                    "Cửa sổ/phiên trình duyệt Duck.ai đã bị đóng giữa chừng.".to_string(),
+                ));
             }
             let poll_js = format!(
                 r#"(() => {{
@@ -579,10 +585,24 @@ impl WebTextTurnProvider for DuckAiAdapter {
                     return {{ hasNew: true, generating: false, announcedDone, hasCopy, html: clone.innerHTML || '', len: cleanedLen, limitText }};
                 }})()"#
             );
-            let val = session
-                .eval_value(&poll_js, Duration::from_secs(5))
-                .await
-                .unwrap_or(serde_json::Value::Null);
+            let val = match session.eval_value(&poll_js, Duration::from_secs(5)).await {
+                Ok(v) => {
+                    consecutive_eval_errors = 0;
+                    v
+                }
+                Err(err) => {
+                    if session.is_closed() {
+                        return Err(HubError::Upstream(
+                            "Cửa sổ/phiên trình duyệt Duck.ai đã bị đóng giữa chừng.".to_string(),
+                        ));
+                    }
+                    consecutive_eval_errors += 1;
+                    if consecutive_eval_errors >= 3 {
+                        return Err(err);
+                    }
+                    serde_json::Value::Null
+                }
+            };
             let limit_text = val.get("limitText").and_then(|v| v.as_str()).unwrap_or("");
             if !limit_text.is_empty() {
                 if limit_text.to_ascii_lowercase().contains("shorter message") {

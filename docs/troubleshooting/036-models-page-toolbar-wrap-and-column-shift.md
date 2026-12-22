@@ -1,4 +1,4 @@
-# `029` — Chuẩn hóa bố cục toolbar & cố định cột bảng trên màn `ModelsPage`
+# `036` — Chuẩn hóa bố cục toolbar & cố định cột bảng trên màn `ModelsPage`
 
 ## ⚡ TL;DR
 - **Triệu chứng:** Trên màn `Models` (`hub-desktop`), chuyển giữa `Tất cả provider`, `Google Gemini` và `ChatGPT Web` làm thanh công cụ rớt dòng, dropdown `<select>` nhảy qua 3 vị trí khác nhau và các cột bảng lệch theo độ dài dữ liệu.

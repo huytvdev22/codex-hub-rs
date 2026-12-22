@@ -16,7 +16,7 @@ use hub_browser_host::{
     is_active_blocked_record, CftPlatform, LimitStatus, ProfileAuthStatus, ProfileLimitRecord,
     ProfileMeta, ProfileStore,
 };
-use hub_core::{BrowserSurfaceHost, BrowserWindowMode, HubConfig, HubError, ProviderId};
+use hub_core::{BrowserWindowMode, HubConfig, HubError, ProviderId};
 use hub_turn_engine::TurnTraceRecord;
 use serde::Deserialize;
 use std::fs;
@@ -151,6 +151,7 @@ pub async fn admin_list_profiles(State(state): State<ApiAppState>) -> Response {
             session_refresh_reminder_at_ms: p.session_refresh_reminder_at_ms,
             session_refresh_due,
             window_mode,
+            prefer_headed: p.prefer_headed,
         });
     }
     Json(ProfilesListResponse {
@@ -195,6 +196,7 @@ pub async fn admin_create_profile(
                 session_refresh_reminder_at_ms: meta.session_refresh_reminder_at_ms,
                 session_refresh_due: false,
                 window_mode: None,
+                prefer_headed: meta.prefer_headed,
             })
             .into_response()
         }
@@ -516,6 +518,15 @@ pub async fn admin_update_settings(
     }
     cfg.disable_codex_auto_compact = req.disable_codex_auto_compact;
     cfg.max_concurrent_turns_per_profile = req.max_concurrent_turns_per_profile.clamp(1, 4);
+    if !req.browser_engine.trim().is_empty() {
+        let Some(engine_mode) = hub_core::BrowserEngineMode::from_slug(&req.browser_engine) else {
+            return error_response(&HubError::InvalidRequest(format!(
+                "browserEngine '{}' không hợp lệ (dùng 'auto', 'webview' hoặc 'chrome')",
+                req.browser_engine
+            )));
+        };
+        cfg.browser_engine = engine_mode;
+    }
     cfg.low_resource.enabled = req.low_resource.enabled;
     cfg.low_resource.max_total_tabs = req.low_resource.max_total_tabs.clamp(1, 16);
     cfg.low_resource.max_idle_tabs = req
@@ -525,7 +536,23 @@ pub async fn admin_update_settings(
     cfg.low_resource.min_free_ram_mb = req.low_resource.min_free_ram_mb.max(256);
 
     match cfg.save(&state.hub_home) {
-        Ok(_) => Json(to_settings_dto(&cfg)).into_response(),
+        Ok(_) => {
+            state
+                .engine
+                .set_window_mode(if cfg.show_browser_during_turns {
+                    BrowserWindowMode::Headed
+                } else {
+                    BrowserWindowMode::HeadlessNew
+                });
+            state
+                .engine
+                .set_max_concurrent_turns_per_profile(cfg.max_concurrent_turns_per_profile);
+            if let Some(host) = &state.chrome_host {
+                host.set_browser_engine(cfg.browser_engine).await;
+                host.update_low_resource(cfg.low_resource.clone()).await;
+            }
+            Json(to_settings_dto(&cfg)).into_response()
+        }
         Err(err) => error_response(&err),
     }
 }
@@ -596,6 +623,7 @@ fn to_settings_dto(cfg: &HubConfig) -> HubSettingsDto {
         connector_name: cfg.connector_name.clone(),
         disable_codex_auto_compact: cfg.disable_codex_auto_compact,
         max_concurrent_turns_per_profile: cfg.max_concurrent_turns_per_profile.clamp(1, 4),
+        browser_engine: cfg.browser_engine.as_slug().to_string(),
     }
 }
 

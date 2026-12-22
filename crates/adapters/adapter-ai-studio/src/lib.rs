@@ -12,8 +12,8 @@ use hub_cdp::{
 };
 use hub_core::{
     AcquiredSurfaceDescriptor, DiscoveredModel, HubError, ModelDiscoveryProvider, ProviderId,
-    SpeechSynthesisProvider, SpeechTurnInput, SpeechTurnOutput, TurnTimingBreakdown,
-    WebTextTurnInput, WebTextTurnOutput, WebTextTurnProvider,
+    SpeechSynthesisProvider, SpeechTurnInput, SpeechTurnOutput, TurnExecutionPhase, TurnPhaseSink,
+    TurnTimingBreakdown, WebTextTurnInput, WebTextTurnOutput, WebTextTurnProvider,
 };
 use hub_protocol::html_to_clean_markdown;
 use slot_pool::SpeechSlotPool;
@@ -35,6 +35,243 @@ pub const AI_STUDIO_MODEL_TURN: &str = ".chat-session-content .chat-turn-contain
 pub const AI_STUDIO_THOUGHT_PANEL: &str = "mat-expansion-panel.thought-panel";
 pub const AI_STUDIO_TURN_FOOTER: &str = ".turn-footer";
 pub const AI_STUDIO_STOP_BUTTON: &str = "button[aria-label*=\"Stop\" i]";
+pub const AI_STUDIO_LIVE_STATUS: &str = "[aria-live=\"polite\"][aria-atomic=\"true\"]";
+pub const AI_STUDIO_MODEL_SELECTOR_TRIGGER: &str = concat!(
+    "ms-model-selector button.model-selector-card, ",
+    "button.model-selector-card, ",
+    "ms-model-selector button, ",
+    "ms-model-selector"
+);
+pub const AI_STUDIO_MODEL_CAROUSEL_OPTIONS: &str = concat!(
+    "ms-model-carousel .model-options-container button.content-button, ",
+    "ms-model-carousel button.content-button, ",
+    ".cdk-overlay-pane .model-list-container button.content-button, ",
+    "ms-model-selector-modal [data-model-id], ",
+    "[role=\"listbox\"] [role=\"option\"]"
+);
+
+/// Chuẩn hóa `model_slug` sang `remote_model_id` gốc trên Google AI Studio.
+/// Trả `None` nếu rỗng hoặc `"auto"`.
+pub fn normalize_ai_studio_model_id(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let stripped = trimmed
+        .strip_prefix("ai-studio/")
+        .or_else(|| trimmed.strip_prefix("AI-STUDIO/"))
+        .unwrap_or(trimmed);
+    let stripped = stripped
+        .strip_prefix("models/")
+        .or_else(|| stripped.strip_prefix("MODELS/"))
+        .unwrap_or(stripped)
+        .trim();
+    if stripped.is_empty() || stripped.eq_ignore_ascii_case("auto") {
+        return None;
+    }
+    let lower = stripped.to_ascii_lowercase();
+    if lower
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        Some(lower)
+    } else {
+        let slug: String = lower
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '.' {
+                    c
+                } else {
+                    '-'
+                }
+            })
+            .collect();
+        let slug = slug.trim_matches('-').to_string();
+        (!slug.is_empty() && slug != "auto").then_some(slug)
+    }
+}
+
+/// Mã hóa query component URL tối giản an toàn (`O(n)`).
+pub(crate) fn encode_url_query_value(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// Đọc giá trị query parameter `name` từ URL thô (không phụ thuộc crate `url`).
+pub(crate) fn extract_url_query_param(raw_url: &str, name: &str) -> Option<String> {
+    let (_, query_and_frag) = raw_url.split_once('?')?;
+    let query = query_and_frag.split('#').next().unwrap_or(query_and_frag);
+    for pair in query.split('&') {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        if k == name {
+            return Some(v.to_string());
+        }
+    }
+    None
+}
+
+/// Dựng URL chat Google AI Studio (kèm `?model=<id>` nếu chỉ định model cụ thể).
+pub fn build_ai_studio_chat_url(base_url: &str, model_slug: &str) -> String {
+    let base = base_url.trim_end_matches('/');
+    match normalize_ai_studio_model_id(model_slug) {
+        Some(id) => format!(
+            "{base}/prompts/new_chat?model={}",
+            encode_url_query_value(&id)
+        ),
+        None => format!("{base}/prompts/new_chat"),
+    }
+}
+
+/// Kiểm tra URL hiện tại có đang ở đúng trang chat `/prompts/...` và đúng `model` yêu cầu hay không.
+pub fn is_chat_url_matching_target(
+    cur_url: &str,
+    base_url: &str,
+    requested_model: Option<&str>,
+) -> bool {
+    let base = base_url.trim_end_matches('/');
+    if !cur_url.starts_with(base) || !cur_url.contains("/prompts/") {
+        return false;
+    }
+    if let Some(want) = requested_model {
+        let cur_model = extract_url_query_param(cur_url, "model").unwrap_or_default();
+        if cur_url.contains("/prompts/new_chat") && !cur_model.eq_ignore_ascii_case(want) {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_non_chat_ai_studio_model(remote_id: &str, display_name: &str) -> bool {
+    let haystack = format!(
+        "{} {}",
+        remote_id.to_ascii_lowercase(),
+        display_name.to_ascii_lowercase()
+    );
+    const EXCLUDED_KEYWORDS: &[&str] = &[
+        "imagen",
+        "veo",
+        "lyria",
+        "embedding",
+        "aqa",
+        "robotics",
+        "music",
+        "video",
+        "image-generation",
+        "image generation",
+        "image editing",
+        "nano-banana",
+        "nano banana",
+        "computer-use",
+        "tts",
+        "native-audio",
+        "speech",
+        "live",
+        "bidi",
+    ];
+    if EXCLUDED_KEYWORDS.iter().any(|kw| haystack.contains(kw)) {
+        return true;
+    }
+    remote_id.to_ascii_lowercase().ends_with("-image")
+        || remote_id.to_ascii_lowercase().contains("-image-")
+}
+
+/// Chuẩn hóa danh sách model thô quét từ Google AI Studio DOM: luôn đặt `ai-studio/auto` đầu tiên,
+/// lọc model non-chat (ảnh/video/TTS/embedding) và loại bỏ trùng lặp.
+pub fn build_discovered_ai_studio_models(
+    raw_items: &[(Option<String>, String, Option<String>)],
+) -> Vec<DiscoveredModel> {
+    let mut out = vec![DiscoveredModel {
+        provider: ProviderId::AiStudio,
+        slug: "auto".to_string(),
+        remote_model_id: None,
+        display_name: "AI Studio - Auto".to_string(),
+        supports_reasoning: true,
+        priority: 0,
+    }];
+    let mut seen = std::collections::HashSet::new();
+    seen.insert("auto".to_string());
+
+    for (raw_id, raw_name, _desc) in raw_items {
+        let display_name = raw_name.split_whitespace().collect::<Vec<_>>().join(" ");
+        if display_name.is_empty() {
+            continue;
+        }
+        let remote_id = raw_id
+            .as_deref()
+            .and_then(normalize_ai_studio_model_id)
+            .or_else(|| normalize_ai_studio_model_id(&display_name));
+        let Some(remote_id) = remote_id else {
+            continue;
+        };
+        if is_non_chat_ai_studio_model(&remote_id, &display_name) {
+            continue;
+        }
+        let slug = remote_id.replace('.', "-");
+        if !seen.insert(slug.clone()) {
+            continue;
+        }
+        let priority = out.len() as u32;
+        out.push(DiscoveredModel {
+            provider: ProviderId::AiStudio,
+            slug,
+            remote_model_id: Some(remote_id),
+            display_name: format!("AI Studio - {display_name}"),
+            supports_reasoning: true,
+            priority,
+        });
+    }
+    out
+}
+
+fn default_ai_studio_models() -> Vec<DiscoveredModel> {
+    vec![
+        DiscoveredModel {
+            provider: ProviderId::AiStudio,
+            slug: "auto".to_string(),
+            remote_model_id: None,
+            display_name: "AI Studio - Auto".to_string(),
+            supports_reasoning: true,
+            priority: 0,
+        },
+        DiscoveredModel {
+            provider: ProviderId::AiStudio,
+            slug: "gemini-2-5-pro".to_string(),
+            remote_model_id: Some("gemini-2.5-pro".to_string()),
+            display_name: "AI Studio - Gemini 2.5 Pro".to_string(),
+            supports_reasoning: true,
+            priority: 1,
+        },
+        DiscoveredModel {
+            provider: ProviderId::AiStudio,
+            slug: "gemini-2-5-pro-preview-tts".to_string(),
+            remote_model_id: Some(speech::AI_STUDIO_DEFAULT_TTS_MODEL.to_string()),
+            display_name: "AI Studio - Gemini 2.5 Pro TTS".to_string(),
+            supports_reasoning: false,
+            priority: 2,
+        },
+    ]
+}
+
+/// Chuẩn hóa nội dung trích xuất từ Google AI Studio:
+/// ưu tiên mã nguồn trong `<ms-code-block>` đơn (giữ nguyên wrapper 4-backtick khi chứa `<webResponse>`),
+/// ngược lại chuyển HTML đã lọc nhiễu sang Markdown sạch.
+pub fn format_ai_studio_extracted_response(raw_html: &str, single_code_text: &str) -> String {
+    let trimmed_code = single_code_text.trim();
+    if !trimmed_code.is_empty() {
+        if trimmed_code.starts_with("```") {
+            return trimmed_code.to_string();
+        }
+        if trimmed_code.to_ascii_lowercase().contains("<webresponse") {
+            return format!("````markdown\n{trimmed_code}\n````");
+        }
+        return trimmed_code.to_string();
+    }
+    html_to_clean_markdown(raw_html)
+}
 
 /// Quyết định bơm thẳng giá trị vào `<textarea>` để tránh treo `cdkTextareaAutosize`.
 pub fn should_use_fast_dom_insert(prompt: &str) -> bool {
@@ -195,7 +432,7 @@ impl AiStudioAdapter {
     ) -> Result<(CdpPageSession, u64), HubError> {
         {
             let mut map = self.sessions.lock().await;
-            map.retain(|_, s| !s.connection().is_closed());
+            map.retain(|_, s| !s.is_closed());
             if let Some(cached) = map.get(&surface.cdp_ws_url) {
                 return Ok((cached.clone(), 0));
             }
@@ -227,9 +464,25 @@ impl WebTextTurnProvider for AiStudioAdapter {
         surface: &AcquiredSurfaceDescriptor,
         input: WebTextTurnInput,
     ) -> Result<WebTextTurnOutput, HubError> {
+        self.run_text_turn_with_sink(surface, input, None).await
+    }
+
+    async fn run_text_turn_with_sink(
+        &self,
+        surface: &AcquiredSurfaceDescriptor,
+        input: WebTextTurnInput,
+        phase_sink: Option<Arc<dyn TurnPhaseSink>>,
+    ) -> Result<WebTextTurnOutput, HubError> {
+        let notify_phase = |phase: TurnExecutionPhase| {
+            if let Some(sink) = &phase_sink {
+                sink.on_phase(phase);
+            }
+        };
         let turn_start = Instant::now();
         let (session, cdp_connect_ms) = self.get_or_connect_session(surface).await?;
-        let target_url = format!("{}/prompts/new_chat", self.base_url());
+        notify_phase(TurnExecutionPhase::Navigating);
+        let requested_model = normalize_ai_studio_model_id(&input.model_slug);
+        let target_url = build_ai_studio_chat_url(self.base_url(), &input.model_slug);
         let cur_url: String = session
             .eval_json("location.href", Duration::from_secs(3))
             .await
@@ -241,10 +494,29 @@ impl WebTextTurnProvider for AiStudioAdapter {
                 message: "Phiên Google AI Studio chưa đăng nhập.".to_string(),
             });
         }
-        if !cur_url.starts_with(self.base_url()) {
+        let mut model_select_ms = 0u64;
+        if !is_chat_url_matching_target(&cur_url, self.base_url(), requested_model.as_deref()) {
+            let nav_t0 = Instant::now();
+            if requested_model.is_some() {
+                notify_phase(TurnExecutionPhase::SelectingModel);
+            }
             session
                 .navigate(&target_url, Duration::from_secs(25))
                 .await?;
+            let post_url: String = session
+                .eval_json("location.href", Duration::from_secs(3))
+                .await
+                .unwrap_or_default();
+            if post_url.contains("accounts.google.com") {
+                return Err(HubError::AuthRequired {
+                    provider: ProviderId::AiStudio,
+                    profile_id: surface.profile_id.clone(),
+                    message: "Phiên Google AI Studio chưa đăng nhập.".to_string(),
+                });
+            }
+            if requested_model.is_some() {
+                model_select_ms = nav_t0.elapsed().as_millis() as u64;
+            }
         }
         wait_for_selector(
             &session,
@@ -253,6 +525,7 @@ impl WebTextTurnProvider for AiStudioAdapter {
             "khung nhập AI Studio",
         )
         .await?;
+        notify_phase(TurnExecutionPhase::Submitting);
 
         let turn_sel_json =
             serde_json::to_string(AI_STUDIO_MODEL_TURN).unwrap_or_else(|_| "\"\"".to_string());
@@ -260,12 +533,18 @@ impl WebTextTurnProvider for AiStudioAdapter {
             serde_json::to_string(AI_STUDIO_THOUGHT_PANEL).unwrap_or_else(|_| "\"\"".to_string());
         let footer_sel_json =
             serde_json::to_string(AI_STUDIO_TURN_FOOTER).unwrap_or_else(|_| "\"\"".to_string());
+        let run_sel_json =
+            serde_json::to_string(AI_STUDIO_RUN_BUTTON).unwrap_or_else(|_| "\"\"".to_string());
         let stop_sel_json =
             serde_json::to_string(AI_STUDIO_STOP_BUTTON).unwrap_or_else(|_| "\"\"".to_string());
+        let live_sel_json =
+            serde_json::to_string(AI_STUDIO_LIVE_STATUS).unwrap_or_else(|_| "\"\"".to_string());
 
         let baseline_count: usize = session
             .eval_json(
-                &format!("(() => document.querySelectorAll({turn_sel_json}).length)()"),
+                &format!(
+                    "(() => Array.from(document.querySelectorAll({turn_sel_json})).filter(el => !el.querySelector({thought_sel_json})).length)()"
+                ),
                 Duration::from_secs(3),
             )
             .await
@@ -327,14 +606,17 @@ impl WebTextTurnProvider for AiStudioAdapter {
                 .await;
         }
         let time_to_submit_ms = turn_start.elapsed().as_millis() as u64;
+        notify_phase(TurnExecutionPhase::Generating);
 
         let hard_timeout = Duration::from_millis(self.config.hard_timeout_ms);
         let idle_timeout = Duration::from_millis(self.config.idle_timeout_ms);
         let mut last_activity = Instant::now();
         let mut last_len = 0usize;
+        let mut last_thought_len = 0usize;
         let mut stable_cycles = 0u32;
+        let mut consecutive_eval_errors = 0u32;
 
-        let raw_html = loop {
+        let (raw_html, single_code_text) = loop {
             if turn_start.elapsed() >= hard_timeout {
                 return Err(HubError::BrowserHardTimeout {
                     elapsed_ms: turn_start.elapsed().as_millis() as u64,
@@ -347,24 +629,166 @@ impl WebTextTurnProvider for AiStudioAdapter {
                     message: "AI Studio ngừng cập nhật quá thời gian chờ.".to_string(),
                 });
             }
+            if session.is_closed() {
+                return Err(HubError::Upstream(
+                    "Cửa sổ/phiên trình duyệt AI Studio đã bị đóng giữa chừng.".to_string(),
+                ));
+            }
             let poll_js = format!(
                 r#"(() => {{
-                    const turns = Array.from(document.querySelectorAll({turn_sel_json}))
-                        .filter(el => !el.querySelector({thought_sel_json}));
-                    const generating = Boolean(document.querySelector({stop_sel_json}));
+                    const btnCandidates = [
+                        ...Array.from(document.querySelectorAll({run_sel_json})),
+                        ...Array.from(document.querySelectorAll({stop_sel_json})),
+                        ...Array.from(document.querySelectorAll('button[aria-label*="Cancel" i]'))
+                    ];
+                    const isStopVisible = btnCandidates.some((el) => {{
+                        const r = el.getBoundingClientRect();
+                        if (r.width <= 0 && r.height <= 0) return false;
+                        const label = (
+                            el.getAttribute('aria-label') ||
+                            el.getAttribute('mattooltip') ||
+                            el.textContent ||
+                            ''
+                        ).trim().toLowerCase();
+                        return label.includes('stop') || label.includes('cancel');
+                    }});
+                    const liveText = Array.from(document.querySelectorAll({live_sel_json}))
+                        .map(el => (el.textContent || el.getAttribute('aria-label') || '').trim())
+                        .join(' ');
+                    const isLiveRunning = /running/i.test(liveText);
+
+                    let detectedWebError = '';
+                    const errRe = /Failed to generate content|permission denied|quota exceeded|daily limit|rate limit|service unavailable|unauthenticated|session has expired/i;
+                    for (const alertEl of document.querySelectorAll('[role="alert"], mat-snack-bar-container, simple-snack-bar')) {{
+                        const t = (alertEl.textContent || '').replace(/\s+/g, ' ').trim();
+                        if (t && errRe.test(t)) {{
+                            detectedWebError = t.slice(0, 300);
+                            break;
+                        }}
+                    }}
+
+                    const allTurns = Array.from(document.querySelectorAll({turn_sel_json}));
+                    const thoughtTurns = allTurns.filter(el => Boolean(el.querySelector({thought_sel_json})));
+                    const thoughtLen = thoughtTurns.reduce((sum, el) => sum + ((el.textContent || '').trim().length), 0);
+                    const turns = allTurns.filter(el => !el.querySelector({thought_sel_json}));
                     if (turns.length <= {baseline_count}) {{
-                        return {{ count: turns.length, generating, hasFooter: false, html: '', len: 0 }};
+                        return {{
+                            count: turns.length,
+                            generating: isStopVisible || isLiveRunning,
+                            hasFooter: false,
+                            thoughtLen,
+                            len: 0,
+                            html: '',
+                            singleCodeText: '',
+                            detectedWebError
+                        }};
                     }}
                     const last = turns[turns.length - 1];
                     const hasFooter = Boolean(last.querySelector({footer_sel_json}));
-                    const txt = last.innerText || last.textContent || '';
-                    return {{ count: turns.length, generating, hasFooter, html: last.innerHTML || '', len: txt.length }};
+                    const hasLoading = Boolean(last.querySelector('ms-chat-loading-indicator, [class*="loading-indicator" i]'));
+                    const clone = last.cloneNode(true);
+                    const noiseSel = [
+                        '.author-label',
+                        'h3.author-label',
+                        'ms-chat-loading-indicator',
+                        '[class*="loading-indicator" i]',
+                        'ms-thought-chunk',
+                        'mat-expansion-panel.thought-panel',
+                        '.actions',
+                        '.actions-container',
+                        '[class*="actions-container" i]',
+                        '.turn-footer',
+                        'ms-turn-footer',
+                        '[class*="turn-footer" i]',
+                        '.turn-information',
+                        '.turn-actions',
+                        'ms-chat-turn-options',
+                        'ms-code-block mat-expansion-panel-header',
+                        '.code-block-header',
+                        '[class*="code-block-decoration" i]',
+                        'button',
+                        'mat-icon',
+                        '.material-symbols-outlined',
+                        '.material-symbols-rounded',
+                        '.google-symbols',
+                        '[aria-hidden="true"]',
+                        '[role="status"]'
+                    ].join(', ');
+                    for (const noise of clone.querySelectorAll(noiseSel)) noise.remove();
+
+                    let singleCodeText = '';
+                    const origBlocks = Array.from(last.querySelectorAll('ms-code-block'));
+                    if (origBlocks.length === 1) {{
+                        const preCode = clone.querySelector('ms-code-block pre code, ms-code-block code, pre code')
+                            || clone.querySelector('ms-code-block pre, pre');
+                        const checkClone = clone.cloneNode(true);
+                        for (const b of checkClone.querySelectorAll('ms-code-block, pre')) b.remove();
+                        const outside = (checkClone.innerText || checkClone.textContent || '')
+                            .replace(/\b\d{{1,2}}:\d{{2}}\s*(?:AM|PM)\s*[·•.-]?\s*[\d.]+s?\b/gi, '')
+                            .trim();
+                        if (!outside && preCode) {{
+                            singleCodeText = (preCode.textContent || '').trim();
+                        }}
+                    }}
+
+                    const cleanText = (clone.innerText || clone.textContent || '')
+                        .replace(/\b\d{{1,2}}:\d{{2}}\s*(?:AM|PM)\s*[·•.-]?\s*[\d.]+s?\b/gi, '')
+                        .trim();
+                    const isThinkingOnly = /^(?:thinking(?:\.{{1,3}}|…)?|model\s*thinking(?:\.{{1,3}}|…)?)$/i.test(cleanText);
+                    const generating = isStopVisible || isLiveRunning || hasLoading || isThinkingOnly;
+                    const len = isThinkingOnly ? 0 : Math.max(cleanText.length, singleCodeText.length);
+                    return {{
+                        count: turns.length,
+                        generating,
+                        hasFooter,
+                        thoughtLen,
+                        len,
+                        html: clone.innerHTML || '',
+                        singleCodeText,
+                        detectedWebError
+                    }};
                 }})()"#
             );
-            let val = session
-                .eval_value(&poll_js, Duration::from_secs(5))
-                .await
-                .unwrap_or(serde_json::Value::Null);
+            let val = match session.eval_value(&poll_js, Duration::from_secs(5)).await {
+                Ok(v) => {
+                    consecutive_eval_errors = 0;
+                    v
+                }
+                Err(err) => {
+                    if session.is_closed() {
+                        return Err(HubError::Upstream(
+                            "Cửa sổ/phiên trình duyệt AI Studio đã bị đóng giữa chừng.".to_string(),
+                        ));
+                    }
+                    consecutive_eval_errors += 1;
+                    if consecutive_eval_errors >= 3 {
+                        return Err(err);
+                    }
+                    serde_json::Value::Null
+                }
+            };
+            let web_err = val
+                .get("detectedWebError")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            if !web_err.is_empty() {
+                let lower = web_err.to_ascii_lowercase();
+                if lower.contains("quota")
+                    || lower.contains("daily limit")
+                    || lower.contains("rate limit")
+                {
+                    return Err(HubError::QuotaExhausted {
+                        provider: ProviderId::AiStudio,
+                        profile_id: surface.profile_id.clone(),
+                        reset_at: None,
+                        message: web_err.to_string(),
+                    });
+                }
+                return Err(HubError::Upstream(format!(
+                    "[AI Studio Web Error] {web_err}"
+                )));
+            }
             let count = val.get("count").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
             let generating = val
                 .get("generating")
@@ -374,34 +798,50 @@ impl WebTextTurnProvider for AiStudioAdapter {
                 .get("hasFooter")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
+            let thought_len = val.get("thoughtLen").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
             let len = val.get("len").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-            if generating || len != last_len {
+            let cur_code = val
+                .get("singleCodeText")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let cur_html = val.get("html").and_then(|v| v.as_str()).unwrap_or("");
+            let probe = if !cur_code.is_empty() {
+                cur_code
+            } else {
+                cur_html
+            };
+            let has_unclosed_envelope =
+                probe.contains("<webResponse>") && !probe.contains("</webResponse>");
+            if generating || len != last_len || thought_len != last_thought_len {
                 last_activity = Instant::now();
                 last_len = len;
+                last_thought_len = thought_len;
                 stable_cycles = 0;
-            } else if count > baseline_count && len > 0 && (has_footer || stable_cycles >= 2) {
+            } else if count > baseline_count && len > 0 && !has_unclosed_envelope {
                 stable_cycles += 1;
-                if stable_cycles >= 3 {
-                    break val
-                        .get("html")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string();
+                if (has_footer && stable_cycles >= 3) || stable_cycles >= 6 {
+                    break (cur_html.to_string(), cur_code.to_string());
                 }
-            } else if count > baseline_count && len > 0 {
-                stable_cycles += 1;
             }
             tokio::time::sleep(Duration::from_millis(250)).await;
         };
 
+        notify_phase(TurnExecutionPhase::Extracting);
+        let raw_response = format_ai_studio_extracted_response(&raw_html, &single_code_text);
+        let extraction_source = if single_code_text.trim().is_empty() {
+            "dom-markdown".to_string()
+        } else {
+            "code-block".to_string()
+        };
+
         Ok(WebTextTurnOutput {
-            raw_response: html_to_clean_markdown(&raw_html),
+            raw_response,
             conversation_id: None,
-            extraction_source: "dom-markdown".to_string(),
+            extraction_source,
             elapsed_ms: turn_start.elapsed().as_millis() as u64,
             timing: TurnTimingBreakdown {
                 cdp_connect_ms,
-                model_select_ms: 0,
+                model_select_ms,
                 time_to_submit_ms,
             },
         })
@@ -412,34 +852,180 @@ impl WebTextTurnProvider for AiStudioAdapter {
 impl ModelDiscoveryProvider for AiStudioAdapter {
     async fn discover_models(
         &self,
-        _surface: &AcquiredSurfaceDescriptor,
+        surface: &AcquiredSurfaceDescriptor,
     ) -> Result<Vec<DiscoveredModel>, HubError> {
-        Ok(vec![
-            DiscoveredModel {
+        let (session, _) = self.get_or_connect_session(surface).await?;
+        let target_url = format!("{}/prompts/new_chat", self.base_url());
+        let cur_url: String = session
+            .eval_json("location.href", Duration::from_secs(3))
+            .await
+            .unwrap_or_default();
+        if cur_url.contains("accounts.google.com") {
+            return Err(HubError::AuthRequired {
                 provider: ProviderId::AiStudio,
-                slug: "auto".to_string(),
-                remote_model_id: None,
-                display_name: "AI Studio - Auto".to_string(),
-                supports_reasoning: true,
-                priority: 0,
-            },
-            DiscoveredModel {
-                provider: ProviderId::AiStudio,
-                slug: "gemini-2-5-pro".to_string(),
-                remote_model_id: Some("gemini-2.5-pro".to_string()),
-                display_name: "AI Studio - Gemini 2.5 Pro".to_string(),
-                supports_reasoning: true,
-                priority: 1,
-            },
-            DiscoveredModel {
-                provider: ProviderId::AiStudio,
-                slug: "gemini-2-5-pro-preview-tts".to_string(),
-                remote_model_id: Some(speech::AI_STUDIO_DEFAULT_TTS_MODEL.to_string()),
-                display_name: "AI Studio - Gemini 2.5 Pro TTS".to_string(),
-                supports_reasoning: false,
-                priority: 2,
-            },
-        ])
+                profile_id: surface.profile_id.clone(),
+                message: "Phiên Google AI Studio chưa đăng nhập.".to_string(),
+            });
+        }
+        if !cur_url.starts_with(self.base_url()) || !cur_url.contains("/prompts/") {
+            session
+                .navigate(&target_url, Duration::from_secs(25))
+                .await?;
+            let post_url: String = session
+                .eval_json("location.href", Duration::from_secs(3))
+                .await
+                .unwrap_or_default();
+            if post_url.contains("accounts.google.com") {
+                return Err(HubError::AuthRequired {
+                    provider: ProviderId::AiStudio,
+                    profile_id: surface.profile_id.clone(),
+                    message: "Phiên Google AI Studio chưa đăng nhập.".to_string(),
+                });
+            }
+        }
+        let _ = wait_for_selector(
+            &session,
+            &format!("{AI_STUDIO_COMPOSER}, {AI_STUDIO_MODEL_SELECTOR_TRIGGER}"),
+            Duration::from_secs(12),
+            "selector model AI Studio",
+        )
+        .await;
+
+        let trig_json = serde_json::to_string(AI_STUDIO_MODEL_SELECTOR_TRIGGER)
+            .unwrap_or_else(|_| "\"\"".to_string());
+        let opt_json = serde_json::to_string(AI_STUDIO_MODEL_CAROUSEL_OPTIONS)
+            .unwrap_or_else(|_| "\"\"".to_string());
+
+        let opened: bool = session
+            .eval_value(
+                &format!(
+                    r#"(() => {{
+                        const trig = document.querySelector({trig_json});
+                        if (!trig) return false;
+                        trig.click();
+                        return true;
+                    }})()"#
+                ),
+                Duration::from_secs(3),
+            )
+            .await
+            .ok()
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+
+        if opened {
+            let _ = wait_for_selector(
+                &session,
+                AI_STUDIO_MODEL_CAROUSEL_OPTIONS,
+                Duration::from_secs(3),
+                "danh sách model AI Studio",
+            )
+            .await;
+            let _ = session
+                .eval_value(
+                    r#"(() => {
+                        const chips = Array.from(document.querySelectorAll('.model-categories-container button.ms-button-filter-chip'));
+                        const gem = chips.find(el => /^gemini$/i.test((el.innerText || el.textContent || '').trim()));
+                        if (gem) { gem.click(); return true; }
+                        return false;
+                    })()"#,
+                    Duration::from_secs(2),
+                )
+                .await;
+            tokio::time::sleep(Duration::from_millis(450)).await;
+        }
+
+        let scan_js = format!(
+            r#"(() => {{
+                const items = [];
+                const candidates = Array.from(document.querySelectorAll({opt_json}));
+                for (const el of candidates) {{
+                    const rect = el.getBoundingClientRect();
+                    if (rect.width === 0 || rect.height === 0) continue;
+                    const titleEl = el.querySelector('.model-title-text, h3, h4, strong');
+                    const subtitleEl = el.querySelector('.model-subtitle');
+                    const dataModelId = el.getAttribute('data-model-id')
+                        || el.getAttribute('data-value')
+                        || (subtitleEl ? (subtitleEl.innerText || subtitleEl.textContent || '').trim() : '');
+                    const lines = (el.innerText || el.textContent || '')
+                        .split(/\r?\n/)
+                        .map(s => s.trim())
+                        .filter(Boolean);
+                    const idFromLine = lines.find(l => /^(?:models\/)?(?:gemini|gemma|learnlm)-[a-z0-9._-]+$/i.test(l)) || '';
+                    const remoteModelId = (dataModelId || idFromLine).trim() || null;
+                    const displayName = (titleEl ? (titleEl.innerText || titleEl.textContent || '').trim() : '')
+                        || lines.find(l => l !== idFromLine && !/^(spark|info|new|preview|free|paid|\d+[km]\s*tokens?)$/i.test(l))
+                        || '';
+                    if (!displayName) continue;
+                    items.push([remoteModelId, displayName, null]);
+                }}
+                if (items.length === 0) {{
+                    let urlModel = '';
+                    try {{ urlModel = new URL(location.href).searchParams.get('model') || ''; }} catch {{}}
+                    const trigEl = document.querySelector({trig_json});
+                    const lines = ((trigEl && (trigEl.innerText || trigEl.textContent)) || '')
+                        .split(/\r?\n/)
+                        .map(s => s.trim())
+                        .filter(Boolean);
+                    if (urlModel || lines.length > 0) {{
+                        const idLine = lines.find(l => /^(?:models\/)?(?:gemini|gemma|learnlm)-[a-z0-9._-]+$/i.test(l)) || '';
+                        const rid = (urlModel || idLine).trim() || null;
+                        items.push([rid, lines[0] || urlModel, null]);
+                    }}
+                }}
+                return items;
+            }})()"#
+        );
+        let raw_val = session
+            .eval_value(&scan_js, Duration::from_secs(5))
+            .await
+            .unwrap_or(serde_json::Value::Null);
+
+        if opened {
+            let _ = session
+                .dispatch_key_event(
+                    "keyDown",
+                    "Escape",
+                    "Escape",
+                    Some(27),
+                    None,
+                    Duration::from_secs(1),
+                )
+                .await;
+            let _ = session
+                .dispatch_key_event(
+                    "keyUp",
+                    "Escape",
+                    "Escape",
+                    Some(27),
+                    None,
+                    Duration::from_secs(1),
+                )
+                .await;
+        }
+
+        let mut raw_items: Vec<(Option<String>, String, Option<String>)> = Vec::new();
+        if let Some(arr) = raw_val.as_array() {
+            for entry in arr {
+                if let Some(tuple) = entry.as_array() {
+                    let id = tuple.first().and_then(|v| v.as_str()).map(str::to_string);
+                    let name = tuple
+                        .get(1)
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let desc = tuple.get(2).and_then(|v| v.as_str()).map(str::to_string);
+                    if !name.is_empty() {
+                        raw_items.push((id, name, desc));
+                    }
+                }
+            }
+        }
+        let discovered = build_discovered_ai_studio_models(&raw_items);
+        if discovered.len() <= 1 {
+            return Ok(default_ai_studio_models());
+        }
+        Ok(discovered)
     }
 }
 
@@ -471,5 +1057,91 @@ mod tests {
         assert_eq!(parse_token_count_text("1,234 tokens"), Some(1_234));
         assert_eq!(parse_token_count_text("2M / 2M"), Some(2_000_000));
         assert_eq!(parse_token_count_text("n/a"), None);
+    }
+
+    #[test]
+    fn formats_single_code_block_with_four_backtick_envelope() {
+        let wrapped = format_ai_studio_extracted_response(
+            "<p>ignored</p>",
+            "<webResponse>\nXin chào\n</webResponse>",
+        );
+        assert_eq!(
+            wrapped,
+            "````markdown\n<webResponse>\nXin chào\n</webResponse>\n````"
+        );
+
+        let already_fenced = format_ai_studio_extracted_response(
+            "<p>ignored</p>",
+            "````markdown\n<webResponse>OK</webResponse>\n````",
+        );
+        assert_eq!(
+            already_fenced,
+            "````markdown\n<webResponse>OK</webResponse>\n````"
+        );
+
+        let fallback = format_ai_studio_extracted_response("<p>Hello world</p>", "");
+        assert!(fallback.contains("Hello world"));
+    }
+
+    #[test]
+    fn builds_chat_url_and_matches_target_model() {
+        assert_eq!(
+            build_ai_studio_chat_url("https://aistudio.google.com/", "auto"),
+            "https://aistudio.google.com/prompts/new_chat"
+        );
+        assert_eq!(
+            build_ai_studio_chat_url("https://aistudio.google.com", "ai-studio/gemini-4-hydrogen"),
+            "https://aistudio.google.com/prompts/new_chat?model=gemini-4-hydrogen"
+        );
+        assert!(!is_chat_url_matching_target(
+            "https://aistudio.google.com/generate-speech?model=gemini-2.5-pro-preview-tts",
+            "https://aistudio.google.com",
+            None
+        ));
+        assert!(!is_chat_url_matching_target(
+            "https://aistudio.google.com/prompts/new_chat?model=gemini-2.5-pro",
+            "https://aistudio.google.com",
+            Some("gemini-4-hydrogen")
+        ));
+        assert!(is_chat_url_matching_target(
+            "https://aistudio.google.com/prompts/new_chat?model=gemini-4-hydrogen",
+            "https://aistudio.google.com",
+            Some("gemini-4-hydrogen")
+        ));
+    }
+
+    #[test]
+    fn builds_discovered_models_filtering_non_chat_and_deduplicating() {
+        let raw = vec![
+            (
+                Some("gemini-4-hydrogen".to_string()),
+                "Gemini 4 Hydrogen".to_string(),
+                None,
+            ),
+            (
+                Some("gemini-2.5-pro-preview-tts".to_string()),
+                "Gemini 2.5 Pro TTS".to_string(),
+                None,
+            ),
+            (
+                Some("imagen-4.0-generate".to_string()),
+                "Imagen 4".to_string(),
+                None,
+            ),
+            (
+                Some("gemini-4-hydrogen".to_string()),
+                "Gemini 4 Hydrogen".to_string(),
+                None,
+            ),
+            (
+                Some("gemini-2.5-pro".to_string()),
+                "Gemini 2.5 Pro".to_string(),
+                None,
+            ),
+        ];
+        let models = build_discovered_ai_studio_models(&raw);
+        let slugs: Vec<&str> = models.iter().map(|m| m.slug.as_str()).collect();
+        assert_eq!(slugs, vec!["auto", "gemini-4-hydrogen", "gemini-2-5-pro"]);
+        assert_eq!(models[2].remote_model_id.as_deref(), Some("gemini-2.5-pro"));
     }
 }

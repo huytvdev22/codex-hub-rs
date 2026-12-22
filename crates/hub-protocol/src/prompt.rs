@@ -1369,19 +1369,25 @@ fn render_compact_tool_catalog(
             lines.push(format!("- `{name}` [{kind}]{args_hint} — {short_desc}"));
         }
     }
-    let has_node_repl = tools.iter().any(|t| {
-        let name = t.identity().qualified_name.as_str();
-        name == "mcp__node_repl"
-            || name.starts_with("mcp__node_repl__")
-            || name.starts_with("mcp__node_repl.")
-    });
+    let matches_ns = |name: &str, ns: &str| {
+        name == ns
+            || name
+                .strip_prefix(ns)
+                .is_some_and(|rest| rest.starts_with("__") || rest.starts_with('.'))
+    };
+    let has_node_repl = tools
+        .iter()
+        .any(|t| matches_ns(&t.identity().qualified_name, "mcp__node_repl"))
+        || deferred_namespaces
+            .iter()
+            .any(|ns| matches_ns(ns, "mcp__node_repl"));
     if has_node_repl {
-        let has_cua_driver = tools.iter().any(|t| {
-            let name = t.identity().qualified_name.as_str();
-            name == "mcp__cua_driver"
-                || name.starts_with("mcp__cua_driver__")
-                || name.starts_with("mcp__cua_driver.")
-        });
+        let has_cua_driver = tools
+            .iter()
+            .any(|t| matches_ns(&t.identity().qualified_name, "mcp__cua_driver"))
+            || deferred_namespaces
+                .iter()
+                .any(|ns| matches_ns(ns, "mcp__cua_driver"));
         let fallback_hint = if has_cua_driver {
             " Nếu extension không kết nối được, có thể dùng `mcp__cua_driver`."
         } else {
@@ -1702,6 +1708,15 @@ mod tests {
             }));
         let with_cua = WebPromptCompiler::compile(&PromptCompileInput::new(&req, true));
         assert!(with_cua.final_prompt.contains("mcp__cua_driver"));
+
+        let mut deferred_req = base_req();
+        deferred_req.deferred_namespaces = vec!["mcp__node_repl".into()];
+        let from_deferred =
+            WebPromptCompiler::compile(&PromptCompileInput::new(&deferred_req, true));
+        assert!(from_deferred
+            .final_prompt
+            .contains("browser@openai-bundled"));
+        assert!(from_deferred.final_prompt.contains("chrome@openai-bundled"));
     }
 
     #[test]

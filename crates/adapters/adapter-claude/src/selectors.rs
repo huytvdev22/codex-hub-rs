@@ -3,11 +3,12 @@
 pub const CLAUDE_COMPOSER: &str =
     "div[data-testid=\"chat-input\"][contenteditable=\"true\"], [data-testid=\"chat-input\"][role=\"textbox\"]";
 pub const CLAUDE_SEND_BUTTON: &str =
-    "button[data-testid=\"chat-input-send\"], button[aria-label=\"Send message\"]";
+    "button[data-testid=\"chat-input-send\"], button[aria-label=\"Send message\"], button[aria-label*=\"Send message\" i]";
 pub const CLAUDE_STOP_BUTTON: &str =
     "button[aria-label=\"Stop response\"], button[aria-label=\"Stop generating\"], button[data-testid=\"stop-button\"], button[aria-label*=\"Stop\" i][type=\"button\"]";
 pub const CLAUDE_FILE_INPUT: &str =
     "input[type=\"file\"][data-testid=\"file-upload\"], #chat-input-file-upload-onpage";
+pub const CLAUDE_USER_MESSAGE: &str = "[data-testid=\"user-message\"]";
 pub const CLAUDE_ASSISTANT_MESSAGE: &str = "[data-testid=\"assistant-message\"]";
 pub const CLAUDE_ASSISTANT_STREAMING: &str =
     "[data-testid=\"assistant-message\"][data-is-streaming=\"true\"]";

@@ -1,6 +1,7 @@
-//! Phiên điều khiển 1 tab trình duyệt (`CdpPageSession`) với evaluate an toàn mức `document`.
+//! Phiên điều khiển 1 tab trình duyệt (`CdpPageSession`) hỗ trợ cả WebSocket CDP lẫn Native WebView.
 
 use crate::connection::{CdpConnection, CdpEvent};
+use crate::webview_bridge::{get_webview_page, NativeWebviewPage, WEBVIEW_URL_PREFIX};
 use crate::CdpSessionConfig;
 use hub_core::HubError;
 use serde::de::DeserializeOwned;
@@ -20,23 +21,50 @@ pub struct MouseEventInput<'a> {
     pub click_count: u8,
 }
 
-/// Phiên CDP gắn với một tab cụ thể (qua Page WS trực tiếp hoặc flattened `sessionId`).
+#[derive(Clone)]
+enum PageBackend {
+    Cdp {
+        conn: Arc<CdpConnection>,
+        session_id: Option<String>,
+    },
+    Webview {
+        page: Arc<dyn NativeWebviewPage>,
+        dummy_events: broadcast::Sender<CdpEvent>,
+    },
+}
+
+/// Phiên điều khiển gắn với một tab cụ thể (Chrome CDP WebSocket hoặc Native WebView Tauri v2).
 #[derive(Clone)]
 pub struct CdpPageSession {
-    conn: Arc<CdpConnection>,
-    session_id: Option<String>,
+    backend: PageBackend,
     config: CdpSessionConfig,
 }
 
 impl CdpPageSession {
-    /// Kết nối trực tiếp tới Page WebSocket URL (`ws://127.0.0.1:<port>/devtools/page/<id>`).
+    /// Kết nối trực tiếp tới Page WebSocket URL (`ws://...`) hoặc Native WebView (`webview://<id>`).
     pub async fn connect(ws_url: &str, mut config: CdpSessionConfig) -> Result<Self, HubError> {
+        if let Some(surface_id) = ws_url.strip_prefix(WEBVIEW_URL_PREFIX) {
+            let page = get_webview_page(surface_id).ok_or_else(|| {
+                HubError::Upstream(format!(
+                    "Không tìm thấy phiên Native WebView '{surface_id}'"
+                ))
+            })?;
+            config.ws_url = ws_url.to_string();
+            let (dummy_events, _) = broadcast::channel(8);
+            return Ok(Self {
+                backend: PageBackend::Webview { page, dummy_events },
+                config,
+            });
+        }
+
         let timeout = Duration::from_millis(config.command_timeout_ms.max(1));
         let conn = Arc::new(CdpConnection::connect(ws_url, timeout).await?);
         config.ws_url = ws_url.to_string();
         Ok(Self {
-            conn,
-            session_id: None,
+            backend: PageBackend::Cdp {
+                conn,
+                session_id: None,
+            },
             config,
         })
     }
@@ -69,10 +97,30 @@ impl CdpPageSession {
             .to_string();
 
         Ok(Self {
-            conn,
-            session_id: Some(session_id),
+            backend: PageBackend::Cdp {
+                conn,
+                session_id: Some(session_id),
+            },
             config,
         })
+    }
+
+    pub fn is_webview(&self) -> bool {
+        matches!(self.backend, PageBackend::Webview { .. })
+    }
+
+    pub fn is_closed(&self) -> bool {
+        match &self.backend {
+            PageBackend::Cdp { conn, .. } => conn.is_closed(),
+            PageBackend::Webview { page, .. } => page.is_closed(),
+        }
+    }
+
+    pub fn close(&self) {
+        match &self.backend {
+            PageBackend::Cdp { conn, .. } => conn.close(),
+            PageBackend::Webview { page, .. } => page.close(),
+        }
     }
 
     pub fn config(&self) -> &CdpSessionConfig {
@@ -80,11 +128,17 @@ impl CdpPageSession {
     }
 
     pub fn session_id(&self) -> Option<&str> {
-        self.session_id.as_deref()
+        match &self.backend {
+            PageBackend::Cdp { session_id, .. } => session_id.as_deref(),
+            PageBackend::Webview { .. } => None,
+        }
     }
 
-    pub fn connection(&self) -> Arc<CdpConnection> {
-        Arc::clone(&self.conn)
+    pub fn connection(&self) -> Option<Arc<CdpConnection>> {
+        match &self.backend {
+            PageBackend::Cdp { conn, .. } => Some(Arc::clone(conn)),
+            PageBackend::Webview { .. } => None,
+        }
     }
 
     pub fn command_timeout(&self) -> Duration {
@@ -106,12 +160,18 @@ impl CdpPageSession {
         params: Value,
         timeout: Duration,
     ) -> Result<Value, HubError> {
-        self.conn
-            .send_command(method, params, self.session_id.as_deref(), timeout)
-            .await
+        match &self.backend {
+            PageBackend::Cdp { conn, session_id } => {
+                conn.send_command(method, params, session_id.as_deref(), timeout)
+                    .await
+            }
+            PageBackend::Webview { .. } => Err(HubError::Upstream(format!(
+                "Lệnh CDP thô '{method}' không áp dụng cho Native WebView"
+            ))),
+        }
     }
 
-    /// Bật các domain CDP cần thiết cho tab.
+    /// Bật các domain CDP cần thiết cho tab (no-op với Native WebView).
     pub async fn enable_domains(
         &self,
         page: bool,
@@ -119,6 +179,9 @@ impl CdpPageSession {
         network: bool,
         dom: bool,
     ) -> Result<(), HubError> {
+        if self.is_webview() {
+            return Ok(());
+        }
         if page {
             self.send("Page.enable", json!({})).await?;
         }
@@ -136,6 +199,10 @@ impl CdpPageSession {
 
     /// Điều hướng tab tới `url` và chờ `document.readyState !== "loading"` trong giới hạn `timeout`.
     pub async fn navigate(&self, url: &str, timeout: Duration) -> Result<(), HubError> {
+        if let PageBackend::Webview { page, .. } = &self.backend {
+            return page.navigate(url, timeout).await;
+        }
+
         let start = Instant::now();
         let res = self
             .send_with_timeout("Page.navigate", json!({ "url": url }), timeout)
@@ -198,6 +265,10 @@ impl CdpPageSession {
 
     /// Evaluate biểu thức JS và trả về `serde_json::Value` thuần.
     pub async fn eval_value(&self, expression: &str, timeout: Duration) -> Result<Value, HubError> {
+        if let PageBackend::Webview { page, .. } = &self.backend {
+            return page.eval_value(expression, timeout).await;
+        }
+
         let res = self
             .send_with_timeout(
                 "Runtime.evaluate",
@@ -228,12 +299,19 @@ impl CdpPageSession {
             .unwrap_or(Value::Null))
     }
 
-    /// Gửi sự kiện chuột thô qua CDP `Input.dispatchMouseEvent`.
+    /// Gửi sự kiện chuột (CDP `Input.dispatchMouseEvent` hoặc DOM click trên Native WebView khi `mouseReleased`).
     pub async fn dispatch_mouse_event(
         &self,
         input: MouseEventInput<'_>,
         timeout: Duration,
     ) -> Result<(), HubError> {
+        if let PageBackend::Webview { page, .. } = &self.backend {
+            if input.event_type == "mouseReleased" {
+                return page.click_at(input.x, input.y, timeout).await;
+            }
+            return Ok(());
+        }
+
         self.send_with_timeout(
             "Input.dispatchMouseEvent",
             json!({
@@ -250,7 +328,7 @@ impl CdpPageSession {
         Ok(())
     }
 
-    /// Gửi sự kiện bàn phím qua CDP `Input.dispatchKeyEvent`.
+    /// Gửi sự kiện bàn phím (CDP `Input.dispatchKeyEvent` hoặc DOM KeyboardEvent trên Native WebView).
     pub async fn dispatch_key_event(
         &self,
         event_type: &str,
@@ -260,6 +338,13 @@ impl CdpPageSession {
         text: Option<&str>,
         timeout: Duration,
     ) -> Result<(), HubError> {
+        if let PageBackend::Webview { page, .. } = &self.backend {
+            if event_type == "keyDown" || event_type == "rawKeyDown" {
+                return page.press_key(key, code, text, timeout).await;
+            }
+            return Ok(());
+        }
+
         let mut params = json!({
             "type": event_type,
             "key": key,
@@ -277,9 +362,12 @@ impl CdpPageSession {
         Ok(())
     }
 
-    /// Chọn toàn bộ nội dung trong phần tử đang focus và xóa bằng phím trusted CDP
-    /// (`selectAll` + chờ `selectionchange` + `Backspace`), không đụng clipboard hay focus OS.
+    /// Chọn toàn bộ nội dung trong phần tử đang focus và xóa (`selectAll` + `Backspace`).
     pub async fn select_all_and_delete(&self, timeout: Duration) -> Result<(), HubError> {
+        if let PageBackend::Webview { page, .. } = &self.backend {
+            return page.select_all_and_delete(timeout).await;
+        }
+
         let modifiers: u32 = if cfg!(target_os = "macos") { 4 } else { 2 };
         self.send_with_timeout(
             "Input.dispatchKeyEvent",
@@ -328,33 +416,46 @@ impl CdpPageSession {
         Ok(())
     }
 
-    /// Chèn chuỗi trực tiếp vào element đang focus bằng `Input.insertText` (không đụng clipboard OS).
+    /// Chèn chuỗi trực tiếp vào element đang focus (`Input.insertText` hoặc DOM insertText trên Native WebView).
     pub async fn insert_text_raw(&self, text: &str, timeout: Duration) -> Result<(), HubError> {
+        if let PageBackend::Webview { page, .. } = &self.backend {
+            return page.insert_text(text, timeout).await;
+        }
+
         self.send_with_timeout("Input.insertText", json!({ "text": text }), timeout)
             .await?;
         Ok(())
     }
 
-    /// Đăng ký lắng nghe sự kiện CDP từ kết nối gốc (caller tự lọc theo `session_id` nếu cần).
+    /// Đăng ký lắng nghe sự kiện CDP từ kết nối gốc (với Native WebView trả kênh rỗng).
     pub fn subscribe_events(&self) -> broadcast::Receiver<CdpEvent> {
-        self.conn.subscribe_events()
+        match &self.backend {
+            PageBackend::Cdp { conn, .. } => conn.subscribe_events(),
+            PageBackend::Webview { dummy_events, .. } => dummy_events.subscribe(),
+        }
     }
 
     /// Lọc sự kiện xem có thuộc phiên tab này không.
     pub fn matches_session(&self, event: &CdpEvent) -> bool {
-        match (&self.session_id, &event.session_id) {
-            (Some(mine), Some(theirs)) => mine == theirs,
-            (None, None) => true,
-            (None, Some(_)) => true,
-            (Some(_), None) => false,
+        match &self.backend {
+            PageBackend::Cdp { session_id, .. } => match (session_id, &event.session_id) {
+                (Some(mine), Some(theirs)) => mine == theirs,
+                (None, None) => true,
+                (None, Some(_)) => true,
+                (Some(_), None) => false,
+            },
+            PageBackend::Webview { .. } => false,
         }
     }
 
-    /// Tách phiên target (nếu dùng flattened session) với timeout ngắn 1s.
+    /// Tách phiên target (nếu dùng flattened CDP session) với timeout ngắn 1s.
     pub async fn detach(&self) {
-        if let Some(sid) = &self.session_id {
-            let _ = self
-                .conn
+        if let PageBackend::Cdp {
+            conn,
+            session_id: Some(sid),
+        } = &self.backend
+        {
+            let _ = conn
                 .send_command(
                     "Target.detachFromTarget",
                     json!({ "sessionId": sid }),

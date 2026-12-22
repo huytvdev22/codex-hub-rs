@@ -56,7 +56,7 @@
       "raw": "````markdown\n<webResponse>\n<step_note>\n- Mục tiêu: Đọc Cargo.toml\n- Bước này: Đang mở file Cargo.toml\n</step_note>\nMình kiểm tra file cấu hình trước nhé.\n<tool_call>\n{\"name\":\"read_file\",\"arguments\":{\"path\":\"Cargo.toml\"}}\n</tool_call>\n</webResponse>\n````",
       "expectedKind": "tool_calls",
       "expectedToolNames": ["read_file"],
-      "expectedCommentaryContains": "Đang mở file Cargo.toml"
+      "expectedCommentaryContains": "Mình kiểm tra file cấu hình trước nhé."
     },
     {
       "id": "tool_call_parallel_batch",

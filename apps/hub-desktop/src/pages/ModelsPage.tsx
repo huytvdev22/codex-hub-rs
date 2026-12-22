@@ -121,6 +121,9 @@ export function ModelsPage({ notify }: { notify: (msg: string) => void }) {
   const isSelectedOn = providerEnabled[selectedProvider] ?? true;
   const selectedProviderLabel =
     PROVIDER_OPTIONS.find((p) => p.id === selectedProvider)?.label ?? selectedProvider;
+  const enabledProviderCount = PROVIDER_OPTIONS.filter(
+    (p) => providerEnabled[p.id] ?? true,
+  ).length;
 
   return (
     <div className="page-container">
@@ -131,12 +134,14 @@ export function ModelsPage({ notify }: { notify: (msg: string) => void }) {
           </h1>
           <p className="page-desc">{t("models.desc")}</p>
         </div>
-        <button className="btn" onClick={() => void handleReset()}>
-          <RotateCcw size={14} /> {t("models.reset")}
-        </button>
+        <div className="row" style={{ gap: 8 }}>
+          <button className="btn" onClick={() => void handleReset()}>
+            <RotateCcw size={14} /> {t("models.reset")}
+          </button>
+        </div>
       </div>
 
-      <div className="models-toolbar">
+      <div className="card models-toolbar" style={{ padding: "10px 14px" }}>
         <div className="models-toolbar-left">
           <select
             className="select models-provider-select"
@@ -152,27 +157,48 @@ export function ModelsPage({ notify }: { notify: (msg: string) => void }) {
               </option>
             ))}
           </select>
-          {!isAllProviders && (
-            <span className={`badge ${isSelectedOn ? "ready" : "paused"}`}>
-              {isSelectedOn ? t("models.providerOn") : t("models.providerOff")}
-            </span>
-          )}
+          <span
+            className={`badge ${
+              isAllProviders ? "neutral" : isSelectedOn ? "ready" : "paused"
+            }`}
+            style={{ minInlineSize: 120, justifyContent: "center" }}
+          >
+            {isAllProviders
+              ? t("models.providersActiveCount")
+                  .replace("{on}", String(enabledProviderCount))
+                  .replace("{total}", String(PROVIDER_OPTIONS.length))
+              : isSelectedOn
+                ? t("models.providerOn")
+                : t("models.providerOff")}
+          </span>
         </div>
-        {!isAllProviders && (
-          <div className="models-toolbar-actions">
-            <button className="btn" onClick={() => void handleToggleProvider()}>
-              {isSelectedOn ? t("models.disableProvider") : t("models.enableProvider")}
-            </button>
-            <button
-              className="btn primary"
-              disabled={busy}
-              title={`${t("models.fetch")} (${selectedProviderLabel})`}
-              onClick={() => void handleRefresh()}
-            >
-              <RefreshCw size={14} /> {busy ? t("models.scanning") : t("models.fetch")}
-            </button>
-          </div>
-        )}
+
+        <div className="models-toolbar-actions">
+          <button
+            className="btn"
+            style={{ minInlineSize: 112, justifyContent: "center" }}
+            disabled={isAllProviders}
+            title={isAllProviders ? t("models.selectProviderHint") : undefined}
+            onClick={() => void handleToggleProvider()}
+          >
+            {!isAllProviders && !isSelectedOn
+              ? t("models.enableProvider")
+              : t("models.disableProvider")}
+          </button>
+          <button
+            className="btn primary"
+            style={{ minInlineSize: 140, justifyContent: "center" }}
+            disabled={isAllProviders || busy}
+            title={
+              isAllProviders
+                ? t("models.selectProviderHint")
+                : `${t("models.fetch")} (${selectedProviderLabel})`
+            }
+            onClick={() => void handleRefresh()}
+          >
+            <RefreshCw size={14} /> {busy ? t("models.scanning") : t("models.fetch")}
+          </button>
+        </div>
       </div>
 
       <div

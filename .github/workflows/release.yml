@@ -129,13 +129,15 @@ jobs:
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          # Tạm tắt ký Auto-Updater cho tới khi đồng bộ mật khẩu TAURI_SIGNING_PRIVATE_KEY_PASSWORD trên GitHub.
+          # Sau khi khớp mật khẩu secret, bỏ comment 2 dòng dưới và bật lại "createUpdaterArtifacts": true trong tauri.conf.json.
+          # TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          # TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
           projectPath: apps/hub-desktop
           args: --target ${{ matrix.target }}
           includeDebug: false
-          uploadUpdaterJson: false
+          includeUpdaterJson: false
 
       - uses: actions/upload-artifact@v4
         with:

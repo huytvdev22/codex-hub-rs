@@ -14,18 +14,20 @@ pub async fn install_clipboard_salvage(
     isolate_os_clipboard: bool,
     timeout: Duration,
 ) -> Result<(), HubError> {
-    if let Some(orig) = origin {
-        // Best-effort cấp quyền clipboard; bỏ qua nếu browser/profile không hỗ trợ.
-        let _ = session
-            .send_with_timeout(
-                "Browser.grantPermissions",
-                json!({
-                    "origin": orig,
-                    "permissions": ["clipboardReadWrite", "clipboardSanitizedWrite"],
-                }),
-                Duration::from_millis(1_000),
-            )
-            .await;
+    if !session.is_webview() {
+        if let Some(orig) = origin {
+            // Best-effort cấp quyền clipboard; bỏ qua nếu browser/profile không hỗ trợ.
+            let _ = session
+                .send_with_timeout(
+                    "Browser.grantPermissions",
+                    json!({
+                        "origin": orig,
+                        "permissions": ["clipboardReadWrite", "clipboardSanitizedWrite"],
+                    }),
+                    Duration::from_millis(1_000),
+                )
+                .await;
+        }
     }
 
     let isolate_flag = if isolate_os_clipboard {

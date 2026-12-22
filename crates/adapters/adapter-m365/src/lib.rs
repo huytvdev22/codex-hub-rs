@@ -9,7 +9,8 @@ use hub_cdp::{
 };
 use hub_core::{
     AcquiredSurfaceDescriptor, DiscoveredModel, HubError, ModelDiscoveryProvider, ProviderId,
-    TurnTimingBreakdown, WebTextTurnInput, WebTextTurnOutput, WebTextTurnProvider,
+    TurnExecutionPhase, TurnPhaseSink, TurnTimingBreakdown, WebTextTurnInput, WebTextTurnOutput,
+    WebTextTurnProvider,
 };
 use hub_protocol::html_to_clean_markdown;
 use std::collections::HashMap;
@@ -245,7 +246,7 @@ impl M365CopilotAdapter {
     ) -> Result<(CdpPageSession, u64), HubError> {
         {
             let mut map = self.sessions.lock().await;
-            map.retain(|_, s| !s.connection().is_closed());
+            map.retain(|_, s| !s.is_closed());
             if let Some(cached) = map.get(&surface.cdp_ws_url) {
                 return Ok((cached.clone(), 0));
             }
@@ -281,8 +282,23 @@ impl WebTextTurnProvider for M365CopilotAdapter {
         surface: &AcquiredSurfaceDescriptor,
         input: WebTextTurnInput,
     ) -> Result<WebTextTurnOutput, HubError> {
+        self.run_text_turn_with_sink(surface, input, None).await
+    }
+
+    async fn run_text_turn_with_sink(
+        &self,
+        surface: &AcquiredSurfaceDescriptor,
+        input: WebTextTurnInput,
+        phase_sink: Option<Arc<dyn TurnPhaseSink>>,
+    ) -> Result<WebTextTurnOutput, HubError> {
+        let notify_phase = |phase: TurnExecutionPhase| {
+            if let Some(sink) = &phase_sink {
+                sink.on_phase(phase);
+            }
+        };
         let turn_start = Instant::now();
         let (session, cdp_connect_ms) = self.get_or_connect_session(surface).await?;
+        notify_phase(TurnExecutionPhase::Navigating);
         let cur_url: String = session
             .eval_json("location.href", Duration::from_secs(3))
             .await
@@ -322,6 +338,7 @@ impl WebTextTurnProvider for M365CopilotAdapter {
             .unwrap_or(0);
 
         let mut prompt_to_send = input.prompt.clone();
+        notify_phase(TurnExecutionPhase::Submitting);
         if !input.documents.is_empty() {
             let files: Vec<InMemoryFile> = input.documents.iter().map(InMemoryFile::from).collect();
             if attach_files_via_plus_menu(&session, &files).await.is_err() {
@@ -369,6 +386,7 @@ impl WebTextTurnProvider for M365CopilotAdapter {
                 .await;
         }
         let time_to_submit_ms = turn_start.elapsed().as_millis() as u64;
+        notify_phase(TurnExecutionPhase::Generating);
 
         let stop_json =
             serde_json::to_string(M365_STOP_BUTTON).unwrap_or_else(|_| "\"\"".to_string());
@@ -377,6 +395,7 @@ impl WebTextTurnProvider for M365CopilotAdapter {
         let mut last_activity = Instant::now();
         let mut last_len = 0usize;
         let mut stable_cycles = 0u32;
+        let mut consecutive_eval_errors = 0u32;
 
         let raw_html = loop {
             if turn_start.elapsed() >= hard_timeout {
@@ -391,6 +410,11 @@ impl WebTextTurnProvider for M365CopilotAdapter {
                     message: "M365 Copilot ngừng cập nhật quá thời gian chờ.".to_string(),
                 });
             }
+            if session.is_closed() {
+                return Err(HubError::Upstream(
+                    "Cửa sổ/phiên trình duyệt M365 Copilot đã bị đóng giữa chừng.".to_string(),
+                ));
+            }
             let poll_js = format!(
                 r#"(() => {{
                     const msgs = Array.from(document.querySelectorAll({content_json}));
@@ -403,10 +427,25 @@ impl WebTextTurnProvider for M365CopilotAdapter {
                     return {{ count: msgs.length, generating, html: last.innerHTML || '', txt, len: txt.length }};
                 }})()"#
             );
-            let val = session
-                .eval_value(&poll_js, Duration::from_secs(5))
-                .await
-                .unwrap_or(serde_json::Value::Null);
+            let val = match session.eval_value(&poll_js, Duration::from_secs(5)).await {
+                Ok(v) => {
+                    consecutive_eval_errors = 0;
+                    v
+                }
+                Err(err) => {
+                    if session.is_closed() {
+                        return Err(HubError::Upstream(
+                            "Cửa sổ/phiên trình duyệt M365 Copilot đã bị đóng giữa chừng."
+                                .to_string(),
+                        ));
+                    }
+                    consecutive_eval_errors += 1;
+                    if consecutive_eval_errors >= 3 {
+                        return Err(err);
+                    }
+                    serde_json::Value::Null
+                }
+            };
             let txt = val.get("txt").and_then(|v| v.as_str()).unwrap_or("");
             if let Some(quota_msg) = detect_m365_message_quota_error(txt) {
                 return Err(HubError::QuotaExhausted {
@@ -440,6 +479,7 @@ impl WebTextTurnProvider for M365CopilotAdapter {
         };
 
         let cleaned = strip_copilot_leading_prefix(&html_to_clean_markdown(&raw_html));
+        notify_phase(TurnExecutionPhase::Extracting);
         Ok(WebTextTurnOutput {
             raw_response: cleaned,
             conversation_id: None,

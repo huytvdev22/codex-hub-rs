@@ -341,6 +341,48 @@ export function SettingsPage({
 
       <div className="card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
         <strong>{t("settings.advancedTitle")}</strong>
+        <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+          <span className="mono" style={{ fontSize: 12, color: "var(--color-text-secondary)" }}>
+            {t("settings.browserEngine")}
+          </span>
+          <select
+            className="input"
+            value={settings.browserEngine ?? "webview"}
+            onChange={(e) =>
+              setSettings({
+                ...settings,
+                browserEngine: e.target.value as "auto" | "webview" | "chrome",
+              })
+            }
+          >
+            <option value="webview">{t("settings.browserEngineWebview")}</option>
+            <option value="auto">{t("settings.browserEngineAuto")}</option>
+            <option value="chrome">{t("settings.browserEngineChrome")}</option>
+          </select>
+        </label>
+        <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+          <span className="mono" style={{ fontSize: 12, color: "var(--color-text-secondary)" }}>
+            {t("settings.maxConcurrentTurns")}
+          </span>
+          <select
+            className="input"
+            value={String(settings.maxConcurrentTurnsPerProfile ?? 1)}
+            onChange={(e) =>
+              setSettings({
+                ...settings,
+                maxConcurrentTurnsPerProfile: Math.min(4, Math.max(1, Number(e.target.value) || 1)),
+              })
+            }
+          >
+            <option value="1">{t("settings.maxConcurrentTurnsOpt1")}</option>
+            <option value="2">{t("settings.maxConcurrentTurnsOpt2")}</option>
+            <option value="3">{t("settings.maxConcurrentTurnsOpt3")}</option>
+            <option value="4">{t("settings.maxConcurrentTurnsOpt4")}</option>
+          </select>
+          <span style={{ fontSize: 12, color: "var(--color-text-tertiary)" }}>
+            {t("settings.maxConcurrentTurnsHint")}
+          </span>
+        </label>
         <label className="between">
           <span style={{ fontSize: 13 }}>{t("settings.showBrowserDuringTurns")}</span>
           <input

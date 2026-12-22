@@ -8,6 +8,7 @@ pub mod human;
 pub mod network;
 pub mod session;
 pub mod verified_click;
+pub mod webview_bridge;
 
 use serde::{Deserialize, Serialize};
 
@@ -25,6 +26,11 @@ pub use session::{CdpPageSession, MouseEventInput};
 pub use verified_click::{
     build_click_point_probe_js, ClickPoint, VerifiedCdpClick, VerifiedClickOutcome,
     VerifiedClickState,
+};
+pub use webview_bridge::{
+    build_promise_poll_script, get_webview_page, parse_webview_eval_callback,
+    register_webview_page, unregister_webview_page, wrap_eval_script_for_envelope,
+    NativeWebviewPage, WebviewEvalOutcome, WEBVIEW_URL_PREFIX,
 };
 
 /// Cấu hình kết nối tới WebSocket CDP của trình duyệt.

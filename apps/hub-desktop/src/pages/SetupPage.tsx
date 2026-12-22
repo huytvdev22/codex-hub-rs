@@ -249,6 +249,14 @@ export function SetupPage({
                         <div style={{ fontWeight: 600 }}>{p.displayName}</div>
                         <div className="mono" style={{ color: "var(--color-text-tertiary)" }}>
                           {key}
+                          {p.preferHeaded && (
+                            <span
+                              className="badge neutral"
+                              style={{ marginLeft: 6, fontSize: 10, padding: "1px 6px" }}
+                            >
+                              Headed
+                            </span>
+                          )}
                         </div>
                       </div>
                       <span

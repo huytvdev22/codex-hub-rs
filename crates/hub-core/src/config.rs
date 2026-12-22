@@ -46,6 +46,54 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
+/// Chế độ chọn engine trình duyệt trên Desktop (`webview` | `auto` | `chrome`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum BrowserEngineMode {
+    /// Tự động: Native WebView cho AI Studio / ChatGPT / Claude, Chrome CDP cho provider còn lại.
+    Auto,
+    /// Dùng Native WebView của hệ điều hành (Tauri `WKWebView` / `WebView2`) cho mọi provider.
+    #[default]
+    Webview,
+    /// Luôn dùng Chrome/Chromium bên ngoài qua CDP.
+    Chrome,
+}
+
+impl BrowserEngineMode {
+    pub fn as_slug(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Webview => "webview",
+            Self::Chrome => "chrome",
+        }
+    }
+
+    pub fn from_slug(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "webview" | "native" | "native-webview" => Some(Self::Webview),
+            "chrome" | "cdp" | "chrome-cdp" => Some(Self::Chrome),
+            _ => None,
+        }
+    }
+
+    pub fn uses_native_webview(self, provider: crate::ProviderId) -> bool {
+        if !cfg!(any(target_os = "macos", target_os = "windows")) {
+            return false;
+        }
+        match self {
+            Self::Chrome => false,
+            Self::Webview => true,
+            Self::Auto => matches!(
+                provider,
+                crate::ProviderId::AiStudio
+                    | crate::ProviderId::ChatGpt
+                    | crate::ProviderId::Claude
+            ),
+        }
+    }
+}
+
 /// Hồ sơ môi trường chạy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -151,6 +199,9 @@ pub struct HubConfig {
     /// Số turn tối đa chạy đồng thời trên cùng 1 profile (mặc định `1` để tránh `google.com/sorry`).
     #[serde(default = "default_max_concurrent_turns_per_profile")]
     pub max_concurrent_turns_per_profile: usize,
+    /// Chế độ chọn engine trình duyệt trên Desktop (`auto` | `webview` | `chrome`).
+    #[serde(default)]
+    pub browser_engine: BrowserEngineMode,
 }
 
 impl Default for HubConfig {
@@ -181,6 +232,7 @@ impl Default for HubConfig {
             updater_ignored_version: None,
             updater_repo: default_updater_repo(),
             max_concurrent_turns_per_profile: default_max_concurrent_turns_per_profile(),
+            browser_engine: BrowserEngineMode::default(),
         }
     }
 }
@@ -368,5 +420,29 @@ mod tests {
             assert_eq!(mode, 0o600);
         }
         let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn defaults_to_native_webview_browser_engine() {
+        assert_eq!(BrowserEngineMode::default(), BrowserEngineMode::Webview);
+        assert_eq!(
+            HubConfig::default().browser_engine,
+            BrowserEngineMode::Webview
+        );
+        let expected_webview = cfg!(any(target_os = "macos", target_os = "windows"));
+        for provider in [
+            crate::ProviderId::Gemini,
+            crate::ProviderId::ChatGpt,
+            crate::ProviderId::Claude,
+            crate::ProviderId::AiStudio,
+            crate::ProviderId::DuckAi,
+            crate::ProviderId::M365Copilot,
+        ] {
+            assert_eq!(
+                BrowserEngineMode::Webview.uses_native_webview(provider),
+                expected_webview
+            );
+            assert!(!BrowserEngineMode::Chrome.uses_native_webview(provider));
+        }
     }
 }

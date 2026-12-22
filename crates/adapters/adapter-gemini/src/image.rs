@@ -475,7 +475,7 @@ pub async fn run_gemini_image_turn(
             ))
             .await
             .unwrap_or(false);
-        if img_ready {
+        if img_ready && !session.is_webview() {
             if let Some((mime_type, bytes)) =
                 try_download_full_size_image(&session, Duration::from_secs(6)).await
             {

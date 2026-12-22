@@ -205,8 +205,8 @@ impl StrictResponseParser {
             );
         }
 
-        // 5. Loại bỏ `<step_note>...</step_note>` nếu có (chỉ ghi chú nội bộ giữ mạch).
-        let (body_without_notes, step_notes) = strip_step_notes(&body);
+        // 5. Loại bỏ `<step_note>...</step_note>` nếu có (chỉ ghi chú nội bộ giữ mạch, không hiển thị lên UI).
+        let (body_without_notes, _step_notes) = strip_step_notes(&body);
 
         // 6. Chặn thẻ `<thought>` / `<thinking>` nằm ngoài codeblock.
         let body_outside_code = strip_markdown_code_blocks(&body_without_notes);
@@ -235,14 +235,8 @@ impl StrictResponseParser {
                 );
             }
 
-            let mut commentary_parts = Vec::new();
-            if let Some(note) = step_notes {
-                commentary_parts.push(note);
-            }
-            if !extraction.leading_prose.trim().is_empty() {
-                commentary_parts.push(extraction.leading_prose.trim().to_string());
-            }
-            let commentary = (!commentary_parts.is_empty()).then(|| commentary_parts.join("\n"));
+            let commentary = (!extraction.leading_prose.trim().is_empty())
+                .then(|| extraction.leading_prose.trim().to_string());
 
             return StrictWebResponseResult::ToolCalls {
                 calls: extraction.calls,
@@ -1235,5 +1229,13 @@ mod tests {
         let no_current = "<step_note>\n- Mục tiêu: Demo\n- Bước trước: Xong\n</step_note>";
         let (_, note_none) = strip_step_notes(no_current);
         assert_eq!(note_none, None);
+
+        let wrapped = format!("<webResponse>\n{body}\n</webResponse>");
+        match StrictResponseParser::parse(&wrapped) {
+            StrictWebResponseResult::ToolCalls { commentary, .. } => {
+                assert!(commentary.is_none());
+            }
+            other => panic!("Kỳ vọng ToolCalls, nhận được: {other:?}"),
+        }
     }
 }
