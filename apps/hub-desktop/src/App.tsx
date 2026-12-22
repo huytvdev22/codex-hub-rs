@@ -70,6 +70,7 @@ function AppShell() {
     setMonitoringDeepLink({ tab: "diagnostics", diagId: rpId });
     setRoute("monitoring");
   }, []);
+  const [chatBusy, setChatBusy] = useState(false);
   const [chatDeepLinkThreadId, setChatDeepLinkThreadId] = useState<string | null>(null);
   const [assistantDeepLinkTab, setAssistantDeepLinkTab] = useState<
     "memory" | "schedules" | "settings" | null
@@ -281,12 +282,19 @@ function AppShell() {
                 key={item.id}
                 type="button"
                 className={`rail-btn ${route === item.id ? "active" : ""}`}
-                title={item.label}
+                title={
+                  item.id === "chat" && chatBusy && route !== "chat"
+                    ? `${item.label} (${lang === "vi" ? "đang chạy nền" : "running in background"})`
+                    : item.label
+                }
                 aria-label={item.label}
                 aria-current={route === item.id ? "page" : undefined}
                 onClick={() => setRoute(item.id)}
               >
                 {item.icon}
+                {item.id === "chat" && chatBusy && route !== "chat" && (
+                  <span className="rail-live-dot" aria-hidden="true" />
+                )}
               </button>
             ))}
           </nav>
@@ -340,59 +348,68 @@ function AppShell() {
             </div>
           )}
 
-          <div className={`page-scroll ${route === "chat" ? "page-scroll-chat" : ""}`}>
-          {route === "chat" && (
+          {/* Giữ ChatPage luôn mounted để không mất trạng thái live/SSE và tab Side Pane khi đổi menu. */}
+          <div
+            className={`chat-route-host ${route === "chat" ? "active" : "hidden"}`}
+            aria-hidden={route !== "chat"}
+          >
             <ChatPage
+              isActive={route === "chat"}
               initialThreadId={chatDeepLinkThreadId}
               onConsumeInitialThread={consumeChatDeepLink}
               onNavigateAssistantTab={openAssistantTab}
+              onBusyChange={setChatBusy}
               notify={notify}
             />
+          </div>
+
+          {route !== "chat" && (
+            <div className="page-scroll">
+              {route === "dashboard" && (
+                <DashboardPage
+                  notify={notify}
+                  gatewayStartupError={startupError}
+                  onNavigate={setRoute}
+                  onOpenDiagnostic={openDiagnosticFromDashboard}
+                />
+              )}
+              {route === "setup" && (
+                <SetupPage notify={notify} gatewayStartupError={startupError} />
+              )}
+              {route === "models" && <ModelsPage notify={notify} />}
+              {route === "monitoring" && (
+                <MonitoringPage
+                  notify={notify}
+                  deepLink={monitoringDeepLink}
+                  onConsumeDeepLink={consumeDeepLink}
+                />
+              )}
+              {route === "ecosystem" && <EcosystemPage notify={notify} />}
+              {route === "assistant" && (
+                <AssistantPage
+                  initialTab={assistantDeepLinkTab}
+                  onConsumeInitialTab={consumeAssistantDeepLink}
+                  onOpenChatThread={openChatThread}
+                  notify={notify}
+                />
+              )}
+              {route === "settings" && (
+                <SettingsPage
+                  notify={notify}
+                  uiState={uiState}
+                  themeMode={themeMode}
+                  onChangeThemeMode={setThemeMode}
+                  onChangeUiState={(next) => {
+                    setLang(next.language);
+                    persistUiState(next, true);
+                  }}
+                  onReopenOnboarding={() =>
+                    persistUiState({ ...uiState, onboardingCompleted: false }, true)
+                  }
+                />
+              )}
+            </div>
           )}
-          {route === "dashboard" && (
-            <DashboardPage
-              notify={notify}
-              gatewayStartupError={startupError}
-              onNavigate={setRoute}
-              onOpenDiagnostic={openDiagnosticFromDashboard}
-            />
-          )}
-          {route === "setup" && (
-            <SetupPage notify={notify} gatewayStartupError={startupError} />
-          )}
-          {route === "models" && <ModelsPage notify={notify} />}
-          {route === "monitoring" && (
-            <MonitoringPage
-              notify={notify}
-              deepLink={monitoringDeepLink}
-              onConsumeDeepLink={consumeDeepLink}
-            />
-          )}
-          {route === "ecosystem" && <EcosystemPage notify={notify} />}
-          {route === "assistant" && (
-            <AssistantPage
-              initialTab={assistantDeepLinkTab}
-              onConsumeInitialTab={consumeAssistantDeepLink}
-              onOpenChatThread={openChatThread}
-              notify={notify}
-            />
-          )}
-          {route === "settings" && (
-            <SettingsPage
-              notify={notify}
-              uiState={uiState}
-              themeMode={themeMode}
-              onChangeThemeMode={setThemeMode}
-              onChangeUiState={(next) => {
-                setLang(next.language);
-                persistUiState(next, true);
-              }}
-              onReopenOnboarding={() =>
-                persistUiState({ ...uiState, onboardingCompleted: false }, true)
-              }
-            />
-          )}
-        </div>
       </main>
       </div>
 

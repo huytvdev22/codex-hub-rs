@@ -1,16 +1,20 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { AssistantChatTab } from "../components/AssistantChatTab";
 import { AssistantConfig, hubApi, ModelItem } from "../lib/api";
 
 export function ChatPage({
+  isActive = true,
   initialThreadId,
   onConsumeInitialThread,
   onNavigateAssistantTab,
+  onBusyChange,
   notify,
 }: {
+  isActive?: boolean;
   initialThreadId?: string | null;
   onConsumeInitialThread?: () => void;
   onNavigateAssistantTab?: (tab: "memory" | "schedules" | "settings") => void;
+  onBusyChange?: (busy: boolean) => void;
   notify: (msg: string) => void;
 }) {
   const [cfg, setCfg] = useState<AssistantConfig>({
@@ -22,6 +26,7 @@ export function ChatPage({
     securityFullAccess: false,
   });
   const [models, setModels] = useState<ModelItem[]>([]);
+  const mountedOnceRef = useRef(false);
 
   const loadMeta = useCallback(async () => {
     try {
@@ -51,9 +56,21 @@ export function ChatPage({
     void loadMeta();
   }, [loadMeta]);
 
+  useEffect(() => {
+    if (!mountedOnceRef.current) {
+      mountedOnceRef.current = true;
+      return;
+    }
+    if (isActive) {
+      void loadMeta();
+    }
+  }, [isActive, loadMeta]);
+
   return (
     <AssistantChatTab
       fullBleed
+      isActive={isActive}
+      onBusyChange={onBusyChange}
       models={models}
       defaultModel={cfg.defaultModel}
       defaultReasoningEffort={cfg.defaultReasoningEffort ?? null}

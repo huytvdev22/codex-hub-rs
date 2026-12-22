@@ -156,6 +156,29 @@
   background: var(--primary);
 }
 
+.rail-live-dot {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--primary);
+  box-shadow: 0 0 0 2px var(--bg-rail);
+  animation: rail-live-pulse 1.6s ease-in-out infinite;
+}
+
+@keyframes rail-live-pulse {
+  0%, 100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.55;
+    transform: scale(0.85);
+  }
+}
+
 .rail-footer {
   margin-top: auto;
   display: flex;
@@ -205,6 +228,19 @@
   overflow: hidden;
   display: flex;
   flex-direction: column;
+}
+
+.chat-route-host {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: var(--bg-surface);
+}
+
+.chat-route-host.hidden {
+  display: none;
 }
 
 .page-container {

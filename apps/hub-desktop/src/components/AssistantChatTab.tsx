@@ -470,9 +470,11 @@ export function AssistantChatTab({
   defaultReasoningEffort,
   securityFullAccess,
   fullBleed = false,
+  isActive = true,
   initialThreadId,
   onConsumeInitialThread,
   onNavigateAssistantTab,
+  onBusyChange,
   onRefreshConfig,
   notify,
 }: {
@@ -481,14 +483,19 @@ export function AssistantChatTab({
   defaultReasoningEffort: string | null;
   securityFullAccess: boolean;
   fullBleed?: boolean;
+  isActive?: boolean;
   initialThreadId?: string | null;
   onConsumeInitialThread?: () => void;
   onNavigateAssistantTab?: (tab: "memory" | "schedules" | "settings") => void;
+  onBusyChange?: (busy: boolean) => void;
   onRefreshConfig?: () => Promise<void> | void;
   notify: (msg: string) => void;
 }) {
   const { lang, t } = useI18n();
   const isVi = lang === "vi";
+  const isActiveRef = useRef(isActive);
+  isActiveRef.current = isActive;
+  const wasActiveRef = useRef(isActive);
 
   const [threads, setThreads] = useState<AssistantThread[]>([]);
   const [projects, setProjects] = useState<AssistantProjectItem[]>([]);
@@ -549,9 +556,10 @@ export function AssistantChatTab({
     });
   }, []);
 
-  // Phím tắt ⌘\ (macOS) / Ctrl+\ để bật/tắt Side Pane bên phải.
+  // Phím tắt ⌘\ (macOS) / Ctrl+\ để bật/tắt Side Pane bên phải (chỉ khi đang ở tab Chat).
   useEffect(() => {
     const onKey = (e: globalThis.KeyboardEvent) => {
+      if (!isActiveRef.current) return;
       if ((e.metaKey || e.ctrlKey) && e.key === "\\") {
         e.preventDefault();
         toggleSidePane();
@@ -629,9 +637,12 @@ export function AssistantChatTab({
     });
   }, []);
 
-  // Lắng nghe phím tắt ⌘B / Ctrl+B từ App shell để ẩn/hiện cột danh sách hội thoại.
+  // Lắng nghe phím tắt ⌘B / Ctrl+B từ App shell để ẩn/hiện cột danh sách hội thoại (chỉ khi đang ở tab Chat).
   useEffect(() => {
-    const onToggle = () => toggleThreadList();
+    const onToggle = () => {
+      if (!isActiveRef.current) return;
+      toggleThreadList();
+    };
     window.addEventListener("codex-hub:toggle-secondary-sidebar", onToggle);
     return () => window.removeEventListener("codex-hub:toggle-secondary-sidebar", onToggle);
   }, [toggleThreadList]);
@@ -664,6 +675,7 @@ export function AssistantChatTab({
   const [isDragging, setIsDragging] = useState(false);
 
   const [sending, setSending] = useState(false);
+  const [sendingThreadId, setSendingThreadId] = useState<string | null>(null);
   const [activeTurnId, setActiveTurnId] = useState<string | null>(null);
   const [livePhase, setLivePhase] = useState("");
   const [liveFocus, setLiveFocus] = useState("");
@@ -847,6 +859,36 @@ export function AssistantChatTab({
       .then((snap) => setSkillsSnap(snap))
       .catch(() => undefined);
   }, []);
+
+  // Báo trạng thái đang chạy nền lên App Shell để hiện chấm xanh trên Icon Rail.
+  useEffect(() => {
+    onBusyChange?.(sending);
+  }, [sending, onBusyChange]);
+
+  useEffect(() => {
+    return () => {
+      onBusyChange?.(false);
+    };
+  }, [onBusyChange]);
+
+  // Đồng bộ Skills và cuộn xuống đáy khi quay lại tab Chat từ menu khác.
+  useEffect(() => {
+    const becameActive = isActive && !wasActiveRef.current;
+    wasActiveRef.current = isActive;
+    if (!becameActive) return;
+    void hubApi
+      .listSkills()
+      .then((snap) => setSkillsSnap(snap))
+      .catch(() => undefined);
+  }, [isActive]);
+
+  useLayoutEffect(() => {
+    if (!isActive || !isNearBottomRef.current) return;
+    const el = messagesContainerRef.current;
+    if (el) {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, [isActive]);
 
   // Deep-link từ trang Lịch chạy (mở `assistant:cron:<id>`).
   useEffect(() => {
@@ -1519,6 +1561,7 @@ export function AssistantChatTab({
     setSlashDismissed(false);
     setPendingImages([]);
     setSending(true);
+    setSendingThreadId(targetThreadId);
     setLivePhase(isVi ? "Đang gửi yêu cầu..." : "Submitting...");
     setLiveFocus("");
     setLiveSteps([]);
@@ -1568,12 +1611,14 @@ export function AssistantChatTab({
             setLiveAttachments((prev) => [...prev, att]);
           },
           onFinal: async () => {
-            if (targetThreadId) {
+            if (targetThreadId && activeThreadIdRef.current === targetThreadId) {
               try {
                 const res = await hubApi.listAssistantMessages(targetThreadId, undefined, 10);
                 // Hợp nhất theo ID để giữ nguyên các trang lịch sử cũ người dùng đã lazy-load.
-                scrollToBottomOnNextRenderRef.current = true;
-                setMessages((prev) => mergeMessagesById(prev, res.data));
+                if (activeThreadIdRef.current === targetThreadId) {
+                  scrollToBottomOnNextRenderRef.current = true;
+                  setMessages((prev) => mergeMessagesById(prev, res.data));
+                }
               } catch {
                 // Bỏ qua lỗi refresh phụ.
               }
@@ -1593,6 +1638,7 @@ export function AssistantChatTab({
     } finally {
       abortRef.current = null;
       setSending(false);
+      setSendingThreadId(null);
       setActiveTurnId(null);
       setLivePhase("");
       setLiveFocus("");
@@ -2231,7 +2277,7 @@ export function AssistantChatTab({
             ))}
 
             {/* Khối tiến độ live (dòng Focus khi khảo sát -> Card Checklist khi AI chốt plan) */}
-            {sending && (
+            {sending && (!sendingThreadId || sendingThreadId === activeThreadId) && (
               <div className="chat-msg-row assistant">
                 <div className="chat-assistant-body" style={{ width: "100%", maxWidth: "min(620px, 100%)" }}>
                   <LiveStepsCard
