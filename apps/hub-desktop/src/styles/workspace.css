@@ -40,6 +40,10 @@
   flex: 0 0 0;
 }
 
+.chat-layout.with-side-pane.side-pane-full > .chat-main {
+  display: none;
+}
+
 .chat-layout.with-side-pane > .chat-main {
   flex: 1 1 auto;
   min-width: 400px;
@@ -338,6 +342,31 @@
   min-width: 0;
 }
 
+.chat-pane-toggle-btn {
+  position: relative;
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  color: var(--text-secondary);
+}
+
+.chat-pane-toggle-btn:hover {
+  color: var(--text-primary);
+  background: var(--bg-control-hover);
+}
+
+.chat-pane-dirty-dot {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--warning);
+  border: 1.5px solid var(--bg-surface);
+  pointer-events: none;
+}
+
 .chat-show-tab-btn {
   display: inline-flex;
   align-items: center;
@@ -550,6 +579,91 @@
 .ws-tab-add:hover {
   background: var(--bg-control-hover);
   color: var(--text-primary);
+}
+
+.ws-tabbar-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.ws-pane-toggle-active {
+  background: var(--bg-control-hover);
+  color: var(--text-primary);
+  border-radius: 999px;
+}
+
+.ws-pane-toggle-active:hover {
+  background: var(--bg-control-active);
+}
+
+.ws-full-crumb {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex-shrink: 0;
+  padding-right: 2px;
+}
+
+.ws-full-back-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 7px;
+  border: none;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background var(--duration-micro) var(--ease-enter),
+    color var(--duration-micro) var(--ease-enter);
+}
+
+.ws-full-back-btn:hover {
+  background: var(--bg-control-hover);
+  color: var(--text-primary);
+}
+
+.ws-full-sep {
+  color: var(--text-tertiary);
+  opacity: 0.7;
+  flex-shrink: 0;
+}
+
+.ws-exit-full-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  flex-shrink: 0;
+  white-space: nowrap;
+  transition: background var(--duration-micro) var(--ease-enter),
+    border-color var(--duration-micro) var(--ease-enter),
+    color var(--duration-micro) var(--ease-enter);
+}
+
+.ws-exit-full-btn:hover {
+  background: var(--bg-control-hover);
+  border-color: var(--border-heavy);
+  color: var(--text-primary);
+}
+
+.ws-side-pane.full-view .ws-home {
+  max-width: 680px;
+  width: 100%;
+  margin: 44px auto 0;
 }
 
 .ws-pane-body {

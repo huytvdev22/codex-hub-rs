@@ -28,7 +28,6 @@ import {
   Loader2,
   PanelLeftClose,
   PanelLeftOpen,
-  PanelRightClose,
   PanelRightOpen,
   Paperclip,
   Pencil,
@@ -559,6 +558,7 @@ export function AssistantChatTab({
       return false;
     }
   });
+  const [sidePaneFullView, setSidePaneFullView] = useState(false);
   const [sidePaneWidth, setSidePaneWidth] = useState<number>(() => {
     try {
       const saved = Number(window.localStorage.getItem("codex_hub_ws_pane_width_v1"));
@@ -611,6 +611,7 @@ export function AssistantChatTab({
   const toggleSidePane = useCallback(() => {
     setSidePaneOpen((prev) => {
       const next = !prev;
+      if (!next) setSidePaneFullView(false);
       try {
         window.localStorage.setItem("codex_hub_ws_pane_open_v1", next ? "1" : "0");
       } catch {
@@ -1559,6 +1560,7 @@ export function AssistantChatTab({
         setHasMoreHistory(false);
         setMessages([]);
         setActiveThreadId(created.threadId);
+        setSidePaneFullView(false);
         await loadThreads();
         void loadProjects();
         textareaRef.current?.focus();
@@ -2214,6 +2216,7 @@ export function AssistantChatTab({
         onClick={() => {
           if (!isEditing) {
             setActiveThreadId(th.threadId);
+            setSidePaneFullView(false);
             if (th.projectId) setSelectedProjectId(th.projectId);
           }
         }}
@@ -2347,7 +2350,9 @@ export function AssistantChatTab({
     <div
       className={`chat-layout ${fullBleed ? "full-bleed" : ""} ${
         threadListOpen ? "" : "threads-collapsed"
-      } ${sidePaneOpen ? "with-side-pane" : ""} ${isDragging ? "dragging" : ""}`}
+      } ${sidePaneOpen ? "with-side-pane" : ""} ${
+        sidePaneOpen && sidePaneFullView ? "side-pane-full" : ""
+      } ${isDragging ? "dragging" : ""}`}
       onDragOver={(e) => {
         e.preventDefault();
         setIsDragging(true);
@@ -2612,18 +2617,22 @@ export function AssistantChatTab({
           </div>
 
           <div className="chat-header-right">
-            <button
-              type="button"
-              className={`chat-show-tab-btn ${sidePaneOpen ? "active" : ""}`}
-              title={`${sidePaneOpen ? t("ws.hideTab") : t("ws.showTab")} (⌘\\)`}
-              onClick={toggleSidePane}
-            >
-              {sidePaneOpen ? <PanelRightClose size={13} /> : <PanelRightOpen size={13} />}
-              <span>{sidePaneOpen ? t("ws.hideTab") : t("ws.showTab")}</span>
-              {gitStats.dirtyCount > 0 && (
-                <span className="chat-tab-dirty-badge">{gitStats.dirtyCount}</span>
-              )}
-            </button>
+            {!sidePaneOpen && (
+              <button
+                type="button"
+                className="chat-icon-btn chat-pane-toggle-btn"
+                title={
+                  gitStats.dirtyCount > 0
+                    ? `${t("ws.showTab")} (${gitStats.dirtyCount}) (⌘\\)`
+                    : `${t("ws.showTab")} (⌘\\)`
+                }
+                aria-label={t("ws.showTab")}
+                onClick={toggleSidePane}
+              >
+                <PanelRightOpen size={15} />
+                {gitStats.dirtyCount > 0 && <span className="chat-pane-dirty-dot" />}
+              </button>
+            )}
           </div>
         </header>
 
@@ -3105,14 +3114,22 @@ export function AssistantChatTab({
       {/* Resizer + Side Pane đa tab bên phải */}
       {sidePaneOpen && (
         <>
+          {!sidePaneFullView && (
+            <div
+              className={`ws-resizer ${resizingPane ? "dragging" : ""}`}
+              onMouseDown={(e) => {
+                e.preventDefault();
+                startPaneResize(e.clientX);
+              }}
+            />
+          )}
           <div
-            className={`ws-resizer ${resizingPane ? "dragging" : ""}`}
-            onMouseDown={(e) => {
-              e.preventDefault();
-              startPaneResize(e.clientX);
-            }}
-          />
-          <div style={{ width: sidePaneWidth, flex: `0 0 ${sidePaneWidth}px`, minHeight: 0, display: "flex" }}>
+            style={
+              sidePaneFullView
+                ? { flex: "1 1 auto", minWidth: 0, minHeight: 0, display: "flex" }
+                : { width: sidePaneWidth, flex: `0 0 ${sidePaneWidth}px`, minHeight: 0, display: "flex" }
+            }
+          >
             <WorkspaceSidePane
               project={activeProject}
               projects={projects}
@@ -3121,7 +3138,12 @@ export function AssistantChatTab({
               pendingOpenFile={pendingOpenFile}
               pendingTabSwitch={pendingTabSwitch}
               onConsumePendingTab={() => setPendingTabSwitch(null)}
+              fullView={sidePaneFullView}
+              onToggleFullView={() => setSidePaneFullView((prev) => !prev)}
+              threadListOpen={threadListOpen}
+              onToggleThreadList={toggleThreadList}
               onClosePane={() => {
+                setSidePaneFullView(false);
                 setSidePaneOpen(false);
                 try {
                   window.localStorage.setItem("codex_hub_ws_pane_open_v1", "0");
@@ -3130,6 +3152,7 @@ export function AssistantChatTab({
                 }
               }}
               onAskAi={(promptText) => {
+                setSidePaneFullView(false);
                 setComposerText(promptText);
                 window.setTimeout(() => {
                   const el = textareaRef.current;

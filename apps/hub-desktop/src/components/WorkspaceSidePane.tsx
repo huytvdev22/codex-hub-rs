@@ -20,6 +20,11 @@ import {
   FolderPlus,
   GitBranch,
   Loader2,
+  Maximize2,
+  MessageSquare,
+  Minimize2,
+  PanelLeftOpen,
+  PanelRightClose,
   Plus,
   RefreshCw,
   RotateCcw,
@@ -202,6 +207,10 @@ export function WorkspaceSidePane({
   pendingOpenFile,
   pendingTabSwitch,
   onConsumePendingTab,
+  fullView = false,
+  onToggleFullView,
+  threadListOpen = true,
+  onToggleThreadList,
   onClosePane,
   onAskAi,
   onGitStatsChange,
@@ -214,6 +223,10 @@ export function WorkspaceSidePane({
   pendingOpenFile: { path: string; startLine?: number; endLine?: number; seq: number } | null;
   pendingTabSwitch: { kind: "new" | "files" | "changes" | "terminal"; seq: number } | null;
   onConsumePendingTab?: () => void;
+  fullView?: boolean;
+  onToggleFullView?: () => void;
+  threadListOpen?: boolean;
+  onToggleThreadList?: () => void;
   onClosePane: () => void;
   onAskAi: (promptText: string) => void;
   onGitStatsChange?: (stats: {
@@ -900,9 +913,38 @@ export function WorkspaceSidePane({
   const dirtyCount = gitDiff?.files.length ?? project?.dirtyCount ?? 0;
 
   return (
-    <aside className="ws-side-pane" aria-label={t("ws.sidePaneAria")}>
+    <aside
+      className={`ws-side-pane ${fullView ? "full-view" : ""}`}
+      aria-label={t("ws.sidePaneAria")}
+    >
       {/* Thanh tab trên cùng */}
       <div className="ws-tabbar">
+        {fullView && (
+          <div className="ws-full-crumb">
+            {!threadListOpen && onToggleThreadList && (
+              <button
+                type="button"
+                className="chat-icon-btn"
+                title={t("assistant.chat.toggleThreads")}
+                aria-label={t("assistant.chat.toggleThreads")}
+                onClick={onToggleThreadList}
+              >
+                <PanelLeftOpen size={14} />
+              </button>
+            )}
+            <button
+              type="button"
+              className="ws-full-back-btn"
+              title={t("ws.exitFullView")}
+              onClick={onToggleFullView}
+            >
+              <MessageSquare size={13} />
+              <span>Chat</span>
+            </button>
+            <ChevronRight size={12} className="ws-full-sep" />
+          </div>
+        )}
+
         <div className="ws-tabbar-scroll">
           {tabs.map((tab) => {
             const isActive = tab.id === activeTab?.id;
@@ -954,15 +996,40 @@ export function WorkspaceSidePane({
           </button>
         </div>
 
-        <button
-          type="button"
-          className="chat-icon-btn ws-pane-close-btn"
-          title={t("ws.hideTab")}
-          aria-label={t("ws.hideTab")}
-          onClick={onClosePane}
-        >
-          <X size={14} />
-        </button>
+        {fullView ? (
+          <button
+            type="button"
+            className="ws-exit-full-btn"
+            title={t("ws.exitFullView")}
+            onClick={onToggleFullView}
+          >
+            <Minimize2 size={12} />
+            <span>{t("ws.exitFullView")}</span>
+          </button>
+        ) : (
+          <div className="ws-tabbar-actions">
+            {onToggleFullView && (
+              <button
+                type="button"
+                className="chat-icon-btn"
+                title={t("ws.fullView")}
+                aria-label={t("ws.fullView")}
+                onClick={onToggleFullView}
+              >
+                <Maximize2 size={13} />
+              </button>
+            )}
+            <button
+              type="button"
+              className="chat-icon-btn ws-pane-toggle-active"
+              title={`${t("ws.hideTab")} (⌘\\)`}
+              aria-label={t("ws.hideTab")}
+              onClick={onClosePane}
+            >
+              <PanelRightClose size={14} />
+            </button>
+          </div>
+        )}
       </div>
 
       {/* Nội dung chính */}
