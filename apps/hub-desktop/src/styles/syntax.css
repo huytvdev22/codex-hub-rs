@@ -1,0 +1,141 @@
+/* Tô màu cú pháp (Syntax Highlighting) chuẩn IDE — đồng bộ Light & Dark Mode */
+
+:root {
+  --syn-comment: #6a737d;
+  --syn-punctuation: #57606a;
+  --syn-keyword: #cf222e;
+  --syn-operator: #8250df;
+  --syn-string: #0a3069;
+  --syn-number: #0550ae;
+  --syn-boolean: #0550ae;
+  --syn-function: #8250df;
+  --syn-class: #953800;
+  --syn-tag: #116329;
+  --syn-attr-name: #0550ae;
+  --syn-attr-value: #0a3069;
+  --syn-property: #0550ae;
+  --syn-selector: #116329;
+  --syn-variable: #953800;
+  --syn-regex: #116329;
+  --syn-macro: #8250df;
+  --syn-inserted-bg: rgb(22 163 74 / 12%);
+  --syn-inserted-fg: #116329;
+  --syn-deleted-bg: rgb(220 38 38 / 12%);
+  --syn-deleted-fg: #b42318;
+}
+
+:root[data-theme="dark"] {
+  --syn-comment: #7f8c9a;
+  --syn-punctuation: #abb2bf;
+  --syn-keyword: #ff7b72;
+  --syn-operator: #79c0ff;
+  --syn-string: #a5d6ff;
+  --syn-number: #f2cc60;
+  --syn-boolean: #ffab70;
+  --syn-function: #d2a8ff;
+  --syn-class: #ffa657;
+  --syn-tag: #7ee787;
+  --syn-attr-name: #79c0ff;
+  --syn-attr-value: #a5d6ff;
+  --syn-property: #79c0ff;
+  --syn-selector: #7ee787;
+  --syn-variable: #ffa657;
+  --syn-regex: #7ee787;
+  --syn-macro: #d2a8ff;
+  --syn-inserted-bg: rgb(40 181 97 / 18%);
+  --syn-inserted-fg: #7ee787;
+  --syn-deleted-bg: rgb(239 68 68 / 18%);
+  --syn-deleted-fg: #ffa198;
+}
+
+.tok-comment,
+.tok-prolog,
+.tok-doctype,
+.tok-cdata {
+  color: var(--syn-comment);
+  font-style: italic;
+}
+
+.tok-punctuation {
+  color: var(--syn-punctuation);
+}
+
+.tok-keyword,
+.tok-atrule,
+.tok-important {
+  color: var(--syn-keyword);
+}
+
+.tok-important {
+  font-weight: 600;
+}
+
+.tok-operator,
+.tok-entity,
+.tok-url {
+  color: var(--syn-operator);
+}
+
+.tok-string,
+.tok-char,
+.tok-attr-value {
+  color: var(--syn-string);
+}
+
+.tok-number {
+  color: var(--syn-number);
+}
+
+.tok-boolean,
+.tok-constant,
+.tok-symbol {
+  color: var(--syn-boolean);
+}
+
+.tok-function,
+.tok-macro {
+  color: var(--syn-function);
+}
+
+.tok-class-name,
+.tok-builtin,
+.tok-namespace {
+  color: var(--syn-class);
+}
+
+.tok-tag {
+  color: var(--syn-tag);
+}
+
+.tok-selector {
+  color: var(--syn-selector);
+}
+
+.tok-attr-name,
+.tok-property {
+  color: var(--syn-property);
+}
+
+.tok-variable {
+  color: var(--syn-variable);
+}
+
+.tok-regex {
+  color: var(--syn-regex);
+}
+
+.tok-inserted {
+  color: var(--syn-inserted-fg);
+  background: var(--syn-inserted-bg);
+  border-radius: 2px;
+}
+
+.tok-deleted {
+  color: var(--syn-deleted-fg);
+  background: var(--syn-deleted-bg);
+  border-radius: 2px;
+}
+
+.syn-code {
+  display: block;
+}

@@ -226,12 +226,16 @@ pub enum AssistantTurnEvent {
     ToolStart {
         step: usize,
         tool_name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<String>,
     },
     ToolDone {
         step: usize,
         tool_name: String,
         ok: bool,
         summary: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<String>,
     },
     FocusUpdated {
         text: String,
@@ -322,41 +326,152 @@ pub struct AssistantChatResult {
     pub steps: Vec<StepChecklistItem>,
 }
 
+const TOOL_TARGET_MAX_CHARS: usize = 140;
+
+fn parse_exec_command_failed(output: &str) -> bool {
+    let Some(first_line) = output.lines().next().map(str::trim) else {
+        return false;
+    };
+    let rest = first_line
+        .strip_prefix("Exit code:")
+        .or_else(|| first_line.strip_prefix("exit code:"));
+    let Some(code_str) = rest else {
+        return false;
+    };
+    let token = code_str.split_whitespace().next().unwrap_or("");
+    matches!(token.parse::<i32>(), Ok(code) if code != 0)
+}
+
 fn short_single_line(raw: &str, max_chars: usize) -> String {
     let first = raw
         .lines()
         .find(|l| !l.trim().is_empty())
         .unwrap_or("")
-        .trim();
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
     let count = first.chars().count();
     if count <= max_chars {
-        first.to_string()
+        first
     } else {
         let head: String = first.chars().take(max_chars.saturating_sub(1)).collect();
         format!("{head}…")
     }
 }
 
+fn extract_patch_target(raw: &str) -> Option<String> {
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        for prefix in [
+            "*** Update File:",
+            "*** Add File:",
+            "*** Delete File:",
+            "*** Move to:",
+        ] {
+            if let Some(rest) = trimmed.strip_prefix(prefix) {
+                let p = rest.trim();
+                if !p.is_empty() {
+                    return Some(p.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn non_empty_arg_str<'a>(args: &'a Value, keys: &[&str]) -> Option<&'a str> {
+    for key in keys {
+        if let Some(s) = args.get(*key).and_then(Value::as_str) {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed);
+            }
+        }
+    }
+    None
+}
+
 fn extract_tool_target(bare_name: &str, args: &Value) -> Option<String> {
     let lower = bare_name.to_ascii_lowercase();
-    let val = if lower == "exec_command" || lower == "shell_command" {
-        args.get("cmd")
-            .or_else(|| args.get("command"))
-            .and_then(Value::as_str)
-    } else if lower == "read_file" {
-        args.get("path").and_then(Value::as_str)
+    let owned: Option<String> = if lower == "exec_command" || lower == "shell_command" {
+        non_empty_arg_str(args, &["cmd", "command"]).map(str::to_string)
+    } else if lower == "read_file" || lower == "write_file" || lower == "edit_file" {
+        non_empty_arg_str(args, &["path", "file_path", "file", "target_file"]).map(str::to_string)
+    } else if lower == "apply_patch" {
+        non_empty_arg_str(args, &["path", "file_path", "file"])
+            .map(str::to_string)
+            .or_else(|| {
+                non_empty_arg_str(args, &["input", "patch", "diff"]).and_then(extract_patch_target)
+            })
     } else if lower == "session_search" || lower == "tool_search" {
-        args.get("query").and_then(Value::as_str)
+        non_empty_arg_str(args, &["query", "pattern"]).map(str::to_string)
     } else if lower == "memory_manage" {
-        args.get("action").and_then(Value::as_str)
+        let action = non_empty_arg_str(args, &["action"]);
+        let extra = non_empty_arg_str(args, &["content", "target", "tab", "query"]);
+        match (action, extra) {
+            (Some(a), Some(e)) => Some(format!("{a} · {e}")),
+            (Some(a), None) => Some(a.to_string()),
+            (None, Some(e)) => Some(e.to_string()),
+            (None, None) => None,
+        }
+    } else if lower == "skill_manage" {
+        let action = non_empty_arg_str(args, &["action"]);
+        let name = non_empty_arg_str(args, &["name", "skill_name", "id"]);
+        match (action, name) {
+            (Some(a), Some(n)) => Some(format!("{a} · {n}")),
+            (Some(a), None) => Some(a.to_string()),
+            (None, Some(n)) => Some(n.to_string()),
+            (None, None) => None,
+        }
+    } else if lower == "cronjob_manage" {
+        let action = non_empty_arg_str(args, &["action"]);
+        let label = non_empty_arg_str(args, &["title", "id", "name"]);
+        match (action, label) {
+            (Some(a), Some(l)) => Some(format!("{a} · {l}")),
+            (Some(a), None) => Some(a.to_string()),
+            (None, Some(l)) => Some(l.to_string()),
+            (None, None) => None,
+        }
+    } else if lower == "assistant_send_photo" || lower == "assistant_send_file" {
+        non_empty_arg_str(args, &["path", "file_path", "caption"]).map(str::to_string)
     } else {
-        args.get("path")
-            .or_else(|| args.get("file_path"))
-            .or_else(|| args.get("url"))
-            .or_else(|| args.get("query"))
-            .and_then(Value::as_str)
+        non_empty_arg_str(
+            args,
+            &[
+                "command",
+                "cmd",
+                "path",
+                "file_path",
+                "url",
+                "query",
+                "pattern",
+                "action",
+                "title",
+                "name",
+                "text",
+                "app",
+                "window",
+                "target",
+            ],
+        )
+        .map(str::to_string)
+        .or_else(|| {
+            let map = args.as_object()?;
+            for (k, v) in map {
+                match v {
+                    Value::String(s) if !s.trim().is_empty() => {
+                        return Some(format!("{k}={}", s.trim()));
+                    }
+                    Value::Number(n) => return Some(format!("{k}={n}")),
+                    Value::Bool(b) => return Some(format!("{k}={b}")),
+                    _ => continue,
+                }
+            }
+            None
+        })
     };
-    val.map(|s| short_single_line(s, 64))
+    owned
+        .map(|s| short_single_line(&s, TOOL_TARGET_MAX_CHARS))
         .filter(|s| !s.is_empty())
 }
 
@@ -1268,10 +1383,12 @@ impl AssistantService {
                                 .trim()
                                 .strip_prefix("functions.")
                                 .unwrap_or(call.name.trim());
+                            let target = extract_tool_target(bare_name, &call.arguments);
                             if let Some(tx) = &opts.progress_tx {
                                 let _ = tx.send(AssistantTurnEvent::ToolStart {
                                     step: step + 1,
                                     tool_name: bare_name.to_string(),
+                                    target: target.clone(),
                                 });
                             }
                             let sig = format!(
@@ -1396,7 +1513,10 @@ impl AssistantService {
                                     )
                                     .await
                                     {
-                                        Ok(out) => (true, out),
+                                        Ok(out) => {
+                                            let ok = !parse_exec_command_failed(&out);
+                                            (ok, out)
+                                        }
                                         Err(err) => (false, format!("Error: {err}")),
                                     }
                                 } else {
@@ -1469,13 +1589,12 @@ impl AssistantService {
                                 .chars()
                                 .take(140)
                                 .collect();
-                            let target = extract_tool_target(bare_name, &call.arguments);
                             tool_events.push(ToolExecutionRecord {
                                 step: step + 1,
                                 tool_name: bare_name.to_string(),
                                 ok,
                                 summary: short_summary.clone(),
-                                target,
+                                target: target.clone(),
                             });
                             if let Some(tx) = &opts.progress_tx {
                                 let _ = tx.send(AssistantTurnEvent::ToolDone {
@@ -1483,6 +1602,7 @@ impl AssistantService {
                                     tool_name: bare_name.to_string(),
                                     ok,
                                     summary: short_summary,
+                                    target,
                                 });
                             }
                             self.append_audit(
@@ -2679,5 +2799,50 @@ mod tests {
         assert_eq!(steps[1].status, StepChecklistStatus::Done);
         assert_eq!(steps[2].status, StepChecklistStatus::InProgress);
         assert_eq!(focus.as_deref(), Some("Hoàn thiện UI"));
+    }
+
+    #[test]
+    fn parse_exec_command_failed_detects_nonzero_exit_code() {
+        assert!(!parse_exec_command_failed("Exit code: 0\nok\n"));
+        assert!(parse_exec_command_failed(
+            "Exit code: 128\nfatal: not a git repository"
+        ));
+        assert!(parse_exec_command_failed("exit code: 1\nsome error"));
+        assert!(!parse_exec_command_failed("plain text output"));
+    }
+
+    #[test]
+    fn extract_tool_target_supports_long_cmds_learning_and_mcp_args() {
+        let long_cmd = "ls -la && ".repeat(20);
+        let t =
+            extract_tool_target("exec_command", &json!({ "cmd": long_cmd })).expect("exec target");
+        assert!(t.chars().count() <= TOOL_TARGET_MAX_CHARS);
+        assert!(t.ends_with('…'));
+
+        let mem = extract_tool_target(
+            "memory_manage",
+            &json!({ "action": "add", "content": "Ưa thích giao diện Emerald Dark" }),
+        )
+        .expect("memory target");
+        assert!(mem.contains("add"));
+        assert!(mem.contains("Emerald Dark"));
+
+        let mcp = extract_tool_target(
+            "mcp__agent-desktop__desktop_screenshot",
+            &json!({ "app": "Codex Hub" }),
+        )
+        .expect("mcp target");
+        assert_eq!(mcp, "Codex Hub");
+
+        let mcp_fallback = extract_tool_target("mcp__custom__do_work", &json!({ "display_id": 2 }))
+            .expect("mcp fallback");
+        assert_eq!(mcp_fallback, "display_id=2");
+
+        let patch = extract_tool_target(
+            "apply_patch",
+            &json!({ "input": "*** Begin Patch\n*** Update File: src/app.js\n@@\n" }),
+        )
+        .expect("patch target");
+        assert_eq!(patch, "src/app.js");
     }
 }

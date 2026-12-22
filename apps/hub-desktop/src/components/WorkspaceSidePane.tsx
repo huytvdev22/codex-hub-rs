@@ -40,6 +40,8 @@ import {
   streamProjectTerminal,
 } from "../lib/api";
 import { useI18n } from "../lib/i18n";
+import { renderHighlightedLine, tokenizeCodeLines } from "../lib/codeHighlight";
+import { FileTypeIcon } from "./FileTypeIcon";
 
 export type WorkspaceTabKind = "new" | "files" | "changes" | "terminal" | "file";
 
@@ -396,6 +398,13 @@ export function WorkspaceSidePane({
   // Cuộn tới dòng được highlight sau khi nạp xong nội dung file.
   const activeFileData =
     activeTab?.kind === "file" && activeTab.filePath ? fileCache[activeTab.filePath] : undefined;
+  const highlightedLines = useMemo(
+    () =>
+      activeFileData && !activeFileData.isBinary
+        ? tokenizeCodeLines(activeFileData.content, activeTab?.filePath)
+        : null,
+    [activeFileData, activeTab?.filePath],
+  );
   useEffect(() => {
     if (activeTab?.kind !== "file" || !activeTab.startLine || !activeFileData) return;
     const timer = window.setTimeout(() => {
@@ -589,11 +598,13 @@ export function WorkspaceSidePane({
     onAskAi(prompt);
   };
 
-  const renderTabIcon = (kind: WorkspaceTabKind) => {
-    if (kind === "files") return <FolderOpen size={12} />;
-    if (kind === "changes") return <FileDiff size={12} />;
-    if (kind === "terminal") return <TerminalIcon size={12} />;
-    if (kind === "file") return <FileCode2 size={12} />;
+  const renderTabIcon = (tab: WorkspaceTabItem) => {
+    if (tab.kind === "files") return <FolderOpen size={12} />;
+    if (tab.kind === "changes") return <FileDiff size={12} />;
+    if (tab.kind === "terminal") return <TerminalIcon size={12} />;
+    if (tab.kind === "file") {
+      return <FileTypeIcon name={tab.filePath || tab.title} size={13} />;
+    }
     return <Plus size={12} />;
   };
 
@@ -618,7 +629,7 @@ export function WorkspaceSidePane({
                   className="ws-tab-btn"
                   onClick={() => setActiveTabId(tab.id)}
                 >
-                  <span className="ws-tab-icon">{renderTabIcon(tab.kind)}</span>
+                  <span className="ws-tab-icon">{renderTabIcon(tab)}</span>
                   <span className="ws-tab-title">{tab.title}</span>
                   {tab.kind === "changes" && dirtyCount > 0 && (
                     <span className="ws-tab-badge">{dirtyCount}</span>
@@ -727,7 +738,7 @@ export function WorkspaceSidePane({
                       setHomeQuery("");
                     }}
                   >
-                    <FileCode2 size={13} />
+                    <FileTypeIcon name={entry.name} size={13} />
                     <span className="ws-home-result-name">{entry.name}</span>
                     <span className="mono ws-home-result-path">{entry.path}</span>
                   </button>
@@ -812,7 +823,7 @@ export function WorkspaceSidePane({
                     {entry.isDir ? (
                       <Folder size={13} className="ws-tree-icon dir" />
                     ) : (
-                      <FileCode2 size={13} className="ws-tree-icon" />
+                      <FileTypeIcon name={entry.name} size={14} className="ws-tree-icon" />
                     )}
                     <span className="ws-tree-name">{entry.name}</span>
                     {!entry.isDir && entry.sizeBytes > 0 && (
@@ -921,7 +932,11 @@ export function WorkspaceSidePane({
                       className={`ws-code-line ${isHighlighted ? "highlight" : ""}`}
                     >
                       <span className="ws-line-no">{lineNo}</span>
-                      <span className="ws-line-text">{line || " "}</span>
+                      <span className="ws-line-text">
+                        {highlightedLines && highlightedLines[idx]
+                          ? renderHighlightedLine(highlightedLines[idx], lineNo)
+                          : line || " "}
+                      </span>
                     </div>
                   );
                 })}
@@ -1000,6 +1015,7 @@ export function WorkspaceSidePane({
                           <span className={`ws-git-badge st-${f.status === "?" ? "u" : f.status.toLowerCase()}`}>
                             {f.status}
                           </span>
+                          <FileTypeIcon name={f.path} size={13} />
                           <span className="ws-diff-file-path mono" title={f.path}>
                             {f.path}
                           </span>

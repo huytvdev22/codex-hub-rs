@@ -40,7 +40,6 @@ import {
   Sparkles,
   Square,
   Trash2,
-  Wrench,
   X,
 } from "lucide-react";
 import {
@@ -68,6 +67,7 @@ import {
 import { LiveStepsCard } from "./LiveStepsCard";
 import { FileLinkTarget, MarkdownView } from "./MarkdownView";
 import { ModelThinkingPicker } from "./ModelThinkingPicker";
+import { RunningToolInfo, ToolActivityCard } from "./ToolActivityCard";
 import { WorkspaceSidePane } from "./WorkspaceSidePane";
 
 type SourceFilter = "all" | "desktop" | "telegram" | "cron";
@@ -241,45 +241,6 @@ const MediaAttachment = memo(function MediaAttachment({
   );
 });
 
-const ToolCallsCard = memo(function ToolCallsCard({
-  tools,
-  defaultOpen = false,
-}: {
-  tools: ToolExecutionEventItem[];
-  defaultOpen?: boolean;
-}) {
-  const { t } = useI18n();
-  const [open, setOpen] = useState(defaultOpen);
-  if (tools.length === 0) return null;
-
-  return (
-    <div className="chat-tools-card">
-      <button
-        type="button"
-        className="chat-tools-toggle"
-        onClick={() => setOpen((prev) => !prev)}
-      >
-        {open ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-        <Wrench size={12} />
-        <span>{t("assistant.chat.toolsUsed").replace("{n}", String(tools.length))}</span>
-      </button>
-      {open && (
-        <div className="chat-tools-list">
-          {tools.map((ev, idx) => (
-            <div key={`${ev.step}-${ev.toolName}-${idx}`} className="chat-tool-row">
-              <span className={`badge ${ev.ok ? "ready" : "error"}`}>
-                {ev.ok ? "OK" : "ERR"}
-              </span>
-              <span className="mono chat-tool-name">{ev.toolName}</span>
-              <span className="chat-tool-summary">{ev.summary}</span>
-            </div>
-          ))}
-        </div>
-      )}
-    </div>
-  );
-});
-
 const MessageRow = memo(function MessageRow({
   m,
   isLastAssistant,
@@ -301,7 +262,8 @@ const MessageRow = memo(function MessageRow({
   onOpenFileLink: (target: FileLinkTarget) => void;
   onViewChanges: () => void;
 }) {
-  const { t } = useI18n();
+  const { lang, t } = useI18n();
+  const isVi = lang === "vi";
   const [copied, setCopied] = useState(false);
   const isUser = m.role === "user";
   const { tools, steps } = useMemo(
@@ -429,7 +391,27 @@ const MessageRow = memo(function MessageRow({
               }
             />
           )}
-          {tools.length > 0 && <ToolCallsCard tools={tools} />}
+          {tools.length > 0 && (
+            <ToolActivityCard
+              tools={tools}
+              isVi={isVi}
+              onOpenFileLink={onOpenFileLink}
+            />
+          )}
+
+          <MarkdownView content={m.content} onOpenFileLink={onOpenFileLink} />
+
+          {m.attachments && m.attachments.length > 0 && (
+            <div className="chat-att-grid">
+              {m.attachments.map((att, idx) => (
+                <MediaAttachment
+                  key={`${att.relativePath}-${idx}`}
+                  att={att}
+                  onPreview={onPreview}
+                />
+              ))}
+            </div>
+          )}
 
           {maybeChangedFiles && (
             <div className="chat-view-changes-bar">
@@ -444,20 +426,6 @@ const MessageRow = memo(function MessageRow({
               >
                 {t("ws.viewChanges")}
               </button>
-            </div>
-          )}
-
-          <MarkdownView content={m.content} onOpenFileLink={onOpenFileLink} />
-
-          {m.attachments && m.attachments.length > 0 && (
-            <div className="chat-att-grid">
-              {m.attachments.map((att, idx) => (
-                <MediaAttachment
-                  key={`${att.relativePath}-${idx}`}
-                  att={att}
-                  onPreview={onPreview}
-                />
-              ))}
             </div>
           )}
 
@@ -701,6 +669,7 @@ export function AssistantChatTab({
   const [liveFocus, setLiveFocus] = useState("");
   const [liveSteps, setLiveSteps] = useState<StepChecklistItem[]>([]);
   const [liveTool, setLiveTool] = useState("");
+  const [liveRunningTool, setLiveRunningTool] = useState<RunningToolInfo | null>(null);
   const [liveTools, setLiveTools] = useState<ToolExecutionEventItem[]>([]);
   const [liveAttachments, setLiveAttachments] = useState<ChatAttachmentItem[]>([]);
   const [elapsedSec, setElapsedSec] = useState(0);
@@ -1554,6 +1523,7 @@ export function AssistantChatTab({
     setLiveFocus("");
     setLiveSteps([]);
     setLiveTool("");
+    setLiveRunningTool(null);
     setLiveTools([]);
     setLiveAttachments([]);
 
@@ -1587,9 +1557,11 @@ export function AssistantChatTab({
           },
           onToolStart: (ev) => {
             setLiveTool(ev.toolName);
+            setLiveRunningTool({ toolName: ev.toolName, target: ev.target ?? null });
           },
           onToolDone: (ev) => {
             setLiveTool("");
+            setLiveRunningTool(null);
             setLiveTools((prev) => [...prev, ev]);
           },
           onAttachment: (att) => {
@@ -1626,6 +1598,7 @@ export function AssistantChatTab({
       setLiveFocus("");
       setLiveSteps([]);
       setLiveTool("");
+      setLiveRunningTool(null);
     }
   };
 
@@ -2274,7 +2247,15 @@ export function AssistantChatTab({
                     stopLabel={t("assistant.chat.stop")}
                     onStop={() => void handleStop()}
                   />
-                  {liveTools.length > 0 && <ToolCallsCard tools={liveTools} />}
+                  {(liveTools.length > 0 || liveRunningTool) && (
+                    <ToolActivityCard
+                      tools={liveTools}
+                      runningTool={liveRunningTool}
+                      defaultOpen
+                      isVi={isVi}
+                      onOpenFileLink={handleOpenFileLink}
+                    />
+                  )}
                   {liveAttachments.length > 0 && (
                     <div className="chat-att-grid">
                       {liveAttachments.map((att, idx) => (

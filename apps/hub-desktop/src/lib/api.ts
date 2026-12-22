@@ -965,7 +965,7 @@ export interface DesktopChatStreamCallbacks {
   onPhase?: (ev: { phase: string; label: string }) => void;
   onFocus?: (ev: { text: string }) => void;
   onSteps?: (ev: { steps: StepChecklistItem[] }) => void;
-  onToolStart?: (ev: { step: number; toolName: string }) => void;
+  onToolStart?: (ev: { step: number; toolName: string; target?: string | null }) => void;
   onToolDone?: (ev: ToolExecutionEventItem) => void;
   onAttachment?: (att: ChatAttachmentItem) => void;
   onFinal?: (res: DesktopChatFinalEvent) => void;

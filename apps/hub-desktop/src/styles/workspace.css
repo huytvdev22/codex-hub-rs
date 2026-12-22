@@ -1589,3 +1589,216 @@
   font-size: 11.5px;
   gap: 4px;
 }
+
+/* ToolActivityCard — bố cục thanh dẫn dọc kiểu Codex Desktop */
+.tool-activity-card {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 2px 0;
+}
+
+.tool-activity-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  align-self: flex-start;
+  padding: 3px 6px 3px 2px;
+  border: 0;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  font-weight: 500;
+  border-radius: 6px;
+  cursor: pointer;
+  transition: color var(--duration-micro), background var(--duration-micro);
+}
+
+.tool-activity-toggle:hover {
+  color: var(--text-primary);
+  background: var(--bg-control-hover);
+}
+
+.tool-activity-head-icon {
+  display: inline-flex;
+  align-items: center;
+  color: var(--text-tertiary);
+}
+
+.tool-activity-head-text {
+  white-space: nowrap;
+}
+
+.tool-activity-chevron {
+  display: inline-flex;
+  align-items: center;
+  color: var(--text-tertiary);
+}
+
+.tool-activity-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 2px 0 4px 7px;
+  padding-left: 12px;
+  border-left: 1.5px solid var(--border);
+}
+
+.tool-activity-item {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.tool-activity-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  width: 100%;
+  min-width: 0;
+  padding: 3px 6px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+  transition: background var(--duration-micro), color var(--duration-micro);
+}
+
+.tool-activity-row:hover {
+  background: var(--bg-control-hover);
+  color: var(--text-primary);
+}
+
+.tool-activity-row.static {
+  cursor: default;
+}
+
+.tool-activity-row.static:hover {
+  background: transparent;
+  color: var(--text-secondary);
+}
+
+.tool-activity-row-icon {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  color: var(--text-tertiary);
+}
+
+.tool-activity-row-icon.is-error {
+  color: var(--danger);
+}
+
+.tool-activity-row-icon.running {
+  color: var(--primary);
+}
+
+.tool-activity-row-text {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+}
+
+.tool-activity-verb {
+  flex-shrink: 0;
+  font-weight: 500;
+  color: var(--text-secondary);
+}
+
+.tool-activity-item.is-error .tool-activity-verb {
+  color: var(--danger);
+}
+
+.tool-activity-arg {
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11.5px;
+  color: var(--text-tertiary);
+}
+
+.tool-activity-row:hover .tool-activity-arg {
+  color: var(--text-secondary);
+}
+
+.tool-activity-err-badge {
+  flex-shrink: 0;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1.4;
+  background: rgb(220 38 38 / 12%);
+  color: var(--danger);
+}
+
+.tool-activity-detail {
+  margin: 2px 0 4px 20px;
+  padding: 7px 9px;
+  border-radius: 7px;
+  border: 1px solid var(--border-light);
+  background: var(--bg-elevated);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  user-select: text;
+}
+
+.tool-activity-detail-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 10.5px;
+  color: var(--text-tertiary);
+}
+
+.tool-activity-open-btn {
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+  color: var(--primary);
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 1px 7px;
+  border-radius: 5px;
+  cursor: pointer;
+}
+
+.tool-activity-open-btn:hover {
+  background: var(--primary-soft);
+}
+
+.tool-activity-detail-line {
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--text-primary);
+  word-break: break-word;
+  white-space: pre-wrap;
+}
+
+.tool-activity-detail-line.muted {
+  color: var(--text-secondary);
+}
+
+/* Canh icon file trong header Markdown code block và clickable file link */
+.md-code-lang {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.md-file-link .file-type-icon {
+  vertical-align: middle;
+}
+
+.chat-assistant-body .chat-view-changes-bar {
+  margin-top: 6px;
+}

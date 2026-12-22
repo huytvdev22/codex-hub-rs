@@ -667,18 +667,18 @@ pub async fn admin_assistant_chat_send(
                     _ = done_rx.changed() => break,
                     evt = tool_rx.recv() => {
                         match evt {
-                            Some(AssistantTurnEvent::ToolStart { step, tool_name }) => {
+                            Some(AssistantTurnEvent::ToolStart { step, tool_name, target }) => {
                                 let _ = forward_tx.send(
                                     Event::default()
                                         .event("tool_start")
-                                        .data(json!({ "step": step, "toolName": tool_name }).to_string()),
+                                        .data(json!({ "step": step, "toolName": tool_name, "target": target }).to_string()),
                                 );
                             }
-                            Some(AssistantTurnEvent::ToolDone { step, tool_name, ok, summary }) => {
+                            Some(AssistantTurnEvent::ToolDone { step, tool_name, ok, summary, target }) => {
                                 let _ = forward_tx.send(
                                     Event::default()
                                         .event("tool_done")
-                                        .data(json!({ "step": step, "toolName": tool_name, "ok": ok, "summary": summary }).to_string()),
+                                        .data(json!({ "step": step, "toolName": tool_name, "ok": ok, "summary": summary, "target": target }).to_string()),
                                 );
                             }
                             Some(AssistantTurnEvent::FocusUpdated { text }) => {

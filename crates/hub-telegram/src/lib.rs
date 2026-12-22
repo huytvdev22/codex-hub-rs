@@ -2456,7 +2456,7 @@ async fn run_assistant_turn(
                 let next_label: Option<String> = tokio::select! {
                     _ = done_rx.changed() => break,
                     tool_evt = tool_rx.recv() => match tool_evt {
-                        Some(AssistantTurnEvent::ToolStart { step, tool_name }) => {
+                        Some(AssistantTurnEvent::ToolStart { step, tool_name, .. }) => {
                             Some(format!("🔧 Bước {step}: đang gọi {tool_name}..."))
                         }
                         Some(AssistantTurnEvent::ToolDone { step, tool_name, ok, .. }) => {

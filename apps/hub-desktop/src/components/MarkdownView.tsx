@@ -1,5 +1,7 @@
 import { Fragment, memo, ReactNode, useMemo, useState } from "react";
-import { Check, Copy, FileCode2 } from "lucide-react";
+import { Check, Copy } from "lucide-react";
+import { HighlightedCodeBlock, langToSampleFilename } from "../lib/codeHighlight";
+import { FileTypeIcon } from "./FileTypeIcon";
 
 export interface FileLinkTarget {
   path: string;
@@ -134,7 +136,7 @@ function renderInline(
                 }
                 onClick={() => onOpenFileLink(fileTarget)}
               >
-                <FileCode2 size={11} className="md-file-link-icon" />
+                <FileTypeIcon name={fileTarget.path} size={13} className="md-file-link-icon" />
                 <span>{label}</span>
               </button>,
             );
@@ -305,14 +307,17 @@ function CodeBlock({ lang, code }: { lang: string; code: string }) {
   return (
     <div className="md-code-block">
       <div className="md-code-head">
-        <span className="mono">{lang || "text"}</span>
+        <span className="md-code-lang mono">
+          <FileTypeIcon name={langToSampleFilename(lang)} size={13} />
+          <span>{lang || "text"}</span>
+        </span>
         <button type="button" className="md-copy-btn" onClick={() => void handleCopy()}>
           {copied ? <Check size={12} /> : <Copy size={12} />}
           <span>{copied ? "Copied" : "Copy"}</span>
         </button>
       </div>
       <pre className="md-code-pre mono">
-        <code>{code}</code>
+        <HighlightedCodeBlock code={code} langOrPath={lang} />
       </pre>
     </div>
   );
