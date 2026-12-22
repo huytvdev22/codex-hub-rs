@@ -14,6 +14,7 @@ import {
   ArrowDown,
   ArrowUp,
   Bot,
+  Box,
   Check,
   ChevronDown,
   ChevronRight,
@@ -29,6 +30,7 @@ import {
   PanelLeftOpen,
   PanelRightClose,
   PanelRightOpen,
+  Paperclip,
   Pencil,
   Pin,
   PinOff,
@@ -39,6 +41,7 @@ import {
   ShieldCheck,
   Sparkles,
   Square,
+  Terminal,
   Trash2,
   X,
 } from "lucide-react";
@@ -65,6 +68,13 @@ import {
   SLASH_COMMANDS,
   SlashCommandDef,
 } from "./ChatCommandPalette";
+import {
+  extractMentionedSkills,
+  filterSkillMentions,
+  findActiveSkillMention,
+  SkillMentionItem,
+  SkillMentionPalette,
+} from "./SkillMentionPalette";
 import { DotsGridSpinner, LiveStepsCard } from "./LiveStepsCard";
 import { FileLinkTarget, MarkdownView } from "./MarkdownView";
 import { ModelThinkingPicker } from "./ModelThinkingPicker";
@@ -726,8 +736,13 @@ export function AssistantChatTab({
   const [savingSafety, setSavingSafety] = useState(false);
 
   const [composerText, setComposerText] = useState("");
+  const [composerCaret, setComposerCaret] = useState(0);
   const [slashIndex, setSlashIndex] = useState(0);
   const [slashDismissed, setSlashDismissed] = useState(false);
+  const [skillMentionIndex, setSkillMentionIndex] = useState(0);
+  const [skillMentionDismissed, setSkillMentionDismissed] = useState(false);
+  const composerTextRef = useRef("");
+  composerTextRef.current = composerText;
   const [pendingImages, setPendingImages] = useState<DesktopImageInput[]>([]);
   const [isDragging, setIsDragging] = useState(false);
 
@@ -1388,6 +1403,81 @@ export function AssistantChatTab({
     setSlashIndex(0);
   }, [slashSuggestions.length, composerText]);
 
+  const activeSkillMention = useMemo(() => {
+    if (skillMentionDismissed) return null;
+    return findActiveSkillMention(composerText, composerCaret);
+  }, [composerText, composerCaret, skillMentionDismissed]);
+
+  const skillSuggestions = useMemo(() => {
+    if (!activeSkillMention) return [];
+    return filterSkillMentions(enabledSkills, activeSkillMention.query);
+  }, [activeSkillMention, enabledSkills]);
+
+  useEffect(() => {
+    setSkillMentionIndex(0);
+  }, [activeSkillMention?.query, skillSuggestions.length]);
+
+  const insertTriggerIntoComposer = useCallback((trigger: "$" | "/") => {
+    setActivePopover(null);
+    if (trigger === "/") {
+      setSlashDismissed(false);
+      setSkillMentionDismissed(true);
+      setComposerText((prev) => (prev.startsWith("/") ? prev : "/"));
+      setComposerCaret(1);
+      window.setTimeout(() => {
+        const el = textareaRef.current;
+        if (!el) return;
+        el.focus();
+        el.setSelectionRange(1, 1);
+      }, 0);
+      return;
+    }
+    setSlashDismissed(true);
+    setSkillMentionDismissed(false);
+    const el = textareaRef.current;
+    const curText = composerTextRef.current;
+    const rawPos =
+      el && document.activeElement === el
+        ? (el.selectionStart ?? curText.length)
+        : curText.length;
+    const safePos = Math.max(0, Math.min(rawPos, curText.length));
+    const before = curText.slice(0, safePos);
+    const after = curText.slice(safePos);
+    const needSpace = before.length > 0 && !/\s$/.test(before);
+    const inserted = needSpace ? " $" : "$";
+    const nextText = `${before}${inserted}${after}`;
+    const nextCaret = before.length + inserted.length;
+    setComposerText(nextText);
+    setComposerCaret(nextCaret);
+    window.setTimeout(() => {
+      const inputEl = textareaRef.current;
+      if (!inputEl) return;
+      inputEl.focus();
+      inputEl.setSelectionRange(nextCaret, nextCaret);
+    }, 0);
+  }, []);
+
+  const handleSelectSkillMention = useCallback(
+    (skill: SkillMentionItem) => {
+      if (!activeSkillMention) return;
+      const before = composerText.slice(0, activeSkillMention.start);
+      const after = composerText.slice(activeSkillMention.end);
+      const token = `$${skill.name} `;
+      const nextText = `${before}${token}${after}`;
+      const nextCaret = before.length + token.length;
+      setComposerText(nextText);
+      setComposerCaret(nextCaret);
+      setSkillMentionDismissed(false);
+      window.setTimeout(() => {
+        const el = textareaRef.current;
+        if (!el) return;
+        el.focus();
+        el.setSelectionRange(nextCaret, nextCaret);
+      }, 0);
+    },
+    [activeSkillMention, composerText],
+  );
+
   const pushLocalCard = useCallback((card: Omit<LocalSystemCard, "id">) => {
     setLocalCards((prev) => {
       const base = card.kind ? prev.filter((c) => c.kind !== card.kind) : prev;
@@ -1600,7 +1690,7 @@ export function AssistantChatTab({
           searchInputRef.current?.focus();
           return true;
         case "skills":
-          setActivePopover("plus");
+          insertTriggerIntoComposer("$");
           return true;
         case "memory":
           onNavigateAssistantTab?.("memory");
@@ -1838,6 +1928,7 @@ export function AssistantChatTab({
       isVi,
       securityFullAccess,
       onRefreshConfig,
+      insertTriggerIntoComposer,
     ],
   );
 
@@ -1873,7 +1964,8 @@ export function AssistantChatTab({
     }
 
     const imagesToSend = [...pendingImages];
-    const skillsToSend = [...selectedSkills];
+    const mentionedSkills = extractMentionedSkills(raw, enabledSkills);
+    const skillsToSend = Array.from(new Set([...selectedSkills, ...mentionedSkills]));
     const optimisticId = -Date.now();
     const optimisticUser: AssistantMessageItem = {
       id: optimisticId,
@@ -1997,6 +2089,38 @@ export function AssistantChatTab({
   };
 
   const handleKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (activeSkillMention && slashSuggestions.length === 0) {
+      if (skillSuggestions.length > 0) {
+        if (e.key === "ArrowDown") {
+          e.preventDefault();
+          setSkillMentionIndex((i) => (i + 1) % skillSuggestions.length);
+          return;
+        }
+        if (e.key === "ArrowUp") {
+          e.preventDefault();
+          setSkillMentionIndex(
+            (i) => (i - 1 + skillSuggestions.length) % skillSuggestions.length,
+          );
+          return;
+        }
+        if (e.key === "Escape") {
+          e.preventDefault();
+          setSkillMentionDismissed(true);
+          return;
+        }
+        if (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey)) {
+          e.preventDefault();
+          const item = skillSuggestions[skillMentionIndex] ?? skillSuggestions[0];
+          if (item) handleSelectSkillMention(item);
+          return;
+        }
+      } else if (activeSkillMention.query === "" && e.key === "Escape") {
+        e.preventDefault();
+        setSkillMentionDismissed(true);
+        return;
+      }
+    }
+
     if (slashSuggestions.length > 0) {
       if (e.key === "ArrowDown") {
         e.preventDefault();
@@ -2684,6 +2808,16 @@ export function AssistantChatTab({
             onHover={setSlashIndex}
             onSelect={handleSelectSlashItem}
           />
+          {activeSkillMention && slashSuggestions.length === 0 && (
+            <SkillMentionPalette
+              skills={skillSuggestions}
+              activeIndex={skillMentionIndex}
+              query={activeSkillMention.query}
+              isVi={isVi}
+              onHover={setSkillMentionIndex}
+              onSelect={handleSelectSkillMention}
+            />
+          )}
 
           <div className="chat-composer-card">
             {(selectedSkills.length > 0 || pendingImages.length > 0) && (
@@ -2725,7 +2859,18 @@ export function AssistantChatTab({
               placeholder={t("assistant.chat.inputPlaceholder")}
               onChange={(e) => {
                 setComposerText(e.target.value);
+                setComposerCaret(e.target.selectionStart ?? e.target.value.length);
                 setSlashDismissed(false);
+                setSkillMentionDismissed(false);
+              }}
+              onClick={(e) => {
+                setComposerCaret(e.currentTarget.selectionStart ?? composerText.length);
+              }}
+              onKeyUp={(e) => {
+                setComposerCaret(e.currentTarget.selectionStart ?? composerText.length);
+              }}
+              onSelect={(e) => {
+                setComposerCaret(e.currentTarget.selectionStart ?? composerText.length);
               }}
               onKeyDown={handleKeyDown}
               onPaste={handlePaste}
@@ -2744,85 +2889,81 @@ export function AssistantChatTab({
                     e.target.value = "";
                   }}
                 />
-                <div ref={plusPopoverRef} className="picker-anchor">
+                <div ref={plusPopoverRef} className="picker-anchor plus-anchor">
                   <button
                     type="button"
                     className={`composer-ghost-btn plus-btn ${activePopover === "plus" ? "active" : ""}`}
-                    title={t("assistant.chat.plusMenuTitle")}
-                    aria-label={t("assistant.chat.plusMenuTitle")}
+                    title={t("assistant.chat.addContext")}
+                    aria-label={t("assistant.chat.addContext")}
                     aria-expanded={activePopover === "plus"}
                     onClick={() =>
                       setActivePopover((prev) => (prev === "plus" ? null : "plus"))
                     }
                   >
                     <Plus size={16} />
-                    {selectedSkills.length > 0 && (
-                      <span className="composer-badge-dot">{selectedSkills.length}</span>
-                    )}
                   </button>
 
                   {activePopover === "plus" && (
                     <div
                       className="picker-popover plus-menu"
-                      role="dialog"
-                      aria-label={t("assistant.chat.plusMenuTitle")}
+                      role="menu"
+                      aria-label={t("assistant.chat.addContext")}
                     >
+                      <div className="plus-menu-title">{t("assistant.chat.addContext")}</div>
                       <button
                         type="button"
-                        className="picker-action-row"
+                        role="menuitem"
+                        className="plus-menu-row"
                         onClick={() => {
                           setActivePopover(null);
                           fileInputRef.current?.click();
                         }}
                       >
-                        <ImagePlus size={15} style={{ flexShrink: 0, color: "var(--primary)" }} />
-                        <div className="picker-action-main">
-                          <span className="picker-action-title">
-                            {t("assistant.chat.attachImage")}
-                          </span>
-                          <span className="picker-safety-desc">
-                            {t("assistant.chat.attachImageSub")}
-                          </span>
-                        </div>
+                        <Paperclip size={15} />
+                        <span>{t("assistant.chat.plusImages")}</span>
                       </button>
-
-                      <div className="picker-divider" />
-
-                      <div className="picker-group-label" style={{ padding: "2px 8px 2px" }}>
-                        {t("assistant.chat.pickSkills")}
-                      </div>
-                      <div className="picker-list">
-                        {enabledSkills.length === 0 ? (
-                          <div className="chat-empty-hint">{t("assistant.chat.noSkills")}</div>
-                        ) : (
-                          enabledSkills.map((sk) => {
-                            const checked = selectedSkills.includes(sk.name);
-                            return (
-                              <label key={sk.id} className="chat-skill-option">
-                                <input
-                                  type="checkbox"
-                                  checked={checked}
-                                  onChange={(e) => {
-                                    if (e.target.checked) {
-                                      setSelectedSkills((prev) => [...prev, sk.name]);
-                                    } else {
-                                      setSelectedSkills((prev) =>
-                                        prev.filter((n) => n !== sk.name),
-                                      );
-                                    }
-                                  }}
-                                />
-                                <div>
-                                  <div className="mono" style={{ fontSize: 12 }}>
-                                    {sk.name}
-                                  </div>
-                                  <div className="chat-skill-desc">{sk.description}</div>
-                                </div>
-                              </label>
-                            );
-                          })
-                        )}
-                      </div>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        className="plus-menu-row"
+                        onClick={() => {
+                          setActivePopover(null);
+                          if (activeProject) {
+                            setSidePaneOpen(true);
+                            setPendingTabSwitch({ kind: "files", seq: wsSeqRef.current++ });
+                            try {
+                              window.localStorage.setItem("codex_hub_ws_pane_open_v1", "1");
+                            } catch {
+                              // Bỏ qua lỗi lưu trữ.
+                            }
+                          } else {
+                            setAddProjectModalOpen(true);
+                          }
+                        }}
+                      >
+                        <Folder size={15} />
+                        <span>{t("assistant.chat.plusFolder")}</span>
+                      </button>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        className="plus-menu-row"
+                        onClick={() => insertTriggerIntoComposer("$")}
+                      >
+                        <Box size={15} />
+                        <span>{t("assistant.chat.plusSkills")}</span>
+                        <span className="plus-menu-kbd mono">$</span>
+                      </button>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        className="plus-menu-row"
+                        onClick={() => insertTriggerIntoComposer("/")}
+                      >
+                        <Terminal size={15} />
+                        <span>{t("assistant.chat.plusActions")}</span>
+                        <span className="plus-menu-kbd mono">/</span>
+                      </button>
                     </div>
                   )}
                 </div>

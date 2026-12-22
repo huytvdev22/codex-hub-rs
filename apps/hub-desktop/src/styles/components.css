@@ -349,6 +349,10 @@ textarea.input {
   position: relative;
 }
 
+.picker-anchor.plus-anchor {
+  position: relative;
+}
+
 .composer-ghost-btn {
   height: 28px;
   border-radius: 8px;
@@ -463,9 +467,53 @@ textarea.input {
 .picker-popover.plus-menu {
   left: 0;
   right: auto;
-  width: 300px;
-  max-width: calc(100% - 4px);
-  max-height: 360px;
+  bottom: calc(100% + 6px);
+  width: 214px;
+  padding: 6px;
+  gap: 2px;
+  border-radius: 14px;
+}
+
+.plus-menu-title {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-tertiary);
+  padding: 3px 10px 5px;
+  user-select: none;
+}
+
+.plus-menu-row {
+  width: 100%;
+  height: 34px;
+  padding: 0 10px;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-primary);
+  font-size: 13px;
+  font-weight: 450;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  text-align: left;
+  cursor: pointer;
+  transition: background var(--duration-micro) var(--ease-enter);
+}
+
+.plus-menu-row svg {
+  color: var(--text-secondary);
+  flex-shrink: 0;
+}
+
+.plus-menu-row:hover {
+  background: var(--bg-control-hover);
+}
+
+.plus-menu-kbd {
+  margin-left: auto;
+  font-size: 11px;
+  color: var(--text-tertiary);
+  opacity: 0.78;
 }
 
 .picker-popover.model-unified {
@@ -1093,4 +1141,88 @@ textarea.input {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+/* Skill Mention Palette khi gõ `$` (kiểu 1 dòng tối giản) */
+.skill-mention-palette {
+  position: absolute;
+  left: 16px;
+  right: 16px;
+  bottom: calc(100% + 6px);
+  max-width: var(--chat-reading-width);
+  margin: 0 auto;
+  background: var(--bg-popover);
+  border: 1px solid var(--border-heavy);
+  border-radius: 14px;
+  box-shadow: var(--shadow-popover);
+  overflow: hidden;
+  z-index: 70;
+}
+
+.skill-mention-list {
+  max-height: 300px;
+  overflow-y: auto;
+  padding: 5px;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.skill-mention-item {
+  width: 100%;
+  height: 34px;
+  padding: 0 10px;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-primary);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  text-align: left;
+  cursor: pointer;
+  font-size: 13px;
+  transition: background var(--duration-micro) var(--ease-enter);
+}
+
+.skill-mention-item:hover,
+.skill-mention-item.active {
+  background: var(--bg-control-hover);
+}
+
+.skill-mention-icon {
+  flex-shrink: 0;
+  color: var(--text-secondary);
+}
+
+.skill-mention-name {
+  font-weight: 500;
+  color: var(--text-primary);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.skill-mention-desc {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 12.5px;
+  color: var(--text-tertiary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.skill-mention-source {
+  flex-shrink: 0;
+  font-size: 11.5px;
+  color: var(--text-tertiary);
+  opacity: 0.78;
+  white-space: nowrap;
+  padding-left: 8px;
+}
+
+.skill-mention-empty {
+  padding: 10px 12px;
+  font-size: 12px;
+  color: var(--text-tertiary);
 }
