@@ -113,7 +113,7 @@ export function SettingsPage({
   };
 
   return (
-    <div className="page-container" style={{ maxWidth: "var(--settings-width)" }}>
+    <div className="page-container">
       <div>
         <h1 className="page-title">{t("settings.title")}</h1>
         <p className="page-desc">{t("settings.desc")}</p>
@@ -351,7 +351,8 @@ export function SettingsPage({
             {t("settings.browserEngine")}
           </span>
           <select
-            className="input"
+            className="select"
+            style={{ maxWidth: 380 }}
             value={settings.browserEngine ?? "webview"}
             onChange={(e) =>
               setSettings({
@@ -370,7 +371,8 @@ export function SettingsPage({
             {t("settings.maxConcurrentTurns")}
           </span>
           <select
-            className="input"
+            className="select"
+            style={{ maxWidth: 380 }}
             value={String(settings.maxConcurrentTurnsPerProfile ?? 1)}
             onChange={(e) =>
               setSettings({

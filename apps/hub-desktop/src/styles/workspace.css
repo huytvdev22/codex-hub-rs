@@ -42,26 +42,47 @@
 
 .chat-layout.with-side-pane > .chat-main {
   flex: 1 1 auto;
-  min-width: 340px;
+  min-width: 400px;
 }
 
 /* Tinh gọn thanh header, nút View changes và thanh composer khi mở 3 cột */
 .chat-layout.with-side-pane .chat-header-title {
   min-width: 0;
   overflow: hidden;
+  gap: 6px;
+}
+
+.chat-layout.with-side-pane .chat-header-title .badge,
+.chat-layout.with-side-pane .chat-header-title [class*="src-badge"] {
+  display: none;
 }
 
 .chat-layout.with-side-pane .chat-header-title strong {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  min-width: 0;
+  min-width: 84px;
+  flex: 1 1 auto;
 }
 
 .chat-layout.with-side-pane .chat-project-chip {
-  max-width: 112px;
+  max-width: 86px;
   flex-shrink: 1;
   min-width: 0;
+}
+
+.chat-layout.with-side-pane .chat-composer-wrap {
+  padding: 6px 12px 10px;
+}
+
+.chat-layout.with-side-pane .chat-composer-card {
+  padding: 8px 10px;
+  gap: 6px;
+}
+
+.chat-layout.with-side-pane .chat-textarea {
+  min-height: 36px;
+  font-size: 13px;
 }
 
 .chat-layout.with-side-pane .chat-composer-toolbar {
@@ -76,17 +97,44 @@
   flex: 1 1 auto;
   min-width: 0;
   flex-wrap: wrap;
+  align-items: center;
   gap: 4px;
+}
+
+.chat-layout.with-side-pane .picker-pill {
+  height: 26px;
+  padding: 0 7px;
+  font-size: 11.5px;
+  gap: 4px;
+  max-width: 148px;
+}
+
+.chat-layout.with-side-pane .picker-pill > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.chat-layout.with-side-pane .picker-pill.icon-only {
+  width: 26px;
+  padding: 0;
 }
 
 .chat-layout.with-side-pane .chat-send-circle {
   flex-shrink: 0;
+  width: 30px;
+  height: 30px;
 }
 
 .chat-layout.with-side-pane .chat-composer-hint {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+  font-size: 10.5px;
+}
+
+.chat-layout.with-side-pane .chat-main {
+  min-width: 380px;
 }
 
 .chat-view-changes-bar .ws-mini-btn {

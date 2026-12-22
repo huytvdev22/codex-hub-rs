@@ -1,4 +1,5 @@
 import { Fragment, useEffect, useMemo, useState } from "react";
+import { PaginationBar } from "../components/PaginationBar";
 import {
   ChevronDown,
   ChevronRight,
@@ -97,8 +98,13 @@ function parentDirOf(filePath: string): string {
 }
 
 export function EcosystemPage({ notify }: { notify: (msg: string) => void }) {
-  const { t } = useI18n();
+  const { lang, t } = useI18n();
+  const isVi = lang === "vi";
   const [tab, setTab] = useState<Tab>("mcp");
+  const [mcpPage, setMcpPage] = useState(1);
+  const [mcpPageSize, setMcpPageSize] = useState(10);
+  const [skillPage, setSkillPage] = useState(1);
+  const [skillPageSize, setSkillPageSize] = useState(10);
 
   // MCP state
   const [servers, setServers] = useState<McpServer[]>([]);
@@ -257,6 +263,16 @@ export function EcosystemPage({ notify }: { notify: (msg: string) => void }) {
       );
     });
   }, [skills, skillQuery, skillFilter]);
+
+  const pagedServers = useMemo(() => {
+    const start = (mcpPage - 1) * mcpPageSize;
+    return servers.slice(start, start + mcpPageSize);
+  }, [servers, mcpPage, mcpPageSize]);
+
+  const pagedSkills = useMemo(() => {
+    const start = (skillPage - 1) * skillPageSize;
+    return visibleSkills.slice(start, start + skillPageSize);
+  }, [visibleSkills, skillPage, skillPageSize]);
 
   const activeSkillsCount = (skills?.skills ?? []).filter((s) => s.enabled).length;
 
@@ -608,7 +624,7 @@ export function EcosystemPage({ notify }: { notify: (msg: string) => void }) {
                   </tr>
                 </thead>
                 <tbody>
-                  {servers.map((s) => {
+                  {pagedServers.map((s) => {
                     const badge = resolveInspectBadge(s);
                     const details = resolveToolDetails(s);
                     const isExpanded = expandedToolsName === s.name;
@@ -633,7 +649,7 @@ export function EcosystemPage({ notify }: { notify: (msg: string) => void }) {
                           <td>
                             <span className="badge neutral">{s.transport}</span>
                           </td>
-                          <td className="mono" style={{ maxWidth: 300, wordBreak: "break-all" }}>
+                          <td className="mono eco-cmd-cell" title={s.transport === "http" ? s.url ?? "" : `${s.command ?? ""} ${s.args.join(" ")}`.trim()}>
                             {s.transport === "http"
                               ? s.url
                               : `${s.command ?? ""} ${s.args.join(" ")}`.trim()}
@@ -831,6 +847,20 @@ export function EcosystemPage({ notify }: { notify: (msg: string) => void }) {
                   })}
                 </tbody>
               </table>
+            )}
+            {servers.length > mcpPageSize && (
+              <PaginationBar
+                totalItems={servers.length}
+                page={mcpPage}
+                pageSize={mcpPageSize}
+                pageSizeOptions={[10, 20, 50]}
+                onPageChange={setMcpPage}
+                onPageSizeChange={(nextSize) => {
+                  setMcpPageSize(nextSize);
+                  setMcpPage(1);
+                }}
+                isVi={isVi}
+              />
             )}
           </div>
 
@@ -1203,7 +1233,10 @@ export function EcosystemPage({ notify }: { notify: (msg: string) => void }) {
                   <button
                     key={f}
                     className={`tab-btn ${skillFilter === f ? "active" : ""}`}
-                    onClick={() => setSkillFilter(f)}
+                    onClick={() => {
+                      setSkillFilter(f);
+                      setSkillPage(1);
+                    }}
                   >
                     {f === "all" ? t("ecosystem.filterAll") : f}
                   </button>
@@ -1215,7 +1248,10 @@ export function EcosystemPage({ notify }: { notify: (msg: string) => void }) {
                   className="input"
                   placeholder={t("ecosystem.searchSkillPlaceholder")}
                   value={skillQuery}
-                  onChange={(e) => setSkillQuery(e.target.value)}
+                  onChange={(e) => {
+                    setSkillQuery(e.target.value);
+                    setSkillPage(1);
+                  }}
                   style={{ width: 240 }}
                 />
               </div>
@@ -1232,7 +1268,7 @@ export function EcosystemPage({ notify }: { notify: (msg: string) => void }) {
                 </tr>
               </thead>
               <tbody>
-                {visibleSkills.map((sk) => (
+                {pagedSkills.map((sk) => (
                   <tr key={sk.id}>
                     <td className="mono" style={{ fontWeight: 600 }}>
                       {sk.name}
@@ -1240,8 +1276,10 @@ export function EcosystemPage({ notify }: { notify: (msg: string) => void }) {
                     <td>
                       <span className="badge neutral">{sk.source}</span>
                     </td>
-                    <td style={{ fontSize: 12, color: "var(--color-text-secondary)" }}>
-                      {sk.description || "—"}
+                    <td style={{ fontSize: 12 }}>
+                      <div className="eco-skill-desc" title={sk.description || undefined}>
+                        {sk.description || "—"}
+                      </div>
                     </td>
                     <td>
                       <button
@@ -1271,13 +1309,25 @@ export function EcosystemPage({ notify }: { notify: (msg: string) => void }) {
                 ))}
                 {visibleSkills.length === 0 && (
                   <tr>
-                    <td colSpan={5} style={{ fontSize: 12, color: "var(--color-text-tertiary)" }}>
+                    <td colSpan={5} className="table-empty-cell">
                       {t("ecosystem.noMatchingSkills")}
                     </td>
                   </tr>
                 )}
               </tbody>
             </table>
+            <PaginationBar
+              totalItems={visibleSkills.length}
+              page={skillPage}
+              pageSize={skillPageSize}
+              pageSizeOptions={[10, 20, 50]}
+              onPageChange={setSkillPage}
+              onPageSizeChange={(nextSize) => {
+                setSkillPageSize(nextSize);
+                setSkillPage(1);
+              }}
+              isVi={isVi}
+            />
           </div>
 
           <div className="card" style={{ display: "flex", flexDirection: "column", gap: 8 }}>

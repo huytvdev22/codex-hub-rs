@@ -12,6 +12,7 @@ import {
   Trash2,
 } from "lucide-react";
 import { AssistantSchedulesTab } from "../components/AssistantSchedulesTab";
+import { PaginationBar } from "../components/PaginationBar";
 import {
   AssistantAuditEntry,
   AssistantConfig,
@@ -46,7 +47,8 @@ export function AssistantPage({
   onOpenChatThread?: (threadId: string) => void;
   notify: (msg: string) => void;
 }) {
-  const { t } = useI18n();
+  const { lang, t } = useI18n();
+  const isVi = lang === "vi";
   const [activeTab, setActiveTab] = useState<PageTab>("memory");
 
   const [cfg, setCfg] = useState<AssistantConfig>({
@@ -85,8 +87,18 @@ export function AssistantPage({
   const [tgError, setTgError] = useState<string | null>(null);
   const [pairing, setPairing] = useState<TelegramPairingState | null>(null);
   const [threads, setThreads] = useState<AssistantThread[]>([]);
+  const [threadsPage, setThreadsPage] = useState(1);
   const [confirmDeleteThreadId, setConfirmDeleteThreadId] = useState<string | null>(null);
   const [audit, setAudit] = useState<AssistantAuditEntry[]>([]);
+  const [auditPage, setAuditPage] = useState(1);
+  const pagedThreads = useMemo(() => {
+    const start = (threadsPage - 1) * 8;
+    return threads.slice(start, start + 8);
+  }, [threads, threadsPage]);
+  const pagedAudit = useMemo(() => {
+    const start = (auditPage - 1) * 8;
+    return audit.slice(start, start + 8);
+  }, [audit, auditPage]);
 
   const load = async () => {
     try {
@@ -696,7 +708,7 @@ export function AssistantPage({
                     </tr>
                   </thead>
                   <tbody>
-                    {threads.map((th) => (
+                    {pagedThreads.map((th) => (
                       <tr key={th.threadId}>
                         <td className="mono">{th.title}</td>
                         <td className="mono">{th.lastModel}</td>
@@ -746,6 +758,15 @@ export function AssistantPage({
                   </tbody>
                 </table>
               )}
+              <PaginationBar
+                compact
+                totalItems={threads.length}
+                page={threadsPage}
+                pageSize={8}
+                pageSizeOptions={[8]}
+                onPageChange={setThreadsPage}
+                isVi={isVi}
+              />
             </div>
 
             <div className="card table-wrap">
@@ -766,7 +787,7 @@ export function AssistantPage({
                     </tr>
                   </thead>
                   <tbody>
-                    {audit.map((a) => (
+                    {pagedAudit.map((a) => (
                       <tr key={a.id}>
                         <td>
                           <span className={`badge ${a.ok ? "ready" : "error"}`}>{a.source}</span>
@@ -778,6 +799,15 @@ export function AssistantPage({
                   </tbody>
                 </table>
               )}
+              <PaginationBar
+                compact
+                totalItems={audit.length}
+                page={auditPage}
+                pageSize={8}
+                pageSizeOptions={[8]}
+                onPageChange={setAuditPage}
+                isVi={isVi}
+              />
             </div>
           </div>
         </div>

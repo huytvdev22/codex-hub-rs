@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
-import { RefreshCw, RotateCcw } from "lucide-react";
+import { RefreshCw, RotateCcw, Search } from "lucide-react";
+import { PaginationBar } from "../components/PaginationBar";
 import { hubApi, ModelItem } from "../lib/api";
 import { useI18n } from "../lib/i18n";
 
@@ -22,9 +23,13 @@ function getModelProvider(model: ModelItem): string {
 }
 
 export function ModelsPage({ notify }: { notify: (msg: string) => void }) {
-  const { t } = useI18n();
+  const { lang, t } = useI18n();
+  const isVi = lang === "vi";
   const [models, setModels] = useState<ModelItem[]>([]);
   const [selectedProvider, setSelectedProvider] = useState(ALL_PROVIDERS);
+  const [searchQuery, setSearchQuery] = useState("");
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(15);
   const [providerEnabled, setProviderEnabled] = useState<Record<string, boolean>>({});
   const [busy, setBusy] = useState(false);
 
@@ -63,9 +68,18 @@ export function ModelsPage({ notify }: { notify: (msg: string) => void }) {
   }, [models]);
 
   const filteredModels = useMemo(() => {
-    if (isAllProviders) return models;
-    return models.filter((m) => getModelProvider(m) === selectedProvider);
-  }, [isAllProviders, models, selectedProvider]);
+    const q = searchQuery.trim().toLowerCase();
+    return models.filter((m) => {
+      if (!isAllProviders && getModelProvider(m) !== selectedProvider) return false;
+      if (!q) return true;
+      return m.id.toLowerCase().includes(q) || m.display_name.toLowerCase().includes(q);
+    });
+  }, [isAllProviders, models, selectedProvider, searchQuery]);
+
+  const pagedModels = useMemo(() => {
+    const start = (page - 1) * pageSize;
+    return filteredModels.slice(start, start + pageSize);
+  }, [filteredModels, page, pageSize]);
 
   const handleRefresh = async () => {
     if (isAllProviders) return;
@@ -146,7 +160,10 @@ export function ModelsPage({ notify }: { notify: (msg: string) => void }) {
           <select
             className="select models-provider-select"
             value={selectedProvider}
-            onChange={(e) => setSelectedProvider(e.target.value)}
+            onChange={(e) => {
+              setSelectedProvider(e.target.value);
+              setPage(1);
+            }}
           >
             <option value={ALL_PROVIDERS}>
               {t("models.allProviders")} ({models.length})
@@ -157,6 +174,27 @@ export function ModelsPage({ notify }: { notify: (msg: string) => void }) {
               </option>
             ))}
           </select>
+          <div style={{ position: "relative", display: "inline-flex", alignItems: "center" }}>
+            <Search
+              size={13}
+              style={{
+                position: "absolute",
+                left: 9,
+                color: "var(--text-tertiary)",
+                pointerEvents: "none",
+              }}
+            />
+            <input
+              className="input"
+              style={{ paddingLeft: 28, width: 210 }}
+              placeholder={isVi ? "Tìm model..." : "Search models..."}
+              value={searchQuery}
+              onChange={(e) => {
+                setSearchQuery(e.target.value);
+                setPage(1);
+              }}
+            />
+          </div>
           <span
             className={`badge ${
               isAllProviders ? "neutral" : isSelectedOn ? "ready" : "paused"
@@ -241,7 +279,7 @@ export function ModelsPage({ notify }: { notify: (msg: string) => void }) {
                 </td>
               </tr>
             ) : (
-              filteredModels.map((m) => {
+              pagedModels.map((m) => {
                 const provOn = providerEnabled[getModelProvider(m)] ?? true;
                 return (
                   <tr key={m.id} style={provOn ? undefined : { opacity: 0.52 }}>
@@ -283,6 +321,18 @@ export function ModelsPage({ notify }: { notify: (msg: string) => void }) {
             )}
           </tbody>
         </table>
+        <PaginationBar
+          totalItems={filteredModels.length}
+          page={page}
+          pageSize={pageSize}
+          pageSizeOptions={[15, 30, 50]}
+          onPageChange={setPage}
+          onPageSizeChange={(nextSize) => {
+            setPageSize(nextSize);
+            setPage(1);
+          }}
+          isVi={isVi}
+        />
       </div>
     </div>
   );

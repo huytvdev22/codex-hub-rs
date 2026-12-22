@@ -6,7 +6,6 @@ import {
   Pencil,
   Play,
   Plus,
-  RefreshCw,
   ShieldAlert,
   Trash2,
   X,
@@ -69,7 +68,6 @@ export function AssistantSchedulesTab({
   const isVi = lang === "vi";
 
   const [items, setItems] = useState<ScheduleEntryItem[]>([]);
-  const [loading, setLoading] = useState(false);
   const [runningId, setRunningId] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
@@ -79,14 +77,11 @@ export function AssistantSchedulesTab({
   const [saving, setSaving] = useState(false);
 
   const load = useCallback(async () => {
-    setLoading(true);
     try {
       const res = await hubApi.listSchedules();
       setItems(res.data);
     } catch (e) {
       notify(t("assistant.cron.loadErr").replace("{e}", (e as Error).message));
-    } finally {
-      setLoading(false);
     }
   }, [notify, t]);
 
@@ -171,9 +166,6 @@ export function AssistantSchedulesTab({
           </div>
         </div>
         <div className="row" style={{ gap: 8 }}>
-          <button type="button" className="btn" onClick={() => void load()} disabled={loading}>
-            <RefreshCw size={14} /> {t("common.refresh")}
-          </button>
           <button type="button" className="btn primary" onClick={openCreate}>
             <Plus size={14} /> {t("assistant.cron.addBtn")}
           </button>
@@ -368,7 +360,7 @@ export function AssistantSchedulesTab({
                 <th>{t("assistant.cron.colExpr")}</th>
                 <th>{t("assistant.cron.colNext")}</th>
                 <th>{t("assistant.cron.colStatus")}</th>
-                <th>{t("assistant.colActions")}</th>
+                <th>{t("assistant.cron.colActions")}</th>
               </tr>
             </thead>
             <tbody>

@@ -1,5 +1,6 @@
-import { useEffect, useState } from "react";
-import { ExternalLink, Play, RefreshCw, Square, Trash2 } from "lucide-react";
+import { useEffect, useMemo, useState } from "react";
+import { ExternalLink, Play, RefreshCw, Search, Square, Trash2 } from "lucide-react";
+import { PaginationBar } from "../components/PaginationBar";
 import {
   DiagnosticDetail,
   DiagnosticEntry,
@@ -24,17 +25,23 @@ export function MonitoringPage({
   deepLink?: { tab: Tab; diagId?: string } | null;
   onConsumeDeepLink?: () => void;
 }) {
-  const { t } = useI18n();
+  const { lang, t } = useI18n();
+  const isVi = lang === "vi";
   const [tab, setTab] = useState<Tab>("performance");
   const [limits, setLimits] = useState<LimitItem[]>([]);
   const [usage, setUsage] = useState<UsageResponse | null>(null);
   const [perf, setPerf] = useState<PerformanceEntry[]>([]);
+  const [perfPage, setPerfPage] = useState(1);
+  const [perfPageSize, setPerfPageSize] = useState(15);
   const [perfStatus, setPerfStatus] = useState<PerformanceStatusResponse | null>(null);
   const [sessions, setSessions] = useState<PerformanceSession[]>([]);
   const [sessionName, setSessionName] = useState("");
   const [diag, setDiag] = useState<DiagnosticEntry[]>([]);
   const [diagFilter, setDiagFilter] = useState("all");
   const [diagCategory, setDiagCategory] = useState("all");
+  const [diagQuery, setDiagQuery] = useState("");
+  const [diagPage, setDiagPage] = useState(1);
+  const [diagPageSize, setDiagPageSize] = useState(15);
   const [diagSettings, setDiagSettings] = useState<DiagnosticsRetentionSettings>({
     maxEntries: 500,
     retentionDays: 14,
@@ -82,6 +89,27 @@ export function MonitoringPage({
     if (perf.length === 0) return 0;
     return Math.round(perf.reduce((acc, item) => acc + fn(item), 0) / perf.length);
   };
+
+  const pagedPerf = useMemo(() => {
+    const start = (perfPage - 1) * perfPageSize;
+    return perf.slice(start, start + perfPageSize);
+  }, [perf, perfPage, perfPageSize]);
+
+  const sortedFilteredDiag = useMemo(() => {
+    const q = diagQuery.trim().toLowerCase();
+    const sorted = [...diag].sort((a, b) => (b.timestampMs ?? 0) - (a.timestampMs ?? 0));
+    if (!q) return sorted;
+    return sorted.filter((d) =>
+      `${d.id} ${d.status} ${d.category ?? ""} ${d.errorCode ?? ""} ${d.rawResponsePreview}`
+        .toLowerCase()
+        .includes(q),
+    );
+  }, [diag, diagQuery]);
+
+  const pagedDiag = useMemo(() => {
+    const start = (diagPage - 1) * diagPageSize;
+    return sortedFilteredDiag.slice(start, start + diagPageSize);
+  }, [sortedFilteredDiag, diagPage, diagPageSize]);
 
   const refreshLimits = async () => {
     setBusy(true);
@@ -367,23 +395,23 @@ export function MonitoringPage({
 
           <div className="stats-grid">
             <div className="stat-card">
-              <div className="stat-label">Avg acquireMs</div>
+              <div className="stat-label">{isVi ? "TB Acquire" : "Avg Acquire"}</div>
               <div className="stat-value">{avg((x) => x.acquireMs)}ms</div>
             </div>
             <div className="stat-card">
-              <div className="stat-label">Avg cdpConnectMs</div>
+              <div className="stat-label">{isVi ? "TB Kết nối CDP" : "Avg CDP Connect"}</div>
               <div className="stat-value">{avg((x) => x.cdpConnectMs)}ms</div>
             </div>
             <div className="stat-card">
-              <div className="stat-label">Avg modelSelectMs</div>
+              <div className="stat-label">{isVi ? "TB Chọn Model" : "Avg Model Select"}</div>
               <div className="stat-value">{avg((x) => x.modelSelectMs)}ms</div>
             </div>
             <div className="stat-card">
-              <div className="stat-label">Avg timeToSubmitMs</div>
+              <div className="stat-label">{isVi ? "TB Gửi Prompt" : "Avg Time to Submit"}</div>
               <div className="stat-value">{avg((x) => x.timeToSubmitMs)}ms</div>
             </div>
             <div className="stat-card">
-              <div className="stat-label">Avg totalTurnMs</div>
+              <div className="stat-label">{isVi ? "TB Tổng lượt" : "Avg Total Turn"}</div>
               <div className="stat-value">{avg((x) => x.totalTurnMs)}ms</div>
             </div>
           </div>
@@ -404,23 +432,45 @@ export function MonitoringPage({
                 </tr>
               </thead>
               <tbody>
-                {perf.map((item) => (
-                  <tr key={item.traceId}>
-                    <td className="mono">{item.traceId.slice(0, 18)}</td>
-                    <td className="mono">{`${item.provider}/${item.profileId}`}</td>
-                    <td className="mono">{item.modelSlug}</td>
-                    <td className="mono">{item.acquireMs}ms</td>
-                    <td className="mono">{item.cdpConnectMs}ms</td>
-                    <td className="mono">{item.modelSelectMs}ms</td>
-                    <td className="mono">{item.timeToSubmitMs}ms</td>
-                    <td className="mono">{item.totalTurnMs}ms</td>
-                    <td>
-                      <span className="badge neutral">{item.extractionSource ?? "—"}</span>
+                {pagedPerf.length === 0 ? (
+                  <tr>
+                    <td colSpan={9} className="table-empty-cell">
+                      {isVi
+                        ? "Chưa có dữ liệu trace hiệu năng. Chạy một lượt chat hoặc bấm Start Session để bắt đầu đo."
+                        : "No performance traces yet. Run a turn or start a session to record metrics."}
                     </td>
                   </tr>
-                ))}
+                ) : (
+                  pagedPerf.map((item) => (
+                    <tr key={item.traceId}>
+                      <td className="mono">{item.traceId.slice(0, 18)}</td>
+                      <td className="mono">{`${item.provider}/${item.profileId}`}</td>
+                      <td className="mono">{item.modelSlug}</td>
+                      <td className="mono">{item.acquireMs}ms</td>
+                      <td className="mono">{item.cdpConnectMs}ms</td>
+                      <td className="mono">{item.modelSelectMs}ms</td>
+                      <td className="mono">{item.timeToSubmitMs}ms</td>
+                      <td className="mono">{item.totalTurnMs}ms</td>
+                      <td>
+                        <span className="badge neutral">{item.extractionSource ?? "—"}</span>
+                      </td>
+                    </tr>
+                  ))
+                )}
               </tbody>
             </table>
+            <PaginationBar
+              totalItems={perf.length}
+              page={perfPage}
+              pageSize={perfPageSize}
+              pageSizeOptions={[15, 30, 50]}
+              onPageChange={setPerfPage}
+              onPageSizeChange={(nextSize) => {
+                setPerfPageSize(nextSize);
+                setPerfPage(1);
+              }}
+              isVi={isVi}
+            />
           </div>
         </>
       )}
@@ -430,12 +480,34 @@ export function MonitoringPage({
           <div className="between" style={{ flexWrap: "wrap", gap: 8 }}>
             <strong>Bản ghi parse gần đây (bấm 1 dòng để xem Raw vs Extracted)</strong>
             <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
+              <div style={{ position: "relative", display: "inline-flex", alignItems: "center" }}>
+                <Search
+                  size={13}
+                  style={{
+                    position: "absolute",
+                    left: 9,
+                    color: "var(--text-tertiary)",
+                    pointerEvents: "none",
+                  }}
+                />
+                <input
+                  className="input"
+                  style={{ paddingLeft: 28, width: 200 }}
+                  placeholder={isVi ? "Tìm ID, mã lỗi, preview..." : "Search ID, code, preview..."}
+                  value={diagQuery}
+                  onChange={(e) => {
+                    setDiagQuery(e.target.value);
+                    setDiagPage(1);
+                  }}
+                />
+              </div>
               <select
                 className="select"
                 value={diagFilter}
                 onChange={(e) => {
                   const next = e.target.value;
                   setDiagFilter(next);
+                  setDiagPage(1);
                   void load(next, diagCategory);
                 }}
               >
@@ -449,6 +521,7 @@ export function MonitoringPage({
                 onChange={(e) => {
                   const next = e.target.value;
                   setDiagCategory(next);
+                  setDiagPage(1);
                   void load(diagFilter, next);
                 }}
               >
@@ -597,29 +670,49 @@ export function MonitoringPage({
                 </tr>
               </thead>
               <tbody>
-                {diag.map((d) => (
-                  <tr
-                    key={d.id}
-                    style={{ cursor: "pointer" }}
-                    onClick={() => void openDiagDetail(d.id)}
-                  >
-                    <td className="mono">{d.id.slice(0, 14)}</td>
-                    <td>
-                      <span className={`badge ${d.status === "ok" ? "ready" : "error"}`}>
-                        {d.status}
-                      </span>
-                    </td>
-                    <td>
-                      <span className="badge neutral">{d.category ?? "response"}</span>
-                    </td>
-                    <td className="mono">{d.errorCode ?? "—"}</td>
-                    <td className="mono" style={{ maxWidth: 480, whiteSpace: "pre-wrap" }}>
-                      {d.rawResponsePreview}
+                {pagedDiag.length === 0 ? (
+                  <tr>
+                    <td colSpan={5} className="table-empty-cell">
+                      {isVi ? "Không tìm thấy bản ghi chẩn đoán nào." : "No diagnostic records found."}
                     </td>
                   </tr>
-                ))}
+                ) : (
+                  pagedDiag.map((d) => (
+                    <tr
+                      key={d.id}
+                      style={{ cursor: "pointer" }}
+                      onClick={() => void openDiagDetail(d.id)}
+                    >
+                      <td className="mono">{d.id.slice(0, 14)}</td>
+                      <td>
+                        <span className={`badge ${d.status === "ok" ? "ready" : "error"}`}>
+                          {d.status}
+                        </span>
+                      </td>
+                      <td>
+                        <span className="badge neutral">{d.category ?? "response"}</span>
+                      </td>
+                      <td className="mono">{d.errorCode ?? "—"}</td>
+                      <td className="mono" style={{ maxWidth: 480, whiteSpace: "pre-wrap" }}>
+                        {d.rawResponsePreview}
+                      </td>
+                    </tr>
+                  ))
+                )}
               </tbody>
             </table>
+            <PaginationBar
+              totalItems={sortedFilteredDiag.length}
+              page={diagPage}
+              pageSize={diagPageSize}
+              pageSizeOptions={[15, 30, 50]}
+              onPageChange={setDiagPage}
+              onPageSizeChange={(nextSize) => {
+                setDiagPageSize(nextSize);
+                setDiagPage(1);
+              }}
+              isVi={isVi}
+            />
           </div>
         </div>
       )}
