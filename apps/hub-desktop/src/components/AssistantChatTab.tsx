@@ -2010,7 +2010,6 @@ export function AssistantChatTab({
         }}
       >
         <div className="chat-thread-top">
-          <span className={sourceBadgeClass(th.source)}>{sourceLabel(th.source)}</span>
           {isThreadRunning && (
             <span
               className="chat-thread-live-indicator"
@@ -2057,7 +2056,12 @@ export function AssistantChatTab({
               </button>
             </div>
           ) : (
-            <span className="chat-thread-title">{th.title}</span>
+            <span
+              className="chat-thread-title"
+              title={`${sourceLabel(th.source)} · ${th.title}`}
+            >
+              {th.title}
+            </span>
           )}
           {!isEditing && (
             <span className="chat-thread-time">{formatRelativeTime(th.updatedAtMs, isVi)}</span>
@@ -2388,9 +2392,11 @@ export function AssistantChatTab({
                 <span>{activeProject.name}</span>
               </span>
             )}
-            <strong>{activeThread?.title || t("assistant.chat.newThread")}</strong>
+            <strong title={activeThread?.title || t("assistant.chat.newThread")}>
+              {activeThread?.title || t("assistant.chat.newThread")}
+            </strong>
             {activeThread && (
-              <span className="mono chat-muted" style={{ fontSize: 11 }}>
+              <span className="mono chat-muted chat-header-count" style={{ fontSize: 11 }}>
                 {messages.length}/{Math.max(activeThread.messageCount, messages.length)}
               </span>
             )}

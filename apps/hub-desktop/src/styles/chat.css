@@ -288,6 +288,8 @@
   align-items: center;
   gap: 8px;
   min-width: 0;
+  flex: 1 1 auto;
+  overflow: hidden;
   font-size: var(--text-base);
 }
 
@@ -296,7 +298,14 @@
   overflow: hidden;
   text-overflow: ellipsis;
   max-width: 420px;
+  min-width: 0;
+  flex: 0 1 auto;
   font-weight: 600;
+}
+
+.chat-header-count {
+  flex-shrink: 0;
+  white-space: nowrap;
 }
 
 .chat-threads-toggle-btn {
