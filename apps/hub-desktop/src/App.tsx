@@ -198,30 +198,17 @@ function AppShell() {
     persistUiState({ ...uiState, language: nextLang }, true);
   };
 
-  const titleKey =
-    route === "chat"
-      ? "title.chat"
-      : route === "dashboard"
-        ? "title.dashboard"
-        : route === "setup"
-          ? "title.setup"
-          : route === "models"
-            ? "title.models"
-            : route === "monitoring"
-              ? "title.monitoring"
-              : route === "ecosystem"
-                ? "title.ecosystem"
-                : route === "assistant"
-                  ? "title.assistant"
-                  : "title.settings";
+  const isMac =
+    typeof navigator !== "undefined" &&
+    /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent);
 
-  const gwDotClass = startupError
-    ? "err"
+  const gwBadgeClass = startupError
+    ? "error"
     : health
       ? health.draining
-        ? "warn"
-        : "ok"
-      : "err";
+        ? "cooldown"
+        : "ready"
+      : "error";
   const gwStatusText = startupError
     ? t("gateway.portConflict")
     : health
@@ -247,110 +234,113 @@ function AppShell() {
     { id: "assistant", label: t("nav.assistant"), icon: <Bot size={18} /> },
   ];
 
+  const currentNavLabel =
+    route === "settings"
+      ? t("nav.settings")
+      : navItems.find((item) => item.id === route)?.label ?? "Codex Hub";
+
   return (
-    <div className="app-shell">
-      {/* Left Icon Rail — 52px kiểu Cherry Studio V2 */}
-      <aside className="icon-rail" aria-label="Main navigation">
-        <button
-          type="button"
-          className="rail-logo"
-          title="Codex Hub"
-          aria-label="Codex Hub"
-          onClick={() => setRoute("chat")}
-        >
-          CH
-        </button>
-
-        <nav className="rail-nav">
-          {navItems.map((item) => (
-            <button
-              key={item.id}
-              type="button"
-              className={`rail-btn ${route === item.id ? "active" : ""}`}
-              title={item.label}
-              aria-label={item.label}
-              aria-current={route === item.id ? "page" : undefined}
-              onClick={() => setRoute(item.id)}
-            >
-              {item.icon}
-            </button>
-          ))}
-        </nav>
-
-        <div className="rail-footer">
+    <div className={`app-shell ${isMac ? "is-macos" : ""}`}>
+      {/* Thanh tiêu đề duy nhất 38px (macOS Overlay Titlebar, đồng bộ Light/Dark) */}
+      <header className="window-topbar" data-tauri-drag-region>
+        <div className="topbar-left" data-tauri-drag-region>
+          <span className="topbar-brand-dot" aria-hidden="true">
+            CH
+          </span>
+          <span className="topbar-app-name" data-tauri-drag-region>
+            Codex Hub
+          </span>
+          <span className="topbar-sep" aria-hidden="true">
+            /
+          </span>
+          <span className="topbar-page" data-tauri-drag-region>
+            {currentNavLabel}
+          </span>
+        </div>
+        <div className="topbar-drag-spacer" data-tauri-drag-region />
+        <div className="topbar-right">
           <button
             type="button"
-            className="rail-status-btn"
+            className={`badge topbar-gw-badge ${gwBadgeClass}`}
             title={`${t("gateway.label")}: ${gwStatusText} · ${baseUrl}`}
             aria-label={`${t("gateway.label")}: ${gwStatusText}`}
             onClick={() => setRoute("dashboard")}
           >
-            <span className={`rail-gw-dot ${gwDotClass}`} />
+            <span className="dot-live" /> {gwStatusText}
           </button>
-
-          <button
-            type="button"
-            className="rail-btn"
-            title={`${t("theme.toggle")}: ${themeLabel}`}
-            aria-label={`${t("theme.toggle")}: ${themeLabel}`}
-            onClick={() => setThemeMode(cycleThemeMode(themeMode))}
-          >
-            {themeMode === "dark" ? (
-              <Moon size={16} />
-            ) : themeMode === "light" ? (
-              <Sun size={16} />
-            ) : (
-              <Monitor size={16} />
-            )}
-          </button>
-
-          <button
-            type="button"
-            className="rail-btn rail-lang-btn mono"
-            title="Switch language VI / EN"
-            aria-label={lang.toUpperCase()}
-            onClick={() => handleLangChange(lang === "vi" ? "en" : "vi")}
-          >
-            {lang.toUpperCase()}
-          </button>
-
-          <button
-            type="button"
-            className={`rail-btn ${route === "settings" ? "active" : ""}`}
-            title={t("nav.settings")}
-            aria-label={t("nav.settings")}
-            aria-current={route === "settings" ? "page" : undefined}
-            onClick={() => setRoute("settings")}
-          >
-            <Settings size={17} />
-          </button>
+          <span className="mono topbar-version">v{health?.version ?? "1.6.0"}</span>
         </div>
-      </aside>
+      </header>
 
-      {/* Main Workspace */}
-      <main className="main-area">
-        <header className="titlebar">
-          <div className="titlebar-left">
-            <div className="titlebar-title">{t(titleKey)}</div>
-          </div>
-          <div className="row" style={{ gap: 8, flexWrap: "nowrap" }}>
-            <span className={`badge ${startupError ? "error" : health ? (health.draining ? "cooldown" : "ready") : "error"}`}>
-              <span className="dot-live" /> {gwStatusText}
-            </span>
-            <span className="mono" style={{ color: "var(--text-tertiary)" }}>
-              v{health?.version ?? "1.6.0"}
-            </span>
-          </div>
-        </header>
+      <div className="app-body">
+        {/* Left Icon Rail — 52px kiểu Cherry Studio V2 */}
+        <aside className="icon-rail" aria-label="Main navigation">
+          <nav className="rail-nav">
+            {navItems.map((item) => (
+              <button
+                key={item.id}
+                type="button"
+                className={`rail-btn ${route === item.id ? "active" : ""}`}
+                title={item.label}
+                aria-label={item.label}
+                aria-current={route === item.id ? "page" : undefined}
+                onClick={() => setRoute(item.id)}
+              >
+                {item.icon}
+              </button>
+            ))}
+          </nav>
 
-        {startupError && (
-          <div className="startup-error-banner">
-            <AlertTriangle size={16} />
-            <span>{startupError}</span>
-          </div>
-        )}
+          <div className="rail-footer">
+            <button
+              type="button"
+              className="rail-btn"
+              title={`${t("theme.toggle")}: ${themeLabel}`}
+              aria-label={`${t("theme.toggle")}: ${themeLabel}`}
+              onClick={() => setThemeMode(cycleThemeMode(themeMode))}
+            >
+              {themeMode === "dark" ? (
+                <Moon size={16} />
+              ) : themeMode === "light" ? (
+                <Sun size={16} />
+              ) : (
+                <Monitor size={16} />
+              )}
+            </button>
 
-        <div className={`page-scroll ${route === "chat" ? "page-scroll-chat" : ""}`}>
+            <button
+              type="button"
+              className="rail-btn rail-lang-btn mono"
+              title="Switch language VI / EN"
+              aria-label={lang.toUpperCase()}
+              onClick={() => handleLangChange(lang === "vi" ? "en" : "vi")}
+            >
+              {lang.toUpperCase()}
+            </button>
+
+            <button
+              type="button"
+              className={`rail-btn ${route === "settings" ? "active" : ""}`}
+              title={t("nav.settings")}
+              aria-label={t("nav.settings")}
+              aria-current={route === "settings" ? "page" : undefined}
+              onClick={() => setRoute("settings")}
+            >
+              <Settings size={17} />
+            </button>
+          </div>
+        </aside>
+
+        {/* Main Workspace */}
+        <main className="main-area">
+          {startupError && (
+            <div className="startup-error-banner">
+              <AlertTriangle size={16} />
+              <span>{startupError}</span>
+            </div>
+          )}
+
+          <div className={`page-scroll ${route === "chat" ? "page-scroll-chat" : ""}`}>
           {route === "chat" && (
             <ChatPage
               initialThreadId={chatDeepLinkThreadId}
@@ -404,6 +394,7 @@ function AppShell() {
           )}
         </div>
       </main>
+      </div>
 
       {remoteUiLoaded && !uiState.onboardingCompleted && !startupError && (
         <OnboardingModal

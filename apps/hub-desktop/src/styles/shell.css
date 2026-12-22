@@ -1,11 +1,102 @@
-/* App Shell 3 lớp kiểu Cherry Studio V2: Icon Rail (52px) + Workspace Canvas */
+/* App Shell 3 lớp kiểu Cherry Studio V2: Overlay Topbar (38px) + Icon Rail (52px) + Workspace */
 
 .app-shell {
-  display: grid;
-  grid-template-columns: var(--rail-width) minmax(0, 1fr);
+  display: flex;
+  flex-direction: column;
   height: 100%;
   overflow: hidden;
   background: var(--bg-app);
+}
+
+/* Thanh tiêu đề duy nhất (macOS Overlay Titlebar — đồng bộ Light & Dark) */
+.window-topbar {
+  height: 38px;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 0 14px;
+  background: var(--bg-rail);
+  border-bottom: 1px solid var(--border);
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.app-shell.is-macos .window-topbar {
+  padding-left: 78px;
+}
+
+.topbar-left {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.topbar-brand-dot {
+  width: 18px;
+  height: 18px;
+  border-radius: 5px;
+  background: var(--primary);
+  color: var(--primary-fg);
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: -0.03em;
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+}
+
+.topbar-app-name {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+  white-space: nowrap;
+}
+
+.topbar-sep {
+  font-size: 12px;
+  color: var(--text-disabled);
+}
+
+.topbar-page {
+  font-size: 12.5px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.topbar-drag-spacer {
+  flex: 1;
+  height: 100%;
+}
+
+.topbar-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.topbar-gw-badge {
+  border: none;
+  cursor: pointer;
+}
+
+.topbar-version {
+  color: var(--text-tertiary);
+  font-size: 11px;
+}
+
+/* Thân ứng dụng: Icon Rail 52px + Workspace */
+.app-body {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: var(--rail-width) minmax(0, 1fr);
+  overflow: hidden;
 }
 
 .icon-rail {
@@ -15,32 +106,10 @@
   display: flex;
   flex-direction: column;
   align-items: center;
-  padding: 10px 0 12px;
-  gap: 12px;
+  padding: 8px 0 10px;
+  gap: 8px;
   user-select: none;
   z-index: 20;
-}
-
-.rail-logo {
-  width: 32px;
-  height: 32px;
-  border-radius: 9px;
-  border: none;
-  background: var(--primary);
-  color: var(--primary-fg);
-  font-weight: 700;
-  font-size: 12px;
-  letter-spacing: -0.02em;
-  display: grid;
-  place-items: center;
-  cursor: pointer;
-  flex-shrink: 0;
-  transition: transform var(--duration-micro) var(--ease-enter), background var(--duration-micro) var(--ease-enter);
-}
-
-.rail-logo:hover {
-  background: var(--primary-hover);
-  transform: translateY(-1px);
 }
 
 .rail-nav {
@@ -97,43 +166,6 @@
   padding: 0 6px;
 }
 
-.rail-status-btn {
-  width: 34px;
-  height: 28px;
-  border: none;
-  background: transparent;
-  border-radius: 8px;
-  display: grid;
-  place-items: center;
-  cursor: pointer;
-}
-
-.rail-status-btn:hover {
-  background: var(--bg-control-hover);
-}
-
-.rail-gw-dot {
-  width: 8px;
-  height: 8px;
-  border-radius: var(--radius-round);
-  background: var(--text-disabled);
-}
-
-.rail-gw-dot.ok {
-  background: var(--primary);
-  box-shadow: 0 0 0 3px var(--primary-soft);
-}
-
-.rail-gw-dot.warn {
-  background: var(--warning);
-  box-shadow: 0 0 0 3px var(--warning-bg);
-}
-
-.rail-gw-dot.err {
-  background: var(--danger);
-  box-shadow: 0 0 0 3px var(--danger-bg);
-}
-
 .rail-lang-btn {
   font-size: 10px;
   font-weight: 700;
@@ -148,34 +180,6 @@
   overflow: hidden;
   min-width: 0;
   background: var(--bg-surface);
-}
-
-.titlebar {
-  height: var(--height-titlebar);
-  border-bottom: 1px solid var(--border);
-  background: var(--bg-surface);
-  padding: 0 18px;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  flex-shrink: 0;
-}
-
-.titlebar-left {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  min-width: 0;
-}
-
-.titlebar-title {
-  font-size: 13px;
-  font-weight: 500;
-  color: var(--text-secondary);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
 }
 
 .startup-error-banner {

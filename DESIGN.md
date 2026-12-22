@@ -87,31 +87,31 @@ styles/
 
 ---
 
-## 4. Kiến trúc App Shell 3 lớp
+## 4. Kiến trúc App Shell 3 lớp (macOS Overlay Titlebar)
 
 ```text
-┌───────┬──────────────────┬──────────────────────────────────────────────────┐
-│ Rail  │ Titlebar (44px)  │ Tiêu đề trang · Version · Trạng thái            │
-│ 52px  ├──────────────────┼──────────────────────────────────────────────────┤
-│ [CH]  │ Secondary Panel  │                                                  │
-│       │ (264px, ẩn/hiện  │          Workspace Canvas                        │
-│ Chat* │  bằng ⌘B/Ctrl+B) │   (Chat reading max-width: 820px;                │
-│ Dash  │                  │    Admin pages max-width: 1520px)                │
+┌─────────────────────────────────────────────────────────────────────────────┐
+│ ● ● ●   [CH] Codex Hub / Chat                    ● Đang chạy  v1.6.0       │  <- window-topbar (38px, Overlay drag region)
+├───────┬──────────────────┬──────────────────────────────────────────────────┤
+│ Rail  │ Secondary Panel  │                                                  │
+│ 52px  │ (264px, ẩn/hiện  │          Workspace Canvas                        │
+│       │  bằng ⌘B/Ctrl+B) │   (Chat reading max-width: 820px;                │
+│ Chat* │                  │    Admin pages max-width: 1520px)                │
+│ Dash  │                  │                                                  │
 │ Setup │                  │                                                  │
 │ Model │                  │                                                  │
 │ Monit │                  │                                                  │
 │ Eco   │                  │                                                  │
 │ Asst  │                  │                                                  │
 │       │                  │                                                  │
-│  ● GW │                  │                                                  │
 │  ◐ Th │                  │                                                  │
 │  VI   │                  │                                                  │
 │  ⚙    │                  │                                                  │
 └───────┴──────────────────┴──────────────────────────────────────────────────┘
 ```
 
+- **Thanh đỉnh duy nhất (`.window-topbar`, `38px`):** dùng Tauri v2 `titleBarStyle: "Overlay"` + `hiddenTitle: true` để hòa làm một với Light/Dark Mode (hết hẳn dải đen native `28px` trên macOS). Vùng `padding-left: 78px` trên macOS chừa chuẩn 3 nút đèn giao thông; giữa là vùng kéo cửa sổ `data-tauri-drag-region`; phải là badge trạng thái Gateway (click nhảy về `Dashboard`) và version.
 - **Đáy Icon Rail (`52px`):**
-  - Chấm trạng thái Gateway (xanh/cam/đỏ, click nhảy về `Dashboard`).
   - Nút đổi Theme xoay vòng: `Dark → Light → System` (`Moon` / `Sun` / `Monitor`).
   - Nút đổi ngôn ngữ `VI` / `EN`.
   - Nút `Settings`.

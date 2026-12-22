@@ -65,11 +65,18 @@ fn open_or_recreate_main_window(app_handle: &tauri::AppHandle) {
     }
     let built = match app_handle.config().app.windows.first() {
         Some(cfg) => WebviewWindowBuilder::from_config(app_handle, cfg).and_then(|b| b.build()),
-        None => WebviewWindowBuilder::new(app_handle, "main", WebviewUrl::App("index.html".into()))
-            .title("Codex Hub")
-            .inner_size(1240.0, 820.0)
-            .min_inner_size(960.0, 640.0)
-            .build(),
+        None => {
+            let builder =
+                WebviewWindowBuilder::new(app_handle, "main", WebviewUrl::App("index.html".into()))
+                    .title("Codex Hub")
+                    .inner_size(1240.0, 820.0)
+                    .min_inner_size(960.0, 640.0);
+            #[cfg(target_os = "macos")]
+            let builder = builder
+                .title_bar_style(tauri::TitleBarStyle::Overlay)
+                .hidden_title(true);
+            builder.build()
+        }
     };
     if let Ok(win) = built {
         let _ = win.show();
