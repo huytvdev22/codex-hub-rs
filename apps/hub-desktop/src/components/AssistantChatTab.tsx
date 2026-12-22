@@ -65,7 +65,7 @@ import {
   SLASH_COMMANDS,
   SlashCommandDef,
 } from "./ChatCommandPalette";
-import { LiveStepsCard } from "./LiveStepsCard";
+import { DotsGridSpinner, LiveStepsCard } from "./LiveStepsCard";
 import { FileLinkTarget, MarkdownView } from "./MarkdownView";
 import { ModelThinkingPicker } from "./ModelThinkingPicker";
 import { RunningToolInfo, ToolActivityCard } from "./ToolActivityCard";
@@ -82,7 +82,7 @@ interface LocalSystemCard {
   actions?: Array<{ label: string; cmd?: string; onClick?: () => void; primary?: boolean }>;
 }
 
-interface RemoteLiveTurnState {
+interface LiveTurnState {
   turnId: string;
   source: string;
   model: string;
@@ -692,26 +692,14 @@ export function AssistantChatTab({
   const [pendingImages, setPendingImages] = useState<DesktopImageInput[]>([]);
   const [isDragging, setIsDragging] = useState(false);
 
-  const [sending, setSending] = useState(false);
-  const [sendingThreadId, setSendingThreadId] = useState<string | null>(null);
-  const [activeTurnId, setActiveTurnId] = useState<string | null>(null);
-  const [livePhase, setLivePhase] = useState("");
-  const [liveFocus, setLiveFocus] = useState("");
-  const [liveSteps, setLiveSteps] = useState<StepChecklistItem[]>([]);
-  const [liveTool, setLiveTool] = useState("");
-  const [liveRunningTool, setLiveRunningTool] = useState<RunningToolInfo | null>(null);
-  const [liveTools, setLiveTools] = useState<ToolExecutionEventItem[]>([]);
-  const [liveAttachments, setLiveAttachments] = useState<ChatAttachmentItem[]>([]);
-  const [elapsedSec, setElapsedSec] = useState(0);
-  const [remoteLiveByThread, setRemoteLiveByThread] = useState<Record<string, RemoteLiveTurnState>>(
-    {},
-  );
-  const [remoteElapsedSec, setRemoteElapsedSec] = useState(0);
+  const [localLiveByThread, setLocalLiveByThread] = useState<Record<string, LiveTurnState>>({});
+  const [remoteLiveByThread, setRemoteLiveByThread] = useState<Record<string, LiveTurnState>>({});
+  const [liveElapsedSec, setLiveElapsedSec] = useState(0);
 
-  const abortRef = useRef<AbortController | null>(null);
+  const abortByThreadRef = useRef<Map<string, AbortController>>(new Map());
   const threadsRefreshTimerRef = useRef<number | null>(null);
-  const sendingThreadIdRef = useRef<string | null>(null);
-  sendingThreadIdRef.current = sending ? sendingThreadId : null;
+  const localLiveByThreadRef = useRef<Record<string, LiveTurnState>>({});
+  localLiveByThreadRef.current = localLiveByThread;
   const loadThreadsRef = useRef<() => Promise<unknown>>(async () => undefined);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
@@ -777,12 +765,12 @@ export function AssistantChatTab({
     };
   }, [activePopover]);
 
-  // Tự co giãn chiều cao textarea theo nội dung (36px – 180px).
+  // Tự co giãn chiều cao textarea theo nội dung (28px – 180px).
   useLayoutEffect(() => {
     const el = textareaRef.current;
     if (!el) return;
     el.style.height = "auto";
-    el.style.height = `${Math.min(Math.max(el.scrollHeight, 36), 180)}px`;
+    el.style.height = `${Math.min(180, Math.max(28, el.scrollHeight))}px`;
   }, [composerText]);
 
   const loadThreads = useCallback(async () => {
@@ -898,18 +886,20 @@ export function AssistantChatTab({
       .catch(() => undefined);
   }, []);
 
+  const hasLocalLive = Object.keys(localLiveByThread).length > 0;
   const hasRemoteLive = Object.keys(remoteLiveByThread).length > 0;
+  const activeLocalLive = activeThreadId ? localLiveByThread[activeThreadId] ?? null : null;
   const activeRemoteLive =
-    activeThreadId && !(sending && sendingThreadId === activeThreadId)
-      ? remoteLiveByThread[activeThreadId] ?? null
-      : null;
+    activeThreadId && !activeLocalLive ? remoteLiveByThread[activeThreadId] ?? null : null;
+  const activeLiveTurn = activeLocalLive ?? activeRemoteLive;
+  const isActiveThreadRunning = Boolean(activeLiveTurn);
 
   loadThreadsRef.current = loadThreads;
 
   // Báo trạng thái đang chạy nền (Desktop hoặc Telegram/Cron) lên App Shell để hiện chấm xanh trên Icon Rail.
   useEffect(() => {
-    onBusyChange?.(sending || hasRemoteLive);
-  }, [sending, hasRemoteLive, onBusyChange]);
+    onBusyChange?.(hasLocalLive || hasRemoteLive);
+  }, [hasLocalLive, hasRemoteLive, onBusyChange]);
 
   useEffect(() => {
     return () => {
@@ -933,9 +923,9 @@ export function AssistantChatTab({
     subscribeAssistantEvents(
       {
         onSnapshot: ({ activeTurns }) => {
-          const nextMap: Record<string, RemoteLiveTurnState> = {};
+          const nextMap: Record<string, LiveTurnState> = {};
           for (const item of activeTurns) {
-            if (sendingThreadIdRef.current === item.threadId) continue;
+            if (localLiveByThreadRef.current[item.threadId]) continue;
             nextMap[item.threadId] = {
               turnId: item.turnId,
               source: item.source,
@@ -954,7 +944,7 @@ export function AssistantChatTab({
           setRemoteLiveByThread(nextMap);
         },
         onTurnStarted: (ev) => {
-          if (sendingThreadIdRef.current !== ev.threadId) {
+          if (!localLiveByThreadRef.current[ev.threadId]) {
             setRemoteLiveByThread((prev) => ({
               ...prev,
               [ev.threadId]: {
@@ -980,7 +970,7 @@ export function AssistantChatTab({
           scheduleRefreshThreads();
         },
         onPhase: (ev) => {
-          if (sendingThreadIdRef.current === ev.threadId) return;
+          if (localLiveByThreadRef.current[ev.threadId]) return;
           setRemoteLiveByThread((prev) => {
             const cur = prev[ev.threadId];
             if (!cur || cur.turnId !== ev.turnId) return prev;
@@ -988,7 +978,7 @@ export function AssistantChatTab({
           });
         },
         onFocus: (ev) => {
-          if (sendingThreadIdRef.current === ev.threadId) return;
+          if (localLiveByThreadRef.current[ev.threadId]) return;
           setRemoteLiveByThread((prev) => {
             const cur = prev[ev.threadId];
             if (!cur || cur.turnId !== ev.turnId) return prev;
@@ -996,7 +986,7 @@ export function AssistantChatTab({
           });
         },
         onSteps: (ev) => {
-          if (sendingThreadIdRef.current === ev.threadId) return;
+          if (localLiveByThreadRef.current[ev.threadId]) return;
           setRemoteLiveByThread((prev) => {
             const cur = prev[ev.threadId];
             if (!cur || cur.turnId !== ev.turnId) return prev;
@@ -1004,7 +994,7 @@ export function AssistantChatTab({
           });
         },
         onToolStart: (ev) => {
-          if (sendingThreadIdRef.current === ev.threadId) return;
+          if (localLiveByThreadRef.current[ev.threadId]) return;
           setRemoteLiveByThread((prev) => {
             const cur = prev[ev.threadId];
             if (!cur || cur.turnId !== ev.turnId) return prev;
@@ -1018,7 +1008,7 @@ export function AssistantChatTab({
           });
         },
         onToolDone: (ev) => {
-          if (sendingThreadIdRef.current === ev.threadId) return;
+          if (localLiveByThreadRef.current[ev.threadId]) return;
           setRemoteLiveByThread((prev) => {
             const cur = prev[ev.threadId];
             if (!cur || cur.turnId !== ev.turnId) return prev;
@@ -1042,7 +1032,7 @@ export function AssistantChatTab({
           });
         },
         onAttachment: (ev) => {
-          if (sendingThreadIdRef.current === ev.threadId) return;
+          if (localLiveByThreadRef.current[ev.threadId]) return;
           setRemoteLiveByThread((prev) => {
             const cur = prev[ev.threadId];
             if (!cur || cur.turnId !== ev.turnId) return prev;
@@ -1128,40 +1118,29 @@ export function AssistantChatTab({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeThreadId, loadInitialMessages]);
 
-  // Đếm giây live khi đang gửi từ Desktop hoặc từ Telegram/Cron.
+  // Đếm giây live thống nhất theo lượt đang xem (Desktop hoặc Telegram/Cron).
   useEffect(() => {
-    if (!sending) {
-      setElapsedSec(0);
-      return;
-    }
-    const startedAt = Date.now();
-    const id = window.setInterval(() => {
-      setElapsedSec(Math.floor((Date.now() - startedAt) / 1000));
-    }, 500);
-    return () => window.clearInterval(id);
-  }, [sending]);
-
-  useEffect(() => {
-    if (!activeRemoteLive) {
-      setRemoteElapsedSec(0);
+    if (!activeLiveTurn) {
+      setLiveElapsedSec(0);
       return;
     }
     const update = () => {
-      setRemoteElapsedSec(
-        Math.max(0, Math.floor((Date.now() - activeRemoteLive.startedAtMs) / 1000)),
+      setLiveElapsedSec(
+        Math.max(0, Math.floor((Date.now() - activeLiveTurn.startedAtMs) / 1000)),
       );
     };
     update();
     const id = window.setInterval(update, 500);
     return () => window.clearInterval(id);
-  }, [activeRemoteLive]);
+  }, [activeLiveTurn]);
 
   // Tự cuộn nhẹ khi có tool progress mới nếu người dùng đang ở gần đáy.
+  const activeLiveToolsCount = activeLiveTurn?.tools.length ?? 0;
   useEffect(() => {
-    if (isNearBottomRef.current && (sending || liveTools.length > 0)) {
+    if (isNearBottomRef.current && (isActiveThreadRunning || activeLiveToolsCount > 0)) {
       scrollToBottom(true);
     }
-  }, [sending, liveTools.length, localCards.length, scrollToBottom]);
+  }, [isActiveThreadRunning, activeLiveToolsCount, localCards.length, scrollToBottom]);
 
   const activeThread = useMemo(
     () => threads.find((th) => th.threadId === activeThreadId) ?? null,
@@ -1479,16 +1458,36 @@ export function AssistantChatTab({
     }
   };
 
-  const handleStop = useCallback(async () => {
-    abortRef.current?.abort();
-    if (activeTurnId) {
-      await hubApi.stopAssistantChat(activeTurnId).catch(() => undefined);
-    }
-    setSending(false);
-    setLivePhase("");
-    setLiveTool("");
-    setActiveTurnId(null);
-  }, [activeTurnId]);
+  const handleStop = useCallback(
+    async (targetThreadIdOverride?: string) => {
+      const targetTid = targetThreadIdOverride ?? activeThreadIdRef.current;
+      if (!targetTid) return;
+
+      const localTurn = localLiveByThreadRef.current[targetTid];
+      if (localTurn) {
+        abortByThreadRef.current.get(targetTid)?.abort();
+        abortByThreadRef.current.delete(targetTid);
+        if (localTurn.turnId) {
+          await hubApi.stopAssistantChat(localTurn.turnId).catch(() => undefined);
+        }
+        setLocalLiveByThread((prev) => {
+          if (!prev[targetTid]) return prev;
+          const next = { ...prev };
+          delete next[targetTid];
+          return next;
+        });
+        return;
+      }
+
+      const remoteTurn = remoteLiveByThread[targetTid];
+      if (remoteTurn?.turnId) {
+        await hubApi
+          .stopAssistantChat(remoteTurn.turnId)
+          .catch((e: unknown) => notify((e as Error).message));
+      }
+    },
+    [remoteLiveByThread, notify],
+  );
 
   const executeSlashCommand = useCallback(
     async (raw: string): Promise<boolean> => {
@@ -1509,7 +1508,7 @@ export function AssistantChatTab({
           await createNewThread();
           return true;
         case "stop":
-          if (sending) {
+          if (isActiveThreadRunning) {
             await handleStop();
           } else {
             notify(t("assistant.chat.noActiveTurn"));
@@ -1744,7 +1743,7 @@ export function AssistantChatTab({
     },
     [
       createNewThread,
-      sending,
+      isActiveThreadRunning,
       handleStop,
       notify,
       t,
@@ -1774,7 +1773,6 @@ export function AssistantChatTab({
   );
 
   const handleSend = async (overrideText?: string) => {
-    if (sending) return;
     const raw = (overrideText ?? composerText).trim();
     if (!raw && pendingImages.length === 0) return;
 
@@ -1787,6 +1785,9 @@ export function AssistantChatTab({
     if (!targetThreadId) {
       targetThreadId = await createNewThread();
       if (!targetThreadId) return;
+    }
+    if (localLiveByThreadRef.current[targetThreadId] || remoteLiveByThread[targetThreadId]) {
+      return;
     }
 
     const imagesToSend = [...pendingImages];
@@ -1804,23 +1805,37 @@ export function AssistantChatTab({
       createdAtMs: Date.now(),
     };
 
+    const updateLocalTurn = (patch: (cur: LiveTurnState) => LiveTurnState) => {
+      setLocalLiveByThread((prev) => {
+        const cur = prev[targetThreadId];
+        if (!cur) return prev;
+        return { ...prev, [targetThreadId]: patch(cur) };
+      });
+    };
+
     scrollToBottomOnNextRenderRef.current = true;
     setMessages((prev) => [...prev, optimisticUser]);
     setComposerText("");
     setSlashDismissed(false);
     setPendingImages([]);
-    setSending(true);
-    setSendingThreadId(targetThreadId);
-    setLivePhase(isVi ? "Đang gửi yêu cầu..." : "Submitting...");
-    setLiveFocus("");
-    setLiveSteps([]);
-    setLiveTool("");
-    setLiveRunningTool(null);
-    setLiveTools([]);
-    setLiveAttachments([]);
+    setLocalLiveByThread((prev) => ({
+      ...prev,
+      [targetThreadId]: {
+        turnId: "",
+        source: "desktop",
+        model: selectedModel,
+        startedAtMs: Date.now(),
+        phase: isVi ? "Đang gửi yêu cầu..." : "Submitting...",
+        focus: "",
+        steps: [],
+        tools: [],
+        runningTool: null,
+        attachments: [],
+      },
+    }));
 
     const controller = new AbortController();
-    abortRef.current = controller;
+    abortByThreadRef.current.set(targetThreadId, controller);
 
     try {
       await streamAssistantChat(
@@ -1835,29 +1850,30 @@ export function AssistantChatTab({
         },
         {
           onMeta: (m) => {
-            setActiveTurnId(m.turnId);
-            if (m.threadId && m.threadId !== activeThreadIdRef.current) {
-              setActiveThreadId(m.threadId);
-            }
+            updateLocalTurn((cur) => ({ ...cur, turnId: m.turnId }));
           },
-          onPhase: (p) => setLivePhase(p.label || p.phase),
+          onPhase: (p) => updateLocalTurn((cur) => ({ ...cur, phase: p.label || p.phase })),
           onFocus: (ev) => {
-            if (ev.text) setLiveFocus(ev.text);
+            if (ev.text) updateLocalTurn((cur) => ({ ...cur, focus: ev.text }));
           },
           onSteps: (ev) => {
-            if (Array.isArray(ev.steps)) setLiveSteps(ev.steps);
+            if (Array.isArray(ev.steps)) updateLocalTurn((cur) => ({ ...cur, steps: ev.steps }));
           },
           onToolStart: (ev) => {
-            setLiveTool(ev.toolName);
-            setLiveRunningTool({ toolName: ev.toolName, target: ev.target ?? null });
+            updateLocalTurn((cur) => ({
+              ...cur,
+              runningTool: { toolName: ev.toolName, target: ev.target ?? null },
+            }));
           },
           onToolDone: (ev) => {
-            setLiveTool("");
-            setLiveRunningTool(null);
-            setLiveTools((prev) => [...prev, ev]);
+            updateLocalTurn((cur) => ({
+              ...cur,
+              runningTool: null,
+              tools: [...cur.tools, ev],
+            }));
           },
           onAttachment: (att) => {
-            setLiveAttachments((prev) => [...prev, att]);
+            updateLocalTurn((cur) => ({ ...cur, attachments: [...cur.attachments, att] }));
           },
           onFinal: async () => {
             if (targetThreadId && activeThreadIdRef.current === targetThreadId) {
@@ -1885,15 +1901,13 @@ export function AssistantChatTab({
         notify(t("assistant.chat.sendErr").replace("{e}", (e as Error).message));
       }
     } finally {
-      abortRef.current = null;
-      setSending(false);
-      setSendingThreadId(null);
-      setActiveTurnId(null);
-      setLivePhase("");
-      setLiveFocus("");
-      setLiveSteps([]);
-      setLiveTool("");
-      setLiveRunningTool(null);
+      abortByThreadRef.current.delete(targetThreadId);
+      setLocalLiveByThread((prev) => {
+        if (!prev[targetThreadId]) return prev;
+        const next = { ...prev };
+        delete next[targetThreadId];
+        return next;
+      });
     }
   };
 
@@ -1943,14 +1957,6 @@ export function AssistantChatTab({
     textareaRef.current?.focus();
   }, []);
 
-  // Auto-resize textarea mượt theo nội dung (42px–180px).
-  useLayoutEffect(() => {
-    const el = textareaRef.current;
-    if (!el) return;
-    el.style.height = "auto";
-    el.style.height = `${Math.min(180, Math.max(42, el.scrollHeight))}px`;
-  }, [composerText]);
-
   const lastAssistantMessageId = useMemo(() => {
     for (let i = messages.length - 1; i >= 0; i -= 1) {
       if (messages[i].role !== "user") return messages[i].id;
@@ -1969,7 +1975,7 @@ export function AssistantChatTab({
 
   const handleRegenerate = useCallback(
     (assistantMsgId: number) => {
-      if (sending) return;
+      if (isActiveThreadRunning) return;
       const list = messagesRef.current;
       const idx = list.findIndex((x) => x.id === assistantMsgId);
       if (idx <= 0) return;
@@ -1981,18 +1987,21 @@ export function AssistantChatTab({
       }
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [sending],
+    [isActiveThreadRunning],
   );
 
   const renderThreadRow = (th: AssistantThread) => {
     const isSelected = th.threadId === activeThreadId;
     const isEditing = editingThreadId === th.threadId;
+    const isThreadRunning = Boolean(
+      localLiveByThread[th.threadId] || remoteLiveByThread[th.threadId],
+    );
     return (
       <div
         key={th.threadId}
         className={`chat-thread-item ${isSelected ? "active" : ""} ${
-          confirmDeleteId === th.threadId ? "is-confirming" : ""
-        }`}
+          isThreadRunning ? "is-running" : ""
+        } ${confirmDeleteId === th.threadId ? "is-confirming" : ""}`}
         onClick={() => {
           if (!isEditing) {
             setActiveThreadId(th.threadId);
@@ -2002,13 +2011,14 @@ export function AssistantChatTab({
       >
         <div className="chat-thread-top">
           <span className={sourceBadgeClass(th.source)}>{sourceLabel(th.source)}</span>
-          {((sending && sendingThreadId === th.threadId) ||
-            Boolean(remoteLiveByThread[th.threadId])) && (
+          {isThreadRunning && (
             <span
-              className="chat-thread-live-dot"
-              title={isVi ? "Đang xử lý trực tiếp" : "Running live"}
+              className="chat-thread-live-indicator"
+              title={isVi ? "Đang xử lý..." : "Running..."}
               aria-hidden="true"
-            />
+            >
+              <DotsGridSpinner className="chat-thread-live-spinner" />
+            </span>
           )}
           {th.pinned && <Pin size={11} className="chat-pin-mark" />}
           {isEditing ? (
@@ -2258,6 +2268,20 @@ export function AssistantChatTab({
                         <span className="chat-project-name" title={p.rootPath}>
                           {p.name}
                         </span>
+                        {!isExpanded &&
+                          pThreads.some((th) =>
+                            Boolean(
+                              localLiveByThread[th.threadId] || remoteLiveByThread[th.threadId],
+                            ),
+                          ) && (
+                            <span
+                              className="chat-thread-live-indicator"
+                              title={isVi ? "Có hội thoại đang chạy" : "Has running chat"}
+                              aria-hidden="true"
+                            >
+                              <DotsGridSpinner className="chat-thread-live-spinner" />
+                            </span>
+                          )}
                         {p.dirtyCount > 0 && (
                           <span className="chat-project-dirty">{p.dirtyCount}</span>
                         )}
@@ -2467,7 +2491,7 @@ export function AssistantChatTab({
                   key={m.id}
                   m={m}
                   isLastAssistant={m.id === lastAssistantMessageId}
-                  sending={sending}
+                  sending={isActiveThreadRunning}
                   hasActiveProject={Boolean(activeProject)}
                   onPreview={handlePreview}
                   onRegenerate={handleRegenerate}
@@ -2524,35 +2548,45 @@ export function AssistantChatTab({
               </div>
             ))}
 
-            {/* Khối tiến độ live (Desktop gửi trực tiếp hoặc đồng bộ realtime từ Telegram/Cron) */}
-            {sending && (!sendingThreadId || sendingThreadId === activeThreadId) ? (
+            {/* Khối tiến độ live của đúng hội thoại đang mở (Desktop hoặc Telegram/Cron) */}
+            {activeLiveTurn && (
               <div className="chat-msg-row assistant">
                 <div className="chat-live-progress-wrap">
                   <LiveStepsCard
                     live
-                    steps={liveSteps}
+                    steps={activeLiveTurn.steps}
                     focusText={
-                      liveFocus ||
-                      (liveTool
-                        ? t("assistant.chat.runningTool").replace("{tool}", liveTool)
-                        : livePhase || (isVi ? "Đang xử lý..." : "Working..."))
+                      activeLiveTurn.focus ||
+                      (activeLiveTurn.runningTool
+                        ? t("assistant.chat.runningTool").replace(
+                            "{tool}",
+                            activeLiveTurn.runningTool.toolName,
+                          )
+                        : activeLiveTurn.phase ||
+                          (activeLiveTurn.source === "telegram"
+                            ? isVi
+                              ? "Telegram · Đang xử lý..."
+                              : "Telegram · Working..."
+                            : isVi
+                              ? "Đang xử lý..."
+                              : "Working..."))
                     }
-                    elapsedSec={elapsedSec}
+                    elapsedSec={liveElapsedSec}
                     stopLabel={t("assistant.chat.stop")}
-                    onStop={() => void handleStop()}
+                    onStop={() => void handleStop(activeThreadId ?? undefined)}
                   />
-                  {(liveTools.length > 0 || liveRunningTool) && (
+                  {(activeLiveTurn.tools.length > 0 || activeLiveTurn.runningTool) && (
                     <ToolActivityCard
-                      tools={liveTools}
-                      runningTool={liveRunningTool}
+                      tools={activeLiveTurn.tools}
+                      runningTool={activeLiveTurn.runningTool}
                       defaultOpen
                       isVi={isVi}
                       onOpenFileLink={handleOpenFileLink}
                     />
                   )}
-                  {liveAttachments.length > 0 && (
+                  {activeLiveTurn.attachments.length > 0 && (
                     <div className="chat-att-grid">
-                      {liveAttachments.map((att, idx) => (
+                      {activeLiveTurn.attachments.map((att, idx) => (
                         <MediaAttachment
                           key={`live-${att.relativePath}-${idx}`}
                           att={att}
@@ -2563,60 +2597,6 @@ export function AssistantChatTab({
                   )}
                 </div>
               </div>
-            ) : (
-              activeRemoteLive && (
-                <div className="chat-msg-row assistant">
-                  <div className="chat-live-progress-wrap">
-                    <LiveStepsCard
-                      live
-                      steps={activeRemoteLive.steps}
-                      focusText={
-                        activeRemoteLive.focus ||
-                        (activeRemoteLive.runningTool
-                          ? t("assistant.chat.runningTool").replace(
-                              "{tool}",
-                              activeRemoteLive.runningTool.toolName,
-                            )
-                          : activeRemoteLive.phase ||
-                            (activeRemoteLive.source === "telegram"
-                              ? isVi
-                                ? "Telegram · Đang xử lý..."
-                                : "Telegram · Working..."
-                              : isVi
-                                ? "Đang xử lý..."
-                                : "Working..."))
-                      }
-                      elapsedSec={remoteElapsedSec}
-                      stopLabel={t("assistant.chat.stop")}
-                      onStop={() => {
-                        void hubApi
-                          .stopAssistantChat(activeRemoteLive.turnId)
-                          .catch((e: unknown) => notify((e as Error).message));
-                      }}
-                    />
-                    {(activeRemoteLive.tools.length > 0 || activeRemoteLive.runningTool) && (
-                      <ToolActivityCard
-                        tools={activeRemoteLive.tools}
-                        runningTool={activeRemoteLive.runningTool}
-                        defaultOpen
-                        isVi={isVi}
-                        onOpenFileLink={handleOpenFileLink}
-                      />
-                    )}
-                    {activeRemoteLive.attachments.length > 0 && (
-                      <div className="chat-att-grid">
-                        {activeRemoteLive.attachments.map((att, idx) => (
-                          <MediaAttachment
-                            key={`remote-live-${att.relativePath}-${idx}`}
-                            att={att}
-                            onPreview={handlePreview}
-                          />
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                </div>
-              )
             )}
           </div>
 
@@ -2889,13 +2869,13 @@ export function AssistantChatTab({
                   )}
                 </div>
 
-                {sending ? (
+                {isActiveThreadRunning ? (
                   <button
                     type="button"
                     className="chat-send-circle stop"
                     title={t("assistant.chat.stop")}
                     aria-label={t("assistant.chat.stop")}
-                    onClick={() => void handleStop()}
+                    onClick={() => void handleStop(activeThreadId ?? undefined)}
                   >
                     <Square size={11} />
                   </button>

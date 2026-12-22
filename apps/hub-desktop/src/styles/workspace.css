@@ -1852,11 +1852,21 @@
   min-width: 0;
 }
 
-.chat-thread-live-dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 999px;
-  background: var(--primary);
+.chat-thread-live-indicator {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   flex-shrink: 0;
-  animation: rail-live-pulse 1.5s ease-in-out infinite;
+}
+
+.chat-thread-live-spinner {
+  grid-template-columns: repeat(2, 3px);
+  grid-template-rows: repeat(2, 3px);
+  gap: 2px;
+  width: 9px;
+  height: 9px;
+}
+
+.chat-thread-live-spinner .steps-dot {
+  background: var(--primary);
 }

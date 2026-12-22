@@ -813,7 +813,7 @@
   font-size: var(--text-base);
   line-height: 1.5;
   padding: 2px 3px;
-  min-height: 36px;
+  min-height: 28px;
   max-height: 180px;
   resize: none;
   overflow-y: auto;
