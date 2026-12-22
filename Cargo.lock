@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "adapter-ai-studio"
-version = "1.7.1"
+version = "1.7.2"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -19,7 +19,7 @@ dependencies = [
 
 [[package]]
 name = "adapter-chatgpt"
-version = "1.7.1"
+version = "1.7.2"
 dependencies = [
  "async-trait",
  "hub-cdp",
@@ -33,7 +33,7 @@ dependencies = [
 
 [[package]]
 name = "adapter-claude"
-version = "1.7.1"
+version = "1.7.2"
 dependencies = [
  "async-trait",
  "hub-cdp",
@@ -47,7 +47,7 @@ dependencies = [
 
 [[package]]
 name = "adapter-duck-ai"
-version = "1.7.1"
+version = "1.7.2"
 dependencies = [
  "async-trait",
  "hub-cdp",
@@ -61,7 +61,7 @@ dependencies = [
 
 [[package]]
 name = "adapter-gemini"
-version = "1.7.1"
+version = "1.7.2"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -79,7 +79,7 @@ dependencies = [
 
 [[package]]
 name = "adapter-m365"
-version = "1.7.1"
+version = "1.7.2"
 dependencies = [
  "async-trait",
  "hub-cdp",
@@ -884,7 +884,7 @@ checksum = "62d75c6c4b2ce8385bdbe2bd2355b3df6a50f75d42b18d460d05c6e094c025b3"
 
 [[package]]
 name = "hub-api"
-version = "1.7.1"
+version = "1.7.2"
 dependencies = [
  "async-trait",
  "axum",
@@ -913,7 +913,7 @@ dependencies = [
 
 [[package]]
 name = "hub-assistant"
-version = "1.7.1"
+version = "1.7.2"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -933,7 +933,7 @@ dependencies = [
 
 [[package]]
 name = "hub-browser-host"
-version = "1.7.1"
+version = "1.7.2"
 dependencies = [
  "aes-gcm",
  "async-trait",
@@ -957,7 +957,7 @@ dependencies = [
 
 [[package]]
 name = "hub-cdp"
-version = "1.7.1"
+version = "1.7.2"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -973,7 +973,7 @@ dependencies = [
 
 [[package]]
 name = "hub-cli"
-version = "1.7.1"
+version = "1.7.2"
 dependencies = [
  "adapter-ai-studio",
  "adapter-chatgpt",
@@ -1002,7 +1002,7 @@ dependencies = [
 
 [[package]]
 name = "hub-codex-integration"
-version = "1.7.1"
+version = "1.7.2"
 dependencies = [
  "base64 0.22.1",
  "hub-core",
@@ -1016,7 +1016,7 @@ dependencies = [
 
 [[package]]
 name = "hub-core"
-version = "1.7.1"
+version = "1.7.2"
 dependencies = [
  "async-trait",
  "dirs",
@@ -1028,7 +1028,7 @@ dependencies = [
 
 [[package]]
 name = "hub-protocol"
-version = "1.7.1"
+version = "1.7.2"
 dependencies = [
  "htmd",
  "hub-core",
@@ -1040,7 +1040,7 @@ dependencies = [
 
 [[package]]
 name = "hub-telegram"
-version = "1.7.1"
+version = "1.7.2"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -1061,7 +1061,7 @@ dependencies = [
 
 [[package]]
 name = "hub-turn-engine"
-version = "1.7.1"
+version = "1.7.2"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
