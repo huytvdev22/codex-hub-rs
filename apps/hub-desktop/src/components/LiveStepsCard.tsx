@@ -1,5 +1,5 @@
 import { memo, useState } from "react";
-import { AlertCircle, CheckCircle2, ChevronDown, ChevronRight, Circle, Clock, Square } from "lucide-react";
+import { AlertCircle, CheckCircle2, ChevronDown, ChevronRight, Circle, Clock } from "lucide-react";
 import type { StepChecklistItem } from "../lib/api";
 
 export function DotsGridSpinner({ className = "" }: { className?: string }) {
@@ -41,16 +41,12 @@ export const LiveStepsCard = memo(function LiveStepsCard({
   live = false,
   focusText = "",
   elapsedSec = 0,
-  stopLabel = "Stop",
-  onStop,
   completedSummaryLabel,
 }: {
   steps: StepChecklistItem[];
   live?: boolean;
   focusText?: string;
   elapsedSec?: number;
-  stopLabel?: string;
-  onStop?: () => void;
   completedSummaryLabel?: string;
 }) {
   const [expanded, setExpanded] = useState(steps.length <= 6);
@@ -67,11 +63,6 @@ export const LiveStepsCard = memo(function LiveStepsCard({
           <span className="mono steps-elapsed">
             <Clock size={11} /> {elapsedSec}s
           </span>
-          {onStop && (
-            <button type="button" className="btn danger steps-stop-btn" onClick={onStop}>
-              <Square size={10} /> {stopLabel}
-            </button>
-          )}
         </div>
       </div>
     );
@@ -110,11 +101,6 @@ export const LiveStepsCard = memo(function LiveStepsCard({
             <span className="mono steps-elapsed">
               <Clock size={11} /> {elapsedSec}s
             </span>
-            {onStop && (
-              <button type="button" className="btn danger steps-stop-btn" onClick={onStop}>
-                <Square size={10} /> {stopLabel}
-              </button>
-            )}
           </div>
         </div>
       )}

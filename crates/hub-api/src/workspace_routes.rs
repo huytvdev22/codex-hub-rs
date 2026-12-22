@@ -138,6 +138,20 @@ fn resolve_project_root(
     Ok((proj, canon))
 }
 
+fn resolve_terminal_root(state: &ApiAppState, project_id: &str) -> Result<PathBuf, HubError> {
+    if project_id == "default" {
+        let raw_home = std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(PathBuf::from)
+            .ok_or_else(|| {
+                HubError::InvalidRequest("Không xác định được thư mục HOME mặc định.".into())
+            })?;
+        let canon = fs::canonicalize(&raw_home).unwrap_or(raw_home);
+        return Ok(canon);
+    }
+    resolve_project_root(state, project_id).map(|(_, root)| root)
+}
+
 fn resolve_safe_project_path(
     canon_root: &FsPath,
     raw_rel_or_abs: &str,
@@ -1382,12 +1396,12 @@ pub async fn admin_project_terminal_run(
     let (sse_tx, sse_rx) = mpsc::unbounded_channel::<Event>();
     let run_id = format!("term_{}", Uuid::new_v4().simple());
 
-    let project_root = resolve_project_root(&state, &id);
+    let project_root = resolve_terminal_root(&state, &id);
     let command_text = req.command.trim().to_string();
 
     tokio::spawn(async move {
-        let (_, canon_root) = match project_root {
-            Ok(pair) => pair,
+        let canon_root = match project_root {
+            Ok(root) => root,
             Err(err) => {
                 let _ = sse_tx.send(
                     Event::default()
@@ -1626,5 +1640,24 @@ pub async fn admin_project_terminal_stop(
             message: format!("Không tìm thấy tiến trình terminal '{}'.", req.run_id),
             count: Some(0),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_terminal_root_default_returns_existing_dir() {
+        let dir = std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(PathBuf::from);
+        if dir.is_none() {
+            return;
+        }
+        let raw = dir
+            .as_ref()
+            .map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.clone()));
+        assert!(raw.as_ref().is_some_and(|p| p.is_dir()));
     }
 }

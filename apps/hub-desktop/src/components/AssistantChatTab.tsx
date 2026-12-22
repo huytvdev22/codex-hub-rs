@@ -2769,8 +2769,6 @@ export function AssistantChatTab({
                               : "Working..."))
                     }
                     elapsedSec={liveElapsedSec}
-                    stopLabel={t("assistant.chat.stop")}
-                    onStop={() => void handleStop(activeThreadId ?? undefined)}
                   />
                   {(activeLiveTurn.tools.length > 0 || activeLiveTurn.runningTool) && (
                     <ToolActivityCard

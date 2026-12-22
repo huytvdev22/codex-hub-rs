@@ -741,9 +741,10 @@ export function WorkspaceSidePane({
   }, []);
 
   const handleRunTerminal = async () => {
-    if (!project || termRunning) return;
+    if (termRunning) return;
     const cmd = termInput.trim();
     if (!cmd) return;
+    const targetProjectId = project?.id ?? "default";
     setTermInput("");
     setHistoryIdx(-1);
     if (cmd === "clear" || cmd === "cls") {
@@ -768,7 +769,7 @@ export function WorkspaceSidePane({
 
     try {
       await streamProjectTerminal(
-        project.id,
+        targetProjectId,
         cmd,
         termCwd,
         {
@@ -792,7 +793,7 @@ export function WorkspaceSidePane({
         },
         controller.signal,
       );
-      void loadGitDiff(project.id);
+      if (project) void loadGitDiff(project.id);
     } catch (e) {
       if ((e as Error).name !== "AbortError") {
         pushTermLine("stderr", (e as Error).message);
@@ -810,8 +811,8 @@ export function WorkspaceSidePane({
   };
 
   const handleStopTerminal = async () => {
-    if (project && termRunId) {
-      await hubApi.stopProjectTerminal(project.id, termRunId).catch(() => undefined);
+    if (termRunId) {
+      await hubApi.stopProjectTerminal(project?.id ?? "default", termRunId).catch(() => undefined);
     }
     termAbortRef.current?.abort();
   };
@@ -863,9 +864,10 @@ export function WorkspaceSidePane({
     let prompt: string;
     if (sel.source === "terminal") {
       const cwdLabel = termCwd && termCwd !== "." ? ` (${termCwd})` : "";
+      const scopeLabel = project?.name ? `project \`${project.name}\`` : "`~`";
       prompt = isVi
-        ? `Mình vừa chọn đoạn output sau trong terminal của project \`${project?.name ?? ""}\`${cwdLabel}, giải thích hoặc giúp mình xử lý nhé:\n\`\`\`text\n${clipped}\n\`\`\``
-        : `I selected this output from the terminal in project \`${project?.name ?? ""}\`${cwdLabel}. Please explain or help handle it:\n\`\`\`text\n${clipped}\n\`\`\``;
+        ? `Mình vừa chọn đoạn output sau trong terminal (${scopeLabel})${cwdLabel}, giải thích hoặc giúp mình xử lý nhé:\n\`\`\`text\n${clipped}\n\`\`\``
+        : `I selected this output from the terminal (${scopeLabel})${cwdLabel}. Please explain or help handle it:\n\`\`\`text\n${clipped}\n\`\`\``;
     } else {
       const lang = codeFenceLangForPath(sel.filePath);
       const lineRange =
@@ -894,9 +896,10 @@ export function WorkspaceSidePane({
       .map((l) => l.text)
       .join("\n");
     if (!tail.trim()) return;
+    const scopeLabel = project?.name ? `project \`${project.name}\`` : "`~`";
     const prompt = isVi
-      ? `Mình vừa chạy lệnh trong project \`${project?.name ?? ""}\` và gặp kết quả sau, giúp mình kiểm tra và sửa lỗi nhé:\n\`\`\`text\n${tail}\n\`\`\``
-      : `I ran a command in project \`${project?.name ?? ""}\` and got this output. Please inspect and help fix it:\n\`\`\`text\n${tail}\n\`\`\``;
+      ? `Mình vừa chạy lệnh trong ${scopeLabel} và gặp kết quả sau, giúp mình kiểm tra và sửa lỗi nhé:\n\`\`\`text\n${tail}\n\`\`\``
+      : `I ran a command in ${scopeLabel} and got this output. Please inspect and help fix it:\n\`\`\`text\n${tail}\n\`\`\``;
     onAskAi(prompt);
   };
 
@@ -910,7 +913,20 @@ export function WorkspaceSidePane({
     return <Plus size={12} />;
   };
 
+  const displayTabTitle = (tab: WorkspaceTabItem): string => {
+    if (tab.kind === "new") return t("ws.newTab");
+    if (tab.kind === "files") return t("ws.files");
+    if (tab.kind === "changes") return t("ws.changes");
+    if (tab.kind === "terminal") return t("ws.terminal");
+    return tab.title;
+  };
+
+  const hasNewTab = tabs.some((x) => x.kind === "new");
   const dirtyCount = gitDiff?.files.length ?? project?.dirtyCount ?? 0;
+  const termCwdDisplay = !project ? (termCwd === "." ? "~" : `~/${termCwd}`) : termCwd;
+  const termPromptCwd = !project
+    ? `~${termCwd !== "." ? `/${termCwd}` : ""}`
+    : `${project.name}${termCwd !== "." ? `/${termCwd}` : ""}`;
 
   return (
     <aside
@@ -967,7 +983,7 @@ export function WorkspaceSidePane({
                   }}
                 >
                   <span className="ws-tab-icon">{renderTabIcon(tab)}</span>
-                  <span className="ws-tab-title">{tab.title}</span>
+                  <span className="ws-tab-title">{displayTabTitle(tab)}</span>
                   {tab.kind === "changes" && dirtyCount > 0 && (
                     <span className="ws-tab-badge">{dirtyCount}</span>
                   )}
@@ -985,15 +1001,17 @@ export function WorkspaceSidePane({
               </div>
             );
           })}
-          <button
-            type="button"
-            className="ws-tab-add"
-            title={t("ws.newTab")}
-            aria-label={t("ws.newTab")}
-            onClick={() => openKindTab("new")}
-          >
-            <Plus size={13} />
-          </button>
+          {!hasNewTab && (
+            <button
+              type="button"
+              className="ws-tab-add"
+              title={t("ws.newTab")}
+              aria-label={t("ws.newTab")}
+              onClick={() => openKindTab("new")}
+            >
+              <Plus size={13} />
+            </button>
+          )}
         </div>
 
         {fullView ? (
@@ -1034,7 +1052,47 @@ export function WorkspaceSidePane({
 
       {/* Nội dung chính */}
       <div className="ws-pane-body">
-        {!project ? (
+        {!project && activeTab?.kind === "new" ? (
+          <div className="ws-home">
+            <div className="ws-home-section-label">{t("ws.openQuick")}</div>
+            <div className="ws-home-cards">
+              <button
+                type="button"
+                className="ws-home-card"
+                onClick={() => openKindTab("terminal")}
+              >
+                <TerminalIcon size={18} />
+                <span>{t("ws.terminal")}</span>
+              </button>
+              <button
+                type="button"
+                className="ws-home-card"
+                onClick={onAddProjectClick}
+              >
+                <FolderPlus size={18} />
+                <span>{t("ws.addProject")}</span>
+              </button>
+            </div>
+            {projects.length > 0 && (
+              <div
+                className="ws-empty-projects"
+                style={{ justifyContent: "flex-start", marginTop: 4 }}
+              >
+                {projects.slice(0, 6).map((p) => (
+                  <button
+                    key={p.id}
+                    type="button"
+                    className="ws-empty-proj-btn"
+                    onClick={() => onSelectProject(p.id)}
+                  >
+                    <Folder size={13} />
+                    <span>{p.name}</span>
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        ) : !project && activeTab?.kind !== "terminal" ? (
           <div className="ws-empty-state">
             <Folder size={24} className="ws-empty-icon" />
             <div className="ws-empty-title">{t("ws.noProjectTitle")}</div>
@@ -1059,7 +1117,7 @@ export function WorkspaceSidePane({
               <span>{t("ws.addProject")}</span>
             </button>
           </div>
-        ) : activeTab?.kind === "new" ? (
+        ) : project && activeTab?.kind === "new" ? (
           <div className="ws-home">
             <div className="ws-home-proj-meta">
               <Folder size={13} />
@@ -1139,7 +1197,7 @@ export function WorkspaceSidePane({
               </button>
             </div>
           </div>
-        ) : activeTab?.kind === "files" ? (
+        ) : project && activeTab?.kind === "files" ? (
           <div className="ws-files-view">
             <div className="ws-files-toolbar">
               <div className="ws-files-search-wrap">
@@ -1196,7 +1254,7 @@ export function WorkspaceSidePane({
               )}
             </div>
           </div>
-        ) : activeTab?.kind === "file" && activeTab.filePath ? (
+        ) : project && activeTab?.kind === "file" && activeTab.filePath ? (
           <div className="ws-file-viewer">
             <div className="ws-file-head">
               <div className="ws-file-crumb mono" title={activeTab.filePath}>
@@ -1311,7 +1369,7 @@ export function WorkspaceSidePane({
               </div>
             ) : null}
           </div>
-        ) : activeTab?.kind === "changes" ? (
+        ) : project && activeTab?.kind === "changes" ? (
           <div className="ws-changes-view">
             <div className="ws-changes-head">
               <div className="row" style={{ gap: 8, flexWrap: "nowrap" }}>
@@ -1431,9 +1489,9 @@ export function WorkspaceSidePane({
         ) : (
           <div className="ws-terminal-view">
             <div className="ws-term-toolbar">
-              <div className="ws-term-cwd mono" title={project.rootPath}>
+              <div className="ws-term-cwd mono" title={project?.rootPath ?? "~"}>
                 <TerminalIcon size={12} />
-                <span>{termCwd}</span>
+                <span>{termCwdDisplay}</span>
                 {termSlowRunning && <span className="ws-term-live-dot" />}
               </div>
               <div className="ws-term-actions">
@@ -1488,10 +1546,7 @@ export function WorkspaceSidePane({
               ))}
 
               <div className="ws-term-inline-prompt">
-                <span className="ws-term-prompt-cwd">
-                  {project.name}
-                  {termCwd !== "." ? `/${termCwd}` : ""}
-                </span>
+                <span className="ws-term-prompt-cwd">{termPromptCwd}</span>
                 <span className="ws-term-prompt">$</span>
                 <input
                   ref={termInputRef}
