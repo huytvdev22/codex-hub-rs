@@ -1,4 +1,4 @@
-import { Fragment, ReactNode, useState } from "react";
+import { Fragment, memo, ReactNode, useMemo, useState } from "react";
 import { Check, Copy } from "lucide-react";
 
 function isSafeHref(url: string): boolean {
@@ -8,6 +8,10 @@ function isSafeHref(url: string): boolean {
     lower.startsWith("http://") ||
     lower.startsWith("mailto:")
   );
+}
+
+function isBoundaryChar(ch: string | undefined): boolean {
+  return !ch || /[\s([{"'.,;:!?]/.test(ch);
 }
 
 function renderInline(text: string, keyPrefix: string): ReactNode[] {
@@ -57,7 +61,21 @@ function renderInline(text: string, keyPrefix: string): ReactNode[] {
       }
     }
 
-    // 3. Bold: **...**
+    // 3. Bold + Italic: ***...***
+    if (text.startsWith("***", cursor)) {
+      const end = text.indexOf("***", cursor + 3);
+      if (end !== -1 && end > cursor + 3) {
+        nodes.push(
+          <strong key={`${keyPrefix}-bi-${idx++}`}>
+            <em>{renderInline(text.slice(cursor + 3, end), `${keyPrefix}-bi${idx}`)}</em>
+          </strong>,
+        );
+        cursor = end + 3;
+        continue;
+      }
+    }
+
+    // 4. Bold: **...**
     if (text.startsWith("**", cursor)) {
       const end = text.indexOf("**", cursor + 2);
       if (end !== -1 && end > cursor + 2) {
@@ -71,7 +89,7 @@ function renderInline(text: string, keyPrefix: string): ReactNode[] {
       }
     }
 
-    // 4. Strikethrough: ~~...~~
+    // 5. Strikethrough: ~~...~~
     if (text.startsWith("~~", cursor)) {
       const end = text.indexOf("~~", cursor + 2);
       if (end !== -1 && end > cursor + 2) {
@@ -85,7 +103,7 @@ function renderInline(text: string, keyPrefix: string): ReactNode[] {
       }
     }
 
-    // 5. Italic: *...*
+    // 6. Italic: *...*
     if (text[cursor] === "*" && text[cursor + 1] !== " " && text[cursor + 1] !== "*") {
       const end = text.indexOf("*", cursor + 1);
       if (end !== -1 && end > cursor + 1) {
@@ -99,7 +117,27 @@ function renderInline(text: string, keyPrefix: string): ReactNode[] {
       }
     }
 
-    // 6. Bare URL: https://... hoặc http://...
+    // 7. Underscore italic: _..._ (chỉ khi đứng sau khoảng trắng/đầu dòng)
+    if (
+      text[cursor] === "_" &&
+      isBoundaryChar(text[cursor - 1]) &&
+      text[cursor + 1] &&
+      text[cursor + 1] !== " " &&
+      text[cursor + 1] !== "_"
+    ) {
+      const end = text.indexOf("_", cursor + 1);
+      if (end !== -1 && end > cursor + 1 && isBoundaryChar(text[end + 1])) {
+        nodes.push(
+          <em key={`${keyPrefix}-ui-${idx++}`}>
+            {renderInline(text.slice(cursor + 1, end), `${keyPrefix}-ui${idx}`)}
+          </em>,
+        );
+        cursor = end + 1;
+        continue;
+      }
+    }
+
+    // 8. Bare URL: https://... hoặc http://...
     if (text.startsWith("https://", cursor) || text.startsWith("http://", cursor)) {
       let end = cursor;
       while (end < text.length && !/\s|[<>)\]]/.test(text[end])) {
@@ -130,6 +168,7 @@ function renderInline(text: string, keyPrefix: string): ReactNode[] {
       text[next] !== "`" &&
       text[next] !== "[" &&
       text[next] !== "*" &&
+      text[next] !== "_" &&
       text[next] !== "~" &&
       text[next] !== "h"
     ) {
@@ -189,10 +228,29 @@ function splitTableRow(line: string): string[] {
   return trimmed.split("|").map((cell) => cell.trim());
 }
 
-/**
- * Renderer Markdown thuần React (không dùng `dangerouslySetInnerHTML`) an toàn XSS.
- */
-export function MarkdownView({ content }: { content: string }) {
+function parseListLine(raw: string): {
+  indent: number;
+  ordered: boolean;
+  checked: boolean | null;
+  text: string;
+} | null {
+  const m = /^(\s*)([-*]|\d+\.)\s+(.*)$/.exec(raw);
+  if (!m) return null;
+  const indent = Math.min(4, Math.floor(m[1].replace(/\t/g, "  ").length / 2));
+  const ordered = /^\d+\.$/.test(m[2]);
+  let text = m[3];
+  let checked: boolean | null = null;
+  if (!ordered) {
+    const task = /^\[([ xX])\]\s+(.*)$/.exec(text);
+    if (task) {
+      checked = task[1].toLowerCase() === "x";
+      text = task[2];
+    }
+  }
+  return { indent, ordered, checked, text };
+}
+
+function parseMarkdownBlocks(content: string): ReactNode[] {
   const lines = content.replace(/\r\n/g, "\n").split("\n");
   const blocks: ReactNode[] = [];
   let i = 0;
@@ -220,8 +278,8 @@ export function MarkdownView({ content }: { content: string }) {
       continue;
     }
 
-    // Heading
-    const headingMatch = /^(#{1,4})\s+(.+)$/.exec(trimmed);
+    // Heading H1–H6
+    const headingMatch = /^(#{1,6})\s+(.+)$/.exec(trimmed);
     if (headingMatch) {
       const level = headingMatch[1].length;
       const text = headingMatch[2];
@@ -293,37 +351,54 @@ export function MarkdownView({ content }: { content: string }) {
       continue;
     }
 
-    // Unordered list
-    if (/^[-*]\s+/.test(trimmed)) {
-      const items: string[] = [];
-      while (i < lines.length && /^[-*]\s+/.test(lines[i].trim())) {
-        items.push(lines[i].trim().replace(/^[-*]\s+/, ""));
+    // List (unordered, ordered, task checklist, nested by indentation)
+    const firstListItem = parseListLine(line);
+    if (firstListItem) {
+      const items: Array<{
+        indent: number;
+        ordered: boolean;
+        checked: boolean | null;
+        text: string;
+      }> = [];
+      const rootOrdered = firstListItem.ordered;
+      while (i < lines.length) {
+        const parsed = parseListLine(lines[i]);
+        if (!parsed) break;
+        items.push(parsed);
         i += 1;
       }
-      blocks.push(
-        <ul key={`ul-${i}`} className="md-list">
-          {items.map((it, li) => (
-            <li key={`li-${li}`}>{renderInline(it, `ul-${i}-${li}`)}</li>
-          ))}
-        </ul>,
-      );
-      continue;
-    }
-
-    // Ordered list
-    if (/^\d+\.\s+/.test(trimmed)) {
-      const items: string[] = [];
-      while (i < lines.length && /^\d+\.\s+/.test(lines[i].trim())) {
-        items.push(lines[i].trim().replace(/^\d+\.\s+/, ""));
-        i += 1;
+      const listContent = items.map((it, li) => {
+        const style = it.indent > 0 ? { marginLeft: it.indent * 18 } : undefined;
+        if (it.checked !== null) {
+          return (
+            <li key={`li-${li}`} className="md-task-item" style={style}>
+              <input type="checkbox" checked={it.checked} readOnly disabled />
+              <span className={it.checked ? "md-task-done" : undefined}>
+                {renderInline(it.text, `tl-${i}-${li}`)}
+              </span>
+            </li>
+          );
+        }
+        return (
+          <li key={`li-${li}`} style={style}>
+            {renderInline(it.text, `li-${i}-${li}`)}
+          </li>
+        );
+      });
+      const hasTask = items.some((it) => it.checked !== null);
+      if (rootOrdered) {
+        blocks.push(
+          <ol key={`ol-${i}`} className="md-list">
+            {listContent}
+          </ol>,
+        );
+      } else {
+        blocks.push(
+          <ul key={`ul-${i}`} className={`md-list ${hasTask ? "md-task-list" : ""}`}>
+            {listContent}
+          </ul>,
+        );
       }
-      blocks.push(
-        <ol key={`ol-${i}`} className="md-list">
-          {items.map((it, li) => (
-            <li key={`oli-${li}`}>{renderInline(it, `ol-${i}-${li}`)}</li>
-          ))}
-        </ol>,
-      );
       continue;
     }
 
@@ -333,10 +408,9 @@ export function MarkdownView({ content }: { content: string }) {
       i < lines.length &&
       lines[i].trim() !== "" &&
       !lines[i].trim().startsWith("```") &&
-      !/^(#{1,4})\s+/.test(lines[i].trim()) &&
+      !/^(#{1,6})\s+/.test(lines[i].trim()) &&
       !lines[i].trim().startsWith(">") &&
-      !/^[-*]\s+/.test(lines[i].trim()) &&
-      !/^\d+\.\s+/.test(lines[i].trim())
+      !parseListLine(lines[i])
     ) {
       if (
         lines[i].trim().includes("|") &&
@@ -360,5 +434,14 @@ export function MarkdownView({ content }: { content: string }) {
     );
   }
 
-  return <div className="md-root">{blocks}</div>;
+  return blocks;
 }
+
+/**
+ * Renderer Markdown thuần React (không dùng `dangerouslySetInnerHTML`) có `memo` + `useMemo`
+ * để hội thoại dài không bị parse lại khi người dùng gõ hoặc live timer tick.
+ */
+export const MarkdownView = memo(function MarkdownView({ content }: { content: string }) {
+  const blocks = useMemo(() => parseMarkdownBlocks(content), [content]);
+  return <div className="md-root">{blocks}</div>;
+});

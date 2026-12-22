@@ -1,0 +1,68 @@
+import { useCallback, useEffect, useState } from "react";
+import { AssistantChatTab } from "../components/AssistantChatTab";
+import { AssistantConfig, hubApi, ModelItem } from "../lib/api";
+
+export function ChatPage({
+  initialThreadId,
+  onConsumeInitialThread,
+  onNavigateAssistantTab,
+  notify,
+}: {
+  initialThreadId?: string | null;
+  onConsumeInitialThread?: () => void;
+  onNavigateAssistantTab?: (tab: "memory" | "schedules" | "settings") => void;
+  notify: (msg: string) => void;
+}) {
+  const [cfg, setCfg] = useState<AssistantConfig>({
+    enabled: true,
+    defaultModel: "gemini/auto",
+    defaultReasoningEffort: null,
+    personaPrompt: null,
+    maxHistoryTurns: 20,
+    securityFullAccess: false,
+  });
+  const [models, setModels] = useState<ModelItem[]>([]);
+
+  const loadMeta = useCallback(async () => {
+    try {
+      const [a, mdl] = await Promise.all([
+        hubApi.getAssistant(),
+        hubApi.listModels().catch(() => ({ data: [] })),
+      ]);
+      setCfg({
+        enabled: a.enabled,
+        defaultModel: a.defaultModel,
+        defaultReasoningEffort: a.defaultReasoningEffort ?? null,
+        personaPrompt: a.personaPrompt,
+        maxHistoryTurns: a.maxHistoryTurns,
+        codexMcpEnabled: Boolean(a.codexMcpEnabled),
+        memoryEnabled: a.memoryEnabled ?? true,
+        skillsEnabled: a.skillsEnabled ?? true,
+        learningToolsEnabled: a.learningToolsEnabled ?? true,
+        securityFullAccess: Boolean(a.securityFullAccess),
+      });
+      setModels(mdl.data);
+    } catch {
+      // Giữ cấu hình mặc định nếu gateway chưa sẵn sàng.
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadMeta();
+  }, [loadMeta]);
+
+  return (
+    <AssistantChatTab
+      fullBleed
+      models={models}
+      defaultModel={cfg.defaultModel}
+      defaultReasoningEffort={cfg.defaultReasoningEffort ?? null}
+      securityFullAccess={Boolean(cfg.securityFullAccess)}
+      initialThreadId={initialThreadId}
+      onConsumeInitialThread={onConsumeInitialThread}
+      onNavigateAssistantTab={onNavigateAssistantTab}
+      onRefreshConfig={loadMeta}
+      notify={notify}
+    />
+  );
+}

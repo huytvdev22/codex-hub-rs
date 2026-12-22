@@ -26,6 +26,7 @@ import { MessageKey, useI18n } from "../lib/i18n";
 
 export type AppRoute =
   | "dashboard"
+  | "chat"
   | "setup"
   | "models"
   | "monitoring"

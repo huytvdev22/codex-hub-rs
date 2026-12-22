@@ -1,6 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
 import {
-  Bot,
   Brain,
   CalendarClock,
   KeyRound,
@@ -12,7 +11,6 @@ import {
   ShieldAlert,
   Trash2,
 } from "lucide-react";
-import { AssistantChatTab } from "../components/AssistantChatTab";
 import { AssistantSchedulesTab } from "../components/AssistantSchedulesTab";
 import {
   AssistantAuditEntry,
@@ -26,7 +24,7 @@ import {
 } from "../lib/api";
 import { useI18n } from "../lib/i18n";
 
-type PageTab = "chat" | "memory" | "schedules" | "settings";
+type PageTab = "memory" | "schedules" | "settings";
 type MemoryTab = "profile" | "preferences" | "notes";
 type MemoryViewTab = MemoryTab | "archive";
 
@@ -37,10 +35,19 @@ const MEMORY_TABS: Array<{ id: MemoryViewTab; file: string }> = [
   { id: "archive", file: "archive.md" },
 ];
 
-export function AssistantPage({ notify }: { notify: (msg: string) => void }) {
+export function AssistantPage({
+  initialTab,
+  onConsumeInitialTab,
+  onOpenChatThread,
+  notify,
+}: {
+  initialTab?: PageTab | null;
+  onConsumeInitialTab?: () => void;
+  onOpenChatThread?: (threadId: string) => void;
+  notify: (msg: string) => void;
+}) {
   const { t } = useI18n();
-  const [activeTab, setActiveTab] = useState<PageTab>("chat");
-  const [deepLinkThreadId, setDeepLinkThreadId] = useState<string | null>(null);
+  const [activeTab, setActiveTab] = useState<PageTab>("memory");
 
   const [cfg, setCfg] = useState<AssistantConfig>({
     enabled: true,
@@ -137,6 +144,12 @@ export function AssistantPage({ notify }: { notify: (msg: string) => void }) {
   }, []);
 
   useEffect(() => {
+    if (!initialTab) return;
+    setActiveTab(initialTab);
+    onConsumeInitialTab?.();
+  }, [initialTab, onConsumeInitialTab]);
+
+  useEffect(() => {
     if (!pairing?.active) return;
     const id = window.setInterval(() => void load(), 2500);
     return () => window.clearInterval(id);
@@ -190,14 +203,6 @@ export function AssistantPage({ notify }: { notify: (msg: string) => void }) {
           <div className="tabs">
             <button
               type="button"
-              className={`tab-btn ${activeTab === "chat" ? "active" : ""}`}
-              onClick={() => setActiveTab("chat")}
-            >
-              <Bot size={13} style={{ verticalAlign: "-2px", marginRight: 5 }} />
-              {t("assistant.tabChat")}
-            </button>
-            <button
-              type="button"
               className={`tab-btn ${activeTab === "memory" ? "active" : ""}`}
               onClick={() => setActiveTab("memory")}
             >
@@ -226,19 +231,6 @@ export function AssistantPage({ notify }: { notify: (msg: string) => void }) {
           </button>
         </div>
       </div>
-
-      {activeTab === "chat" && (
-        <AssistantChatTab
-          models={models}
-          defaultModel={cfg.defaultModel}
-          defaultReasoningEffort={cfg.defaultReasoningEffort ?? null}
-          securityFullAccess={Boolean(cfg.securityFullAccess)}
-          initialThreadId={deepLinkThreadId}
-          onConsumeInitialThread={() => setDeepLinkThreadId(null)}
-          onJumpTab={setActiveTab}
-          notify={notify}
-        />
-      )}
 
       {activeTab === "memory" && (
         <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
@@ -394,8 +386,7 @@ export function AssistantPage({ notify }: { notify: (msg: string) => void }) {
           models={models}
           defaultModel={cfg.defaultModel}
           onOpenCronThread={(scheduleId) => {
-            setDeepLinkThreadId(`assistant:cron:${scheduleId}`);
-            setActiveTab("chat");
+            onOpenChatThread?.(`assistant:cron:${scheduleId}`);
           }}
           notify={notify}
         />

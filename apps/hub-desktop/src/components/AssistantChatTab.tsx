@@ -2,19 +2,23 @@ import {
   ClipboardEvent,
   DragEvent,
   KeyboardEvent,
+  memo,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
 } from "react";
 import {
+  ArrowDown,
   Check,
   ChevronDown,
   ChevronRight,
   Clock,
   FileText,
   ImagePlus,
+  Loader2,
   MessageSquarePlus,
   Pencil,
   Pin,
@@ -42,20 +46,29 @@ import {
   ToolExecutionEventItem,
 } from "../lib/api";
 import { useI18n } from "../lib/i18n";
+import {
+  ChatCommandPalette,
+  filterSlashCommands,
+  SLASH_COMMANDS,
+  SlashCommandDef,
+} from "./ChatCommandPalette";
 import { MarkdownView } from "./MarkdownView";
+import { ModelThinkingPicker } from "./ModelThinkingPicker";
 
 type SourceFilter = "all" | "desktop" | "telegram" | "cron";
 
-const SLASH_COMMANDS = [
-  { cmd: "/new", hintVi: "Tạo hội thoại Desktop mới", hintEn: "Start a new Desktop conversation" },
-  { cmd: "/remember ", hintVi: "Lưu nhanh ghi chú vào notes.md", hintEn: "Quickly save a note to notes.md" },
-  { cmd: "/skills", hintVi: "Mở danh sách chọn Skill", hintEn: "Open Skills picker" },
-  { cmd: "/memory", hintVi: "Chuyển sang tab Bộ nhớ", hintEn: "Switch to Memory tab" },
-  { cmd: "/cron", hintVi: "Chuyển sang tab Lịch chạy", hintEn: "Switch to Schedules tab" },
-];
+interface LocalSystemCard {
+  id: string;
+  title: string;
+  body?: string;
+  rows?: Array<{ label: string; value: string; badge?: "ready" | "warning" | "error" | "neutral" }>;
+  actions?: Array<{ label: string; cmd?: string; onClick?: () => void; primary?: boolean }>;
+}
 
+const PAGE_SIZE = 30;
 const MAX_IMAGES = 4;
 const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
+const VALID_EFFORTS = new Set(["", "low", "medium", "high", "xhigh"]);
 
 function formatRelativeTime(tsMs: number, isVi: boolean): string {
   const diffSec = Math.max(0, Math.floor((Date.now() - tsMs) / 1000));
@@ -106,7 +119,21 @@ function parseToolSummary(raw?: string | null): ToolExecutionEventItem[] {
   return [];
 }
 
-function MediaAttachment({
+function mergeMessagesById(
+  existing: AssistantMessageItem[],
+  incoming: AssistantMessageItem[],
+): AssistantMessageItem[] {
+  const map = new Map<number, AssistantMessageItem>();
+  for (const m of existing) {
+    if (m.id > 0) map.set(m.id, m);
+  }
+  for (const m of incoming) {
+    map.set(m.id, m);
+  }
+  return Array.from(map.values()).sort((a, b) => a.id - b.id);
+}
+
+const MediaAttachment = memo(function MediaAttachment({
   att,
   onPreview,
 }: {
@@ -172,9 +199,9 @@ function MediaAttachment({
       )}
     </button>
   );
-}
+});
 
-function ToolCallsCard({
+const ToolCallsCard = memo(function ToolCallsCard({
   tools,
   defaultOpen = false,
 }: {
@@ -211,25 +238,77 @@ function ToolCallsCard({
       )}
     </div>
   );
-}
+});
+
+const MessageRow = memo(function MessageRow({
+  m,
+  onPreview,
+}: {
+  m: AssistantMessageItem;
+  onPreview: (url: string, name: string) => void;
+}) {
+  const isUser = m.role === "user";
+  const tools = useMemo(() => (isUser ? [] : parseToolSummary(m.toolSummary)), [isUser, m.toolSummary]);
+  const workedLabel =
+    typeof m.workedMs === "number" && m.workedMs > 0
+      ? `Worked ${(m.workedMs / 1000).toFixed(1)}s`
+      : null;
+
+  return (
+    <div className={`chat-msg-row ${isUser ? "user" : "assistant"}`}>
+      <div className={`chat-bubble ${isUser ? "user" : "assistant"}`}>
+        {!isUser && tools.length > 0 && <ToolCallsCard tools={tools} />}
+
+        {isUser ? (
+          <div className="chat-user-text">{m.content}</div>
+        ) : (
+          <MarkdownView content={m.content} />
+        )}
+
+        {m.attachments && m.attachments.length > 0 && (
+          <div className="chat-att-grid">
+            {m.attachments.map((att, idx) => (
+              <MediaAttachment
+                key={`${att.relativePath}-${idx}`}
+                att={att}
+                onPreview={onPreview}
+              />
+            ))}
+          </div>
+        )}
+
+        <div className="chat-msg-footer mono">
+          {!isUser && m.model && <span>{m.model}</span>}
+          {!isUser && m.reasoningEffort && <span>· {m.reasoningEffort}</span>}
+          {!isUser && workedLabel && <span>· {workedLabel}</span>}
+          {isUser && m.source && m.source !== "desktop" && <span>{m.source}</span>}
+        </div>
+      </div>
+    </div>
+  );
+});
 
 export function AssistantChatTab({
   models,
   defaultModel,
   defaultReasoningEffort,
   securityFullAccess,
+  fullBleed = false,
   initialThreadId,
   onConsumeInitialThread,
-  onJumpTab,
+  onNavigateAssistantTab,
+  onRefreshConfig,
   notify,
 }: {
   models: ModelItem[];
   defaultModel: string;
   defaultReasoningEffort: string | null;
   securityFullAccess: boolean;
+  fullBleed?: boolean;
   initialThreadId?: string | null;
   onConsumeInitialThread?: () => void;
-  onJumpTab?: (tab: "chat" | "memory" | "schedules" | "settings") => void;
+  onNavigateAssistantTab?: (tab: "memory" | "schedules" | "settings") => void;
+  onRefreshConfig?: () => Promise<void> | void;
   notify: (msg: string) => void;
 }) {
   const { lang, t } = useI18n();
@@ -240,8 +319,13 @@ export function AssistantChatTab({
   const [searchInput, setSearchInput] = useState("");
   const [debouncedQuery, setDebouncedQuery] = useState("");
   const [activeThreadId, setActiveThreadId] = useState<string | null>(null);
+
   const [messages, setMessages] = useState<AssistantMessageItem[]>([]);
   const [loadingMessages, setLoadingMessages] = useState(false);
+  const [loadingOlder, setLoadingOlder] = useState(false);
+  const [hasMoreHistory, setHasMoreHistory] = useState(false);
+  const [showScrollBottom, setShowScrollBottom] = useState(false);
+  const [localCards, setLocalCards] = useState<LocalSystemCard[]>([]);
 
   const [editingThreadId, setEditingThreadId] = useState<string | null>(null);
   const [editingTitle, setEditingTitle] = useState("");
@@ -250,10 +334,12 @@ export function AssistantChatTab({
   const [selectedModel, setSelectedModel] = useState(defaultModel || "gemini/auto");
   const [selectedEffort, setSelectedEffort] = useState(defaultReasoningEffort || "");
   const [skillsSnap, setSkillsSnap] = useState<SkillsSnapshot | null>(null);
-  const [skillsPopoverOpen, setSkillsPopoverOpen] = useState(false);
   const [selectedSkills, setSelectedSkills] = useState<string[]>([]);
+  const [activePopover, setActivePopover] = useState<"model" | "thinking" | "skills" | null>(null);
 
   const [composerText, setComposerText] = useState("");
+  const [slashIndex, setSlashIndex] = useState(0);
+  const [slashDismissed, setSlashDismissed] = useState(false);
   const [pendingImages, setPendingImages] = useState<DesktopImageInput[]>([]);
   const [isDragging, setIsDragging] = useState(false);
 
@@ -264,12 +350,24 @@ export function AssistantChatTab({
   const [liveTools, setLiveTools] = useState<ToolExecutionEventItem[]>([]);
   const [liveAttachments, setLiveAttachments] = useState<ChatAttachmentItem[]>([]);
   const [elapsedSec, setElapsedSec] = useState(0);
+
   const abortRef = useRef<AbortController | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const scrollEndRef = useRef<HTMLDivElement | null>(null);
-  const skillsRef = useRef<HTMLDivElement | null>(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const messagesContainerRef = useRef<HTMLDivElement | null>(null);
+  const pendingScrollRestoreRef = useRef<{ scrollHeight: number; scrollTop: number } | null>(null);
+  const scrollToBottomOnNextRenderRef = useRef(false);
+  const isNearBottomRef = useRef(true);
+  const skillsPopoverRef = useRef<HTMLDivElement | null>(null);
+  const activeThreadIdRef = useRef<string | null>(null);
+  activeThreadIdRef.current = activeThreadId;
 
   const [lightbox, setLightbox] = useState<{ url: string; name: string } | null>(null);
+
+  const handlePreview = useCallback((url: string, name: string) => {
+    setLightbox({ url, name });
+  }, []);
 
   useEffect(() => {
     setSelectedModel(defaultModel || "gemini/auto");
@@ -295,17 +393,24 @@ export function AssistantChatTab({
     return () => window.removeEventListener("keydown", onKey);
   }, [lightbox]);
 
-  // Đóng popover Skills khi click ra ngoài.
+  // Đóng popover Skills khi click ra ngoài hoặc Escape.
   useEffect(() => {
-    if (!skillsPopoverOpen) return;
+    if (activePopover !== "skills") return;
     const onClick = (e: MouseEvent) => {
-      if (skillsRef.current && !skillsRef.current.contains(e.target as Node)) {
-        setSkillsPopoverOpen(false);
+      if (skillsPopoverRef.current && !skillsPopoverRef.current.contains(e.target as Node)) {
+        setActivePopover(null);
       }
     };
+    const onKey = (e: globalThis.KeyboardEvent) => {
+      if (e.key === "Escape") setActivePopover(null);
+    };
     document.addEventListener("mousedown", onClick);
-    return () => document.removeEventListener("mousedown", onClick);
-  }, [skillsPopoverOpen]);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onClick);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [activePopover]);
 
   const loadThreads = useCallback(async () => {
     try {
@@ -321,17 +426,93 @@ export function AssistantChatTab({
     }
   }, [sourceFilter, debouncedQuery]);
 
-  const loadMessages = useCallback(async (threadId: string) => {
-    setLoadingMessages(true);
+  const scrollToBottom = useCallback((smooth = false) => {
+    const el = messagesContainerRef.current;
+    if (!el) return;
+    if (smooth) {
+      el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
+    } else {
+      el.scrollTop = el.scrollHeight;
+    }
+    isNearBottomRef.current = true;
+    setShowScrollBottom(false);
+  }, []);
+
+  const loadInitialMessages = useCallback(
+    async (threadId: string) => {
+      setLoadingMessages(true);
+      setHasMoreHistory(false);
+      pendingScrollRestoreRef.current = null;
+      try {
+        const res = await hubApi.listAssistantMessages(threadId, undefined, PAGE_SIZE);
+        if (activeThreadIdRef.current !== threadId) return;
+        setMessages(res.data);
+        setHasMoreHistory(res.data.length >= PAGE_SIZE);
+        scrollToBottomOnNextRenderRef.current = true;
+      } catch (e) {
+        notify(t("assistant.chat.loadMsgErr").replace("{e}", (e as Error).message));
+      } finally {
+        if (activeThreadIdRef.current === threadId) {
+          setLoadingMessages(false);
+        }
+      }
+    },
+    [notify, t],
+  );
+
+  const loadOlderMessages = useCallback(async () => {
+    if (!activeThreadId || loadingOlder || !hasMoreHistory || messages.length === 0) return;
+    const oldestId = messages.find((m) => m.id > 0)?.id;
+    if (!oldestId) return;
+    const el = messagesContainerRef.current;
+    const snapshot = el ? { scrollHeight: el.scrollHeight, scrollTop: el.scrollTop } : null;
+    setLoadingOlder(true);
     try {
-      const res = await hubApi.listAssistantMessages(threadId, undefined, 100);
-      setMessages(res.data);
+      const res = await hubApi.listAssistantMessages(activeThreadId, oldestId, PAGE_SIZE);
+      if (activeThreadIdRef.current !== activeThreadId) return;
+      if (res.data.length === 0) {
+        setHasMoreHistory(false);
+        return;
+      }
+      pendingScrollRestoreRef.current = snapshot;
+      setHasMoreHistory(res.data.length >= PAGE_SIZE);
+      setMessages((prev) => mergeMessagesById(res.data, prev));
     } catch (e) {
       notify(t("assistant.chat.loadMsgErr").replace("{e}", (e as Error).message));
     } finally {
-      setLoadingMessages(false);
+      setLoadingOlder(false);
     }
-  }, [notify, t]);
+  }, [activeThreadId, loadingOlder, hasMoreHistory, messages, notify, t]);
+
+  // Giữ vị trí cuộn chuẩn khi chèn tin cũ lên đầu, hoặc cuộn xuống cuối khi mở thread/gửi tin mới.
+  useLayoutEffect(() => {
+    const el = messagesContainerRef.current;
+    if (!el) return;
+    if (pendingScrollRestoreRef.current) {
+      const { scrollHeight, scrollTop } = pendingScrollRestoreRef.current;
+      el.scrollTop = el.scrollHeight - scrollHeight + scrollTop;
+      pendingScrollRestoreRef.current = null;
+      return;
+    }
+    if (scrollToBottomOnNextRenderRef.current) {
+      el.scrollTop = el.scrollHeight;
+      scrollToBottomOnNextRenderRef.current = false;
+      isNearBottomRef.current = true;
+      setShowScrollBottom(false);
+    }
+  }, [messages.length, loadingMessages]);
+
+  const handleMessagesScroll = useCallback(() => {
+    const el = messagesContainerRef.current;
+    if (!el) return;
+    const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    const nearBottom = distFromBottom < 220;
+    isNearBottomRef.current = nearBottom;
+    setShowScrollBottom(!nearBottom && messages.length > 0);
+    if (el.scrollTop < 120 && hasMoreHistory && !loadingOlder && !loadingMessages) {
+      void loadOlderMessages();
+    }
+  }, [hasMoreHistory, loadingOlder, loadingMessages, loadOlderMessages, messages.length]);
 
   useEffect(() => {
     void loadThreads();
@@ -344,7 +525,7 @@ export function AssistantChatTab({
       .catch(() => undefined);
   }, []);
 
-  // Deep-link từ tab Lịch chạy (mở `assistant:cron:<id>`).
+  // Deep-link từ trang Lịch chạy (mở `assistant:cron:<id>`).
   useEffect(() => {
     if (!initialThreadId) return;
     setSourceFilter("all");
@@ -354,17 +535,21 @@ export function AssistantChatTab({
 
   // Tải tin nhắn khi đổi thread.
   useEffect(() => {
+    setLocalCards([]);
     if (!activeThreadId) {
       setMessages([]);
+      setHasMoreHistory(false);
       return;
     }
-    void loadMessages(activeThreadId);
+    void loadInitialMessages(activeThreadId);
     const found = threads.find((th) => th.threadId === activeThreadId);
     if (found) {
       if (found.lastModel) setSelectedModel(found.lastModel);
       setSelectedEffort(found.reasoningEffort ?? "");
     }
-  }, [activeThreadId, loadMessages]);
+    // Chỉ chạy lại khi đổi threadId để tránh ghi đè model người dùng vừa chọn.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeThreadId, loadInitialMessages]);
 
   // Đếm giây live khi đang gửi.
   useEffect(() => {
@@ -379,48 +564,83 @@ export function AssistantChatTab({
     return () => window.clearInterval(id);
   }, [sending]);
 
-  // Tự cuộn xuống cuối khi có tin mới.
+  // Tự cuộn nhẹ khi có tool progress mới nếu người dùng đang ở gần đáy.
   useEffect(() => {
-    scrollEndRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
-  }, [messages.length, sending, liveTools.length]);
+    if (isNearBottomRef.current && (sending || liveTools.length > 0)) {
+      scrollToBottom(true);
+    }
+  }, [sending, liveTools.length, localCards.length, scrollToBottom]);
 
   const activeThread = useMemo(
     () => threads.find((th) => th.threadId === activeThreadId) ?? null,
     [threads, activeThreadId],
   );
 
-  const modelOptions = useMemo(() => {
-    const map = new Map<string, string>();
-    for (const m of models) {
-      if (!m.enabled) continue;
-      map.set(m.id, `${m.display_name} (${m.id})`);
-    }
-    if (selectedModel && !map.has(selectedModel)) {
-      map.set(selectedModel, selectedModel);
-    }
-    return Array.from(map.entries()).map(([id, label]) => ({ id, label }));
-  }, [models, selectedModel]);
-
   const enabledSkills = useMemo(
     () => (skillsSnap?.skills ?? []).filter((s) => s.enabled),
     [skillsSnap],
   );
 
-  const createNewThread = async (): Promise<string | null> => {
+  const slashSuggestions = useMemo(() => {
+    if (slashDismissed) return [];
+    return filterSlashCommands(composerText, isVi);
+  }, [composerText, isVi, slashDismissed]);
+
+  useEffect(() => {
+    setSlashIndex(0);
+  }, [slashSuggestions.length, composerText]);
+
+  const pushLocalCard = useCallback((card: Omit<LocalSystemCard, "id">) => {
+    setLocalCards((prev) => [...prev, { ...card, id: `lc_${Date.now()}_${Math.random()}` }]);
+    window.setTimeout(() => scrollToBottom(true), 20);
+  }, [scrollToBottom]);
+
+  const handleSelectModel = useCallback(
+    async (modelId: string) => {
+      setSelectedModel(modelId);
+      if (activeThreadId) {
+        await hubApi
+          .updateAssistantThread(activeThreadId, { model: modelId })
+          .catch(() => undefined);
+        void loadThreads();
+      }
+    },
+    [activeThreadId, loadThreads],
+  );
+
+  const handleSelectEffort = useCallback(
+    async (effort: string) => {
+      setSelectedEffort(effort);
+      if (activeThreadId) {
+        await hubApi
+          .updateAssistantThread(activeThreadId, {
+            reasoningEffort: effort || "default",
+          })
+          .catch(() => undefined);
+        void loadThreads();
+      }
+    },
+    [activeThreadId, loadThreads],
+  );
+
+  const createNewThread = useCallback(async (): Promise<string | null> => {
     try {
       const created = await hubApi.createAssistantThread({
         model: selectedModel || defaultModel || "gemini/auto",
         reasoningEffort: selectedEffort || null,
       });
-      await loadThreads();
-      setActiveThreadId(created.threadId);
+      setLocalCards([]);
+      setHasMoreHistory(false);
       setMessages([]);
+      setActiveThreadId(created.threadId);
+      await loadThreads();
+      textareaRef.current?.focus();
       return created.threadId;
     } catch (e) {
       notify(t("assistant.chat.sendErr").replace("{e}", (e as Error).message));
       return null;
     }
-  };
+  }, [selectedModel, defaultModel, selectedEffort, loadThreads, notify, t]);
 
   const addImageFiles = useCallback(
     async (files: FileList | File[]) => {
@@ -481,7 +701,7 @@ export function AssistantChatTab({
     }
   };
 
-  const handleStop = async () => {
+  const handleStop = useCallback(async () => {
     abortRef.current?.abort();
     if (activeTurnId) {
       await hubApi.stopAssistantChat(activeTurnId).catch(() => undefined);
@@ -490,45 +710,310 @@ export function AssistantChatTab({
     setLivePhase("");
     setLiveTool("");
     setActiveTurnId(null);
-  };
+  }, [activeTurnId]);
+
+  const executeSlashCommand = useCallback(
+    async (raw: string): Promise<boolean> => {
+      if (!raw.startsWith("/")) return false;
+      const spaceIdx = raw.indexOf(" ");
+      const cmd = (spaceIdx === -1 ? raw.slice(1) : raw.slice(1, spaceIdx)).toLowerCase();
+      const arg = spaceIdx === -1 ? "" : raw.slice(spaceIdx + 1).trim();
+
+      if (!SLASH_COMMANDS.some((c) => c.name === cmd)) {
+        return false;
+      }
+
+      setComposerText("");
+      setSlashDismissed(false);
+
+      switch (cmd) {
+        case "new":
+          await createNewThread();
+          return true;
+        case "stop":
+          if (sending) {
+            await handleStop();
+          } else {
+            notify(t("assistant.chat.noActiveTurn"));
+          }
+          return true;
+        case "threads":
+          searchInputRef.current?.focus();
+          return true;
+        case "skills":
+          setActivePopover("skills");
+          return true;
+        case "memory":
+          onNavigateAssistantTab?.("memory");
+          return true;
+        case "cron":
+          onNavigateAssistantTab?.("schedules");
+          return true;
+        case "model": {
+          if (arg) {
+            const needle = arg.toLowerCase();
+            const found = models.find(
+              (m) =>
+                m.enabled &&
+                (m.id.toLowerCase() === needle ||
+                  m.id.toLowerCase().includes(needle) ||
+                  m.display_name.toLowerCase().includes(needle)),
+            );
+            if (found) {
+              await handleSelectModel(found.id);
+              notify(t("assistant.chat.modelSwitched").replace("{m}", found.display_name || found.id));
+              return true;
+            }
+          }
+          setActivePopover("model");
+          return true;
+        }
+        case "thinking": {
+          const norm = arg.toLowerCase() === "default" ? "" : arg.toLowerCase();
+          if (arg && VALID_EFFORTS.has(norm)) {
+            await handleSelectEffort(norm);
+            notify(
+              t("assistant.chat.thinkingSwitched").replace(
+                "{level}",
+                norm || t("assistant.effortDefault"),
+              ),
+            );
+            return true;
+          }
+          setActivePopover("thinking");
+          return true;
+        }
+        case "remember": {
+          if (!arg) {
+            setComposerText("/remember ");
+            textareaRef.current?.focus();
+            return true;
+          }
+          try {
+            const res = await hubApi.rememberAssistantNote(arg);
+            notify(res.message || t("assistant.chat.rememberOk"));
+          } catch (e) {
+            notify(t("assistant.memoryErr").replace("{e}", (e as Error).message));
+          }
+          return true;
+        }
+        case "status": {
+          try {
+            const [hz, asst, tg] = await Promise.all([
+              hubApi.healthz(),
+              hubApi.getAssistant(),
+              hubApi.getTelegram(),
+            ]);
+            pushLocalCard({
+              title: isVi ? "Trạng thái hệ thống (/status)" : "System status (/status)",
+              rows: [
+                {
+                  label: "Gateway",
+                  value: `${hz.status} · v${hz.version} · active=${hz.activeTurns}`,
+                  badge: hz.ok ? "ready" : "error",
+                },
+                {
+                  label: isVi ? "Model mặc định" : "Default model",
+                  value: asst.defaultModel,
+                  badge: "neutral",
+                },
+                {
+                  label: isVi ? "Tự học (Learning Tools)" : "Learning tools",
+                  value: asst.learningToolsEnabled !== false ? "ON" : "OFF",
+                  badge: asst.learningToolsEnabled !== false ? "ready" : "neutral",
+                },
+                {
+                  label: "Telegram Bridge",
+                  value: tg.running
+                    ? `${isVi ? "Đang chạy" : "Running"} · ${tg.processedMessages} msg`
+                    : isVi
+                      ? "Đã dừng"
+                      : "Stopped",
+                  badge: tg.running ? "ready" : "neutral",
+                },
+              ],
+            });
+          } catch (e) {
+            notify((e as Error).message);
+          }
+          return true;
+        }
+        case "limits": {
+          try {
+            const res = await hubApi.listLimits();
+            const items = res.data ?? [];
+            pushLocalCard({
+              title: isVi ? "Quota tài khoản AI Web (/limits)" : "Web AI quotas (/limits)",
+              body:
+                items.length === 0
+                  ? isVi
+                    ? "Chưa có dữ liệu hạn mức."
+                    : "No quota records yet."
+                  : undefined,
+              rows: items.map((it) => ({
+                label: `${it.provider} / ${it.profileId}`,
+                value: it.summary || it.status,
+                badge:
+                  it.status === "ok" || it.status === "ready"
+                    ? "ready"
+                    : it.status === "blocked" || it.status === "exhausted"
+                      ? "error"
+                      : "warning",
+              })),
+            });
+          } catch (e) {
+            notify((e as Error).message);
+          }
+          return true;
+        }
+        case "mcp": {
+          try {
+            const res = await hubApi.listMcp();
+            const items = res.data ?? [];
+            pushLocalCard({
+              title: isVi ? `Trạng thái MCP (${items.length})` : `MCP status (${items.length})`,
+              body:
+                items.length === 0
+                  ? isVi
+                    ? "Chưa cấu hình MCP server nào."
+                    : "No MCP servers configured yet."
+                  : undefined,
+              rows: items.map((srv) => ({
+                label: srv.name,
+                value: `${srv.transport} · policy=${srv.policy}`,
+                badge: srv.enabled ? "ready" : "neutral",
+              })),
+            });
+          } catch (e) {
+            notify((e as Error).message);
+          }
+          return true;
+        }
+        case "approval": {
+          const isFull = Boolean(securityFullAccess);
+          pushLocalCard({
+            title: isVi ? "Chế độ duyệt thao tác (/approval)" : "Safety mode (/approval)",
+            body: isFull ? t("assistant.chat.approvalFull") : t("assistant.chat.approvalSafe"),
+            rows: [
+              {
+                label: isVi ? "Chế độ hiện tại" : "Current mode",
+                value: isFull ? "Full access" : "Safe mode",
+                badge: isFull ? "warning" : "ready",
+              },
+            ],
+            actions: [
+              {
+                label: isFull
+                  ? isVi
+                    ? "Chuyển về Safe mode"
+                    : "Switch to Safe mode"
+                  : isVi
+                    ? "Bật Full access"
+                    : "Enable Full access",
+                primary: isFull,
+                onClick: async () => {
+                  try {
+                    const cur = await hubApi.getAssistant();
+                    await hubApi.saveAssistant({
+                      ...cur,
+                      securityFullAccess: !isFull,
+                    });
+                    await onRefreshConfig?.();
+                    notify(
+                      !isFull
+                        ? isVi
+                          ? "Đã bật Full access."
+                          : "Enabled Full access."
+                        : isVi
+                          ? "Đã chuyển về Safe mode."
+                          : "Switched to Safe mode.",
+                    );
+                  } catch (e) {
+                    notify((e as Error).message);
+                  }
+                },
+              },
+              {
+                label: isVi ? "Mở Cấu hình & Telegram" : "Open Settings & Telegram",
+                onClick: () => onNavigateAssistantTab?.("settings"),
+              },
+            ],
+          });
+          return true;
+        }
+        case "menu": {
+          pushLocalCard({
+            title: isVi ? "Bảng lệnh nhanh (/menu)" : "Quick command menu (/menu)",
+            actions: [
+              { label: isVi ? "Trạng thái" : "Status", cmd: "/status" },
+              { label: "Quota", cmd: "/limits" },
+              { label: "Model", cmd: "/model" },
+              { label: "Thinking", cmd: "/thinking" },
+              { label: "Skills", cmd: "/skills" },
+              { label: "MCP", cmd: "/mcp" },
+              { label: isVi ? "Bộ nhớ" : "Memory", cmd: "/memory" },
+              { label: "Cron", cmd: "/cron" },
+              { label: isVi ? "Hội thoại mới" : "New chat", cmd: "/new" },
+              { label: isVi ? "Dừng lượt" : "Stop", cmd: "/stop" },
+              { label: isVi ? "An toàn" : "Approval", cmd: "/approval" },
+              { label: isVi ? "Trợ giúp" : "Help", cmd: "/help" },
+            ],
+          });
+          return true;
+        }
+        case "help": {
+          pushLocalCard({
+            title: isVi ? "Hướng dẫn lệnh nhanh (/help)" : "Quick commands guide (/help)",
+            rows: SLASH_COMMANDS.map((c) => ({
+              label: `/${c.name}${c.argsHint ? ` ${c.argsHint}` : ""}`,
+              value: isVi ? c.descVi : c.descEn,
+              badge: "neutral",
+            })),
+          });
+          return true;
+        }
+        default:
+          return false;
+      }
+    },
+    [
+      createNewThread,
+      sending,
+      handleStop,
+      notify,
+      t,
+      onNavigateAssistantTab,
+      models,
+      handleSelectModel,
+      handleSelectEffort,
+      pushLocalCard,
+      isVi,
+      securityFullAccess,
+      onRefreshConfig,
+    ],
+  );
+
+  const handleSelectSlashItem = useCallback(
+    (cmd: SlashCommandDef) => {
+      if (cmd.needsArgs) {
+        setComposerText(`/${cmd.name} `);
+        setSlashDismissed(true);
+        textareaRef.current?.focus();
+      } else {
+        void executeSlashCommand(`/${cmd.name}`);
+      }
+    },
+    [executeSlashCommand],
+  );
 
   const handleSend = async (overrideText?: string) => {
     if (sending) return;
     const raw = (overrideText ?? composerText).trim();
     if (!raw && pendingImages.length === 0) return;
 
-    // Xử lý slash command nội bộ không tốn lượt Web AI.
-    if (raw === "/new") {
-      setComposerText("");
-      await createNewThread();
-      return;
-    }
-    if (raw === "/memory") {
-      setComposerText("");
-      onJumpTab?.("memory");
-      return;
-    }
-    if (raw === "/cron") {
-      setComposerText("");
-      onJumpTab?.("schedules");
-      return;
-    }
-    if (raw === "/skills") {
-      setComposerText("");
-      setSkillsPopoverOpen(true);
-      return;
-    }
-    if (raw.startsWith("/remember ")) {
-      const note = raw.slice("/remember ".length).trim();
-      if (!note) return;
-      setComposerText("");
-      try {
-        const res = await hubApi.rememberAssistantNote(note);
-        notify(res.message || t("assistant.chat.rememberOk"));
-      } catch (e) {
-        notify(t("assistant.memoryErr").replace("{e}", (e as Error).message));
-      }
-      return;
+    if (raw.startsWith("/")) {
+      const handled = await executeSlashCommand(raw);
+      if (handled) return;
     }
 
     let targetThreadId = activeThreadId;
@@ -552,8 +1037,10 @@ export function AssistantChatTab({
       createdAtMs: Date.now(),
     };
 
+    scrollToBottomOnNextRenderRef.current = true;
     setMessages((prev) => [...prev, optimisticUser]);
     setComposerText("");
+    setSlashDismissed(false);
     setPendingImages([]);
     setSending(true);
     setLivePhase(isVi ? "Đang gửi yêu cầu..." : "Submitting...");
@@ -577,7 +1064,7 @@ export function AssistantChatTab({
         {
           onMeta: (m) => {
             setActiveTurnId(m.turnId);
-            if (m.threadId && m.threadId !== activeThreadId) {
+            if (m.threadId && m.threadId !== activeThreadIdRef.current) {
               setActiveThreadId(m.threadId);
             }
           },
@@ -592,9 +1079,17 @@ export function AssistantChatTab({
           onAttachment: (att) => {
             setLiveAttachments((prev) => [...prev, att]);
           },
-          onFinal: () => {
-            // Tải lại từ SQLite để có ID thật, ảnh đính kèm user/assistant và toolSummary chuẩn.
-            if (targetThreadId) void loadMessages(targetThreadId);
+          onFinal: async () => {
+            if (targetThreadId) {
+              try {
+                const res = await hubApi.listAssistantMessages(targetThreadId, undefined, 10);
+                // Hợp nhất theo ID để giữ nguyên các trang lịch sử cũ người dùng đã lazy-load.
+                scrollToBottomOnNextRenderRef.current = true;
+                setMessages((prev) => mergeMessagesById(prev, res.data));
+              } catch {
+                // Bỏ qua lỗi refresh phụ.
+              }
+            }
             void loadThreads();
           },
           onError: (msg) => {
@@ -617,17 +1112,44 @@ export function AssistantChatTab({
   };
 
   const handleKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (slashSuggestions.length > 0) {
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        setSlashIndex((i) => (i + 1) % slashSuggestions.length);
+        return;
+      }
+      if (e.key === "ArrowUp") {
+        e.preventDefault();
+        setSlashIndex((i) => (i - 1 + slashSuggestions.length) % slashSuggestions.length);
+        return;
+      }
+      if (e.key === "Escape") {
+        e.preventDefault();
+        setSlashDismissed(true);
+        return;
+      }
+      if (e.key === "Tab") {
+        e.preventDefault();
+        const item = slashSuggestions[slashIndex] ?? slashSuggestions[0];
+        if (item) {
+          setComposerText(`/${item.name}${item.needsArgs ? " " : ""}`);
+          if (item.needsArgs) setSlashDismissed(true);
+        }
+        return;
+      }
+      if (e.key === "Enter" && !e.shiftKey) {
+        e.preventDefault();
+        const item = slashSuggestions[slashIndex] ?? slashSuggestions[0];
+        if (item) handleSelectSlashItem(item);
+        return;
+      }
+    }
+
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
       void handleSend();
     }
   };
-
-  const slashSuggestions = useMemo(() => {
-    if (!composerText.startsWith("/") || composerText.includes("\n")) return [];
-    const prefix = composerText.toLowerCase();
-    return SLASH_COMMANDS.filter((c) => c.cmd.toLowerCase().startsWith(prefix));
-  }, [composerText]);
 
   const activeSource = (activeThread?.source || "").toLowerCase();
   const isTelegramThread =
@@ -637,7 +1159,7 @@ export function AssistantChatTab({
 
   return (
     <div
-      className={`chat-layout ${isDragging ? "dragging" : ""}`}
+      className={`chat-layout ${fullBleed ? "full-bleed" : ""} ${isDragging ? "dragging" : ""}`}
       onDragOver={(e) => {
         e.preventDefault();
         setIsDragging(true);
@@ -654,6 +1176,7 @@ export function AssistantChatTab({
         <div className="chat-search-wrap">
           <Search size={13} className="chat-search-icon" />
           <input
+            ref={searchInputRef}
             className="input chat-search-input"
             placeholder={t("assistant.chat.searchPlaceholder")}
             value={searchInput}
@@ -828,7 +1351,7 @@ export function AssistantChatTab({
 
       {/* Cột phải: Khung hội thoại */}
       <section className="chat-main">
-        {/* Header điều khiển */}
+        {/* Header tối giản */}
         <header className="chat-header">
           <div className="chat-header-title">
             {activeThread && (
@@ -837,90 +1360,24 @@ export function AssistantChatTab({
               </span>
             )}
             <strong>{activeThread?.title || t("assistant.chat.newThread")}</strong>
+            {activeThread && (
+              <span className="mono chat-muted" style={{ fontSize: 11 }}>
+                {messages.length}/{Math.max(activeThread.messageCount, messages.length)}
+              </span>
+            )}
           </div>
 
-          <div className="row" style={{ gap: 6, flexWrap: "nowrap" }}>
-            <select
-              className="select"
-              style={{ height: 28, maxWidth: 250, fontSize: 12 }}
-              value={selectedModel}
-              onChange={(e) => setSelectedModel(e.target.value)}
-            >
-              {modelOptions.map((opt) => (
-                <option key={opt.id} value={opt.id}>
-                  {opt.label}
-                </option>
-              ))}
-            </select>
-
-            <select
-              className="select"
-              style={{ height: 28, width: 92, fontSize: 12 }}
-              value={selectedEffort}
-              onChange={(e) => setSelectedEffort(e.target.value)}
-            >
-              <option value="">{t("assistant.effortDefault")}</option>
-              <option value="low">low</option>
-              <option value="medium">medium</option>
-              <option value="high">high</option>
-              <option value="xhigh">xhigh</option>
-            </select>
-
-            <div ref={skillsRef} style={{ position: "relative" }}>
-              <button
-                type="button"
-                className="btn"
-                style={{ height: 28, fontSize: 12, padding: "0 9px" }}
-                onClick={() => setSkillsPopoverOpen((o) => !o)}
-              >
-                <Sparkles size={13} />
-                <span>
-                  Skills{selectedSkills.length > 0 ? ` (${selectedSkills.length})` : ""}
-                </span>
-              </button>
-              {skillsPopoverOpen && (
-                <div className="chat-skills-popover">
-                  <div className="chat-skills-pop-title">{t("assistant.chat.pickSkills")}</div>
-                  {enabledSkills.length === 0 ? (
-                    <div className="chat-empty-hint">{t("assistant.chat.noSkills")}</div>
-                  ) : (
-                    enabledSkills.map((sk) => {
-                      const checked = selectedSkills.includes(sk.name);
-                      return (
-                        <label key={sk.id} className="chat-skill-option">
-                          <input
-                            type="checkbox"
-                            checked={checked}
-                            onChange={(e) => {
-                              if (e.target.checked) {
-                                setSelectedSkills((prev) => [...prev, sk.name]);
-                              } else {
-                                setSelectedSkills((prev) => prev.filter((n) => n !== sk.name));
-                              }
-                            }}
-                          />
-                          <div>
-                            <div className="mono" style={{ fontSize: 12 }}>{sk.name}</div>
-                            <div className="chat-skill-desc">{sk.description}</div>
-                          </div>
-                        </label>
-                      );
-                    })
-                  )}
-                </div>
-              )}
-            </div>
-
-            <span
-              className={`badge ${securityFullAccess ? "warning" : "ready"}`}
-              title={
-                securityFullAccess ? t("assistant.fullAccessWarn") : t("assistant.chat.safeMode")
-              }
-            >
-              {securityFullAccess ? <ShieldAlert size={11} /> : <ShieldCheck size={11} />}
-              {securityFullAccess ? "Full" : "Safe"}
-            </span>
-          </div>
+          <button
+            type="button"
+            className={`badge chat-safety-pill ${securityFullAccess ? "warning" : "ready"}`}
+            title={
+              securityFullAccess ? t("assistant.fullAccessWarn") : t("assistant.chat.safeMode")
+            }
+            onClick={() => void executeSlashCommand("/approval")}
+          >
+            {securityFullAccess ? <ShieldAlert size={11} /> : <ShieldCheck size={11} />}
+            {securityFullAccess ? "Full access" : "Safe"}
+          </button>
         </header>
 
         {/* Banner ngữ cảnh Telegram / Cron */}
@@ -931,225 +1388,342 @@ export function AssistantChatTab({
           <div className="chat-context-banner cron">{t("assistant.chat.cronBanner")}</div>
         )}
 
-        {/* Vùng tin nhắn */}
-        <div className="chat-messages">
-          {loadingMessages ? (
-            <div className="chat-empty-hint">{t("common.loading")}</div>
-          ) : messages.length === 0 ? (
-            <div className="chat-welcome">
-              <div className="chat-welcome-title">{t("assistant.chat.welcomeTitle")}</div>
-              <p className="chat-welcome-desc">{t("assistant.chat.welcomeDesc")}</p>
-              <div className="chat-starters">
-                {(isVi
-                  ? [
-                      "Tóm tắt các điểm chính trong bộ nhớ hiện tại của mình",
-                      "Tìm lại các cuộc trao đổi gần đây về lịch họp",
-                      "Gợi ý cách tối ưu lịch chạy tự động buổi sáng",
-                    ]
-                  : [
-                      "Summarize the key facts currently stored in my memory",
-                      "Search recent conversations for meeting notes",
-                      "Suggest useful morning cron routines for me",
-                    ]
-                ).map((prompt) => (
-                  <button
-                    key={prompt}
-                    type="button"
-                    className="chat-starter-btn"
-                    onClick={() => void handleSend(prompt)}
-                  >
-                    {prompt}
-                  </button>
-                ))}
+        {/* Vùng tin nhắn + Lazy Load */}
+        <div className="chat-messages-stage">
+          <div
+            ref={messagesContainerRef}
+            className="chat-messages"
+            onScroll={handleMessagesScroll}
+          >
+            {activeThreadId && hasMoreHistory && (
+              <div className="chat-history-bar">
+                <button
+                  type="button"
+                  className="btn chat-load-older-btn"
+                  disabled={loadingOlder}
+                  onClick={() => void loadOlderMessages()}
+                >
+                  {loadingOlder ? <Loader2 size={13} className="chat-spin" /> : null}
+                  <span>
+                    {loadingOlder
+                      ? t("assistant.chat.loadingOlder")
+                      : t("assistant.chat.loadOlder").replace("{n}", String(PAGE_SIZE))}
+                  </span>
+                </button>
               </div>
-            </div>
-          ) : (
-            messages.map((m) => {
-              const isUser = m.role === "user";
-              const tools = parseToolSummary(m.toolSummary);
-              const workedLabel =
-                typeof m.workedMs === "number" && m.workedMs > 0
-                  ? `Worked ${(m.workedMs / 1000).toFixed(1)}s`
-                  : null;
-              return (
-                <div key={m.id} className={`chat-msg-row ${isUser ? "user" : "assistant"}`}>
-                  <div className={`chat-bubble ${isUser ? "user" : "assistant"}`}>
-                    {!isUser && tools.length > 0 && <ToolCallsCard tools={tools} />}
+            )}
+            {activeThreadId && !hasMoreHistory && messages.length >= PAGE_SIZE && (
+              <div className="chat-history-start">{t("assistant.chat.historyStart")}</div>
+            )}
 
-                    {isUser ? (
-                      <div className="chat-user-text">{m.content}</div>
-                    ) : (
-                      <MarkdownView content={m.content} />
-                    )}
-
-                    {m.attachments && m.attachments.length > 0 && (
-                      <div className="chat-att-grid">
-                        {m.attachments.map((att, idx) => (
-                          <MediaAttachment
-                            key={`${att.relativePath}-${idx}`}
-                            att={att}
-                            onPreview={(url, name) => setLightbox({ url, name })}
-                          />
-                        ))}
-                      </div>
-                    )}
-
-                    <div className="chat-msg-footer mono">
-                      {!isUser && m.model && <span>{m.model}</span>}
-                      {!isUser && m.reasoningEffort && <span>· {m.reasoningEffort}</span>}
-                      {!isUser && workedLabel && <span>· {workedLabel}</span>}
-                      {isUser && m.source && m.source !== "desktop" && (
-                        <span>{m.source}</span>
-                      )}
-                    </div>
-                  </div>
-                </div>
-              );
-            })
-          )}
-
-          {/* Khối tiến độ live */}
-          {sending && (
-            <div className="chat-msg-row assistant">
-              <div className="chat-bubble assistant chat-live-card">
-                <div className="between" style={{ gap: 10 }}>
-                  <div className="row" style={{ gap: 8 }}>
-                    <span className="chat-pulse-dot" />
-                    <span style={{ fontSize: 13 }}>
-                      {liveTool
-                        ? t("assistant.chat.runningTool").replace("{tool}", liveTool)
-                        : livePhase || (isVi ? "Đang xử lý..." : "Working...")}
-                    </span>
-                  </div>
-                  <div className="row" style={{ gap: 8, flexWrap: "nowrap" }}>
-                    <span className="mono chat-muted" style={{ fontSize: 11 }}>
-                      <Clock size={11} style={{ verticalAlign: "-1px" }} /> {elapsedSec}s
-                    </span>
+            {loadingMessages ? (
+              <div className="chat-empty-hint">{t("common.loading")}</div>
+            ) : messages.length === 0 && localCards.length === 0 ? (
+              <div className="chat-welcome">
+                <div className="chat-welcome-title">{t("assistant.chat.welcomeTitle")}</div>
+                <p className="chat-welcome-desc">{t("assistant.chat.welcomeDesc")}</p>
+                <div className="chat-starters">
+                  {(isVi
+                    ? [
+                        "Tóm tắt các điểm chính trong bộ nhớ hiện tại của mình",
+                        "Tìm lại các cuộc trao đổi gần đây về lịch họp",
+                        "Gợi ý cách tối ưu lịch chạy tự động buổi sáng",
+                      ]
+                    : [
+                        "Summarize the key facts currently stored in my memory",
+                        "Search recent conversations for meeting notes",
+                        "Suggest useful morning cron routines for me",
+                      ]
+                  ).map((prompt) => (
                     <button
+                      key={prompt}
                       type="button"
-                      className="btn danger"
-                      style={{ height: 26, fontSize: 12, padding: "0 10px" }}
-                      onClick={() => void handleStop()}
+                      className="chat-starter-btn"
+                      onClick={() => void handleSend(prompt)}
                     >
-                      <Square size={11} /> {t("assistant.chat.stop")}
+                      {prompt}
                     </button>
-                  </div>
+                  ))}
                 </div>
-                {liveTools.length > 0 && <ToolCallsCard tools={liveTools} defaultOpen />}
-                {liveAttachments.length > 0 && (
-                  <div className="chat-att-grid">
-                    {liveAttachments.map((att, idx) => (
-                      <MediaAttachment
-                        key={`live-${att.relativePath}-${idx}`}
-                        att={att}
-                        onPreview={(url, name) => setLightbox({ url, name })}
-                      />
+              </div>
+            ) : (
+              messages.map((m) => (
+                <MessageRow key={m.id} m={m} onPreview={handlePreview} />
+              ))
+            )}
+
+            {/* Các thẻ hệ thống cục bộ tạm thời (0 lượt Web AI, không lưu DB) */}
+            {localCards.map((card) => (
+              <div key={card.id} className="chat-local-card">
+                <div className="between" style={{ gap: 8 }}>
+                  <strong style={{ fontSize: 13 }}>{card.title}</strong>
+                  <button
+                    type="button"
+                    className="chat-icon-btn"
+                    title={t("assistant.chat.localCardClose")}
+                    onClick={() => setLocalCards((prev) => prev.filter((c) => c.id !== card.id))}
+                  >
+                    <X size={13} />
+                  </button>
+                </div>
+                {card.body && <div className="chat-local-body">{card.body}</div>}
+                {card.rows && card.rows.length > 0 && (
+                  <div className="chat-local-rows">
+                    {card.rows.map((r, idx) => (
+                      <div key={`${r.label}-${idx}`} className="chat-local-row">
+                        <span className="mono chat-local-label">{r.label}</span>
+                        <span className={`badge ${r.badge ?? "neutral"}`}>{r.value}</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+                {card.actions && card.actions.length > 0 && (
+                  <div className="chat-menu-grid">
+                    {card.actions.map((act) => (
+                      <button
+                        key={act.label}
+                        type="button"
+                        className={`btn ${act.primary ? "primary" : ""}`}
+                        style={{ height: 28, fontSize: 12 }}
+                        onClick={() => {
+                          if (act.cmd) void executeSlashCommand(act.cmd);
+                          else act.onClick?.();
+                        }}
+                      >
+                        {act.label}
+                      </button>
                     ))}
                   </div>
                 )}
               </div>
-            </div>
-          )}
+            ))}
 
-          <div ref={scrollEndRef} />
-        </div>
-
-        {/* Khung nhập liệu */}
-        <footer className="chat-composer-wrap">
-          {slashSuggestions.length > 0 && (
-            <div className="chat-slash-popup">
-              {slashSuggestions.map((s) => (
-                <button
-                  key={s.cmd}
-                  type="button"
-                  className="chat-slash-item"
-                  onClick={() => setComposerText(s.cmd)}
-                >
-                  <span className="mono" style={{ color: "var(--color-text-accent)" }}>
-                    {s.cmd.trim()}
-                  </span>
-                  <span className="chat-muted">{isVi ? s.hintVi : s.hintEn}</span>
-                </button>
-              ))}
-            </div>
-          )}
-
-          {(selectedSkills.length > 0 || pendingImages.length > 0) && (
-            <div className="chat-chips-row">
-              {selectedSkills.map((sk) => (
-                <span key={sk} className="chat-chip skill">
-                  <Sparkles size={11} /> ${sk}
-                  <button
-                    type="button"
-                    className="chat-icon-btn"
-                    onClick={() => setSelectedSkills((prev) => prev.filter((n) => n !== sk))}
-                  >
-                    <X size={11} />
-                  </button>
-                </span>
-              ))}
-              {pendingImages.map((img, idx) => (
-                <div key={`${img.name}-${idx}`} className="chat-pending-img">
-                  <img src={img.dataUrl} alt={img.name} />
-                  <button
-                    type="button"
-                    className="chat-pending-img-rm"
-                    onClick={() =>
-                      setPendingImages((prev) => prev.filter((_, i) => i !== idx))
-                    }
-                  >
-                    <X size={10} />
-                  </button>
+            {/* Khối tiến độ live */}
+            {sending && (
+              <div className="chat-msg-row assistant">
+                <div className="chat-bubble assistant chat-live-card">
+                  <div className="between" style={{ gap: 10 }}>
+                    <div className="row" style={{ gap: 8 }}>
+                      <span className="chat-pulse-dot" />
+                      <span style={{ fontSize: 13 }}>
+                        {liveTool
+                          ? t("assistant.chat.runningTool").replace("{tool}", liveTool)
+                          : livePhase || (isVi ? "Đang xử lý..." : "Working...")}
+                      </span>
+                    </div>
+                    <div className="row" style={{ gap: 8, flexWrap: "nowrap" }}>
+                      <span className="mono chat-muted" style={{ fontSize: 11 }}>
+                        <Clock size={11} style={{ verticalAlign: "-1px" }} /> {elapsedSec}s
+                      </span>
+                      <button
+                        type="button"
+                        className="btn danger"
+                        style={{ height: 26, fontSize: 12, padding: "0 10px" }}
+                        onClick={() => void handleStop()}
+                      >
+                        <Square size={11} /> {t("assistant.chat.stop")}
+                      </button>
+                    </div>
+                  </div>
+                  {liveTools.length > 0 && <ToolCallsCard tools={liveTools} defaultOpen />}
+                  {liveAttachments.length > 0 && (
+                    <div className="chat-att-grid">
+                      {liveAttachments.map((att, idx) => (
+                        <MediaAttachment
+                          key={`live-${att.relativePath}-${idx}`}
+                          att={att}
+                          onPreview={handlePreview}
+                        />
+                      ))}
+                    </div>
+                  )}
                 </div>
-              ))}
-            </div>
-          )}
+              </div>
+            )}
+          </div>
 
-          <div className="chat-composer-box">
-            <input
-              ref={fileInputRef}
-              type="file"
-              accept="image/*"
-              multiple
-              style={{ display: "none" }}
-              onChange={(e) => {
-                if (e.target.files) void addImageFiles(e.target.files);
-                e.target.value = "";
-              }}
-            />
+          {showScrollBottom && (
             <button
               type="button"
-              className="btn"
-              style={{ height: 34, width: 34, padding: 0, flexShrink: 0 }}
-              title={t("assistant.chat.attachImage")}
-              onClick={() => fileInputRef.current?.click()}
+              className="btn chat-scroll-bottom-btn"
+              onClick={() => scrollToBottom(true)}
             >
-              <ImagePlus size={15} />
+              <ArrowDown size={13} /> {t("assistant.chat.scrollBottom")}
             </button>
+          )}
+        </div>
+
+        {/* Khung nhập liệu kiểu Chatbot 2 tầng */}
+        <footer className="chat-composer-wrap">
+          <ChatCommandPalette
+            commands={slashSuggestions}
+            activeIndex={slashIndex}
+            isVi={isVi}
+            onHover={setSlashIndex}
+            onSelect={handleSelectSlashItem}
+          />
+
+          <div className="chat-composer-card">
+            {(selectedSkills.length > 0 || pendingImages.length > 0) && (
+              <div className="chat-chips-row">
+                {selectedSkills.map((sk) => (
+                  <span key={sk} className="chat-chip skill">
+                    <Sparkles size={11} /> ${sk}
+                    <button
+                      type="button"
+                      className="chat-icon-btn"
+                      onClick={() => setSelectedSkills((prev) => prev.filter((n) => n !== sk))}
+                    >
+                      <X size={11} />
+                    </button>
+                  </span>
+                ))}
+                {pendingImages.map((img, idx) => (
+                  <div key={`${img.name}-${idx}`} className="chat-pending-img">
+                    <img src={img.dataUrl} alt={img.name} />
+                    <button
+                      type="button"
+                      className="chat-pending-img-rm"
+                      onClick={() =>
+                        setPendingImages((prev) => prev.filter((_, i) => i !== idx))
+                      }
+                    >
+                      <X size={10} />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
 
             <textarea
+              ref={textareaRef}
               className="chat-textarea"
-              rows={1}
+              rows={2}
               value={composerText}
               placeholder={t("assistant.chat.inputPlaceholder")}
-              onChange={(e) => setComposerText(e.target.value)}
+              onChange={(e) => {
+                setComposerText(e.target.value);
+                setSlashDismissed(false);
+              }}
               onKeyDown={handleKeyDown}
               onPaste={handlePaste}
             />
 
-            <button
-              type="button"
-              className="btn primary"
-              style={{ height: 34, padding: "0 14px", flexShrink: 0 }}
-              disabled={sending || (!composerText.trim() && pendingImages.length === 0)}
-              onClick={() => void handleSend()}
-            >
-              <Send size={14} /> {t("assistant.chat.send")}
-            </button>
+            <div className="chat-composer-toolbar">
+              <div className="chat-toolbar-left">
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept="image/*"
+                  multiple
+                  style={{ display: "none" }}
+                  onChange={(e) => {
+                    if (e.target.files) void addImageFiles(e.target.files);
+                    e.target.value = "";
+                  }}
+                />
+                <button
+                  type="button"
+                  className="picker-pill icon-only"
+                  title={t("assistant.chat.attachImage")}
+                  onClick={() => fileInputRef.current?.click()}
+                >
+                  <ImagePlus size={14} />
+                </button>
+
+                <ModelThinkingPicker
+                  models={models}
+                  selectedModel={selectedModel}
+                  selectedEffort={selectedEffort}
+                  openPopover={
+                    activePopover === "model" || activePopover === "thinking"
+                      ? activePopover
+                      : null
+                  }
+                  onOpenChange={(next) => setActivePopover(next)}
+                  onSelectModel={(m) => void handleSelectModel(m)}
+                  onSelectEffort={(eff) => void handleSelectEffort(eff)}
+                />
+
+                <div ref={skillsPopoverRef} className="picker-anchor">
+                  <button
+                    type="button"
+                    className={`picker-pill ${activePopover === "skills" ? "active" : ""}`}
+                    onClick={() =>
+                      setActivePopover((prev) => (prev === "skills" ? null : "skills"))
+                    }
+                  >
+                    <Sparkles size={13} />
+                    <span className="picker-pill-label">
+                      Skills{selectedSkills.length > 0 ? ` (${selectedSkills.length})` : ""}
+                    </span>
+                  </button>
+                  {activePopover === "skills" && (
+                    <div className="picker-popover skills" role="dialog" aria-label="Skills">
+                      <div className="picker-group-label" style={{ padding: "4px 8px 6px" }}>
+                        {t("assistant.chat.pickSkills")}
+                      </div>
+                      <div className="picker-list">
+                        {enabledSkills.length === 0 ? (
+                          <div className="chat-empty-hint">{t("assistant.chat.noSkills")}</div>
+                        ) : (
+                          enabledSkills.map((sk) => {
+                            const checked = selectedSkills.includes(sk.name);
+                            return (
+                              <label key={sk.id} className="chat-skill-option">
+                                <input
+                                  type="checkbox"
+                                  checked={checked}
+                                  onChange={(e) => {
+                                    if (e.target.checked) {
+                                      setSelectedSkills((prev) => [...prev, sk.name]);
+                                    } else {
+                                      setSelectedSkills((prev) =>
+                                        prev.filter((n) => n !== sk.name),
+                                      );
+                                    }
+                                  }}
+                                />
+                                <div>
+                                  <div className="mono" style={{ fontSize: 12 }}>
+                                    {sk.name}
+                                  </div>
+                                  <div className="chat-skill-desc">{sk.description}</div>
+                                </div>
+                              </label>
+                            );
+                          })
+                        )}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              {sending ? (
+                <button
+                  type="button"
+                  className="btn danger"
+                  style={{ height: 32, padding: "0 12px", flexShrink: 0 }}
+                  onClick={() => void handleStop()}
+                >
+                  <Square size={12} /> {t("assistant.chat.stop")}
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="btn primary"
+                  style={{ height: 32, padding: "0 14px", flexShrink: 0 }}
+                  disabled={!composerText.trim() && pendingImages.length === 0}
+                  onClick={() => void handleSend()}
+                >
+                  <Send size={13} /> {t("assistant.chat.send")}
+                </button>
+              )}
+            </div>
           </div>
-          <div className="chat-composer-hint">
-            {t("assistant.chat.composerHint")}
-          </div>
+
+          <div className="chat-composer-hint">{t("assistant.chat.composerHint")}</div>
         </footer>
       </section>
 

@@ -6,6 +6,7 @@ import {
   Globe,
   Layers,
   LayoutDashboard,
+  MessageSquare,
   PanelLeftClose,
   PanelLeftOpen,
   Puzzle,
@@ -17,6 +18,7 @@ import { OnboardingModal } from "./components/OnboardingModal";
 import { getApiBaseUrl, getGatewayInfo, HealthzResponse, hubApi, UiState } from "./lib/api";
 import { I18nProvider, Lang, useI18n } from "./lib/i18n";
 import { AssistantPage } from "./pages/AssistantPage";
+import { ChatPage } from "./pages/ChatPage";
 import { AppRoute, DashboardPage } from "./pages/DashboardPage";
 import { EcosystemPage } from "./pages/EcosystemPage";
 import { ModelsPage } from "./pages/ModelsPage";
@@ -64,6 +66,20 @@ function AppShell() {
   const openDiagnosticFromDashboard = useCallback((rpId: string) => {
     setMonitoringDeepLink({ tab: "diagnostics", diagId: rpId });
     setRoute("monitoring");
+  }, []);
+  const [chatDeepLinkThreadId, setChatDeepLinkThreadId] = useState<string | null>(null);
+  const [assistantDeepLinkTab, setAssistantDeepLinkTab] = useState<
+    "memory" | "schedules" | "settings" | null
+  >(null);
+  const consumeChatDeepLink = useCallback(() => setChatDeepLinkThreadId(null), []);
+  const consumeAssistantDeepLink = useCallback(() => setAssistantDeepLinkTab(null), []);
+  const openChatThread = useCallback((threadId: string) => {
+    setChatDeepLinkThreadId(threadId);
+    setRoute("chat");
+  }, []);
+  const openAssistantTab = useCallback((tab: "memory" | "schedules" | "settings") => {
+    setAssistantDeepLinkTab(tab);
+    setRoute("assistant");
   }, []);
   const [health, setHealth] = useState<HealthzResponse | null>(null);
   const [baseUrl, setBaseUrl] = useState("http://127.0.0.1:17841");
@@ -190,17 +206,19 @@ function AppShell() {
   const titleKey =
     route === "dashboard"
       ? "title.dashboard"
-      : route === "setup"
-        ? "title.setup"
-        : route === "models"
-          ? "title.models"
-          : route === "monitoring"
-            ? "title.monitoring"
-            : route === "ecosystem"
-              ? "title.ecosystem"
-              : route === "assistant"
-                ? "title.assistant"
-                : "title.settings";
+      : route === "chat"
+        ? "title.chat"
+        : route === "setup"
+          ? "title.setup"
+          : route === "models"
+            ? "title.models"
+            : route === "monitoring"
+              ? "title.monitoring"
+              : route === "ecosystem"
+                ? "title.ecosystem"
+                : route === "assistant"
+                  ? "title.assistant"
+                  : "title.settings";
 
   return (
     <div
@@ -226,6 +244,12 @@ function AppShell() {
             onClick={() => setRoute("dashboard")}
           >
             <LayoutDashboard size={16} /> {t("nav.dashboard")}
+          </button>
+          <button
+            className={`nav-item ${route === "chat" ? "active" : ""}`}
+            onClick={() => setRoute("chat")}
+          >
+            <MessageSquare size={16} /> {t("nav.chat")}
           </button>
           <button
             className={`nav-item ${route === "setup" ? "active" : ""}`}
@@ -342,13 +366,21 @@ function AppShell() {
           </div>
         )}
 
-        <div className="page-scroll">
+        <div className={`page-scroll ${route === "chat" ? "page-scroll-chat" : ""}`}>
           {route === "dashboard" && (
             <DashboardPage
               notify={notify}
               gatewayStartupError={startupError}
               onNavigate={setRoute}
               onOpenDiagnostic={openDiagnosticFromDashboard}
+            />
+          )}
+          {route === "chat" && (
+            <ChatPage
+              initialThreadId={chatDeepLinkThreadId}
+              onConsumeInitialThread={consumeChatDeepLink}
+              onNavigateAssistantTab={openAssistantTab}
+              notify={notify}
             />
           )}
           {route === "setup" && (
@@ -363,7 +395,14 @@ function AppShell() {
             />
           )}
           {route === "ecosystem" && <EcosystemPage notify={notify} />}
-          {route === "assistant" && <AssistantPage notify={notify} />}
+          {route === "assistant" && (
+            <AssistantPage
+              initialTab={assistantDeepLinkTab}
+              onConsumeInitialTab={consumeAssistantDeepLink}
+              onOpenChatThread={openChatThread}
+              notify={notify}
+            />
+          )}
           {route === "settings" && (
             <SettingsPage
               notify={notify}
