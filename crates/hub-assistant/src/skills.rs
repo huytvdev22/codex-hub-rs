@@ -393,6 +393,22 @@ impl SkillsManager {
             })
             .unwrap_or_default()
     }
+
+    /// Xuất danh sách skill cách ly riêng cho Assistant (chỉ nguồn `hub`, bỏ `codex` và `custom`).
+    pub fn enabled_assistant_catalog_entries(&self) -> Vec<SkillCatalogEntry> {
+        self.scan_skills()
+            .map(|snap| {
+                snap.skills
+                    .into_iter()
+                    .filter(|s| s.enabled && s.source == "hub")
+                    .map(|s| SkillCatalogEntry {
+                        name: s.name,
+                        description: s.description,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
 }
 
 fn collect_skill_files(

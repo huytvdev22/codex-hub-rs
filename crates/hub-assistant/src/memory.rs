@@ -135,34 +135,21 @@ impl MemoryFilesStore {
         Ok(entry)
     }
 
-    /// Trả về phần ghi nhớ để nạp vào instructions khi `notes.md` đã tồn tại
-    /// và có nội dung thực (ngoài heading `#` và HTML comment `<!-- ... -->`).
+    /// Trả về phần ghi nhớ từ các tệp `profile.md`, `preferences.md`, `notes.md`
+    /// đã tồn tại và có nội dung thực (ngoài heading `#` và HTML comment `<!-- ... -->`).
+    /// Không bỏ rơi `profile.md`/`preferences.md` khi `notes.md` chưa có nội dung.
     pub fn build_memory_section(&self) -> Option<String> {
-        let notes_path = self.file_path(MemoryTab::Notes);
-        if !notes_path.is_file() {
-            return None;
-        }
-        let notes = read_capped(&notes_path);
-        if !has_meaningful_markdown_content(&notes) {
-            return None;
-        }
         let mut sections = Vec::new();
-        let profile_path = self.file_path(MemoryTab::Profile);
-        if profile_path.is_file() {
-            let p = read_capped(&profile_path);
-            if has_meaningful_markdown_content(&p) {
-                sections.push(p);
+        for tab in [MemoryTab::Profile, MemoryTab::Preferences, MemoryTab::Notes] {
+            let p = self.file_path(tab);
+            if p.is_file() {
+                let body = read_capped(&p);
+                if has_meaningful_markdown_content(&body) {
+                    sections.push(body);
+                }
             }
         }
-        let prefs_path = self.file_path(MemoryTab::Preferences);
-        if prefs_path.is_file() {
-            let p = read_capped(&prefs_path);
-            if has_meaningful_markdown_content(&p) {
-                sections.push(p);
-            }
-        }
-        sections.push(notes);
-        Some(format!("--- BỘ NHỚ DÀI HẠN ---\n{}", sections.join("\n\n")))
+        (!sections.is_empty()).then(|| format!("--- BỘ NHỚ DÀI HẠN ---\n{}", sections.join("\n\n")))
     }
 }
 
@@ -240,9 +227,13 @@ mod tests {
         assert!(mem.preferences.contains("Quy tắc làm việc"));
         assert!(mem.notes.contains("Ghi chú dài hạn"));
 
-        // Notes mặc định chỉ có heading + HTML comment -> không nạp thừa.
+        // Notes mặc định chỉ có heading + HTML comment, nhưng profile/preferences vẫn phải được nạp!
         assert!(!has_meaningful_markdown_content(&mem.notes));
-        assert!(store.build_memory_section().is_none());
+        let partial_section = store.build_memory_section().expect("profile+prefs section");
+        assert!(partial_section.contains("BỘ NHỚ DÀI HẠN"));
+        assert!(partial_section.contains("Hồ sơ người dùng"));
+        assert!(partial_section.contains("Quy tắc làm việc"));
+        assert!(!partial_section.contains("Ghi chú dài hạn"));
 
         let line = store
             .append_note("Ưu tiên trả lời\nngắn gọn bằng tiếng Việt")

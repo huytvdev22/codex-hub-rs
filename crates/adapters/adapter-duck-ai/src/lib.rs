@@ -24,6 +24,13 @@ pub const DUCK_AI_ORIGIN: &str = "https://duck.ai";
 pub const DUCK_AI_DEFAULT_AUTO_MODEL: &str = "duck-ai/auto";
 pub const DUCK_AI_COMPOSER_SAFE_MAX_CHARS: usize = 15_800;
 
+/// Preset `Customize Responses` riêng cho Duck.ai khi chạy ở chế độ Assistant (<500 ký tự).
+pub const DUCK_AI_ASSISTANT_CUSTOM_INSTRUCTIONS: &str = "\
+Mình dùng ứng dụng Trợ lý cục bộ (Telegram) làm cầu nối.\n\
+1. Mọi phản hồi (gọi tool hoặc trả lời cuối) đặt trong 1 code block ```markdown chứa đúng 1 cặp <webResponse>...</webResponse>.\n\
+2. Cần thao tác máy/file/MCP thì xuất <tool_call> hoặc <custom_tool_call name=\"apply_patch\"> bên trong <webResponse>, đừng bảo tự chạy tay.\n\
+3. Trả lời Markdown gọn cho màn hình điện thoại bên trong <webResponse>.";
+
 /// Duck.ai giới hạn cứng 16.000 ký tự mỗi tin nhắn trong composer.
 /// Giữ lại 30% phần đầu và 70% phần đuôi (chứa yêu cầu/tool_result và nhắc format) nếu vượt ngưỡng.
 pub fn clamp_duck_ai_prompt_length(prompt: &str, max_chars: usize) -> String {
@@ -427,6 +434,16 @@ impl WebTextTurnProvider for DuckAiAdapter {
             .and_then(|v| v.as_u64())
             .unwrap_or(0) as usize;
 
+        if input.assistant_mode && input.existing_conversation_id.is_none() {
+            let _ = apply_duck_customize_responses(
+                &session,
+                &DuckCustomizeResponsesConfig {
+                    custom_instructions: Some(DUCK_AI_ASSISTANT_CUSTOM_INSTRUCTIONS.to_string()),
+                    ..Default::default()
+                },
+            )
+            .await;
+        }
         let _ = handle_duck_compaction_if_needed(&session).await;
         notify_phase(TurnExecutionPhase::Submitting);
         let safe_prompt =

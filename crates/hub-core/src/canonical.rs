@@ -237,4 +237,8 @@ pub struct NormalizedCodexRequest {
     pub structured_json_schema_name: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub structured_json_schema_properties: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub structured_json_schema: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub structured_json_strict: Option<bool>,
 }

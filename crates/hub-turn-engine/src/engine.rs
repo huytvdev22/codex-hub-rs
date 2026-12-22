@@ -1,6 +1,9 @@
 //! `WebTurnEngine`: điều phối lượt chạy Web AI (Retained Tab, Adaptive Re-Anchor,
 //! Profile Failover, Protocol Retry, Cancel/Drain, SSE Heartbeat & Telemetry).
 
+use crate::assistant_session::{
+    canonical_tool_calls_signature, sha256_hex_full, AssistantPromptSessionStore,
+};
 use crate::catalog::ModelCatalogStore;
 use crate::conversation::{ConversationRegistry, RecordConversationTurn};
 use crate::state_stores::{ResponsesStateStore, ThreadProviderBindingStore, V2ConversationStore};
@@ -13,16 +16,22 @@ use hub_browser_host::{
     ThreadProfileBindingStore,
 };
 use hub_core::{
-    BrowserSurfaceHost, BrowserWindowMode, DiscoveredModel, HubError, ImageGenerationProvider,
-    ImageTurnInput, ImageTurnOutput, ModelDiscoveryProvider, NormalizedCodexRequest,
-    ProfileUsageSnapshot, ProviderId, SpeechSynthesisProvider, SpeechTurnInput, SpeechTurnOutput,
-    SurfaceAcquireRequest, TurnExecutionPhase, TurnPhaseSink, UsageLimitProvider,
-    WebProtocolErrorCode, WebTextTurnInput, WebTextTurnProvider,
+    BrowserSurfaceHost, BrowserWindowMode, CollaborationMode, DiscoveredModel, HubError,
+    ImageGenerationProvider, ImageTurnInput, ImageTurnOutput, ModelDiscoveryProvider,
+    NormalizedCodexRequest, NormalizedTool, ProfileUsageSnapshot, ProviderId,
+    SpeechSynthesisProvider, SpeechTurnInput, SpeechTurnOutput, SurfaceAcquireRequest,
+    TurnExecutionPhase, TurnPhaseSink, UsageLimitProvider, WebProtocolErrorCode, WebTextTurnInput,
+    WebTextTurnProvider,
 };
 use hub_protocol::{
-    build_format_retry_prompt_with_mode, count_tokens, should_inject_bridge_refresh,
-    synthesize_local_thread_title, PromptCompileInput, StrictResponseParser,
-    StrictWebResponseResult, StrictWebToolCall, WebPromptCompiler,
+    build_assistant_format_retry_prompt, build_assistant_repeated_failed_tool_prompt,
+    build_format_retry_prompt_with_mode, count_tokens, describe_tools_payload,
+    format_internal_bridge_followup_prompt, is_hidden_assistant_tool, render_assistant_tool_delta,
+    should_inject_bridge_refresh, synthesize_local_thread_title, AssistantPromptCompileInput,
+    AssistantPromptCompiler, AssistantToolDelta, PromptCompileInput, StrictResponseParser,
+    StrictWebResponseResult, StrictWebToolCall, WebPromptCompiler, ASSISTANT_MCP_TOOL_TURN_ANCHOR,
+    ASSISTANT_TOOL_TURN_ANCHOR, DEFAULT_ASSISTANT_MAX_PROMPT_CHARS,
+    DEFAULT_ASSISTANT_MAX_TOOL_TURN_PROMPT_CHARS,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -226,6 +235,8 @@ pub struct TurnEngineConfig {
     pub local_thread_title_synthesis: bool,
     /// Số turn đồng thời tối đa trên cùng một `(provider, profile_id)` (mặc định `1`).
     pub max_concurrent_turns_per_profile: usize,
+    /// Khoảng thời gian chờ ngẫu nhiên `(min_ms, max_ms)` khi reload tab Gemini sau `CANNED_REFUSAL`.
+    pub refusal_reload_backoff_ms: (u64, u64),
 }
 
 impl Default for TurnEngineConfig {
@@ -238,6 +249,7 @@ impl Default for TurnEngineConfig {
             is_windows_shell: cfg!(windows),
             local_thread_title_synthesis: true,
             max_concurrent_turns_per_profile: 1,
+            refusal_reload_backoff_ms: (1_500, 2_500),
         }
     }
 }
@@ -312,6 +324,7 @@ pub struct WebTurnEngine {
     catalog: ModelCatalogStore,
     telemetry: TelemetryStore,
     conversations: ConversationRegistry,
+    assistant_sessions: AssistantPromptSessionStore,
     thread_profiles: ThreadProfileBindingStore,
     thread_providers: ThreadProviderBindingStore,
     v2_conversations: V2ConversationStore,
@@ -357,6 +370,7 @@ impl WebTurnEngine {
             catalog,
             telemetry,
             conversations: ConversationRegistry::new(),
+            assistant_sessions: AssistantPromptSessionStore::new(),
             thread_profiles: ThreadProfileBindingStore::new(&hub_home),
             thread_providers: ThreadProviderBindingStore::new(&hub_home),
             v2_conversations: V2ConversationStore::new(&hub_home),
@@ -1107,7 +1121,23 @@ impl WebTurnEngine {
         let mut trace_attempts: Vec<TurnTraceAttempt> = Vec::new();
         let mut prompt_preview_for_trace: Option<String> = None;
 
-        for _hop in 0..max_hops {
+        let is_assistant = matches!(req.client_type, TurnClientType::Assistant);
+        let is_assistant_ephemeral =
+            is_assistant && req.normalized.structured_json_output && conv_key.is_none();
+        let assistant_session_key = is_assistant.then(|| {
+            let scope = if is_assistant_ephemeral {
+                format!("assistant:ephemeral:{}:{}", provider.as_slug(), req.turn_id)
+            } else {
+                format!(
+                    "assistant:{}:{}",
+                    provider.as_slug(),
+                    conv_key.as_deref().unwrap_or(&req.turn_id)
+                )
+            };
+            sha256_hex_full(&scope)
+        });
+
+        for hop in 0..max_hops {
             let sem = self.profile_semaphore(provider, &profile_id);
             let heartbeat_ms_wait = self.config.heartbeat_interval_ms.max(200);
             let mut wait_hb = tokio::time::interval(Duration::from_millis(heartbeat_ms_wait));
@@ -1192,14 +1222,28 @@ impl WebTurnEngine {
                 )
             });
 
-            let has_tool_executor = !matches!(req.client_type, TurnClientType::Assistant)
-                || !req.normalized.tools.is_empty();
-            let include_system_instructions = matches!(req.client_type, TurnClientType::Assistant);
+            let has_tool_executor = !is_assistant || !req.normalized.tools.is_empty();
             let image_docs = if !req.normalized.images.is_empty() {
                 crate::prompt_context::decode_input_images_to_documents(&req.normalized.images)
             } else {
                 Vec::new()
             };
+            let has_tool_results = !req.normalized.trailing_tool_results.is_empty();
+            let assistant_max_chars = if has_tool_results {
+                DEFAULT_ASSISTANT_MAX_TOOL_TURN_PROMPT_CHARS
+            } else {
+                DEFAULT_ASSISTANT_MAX_PROMPT_CHARS
+            };
+            let mut assistant_avail_skills_digest = String::new();
+            let mut assistant_sel_skills_digest = String::new();
+            let mut assistant_has_tool_errors = false;
+            let effective_is_new_assistant = is_assistant
+                && (hop > 0
+                    || is_assistant_ephemeral
+                    || (existing_conv_id.is_none()
+                        && assistant_session_key
+                            .as_deref()
+                            .is_none_or(|k| !self.assistant_sessions.has_snapshot(k))));
             let (mut current_prompt, mut docs, fallback_prompt) = if req.raw_passthrough {
                 let raw_text = req
                     .normalized
@@ -1207,6 +1251,43 @@ impl WebTurnEngine {
                     .clone()
                     .unwrap_or_default();
                 (raw_text, Vec::new(), None)
+            } else if is_assistant {
+                let hub_home = self.telemetry.hub_home();
+                let (avail_skills, sel_skills_text, avail_digest, sel_digest) =
+                    if !req.normalized.structured_json_output {
+                        crate::prompt_context::load_assistant_skills_context(
+                            hub_home,
+                            req.normalized.latest_user_instruction.as_deref(),
+                            assistant_max_chars,
+                        )
+                    } else {
+                        (Vec::new(), None, String::new(), String::new())
+                    };
+                assistant_avail_skills_digest = avail_digest;
+                assistant_sel_skills_digest = sel_digest;
+                let directives = assistant_session_key
+                    .as_deref()
+                    .map(|k| {
+                        self.assistant_sessions.resolve_turn_directives(
+                            k,
+                            effective_is_new_assistant,
+                            &req.normalized,
+                            &assistant_avail_skills_digest,
+                            &assistant_sel_skills_digest,
+                            None,
+                        )
+                    })
+                    .unwrap_or_default();
+                let mut compile_input =
+                    AssistantPromptCompileInput::new(&req.normalized, effective_is_new_assistant);
+                compile_input.has_tool_executor = has_tool_executor;
+                compile_input.max_prompt_chars = assistant_max_chars;
+                compile_input.directives = directives;
+                compile_input.available_skills = avail_skills;
+                compile_input.selected_skills_text = sel_skills_text;
+                let compiled = AssistantPromptCompiler::compile(&compile_input);
+                assistant_has_tool_errors = compiled.has_tool_errors;
+                (compiled.final_prompt, Vec::new(), None)
             } else {
                 let mut compile_input =
                     PromptCompileInput::new(&req.normalized, existing_conv_id.is_none());
@@ -1214,15 +1295,13 @@ impl WebTurnEngine {
                 compile_input.is_windows_shell = self.config.is_windows_shell;
                 compile_input.include_bridge_refresh = include_refresh;
                 compile_input.has_tool_executor = has_tool_executor;
-                compile_input.include_system_instructions = include_system_instructions;
+                compile_input.include_system_instructions = false;
                 compile_input.supports_document_attachments = supports_docs;
                 compile_input.force_attach_history_as_document =
                     switched_from_provider.is_some() && supports_docs;
                 compile_input.handoff_from_provider =
                     switched_from_provider.map(|p| p.as_slug().to_string());
-                if !matches!(req.client_type, TurnClientType::Assistant)
-                    && !req.normalized.structured_json_output
-                {
+                if !req.normalized.structured_json_output {
                     let hub_home = self.telemetry.hub_home();
                     if existing_conv_id.is_none() {
                         compile_input.personalization_text =
@@ -1252,8 +1331,22 @@ impl WebTurnEngine {
             if prompt_preview_for_trace.is_none() {
                 prompt_preview_for_trace = Some(preview_text(&current_prompt, 2_000));
             }
-            let mut active_conv_id = existing_conv_id;
+            let mut active_conv_id = if effective_is_new_assistant && hop > 0 {
+                None
+            } else {
+                existing_conv_id
+            };
             let mut proto_attempt = 0u8;
+            let effective_max_retries = if is_assistant {
+                self.config.max_protocol_retries.max(2)
+            } else {
+                self.config.max_protocol_retries
+            };
+            let mut describe_rounds_used = 0u8;
+            let mut internal_bridge_rounds_used = 0u8;
+            let mut did_repeated_failed_tool_nudge = false;
+            let mut force_reload_next = false;
+            let mut round_prompt = current_prompt.clone();
             let failover_next: Option<String>;
 
             loop {
@@ -1263,17 +1356,22 @@ impl WebTurnEngine {
                     reasoning_effort: effective_effort.clone(),
                     conversation_key: conv_key.clone(),
                     existing_conversation_id: active_conv_id.clone(),
-                    documents: if proto_attempt == 0 {
+                    documents: if proto_attempt == 0 && internal_bridge_rounds_used == 0 {
                         docs.clone()
                     } else {
                         Vec::new()
                     },
-                    fallback_prompt_without_documents: if proto_attempt == 0 {
+                    fallback_prompt_without_documents: if proto_attempt == 0
+                        && internal_bridge_rounds_used == 0
+                    {
                         fallback_prompt.clone()
                     } else {
                         None
                     },
+                    force_reload_conversation: force_reload_next,
+                    assistant_mode: is_assistant,
                 };
+                force_reload_next = false;
 
                 let heartbeat_ms = self.config.heartbeat_interval_ms.max(200);
                 let phase_sink: Arc<dyn TurnPhaseSink> = Arc::new(EnginePhaseSink {
@@ -1407,10 +1505,17 @@ impl WebTurnEngine {
                         has_envelope: false,
                     }
                 } else {
-                    StrictResponseParser::parse_with_options(
+                    let effective_collab = if is_assistant {
+                        CollaborationMode::Default
+                    } else {
+                        req.normalized.collaboration_mode
+                    };
+                    StrictResponseParser::parse_with_schema(
                         &output.raw_response,
-                        req.normalized.collaboration_mode,
+                        effective_collab,
                         req.normalized.structured_json_output,
+                        req.normalized.structured_json_schema.as_ref(),
+                        req.normalized.structured_json_strict.unwrap_or(false),
                     )
                 };
 
@@ -1461,6 +1566,19 @@ impl WebTurnEngine {
                             usage.input_tokens,
                             usage.output_tokens,
                         );
+                        if is_assistant
+                            && !is_assistant_ephemeral
+                            && !req.normalized.structured_json_output
+                        {
+                            if let Some(sk) = assistant_session_key.as_deref() {
+                                self.assistant_sessions.commit_turn_prompt(
+                                    sk,
+                                    &req.normalized,
+                                    &assistant_avail_skills_digest,
+                                    &assistant_sel_skills_digest,
+                                );
+                            }
+                        }
                         if let Some(k) = &conv_key {
                             self.conversations.record_turn(RecordConversationTurn {
                                 key: k,
@@ -1498,6 +1616,172 @@ impl WebTurnEngine {
                     StrictWebResponseResult::ToolCalls {
                         calls, commentary, ..
                     } => {
+                        if is_assistant && has_tool_executor {
+                            // 1. Internal bridge: `tools.describe` / `skills.describe`.
+                            let mut internal_calls = Vec::new();
+                            let mut external_calls = Vec::new();
+                            for c in &calls {
+                                let bare = c
+                                    .name
+                                    .trim()
+                                    .strip_prefix("functions.")
+                                    .unwrap_or(c.name.trim());
+                                if bare.eq_ignore_ascii_case("tools.describe")
+                                    || bare.eq_ignore_ascii_case("skills.describe")
+                                {
+                                    internal_calls.push((bare.to_ascii_lowercase(), c));
+                                } else {
+                                    external_calls.push(c);
+                                }
+                            }
+                            if !internal_calls.is_empty() && internal_bridge_rounds_used < 4 {
+                                let has_tools_desc =
+                                    internal_calls.iter().any(|(n, _)| n == "tools.describe");
+                                if !has_tools_desc || describe_rounds_used < 2 {
+                                    let mut entries = Vec::with_capacity(internal_calls.len());
+                                    for (name, call) in &internal_calls {
+                                        let payload = if name == "tools.describe" {
+                                            let names: Vec<String> = call
+                                                .arguments
+                                                .get("names")
+                                                .and_then(serde_json::Value::as_array)
+                                                .map(|arr| {
+                                                    arr.iter()
+                                                        .filter_map(serde_json::Value::as_str)
+                                                        .map(ToOwned::to_owned)
+                                                        .collect()
+                                                })
+                                                .unwrap_or_default();
+                                            let q = call
+                                                .arguments
+                                                .get("query")
+                                                .and_then(serde_json::Value::as_str);
+                                            let list_all = call
+                                                .arguments
+                                                .get("list")
+                                                .map(|v| {
+                                                    v.as_bool().unwrap_or(false)
+                                                        || v.as_i64().is_some_and(|n| n != 0)
+                                                        || v.as_str().is_some_and(|s| {
+                                                            s == "1"
+                                                                || s.eq_ignore_ascii_case("true")
+                                                        })
+                                                })
+                                                .unwrap_or(false);
+                                            describe_tools_payload(
+                                                &names,
+                                                q,
+                                                list_all,
+                                                &req.normalized.tools,
+                                            )
+                                        } else {
+                                            crate::prompt_context::describe_assistant_skills_payload(
+                                                self.telemetry.hub_home(),
+                                                &call.arguments,
+                                            )
+                                        };
+                                        entries.push((name.clone(), payload));
+                                    }
+                                    if has_tools_desc {
+                                        describe_rounds_used += 1;
+                                    }
+                                    internal_bridge_rounds_used += 1;
+                                    proto_attempt = 0;
+                                    let anchor = if req.normalized.tools.iter().any(|t| {
+                                        matches!(
+                                            t.identity()
+                                                .qualified_name
+                                                .strip_prefix("functions.")
+                                                .unwrap_or(&t.identity().qualified_name),
+                                            "exec_command"
+                                                | "apply_patch"
+                                                | "shell"
+                                                | "shell_command"
+                                                | "write_stdin"
+                                        )
+                                    }) {
+                                        ASSISTANT_TOOL_TURN_ANCHOR
+                                    } else {
+                                        ASSISTANT_MCP_TOOL_TURN_ANCHOR
+                                    };
+                                    current_prompt = format_internal_bridge_followup_prompt(
+                                        &entries,
+                                        external_calls.len(),
+                                        anchor,
+                                    );
+                                    round_prompt = current_prompt.clone();
+                                    continue;
+                                }
+                            }
+
+                            // 2. Validate tool call against declared tool inventory.
+                            if let Some((failed_tool, err_code, err_msg)) =
+                                validate_assistant_tool_calls(&calls, &req.normalized.tools)
+                            {
+                                if proto_attempt < effective_max_retries {
+                                    let schema_delta = AssistantToolDelta {
+                                        failed_tool_name: Some(failed_tool),
+                                        failed_error_code: Some(format!("{err_code:?}")),
+                                        failed_error_message: Some(err_msg.clone()),
+                                        ..Default::default()
+                                    };
+                                    let schema_hint = render_assistant_tool_delta(
+                                        &schema_delta,
+                                        &req.normalized.tools,
+                                    );
+                                    if let Some(tx) = &status_tx {
+                                        let _ = tx
+                                            .send(TurnStatusEvent::ProtocolRetry {
+                                                attempt: proto_attempt + 1,
+                                                code: err_code,
+                                            })
+                                            .await;
+                                    }
+                                    current_prompt = build_assistant_format_retry_prompt(
+                                        err_code,
+                                        &err_msg,
+                                        proto_attempt,
+                                        Some(&schema_hint),
+                                        None,
+                                        true,
+                                    );
+                                    proto_attempt += 1;
+                                    continue;
+                                }
+                            }
+
+                            // 3. Chống lặp tool vừa lỗi (chạy tối đa 1 lần/turn).
+                            let call_sig = canonical_tool_calls_signature(&calls);
+                            if assistant_has_tool_errors && !did_repeated_failed_tool_nudge {
+                                let prev_sig = assistant_session_key.as_deref().and_then(|k| {
+                                    self.assistant_sessions.last_tool_call_signature(k)
+                                });
+                                if prev_sig.as_deref() == Some(call_sig.as_str()) {
+                                    did_repeated_failed_tool_nudge = true;
+                                    let err_snippet = req
+                                        .normalized
+                                        .trailing_tool_results
+                                        .iter()
+                                        .find(|r| !r.output.trim().is_empty())
+                                        .map(|r| preview_text(&r.output, 300));
+                                    let first_name =
+                                        calls.first().map(|c| c.name.as_str()).unwrap_or("tool");
+                                    current_prompt = build_assistant_repeated_failed_tool_prompt(
+                                        first_name,
+                                        err_snippet.as_deref(),
+                                    );
+                                    round_prompt = current_prompt.clone();
+                                    continue;
+                                }
+                            }
+                            if !is_assistant_ephemeral && !req.normalized.structured_json_output {
+                                if let Some(sk) = assistant_session_key.as_deref() {
+                                    self.assistant_sessions
+                                        .set_last_tool_call_signature(sk, call_sig);
+                                }
+                            }
+                        }
+
                         let output_tokens = count_tokens(&output.raw_response);
                         let usage = TokenUsageEstimate {
                             input_tokens,
@@ -1540,6 +1824,19 @@ impl WebTurnEngine {
                             usage.input_tokens,
                             usage.output_tokens,
                         );
+                        if is_assistant
+                            && !is_assistant_ephemeral
+                            && !req.normalized.structured_json_output
+                        {
+                            if let Some(sk) = assistant_session_key.as_deref() {
+                                self.assistant_sessions.commit_turn_prompt(
+                                    sk,
+                                    &req.normalized,
+                                    &assistant_avail_skills_digest,
+                                    &assistant_sel_skills_digest,
+                                );
+                            }
+                        }
                         if let Some(k) = &conv_key {
                             self.conversations.record_turn(RecordConversationTurn {
                                 key: k,
@@ -1615,7 +1912,8 @@ impl WebTurnEngine {
                                 has_envelope: Some(false),
                             });
 
-                        if proto_attempt < self.config.max_protocol_retries {
+                        if proto_attempt < effective_max_retries {
+                            let attempt_idx = proto_attempt;
                             proto_attempt += 1;
                             if let Some(tx) = &status_tx {
                                 let _ = tx
@@ -1625,12 +1923,56 @@ impl WebTurnEngine {
                                     })
                                     .await;
                             }
-                            current_prompt = build_format_retry_prompt_with_mode(
-                                code,
-                                &message,
-                                req.normalized.structured_json_output,
-                                has_tool_executor,
-                            );
+                            if is_assistant
+                                && provider == ProviderId::Gemini
+                                && code == WebProtocolErrorCode::CannedRefusal
+                            {
+                                force_reload_next = true;
+                                let (min_ms, max_ms) = self.config.refusal_reload_backoff_ms;
+                                if max_ms > 0 {
+                                    let delay_ms = if max_ms > min_ms {
+                                        use rand::Rng;
+                                        rand::thread_rng().gen_range(min_ms..=max_ms)
+                                    } else {
+                                        min_ms
+                                    };
+                                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                                }
+                                current_prompt = round_prompt.clone();
+                                continue;
+                            }
+                            if is_assistant {
+                                let default_schema = serde_json::json!({ "type": "object" });
+                                let structured_fmt =
+                                    req.normalized.structured_json_output.then(|| {
+                                        let sname = req
+                                            .normalized
+                                            .structured_json_schema_name
+                                            .as_deref()
+                                            .unwrap_or("response_schema");
+                                        let schema = req
+                                            .normalized
+                                            .structured_json_schema
+                                            .as_ref()
+                                            .unwrap_or(&default_schema);
+                                        (sname, schema)
+                                    });
+                                current_prompt = build_assistant_format_retry_prompt(
+                                    code,
+                                    &message,
+                                    attempt_idx,
+                                    None,
+                                    structured_fmt,
+                                    has_tool_executor,
+                                );
+                            } else {
+                                current_prompt = build_format_retry_prompt_with_mode(
+                                    code,
+                                    &message,
+                                    req.normalized.structured_json_output,
+                                    has_tool_executor,
+                                );
+                            }
                             continue;
                         }
 
@@ -1854,6 +2196,74 @@ impl WebTurnEngine {
                 has_envelope: Some(false),
             });
     }
+}
+
+fn validate_assistant_tool_calls(
+    calls: &[StrictWebToolCall],
+    tools: &[NormalizedTool],
+) -> Option<(String, WebProtocolErrorCode, String)> {
+    if tools.is_empty() {
+        return None;
+    }
+    let visible: Vec<&NormalizedTool> = tools
+        .iter()
+        .filter(|t| !is_hidden_assistant_tool(t))
+        .collect();
+    if visible.is_empty() {
+        return None;
+    }
+    for call in calls {
+        let raw_name = call.name.trim();
+        let bare_call = raw_name.strip_prefix("functions.").unwrap_or(raw_name);
+        if bare_call.eq_ignore_ascii_case("tools.describe")
+            || bare_call.eq_ignore_ascii_case("skills.describe")
+        {
+            continue;
+        }
+        let found = visible.iter().find(|t| {
+            let ident = t.identity();
+            let qual = ident.qualified_name.trim();
+            let bare_tool = qual.strip_prefix("functions.").unwrap_or(qual);
+            qual.eq_ignore_ascii_case(raw_name)
+                || ident.name.eq_ignore_ascii_case(raw_name)
+                || bare_tool.eq_ignore_ascii_case(bare_call)
+        });
+        let Some(matched) = found else {
+            return Some((
+                raw_name.to_string(),
+                WebProtocolErrorCode::UnknownTool,
+                format!("Công cụ `{raw_name}` không có trong danh sách hiện tại."),
+            ));
+        };
+        if let NormalizedTool::Function(f) = matched {
+            if let Some(required) = f
+                .raw_parameters
+                .get("required")
+                .and_then(serde_json::Value::as_array)
+            {
+                let args_obj = call.arguments.as_object();
+                let missing: Vec<&str> = required
+                    .iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .filter(|req_key| {
+                        args_obj.is_none_or(|m| !m.contains_key(*req_key) || m[*req_key].is_null())
+                    })
+                    .collect();
+                if !missing.is_empty() {
+                    return Some((
+                        matched.identity().qualified_name.clone(),
+                        WebProtocolErrorCode::InvalidToolCall,
+                        format!(
+                            "Công cụ `{}` thiếu tham số bắt buộc: {}.",
+                            matched.identity().qualified_name,
+                            missing.join(", ")
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -2609,6 +3019,353 @@ mod tests {
         let new_sem = engine.profile_semaphore(ProviderId::Gemini, "main");
         assert_eq!(new_sem.available_permits(), 1);
 
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    struct ScriptedAssistantAdapter {
+        provider: ProviderId,
+        responses: Mutex<std::collections::VecDeque<Result<String, HubError>>>,
+        captured: Arc<Mutex<Vec<WebTextTurnInput>>>,
+    }
+
+    #[async_trait]
+    impl WebTextTurnProvider for ScriptedAssistantAdapter {
+        fn provider_id(&self) -> ProviderId {
+            self.provider
+        }
+        fn origin_url(&self) -> &'static str {
+            "https://gemini.google.com"
+        }
+        async fn run_text_turn(
+            &self,
+            _surface: &AcquiredSurfaceDescriptor,
+            input: WebTextTurnInput,
+        ) -> Result<WebTextTurnOutput, HubError> {
+            if let Ok(mut g) = self.captured.lock() {
+                g.push(input);
+            }
+            let next = self
+                .responses
+                .lock()
+                .ok()
+                .and_then(|mut q| q.pop_front())
+                .unwrap_or_else(|| {
+                    Ok("````markdown\n<webResponse>\nDone\n</webResponse>\n````".into())
+                });
+            let raw = next?;
+            Ok(WebTextTurnOutput {
+                raw_response: raw,
+                conversation_id: Some("asst-conv-1".into()),
+                extraction_source: "mock".into(),
+                elapsed_ms: 5,
+                timing: Default::default(),
+            })
+        }
+    }
+
+    fn build_assistant_engine(
+        tmp: &std::path::Path,
+        adapter: Arc<dyn WebTextTurnProvider>,
+    ) -> WebTurnEngine {
+        let profiles = ProfileStore::new(tmp);
+        profiles
+            .create_profile(ProviderId::Gemini, "p1", None)
+            .expect("p1");
+        profiles
+            .create_profile(ProviderId::Gemini, "p2", None)
+            .expect("p2");
+        let limits = LimitStore::new(tmp);
+        let failover =
+            ProfileFailoverCoordinator::new(profiles, limits.clone(), FailoverSettings::default());
+        let engine = WebTurnEngine::new(
+            Arc::new(DummyHost),
+            failover,
+            limits,
+            ModelCatalogStore::new(tmp),
+            TelemetryStore::new(tmp),
+            TurnEngineConfig {
+                heartbeat_interval_ms: 200,
+                refusal_reload_backoff_ms: (0, 0),
+                ..TurnEngineConfig::default()
+            },
+        );
+        engine.register_text_provider(adapter);
+        engine
+    }
+
+    #[tokio::test]
+    async fn assistant_gemini_canned_refusal_reloads_and_resends_round_prompt() {
+        let tmp = std::env::temp_dir().join(format!("codex-hub-asst-ref-{}", Uuid::new_v4()));
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let adapter = Arc::new(ScriptedAssistantAdapter {
+            provider: ProviderId::Gemini,
+            responses: Mutex::new(std::collections::VecDeque::from([
+                Ok("Tôi là một mô hình ngôn ngữ nên không thể thực hiện yêu cầu này.".into()),
+                Ok("````markdown\n<webResponse>\nOK sau khi reload!\n</webResponse>\n````".into()),
+            ])),
+            captured: Arc::clone(&captured),
+        });
+        let engine = build_assistant_engine(&tmp, adapter);
+        let payload = json!({
+            "model": "gemini/auto",
+            "metadata": { "thread_id": "assistant:ref-1" },
+            "input": "Xin chào"
+        });
+        let normalized = hub_protocol::CodexPayloadNormalizer::normalize(&payload).expect("norm");
+        let out = engine
+            .execute_turn(
+                TurnExecutionRequest {
+                    turn_id: "t-ref-1".into(),
+                    normalized,
+                    explicit_profile_id: None,
+                    reasoning_effort: None,
+                    retain_surface: true,
+                    raw_passthrough: false,
+                    client_type: TurnClientType::Assistant,
+                },
+                None,
+            )
+            .await
+            .expect("should recover");
+        assert!(
+            matches!(out, TurnOutcome::FinalAnswer { content, .. } if content.contains("OK sau khi reload!"))
+        );
+        let sent = captured.lock().unwrap().clone();
+        assert_eq!(sent.len(), 2);
+        assert!(sent[0].assistant_mode);
+        assert!(!sent[0].force_reload_conversation);
+        assert!(sent[1].force_reload_conversation);
+        assert_eq!(sent[0].prompt, sent[1].prompt);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn assistant_internal_bridge_dispatches_tools_and_skills_describe() {
+        let tmp = std::env::temp_dir().join(format!("codex-hub-asst-br-{}", Uuid::new_v4()));
+        let skill_dir = tmp.join("skills").join("demo-skill");
+        fs::create_dir_all(&skill_dir).expect("mkdir");
+        fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: demo-skill\ndescription: Skill demo.\n---\nNoi dung demo skill",
+        )
+        .expect("write skill");
+
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let adapter = Arc::new(ScriptedAssistantAdapter {
+            provider: ProviderId::Gemini,
+            responses: Mutex::new(std::collections::VecDeque::from([
+                Ok("````markdown\n<webResponse>\n<tool_call>{\"name\":\"tools.describe\",\"arguments\":{\"names\":[\"exec_command\"]}}</tool_call>\n<tool_call>{\"name\":\"skills.describe\",\"arguments\":{\"names\":[\"demo-skill\"]}}</tool_call>\n</webResponse>\n````".into()),
+                Ok("````markdown\n<webResponse>\nĐã tra cứu xong cả tool và skill!\n</webResponse>\n````".into()),
+            ])),
+            captured: Arc::clone(&captured),
+        });
+        let engine = build_assistant_engine(&tmp, adapter);
+        let payload = json!({
+            "model": "gemini/auto",
+            "metadata": { "thread_id": "assistant:br-1" },
+            "tools": [
+                {
+                    "type": "function",
+                    "name": "exec_command",
+                    "description": "Run shell",
+                    "parameters": {
+                        "type": "object",
+                        "required": ["cmd"],
+                        "properties": { "cmd": { "type": "string" } }
+                    }
+                }
+            ],
+            "input": "Tra cứu schema và skill"
+        });
+        let normalized = hub_protocol::CodexPayloadNormalizer::normalize(&payload).expect("norm");
+        let out = engine
+            .execute_turn(
+                TurnExecutionRequest {
+                    turn_id: "t-br-1".into(),
+                    normalized,
+                    explicit_profile_id: None,
+                    reasoning_effort: None,
+                    retain_surface: true,
+                    raw_passthrough: false,
+                    client_type: TurnClientType::Assistant,
+                },
+                None,
+            )
+            .await
+            .expect("ok");
+        assert!(
+            matches!(out, TurnOutcome::FinalAnswer { content, .. } if content.contains("Đã tra cứu xong"))
+        );
+        let sent = captured.lock().unwrap().clone();
+        assert_eq!(sent.len(), 2);
+        assert!(sent[1]
+            .prompt
+            .contains("Kết quả tra cứu #1 (tools.describe)"));
+        assert!(sent[1]
+            .prompt
+            .contains("Kết quả tra cứu #2 (skills.describe)"));
+        assert!(sent[1].prompt.contains("Noi dung demo skill"));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn assistant_validates_tool_schema_and_nudges_repeated_failed_tool() {
+        let tmp = std::env::temp_dir().join(format!("codex-hub-asst-val-{}", Uuid::new_v4()));
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let adapter = Arc::new(ScriptedAssistantAdapter {
+            provider: ProviderId::Gemini,
+            responses: Mutex::new(std::collections::VecDeque::from([
+                // Lần 1: thiếu tham số bắt buộc `cmd` -> phải retry kèm [TOOL SCHEMA FIX]
+                Ok("````markdown\n<webResponse>\n<tool_call>{\"name\":\"exec_command\",\"arguments\":{}}</tool_call>\n</webResponse>\n````".into()),
+                // Lần 2: hợp lệ -> trả ToolCalls và lưu signature
+                Ok("````markdown\n<webResponse>\n<tool_call>{\"name\":\"exec_command\",\"arguments\":{\"cmd\":\"ls /nope\"}}</tool_call>\n</webResponse>\n````".into()),
+                // Turn 2 (sau khi lỗi): lặp y hệt `ls /nope` -> phải bị nudge 1 lần
+                Ok("````markdown\n<webResponse>\n<tool_call>{\"name\":\"exec_command\",\"arguments\":{\"cmd\":\"ls /nope\"}}</tool_call>\n</webResponse>\n````".into()),
+                // Sau nudge: đổi lệnh
+                Ok("````markdown\n<webResponse>\n<tool_call>{\"name\":\"exec_command\",\"arguments\":{\"cmd\":\"ls /tmp\"}}</tool_call>\n</webResponse>\n````".into()),
+            ])),
+            captured: Arc::clone(&captured),
+        });
+        let engine = build_assistant_engine(&tmp, adapter);
+        let base_payload = json!({
+            "model": "gemini/auto",
+            "metadata": { "thread_id": "assistant:val-1" },
+            "tools": [
+                {
+                    "type": "function",
+                    "name": "exec_command",
+                    "description": "Run shell",
+                    "parameters": {
+                        "type": "object",
+                        "required": ["cmd"],
+                        "properties": { "cmd": { "type": "string" } }
+                    }
+                }
+            ],
+            "input": "Kiểm tra thư mục"
+        });
+        let norm1 = hub_protocol::CodexPayloadNormalizer::normalize(&base_payload).expect("norm1");
+        let out1 = engine
+            .execute_turn(
+                TurnExecutionRequest {
+                    turn_id: "t-val-1".into(),
+                    normalized: norm1,
+                    explicit_profile_id: None,
+                    reasoning_effort: None,
+                    retain_surface: true,
+                    raw_passthrough: false,
+                    client_type: TurnClientType::Assistant,
+                },
+                None,
+            )
+            .await
+            .expect("turn 1 ok");
+        assert!(
+            matches!(out1, TurnOutcome::ToolCalls { calls, .. } if calls[0].arguments["cmd"] == "ls /nope")
+        );
+
+        let payload2 = json!({
+            "model": "gemini/auto",
+            "metadata": { "thread_id": "assistant:val-1" },
+            "tools": base_payload["tools"],
+            "input": [
+                { "role": "user", "content": "Kiểm tra thư mục" },
+                { "type": "function_call", "call_id": "c1", "name": "exec_command", "arguments": "{\"cmd\":\"ls /nope\"}" },
+                { "type": "function_call_output", "call_id": "c1", "output": "Process exited with code 1\nOutput:\nNo such file or directory" }
+            ]
+        });
+        let norm2 = hub_protocol::CodexPayloadNormalizer::normalize(&payload2).expect("norm2");
+        let out2 = engine
+            .execute_turn(
+                TurnExecutionRequest {
+                    turn_id: "t-val-2".into(),
+                    normalized: norm2,
+                    explicit_profile_id: None,
+                    reasoning_effort: None,
+                    retain_surface: true,
+                    raw_passthrough: false,
+                    client_type: TurnClientType::Assistant,
+                },
+                None,
+            )
+            .await
+            .expect("turn 2 ok");
+        assert!(
+            matches!(out2, TurnOutcome::ToolCalls { calls, .. } if calls[0].arguments["cmd"] == "ls /tmp")
+        );
+
+        let sent = captured.lock().unwrap().clone();
+        assert_eq!(sent.len(), 4);
+        assert!(sent[1].prompt.contains("[TOOL SCHEMA FIX:"));
+        assert!(sent[3]
+            .prompt
+            .contains("Bạn vừa lặp lại công cụ `exec_command`"));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn assistant_structured_json_retries_with_full_schema_and_failover_rebuilds_turn1() {
+        let tmp = std::env::temp_dir().join(format!("codex-hub-asst-json-{}", Uuid::new_v4()));
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let adapter = Arc::new(ScriptedAssistantAdapter {
+            provider: ProviderId::Gemini,
+            responses: Mutex::new(std::collections::VecDeque::from([
+                Err(HubError::QuotaExhausted {
+                    provider: ProviderId::Gemini,
+                    profile_id: "p1".into(),
+                    reset_at: None,
+                    message: "quota".into(),
+                }),
+                Ok("```json\n{\"ok\":true}\n```".into()),
+                Ok("```json\n{\"ok\":true,\"title\":\"Xong\"}\n```".into()),
+            ])),
+            captured: Arc::clone(&captured),
+        });
+        let engine = build_assistant_engine(&tmp, adapter);
+        let payload = json!({
+            "model": "gemini/auto",
+            "input": "Xuất JSON",
+            "text": {
+                "format": {
+                    "type": "json_schema",
+                    "name": "summary_obj",
+                    "strict": true,
+                    "schema": {
+                        "type": "object",
+                        "required": ["ok", "title"],
+                        "additionalProperties": false,
+                        "properties": {
+                            "ok": { "type": "boolean" },
+                            "title": { "type": "string" }
+                        }
+                    }
+                }
+            }
+        });
+        let normalized = hub_protocol::CodexPayloadNormalizer::normalize(&payload).expect("norm");
+        let out = engine
+            .execute_turn(
+                TurnExecutionRequest {
+                    turn_id: "t-json-1".into(),
+                    normalized,
+                    explicit_profile_id: None,
+                    reasoning_effort: None,
+                    retain_surface: true,
+                    raw_passthrough: false,
+                    client_type: TurnClientType::Assistant,
+                },
+                None,
+            )
+            .await
+            .expect("json ok");
+        assert!(
+            matches!(out, TurnOutcome::FinalAnswer { content, profile_id, .. } if profile_id == "p2" && content.contains("\"title\":\"Xong\""))
+        );
+        let sent = captured.lock().unwrap().clone();
+        assert_eq!(sent.len(), 3);
+        assert!(sent[1].prompt.contains("summary_obj"));
+        assert!(sent[2].prompt.contains("chưa khớp schema \"summary_obj\""));
+        assert!(sent[2].prompt.contains("\"required\":[\"ok\",\"title\"]"));
         let _ = fs::remove_dir_all(&tmp);
     }
 }

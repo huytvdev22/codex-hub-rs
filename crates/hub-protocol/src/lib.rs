@@ -1,6 +1,9 @@
 //! Giao thức Web AI: chuẩn hóa request Codex, biên dịch prompt "mình – bạn",
 //! parse `<webResponse>` nghiêm ngặt, đếm token (`tiktoken-rs`) và chuyển HTML sang Markdown (`htmd`).
 
+pub mod assistant_catalog;
+pub mod assistant_prompt;
+pub mod assistant_templates;
 pub mod canned_refusal;
 pub mod markdown;
 pub mod normalizer;
@@ -11,10 +14,33 @@ pub mod templates;
 pub mod thread_title;
 pub mod tokenizer;
 
+pub use assistant_catalog::{
+    compact_short_description, describe_tools_payload, format_compact_param_signature,
+    format_deferred_namespace_entry, is_assistant_core_tool, is_hidden_assistant_tool,
+    is_hidden_deferred_namespace, render_assistant_initial_catalog, render_assistant_tool_delta,
+    should_expose_exec_escalation, AssistantToolDelta,
+};
+pub use assistant_prompt::{
+    extract_explicit_skill_mentions_assistant, render_assistant_available_skills,
+    AssistantPromptCompileInput, AssistantPromptCompileResult, AssistantPromptCompiler,
+    AssistantPromptScenario, AssistantSkillEntry, AssistantTurnDirectives,
+    DEFAULT_ASSISTANT_MAX_PROMPT_CHARS, DEFAULT_ASSISTANT_MAX_TOOL_TURN_PROMPT_CHARS,
+    MAX_ASSISTANT_HISTORY_TOOL_OUTPUT_CHARS, MAX_ASSISTANT_PRIOR_HISTORY_CHARS,
+};
+pub use assistant_templates::{
+    build_assistant_format_retry_prompt, build_assistant_protocol,
+    build_assistant_repeated_failed_tool_prompt, build_assistant_structured_json_protocol,
+    format_internal_bridge_followup_prompt, ASSISTANT_CONVERSATION_HINT,
+    ASSISTANT_CONVERSATION_TEXT_ONLY_HINT, ASSISTANT_IMAGE_ATTACHMENT_HINT,
+    ASSISTANT_MCP_TOOL_RESULT_HEADER, ASSISTANT_MCP_TOOL_TURN_ANCHOR, ASSISTANT_TOOL_ERROR_HEADER,
+    ASSISTANT_TOOL_RESULT_HEADER, ASSISTANT_TOOL_TURN_ANCHOR, ASSISTANT_USER_INPUT_HEADER,
+};
 pub use canned_refusal::is_web_canned_refusal;
 pub use markdown::html_to_clean_markdown;
 pub use normalizer::CodexPayloadNormalizer;
-pub use parser::{StrictResponseParser, StrictWebResponseResult, StrictWebToolCall};
+pub use parser::{
+    validate_json_against_schema, StrictResponseParser, StrictWebResponseResult, StrictWebToolCall,
+};
 pub use prompt::{
     extract_explicit_skill_mentions, is_silent_search_no_match, should_inject_bridge_refresh,
     summarize_skill_body, trim_head_tail, PromptCompileInput, PromptCompileResult,

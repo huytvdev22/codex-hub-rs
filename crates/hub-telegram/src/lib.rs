@@ -2861,7 +2861,7 @@ fn collect_turn_skill_instructions(
 
 fn build_telegram_channel_context(hub_home: &Path, chat_id: i64, topic_id: Option<i64>) -> String {
     let inbox_dir = hub_home.join("assistant-inbox");
-    let memory_dir = hub_home.join("assistant-memory");
+    let memory_dir = hub_home.join(hub_assistant::MEMORY_DIR_NAME);
     let mut lines = vec![
         "[KÊNH GIAO TIẾP TELEGRAM]".to_string(),
         format!("- chat_id: {chat_id}"),
@@ -3584,6 +3584,8 @@ mod tests {
         assert!(ctx.contains("chat_id: 987654"));
         assert!(ctx.contains("topic_id: 42"));
         assert!(ctx.contains("assistant-inbox"));
+        assert!(ctx.contains(&tmp.join("memory").display().to_string()));
+        assert!(!ctx.contains("assistant-memory"));
         assert!(ctx.contains("mcp__assistant_telegram__telegram_send_photo"));
         assert!(ctx.contains("không gọi `codex_telegram`"));
 

@@ -246,15 +246,29 @@ impl GeminiAdapter {
         };
 
         let cur_url = read_current_url(session).await.unwrap_or_default();
-        let should_nav = should_navigate_to_gemini_target(
-            &cur_url,
-            &self.base_origin(),
-            input.existing_conversation_id.as_deref(),
-        );
+        let should_nav = input.force_reload_conversation
+            || should_navigate_to_gemini_target(
+                &cur_url,
+                &self.base_origin(),
+                input.existing_conversation_id.as_deref(),
+            );
         if should_nav {
-            session
-                .navigate(&target_url, Duration::from_secs(20))
-                .await?;
+            if input.force_reload_conversation
+                && !should_navigate_to_gemini_target(
+                    &cur_url,
+                    &self.base_origin(),
+                    input.existing_conversation_id.as_deref(),
+                )
+            {
+                let _ = session
+                    .eval_value("location.reload(); true", Duration::from_secs(3))
+                    .await;
+                tokio::time::sleep(Duration::from_millis(600)).await;
+            } else {
+                session
+                    .navigate(&target_url, Duration::from_secs(20))
+                    .await?;
+            }
         }
 
         let _ = install_clipboard_salvage(
@@ -1058,6 +1072,8 @@ mod tests {
                     existing_conversation_id: None,
                     documents: vec![],
                     fallback_prompt_without_documents: None,
+                    force_reload_conversation: false,
+                    assistant_mode: false,
                 },
             )
             .await
@@ -1743,6 +1759,8 @@ mod tests {
                     existing_conversation_id: None,
                     documents: vec![],
                     fallback_prompt_without_documents: None,
+                    force_reload_conversation: false,
+                    assistant_mode: false,
                 },
             )
             .await
@@ -1761,6 +1779,8 @@ mod tests {
                     existing_conversation_id: Some("conv999888".into()),
                     documents: vec![],
                     fallback_prompt_without_documents: None,
+                    force_reload_conversation: false,
+                    assistant_mode: false,
                 },
             )
             .await
@@ -1924,6 +1944,8 @@ mod tests {
                         original_chars: None,
                     }],
                     fallback_prompt_without_documents: None,
+                    force_reload_conversation: false,
+                    assistant_mode: false,
                 },
             )
             .await

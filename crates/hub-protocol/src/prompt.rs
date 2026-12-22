@@ -426,6 +426,17 @@ impl WebPromptCompiler {
             .find(|r| is_user_input_tool_result(r));
         let user_input_answers_text =
             user_input_result.map(|r| format_user_input_answers(&r.output));
+        let other_tool_results: Vec<NormalizedToolResult> = if user_input_result.is_some() {
+            req.trailing_tool_results
+                .iter()
+                .filter(|r| !is_user_input_tool_result(r))
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let other_tool_results_block = (!other_tool_results.is_empty())
+            .then(|| format_trailing_tool_results(&other_tool_results));
 
         let task_anchor_block = (!input.is_new_conversation && has_tool_results)
             .then(|| build_task_anchor(req, is_implementing_plan))
@@ -653,7 +664,16 @@ impl WebPromptCompiler {
                     if let Some(anchor) = task_anchor_block {
                         sections.push(anchor);
                     }
-                    if let Some(tr) = tool_results_block {
+                    let effective_tool_results = if matches!(
+                        other,
+                        ConversationScenario::PlanUserInputAnswer
+                            | ConversationScenario::UserInputAnswer
+                    ) {
+                        other_tool_results_block
+                    } else {
+                        tool_results_block
+                    };
+                    if let Some(tr) = effective_tool_results {
                         sections.push(tr);
                     }
                     if let Some(u) = user_block {
@@ -768,7 +788,7 @@ fn detect_implementing_plan(latest_user: Option<&str>) -> bool {
         || lower.contains("duyệt plan")
 }
 
-fn has_named_tool(tools: &[NormalizedTool], target: &str) -> bool {
+pub(crate) fn has_named_tool(tools: &[NormalizedTool], target: &str) -> bool {
     tools.iter().any(|t| {
         let ident = t.identity();
         ident.name.eq_ignore_ascii_case(target)
@@ -780,7 +800,7 @@ fn has_named_tool(tools: &[NormalizedTool], target: &str) -> bool {
     })
 }
 
-fn has_coding_shell_or_patch_tool(tools: &[NormalizedTool]) -> bool {
+pub(crate) fn has_coding_shell_or_patch_tool(tools: &[NormalizedTool]) -> bool {
     if tools.is_empty() {
         return true;
     }
@@ -799,7 +819,7 @@ fn has_coding_shell_or_patch_tool(tools: &[NormalizedTool]) -> bool {
     })
 }
 
-fn format_trailing_tool_results(results: &[NormalizedToolResult]) -> String {
+pub(crate) fn format_trailing_tool_results(results: &[NormalizedToolResult]) -> String {
     let mut lines = Vec::new();
     for res in results {
         let tool_label = res.tool_name.as_deref().unwrap_or("tool");
@@ -826,7 +846,7 @@ fn format_trailing_tool_results(results: &[NormalizedToolResult]) -> String {
     lines.join("\n\n")
 }
 
-fn is_apply_patch_verification_error(res: &NormalizedToolResult) -> bool {
+pub(crate) fn is_apply_patch_verification_error(res: &NormalizedToolResult) -> bool {
     let trimmed = res.output.trim();
     if trimmed.is_empty() {
         return false;
@@ -904,7 +924,7 @@ fn is_sandbox_blocked_error(
     .any(|kw| lower.contains(kw))
 }
 
-fn resolve_permission_recovery_hint(
+pub(crate) fn resolve_permission_recovery_hint(
     results: &[NormalizedToolResult],
     perm: Option<&NormalizedPermissionContext>,
 ) -> Option<&'static str> {
@@ -938,7 +958,7 @@ fn resolve_permission_recovery_hint(
     }
 }
 
-fn is_tool_result_error(res: &NormalizedToolResult) -> bool {
+pub(crate) fn is_tool_result_error(res: &NormalizedToolResult) -> bool {
     if is_apply_patch_verification_error(res) || is_approval_rejected_error(res) {
         return true;
     }
@@ -950,13 +970,30 @@ fn is_tool_result_error(res: &NormalizedToolResult) -> bool {
         res.tool_name.as_deref(),
         res.call_summary.as_deref(),
         &res.output,
-    ) {
+    ) || is_silent_exit_code_one_output(&res.output)
+    {
         return false;
     }
     let lower = out.to_ascii_lowercase();
     has_nonzero_exit_code(&lower, "process exited with code ")
         || has_nonzero_exit_code(&lower, "exit code: ")
         || has_nonzero_exit_code(&lower, "exit code ")
+}
+
+/// Kiểm tra trường hợp lệnh thoát `code 1` nhưng sau `\nOutput:` hoàn toàn trống (vd `grep`/`rg`/`diff` không khớp).
+pub(crate) fn is_silent_exit_code_one_output(output: &str) -> bool {
+    let lower = output.to_ascii_lowercase();
+    let has_exit_1 = lower.contains("process exited with code 1")
+        || lower.contains("exit code: 1")
+        || lower.contains("exit code 1");
+    if !has_exit_1 {
+        return false;
+    }
+    let Some(pos) = lower.find("\noutput:") else {
+        return false;
+    };
+    let after = &output[pos + "\noutput:".len()..];
+    after.trim().is_empty()
 }
 
 fn has_nonzero_exit_code(lower: &str, prefix: &str) -> bool {
@@ -977,7 +1014,7 @@ fn has_nonzero_exit_code(lower: &str, prefix: &str) -> bool {
     false
 }
 
-fn is_user_input_tool_result(res: &NormalizedToolResult) -> bool {
+pub(crate) fn is_user_input_tool_result(res: &NormalizedToolResult) -> bool {
     if res.tool_name.as_deref() == Some("request_user_input")
         || res
             .call_id
@@ -995,7 +1032,7 @@ fn is_user_input_tool_result(res: &NormalizedToolResult) -> bool {
     false
 }
 
-fn format_user_input_answers(raw: &str) -> String {
+pub(crate) fn format_user_input_answers(raw: &str) -> String {
     let Ok(val) = serde_json::from_str::<serde_json::Value>(raw.trim()) else {
         return raw.trim().to_string();
     };
@@ -1573,6 +1610,8 @@ mod tests {
             structured_json_output: false,
             structured_json_schema_name: None,
             structured_json_schema_properties: Vec::new(),
+            structured_json_schema: None,
+            structured_json_strict: None,
         }
     }
 

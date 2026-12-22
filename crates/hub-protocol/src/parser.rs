@@ -68,6 +68,23 @@ impl StrictResponseParser {
         collaboration_mode: CollaborationMode,
         structured_json_output: bool,
     ) -> StrictWebResponseResult {
+        Self::parse_with_schema(
+            raw_response,
+            collaboration_mode,
+            structured_json_output,
+            None,
+            false,
+        )
+    }
+
+    /// Phân tích phản hồi thô kèm kiểm tra JSON Schema khi `structured_json_output = true`.
+    pub fn parse_with_schema(
+        raw_response: &str,
+        collaboration_mode: CollaborationMode,
+        structured_json_output: bool,
+        expected_schema: Option<&Value>,
+        strict: bool,
+    ) -> StrictWebResponseResult {
         let trimmed = raw_response.trim();
         if trimmed.is_empty() {
             return protocol_error(
@@ -92,7 +109,7 @@ impl StrictResponseParser {
 
         // 3. Chế độ Structured JSON Output (#134).
         if structured_json_output {
-            return parse_structured_json(raw_response, &unwrapped);
+            return parse_structured_json(raw_response, &unwrapped, expected_schema, strict);
         }
 
         // 4. Tìm các khối `<webResponse>...</webResponse>` ở ngoài cùng (bỏ qua codeblock con & apply_patch).
@@ -1169,7 +1186,12 @@ fn has_collapsed_diff_newlines(line: &str) -> bool {
     false
 }
 
-fn parse_structured_json(raw_response: &str, unwrapped: &str) -> StrictWebResponseResult {
+fn parse_structured_json(
+    raw_response: &str,
+    unwrapped: &str,
+    expected_schema: Option<&Value>,
+    strict: bool,
+) -> StrictWebResponseResult {
     let mut candidate = unwrapped.trim().to_string();
     // Nếu còn bọc `<webResponse>...</webResponse>` thì bóc ra trước.
     if let Ok(envelopes) = extract_top_level_envelopes(&candidate) {
@@ -1189,16 +1211,114 @@ fn parse_structured_json(raw_response: &str, unwrapped: &str) -> StrictWebRespon
         .join("\n");
 
     match serde_json::from_str::<Value>(&cleaned) {
-        Ok(val) => StrictWebResponseResult::FinalAnswer {
-            content: serde_json::to_string(&val).unwrap_or(cleaned),
-            raw_response: raw_response.to_string(),
-            has_envelope: raw_response.contains(ROOT_OPEN),
-        },
+        Ok(val) => {
+            if let Some(schema) = expected_schema {
+                if let Err(reason) = validate_json_against_schema(&val, schema, strict, "$") {
+                    return protocol_error(
+                        raw_response,
+                        WebProtocolErrorCode::InvalidJsonSchemaOutput,
+                        format!("JSON chưa khớp schema: {reason}"),
+                    );
+                }
+            }
+            StrictWebResponseResult::FinalAnswer {
+                content: serde_json::to_string(&val).unwrap_or(cleaned),
+                raw_response: raw_response.to_string(),
+                has_envelope: raw_response.contains(ROOT_OPEN),
+            }
+        }
         Err(e) => protocol_error(
             raw_response,
             WebProtocolErrorCode::InvalidJsonSchemaOutput,
             format!("Output không phải JSON hợp lệ: {e}"),
         ),
+    }
+}
+
+/// Kiểm tra giá trị JSON so với JSON Schema cơ bản (type, enum, object required/properties/additionalProperties, array items).
+pub fn validate_json_against_schema(
+    value: &Value,
+    schema: &Value,
+    strict: bool,
+    path: &str,
+) -> Result<(), String> {
+    let Some(schema_obj) = schema.as_object() else {
+        return Ok(());
+    };
+
+    if let Some(enum_vals) = schema_obj.get("enum").and_then(Value::as_array) {
+        if !enum_vals.iter().any(|allowed| allowed == value) {
+            return Err(format!("{path} không thuộc tập enum cho phép"));
+        }
+    }
+
+    if let Some(type_val) = schema_obj.get("type") {
+        let matches = match type_val {
+            Value::String(t) => json_matches_type(value, t),
+            Value::Array(arr) => arr
+                .iter()
+                .filter_map(Value::as_str)
+                .any(|t| json_matches_type(value, t)),
+            _ => true,
+        };
+        if !matches {
+            return Err(format!("{path} sai kiểu dữ liệu (kỳ vọng {type_val})"));
+        }
+    }
+
+    if let Some(obj) = value.as_object() {
+        if let Some(required) = schema_obj.get("required").and_then(Value::as_array) {
+            for key_val in required {
+                if let Some(key) = key_val.as_str() {
+                    if !obj.contains_key(key) {
+                        return Err(format!("{path}.{key} bị thiếu (required)"));
+                    }
+                }
+            }
+        }
+        let props = schema_obj.get("properties").and_then(Value::as_object);
+        if let Some(props_map) = props {
+            for (k, v) in obj {
+                if let Some(prop_schema) = props_map.get(k) {
+                    validate_json_against_schema(v, prop_schema, strict, &format!("{path}.{k}"))?;
+                } else {
+                    let additional = schema_obj.get("additionalProperties");
+                    let reject_extra = match additional {
+                        Some(Value::Bool(false)) => true,
+                        Some(Value::Bool(true)) => false,
+                        Some(other) if other.is_object() => {
+                            validate_json_against_schema(v, other, strict, &format!("{path}.{k}"))?;
+                            false
+                        }
+                        _ => strict,
+                    };
+                    if reject_extra {
+                        return Err(format!("{path}.{k} là trường không được phép theo schema"));
+                    }
+                }
+            }
+        }
+    } else if let Some(arr) = value.as_array() {
+        if let Some(item_schema) = schema_obj.get("items") {
+            for (idx, item) in arr.iter().enumerate() {
+                validate_json_against_schema(item, item_schema, strict, &format!("{path}[{idx}]"))?;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn json_matches_type(value: &Value, expected: &str) -> bool {
+    match expected {
+        "object" => value.is_object(),
+        "array" => value.is_array(),
+        "string" => value.is_string(),
+        "boolean" => value.is_boolean(),
+        "null" => value.is_null(),
+        "integer" => value.as_i64().is_some() || value.as_u64().is_some(),
+        "number" => value.is_number(),
+        _ => true,
     }
 }
 
@@ -1237,5 +1357,73 @@ mod tests {
             }
             other => panic!("Kỳ vọng ToolCalls, nhận được: {other:?}"),
         }
+    }
+
+    #[test]
+    fn validates_structured_json_against_schema() {
+        let schema = serde_json::json!({
+            "type": "object",
+            "required": ["status", "count"],
+            "additionalProperties": false,
+            "properties": {
+                "status": { "type": "string", "enum": ["ok", "err"] },
+                "count": { "type": "integer" },
+                "tags": { "type": "array", "items": { "type": "string" } }
+            }
+        });
+
+        let ok = StrictResponseParser::parse_with_schema(
+            "```json\n{\"status\":\"ok\",\"count\":2,\"tags\":[\"a\"]}\n```",
+            CollaborationMode::Default,
+            true,
+            Some(&schema),
+            true,
+        );
+        assert!(matches!(ok, StrictWebResponseResult::FinalAnswer { .. }));
+
+        let missing_req = StrictResponseParser::parse_with_schema(
+            "```json\n{\"status\":\"ok\"}\n```",
+            CollaborationMode::Default,
+            true,
+            Some(&schema),
+            true,
+        );
+        assert!(matches!(
+            missing_req,
+            StrictWebResponseResult::ProtocolError {
+                code: WebProtocolErrorCode::InvalidJsonSchemaOutput,
+                ..
+            }
+        ));
+
+        let bad_enum = StrictResponseParser::parse_with_schema(
+            "```json\n{\"status\":\"pending\",\"count\":1}\n```",
+            CollaborationMode::Default,
+            true,
+            Some(&schema),
+            true,
+        );
+        assert!(matches!(
+            bad_enum,
+            StrictWebResponseResult::ProtocolError {
+                code: WebProtocolErrorCode::InvalidJsonSchemaOutput,
+                ..
+            }
+        ));
+
+        let extra_field = StrictResponseParser::parse_with_schema(
+            "```json\n{\"status\":\"ok\",\"count\":1,\"extra\":true}\n```",
+            CollaborationMode::Default,
+            true,
+            Some(&schema),
+            true,
+        );
+        assert!(matches!(
+            extra_field,
+            StrictWebResponseResult::ProtocolError {
+                code: WebProtocolErrorCode::InvalidJsonSchemaOutput,
+                ..
+            }
+        ));
     }
 }

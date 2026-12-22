@@ -4,7 +4,10 @@
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine;
 use hub_core::{NormalizedDocumentAttachment, NormalizedImageAttachment, DEFAULT_MAX_INPUT_IMAGES};
-use hub_protocol::{extract_explicit_skill_mentions, summarize_skill_body, SkillCatalogEntry};
+use hub_protocol::{
+    extract_explicit_skill_mentions, extract_explicit_skill_mentions_assistant,
+    summarize_skill_body, AssistantSkillEntry, SkillCatalogEntry,
+};
 use serde::Deserialize;
 use std::collections::BTreeSet;
 use std::fs;
@@ -279,4 +282,222 @@ pub fn decode_input_images_to_documents(
         });
     }
     docs
+}
+
+/// Quét chỉ các skill của Assistant (`<hub_home>/skills/`), KHÔNG quét `~/.codex/skills` hay `extra_dirs`.
+fn scan_assistant_skills_only(hub_home: &Path) -> Vec<ScannedSkill> {
+    let cfg: SkillsConfigRaw = fs::read_to_string(hub_home.join(SKILLS_CONFIG_FILE))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    let disabled: BTreeSet<String> = cfg.disabled_skills.into_iter().collect();
+
+    let root = hub_home.join("skills");
+    let Ok(entries) = fs::read_dir(&root) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut seen_ids = BTreeSet::new();
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        if !dir.is_dir() {
+            continue;
+        }
+        let skill_md = dir.join("SKILL.md");
+        if !skill_md.is_file() {
+            continue;
+        }
+        let slug = entry.file_name().to_string_lossy().to_string();
+        let id = format!("hub:{slug}");
+        if !seen_ids.insert(id.clone()) {
+            continue;
+        }
+        let content = fs::read_to_string(&skill_md).unwrap_or_default();
+        let (name, description) = parse_skill_frontmatter(&content, &slug);
+        let enabled = !disabled.contains(&id) && !disabled.contains(&name);
+        out.push(ScannedSkill {
+            name,
+            description,
+            path: skill_md,
+            enabled,
+        });
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out
+}
+
+/// Nạp danh mục skills, selected skills (`$skill` / `/skill`) và 2 digest SHA-256 (16 hex)
+/// dành riêng cho luồng Assistant (cách ly khỏi `~/.codex/skills` và `system` skills).
+pub fn load_assistant_skills_context(
+    hub_home: &Path,
+    latest_user_instruction: Option<&str>,
+    max_prompt_chars: usize,
+) -> (Vec<AssistantSkillEntry>, Option<String>, String, String) {
+    let scanned = scan_assistant_skills_only(hub_home);
+    if scanned.is_empty() {
+        return (Vec::new(), None, String::new(), String::new());
+    }
+
+    let available: Vec<AssistantSkillEntry> = scanned
+        .iter()
+        .filter(|s| s.enabled)
+        .map(|s| AssistantSkillEntry {
+            name: s.name.clone(),
+            description: s.description.clone(),
+            source: "hub".to_string(),
+        })
+        .collect();
+
+    let avail_digest = if available.is_empty() {
+        String::new()
+    } else {
+        let sig = available
+            .iter()
+            .map(|s| format!("{}:{}", s.name, s.description))
+            .collect::<Vec<_>>()
+            .join("\n");
+        crate::assistant_session::sha256_hex_16(&sig)
+    };
+
+    let mentions = latest_user_instruction
+        .map(extract_explicit_skill_mentions_assistant)
+        .unwrap_or_default();
+    let total_budget = 2_000usize.max(((max_prompt_chars as f64) * 0.35).floor() as usize);
+    let per_skill_budget = if mentions.is_empty() {
+        total_budget
+    } else {
+        (total_budget / mentions.len()).max(800)
+    };
+
+    let mut selected_blocks = Vec::new();
+    let mut selected_names = Vec::new();
+    let mut seen_paths = BTreeSet::new();
+    for mention in mentions {
+        let lower = mention.to_ascii_lowercase();
+        let Some(hit) = scanned
+            .iter()
+            .find(|s| s.enabled && (s.name == mention || s.name.to_ascii_lowercase() == lower))
+        else {
+            continue;
+        };
+        if !seen_paths.insert(hit.path.clone()) {
+            continue;
+        }
+        let Ok(raw_body) = fs::read_to_string(&hit.path) else {
+            continue;
+        };
+        let trimmed = raw_body.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let path_str = hit.path.display().to_string();
+        let skill_dir = hit
+            .path
+            .parent()
+            .map(|p| p.display().to_string())
+            .filter(|s| !s.is_empty() && s != ".");
+        let mut meta = vec![
+            format!("- Tên skill: {}", hit.name),
+            format!("- Đường dẫn SKILL.md: {path_str}"),
+        ];
+        if let Some(dir) = skill_dir.as_deref() {
+            meta.push(format!(
+                "- Thư mục gốc skill (cho scripts/ hoặc references/ tương đối): {dir}"
+            ));
+        }
+        let effective =
+            summarize_skill_body(trimmed, per_skill_budget, &path_str, skill_dir.as_deref());
+        selected_names.push(hit.name.clone());
+        selected_blocks.push(format!("{}\n\n{effective}", meta.join("\n")));
+    }
+
+    let selected_text = (!selected_blocks.is_empty()).then(|| {
+        format!(
+            "[Skill được người dùng kích hoạt trực tiếp cho lượt này]:\n\n{}",
+            selected_blocks.join("\n\n---\n\n")
+        )
+    });
+    let sel_digest = if selected_names.is_empty() {
+        String::new()
+    } else {
+        crate::assistant_session::sha256_hex_16(&selected_names.join("\n"))
+    };
+
+    (available, selected_text, avail_digest, sel_digest)
+}
+
+/// Thực thi nội bộ `skills.describe` cho luồng Assistant (hỗ trợ `list`, `query`, `names`).
+pub fn describe_assistant_skills_payload(
+    hub_home: &Path,
+    args: &serde_json::Value,
+) -> serde_json::Value {
+    let scanned = scan_assistant_skills_only(hub_home);
+    let enabled: Vec<&ScannedSkill> = scanned.iter().filter(|s| s.enabled).collect();
+
+    let names: Vec<String> = args
+        .get("names")
+        .and_then(serde_json::Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let query = args
+        .get("query")
+        .and_then(serde_json::Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    let list_all = args
+        .get("list")
+        .map(|v| {
+            v.as_bool().unwrap_or(false)
+                || v.as_i64().is_some_and(|n| n != 0)
+                || v.as_str()
+                    .is_some_and(|s| s == "1" || s.eq_ignore_ascii_case("true"))
+        })
+        .unwrap_or(false);
+
+    if !names.is_empty() {
+        let items: Vec<serde_json::Value> = enabled
+            .into_iter()
+            .filter(|s| names.iter().any(|w| w == &s.name.to_ascii_lowercase()))
+            .map(|s| {
+                let body = fs::read_to_string(&s.path).unwrap_or_default();
+                let path_str = s.path.display().to_string();
+                let dir = s.path.parent().map(|p| p.display().to_string());
+                let summarized =
+                    summarize_skill_body(body.trim(), 4_000, &path_str, dir.as_deref());
+                serde_json::json!({
+                    "name": s.name,
+                    "description": s.description,
+                    "path": path_str,
+                    "body": summarized,
+                })
+            })
+            .collect();
+        return serde_json::json!({ "count": items.len(), "skills": items });
+    }
+
+    let filtered: Vec<serde_json::Value> = enabled
+        .into_iter()
+        .filter(|s| {
+            if let Some(ref q) = query {
+                s.name.to_ascii_lowercase().contains(q)
+                    || s.description.to_ascii_lowercase().contains(q)
+            } else {
+                list_all || true
+            }
+        })
+        .map(|s| {
+            serde_json::json!({
+                "name": s.name,
+                "description": s.description,
+                "path": s.path.display().to_string(),
+            })
+        })
+        .collect();
+    serde_json::json!({ "count": filtered.len(), "skills": filtered })
 }

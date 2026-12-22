@@ -102,8 +102,12 @@ impl CodexPayloadNormalizer {
             .and_then(|f| f.get("name"))
             .and_then(Value::as_str)
             .map(ToOwned::to_owned);
-        let structured_json_schema_properties = text_format
-            .and_then(|f| f.get("schema"))
+        let structured_json_schema = text_format.and_then(|f| f.get("schema")).cloned();
+        let structured_json_strict = text_format
+            .and_then(|f| f.get("strict"))
+            .and_then(Value::as_bool);
+        let structured_json_schema_properties = structured_json_schema
+            .as_ref()
             .and_then(|s| s.get("properties"))
             .and_then(Value::as_object)
             .map(|m| m.keys().cloned().collect::<Vec<_>>())
@@ -345,6 +349,8 @@ impl CodexPayloadNormalizer {
             structured_json_output,
             structured_json_schema_name,
             structured_json_schema_properties,
+            structured_json_schema,
+            structured_json_strict,
         })
     }
 }

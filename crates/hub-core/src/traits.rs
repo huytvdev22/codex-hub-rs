@@ -52,6 +52,10 @@ pub struct WebTextTurnInput {
     pub existing_conversation_id: Option<String>,
     pub documents: Vec<NormalizedDocumentAttachment>,
     pub fallback_prompt_without_documents: Option<String>,
+    #[serde(default)]
+    pub force_reload_conversation: bool,
+    #[serde(default)]
+    pub assistant_mode: bool,
 }
 
 /// Phân rã thời gian đo thật bên trong từng adapter khi thực thi một turn.

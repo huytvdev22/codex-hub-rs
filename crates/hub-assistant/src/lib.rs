@@ -431,15 +431,13 @@ impl AssistantService {
                 instruction_parts.push(persona.trim().to_string());
             }
             if cfg.memory_enabled {
-                if let Some(prefix) = self.personalization().build_prompt_prefix() {
-                    instruction_parts.push(prefix);
-                }
+                // Luồng Assistant cách ly khỏi Global Personalization của Codex IDE; chỉ nạp memory riêng.
                 if let Some(mem_section) = self.memory().build_memory_section() {
                     instruction_parts.push(mem_section);
                 }
             }
             if cfg.skills_enabled {
-                let skill_entries = self.skills().enabled_catalog_entries();
+                let skill_entries = self.skills().enabled_assistant_catalog_entries();
                 if !skill_entries.is_empty() {
                     let mut lines = vec![
                         "[KỸ NĂNG KHẢ DỤNG — người dùng có thể gắn qua /skills hoặc gõ $tên-skill]"
@@ -979,9 +977,9 @@ mod tests {
         ));
         let svc = AssistantService::new(&tmp, engine);
 
-        let extra_skills = tmp.join("extra-skills");
+        let hub_skills = tmp.join("skills");
         for i in 0..30 {
-            let d = extra_skills.join(format!("skill-{i:02}"));
+            let d = hub_skills.join(format!("skill-{i:02}"));
             fs::create_dir_all(&d).expect("mkdir");
             fs::write(
                 d.join("SKILL.md"),
@@ -989,6 +987,14 @@ mod tests {
             )
             .expect("write skill");
         }
+        let extra_skills = tmp.join("extra-skills");
+        let ext_d = extra_skills.join("codex-only-skill");
+        fs::create_dir_all(&ext_d).expect("mkdir ext");
+        fs::write(
+            ext_d.join("SKILL.md"),
+            "---\nname: codex-only-skill\ndescription: Skill riêng Codex\n---\nBody",
+        )
+        .expect("write ext skill");
         svc.skills()
             .add_dir(&extra_skills.display().to_string())
             .expect("add extra dir");
@@ -997,6 +1003,7 @@ mod tests {
         let no_tools_instr = no_tools["instructions"].as_str().expect("instr");
         assert!(no_tools_instr.contains("chỉ trả lời văn bản trực tiếp"));
         assert!(no_tools_instr.contains("kỹ năng khác"));
+        assert!(!no_tools_instr.contains("codex-only-skill"));
 
         let with_tools = svc.prepare_payload(json!({
             "input": "hi",
@@ -1208,7 +1215,7 @@ mod tests {
             .find("Hướng dẫn skill demo")
             .expect("skill block");
         assert!(pos_q < pos_sk);
-        assert!(captured[0].contains("[NGỮ CẢNH TRỢ LÝ]"));
+        assert!(captured[0].contains("Hướng dẫn & Ghi nhớ Trợ lý:"));
         assert!(captured[0].contains("Bạn là trợ lý test."));
         assert!(captured[0].contains("mcp__demo__echo"));
         assert!(!captured[0].contains("apply_patch"));
@@ -1323,7 +1330,7 @@ mod tests {
         let captured = inputs.lock().unwrap().clone();
         assert_eq!(captured.len(), 1);
         assert!(captured[0].prompt.contains("chat_id: 123456"));
-        assert!(captured[0].prompt.contains("[HÌNH ẢNH ĐÍNH KÈM]"));
+        assert!(captured[0].prompt.contains("Ảnh đính kèm:"));
         assert_eq!(captured[0].documents.len(), 1);
         assert_eq!(captured[0].documents[0].name, "err.png");
 

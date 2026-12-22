@@ -1,0 +1,193 @@
+//! Kho mẫu prompt & header riêng cho luồng Assistant (đồng bộ `codex-chatgpt-web`,
+//! giữ cách ly khỏi `WebPromptCompiler` của Codex IDE).
+
+use crate::templates::build_text_only_chat_protocol;
+use hub_core::WebProtocolErrorCode;
+use serde_json::Value;
+
+/// Gợi ý định dạng nhẹ cho Turn 2+ hội thoại bình thường (có tool executor).
+pub const ASSISTANT_CONVERSATION_HINT: &str = "(Nhắc nhẹ: bọc toàn bộ phản hồi trong 1 codeblock ````markdown chứa đúng 1 cặp `<webResponse>...</webResponse>` trên dòng riêng; cần chạy lệnh/lấy URL/sửa file/gọi MCP thì đừng bảo tự chạy tay hay từ chối — xuất thẳng `<tool_call>` hoặc `apply_patch` để app mình chạy hộ, xong hết thì viết Markdown trong `<webResponse>`.)";
+
+/// Gợi ý định dạng nhẹ cho Turn 2+ hội thoại văn bản thuần (không có tool executor).
+pub const ASSISTANT_CONVERSATION_TEXT_ONLY_HINT: &str = "(Nhắc nhẹ: bọc toàn bộ phản hồi trong 1 codeblock ````markdown chứa đúng 1 cặp `<webResponse>...</webResponse>` trên dòng riêng; phiên này chỉ trò chuyện văn bản trực tiếp nên không xuất thẻ lệnh.)";
+
+/// Chốt cuối cho các turn `USER_INPUT_ANSWER`, `TOOL_ERROR_FEEDBACK`, `TOOL_RESULT_CONTINUATION` và internal bridge follow-up.
+pub const ASSISTANT_TOOL_TURN_ANCHOR: &str = "(Nhắc định dạng: BẮT BUỘC bọc toàn bộ trong 1 codeblock ````markdown chứa đúng 1 cặp `<webResponse>...</webResponse>` — gọi lệnh tiếp thì đặt `<tool_call>` / `apply_patch`, xong hết thì viết Markdown trong `<webResponse>`.)";
+
+/// Chốt cuối cho các turn `TOOL_RESULT_CONTINUATION` ở chế độ MCP-only (không có shell/apply_patch).
+pub const ASSISTANT_MCP_TOOL_TURN_ANCHOR: &str = "(Nhắc định dạng: BẮT BUỘC bọc toàn bộ trong 1 codeblock ````markdown chứa đúng 1 cặp `<webResponse>...</webResponse>` — gọi tiếp công cụ MCP trong danh sách thì đặt `<tool_call>`, xong hết thì viết Markdown trong `<webResponse>`.)";
+
+/// Mở đầu cho `TOOL_RESULT_CONTINUATION`.
+pub const ASSISTANT_TOOL_RESULT_HEADER: &str = "Mình gửi lại kết quả ứng dụng trên máy vừa chạy ở `<tool_result>` bên dưới (exit code `0` hoặc trống = xong). Nếu vẫn còn bước tiếp theo (ví dụ đã chụp/tạo xong thì gọi tiếp `telegram_send_photo` để gửi cho mình luôn nhé — app không giới hạn số bước đâu), bạn gửi tiếp `<tool_call>` / `<custom_tool_call name=\"apply_patch\">` bọc trong 1 codeblock ````markdown chứa `<webResponse>...</webResponse>`; còn xong hết rồi thì viết câu trả lời Markdown gọn trong `<webResponse>...</webResponse>` cho mình.";
+
+/// Mở đầu cho `TOOL_RESULT_CONTINUATION` ở chế độ MCP-only (không nhắc `apply_patch`).
+pub const ASSISTANT_MCP_TOOL_RESULT_HEADER: &str = "Mình gửi lại kết quả công cụ MCP vừa chạy ở `<tool_result>` bên dưới. Nếu vẫn còn bước tiếp theo (ví dụ đã chụp/tạo xong thì gọi tiếp `telegram_send_photo` để gửi cho mình luôn nhé — app không giới hạn số bước đâu), bạn gửi tiếp `<tool_call>` (chỉ dùng tên công cụ trong danh sách) bọc trong 1 codeblock ````markdown chứa `<webResponse>...</webResponse>`; còn xong hết rồi thì viết câu trả lời Markdown gọn trong `<webResponse>...</webResponse>` cho mình.";
+
+/// Mở đầu cho `TOOL_ERROR_FEEDBACK`.
+pub const ASSISTANT_TOOL_ERROR_HEADER: &str = "Ứng dụng trên máy mình vừa chạy công cụ nhưng báo lỗi ở `<tool_result>` bên dưới. Bạn xem lỗi rồi gửi giúp mình một lệnh/tham số khác bọc trong 1 code block chứa `<webResponse>...</webResponse>` (đừng lặp lại y hệt lệnh vừa lỗi), hoặc giải thích ngắn gọn trong `<webResponse>...</webResponse>` cho mình biết nhé.";
+
+/// Mở đầu cho `USER_INPUT_ANSWER`.
+pub const ASSISTANT_USER_INPUT_HEADER: &str = "Phản hồi mình vừa chọn/nhập qua Telegram:";
+
+/// Chốt cuối cùng khi `normalized.images` không rỗng.
+pub const ASSISTANT_IMAGE_ATTACHMENT_HINT: &str =
+    "Ảnh đính kèm: bạn quan sát trực tiếp hình ảnh đính kèm để trả lời nhé.";
+
+/// Bootstrap giao thức `FIRST_HANDSHAKE` cho luồng Assistant.
+/// - `has_coding_tools = true`: đầy đủ `exec_command` / `apply_patch` / `tool_search` / MCP.
+/// - `has_coding_tools = false, has_any_tools = true`: biến thể MCP-only gọn cho điện thoại (tránh bịa shell).
+/// - `has_any_tools = false`: trò chuyện văn bản thuần.
+pub fn build_assistant_protocol(has_coding_tools: bool, has_any_tools: bool) -> String {
+    if !has_any_tools {
+        return build_text_only_chat_protocol();
+    }
+    if !has_coding_tools {
+        return "Lưu ý:\n\
+Mình dùng ứng dụng Trợ lý cục bộ (Telegram) làm cầu nối gọi các công cụ MCP đã liệt kê bên dưới:\n\
+1. **Mọi câu trả lời** (cả lúc gọi công cụ lẫn lúc trả lời cuối) BẮT BUỘC đặt trong đúng 1 codeblock ````markdown chứa đúng 1 cặp `<webResponse>...</webResponse>` với thẻ mở/đóng trên dòng riêng.\n\
+2. Khi cần gọi công cụ MCP có trong danh sách: **đừng bảo mình tự chạy tay hay từ chối**, và **ĐỪNG dùng MCP/Connectors của web** (`Automations`, `Plugin_Management`). Gửi ngay `<tool_call>{\"name\":\"<TÊN_TOOL>\",\"arguments\":{\"<THAM_SỐ>\":\"<GIÁ_TRỊ>\"}}</tool_call>` bên trong `<webResponse>...</webResponse>` (chỉ dùng đúng tên công cụ đã liệt kê; phiên này không hỗ trợ chạy shell hay sửa file cục bộ). Ứng dụng trên máy mình sẽ chạy hộ và trả `<tool_result>`.\n\
+3. Khi đã đủ thông tin hoặc trả lời hỏi đáp thường: viết câu trả lời Markdown gọn cho màn hình điện thoại ngay bên trong `<webResponse>...</webResponse>`."
+            .to_string();
+    }
+    "Lưu ý:\n\
+Mình dùng ứng dụng Trợ lý cục bộ (Telegram) làm cầu nối thực thi lệnh trên máy của mình:\n\
+1. **Mọi câu trả lời** (cả lúc gọi công cụ lẫn lúc trả lời cuối) BẮT BUỘC đặt trong đúng 1 codeblock Markdown chứa đúng 1 cặp `<webResponse>...</webResponse>` với thẻ mở/đóng trên dòng riêng.\n\
+2. Khi cần thao tác máy, đọc/sửa file, truy cập URL/web bị hạn chế, hoặc gọi MCP cục bộ (kể cả `Deferred`): **đừng bảo mình tự chạy tay hay từ chối**, và **ĐỪNG dùng MCP/Connectors của web** (`Automations`, `Plugin_Management`). Gửi ngay lệnh trong `<webResponse>...</webResponse>` (chỉ kèm `<step_note>` ngắn khi chạy nhiều bước, không viết lời dẫn ngoài lề); ứng dụng trên máy mình sẽ chạy hộ và trả `<tool_result>` (không giới hạn lượt):\n\
+   - Gọi tool (nên đặt nhiều `<tool_call>` song song khi chỉ đọc):\n\
+     ````markdown\n\
+     <webResponse>\n\
+     <tool_call>{\"name\":\"<TÊN_TOOL>\",\"arguments\":{\"<THAM_SỐ>\":\"<GIÁ_TRỊ>\"}}</tool_call>\n\
+     </webResponse>\n\
+     ````\n\
+     (Mở khóa `Deferred`: `<tool_call>{\"name\":\"tool_search\",\"arguments\":{\"query\":\"assistant_telegram\"}}</tool_call>`, mỗi lần 1 server.)\n\
+   - Tạo/sửa file (mỗi lượt 1 file, giữ đúng 100% thụt lề, file mới dùng `*** Add File:` kèm `+` mỗi dòng):\n\
+     ````markdown\n\
+     <webResponse>\n\
+     <custom_tool_call name=\"apply_patch\">\n\
+     *** Begin Patch\n\
+     *** Update File: path/to/file.ext\n\
+     @@ context @@\n\
+      giữ nguyên\n\
+     -xóa\n\
+     +thêm\n\
+     *** End Patch\n\
+     </custom_tool_call>\n\
+     </webResponse>\n\
+     ````\n\
+3. Khi đã đủ thông tin hoặc trả lời hỏi đáp thường: viết câu trả lời Markdown gọn cho màn hình điện thoại ngay bên trong `<webResponse>...</webResponse>`."
+        .to_string()
+}
+
+/// Giao thức Structured JSON Output cho luồng Assistant (nhúng nguyên JSON Schema).
+pub fn build_assistant_structured_json_protocol(
+    schema_name: &str,
+    strict: bool,
+    schema: &Value,
+) -> String {
+    let schema_json = serde_json::to_string(schema).unwrap_or_else(|_| "{}".to_string());
+    format!(
+        "Xuất DUY NHẤT 1 đối tượng JSON hợp lệ khớp JSON Schema \"{schema_name}\" (strict={strict}), BẮT BUỘC đặt bên trong DUY NHẤT 1 code block ```json ... ``` (KHÔNG xuất JSON trần bên ngoài code block, không kèm lời giải thích hay thẻ XML):\n```json\n{schema_json}\n```"
+    )
+}
+
+/// Tạo prompt retry định dạng / từ chối mẫu / JSON schema cho luồng Assistant.
+pub fn build_assistant_format_retry_prompt(
+    code: WebProtocolErrorCode,
+    message: &str,
+    attempt: u8,
+    schema_hint: Option<&str>,
+    structured_format: Option<(&str, &Value)>,
+    has_tool_executor: bool,
+) -> String {
+    if code == WebProtocolErrorCode::CannedRefusal {
+        if let Some((name, schema)) = structured_format {
+            let schema_json = serde_json::to_string(schema).unwrap_or_else(|_| "{}".to_string());
+            return format!(
+                "Dựa trên dữ liệu mình vừa gửi ở lượt trước, bạn giúp mình xuất đúng 1 đối tượng JSON hợp lệ trong khối ```json ... ``` theo schema \"{name}\" nhé:\n```json\n{schema_json}\n```"
+            );
+        }
+        if !has_tool_executor {
+            return if attempt >= 1 {
+                "Mình chỉ cần bạn phân tích phần nội dung và thông tin mình vừa gửi ở trên rồi gửi câu trả lời Markdown tự nhiên trong 1 codeblock ````markdown chứa cặp thẻ `<webResponse>...</webResponse>` giúp mình nhé (phiên này chỉ trò chuyện văn bản, không dùng thẻ lệnh).".to_string()
+            } else {
+                "Bạn tiếp tục xem yêu cầu và dữ liệu mình vừa gửi ở trên rồi gửi câu trả lời Markdown trực tiếp trong 1 codeblock ````markdown chứa cặp thẻ `<webResponse>...</webResponse>` giúp mình nhé (phiên này chỉ trò chuyện văn bản, không dùng thẻ lệnh).".to_string()
+            };
+        }
+        return if attempt >= 1 {
+            "Mình chỉ cần bạn phân tích phần nội dung và thông tin mình vừa gửi ở trên rồi gửi bước tiếp theo (hoặc câu trả lời Markdown) trong 1 codeblock ````markdown chứa cặp thẻ `<webResponse>...</webResponse>` giúp mình nhé.".to_string()
+        } else {
+            "Bạn tiếp tục xem yêu cầu và dữ liệu mình vừa gửi ở trên rồi gửi bước tiếp theo trong 1 codeblock ````markdown chứa cặp thẻ `<webResponse>...</webResponse>` (gọi `<tool_call>` qua cầu nối hoặc trả lời Markdown trực tiếp bên trong) giúp mình nhé.".to_string()
+        };
+    }
+
+    if code == WebProtocolErrorCode::InvalidJsonSchemaOutput {
+        if let Some((name, schema)) = structured_format {
+            let schema_json = serde_json::to_string(schema).unwrap_or_else(|_| "{}".to_string());
+            return format!(
+                "JSON vừa rồi chưa khớp schema \"{name}\" ({message}). Hãy gửi lại DUY NHẤT 1 code block ```json ... ``` chứa đối tượng JSON hợp lệ theo schema (KHÔNG xuất JSON trần bên ngoài code block, không kèm giải thích hay thẻ XML):\n```json\n{schema_json}\n```"
+            );
+        }
+    }
+
+    if !has_tool_executor {
+        return format!(
+            "Phản hồi vừa rồi chưa đọc được do lỗi định dạng [{code:?}]: {message}\n\nHãy bọc toàn bộ câu trả lời văn bản trong 1 codeblock ````markdown chứa đúng 1 cặp `<webResponse>...</webResponse>` (không dùng thẻ lệnh):\n````markdown\n<webResponse>\n... câu trả lời Markdown ...\n</webResponse>\n````"
+        );
+    }
+
+    let hint_part = schema_hint
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|h| format!("\n\n{h}"))
+        .unwrap_or_default();
+    format!(
+        "Phản hồi vừa rồi chưa đọc được do lỗi định dạng [{code:?}]: {message}{hint_part}\n\nHãy bọc toàn bộ phản hồi trong 1 codeblock ````markdown chứa đúng 1 cặp `<webResponse>...</webResponse>`:\n````markdown\n<webResponse>\n... gọi <tool_call> / <custom_tool_call name=\"apply_patch\">, HOẶC câu trả lời Markdown ...\n</webResponse>\n````"
+    )
+}
+
+/// Prompt nhắc model khi lặp lại y hệt công cụ + tham số vừa thất bại.
+pub fn build_assistant_repeated_failed_tool_prompt(
+    tool_name: &str,
+    error_snippet: Option<&str>,
+) -> String {
+    let err_line = error_snippet
+        .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            let clipped: String = s.chars().take(260).collect();
+            format!("\nLỗi trước: `{clipped}`")
+        })
+        .unwrap_or_default();
+    format!(
+        "Bạn vừa lặp lại công cụ `{tool_name}` với đúng tham số vừa thất bại.{err_line}\nHãy đổi cách kiểm tra/tham số khác (nếu là `apply_patch` hãy đọc lại file trước) hoặc báo ngắn gọn nguyên nhân bằng Markdown — và nhớ bọc trong 1 codeblock ````markdown chứa `<webResponse>...</webResponse>`."
+    )
+}
+
+/// Định dạng prompt follow-up sau khi thực thi internal bridge (`tools.describe` / `skills.describe`).
+pub fn format_internal_bridge_followup_prompt(
+    entries: &[(String, Value)],
+    pending_external_calls_count: usize,
+    anchor: &str,
+) -> String {
+    let multi = entries.len() > 1;
+    let mut blocks = Vec::with_capacity(entries.len() + 2);
+    for (idx, (tool_name, payload)) in entries.iter().enumerate() {
+        let json_str = serde_json::to_string(payload).unwrap_or_else(|_| "{}".to_string());
+        let heading = if multi {
+            format!("Kết quả tra cứu #{} ({tool_name}):", idx + 1)
+        } else {
+            format!("Kết quả tra cứu ({tool_name}):")
+        };
+        blocks.push(format!("{heading}\n```json\n{json_str}\n```"));
+    }
+    if pending_external_calls_count > 0 {
+        blocks.push(
+            "[Các `<tool_call>` thực thi khác trong cùng tin nhắn vừa rồi chưa chạy — hãy gọi lại chúng sau khi xem thông tin dưới đây.]"
+                .to_string(),
+        );
+    }
+    if !anchor.trim().is_empty() {
+        blocks.push(anchor.trim().to_string());
+    }
+    blocks.join("\n\n")
+}
