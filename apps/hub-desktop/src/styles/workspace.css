@@ -278,8 +278,8 @@
 }
 
 .chat-project-row:hover .chat-project-actions,
-.chat-project-row.active .chat-project-actions,
-.chat-project-row.has-active-child .chat-project-actions {
+.chat-project-row:focus-within .chat-project-actions,
+.chat-project-row.is-confirming .chat-project-actions {
   opacity: 1;
 }
 
@@ -1849,4 +1849,12 @@
 
 .chat-assistant-body .chat-view-changes-bar {
   margin-top: 6px;
+}
+
+.chat-live-progress-wrap {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
 }

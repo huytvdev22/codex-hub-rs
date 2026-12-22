@@ -211,7 +211,8 @@
 }
 
 .chat-thread-item:hover .chat-thread-actions,
-.chat-thread-item.active .chat-thread-actions {
+.chat-thread-item:focus-within .chat-thread-actions,
+.chat-thread-item.is-confirming .chat-thread-actions {
   display: flex;
 }
 

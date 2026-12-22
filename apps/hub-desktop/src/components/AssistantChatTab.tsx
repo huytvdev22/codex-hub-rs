@@ -1741,7 +1741,9 @@ export function AssistantChatTab({
     return (
       <div
         key={th.threadId}
-        className={`chat-thread-item ${isSelected ? "active" : ""}`}
+        className={`chat-thread-item ${isSelected ? "active" : ""} ${
+          confirmDeleteId === th.threadId ? "is-confirming" : ""
+        }`}
         onClick={() => {
           if (!isEditing) {
             setActiveThreadId(th.threadId);
@@ -1983,7 +1985,7 @@ export function AssistantChatTab({
                           : hasActiveChildThread && isExpanded
                             ? "has-active-child"
                             : ""
-                      }`}
+                      } ${confirmRemoveProjectId === p.id ? "is-confirming" : ""}`}
                       onClick={() => {
                         setSelectedProjectId(p.id);
                         setExpandedProjects((prev) => ({ ...prev, [p.id]: !isExpanded }));
@@ -2279,7 +2281,7 @@ export function AssistantChatTab({
             {/* Khối tiến độ live (dòng Focus khi khảo sát -> Card Checklist khi AI chốt plan) */}
             {sending && (!sendingThreadId || sendingThreadId === activeThreadId) && (
               <div className="chat-msg-row assistant">
-                <div className="chat-assistant-body" style={{ width: "100%", maxWidth: "min(620px, 100%)" }}>
+                <div className="chat-live-progress-wrap">
                   <LiveStepsCard
                     live
                     steps={liveSteps}
