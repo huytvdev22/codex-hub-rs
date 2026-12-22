@@ -192,6 +192,10 @@ fn set_private_file_perm(path: &Path) {
             let _ = fs::set_permissions(path, perm);
         }
     }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
 }
 
 fn extract_tag_from_line(line: &str) -> String {

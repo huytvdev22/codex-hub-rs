@@ -1002,6 +1002,21 @@ pub async fn admin_project_file_raw(
         .into_response()
 }
 
+fn open_macos_app(app_name: &str, target: &str) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        StdCommand::new("open")
+            .args(["-a", app_name, target])
+            .spawn()
+            .is_ok()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (app_name, target);
+        false
+    }
+}
+
 #[utoipa::path(
     post,
     path = "/admin/projects/{id}/open-ide",
@@ -1038,21 +1053,7 @@ pub async fn admin_project_open_ide(
             } else {
                 cmd.arg(&target_str);
             }
-            if cmd.spawn().is_ok() {
-                true
-            } else {
-                #[cfg(target_os = "macos")]
-                {
-                    StdCommand::new("open")
-                        .args(["-a", "Visual Studio Code", &target_str])
-                        .spawn()
-                        .is_ok()
-                }
-                #[cfg(not(target_os = "macos"))]
-                {
-                    false
-                }
-            }
+            cmd.spawn().is_ok() || open_macos_app("Visual Studio Code", &target_str)
         }
         "cursor" => {
             let mut cmd = StdCommand::new("cursor");
@@ -1061,21 +1062,7 @@ pub async fn admin_project_open_ide(
             } else {
                 cmd.arg(&target_str);
             }
-            if cmd.spawn().is_ok() {
-                true
-            } else {
-                #[cfg(target_os = "macos")]
-                {
-                    StdCommand::new("open")
-                        .args(["-a", "Cursor", &target_str])
-                        .spawn()
-                        .is_ok()
-                }
-                #[cfg(not(target_os = "macos"))]
-                {
-                    false
-                }
-            }
+            cmd.spawn().is_ok() || open_macos_app("Cursor", &target_str)
         }
         "finder" => {
             #[cfg(target_os = "macos")]
