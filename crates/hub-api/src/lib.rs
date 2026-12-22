@@ -12,6 +12,7 @@ pub mod polish_routes;
 pub mod routes;
 pub mod schema;
 pub mod sse;
+pub mod workspace_routes;
 
 pub use assistant_chat_routes::{
     ROUTE_ADMIN_ASST_CHAT_SEND, ROUTE_ADMIN_ASST_CHAT_STOP, ROUTE_ADMIN_ASST_MEDIA,
@@ -91,6 +92,12 @@ pub use routes::{
 pub use schema::{
     hub_error_to_http, AdminActionResponse, CancelTurnRequest, HealthzResponse, LimitsListResponse,
     ModelObject, ModelsListResponse, OpenAiErrorBody, OpenAiErrorEnvelope, ResponseObject,
+};
+pub use workspace_routes::{
+    ROUTE_ADMIN_PROJECTS, ROUTE_ADMIN_PROJECT_FILE, ROUTE_ADMIN_PROJECT_GIT_COMMIT,
+    ROUTE_ADMIN_PROJECT_GIT_DIFF, ROUTE_ADMIN_PROJECT_GIT_DISCARD, ROUTE_ADMIN_PROJECT_ITEM,
+    ROUTE_ADMIN_PROJECT_OPEN_IDE, ROUTE_ADMIN_PROJECT_TERMINAL_RUN,
+    ROUTE_ADMIN_PROJECT_TERMINAL_STOP, ROUTE_ADMIN_PROJECT_TREE,
 };
 
 /// Cấu hình bind cho HTTP Gateway.
@@ -579,6 +586,47 @@ pub fn build_router(state: ApiAppState) -> Router {
         .route(
             ROUTE_ADMIN_UPDATER_IGNORE,
             post(polish_routes::admin_ignore_update),
+        )
+        .route(
+            ROUTE_ADMIN_PROJECTS,
+            get(workspace_routes::admin_list_projects).post(workspace_routes::admin_create_project),
+        )
+        .route(
+            ROUTE_ADMIN_PROJECT_ITEM,
+            axum::routing::patch(workspace_routes::admin_update_project)
+                .delete(workspace_routes::admin_delete_project),
+        )
+        .route(
+            ROUTE_ADMIN_PROJECT_TREE,
+            get(workspace_routes::admin_project_tree),
+        )
+        .route(
+            ROUTE_ADMIN_PROJECT_FILE,
+            get(workspace_routes::admin_project_file),
+        )
+        .route(
+            ROUTE_ADMIN_PROJECT_OPEN_IDE,
+            post(workspace_routes::admin_project_open_ide),
+        )
+        .route(
+            ROUTE_ADMIN_PROJECT_GIT_DIFF,
+            get(workspace_routes::admin_project_git_diff),
+        )
+        .route(
+            ROUTE_ADMIN_PROJECT_GIT_COMMIT,
+            post(workspace_routes::admin_project_git_commit),
+        )
+        .route(
+            ROUTE_ADMIN_PROJECT_GIT_DISCARD,
+            post(workspace_routes::admin_project_git_discard),
+        )
+        .route(
+            ROUTE_ADMIN_PROJECT_TERMINAL_RUN,
+            post(workspace_routes::admin_project_terminal_run),
+        )
+        .route(
+            ROUTE_ADMIN_PROJECT_TERMINAL_STOP,
+            post(workspace_routes::admin_project_terminal_stop),
         )
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
@@ -2285,6 +2333,304 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r.status(), StatusCode::OK);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn workspace_projects_tree_file_git_and_terminal_sse_work() {
+        let tmp = std::env::temp_dir().join(format!("codex-hub-api-ws-{}", Uuid::new_v4()));
+        let repo = tmp.join("demo-repo");
+        fs::create_dir_all(repo.join("src")).unwrap();
+        fs::create_dir_all(repo.join(".ssh")).unwrap();
+        fs::write(repo.join(".ssh/id_rsa"), "fake-key").unwrap();
+        fs::write(
+            repo.join("src/main.rs"),
+            "fn main() {\n    println!(\"v1\");\n}\n",
+        )
+        .unwrap();
+
+        let git_ok = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["init", "-b", "main"])
+            .output()
+            .expect("git init")
+            .status
+            .success();
+        assert!(git_ok);
+        for args in [
+            vec!["config", "user.name", "QA Bot"],
+            vec!["config", "user.email", "qa@example.local"],
+            vec!["add", "src/main.rs"],
+            vec!["commit", "-m", "init"],
+        ] {
+            let st = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(&args)
+                .output()
+                .expect("git step")
+                .status;
+            assert!(st.success(), "git {:?} failed", args);
+        }
+
+        // Tạo thay đổi modified + untracked
+        fs::write(
+            repo.join("src/main.rs"),
+            "fn main() {\n    println!(\"v2\");\n    println!(\"extra\");\n}\n",
+        )
+        .unwrap();
+        fs::write(repo.join("NOTES.md"), "# Ghi chú QA\nDòng mới\n").unwrap();
+
+        let app = setup_router(&tmp.join("hub-home"));
+        let auth = "Bearer test-control-token-123456";
+
+        // 1. Tạo project
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/admin/projects")
+                    .header("authorization", auth)
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "name": "Demo QA",
+                            "rootPath": repo.to_string_lossy(),
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let proj: Value = serde_json::from_str(&read_body_string(r).await).unwrap();
+        let pid = proj["id"].as_str().unwrap().to_string();
+        assert_eq!(proj["gitBranch"], "main");
+        assert_eq!(proj["dirtyCount"], 2);
+
+        // 2. Tạo thread gắn project
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/admin/assistant/threads")
+                    .header("authorization", auth)
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({ "title": "Thread trong project", "projectId": pid }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let th: Value = serde_json::from_str(&read_body_string(r).await).unwrap();
+        let tid = th["threadId"].as_str().unwrap().to_string();
+        assert_eq!(th["projectId"], pid);
+
+        // 3. Tree bỏ qua .git / .ssh
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!("/admin/projects/{pid}/tree"))
+                    .header("authorization", auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let tree: Value = serde_json::from_str(&read_body_string(r).await).unwrap();
+        let paths: Vec<&str> = tree["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|e| e["path"].as_str())
+            .collect();
+        assert!(paths.contains(&"src/main.rs"));
+        assert!(!paths
+            .iter()
+            .any(|p| p.contains(".ssh") || p.contains(".git")));
+
+        // 4. Read file OK + chặn path traversal + chặn denylist
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!("/admin/projects/{pid}/file?path=src/main.rs"))
+                    .header("authorization", auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let file_json: Value = serde_json::from_str(&read_body_string(r).await).unwrap();
+        assert_eq!(file_json["language"], "rust");
+        assert!(file_json["content"].as_str().unwrap().contains("v2"));
+
+        let r_trav = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!("/admin/projects/{pid}/file?path=../../etc/passwd"))
+                    .header("authorization", auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(r_trav.status().is_client_error());
+
+        let r_deny = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!("/admin/projects/{pid}/file?path=.ssh/id_rsa"))
+                    .header("authorization", auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(r_deny.status().is_client_error());
+
+        // 5. Git diff thấy cả modified và untracked
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!("/admin/projects/{pid}/git-diff"))
+                    .header("authorization", auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let diff_json: Value = serde_json::from_str(&read_body_string(r).await).unwrap();
+        assert_eq!(diff_json["isGitRepo"], true);
+        assert_eq!(diff_json["files"].as_array().unwrap().len(), 2);
+        assert!(diff_json["totalAdded"].as_u64().unwrap() >= 3);
+        assert!(diff_json["totalDeleted"].as_u64().unwrap() >= 1);
+
+        // 6. Git discard xóa file untracked NOTES.md, rồi commit src/main.rs
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/admin/projects/{pid}/git-discard"))
+                    .header("authorization", auth)
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({ "path": "NOTES.md" }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        assert!(!repo.join("NOTES.md").exists());
+
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/admin/projects/{pid}/git-commit"))
+                    .header("authorization", auth)
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({ "message": "feat: cập nhật demo main.rs" }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+
+        // 7. Terminal SSE: chạy echo OK + chặn lệnh phá hoại rm -rf /
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/admin/projects/{pid}/terminal/run"))
+                    .header("authorization", auth)
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({ "command": "echo TERM_QA_OK" }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let sse_body = read_body_string(r).await;
+        assert!(sse_body.contains("TERM_QA_OK"), "SSE body: {sse_body}");
+        assert!(sse_body.contains("event: exit"), "SSE body: {sse_body}");
+
+        let r_bad = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/admin/projects/{pid}/terminal/run"))
+                    .header("authorization", auth)
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({ "command": "rm -rf /" }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let bad_sse = read_body_string(r_bad).await;
+        assert!(bad_sse.contains("event: error"), "bad SSE: {bad_sse}");
+
+        // 8. Xóa project không làm mất thread
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::DELETE)
+                    .uri(format!("/admin/projects/{pid}"))
+                    .header("authorization", auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/admin/assistant/threads")
+                    .header("authorization", auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let list_json: Value = serde_json::from_str(&read_body_string(r).await).unwrap();
+        let found = list_json["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["threadId"] == tid)
+            .expect("thread preserved");
+        assert!(found["projectId"].is_null());
 
         let _ = fs::remove_dir_all(&tmp);
     }

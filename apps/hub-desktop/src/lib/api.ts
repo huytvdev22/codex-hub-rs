@@ -486,6 +486,7 @@ export const hubApi = {
     title?: string;
     model?: string;
     reasoningEffort?: string | null;
+    projectId?: string | null;
   }) =>
     request<AssistantThread>("/admin/assistant/threads", {
       method: "POST",
@@ -498,12 +499,77 @@ export const hubApi = {
       model?: string;
       reasoningEffort?: string | null;
       pinned?: boolean;
+      projectId?: string | null;
     },
   ) =>
     request<AssistantThread>(`/admin/assistant/threads/${encodeURIComponent(threadId)}`, {
       method: "PATCH",
       body: JSON.stringify(payload),
     }),
+  listProjects: () => request<{ object: string; data: AssistantProjectItem[] }>("/admin/projects"),
+  createProject: (payload: { name?: string; rootPath: string; defaultModel?: string | null }) =>
+    request<AssistantProjectItem>("/admin/projects", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  updateProject: (
+    projectId: string,
+    payload: { name?: string; pinned?: boolean; defaultModel?: string | null },
+  ) =>
+    request<AssistantProjectItem>(`/admin/projects/${encodeURIComponent(projectId)}`, {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }),
+  deleteProject: (projectId: string) =>
+    request<{ ok: boolean; message: string }>(`/admin/projects/${encodeURIComponent(projectId)}`, {
+      method: "DELETE",
+    }),
+  getProjectTree: (projectId: string, q?: string, maxEntries = 500) => {
+    const params = new URLSearchParams();
+    if (q && q.trim()) params.set("q", q.trim());
+    if (maxEntries) params.set("max_entries", String(maxEntries));
+    const qs = params.toString();
+    return request<ProjectTreeResponse>(
+      `/admin/projects/${encodeURIComponent(projectId)}/tree${qs ? `?${qs}` : ""}`,
+    );
+  },
+  readProjectFile: (projectId: string, filePath: string) =>
+    request<ProjectFileResponse>(
+      `/admin/projects/${encodeURIComponent(projectId)}/file?path=${encodeURIComponent(filePath)}`,
+    ),
+  openProjectInIde: (
+    projectId: string,
+    target: "vscode" | "cursor" | "finder",
+    filePath?: string,
+    line?: number,
+  ) =>
+    request<{ ok: boolean; message: string }>(
+      `/admin/projects/${encodeURIComponent(projectId)}/open-ide`,
+      {
+        method: "POST",
+        body: JSON.stringify({ target, path: filePath ?? null, line: line ?? null }),
+      },
+    ),
+  getProjectGitDiff: (projectId: string) =>
+    request<GitDiffResponse>(`/admin/projects/${encodeURIComponent(projectId)}/git-diff`),
+  commitProjectChanges: (projectId: string, message: string, paths?: string[]) =>
+    request<GitActionResponse>(`/admin/projects/${encodeURIComponent(projectId)}/git-commit`, {
+      method: "POST",
+      body: JSON.stringify({ message, paths: paths ?? [] }),
+    }),
+  discardProjectChange: (projectId: string, filePath: string) =>
+    request<GitActionResponse>(`/admin/projects/${encodeURIComponent(projectId)}/git-discard`, {
+      method: "POST",
+      body: JSON.stringify({ path: filePath }),
+    }),
+  stopProjectTerminal: (projectId: string, runId: string) =>
+    request<{ ok: boolean; message: string }>(
+      `/admin/projects/${encodeURIComponent(projectId)}/terminal/stop`,
+      {
+        method: "POST",
+        body: JSON.stringify({ runId }),
+      },
+    ),
   listAssistantMessages: (threadId: string, beforeId?: number, limit = 60) => {
     const params = new URLSearchParams();
     if (beforeId != null) params.set("before_id", String(beforeId));
@@ -748,8 +814,82 @@ export interface AssistantThread {
   reasoningEffort?: string | null;
   pinned?: boolean;
   messageCount: number;
+  projectId?: string | null;
   createdAtMs?: number;
   updatedAtMs: number;
+}
+
+export interface AssistantProjectItem {
+  id: string;
+  name: string;
+  rootPath: string;
+  defaultModel?: string | null;
+  pinned: boolean;
+  exists: boolean;
+  gitBranch?: string | null;
+  dirtyCount: number;
+  threadCount: number;
+  createdAtMs: number;
+  updatedAtMs: number;
+}
+
+export interface ProjectTreeEntry {
+  path: string;
+  name: string;
+  isDir: boolean;
+  depth: number;
+  sizeBytes: number;
+}
+
+export interface ProjectTreeResponse {
+  projectId: string;
+  projectName: string;
+  rootPath: string;
+  truncated: boolean;
+  entries: ProjectTreeEntry[];
+}
+
+export interface ProjectFileResponse {
+  relativePath: string;
+  absolutePath: string;
+  fileName: string;
+  language: string;
+  content: string;
+  lineCount: number;
+  sizeBytes: number;
+  truncated: boolean;
+  isBinary: boolean;
+}
+
+export interface GitDiffFileItem {
+  path: string;
+  status: "M" | "A" | "D" | "R" | "?" | string;
+  staged: boolean;
+  added: number;
+  deleted: number;
+  diff: string;
+}
+
+export interface GitDiffResponse {
+  isGitRepo: boolean;
+  branch?: string | null;
+  totalAdded: number;
+  totalDeleted: number;
+  files: GitDiffFileItem[];
+}
+
+export interface GitActionResponse {
+  ok: boolean;
+  message: string;
+  output: string;
+}
+
+export interface TerminalStreamCallbacks {
+  onMeta?: (meta: { runId: string; cwd: string }) => void;
+  onStdout?: (line: string) => void;
+  onStderr?: (line: string) => void;
+  onExit?: (ev: { code: number | null; cancelled: boolean; timedOut: boolean; cwd: string }) => void;
+  onError?: (message: string) => void;
 }
 
 export interface ChatAttachmentItem {
@@ -795,6 +935,7 @@ export interface DesktopChatSendPayload {
   reasoningEffort?: string | null;
   skillNames?: string[];
   images?: DesktopImageInput[];
+  projectId?: string | null;
 }
 
 export interface DesktopChatFinalEvent {
@@ -1376,4 +1517,92 @@ export async function fetchAssistantMediaBlobUrl(relativePath: string): Promise<
   }
   const blob = await resp.blob();
   return URL.createObjectURL(blob);
+}
+
+/**
+ * Chạy lệnh terminal nhẹ trong thư mục project qua SSE `POST /admin/projects/{id}/terminal/run`.
+ */
+export async function streamProjectTerminal(
+  projectId: string,
+  command: string,
+  cwd: string | null,
+  callbacks: TerminalStreamCallbacks,
+  signal?: AbortSignal,
+): Promise<void> {
+  const { baseUrl, controlToken } = await ensureGatewayInfo();
+  const headers: Record<string, string> = {
+    "content-type": "application/json",
+    accept: "text/event-stream",
+  };
+  if (controlToken) headers.authorization = `Bearer ${controlToken}`;
+
+  const resp = await fetch(
+    `${baseUrl}/admin/projects/${encodeURIComponent(projectId)}/terminal/run`,
+    {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ command, cwd }),
+      signal,
+    },
+  );
+  if (!resp.ok || !resp.body) {
+    let errText = `HTTP ${resp.status}`;
+    try {
+      const data = await resp.json();
+      if (data?.error?.message) errText = data.error.message;
+    } catch {
+      // Giữ thông báo mặc định.
+    }
+    throw new Error(errText);
+  }
+
+  const reader = resp.body.getReader();
+  const onAbort = () => {
+    void reader.cancel().catch(() => undefined);
+  };
+  signal?.addEventListener("abort", onAbort, { once: true });
+  const decoder = new TextDecoder();
+  let buffer = "";
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const parsed = parseSseFrames(buffer);
+      buffer = parsed.rest;
+      for (const frame of parsed.frames) {
+        try {
+          const obj = JSON.parse(frame.data);
+          switch (frame.event) {
+            case "meta":
+              callbacks.onMeta?.(obj);
+              break;
+            case "stdout":
+              callbacks.onStdout?.(String(obj?.line ?? ""));
+              break;
+            case "stderr":
+              callbacks.onStderr?.(String(obj?.line ?? ""));
+              break;
+            case "exit":
+              callbacks.onExit?.(obj);
+              break;
+            case "error":
+              callbacks.onError?.(String(obj?.message ?? "Lỗi thực thi lệnh."));
+              break;
+            default:
+              break;
+          }
+        } catch {
+          // Bỏ qua frame lỗi cú pháp JSON.
+        }
+      }
+    }
+  } finally {
+    signal?.removeEventListener("abort", onAbort);
+    try {
+      reader.releaseLock();
+    } catch {
+      // Reader đã hủy.
+    }
+  }
 }

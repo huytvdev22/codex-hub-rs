@@ -1,5 +1,75 @@
 import { Fragment, memo, ReactNode, useMemo, useState } from "react";
-import { Check, Copy } from "lucide-react";
+import { Check, Copy, FileCode2 } from "lucide-react";
+
+export interface FileLinkTarget {
+  path: string;
+  startLine?: number;
+  endLine?: number;
+}
+
+const FILE_EXT_PATTERN =
+  /\.(rs|ts|tsx|js|jsx|mjs|cjs|json|toml|md|mdx|css|scss|html|htm|yml|yaml|sh|zsh|bash|sql|xml|svg|go|py|java|kt|swift|c|h|cpp|hpp|txt|lock|csv|log)$/i;
+
+export function parseFileLinkTarget(rawHref: string): FileLinkTarget | null {
+  const trimmed = rawHref.trim();
+  if (!trimmed) return null;
+  const lower = trimmed.toLowerCase();
+  if (
+    lower.startsWith("http://") ||
+    lower.startsWith("https://") ||
+    lower.startsWith("mailto:") ||
+    trimmed.startsWith("#")
+  ) {
+    return null;
+  }
+
+  let isFileScheme = false;
+  let body = trimmed;
+  if (lower.startsWith("file://")) {
+    isFileScheme = true;
+    body = trimmed.slice(7);
+    if (body.toLowerCase().startsWith("localhost/")) {
+      body = body.slice(9);
+    }
+  }
+
+  let startLine: number | undefined;
+  let endLine: number | undefined;
+  let pathPart = body;
+
+  // Dạng #L10-L20 hoặc #L10
+  const hashMatch = /^([^#]+)#L(\d+)(?:-L?(\d+))?$/i.exec(body);
+  if (hashMatch) {
+    pathPart = hashMatch[1];
+    startLine = Number(hashMatch[2]);
+    endLine = hashMatch[3] ? Number(hashMatch[3]) : startLine;
+  } else {
+    // Dạng path.ext:10 hoặc path.ext:10-20 (bỏ qua ổ đĩa Windows C:\...)
+    const colonMatch = /^(.*?):(\d+)(?:-(\d+))?$/.exec(body);
+    if (colonMatch && colonMatch[1].length > 1) {
+      pathPart = colonMatch[1];
+      startLine = Number(colonMatch[2]);
+      endLine = colonMatch[3] ? Number(colonMatch[3]) : startLine;
+    }
+  }
+
+  try {
+    pathPart = decodeURIComponent(pathPart);
+  } catch {
+    // Giữ nguyên nếu decode lỗi.
+  }
+
+  if (!pathPart || /\s{2,}/.test(pathPart)) return null;
+  if (!isFileScheme && !pathPart.includes("/") && !FILE_EXT_PATTERN.test(pathPart)) {
+    return null;
+  }
+
+  return {
+    path: pathPart,
+    startLine: Number.isFinite(startLine) && (startLine ?? 0) > 0 ? startLine : undefined,
+    endLine: Number.isFinite(endLine) && (endLine ?? 0) > 0 ? endLine : undefined,
+  };
+}
 
 function isSafeHref(url: string): boolean {
   const lower = url.trim().toLowerCase();
@@ -14,7 +84,11 @@ function isBoundaryChar(ch: string | undefined): boolean {
   return !ch || /[\s([{"'.,;:!?]/.test(ch);
 }
 
-function renderInline(text: string, keyPrefix: string): ReactNode[] {
+function renderInline(
+  text: string,
+  keyPrefix: string,
+  onOpenFileLink?: (target: FileLinkTarget) => void,
+): ReactNode[] {
   const nodes: ReactNode[] = [];
   let cursor = 0;
   let idx = 0;
@@ -42,6 +116,31 @@ function renderInline(text: string, keyPrefix: string): ReactNode[] {
         if (closeParen !== -1) {
           const label = text.slice(cursor + 1, closeBracket);
           const href = text.slice(closeBracket + 2, closeParen).trim();
+          const fileTarget = onOpenFileLink ? parseFileLinkTarget(href) : null;
+          if (fileTarget && onOpenFileLink) {
+            nodes.push(
+              <button
+                key={`${keyPrefix}-fl-${idx++}`}
+                type="button"
+                className="md-file-link"
+                title={
+                  fileTarget.startLine
+                    ? `${fileTarget.path} (L${fileTarget.startLine}${
+                        fileTarget.endLine && fileTarget.endLine !== fileTarget.startLine
+                          ? `-L${fileTarget.endLine}`
+                          : ""
+                      })`
+                    : fileTarget.path
+                }
+                onClick={() => onOpenFileLink(fileTarget)}
+              >
+                <FileCode2 size={11} className="md-file-link-icon" />
+                <span>{label}</span>
+              </button>,
+            );
+            cursor = closeParen + 1;
+            continue;
+          }
           if (isSafeHref(href)) {
             nodes.push(
               <a
@@ -67,7 +166,9 @@ function renderInline(text: string, keyPrefix: string): ReactNode[] {
       if (end !== -1 && end > cursor + 3) {
         nodes.push(
           <strong key={`${keyPrefix}-bi-${idx++}`}>
-            <em>{renderInline(text.slice(cursor + 3, end), `${keyPrefix}-bi${idx}`)}</em>
+            <em>
+              {renderInline(text.slice(cursor + 3, end), `${keyPrefix}-bi${idx}`, onOpenFileLink)}
+            </em>
           </strong>,
         );
         cursor = end + 3;
@@ -81,7 +182,7 @@ function renderInline(text: string, keyPrefix: string): ReactNode[] {
       if (end !== -1 && end > cursor + 2) {
         nodes.push(
           <strong key={`${keyPrefix}-b-${idx++}`}>
-            {renderInline(text.slice(cursor + 2, end), `${keyPrefix}-b${idx}`)}
+            {renderInline(text.slice(cursor + 2, end), `${keyPrefix}-b${idx}`, onOpenFileLink)}
           </strong>,
         );
         cursor = end + 2;
@@ -95,7 +196,7 @@ function renderInline(text: string, keyPrefix: string): ReactNode[] {
       if (end !== -1 && end > cursor + 2) {
         nodes.push(
           <del key={`${keyPrefix}-s-${idx++}`}>
-            {renderInline(text.slice(cursor + 2, end), `${keyPrefix}-s${idx}`)}
+            {renderInline(text.slice(cursor + 2, end), `${keyPrefix}-s${idx}`, onOpenFileLink)}
           </del>,
         );
         cursor = end + 2;
@@ -109,7 +210,7 @@ function renderInline(text: string, keyPrefix: string): ReactNode[] {
       if (end !== -1 && end > cursor + 1) {
         nodes.push(
           <em key={`${keyPrefix}-i-${idx++}`}>
-            {renderInline(text.slice(cursor + 1, end), `${keyPrefix}-i${idx}`)}
+            {renderInline(text.slice(cursor + 1, end), `${keyPrefix}-i${idx}`, onOpenFileLink)}
           </em>,
         );
         cursor = end + 1;
@@ -129,7 +230,7 @@ function renderInline(text: string, keyPrefix: string): ReactNode[] {
       if (end !== -1 && end > cursor + 1 && isBoundaryChar(text[end + 1])) {
         nodes.push(
           <em key={`${keyPrefix}-ui-${idx++}`}>
-            {renderInline(text.slice(cursor + 1, end), `${keyPrefix}-ui${idx}`)}
+            {renderInline(text.slice(cursor + 1, end), `${keyPrefix}-ui${idx}`, onOpenFileLink)}
           </em>,
         );
         cursor = end + 1;
@@ -250,7 +351,10 @@ function parseListLine(raw: string): {
   return { indent, ordered, checked, text };
 }
 
-function parseMarkdownBlocks(content: string): ReactNode[] {
+function parseMarkdownBlocks(
+  content: string,
+  onOpenFileLink?: (target: FileLinkTarget) => void,
+): ReactNode[] {
   const lines = content.replace(/\r\n/g, "\n").split("\n");
   const blocks: ReactNode[] = [];
   let i = 0;
@@ -286,7 +390,7 @@ function parseMarkdownBlocks(content: string): ReactNode[] {
       const cls = `md-h md-h${level}`;
       blocks.push(
         <div key={`h-${i}`} className={cls}>
-          {renderInline(text, `h-${i}`)}
+          {renderInline(text, `h-${i}`, onOpenFileLink)}
         </div>,
       );
       i += 1;
@@ -315,7 +419,7 @@ function parseMarkdownBlocks(content: string): ReactNode[] {
             <thead>
               <tr>
                 {headers.map((h, ci) => (
-                  <th key={`th-${ci}`}>{renderInline(h, `th-${i}-${ci}`)}</th>
+                  <th key={`th-${ci}`}>{renderInline(h, `th-${i}-${ci}`, onOpenFileLink)}</th>
                 ))}
               </tr>
             </thead>
@@ -323,7 +427,9 @@ function parseMarkdownBlocks(content: string): ReactNode[] {
               {rows.map((r, ri) => (
                 <tr key={`tr-${ri}`}>
                   {headers.map((_, ci) => (
-                    <td key={`td-${ci}`}>{renderInline(r[ci] ?? "", `td-${i}-${ri}-${ci}`)}</td>
+                    <td key={`td-${ci}`}>
+                      {renderInline(r[ci] ?? "", `td-${i}-${ri}-${ci}`, onOpenFileLink)}
+                    </td>
                   ))}
                 </tr>
               ))}
@@ -344,7 +450,7 @@ function parseMarkdownBlocks(content: string): ReactNode[] {
       blocks.push(
         <blockquote key={`bq-${i}`} className="md-blockquote">
           {qLines.map((ql, qi) => (
-            <div key={`bql-${qi}`}>{renderInline(ql, `bq-${i}-${qi}`)}</div>
+            <div key={`bql-${qi}`}>{renderInline(ql, `bq-${i}-${qi}`, onOpenFileLink)}</div>
           ))}
         </blockquote>,
       );
@@ -374,14 +480,14 @@ function parseMarkdownBlocks(content: string): ReactNode[] {
             <li key={`li-${li}`} className="md-task-item" style={style}>
               <input type="checkbox" checked={it.checked} readOnly disabled />
               <span className={it.checked ? "md-task-done" : undefined}>
-                {renderInline(it.text, `tl-${i}-${li}`)}
+                {renderInline(it.text, `tl-${i}-${li}`, onOpenFileLink)}
               </span>
             </li>
           );
         }
         return (
           <li key={`li-${li}`} style={style}>
-            {renderInline(it.text, `li-${i}-${li}`)}
+            {renderInline(it.text, `li-${i}-${li}`, onOpenFileLink)}
           </li>
         );
       });
@@ -427,7 +533,7 @@ function parseMarkdownBlocks(content: string): ReactNode[] {
         {pLines.map((pl, pi) => (
           <Fragment key={`pl-${pi}`}>
             {pi > 0 && <br />}
-            {renderInline(pl, `p-${i}-${pi}`)}
+            {renderInline(pl, `p-${i}-${pi}`, onOpenFileLink)}
           </Fragment>
         ))}
       </p>,
@@ -441,7 +547,13 @@ function parseMarkdownBlocks(content: string): ReactNode[] {
  * Renderer Markdown thuần React (không dùng `dangerouslySetInnerHTML`) có `memo` + `useMemo`
  * để hội thoại dài không bị parse lại khi người dùng gõ hoặc live timer tick.
  */
-export const MarkdownView = memo(function MarkdownView({ content }: { content: string }) {
-  const blocks = useMemo(() => parseMarkdownBlocks(content), [content]);
+export const MarkdownView = memo(function MarkdownView({
+  content,
+  onOpenFileLink,
+}: {
+  content: string;
+  onOpenFileLink?: (target: FileLinkTarget) => void;
+}) {
+  const blocks = useMemo(() => parseMarkdownBlocks(content, onOpenFileLink), [content, onOpenFileLink]);
   return <div className="md-root">{blocks}</div>;
 });

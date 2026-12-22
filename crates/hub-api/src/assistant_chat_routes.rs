@@ -86,6 +86,8 @@ pub struct DesktopThreadSummaryDto {
     pub reasoning_effort: Option<String>,
     pub pinned: bool,
     pub message_count: u64,
+    #[serde(default)]
+    pub project_id: Option<String>,
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
 }
@@ -99,6 +101,8 @@ pub struct CreateAssistantThreadRequest {
     pub model: Option<String>,
     #[serde(default)]
     pub reasoning_effort: Option<String>,
+    #[serde(default)]
+    pub project_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, ToSchema)]
@@ -112,6 +116,8 @@ pub struct UpdateAssistantThreadRequest {
     pub reasoning_effort: Option<String>,
     #[serde(default)]
     pub pinned: Option<bool>,
+    #[serde(default)]
+    pub project_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -171,6 +177,8 @@ pub struct DesktopChatSendRequest {
     pub skill_names: Vec<String>,
     #[serde(default)]
     pub images: Vec<DesktopImageInputDto>,
+    #[serde(default)]
+    pub project_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, ToSchema)]
@@ -420,18 +428,34 @@ pub async fn admin_create_assistant_thread(
         model,
         req.reasoning_effort.as_deref(),
     ) {
-        Ok(t) => Json(DesktopThreadSummaryDto {
-            thread_id: t.thread_id,
-            title: t.title,
-            source: t.source,
-            last_model: t.last_model,
-            reasoning_effort: t.reasoning_effort,
-            pinned: t.pinned,
-            message_count: t.message_count,
-            created_at_ms: t.created_at_ms,
-            updated_at_ms: t.updated_at_ms,
-        })
-        .into_response(),
+        Ok(mut t) => {
+            if let Some(pid) = req
+                .project_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if let Ok(Some(proj)) = store.get_project(pid) {
+                    if let Ok(Some(updated)) = store.set_thread_project(&thread_id, Some(&proj.id))
+                    {
+                        t = updated;
+                    }
+                }
+            }
+            Json(DesktopThreadSummaryDto {
+                thread_id: t.thread_id,
+                title: t.title,
+                source: t.source,
+                last_model: t.last_model,
+                reasoning_effort: t.reasoning_effort,
+                pinned: t.pinned,
+                message_count: t.message_count,
+                project_id: t.project_id,
+                created_at_ms: t.created_at_ms,
+                updated_at_ms: t.updated_at_ms,
+            })
+            .into_response()
+        }
         Err(err) => err_resp(&err),
     }
 }
@@ -467,18 +491,34 @@ pub async fn admin_update_assistant_thread(
         eff_patch,
         req.pinned,
     ) {
-        Ok(Some(t)) => Json(DesktopThreadSummaryDto {
-            thread_id: t.thread_id,
-            title: t.title,
-            source: t.source,
-            last_model: t.last_model,
-            reasoning_effort: t.reasoning_effort,
-            pinned: t.pinned,
-            message_count: t.message_count,
-            created_at_ms: t.created_at_ms,
-            updated_at_ms: t.updated_at_ms,
-        })
-        .into_response(),
+        Ok(Some(mut t)) => {
+            if let Some(raw_pid) = req.project_id.as_deref() {
+                let clean = raw_pid.trim();
+                if clean.is_empty() {
+                    if let Ok(Some(updated)) = store.set_thread_project(&thread_id, None) {
+                        t = updated;
+                    }
+                } else if let Ok(Some(proj)) = store.get_project(clean) {
+                    if let Ok(Some(updated)) = store.set_thread_project(&thread_id, Some(&proj.id))
+                    {
+                        t = updated;
+                    }
+                }
+            }
+            Json(DesktopThreadSummaryDto {
+                thread_id: t.thread_id,
+                title: t.title,
+                source: t.source,
+                last_model: t.last_model,
+                reasoning_effort: t.reasoning_effort,
+                pinned: t.pinned,
+                message_count: t.message_count,
+                project_id: t.project_id,
+                created_at_ms: t.created_at_ms,
+                updated_at_ms: t.updated_at_ms,
+            })
+            .into_response()
+        }
         Ok(None) => err_resp(&HubError::InvalidRequest(format!(
             "Không tìm thấy thread '{thread_id}'."
         ))),
@@ -677,6 +717,33 @@ pub async fn admin_assistant_chat_send(
             .map(str::trim)
             .filter(|s| !s.is_empty());
 
+        let workspace_override = if let Some(store) = state.assistant.store() {
+            let requested_pid = req
+                .project_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let effective_pid = requested_pid.clone().or_else(|| {
+                store
+                    .get_thread(&thread_id)
+                    .ok()
+                    .flatten()
+                    .and_then(|t| t.project_id)
+            });
+            effective_pid.and_then(|pid| {
+                store.get_project(&pid).ok().flatten().and_then(|proj| {
+                    if requested_pid.is_some() {
+                        let _ = store.set_thread_project(&thread_id, Some(&proj.id));
+                    }
+                    let path = std::path::PathBuf::from(&proj.root_path);
+                    path.is_dir().then_some(path)
+                })
+            })
+        } else {
+            None
+        };
+
         let channel_ctx = "[KÊNH DESKTOP CHAT]\n- Bạn đang trò chuyện trực tiếp trong cửa sổ Desktop Chat của Codex Hub (không phải Telegram).\n- Để gửi ảnh hoặc tệp cho người dùng xem ngay trong khung chat, gọi `assistant_send_photo` hoặc `assistant_send_file` (không gọi `codex_telegram`).";
 
         let outcome = state
@@ -699,6 +766,7 @@ pub async fn admin_assistant_chat_send(
                     user_attachments: user_atts,
                     builtin_tools: Some(builtin_tools),
                     progress_tx: Some(tool_tx),
+                    workspace_override,
                     ..AssistantChatOptions::default()
                 },
             )

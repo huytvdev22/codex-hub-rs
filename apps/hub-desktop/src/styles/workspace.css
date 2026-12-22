@@ -1,0 +1,1247 @@
+/* Projects Sidebar + Workspace Side Pane (Files, File Viewer, Review Changes, Light Terminal) */
+
+:root {
+  --ws-diff-add-bg: rgb(22 163 74 / 12%);
+  --ws-diff-add-fg: #14532d;
+  --ws-diff-del-bg: rgb(220 38 38 / 11%);
+  --ws-diff-del-fg: #7f1d1d;
+  --ws-diff-hunk-bg: rgb(2 132 199 / 9%);
+  --ws-diff-hunk-fg: #0369a1;
+  --ws-line-hl-bg: rgb(26 143 90 / 16%);
+  --ws-line-hl-border: var(--primary);
+}
+
+:root[data-theme="dark"] {
+  --ws-diff-add-bg: rgb(40 181 97 / 18%);
+  --ws-diff-add-fg: #86efac;
+  --ws-diff-del-bg: rgb(239 68 68 / 18%);
+  --ws-diff-del-fg: #fca5a5;
+  --ws-diff-hunk-bg: rgb(56 189 248 / 12%);
+  --ws-diff-hunk-fg: #7dd3fc;
+  --ws-line-hl-bg: rgb(40 181 97 / 20%);
+  --ws-line-hl-border: var(--primary);
+}
+
+/* Bố cục 3 cột linh hoạt khi mở Side Pane bên phải */
+.chat-layout.with-side-pane {
+  display: flex;
+  flex-direction: row;
+  align-items: stretch;
+  min-width: 0;
+}
+
+.chat-layout.with-side-pane > .chat-sidebar {
+  width: var(--secondary-width);
+  flex: 0 0 var(--secondary-width);
+}
+
+.chat-layout.with-side-pane.threads-collapsed > .chat-sidebar {
+  width: 0;
+  flex: 0 0 0;
+}
+
+.chat-layout.with-side-pane > .chat-main {
+  flex: 1 1 auto;
+  min-width: 340px;
+}
+
+/* Tinh gọn thanh header, nút View changes và thanh composer khi mở 3 cột */
+.chat-layout.with-side-pane .chat-header-title {
+  min-width: 0;
+  overflow: hidden;
+}
+
+.chat-layout.with-side-pane .chat-header-title strong {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.chat-layout.with-side-pane .chat-project-chip {
+  max-width: 112px;
+  flex-shrink: 1;
+  min-width: 0;
+}
+
+.chat-layout.with-side-pane .chat-composer-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: nowrap;
+  gap: 6px;
+}
+
+.chat-layout.with-side-pane .chat-toolbar-left {
+  flex: 1 1 auto;
+  min-width: 0;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.chat-layout.with-side-pane .chat-send-circle {
+  flex-shrink: 0;
+}
+
+.chat-layout.with-side-pane .chat-composer-hint {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.chat-view-changes-bar .ws-mini-btn {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.chat-view-changes-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text-secondary);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ws-resizer {
+  width: 5px;
+  flex: 0 0 5px;
+  cursor: col-resize;
+  background: transparent;
+  border-left: 1px solid var(--border);
+  transition: background var(--duration-micro) var(--ease-enter);
+  user-select: none;
+}
+
+.ws-resizer:hover,
+.ws-resizer.dragging {
+  background: var(--primary-soft);
+  border-left-color: var(--primary);
+}
+
+.ws-side-pane {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  min-width: 320px;
+  min-height: 0;
+  height: 100%;
+  background: var(--bg-surface);
+  overflow: hidden;
+  flex: 1 1 auto;
+}
+
+/* Nhóm Pinned / Projects / Threads trong cột trái */
+.chat-section-block {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-bottom: 6px;
+}
+
+.chat-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 4px 6px 2px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-tertiary);
+  letter-spacing: 0.02em;
+}
+
+.chat-project-group {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.chat-project-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  padding: 5px 6px;
+  border-radius: var(--radius-xs);
+  cursor: pointer;
+  color: var(--text-primary);
+  font-size: 12.5px;
+  font-weight: 500;
+  transition: background var(--duration-micro) var(--ease-enter);
+}
+
+.chat-project-row:hover {
+  background: var(--bg-control-hover);
+}
+
+.chat-project-row.active {
+  background: var(--bg-control-active);
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.chat-project-row.has-active-child {
+  background: transparent;
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.chat-project-folder-icon {
+  flex-shrink: 0;
+  color: var(--text-tertiary);
+}
+
+.chat-project-row.active .chat-project-folder-icon,
+.chat-project-row.has-active-child .chat-project-folder-icon {
+  color: var(--primary);
+}
+
+.chat-project-row-left {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  flex: 1;
+}
+
+.chat-project-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.chat-project-dirty {
+  font-size: 10px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--warning-bg);
+  color: var(--warning);
+  flex-shrink: 0;
+}
+
+.chat-project-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  opacity: 0;
+  transition: opacity var(--duration-micro);
+}
+
+.chat-project-row:hover .chat-project-actions,
+.chat-project-row.active .chat-project-actions,
+.chat-project-row.has-active-child .chat-project-actions {
+  opacity: 1;
+}
+
+.chat-project-threads {
+  margin-left: 14px;
+  padding-left: 6px;
+  border-left: 1px solid var(--border-light);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-bottom: 4px;
+}
+
+.chat-project-group.has-active-child .chat-project-threads {
+  border-left-color: var(--primary-ring);
+}
+
+.chat-show-more-btn {
+  border: none;
+  background: transparent;
+  color: var(--text-tertiary);
+  font-size: 11px;
+  text-align: left;
+  padding: 3px 8px;
+  cursor: pointer;
+}
+
+.chat-show-more-btn:hover {
+  color: var(--primary);
+}
+
+/* Header pill Project & nút Show tab */
+.chat-header-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.chat-project-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: var(--radius-round);
+  background: var(--bg-muted);
+  border: 1px solid var(--border);
+  font-size: 11px;
+  color: var(--text-secondary);
+  max-width: 140px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.chat-show-tab-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 9px;
+  border-radius: var(--radius-round);
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: all var(--duration-micro) var(--ease-enter);
+}
+
+.chat-show-tab-btn:hover {
+  border-color: var(--border-heavy);
+  color: var(--text-primary);
+  background: var(--bg-control-hover);
+}
+
+.chat-show-tab-btn.active {
+  background: var(--primary-soft);
+  border-color: var(--primary);
+  color: var(--primary);
+}
+
+.chat-tab-dirty-badge {
+  font-size: 10px;
+  font-weight: 600;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--warning-bg);
+  color: var(--warning);
+}
+
+/* Clickable file link trong Markdown */
+.md-file-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  border: 1px solid var(--chat-user-border);
+  background: var(--primary-soft);
+  color: var(--primary);
+  border-radius: 5px;
+  padding: 0 5px;
+  margin: 0 1px;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.5;
+  cursor: pointer;
+  vertical-align: baseline;
+  transition: background var(--duration-micro) var(--ease-enter);
+}
+
+.md-file-link:hover {
+  background: var(--primary);
+  color: var(--primary-fg);
+}
+
+.md-file-link-icon {
+  flex-shrink: 0;
+}
+
+/* Thẻ tóm tắt View changes ngay dưới tool calls trong Chat */
+.chat-view-changes-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 6px;
+  margin-bottom: 6px;
+  padding: 6px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--bg-elevated);
+  font-size: 12px;
+}
+
+.chat-view-changes-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text-secondary);
+}
+
+/* Tab bar Side Pane */
+.ws-tabbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  height: 36px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-sidebar);
+  padding: 0 6px;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.ws-tabbar-scroll {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  overflow-x: auto;
+  min-width: 0;
+  flex: 1;
+}
+
+.ws-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  height: 26px;
+  padding: 0 4px 0 2px;
+  border-radius: var(--radius-xs);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  white-space: nowrap;
+  max-width: 170px;
+  flex-shrink: 0;
+}
+
+.ws-tab-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border: none;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  padding: 0 5px;
+  height: 24px;
+  cursor: pointer;
+  min-width: 0;
+}
+
+.ws-tab:hover {
+  background: var(--bg-control-hover);
+  color: var(--text-primary);
+}
+
+.ws-tab.active {
+  background: var(--bg-surface);
+  border-color: var(--border);
+  color: var(--text-primary);
+  font-weight: 500;
+}
+
+.ws-tab-icon {
+  display: inline-flex;
+  color: var(--text-tertiary);
+}
+
+.ws-tab.active .ws-tab-icon {
+  color: var(--primary);
+}
+
+.ws-tab-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ws-tab-badge {
+  font-size: 10px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--warning-bg);
+  color: var(--warning);
+}
+
+.ws-tab-close {
+  border: none;
+  background: transparent;
+  color: var(--text-tertiary);
+  padding: 2px;
+  border-radius: 4px;
+  cursor: pointer;
+  display: inline-flex;
+}
+
+.ws-tab-close:hover {
+  background: var(--bg-control-active);
+  color: var(--text-primary);
+}
+
+.ws-tab-add {
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  width: 24px;
+  height: 24px;
+  border-radius: var(--radius-xs);
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.ws-tab-add:hover {
+  background: var(--bg-control-hover);
+  color: var(--text-primary);
+}
+
+.ws-pane-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+/* Empty state chưa chọn Project */
+.ws-empty-state {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  padding: 24px;
+  gap: 10px;
+}
+
+.ws-empty-icon {
+  color: var(--primary);
+}
+
+.ws-empty-title {
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.ws-empty-desc {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--text-secondary);
+  max-width: 280px;
+}
+
+.ws-empty-projects {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 6px;
+  margin: 4px 0;
+}
+
+.ws-empty-proj-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.ws-empty-proj-btn:hover {
+  border-color: var(--primary);
+  background: var(--primary-soft);
+}
+
+/* New tab Home (Codex Desktop style) */
+.ws-home {
+  padding: 24px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.ws-home-proj-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  color: var(--text-secondary);
+}
+
+.ws-branch-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--bg-muted);
+  border: 1px solid var(--border);
+  font-size: 11px;
+  font-family: var(--font-mono);
+}
+
+.ws-home-search {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+.ws-search-icon {
+  position: absolute;
+  left: 10px;
+  color: var(--text-tertiary);
+  pointer-events: none;
+}
+
+.ws-home-search-input {
+  width: 100%;
+  height: 36px;
+  border-radius: var(--radius-round);
+  padding-left: 32px;
+  background: var(--bg-elevated);
+}
+
+.ws-home-results {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  overflow: hidden;
+  max-height: 220px;
+  overflow-y: auto;
+}
+
+.ws-home-result-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 10px;
+  border: none;
+  border-bottom: 1px solid var(--border-light);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.ws-home-result-row:last-child {
+  border-bottom: none;
+}
+
+.ws-home-result-row:hover {
+  background: var(--primary-soft);
+}
+
+.ws-home-result-name {
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.ws-home-result-path {
+  color: var(--text-tertiary);
+  font-size: 11px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ws-home-section-label {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-tertiary);
+  margin-top: 6px;
+}
+
+.ws-home-cards {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.ws-home-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 14px 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: all var(--duration-micro) var(--ease-enter);
+}
+
+.ws-home-card:hover {
+  border-color: var(--primary);
+  background: var(--primary-soft);
+  color: var(--primary);
+}
+
+/* Files Tree */
+.ws-files-view {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  flex: 1;
+}
+
+.ws-files-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--border-light);
+}
+
+.ws-files-search-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+  flex: 1;
+  min-width: 0;
+}
+
+.ws-files-filter {
+  width: 100%;
+  height: 28px;
+  padding-left: 28px;
+  font-size: 12px;
+}
+
+.ws-files-root-label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  border-bottom: 1px solid var(--border-light);
+}
+
+.ws-tree-list {
+  flex: 1;
+  overflow-y: auto;
+  padding: 4px 6px;
+}
+
+.ws-tree-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  border: none;
+  background: transparent;
+  color: var(--text-primary);
+  padding: 4px 8px;
+  border-radius: var(--radius-xs);
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.ws-tree-row.dir {
+  color: var(--text-secondary);
+  font-weight: 500;
+}
+
+.ws-tree-row:hover {
+  background: var(--bg-control-hover);
+}
+
+.ws-tree-icon {
+  flex-shrink: 0;
+  color: var(--text-tertiary);
+}
+
+.ws-tree-icon.dir {
+  color: var(--primary);
+}
+
+.ws-tree-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ws-tree-size {
+  font-size: 10.5px;
+  color: var(--text-tertiary);
+  flex-shrink: 0;
+}
+
+/* File Viewer */
+.ws-file-viewer {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+}
+
+.ws-file-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-elevated);
+  flex-shrink: 0;
+}
+
+.ws-file-crumb {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.ws-file-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.ws-mini-btn {
+  height: 24px;
+  padding: 0 8px;
+  font-size: 11px;
+  gap: 4px;
+}
+
+.ws-open-anchor {
+  position: relative;
+}
+
+.ws-open-menu {
+  position: absolute;
+  right: 0;
+  top: 28px;
+  background: var(--bg-popover);
+  border: 1px solid var(--border-heavy);
+  border-radius: var(--radius-sm);
+  box-shadow: var(--shadow-popover);
+  padding: 4px;
+  display: flex;
+  flex-direction: column;
+  min-width: 120px;
+  z-index: 40;
+}
+
+.ws-open-menu button {
+  border: none;
+  background: transparent;
+  color: var(--text-primary);
+  text-align: left;
+  padding: 6px 8px;
+  font-size: 12px;
+  border-radius: 5px;
+  cursor: pointer;
+}
+
+.ws-open-menu button:hover {
+  background: var(--primary-soft);
+  color: var(--primary);
+}
+
+.ws-code-scroll {
+  flex: 1;
+  overflow: auto;
+  background: var(--bg-code);
+  padding: 8px 0;
+  font-size: 12px;
+  line-height: 1.55;
+}
+
+.ws-code-line {
+  display: flex;
+  align-items: stretch;
+  padding: 0 12px 0 0;
+  border-left: 3px solid transparent;
+}
+
+.ws-code-line.highlight {
+  background: var(--ws-line-hl-bg);
+  border-left-color: var(--ws-line-hl-border);
+}
+
+.ws-line-no {
+  width: 44px;
+  flex: 0 0 44px;
+  text-align: right;
+  padding-right: 10px;
+  color: var(--text-tertiary);
+  user-select: none;
+  font-variant-numeric: tabular-nums;
+}
+
+.ws-line-text {
+  color: var(--text-primary);
+  white-space: pre;
+  tab-size: 4;
+}
+
+.ws-truncated-banner {
+  margin: 0 10px 8px;
+  padding: 5px 8px;
+  border-radius: var(--radius-xs);
+  background: var(--warning-bg);
+  color: var(--warning);
+  font-size: 11px;
+}
+
+.ws-error-box {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 14px;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--danger-bg);
+  color: var(--danger);
+  font-size: 12px;
+}
+
+/* Review Changes (Antigravity style) */
+.ws-changes-view {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+}
+
+.ws-changes-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-elevated);
+}
+
+.ws-changes-label {
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.ws-diff-stats {
+  display: inline-flex;
+  gap: 6px;
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.ws-diff-stats .add {
+  color: var(--success);
+}
+
+.ws-diff-stats .del {
+  color: var(--danger);
+}
+
+.ws-commit-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--border-light);
+}
+
+.ws-commit-input {
+  flex: 1;
+  min-width: 0;
+  height: 28px;
+  font-size: 12px;
+}
+
+.ws-commit-btn {
+  height: 28px;
+  padding: 0 12px;
+  font-size: 12px;
+  flex-shrink: 0;
+}
+
+.ws-changes-list {
+  flex: 1;
+  overflow-y: auto;
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ws-diff-card {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  overflow: hidden;
+  background: var(--bg-surface);
+}
+
+.ws-diff-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 6px 8px;
+  background: var(--bg-elevated);
+  border-bottom: 1px solid var(--border-light);
+  cursor: pointer;
+}
+
+.ws-diff-file-info {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+}
+
+.ws-diff-file-path {
+  font-size: 11.5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ws-diff-card-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.ws-git-badge {
+  display: inline-grid;
+  place-items: center;
+  width: 16px;
+  height: 16px;
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 700;
+  flex-shrink: 0;
+}
+
+.ws-git-badge.st-m {
+  background: var(--warning-bg);
+  color: var(--warning);
+}
+
+.ws-git-badge.st-a,
+.ws-git-badge.st-u {
+  background: var(--success-bg);
+  color: var(--success);
+}
+
+.ws-git-badge.st-d {
+  background: var(--danger-bg);
+  color: var(--danger);
+}
+
+.ws-git-badge.st-r {
+  background: var(--info-bg);
+  color: var(--info);
+}
+
+.ws-diff-body {
+  overflow-x: auto;
+  background: var(--bg-code);
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+
+.ws-diff-line {
+  padding: 0 10px;
+  white-space: pre;
+}
+
+.ws-diff-text {
+  white-space: pre;
+  tab-size: 4;
+}
+
+.ws-diff-line.add {
+  background: var(--ws-diff-add-bg);
+  color: var(--ws-diff-add-fg);
+}
+
+.ws-diff-line.del {
+  background: var(--ws-diff-del-bg);
+  color: var(--ws-diff-del-fg);
+}
+
+.ws-diff-line.hunk {
+  background: var(--ws-diff-hunk-bg);
+  color: var(--ws-diff-hunk-fg);
+}
+
+.ws-diff-line.ctx {
+  color: var(--text-secondary);
+}
+
+/* Light Command Terminal */
+.ws-terminal-view {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  background: var(--bg-code);
+}
+
+.ws-term-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 7px 10px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-elevated);
+}
+
+.ws-term-cwd {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ws-term-live-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--primary);
+  display: inline-block;
+  flex-shrink: 0;
+}
+
+.ws-term-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.ws-term-output {
+  flex: 1;
+  overflow: auto;
+  padding: 10px 12px;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.ws-term-empty {
+  color: var(--text-tertiary);
+  font-size: 12px;
+}
+
+.ws-term-line {
+  white-space: pre-wrap;
+  word-break: break-word;
+  color: var(--text-primary);
+}
+
+.ws-term-line.cmd {
+  color: var(--primary);
+  font-weight: 600;
+  margin-top: 6px;
+}
+
+.ws-term-line.stderr {
+  color: var(--danger);
+}
+
+.ws-term-line.exit {
+  color: var(--success);
+  font-size: 11px;
+  margin-bottom: 4px;
+}
+
+.ws-term-line.exit.fail {
+  color: var(--danger);
+}
+
+.ws-term-input-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 10px;
+  border-top: 1px solid var(--border);
+  background: var(--bg-surface);
+}
+
+.ws-term-prompt {
+  color: var(--primary);
+  font-weight: 700;
+  font-size: 13px;
+}
+
+.ws-term-input {
+  flex: 1;
+  min-width: 0;
+  border: none;
+  outline: none;
+  background: transparent;
+  color: var(--text-primary);
+  font-size: 12.5px;
+}
+
+/* Modal Thêm Project */
+.ws-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  background: var(--bg-backdrop);
+  display: grid;
+  place-items: center;
+  z-index: 90;
+}
+
+.ws-modal {
+  width: min(440px, calc(100vw - 32px));
+  background: var(--bg-popover);
+  border: 1px solid var(--border-heavy);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-popover);
+  padding: 16px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.ws-modal-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.ws-modal-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.ws-modal-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 4px;
+}

@@ -21,6 +21,21 @@ pub const ASSISTANT_DB_FILE: &str = "assistant.db";
 const LEGACY_THREADS_FILE: &str = "assistant-threads.json";
 const MAX_SEARCH_CONTENT_CHARS: usize = 1_500;
 
+/// Bản ghi Project gắn với một thư mục cục bộ cho trợ lý Desktop.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AssistantProjectRecord {
+    pub id: String,
+    pub name: String,
+    pub root_path: String,
+    #[serde(default)]
+    pub default_model: Option<String>,
+    #[serde(default)]
+    pub pinned: bool,
+    pub created_at_ms: u64,
+    pub updated_at_ms: u64,
+}
+
 /// Bản ghi tin nhắn đầy đủ lưu trong `assistant.db`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -228,6 +243,15 @@ impl AssistantStore {
             "PRAGMA journal_mode = WAL;
              PRAGMA busy_timeout = 5000;
              PRAGMA foreign_keys = ON;
+             CREATE TABLE IF NOT EXISTS projects (
+                 id TEXT PRIMARY KEY,
+                 name TEXT NOT NULL,
+                 root_path TEXT NOT NULL UNIQUE,
+                 default_model TEXT,
+                 pinned INTEGER NOT NULL DEFAULT 0,
+                 created_at_ms INTEGER NOT NULL,
+                 updated_at_ms INTEGER NOT NULL
+             );
              CREATE TABLE IF NOT EXISTS threads (
                  thread_id TEXT PRIMARY KEY,
                  title TEXT NOT NULL,
@@ -237,6 +261,7 @@ impl AssistantStore {
                  pinned INTEGER NOT NULL DEFAULT 0,
                  message_count INTEGER NOT NULL DEFAULT 0,
                  unlocked_tools_json TEXT NOT NULL DEFAULT '[]',
+                 project_id TEXT,
                  created_at_ms INTEGER NOT NULL,
                  updated_at_ms INTEGER NOT NULL
              );
@@ -281,6 +306,30 @@ impl AssistantStore {
                  key TEXT PRIMARY KEY,
                  value TEXT NOT NULL
              );",
+        )
+        .map_err(map_sqlite_err)?;
+        // Migration an toàn cho DB cũ chưa có cột project_id trên bảng threads.
+        let has_project_id: bool = conn
+            .prepare("PRAGMA table_info(threads)")
+            .and_then(|mut stmt| {
+                let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+                let mut found = false;
+                for name in rows.flatten() {
+                    if name == "project_id" {
+                        found = true;
+                        break;
+                    }
+                }
+                Ok(found)
+            })
+            .map_err(map_sqlite_err)?;
+        if !has_project_id {
+            conn.execute("ALTER TABLE threads ADD COLUMN project_id TEXT", [])
+                .map_err(map_sqlite_err)?;
+        }
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_threads_project_id ON threads(project_id, updated_at_ms DESC)",
+            [],
         )
         .map_err(map_sqlite_err)?;
         set_private_file_perm(&db_path);
@@ -546,28 +595,201 @@ impl AssistantStore {
         Ok(Some(row_to_thread(&conn, thread_id)?))
     }
 
+    /// Gắn hoặc gỡ `project_id` cho một thread.
+    pub fn set_thread_project(
+        &self,
+        thread_id: &str,
+        project_id: Option<&str>,
+    ) -> Result<Option<AssistantThreadSummary>, HubError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| HubError::Internal("Khóa assistant.db bị poison.".into()))?;
+        let exists: Option<String> = conn
+            .query_row(
+                "SELECT thread_id FROM threads WHERE thread_id = ?1",
+                params![thread_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(map_sqlite_err)?;
+        if exists.is_none() {
+            return Ok(None);
+        }
+        let clean_pid = project_id.map(str::trim).filter(|s| !s.is_empty());
+        conn.execute(
+            "UPDATE threads SET project_id = ?1 WHERE thread_id = ?2",
+            params![clean_pid, thread_id],
+        )
+        .map_err(map_sqlite_err)?;
+        Ok(Some(row_to_thread(&conn, thread_id)?))
+    }
+
+    pub fn list_projects(&self) -> Result<Vec<AssistantProjectRecord>, HubError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| HubError::Internal("Khóa assistant.db bị poison.".into()))?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, name, root_path, default_model, pinned, created_at_ms, updated_at_ms
+                 FROM projects
+                 ORDER BY pinned DESC, updated_at_ms DESC",
+            )
+            .map_err(map_sqlite_err)?;
+        let rows = stmt
+            .query_map([], map_project_row)
+            .map_err(map_sqlite_err)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(map_sqlite_err)?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_project(&self, id: &str) -> Result<Option<AssistantProjectRecord>, HubError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| HubError::Internal("Khóa assistant.db bị poison.".into()))?;
+        conn.query_row(
+            "SELECT id, name, root_path, default_model, pinned, created_at_ms, updated_at_ms
+             FROM projects WHERE id = ?1",
+            params![id],
+            map_project_row,
+        )
+        .optional()
+        .map_err(map_sqlite_err)
+    }
+
+    pub fn create_project(
+        &self,
+        name: &str,
+        root_path: &str,
+        default_model: Option<&str>,
+    ) -> Result<AssistantProjectRecord, HubError> {
+        let clean_root = root_path.trim();
+        if clean_root.is_empty() {
+            return Err(HubError::InvalidRequest(
+                "Đường dẫn thư mục project không được để trống.".into(),
+            ));
+        }
+        let fallback_name = Path::new(clean_root)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("Project");
+        let trimmed_name = name.trim();
+        let final_name: String = if trimmed_name.is_empty() {
+            fallback_name.chars().take(80).collect()
+        } else {
+            trimmed_name.chars().take(80).collect()
+        };
+        let model_opt = default_model.map(str::trim).filter(|s| !s.is_empty());
+        let id = format!("proj_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
+        let now = unix_now_ms() as i64;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| HubError::Internal("Khóa assistant.db bị poison.".into()))?;
+        let dup: Option<String> = conn
+            .query_row(
+                "SELECT id FROM projects WHERE root_path = ?1",
+                params![clean_root],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(map_sqlite_err)?;
+        if dup.is_some() {
+            return Err(HubError::InvalidRequest(format!(
+                "Thư mục project đã tồn tại trong danh sách: '{clean_root}'."
+            )));
+        }
+        conn.execute(
+            "INSERT INTO projects (id, name, root_path, default_model, pinned, created_at_ms, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, 0, ?5, ?5)",
+            params![id, final_name, clean_root, model_opt, now],
+        )
+        .map_err(map_sqlite_err)?;
+        row_to_project(&conn, &id)
+    }
+
+    pub fn update_project(
+        &self,
+        id: &str,
+        name: Option<&str>,
+        pinned: Option<bool>,
+        default_model: Option<Option<&str>>,
+    ) -> Result<Option<AssistantProjectRecord>, HubError> {
+        let now = unix_now_ms() as i64;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| HubError::Internal("Khóa assistant.db bị poison.".into()))?;
+        let exists: Option<String> = conn
+            .query_row("SELECT id FROM projects WHERE id = ?1", params![id], |r| {
+                r.get(0)
+            })
+            .optional()
+            .map_err(map_sqlite_err)?;
+        if exists.is_none() {
+            return Ok(None);
+        }
+        if let Some(n) = name.map(str::trim).filter(|s| !s.is_empty()) {
+            let capped: String = n.chars().take(80).collect();
+            conn.execute(
+                "UPDATE projects SET name = ?1, updated_at_ms = ?2 WHERE id = ?3",
+                params![capped, now, id],
+            )
+            .map_err(map_sqlite_err)?;
+        }
+        if let Some(pin) = pinned {
+            conn.execute(
+                "UPDATE projects SET pinned = ?1, updated_at_ms = ?2 WHERE id = ?3",
+                params![i64::from(pin), now, id],
+            )
+            .map_err(map_sqlite_err)?;
+        }
+        if let Some(model_patch) = default_model {
+            let clean = model_patch.map(str::trim).filter(|s| !s.is_empty());
+            conn.execute(
+                "UPDATE projects SET default_model = ?1, updated_at_ms = ?2 WHERE id = ?3",
+                params![clean, now, id],
+            )
+            .map_err(map_sqlite_err)?;
+        }
+        Ok(Some(row_to_project(&conn, id)?))
+    }
+
+    /// Xóa project và gỡ liên kết `project_id = NULL` trên mọi thread để không mất lịch sử chat.
+    pub fn delete_project(&self, id: &str) -> Result<bool, HubError> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| HubError::Internal("Khóa assistant.db bị poison.".into()))?;
+        let tx = conn.transaction().map_err(map_sqlite_err)?;
+        tx.execute(
+            "UPDATE threads SET project_id = NULL WHERE project_id = ?1",
+            params![id],
+        )
+        .map_err(map_sqlite_err)?;
+        let affected = tx
+            .execute("DELETE FROM projects WHERE id = ?1", params![id])
+            .map_err(map_sqlite_err)?;
+        tx.commit().map_err(map_sqlite_err)?;
+        Ok(affected > 0)
+    }
+
     pub fn get_thread(&self, thread_id: &str) -> Result<Option<AssistantThreadSummary>, HubError> {
         let conn = self
             .conn
             .lock()
             .map_err(|_| HubError::Internal("Khóa assistant.db bị poison.".into()))?;
         conn.query_row(
-            "SELECT thread_id, title, source, last_model, reasoning_effort, pinned, message_count, created_at_ms, updated_at_ms
+            "SELECT thread_id, title, source, last_model, reasoning_effort, pinned, message_count, project_id, created_at_ms, updated_at_ms
              FROM threads WHERE thread_id = ?1",
             params![thread_id],
-            |r| {
-                Ok(AssistantThreadSummary {
-                    thread_id: r.get(0)?,
-                    title: r.get(1)?,
-                    source: r.get(2)?,
-                    last_model: r.get(3)?,
-                    reasoning_effort: r.get(4)?,
-                    pinned: r.get::<_, i64>(5)? != 0,
-                    message_count: r.get::<_, i64>(6)?.max(0) as u64,
-                    created_at_ms: r.get::<_, i64>(7)?.max(0) as u64,
-                    updated_at_ms: r.get::<_, i64>(8)?.max(0) as u64,
-                })
-            },
+            map_thread_row,
         )
         .optional()
         .map_err(map_sqlite_err)
@@ -604,7 +826,7 @@ impl AssistantStore {
                 }
             }
             let Ok(mut stmt) = conn.prepare(
-                "SELECT thread_id, title, source, last_model, reasoning_effort, pinned, message_count, created_at_ms, updated_at_ms
+                "SELECT thread_id, title, source, last_model, reasoning_effort, pinned, message_count, project_id, created_at_ms, updated_at_ms
                  FROM threads
                  ORDER BY pinned DESC, updated_at_ms DESC",
             ) else {
@@ -636,11 +858,11 @@ impl AssistantStore {
         }
 
         let sql = if src.is_some() {
-            "SELECT thread_id, title, source, last_model, reasoning_effort, pinned, message_count, created_at_ms, updated_at_ms
+            "SELECT thread_id, title, source, last_model, reasoning_effort, pinned, message_count, project_id, created_at_ms, updated_at_ms
              FROM threads WHERE LOWER(source) = LOWER(?1)
              ORDER BY pinned DESC, updated_at_ms DESC LIMIT ?2"
         } else {
-            "SELECT thread_id, title, source, last_model, reasoning_effort, pinned, message_count, created_at_ms, updated_at_ms
+            "SELECT thread_id, title, source, last_model, reasoning_effort, pinned, message_count, project_id, created_at_ms, updated_at_ms
              FROM threads ORDER BY pinned DESC, updated_at_ms DESC LIMIT ?1"
         };
         let Ok(mut stmt) = conn.prepare(sql) else {
@@ -1043,6 +1265,28 @@ impl AssistantStore {
     }
 }
 
+fn map_project_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<AssistantProjectRecord> {
+    Ok(AssistantProjectRecord {
+        id: r.get(0)?,
+        name: r.get(1)?,
+        root_path: r.get(2)?,
+        default_model: r.get(3)?,
+        pinned: r.get::<_, i64>(4)? != 0,
+        created_at_ms: r.get::<_, i64>(5)?.max(0) as u64,
+        updated_at_ms: r.get::<_, i64>(6)?.max(0) as u64,
+    })
+}
+
+fn row_to_project(conn: &Connection, id: &str) -> Result<AssistantProjectRecord, HubError> {
+    conn.query_row(
+        "SELECT id, name, root_path, default_model, pinned, created_at_ms, updated_at_ms
+         FROM projects WHERE id = ?1",
+        params![id],
+        map_project_row,
+    )
+    .map_err(map_sqlite_err)
+}
+
 fn map_thread_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<AssistantThreadSummary> {
     Ok(AssistantThreadSummary {
         thread_id: r.get(0)?,
@@ -1052,14 +1296,15 @@ fn map_thread_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<AssistantThreadSumm
         reasoning_effort: r.get(4)?,
         pinned: r.get::<_, i64>(5)? != 0,
         message_count: r.get::<_, i64>(6)?.max(0) as u64,
-        created_at_ms: r.get::<_, i64>(7)?.max(0) as u64,
-        updated_at_ms: r.get::<_, i64>(8)?.max(0) as u64,
+        project_id: r.get(7)?,
+        created_at_ms: r.get::<_, i64>(8)?.max(0) as u64,
+        updated_at_ms: r.get::<_, i64>(9)?.max(0) as u64,
     })
 }
 
 fn row_to_thread(conn: &Connection, thread_id: &str) -> Result<AssistantThreadSummary, HubError> {
     conn.query_row(
-        "SELECT thread_id, title, source, last_model, reasoning_effort, pinned, message_count, created_at_ms, updated_at_ms
+        "SELECT thread_id, title, source, last_model, reasoning_effort, pinned, message_count, project_id, created_at_ms, updated_at_ms
          FROM threads WHERE thread_id = ?1",
         params![thread_id],
         map_thread_row,
@@ -1226,6 +1471,79 @@ mod tests {
             .expect("mem search");
         assert_eq!(mem_hits.len(), 1);
         assert_eq!(mem_hits[0].tag, "work");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn projects_crud_detach_on_delete_and_legacy_thread_migration() {
+        let tmp = std::env::temp_dir().join(format!("codex-hub-store-proj-{}", Uuid::new_v4()));
+        fs::create_dir_all(&tmp).expect("mkdir");
+        // Giả lập DB cũ chưa có cột project_id và chưa có bảng projects.
+        {
+            let db_path = tmp.join(ASSISTANT_DB_FILE);
+            let conn = Connection::open(&db_path).expect("open raw sqlite");
+            conn.execute_batch(
+                "CREATE TABLE threads (
+                    thread_id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    source TEXT NOT NULL DEFAULT 'desktop',
+                    last_model TEXT NOT NULL,
+                    reasoning_effort TEXT,
+                    pinned INTEGER NOT NULL DEFAULT 0,
+                    message_count INTEGER NOT NULL DEFAULT 0,
+                    unlocked_tools_json TEXT NOT NULL DEFAULT '[]',
+                    created_at_ms INTEGER NOT NULL,
+                    updated_at_ms INTEGER NOT NULL
+                );
+                INSERT INTO threads VALUES ('assistant:legacy_1', 'Cũ', 'desktop', 'gemini/auto', NULL, 0, 1, '[]', 1000, 1000);",
+            )
+            .expect("seed legacy db");
+        }
+
+        let store = AssistantStore::open(&tmp).expect("open migrated store");
+        let legacy_th = store
+            .get_thread("assistant:legacy_1")
+            .expect("get legacy")
+            .expect("exists");
+        assert_eq!(legacy_th.project_id, None);
+
+        let proj = store
+            .create_project("", "/tmp/demo-project", Some("gemini/auto"))
+            .expect("create project");
+        assert_eq!(proj.name, "demo-project");
+        assert!(!proj.pinned);
+
+        // Chặn trùng root_path
+        assert!(store
+            .create_project("Dup", "/tmp/demo-project", None)
+            .is_err());
+
+        let updated = store
+            .update_project(&proj.id, Some("Demo Đổi Tên"), Some(true), Some(None))
+            .expect("update project")
+            .expect("found");
+        assert_eq!(updated.name, "Demo Đổi Tên");
+        assert!(updated.pinned);
+        assert_eq!(updated.default_model, None);
+
+        let attached = store
+            .set_thread_project("assistant:legacy_1", Some(&proj.id))
+            .expect("attach")
+            .expect("found");
+        assert_eq!(attached.project_id.as_deref(), Some(proj.id.as_str()));
+
+        let list = store.list_projects().expect("list");
+        assert_eq!(list.len(), 1);
+
+        // Xóa project phải giữ lại thread và đặt project_id = NULL.
+        assert!(store.delete_project(&proj.id).expect("delete project"));
+        assert!(store.list_projects().expect("list after").is_empty());
+        let after = store
+            .get_thread("assistant:legacy_1")
+            .expect("get after")
+            .expect("thread preserved");
+        assert_eq!(after.project_id, None);
 
         let _ = fs::remove_dir_all(&tmp);
     }

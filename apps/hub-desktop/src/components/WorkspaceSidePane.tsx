@@ -1,0 +1,1119 @@
+import {
+  KeyboardEvent,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import {
+  AlertCircle,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  Copy,
+  ExternalLink,
+  FileCode2,
+  FileDiff,
+  Folder,
+  FolderOpen,
+  FolderPlus,
+  GitBranch,
+  Loader2,
+  Plus,
+  RefreshCw,
+  RotateCcw,
+  Search,
+  Sparkles,
+  Square,
+  Terminal as TerminalIcon,
+  Trash2,
+  X,
+} from "lucide-react";
+import {
+  AssistantProjectItem,
+  GitDiffFileItem,
+  GitDiffResponse,
+  hubApi,
+  ProjectFileResponse,
+  ProjectTreeEntry,
+  streamProjectTerminal,
+} from "../lib/api";
+import { useI18n } from "../lib/i18n";
+
+export type WorkspaceTabKind = "new" | "files" | "changes" | "terminal" | "file";
+
+export interface WorkspaceTabItem {
+  id: string;
+  kind: WorkspaceTabKind;
+  title: string;
+  filePath?: string;
+  startLine?: number;
+  endLine?: number;
+}
+
+interface TerminalLine {
+  id: number;
+  kind: "cmd" | "stdout" | "stderr" | "meta" | "exit";
+  text: string;
+  code?: number | null;
+}
+
+const TERM_HISTORY_KEY = "codex_hub_term_history_v1";
+
+function loadTerminalHistory(): string[] {
+  try {
+    const raw = window.localStorage.getItem(TERM_HISTORY_KEY);
+    if (!raw) return [];
+    const arr = JSON.parse(raw);
+    return Array.isArray(arr) ? arr.filter((x): x is string => typeof x === "string").slice(0, 50) : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveTerminalHistory(items: string[]): void {
+  try {
+    window.localStorage.setItem(TERM_HISTORY_KEY, JSON.stringify(items.slice(0, 50)));
+  } catch {
+    // Bỏ qua lỗi quota.
+  }
+}
+
+function fileBasename(p: string): string {
+  const clean = p.replace(/\\/g, "/");
+  const idx = clean.lastIndexOf("/");
+  return idx === -1 ? clean : clean.slice(idx + 1);
+}
+
+function shortenPath(p: string): string {
+  const parts = p.replace(/\\/g, "/").split("/").filter(Boolean);
+  if (parts.length <= 3) return parts.join(" / ");
+  return `… / ${parts.slice(-3).join(" / ")}`;
+}
+
+function formatSize(bytes: number): string {
+  if (!bytes) return "";
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function normalizeRelativeFilePath(raw: string, rootPath?: string): string {
+  let clean = raw.trim().replace(/\\/g, "/");
+  if (clean.startsWith("file://")) {
+    clean = clean.slice(7);
+    if (clean.startsWith("localhost/")) clean = clean.slice(9);
+  }
+  if (rootPath) {
+    const normRoot = rootPath.replace(/\\/g, "/").replace(/\/+$/, "");
+    if (clean.startsWith(normRoot + "/")) {
+      return clean.slice(normRoot.length + 1);
+    }
+  }
+  return clean.replace(/^\.\//, "");
+}
+
+function DiffBlock({ file }: { file: GitDiffFileItem }) {
+  const lines = useMemo(() => file.diff.replace(/\r\n/g, "\n").split("\n"), [file.diff]);
+  return (
+    <div className="ws-diff-body mono">
+      {lines.map((line, idx) => {
+        let cls = "ws-diff-line ctx";
+        if (line.startsWith("@@")) cls = "ws-diff-line hunk";
+        else if (line.startsWith("+") && !line.startsWith("+++")) cls = "ws-diff-line add";
+        else if (line.startsWith("-") && !line.startsWith("---")) cls = "ws-diff-line del";
+        return (
+          <div key={idx} className={cls}>
+            <span className="ws-diff-text">{line || " "}</span>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+export function WorkspaceSidePane({
+  project,
+  projects,
+  onSelectProject,
+  onAddProjectClick,
+  pendingOpenFile,
+  pendingTabSwitch,
+  onClosePane,
+  onAskAi,
+  onGitStatsChange,
+  notify,
+}: {
+  project: AssistantProjectItem | null;
+  projects: AssistantProjectItem[];
+  onSelectProject: (projectId: string) => void;
+  onAddProjectClick: () => void;
+  pendingOpenFile: { path: string; startLine?: number; endLine?: number; seq: number } | null;
+  pendingTabSwitch: { kind: "new" | "files" | "changes" | "terminal"; seq: number } | null;
+  onClosePane: () => void;
+  onAskAi: (promptText: string) => void;
+  onGitStatsChange?: (stats: { dirtyCount: number; totalAdded: number; totalDeleted: number }) => void;
+  notify: (msg: string) => void;
+}) {
+  const { t, lang } = useI18n();
+  const isVi = lang === "vi";
+
+  const [tabs, setTabs] = useState<WorkspaceTabItem[]>([
+    { id: "new", kind: "new", title: t("ws.newTab") },
+  ]);
+  const [activeTabId, setActiveTabId] = useState<string>("new");
+
+  // File tree & quick search
+  const [treeEntries, setTreeEntries] = useState<ProjectTreeEntry[]>([]);
+  const [treeLoading, setTreeLoading] = useState(false);
+  const [treeFilter, setTreeFilter] = useState("");
+  const [homeQuery, setHomeQuery] = useState("");
+
+  // File viewer cache by relative path
+  const [fileCache, setFileCache] = useState<Record<string, ProjectFileResponse>>({});
+  const [fileLoadingPath, setFileLoadingPath] = useState<string | null>(null);
+  const [fileErrors, setFileErrors] = useState<Record<string, string>>({});
+  const [openMenuOpen, setOpenMenuOpen] = useState(false);
+  const [copiedPath, setCopiedPath] = useState(false);
+  const codeScrollRef = useRef<HTMLDivElement | null>(null);
+  const openMenuRef = useRef<HTMLDivElement | null>(null);
+
+  // Git Review Changes
+  const [gitDiff, setGitDiff] = useState<GitDiffResponse | null>(null);
+  const [gitLoading, setGitLoading] = useState(false);
+  const [commitMsg, setCommitMsg] = useState("");
+  const [committing, setCommitting] = useState(false);
+  const [expandedDiffs, setExpandedDiffs] = useState<Record<string, boolean>>({});
+  const [confirmDiscardPath, setConfirmDiscardPath] = useState<string | null>(null);
+
+  // Terminal state
+  const [termLines, setTermLines] = useState<TerminalLine[]>([]);
+  const [termInput, setTermInput] = useState("");
+  const [termCwd, setTermCwd] = useState<string>(".");
+  const [termRunning, setTermRunning] = useState(false);
+  const [termRunId, setTermRunId] = useState<string | null>(null);
+  const [termHistory, setTermHistory] = useState<string[]>(loadTerminalHistory);
+  const [historyIdx, setHistoryIdx] = useState<number>(-1);
+  const termAbortRef = useRef<AbortController | null>(null);
+  const termScrollRef = useRef<HTMLDivElement | null>(null);
+  const termLineSeqRef = useRef(1);
+
+  const activeTab = useMemo(
+    () => tabs.find((x) => x.id === activeTabId) ?? tabs[0],
+    [tabs, activeTabId],
+  );
+
+  // Đóng dropdown Open in IDE khi click ngoài.
+  useEffect(() => {
+    if (!openMenuOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (openMenuRef.current && !openMenuRef.current.contains(e.target as Node)) {
+        setOpenMenuOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", onDown);
+    return () => document.removeEventListener("mousedown", onDown);
+  }, [openMenuOpen]);
+
+  // Reset cache khi đổi project.
+  useEffect(() => {
+    setTreeEntries([]);
+    setFileCache({});
+    setFileErrors({});
+    setGitDiff(null);
+    setExpandedDiffs({});
+    setConfirmDiscardPath(null);
+    setTermCwd(".");
+    setTermLines([]);
+    setTabs((prev) => {
+      const kept = prev.filter((x) => x.kind !== "file");
+      return kept.length > 0 ? kept : [{ id: "new", kind: "new", title: t("ws.newTab") }];
+    });
+    setActiveTabId((prev) => (prev.startsWith("file:") ? "new" : prev));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [project?.id]);
+
+  const loadTree = useCallback(
+    async (projectId: string, q?: string) => {
+      setTreeLoading(true);
+      try {
+        const res = await hubApi.getProjectTree(projectId, q);
+        setTreeEntries(res.entries);
+      } catch (e) {
+        notify((e as Error).message);
+      } finally {
+        setTreeLoading(false);
+      }
+    },
+    [notify],
+  );
+
+  const loadGitDiff = useCallback(
+    async (projectId: string) => {
+      setGitLoading(true);
+      try {
+        const res = await hubApi.getProjectGitDiff(projectId);
+        setGitDiff(res);
+        onGitStatsChange?.({
+          dirtyCount: res.files.length,
+          totalAdded: res.totalAdded,
+          totalDeleted: res.totalDeleted,
+        });
+        setExpandedDiffs((prev) => {
+          const next = { ...prev };
+          for (const f of res.files) {
+            if (next[f.path] === undefined) next[f.path] = true;
+          }
+          return next;
+        });
+      } catch (e) {
+        notify((e as Error).message);
+      } finally {
+        setGitLoading(false);
+      }
+    },
+    [notify, onGitStatsChange],
+  );
+
+  const loadFile = useCallback(
+    async (projectId: string, rawPath: string) => {
+      const norm = normalizeRelativeFilePath(rawPath, project?.rootPath);
+      setFileLoadingPath(norm);
+      setFileErrors((prev) => {
+        const copy = { ...prev };
+        delete copy[norm];
+        return copy;
+      });
+      try {
+        const res = await hubApi.readProjectFile(projectId, norm);
+        setFileCache((prev) => ({ ...prev, [norm]: res }));
+      } catch (e) {
+        setFileErrors((prev) => ({ ...prev, [norm]: (e as Error).message }));
+      } finally {
+        setFileLoadingPath((cur) => (cur === norm ? null : cur));
+      }
+    },
+    [project?.rootPath],
+  );
+
+  // Tự động tải git stats và tree khi chọn project.
+  useEffect(() => {
+    if (!project) {
+      onGitStatsChange?.({ dirtyCount: 0, totalAdded: 0, totalDeleted: 0 });
+      return;
+    }
+    void loadTree(project.id);
+    void loadGitDiff(project.id);
+  }, [project, loadTree, loadGitDiff, onGitStatsChange]);
+
+  const openKindTab = useCallback(
+    (kind: "new" | "files" | "changes" | "terminal") => {
+      const titleMap: Record<typeof kind, string> = {
+        new: t("ws.newTab"),
+        files: t("ws.files"),
+        changes: t("ws.changes"),
+        terminal: t("ws.terminal"),
+      };
+      setTabs((prev) => {
+        if (prev.some((x) => x.id === kind)) return prev;
+        return [...prev, { id: kind, kind, title: titleMap[kind] }];
+      });
+      setActiveTabId(kind);
+      if (project) {
+        if (kind === "files") void loadTree(project.id);
+        if (kind === "changes") void loadGitDiff(project.id);
+      }
+    },
+    [project, loadTree, loadGitDiff, t],
+  );
+
+  const openFileTab = useCallback(
+    (rawPath: string, startLine?: number, endLine?: number) => {
+      if (!project) {
+        notify(t("ws.noProjectHint"));
+        return;
+      }
+      const norm = normalizeRelativeFilePath(rawPath, project.rootPath);
+      const tabId = `file:${norm}`;
+      setTabs((prev) => {
+        const exists = prev.find((x) => x.id === tabId);
+        if (exists) {
+          return prev.map((x) => (x.id === tabId ? { ...x, startLine, endLine } : x));
+        }
+        return [
+          ...prev,
+          {
+            id: tabId,
+            kind: "file",
+            title: fileBasename(norm),
+            filePath: norm,
+            startLine,
+            endLine,
+          },
+        ];
+      });
+      setActiveTabId(tabId);
+      void loadFile(project.id, norm);
+    },
+    [project, loadFile, notify, t],
+  );
+
+  const closeTab = useCallback(
+    (tabId: string) => {
+      setTabs((prev) => {
+        const next = prev.filter((x) => x.id !== tabId);
+        if (next.length === 0) {
+          const fallback: WorkspaceTabItem = { id: "new", kind: "new", title: t("ws.newTab") };
+          setActiveTabId(fallback.id);
+          return [fallback];
+        }
+        if (activeTabId === tabId) {
+          setActiveTabId(next[next.length - 1].id);
+        }
+        return next;
+      });
+    },
+    [activeTabId, t],
+  );
+
+  // Nhận yêu cầu mở file từ clickable link trong khung Chat.
+  const lastFileSeqRef = useRef<number>(0);
+  useEffect(() => {
+    if (!pendingOpenFile || pendingOpenFile.seq === lastFileSeqRef.current) return;
+    lastFileSeqRef.current = pendingOpenFile.seq;
+    openFileTab(pendingOpenFile.path, pendingOpenFile.startLine, pendingOpenFile.endLine);
+  }, [pendingOpenFile, openFileTab]);
+
+  // Nhận yêu cầu chuyển tab nhanh (vd bấm "View changes" trong Chat).
+  const lastTabSeqRef = useRef<number>(0);
+  useEffect(() => {
+    if (!pendingTabSwitch || pendingTabSwitch.seq === lastTabSeqRef.current) return;
+    lastTabSeqRef.current = pendingTabSwitch.seq;
+    openKindTab(pendingTabSwitch.kind);
+  }, [pendingTabSwitch, openKindTab]);
+
+  // Cuộn tới dòng được highlight sau khi nạp xong nội dung file.
+  const activeFileData =
+    activeTab?.kind === "file" && activeTab.filePath ? fileCache[activeTab.filePath] : undefined;
+  useEffect(() => {
+    if (activeTab?.kind !== "file" || !activeTab.startLine || !activeFileData) return;
+    const timer = window.setTimeout(() => {
+      const targetEl = codeScrollRef.current?.querySelector(
+        `[data-line-no="${activeTab.startLine}"]`,
+      );
+      if (targetEl instanceof HTMLElement) {
+        targetEl.scrollIntoView({ block: "center", behavior: "smooth" });
+      }
+    }, 60);
+    return () => window.clearTimeout(timer);
+  }, [activeTab?.kind, activeTab?.filePath, activeTab?.startLine, activeFileData]);
+
+  // Auto-scroll terminal log xuống cuối.
+  useEffect(() => {
+    if (activeTab?.kind !== "terminal") return;
+    const el = termScrollRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [termLines, activeTab?.kind]);
+
+  const filteredTree = useMemo(() => {
+    const q = treeFilter.trim().toLowerCase();
+    if (!q) return treeEntries;
+    return treeEntries.filter(
+      (e) => !e.isDir && (e.path.toLowerCase().includes(q) || e.name.toLowerCase().includes(q)),
+    );
+  }, [treeEntries, treeFilter]);
+
+  const homeMatches = useMemo(() => {
+    const q = homeQuery.trim().toLowerCase();
+    if (!q) return [];
+    return treeEntries
+      .filter((e) => !e.isDir && (e.path.toLowerCase().includes(q) || e.name.toLowerCase().includes(q)))
+      .slice(0, 12);
+  }, [treeEntries, homeQuery]);
+
+  const handleOpenInIde = async (
+    target: "vscode" | "cursor" | "finder",
+    filePath?: string,
+    line?: number,
+  ) => {
+    if (!project) return;
+    setOpenMenuOpen(false);
+    try {
+      const res = await hubApi.openProjectInIde(project.id, target, filePath, line);
+      notify(res.message);
+    } catch (e) {
+      notify((e as Error).message);
+    }
+  };
+
+  const handleCommit = async () => {
+    if (!project || committing) return;
+    const msg = commitMsg.trim();
+    if (!msg) {
+      notify(t("ws.commitMsgRequired"));
+      return;
+    }
+    setCommitting(true);
+    try {
+      const res = await hubApi.commitProjectChanges(project.id, msg);
+      notify(res.message);
+      setCommitMsg("");
+      await loadGitDiff(project.id);
+    } catch (e) {
+      notify((e as Error).message);
+    } finally {
+      setCommitting(false);
+    }
+  };
+
+  const handleDiscard = async (filePath: string) => {
+    if (!project) return;
+    try {
+      const res = await hubApi.discardProjectChange(project.id, filePath);
+      notify(res.message);
+      setConfirmDiscardPath(null);
+      await loadGitDiff(project.id);
+      if (fileCache[filePath]) {
+        void loadFile(project.id, filePath);
+      }
+    } catch (e) {
+      notify((e as Error).message);
+    }
+  };
+
+  const pushTermLine = useCallback((kind: TerminalLine["kind"], text: string, code?: number | null) => {
+    const id = termLineSeqRef.current++;
+    setTermLines((prev) => {
+      const next = [...prev, { id, kind, text, code }];
+      return next.length > 600 ? next.slice(next.length - 600) : next;
+    });
+  }, []);
+
+  const handleRunTerminal = async () => {
+    if (!project || termRunning) return;
+    const cmd = termInput.trim();
+    if (!cmd) return;
+    setTermInput("");
+    setHistoryIdx(-1);
+    const nextHist = [cmd, ...termHistory.filter((x) => x !== cmd)].slice(0, 50);
+    setTermHistory(nextHist);
+    saveTerminalHistory(nextHist);
+
+    pushTermLine("cmd", `${termCwd === "." ? "" : `${termCwd} `}$ ${cmd}`);
+    setTermRunning(true);
+    const controller = new AbortController();
+    termAbortRef.current = controller;
+
+    try {
+      await streamProjectTerminal(
+        project.id,
+        cmd,
+        termCwd,
+        {
+          onMeta: (m) => {
+            setTermRunId(m.runId);
+            if (m.cwd) setTermCwd(m.cwd);
+          },
+          onStdout: (line) => pushTermLine("stdout", line),
+          onStderr: (line) => pushTermLine("stderr", line),
+          onError: (msg) => pushTermLine("stderr", msg),
+          onExit: (ev) => {
+            if (ev.cwd) setTermCwd(ev.cwd);
+            if (ev.cancelled) {
+              pushTermLine("exit", isVi ? "[Đã hủy lệnh]" : "[Command cancelled]", ev.code);
+            } else if (ev.timedOut) {
+              pushTermLine("exit", isVi ? "[Hết thời gian 120s]" : "[Timed out after 120s]", ev.code);
+            } else {
+              pushTermLine("exit", `exit ${ev.code ?? 0}`, ev.code);
+            }
+          },
+        },
+        controller.signal,
+      );
+      void loadGitDiff(project.id);
+    } catch (e) {
+      if ((e as Error).name !== "AbortError") {
+        pushTermLine("stderr", (e as Error).message);
+      }
+    } finally {
+      termAbortRef.current = null;
+      setTermRunId(null);
+      setTermRunning(false);
+    }
+  };
+
+  const handleStopTerminal = async () => {
+    if (project && termRunId) {
+      await hubApi.stopProjectTerminal(project.id, termRunId).catch(() => undefined);
+    }
+    termAbortRef.current?.abort();
+  };
+
+  const handleTermKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      void handleRunTerminal();
+      return;
+    }
+    if (e.key === "ArrowUp") {
+      e.preventDefault();
+      if (termHistory.length === 0) return;
+      const next = Math.min(termHistory.length - 1, historyIdx + 1);
+      setHistoryIdx(next);
+      setTermInput(termHistory[next]);
+      return;
+    }
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      if (historyIdx <= 0) {
+        setHistoryIdx(-1);
+        setTermInput("");
+        return;
+      }
+      const next = historyIdx - 1;
+      setHistoryIdx(next);
+      setTermInput(termHistory[next]);
+    }
+  };
+
+  const handleAskAiAboutError = () => {
+    const tail = termLines
+      .slice(-30)
+      .map((l) => l.text)
+      .join("\n");
+    if (!tail.trim()) return;
+    const prompt = isVi
+      ? `Mình vừa chạy lệnh trong project \`${project?.name ?? ""}\` và gặp kết quả sau, giúp mình kiểm tra và sửa lỗi nhé:\n\`\`\`text\n${tail}\n\`\`\``
+      : `I ran a command in project \`${project?.name ?? ""}\` and got this output. Please inspect and help fix it:\n\`\`\`text\n${tail}\n\`\`\``;
+    onAskAi(prompt);
+  };
+
+  const renderTabIcon = (kind: WorkspaceTabKind) => {
+    if (kind === "files") return <FolderOpen size={12} />;
+    if (kind === "changes") return <FileDiff size={12} />;
+    if (kind === "terminal") return <TerminalIcon size={12} />;
+    if (kind === "file") return <FileCode2 size={12} />;
+    return <Plus size={12} />;
+  };
+
+  const dirtyCount = gitDiff?.files.length ?? project?.dirtyCount ?? 0;
+
+  return (
+    <aside className="ws-side-pane" aria-label={t("ws.sidePaneAria")}>
+      {/* Thanh tab trên cùng */}
+      <div className="ws-tabbar">
+        <div className="ws-tabbar-scroll">
+          {tabs.map((tab) => {
+            const isActive = tab.id === activeTab?.id;
+            return (
+              <div
+                key={tab.id}
+                className={`ws-tab ${isActive ? "active" : ""}`}
+              >
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={isActive}
+                  className="ws-tab-btn"
+                  onClick={() => setActiveTabId(tab.id)}
+                >
+                  <span className="ws-tab-icon">{renderTabIcon(tab.kind)}</span>
+                  <span className="ws-tab-title">{tab.title}</span>
+                  {tab.kind === "changes" && dirtyCount > 0 && (
+                    <span className="ws-tab-badge">{dirtyCount}</span>
+                  )}
+                </button>
+                {tabs.length > 1 && (
+                  <button
+                    type="button"
+                    className="ws-tab-close"
+                    aria-label={t("ws.closeTab")}
+                    onClick={() => closeTab(tab.id)}
+                  >
+                    <X size={11} />
+                  </button>
+                )}
+              </div>
+            );
+          })}
+          <button
+            type="button"
+            className="ws-tab-add"
+            title={t("ws.newTab")}
+            aria-label={t("ws.newTab")}
+            onClick={() => openKindTab("new")}
+          >
+            <Plus size={13} />
+          </button>
+        </div>
+
+        <button
+          type="button"
+          className="chat-icon-btn ws-pane-close-btn"
+          title={t("ws.hideTab")}
+          aria-label={t("ws.hideTab")}
+          onClick={onClosePane}
+        >
+          <X size={14} />
+        </button>
+      </div>
+
+      {/* Nội dung chính */}
+      <div className="ws-pane-body">
+        {!project ? (
+          <div className="ws-empty-state">
+            <Folder size={24} className="ws-empty-icon" />
+            <div className="ws-empty-title">{t("ws.noProjectTitle")}</div>
+            <p className="ws-empty-desc">{t("ws.noProjectHint")}</p>
+            {projects.length > 0 && (
+              <div className="ws-empty-projects">
+                {projects.slice(0, 6).map((p) => (
+                  <button
+                    key={p.id}
+                    type="button"
+                    className="ws-empty-proj-btn"
+                    onClick={() => onSelectProject(p.id)}
+                  >
+                    <Folder size={13} />
+                    <span>{p.name}</span>
+                  </button>
+                ))}
+              </div>
+            )}
+            <button type="button" className="btn primary" onClick={onAddProjectClick}>
+              <FolderPlus size={14} />
+              <span>{t("ws.addProject")}</span>
+            </button>
+          </div>
+        ) : activeTab?.kind === "new" ? (
+          <div className="ws-home">
+            <div className="ws-home-proj-meta">
+              <Folder size={13} />
+              <strong>{project.name}</strong>
+              {gitDiff?.branch && (
+                <span className="ws-branch-chip">
+                  <GitBranch size={11} />
+                  {gitDiff.branch}
+                </span>
+              )}
+            </div>
+
+            <div className="ws-home-search">
+              <Search size={14} className="ws-search-icon" />
+              <input
+                className="input ws-home-search-input"
+                placeholder={t("ws.searchFilesPlaceholder")}
+                value={homeQuery}
+                onChange={(e) => setHomeQuery(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && homeMatches.length > 0) {
+                    openFileTab(homeMatches[0].path);
+                    setHomeQuery("");
+                  }
+                }}
+              />
+            </div>
+
+            {homeMatches.length > 0 && (
+              <div className="ws-home-results">
+                {homeMatches.map((entry) => (
+                  <button
+                    key={entry.path}
+                    type="button"
+                    className="ws-home-result-row"
+                    onClick={() => {
+                      openFileTab(entry.path);
+                      setHomeQuery("");
+                    }}
+                  >
+                    <FileCode2 size={13} />
+                    <span className="ws-home-result-name">{entry.name}</span>
+                    <span className="mono ws-home-result-path">{entry.path}</span>
+                  </button>
+                ))}
+              </div>
+            )}
+
+            <div className="ws-home-section-label">{t("ws.openQuick")}</div>
+            <div className="ws-home-cards">
+              <button
+                type="button"
+                className="ws-home-card"
+                onClick={() => openKindTab("terminal")}
+              >
+                <TerminalIcon size={18} />
+                <span>{t("ws.terminal")}</span>
+              </button>
+              <button
+                type="button"
+                className="ws-home-card"
+                onClick={() => openKindTab("files")}
+              >
+                <FolderOpen size={18} />
+                <span>{t("ws.files")}</span>
+              </button>
+              <button
+                type="button"
+                className="ws-home-card"
+                onClick={() => openKindTab("changes")}
+              >
+                <FileDiff size={18} />
+                <span>
+                  {t("ws.changes")}
+                  {dirtyCount > 0 ? ` (${dirtyCount})` : ""}
+                </span>
+              </button>
+            </div>
+          </div>
+        ) : activeTab?.kind === "files" ? (
+          <div className="ws-files-view">
+            <div className="ws-files-toolbar">
+              <div className="ws-files-search-wrap">
+                <Search size={13} className="ws-search-icon" />
+                <input
+                  className="input ws-files-filter"
+                  placeholder={t("ws.filterFiles")}
+                  value={treeFilter}
+                  onChange={(e) => setTreeFilter(e.target.value)}
+                />
+              </div>
+              <button
+                type="button"
+                className="chat-icon-btn"
+                title={t("ws.refresh")}
+                onClick={() => void loadTree(project.id)}
+              >
+                <RefreshCw size={13} className={treeLoading ? "chat-spin" : ""} />
+              </button>
+            </div>
+
+            <div className="ws-files-root-label">
+              <Folder size={12} />
+              <span>{project.name}</span>
+            </div>
+
+            <div className="ws-tree-list">
+              {treeLoading && treeEntries.length === 0 ? (
+                <div className="chat-empty-hint">{t("common.loading")}</div>
+              ) : filteredTree.length === 0 ? (
+                <div className="chat-empty-hint">{t("ws.noFilesMatch")}</div>
+              ) : (
+                filteredTree.map((entry) => (
+                  <button
+                    key={entry.path}
+                    type="button"
+                    className={`ws-tree-row ${entry.isDir ? "dir" : "file"}`}
+                    style={{ paddingLeft: 10 + entry.depth * 14 }}
+                    onClick={() => {
+                      if (!entry.isDir) openFileTab(entry.path);
+                    }}
+                  >
+                    {entry.isDir ? (
+                      <Folder size={13} className="ws-tree-icon dir" />
+                    ) : (
+                      <FileCode2 size={13} className="ws-tree-icon" />
+                    )}
+                    <span className="ws-tree-name">{entry.name}</span>
+                    {!entry.isDir && entry.sizeBytes > 0 && (
+                      <span className="ws-tree-size mono">{formatSize(entry.sizeBytes)}</span>
+                    )}
+                  </button>
+                ))
+              )}
+            </div>
+          </div>
+        ) : activeTab?.kind === "file" && activeTab.filePath ? (
+          <div className="ws-file-viewer">
+            <div className="ws-file-head">
+              <div className="ws-file-crumb mono" title={activeTab.filePath}>
+                {shortenPath(activeTab.filePath)}
+              </div>
+              <div className="ws-file-actions">
+                <button
+                  type="button"
+                  className="btn ws-mini-btn"
+                  onClick={() => openKindTab("changes")}
+                >
+                  <FileDiff size={12} />
+                  <span>{t("ws.showChanges")}</span>
+                </button>
+                <button
+                  type="button"
+                  className="chat-icon-btn"
+                  title={t("ws.copyPath")}
+                  onClick={() => {
+                    const full = activeFileData?.absolutePath ?? activeTab.filePath ?? "";
+                    void navigator.clipboard.writeText(full).catch(() => undefined);
+                    setCopiedPath(true);
+                    window.setTimeout(() => setCopiedPath(false), 1200);
+                  }}
+                >
+                  {copiedPath ? <Check size={13} /> : <Copy size={13} />}
+                </button>
+                <div ref={openMenuRef} className="ws-open-anchor">
+                  <button
+                    type="button"
+                    className="btn ws-mini-btn"
+                    onClick={() => setOpenMenuOpen((p) => !p)}
+                  >
+                    <ExternalLink size={12} />
+                    <span>{t("ws.openIde")}</span>
+                    <ChevronDown size={11} />
+                  </button>
+                  {openMenuOpen && (
+                    <div className="ws-open-menu">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void handleOpenInIde("vscode", activeTab.filePath, activeTab.startLine)
+                        }
+                      >
+                        VS Code
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void handleOpenInIde("cursor", activeTab.filePath, activeTab.startLine)
+                        }
+                      >
+                        Cursor
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleOpenInIde("finder", activeTab.filePath)}
+                      >
+                        Finder
+                      </button>
+                    </div>
+                  )}
+                </div>
+              </div>
+            </div>
+
+            {fileLoadingPath === activeTab.filePath && !activeFileData ? (
+              <div className="chat-empty-hint">
+                <Loader2 size={14} className="chat-spin" /> {t("common.loading")}
+              </div>
+            ) : fileErrors[activeTab.filePath] ? (
+              <div className="ws-error-box">
+                <AlertCircle size={15} />
+                <span>{fileErrors[activeTab.filePath]}</span>
+              </div>
+            ) : activeFileData?.isBinary ? (
+              <div className="chat-empty-hint">
+                {t("ws.binaryFile")} ({formatSize(activeFileData.sizeBytes)})
+              </div>
+            ) : activeFileData ? (
+              <div ref={codeScrollRef} className="ws-code-scroll mono">
+                {activeFileData.truncated && (
+                  <div className="ws-truncated-banner">{t("ws.fileTruncated")}</div>
+                )}
+                {activeFileData.content.split(/\r?\n/).map((line, idx) => {
+                  const lineNo = idx + 1;
+                  const hlStart = activeTab.startLine ?? 0;
+                  const hlEnd = activeTab.endLine ?? hlStart;
+                  const isHighlighted = hlStart > 0 && lineNo >= hlStart && lineNo <= hlEnd;
+                  return (
+                    <div
+                      key={lineNo}
+                      data-line-no={lineNo}
+                      className={`ws-code-line ${isHighlighted ? "highlight" : ""}`}
+                    >
+                      <span className="ws-line-no">{lineNo}</span>
+                      <span className="ws-line-text">{line || " "}</span>
+                    </div>
+                  );
+                })}
+              </div>
+            ) : null}
+          </div>
+        ) : activeTab?.kind === "changes" ? (
+          <div className="ws-changes-view">
+            <div className="ws-changes-head">
+              <div className="row" style={{ gap: 8, flexWrap: "nowrap" }}>
+                <span className="ws-changes-label">{t("ws.uncommitted")}</span>
+                {gitDiff?.isGitRepo && (
+                  <span className="ws-diff-stats mono">
+                    <span className="add">+{gitDiff.totalAdded}</span>
+                    <span className="del">-{gitDiff.totalDeleted}</span>
+                  </span>
+                )}
+              </div>
+              <button
+                type="button"
+                className="chat-icon-btn"
+                title={t("ws.refresh")}
+                onClick={() => void loadGitDiff(project.id)}
+              >
+                <RefreshCw size={13} className={gitLoading ? "chat-spin" : ""} />
+              </button>
+            </div>
+
+            {gitDiff?.isGitRepo && gitDiff.files.length > 0 && (
+              <div className="ws-commit-bar">
+                <input
+                  className="input ws-commit-input"
+                  placeholder={t("ws.commitPlaceholder")}
+                  value={commitMsg}
+                  onChange={(e) => setCommitMsg(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && !e.shiftKey) {
+                      e.preventDefault();
+                      void handleCommit();
+                    }
+                  }}
+                />
+                <button
+                  type="button"
+                  className="btn primary ws-commit-btn"
+                  disabled={committing || !commitMsg.trim()}
+                  onClick={() => void handleCommit()}
+                >
+                  {committing ? <Loader2 size={13} className="chat-spin" /> : null}
+                  <span>{t("ws.commitBtn")}</span>
+                </button>
+              </div>
+            )}
+
+            <div className="ws-changes-list">
+              {gitLoading && !gitDiff ? (
+                <div className="chat-empty-hint">{t("common.loading")}</div>
+              ) : gitDiff && !gitDiff.isGitRepo ? (
+                <div className="chat-empty-hint">{t("ws.notGitRepo")}</div>
+              ) : !gitDiff || gitDiff.files.length === 0 ? (
+                <div className="chat-empty-hint">{t("ws.noChanges")}</div>
+              ) : (
+                gitDiff.files.map((f) => {
+                  const isOpen = expandedDiffs[f.path] !== false;
+                  const confirming = confirmDiscardPath === f.path;
+                  return (
+                    <div key={f.path} className="ws-diff-card">
+                      <div
+                        className="ws-diff-card-head"
+                        onClick={() =>
+                          setExpandedDiffs((prev) => ({ ...prev, [f.path]: !isOpen }))
+                        }
+                      >
+                        <div className="ws-diff-file-info">
+                          {isOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                          <span className={`ws-git-badge st-${f.status === "?" ? "u" : f.status.toLowerCase()}`}>
+                            {f.status}
+                          </span>
+                          <span className="ws-diff-file-path mono" title={f.path}>
+                            {f.path}
+                          </span>
+                        </div>
+                        <div className="ws-diff-card-actions" onClick={(e) => e.stopPropagation()}>
+                          <span className="ws-diff-stats mono">
+                            <span className="add">+{f.added}</span>
+                            <span className="del">-{f.deleted}</span>
+                          </span>
+                          <button
+                            type="button"
+                            className="chat-icon-btn"
+                            title={t("ws.openFile")}
+                            onClick={() => openFileTab(f.path)}
+                          >
+                            <FileCode2 size={12} />
+                          </button>
+                          {confirming ? (
+                            <button
+                              type="button"
+                              className="btn danger ws-mini-btn"
+                              onClick={() => void handleDiscard(f.path)}
+                            >
+                              {t("ws.confirmDiscard")}
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              className="chat-icon-btn"
+                              title={t("ws.discard")}
+                              onClick={() => setConfirmDiscardPath(f.path)}
+                            >
+                              <RotateCcw size={12} />
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                      {isOpen && <DiffBlock file={f} />}
+                    </div>
+                  );
+                })
+              )}
+            </div>
+          </div>
+        ) : (
+          <div className="ws-terminal-view">
+            <div className="ws-term-toolbar">
+              <div className="ws-term-cwd mono" title={project.rootPath}>
+                <TerminalIcon size={12} />
+                <span>{termCwd}</span>
+                {termRunning && <span className="ws-term-live-dot" />}
+              </div>
+              <div className="ws-term-actions">
+                {termRunning && (
+                  <button
+                    type="button"
+                    className="btn danger ws-mini-btn"
+                    onClick={() => void handleStopTerminal()}
+                  >
+                    <Square size={10} />
+                    <span>{t("ws.termStop")}</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="btn ws-mini-btn"
+                  disabled={termLines.length === 0}
+                  onClick={handleAskAiAboutError}
+                >
+                  <Sparkles size={11} />
+                  <span>{t("ws.askAiError")}</span>
+                </button>
+                <button
+                  type="button"
+                  className="chat-icon-btn"
+                  title={t("ws.termClear")}
+                  onClick={() => setTermLines([])}
+                >
+                  <Trash2 size={12} />
+                </button>
+              </div>
+            </div>
+
+            <div ref={termScrollRef} className="ws-term-output mono">
+              {termLines.length === 0 ? (
+                <div className="ws-term-empty">{t("ws.termHint")}</div>
+              ) : (
+                termLines.map((l) => (
+                  <div
+                    key={l.id}
+                    className={`ws-term-line ${l.kind} ${
+                      l.kind === "exit" && (l.code ?? 0) !== 0 ? "fail" : ""
+                    }`}
+                  >
+                    {l.text || " "}
+                  </div>
+                ))
+              )}
+            </div>
+
+            <div className="ws-term-input-row">
+              <span className="ws-term-prompt mono">$</span>
+              <input
+                className="ws-term-input mono"
+                placeholder={t("ws.termPlaceholder")}
+                value={termInput}
+                disabled={termRunning}
+                onChange={(e) => setTermInput(e.target.value)}
+                onKeyDown={handleTermKeyDown}
+              />
+            </div>
+          </div>
+        )}
+      </div>
+    </aside>
+  );
+}

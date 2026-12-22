@@ -81,6 +81,15 @@ use crate::sse::{
     build_response_object, collect_custom_tool_names, emit_error_sse_events,
     emit_outcome_sse_events, make_heartbeat_event, make_sse_event, unix_now_sec,
 };
+use crate::workspace_routes::{
+    self, CreateProjectRequest, GitActionResponse, GitCommitRequest, GitDiffFileDto,
+    GitDiffResponse, GitDiscardRequest, OpenIdeRequest, ProjectFileResponse, ProjectItemDto,
+    ProjectTreeEntryDto, ProjectTreeResponse, ProjectsListResponse, TerminalRunRequest,
+    TerminalStopRequest, UpdateProjectRequest, ROUTE_ADMIN_PROJECTS, ROUTE_ADMIN_PROJECT_FILE,
+    ROUTE_ADMIN_PROJECT_GIT_COMMIT, ROUTE_ADMIN_PROJECT_GIT_DIFF, ROUTE_ADMIN_PROJECT_GIT_DISCARD,
+    ROUTE_ADMIN_PROJECT_ITEM, ROUTE_ADMIN_PROJECT_OPEN_IDE, ROUTE_ADMIN_PROJECT_TERMINAL_RUN,
+    ROUTE_ADMIN_PROJECT_TERMINAL_STOP, ROUTE_ADMIN_PROJECT_TREE,
+};
 use crate::ApiAppState;
 use axum::extract::State;
 use axum::http::StatusCode;
@@ -254,6 +263,18 @@ pub const REGISTERED_API_ROUTES: &[(&str, &str)] = &[
     ("post", ROUTE_ADMIN_UPDATER_IGNORE),
     ("get", ROUTE_ADMIN_DASHBOARD_SNAPSHOT),
     ("get", ROUTE_ADMIN_DASHBOARD_EVENTS),
+    ("get", ROUTE_ADMIN_PROJECTS),
+    ("post", ROUTE_ADMIN_PROJECTS),
+    ("patch", ROUTE_ADMIN_PROJECT_ITEM),
+    ("delete", ROUTE_ADMIN_PROJECT_ITEM),
+    ("get", ROUTE_ADMIN_PROJECT_TREE),
+    ("get", ROUTE_ADMIN_PROJECT_FILE),
+    ("post", ROUTE_ADMIN_PROJECT_OPEN_IDE),
+    ("get", ROUTE_ADMIN_PROJECT_GIT_DIFF),
+    ("post", ROUTE_ADMIN_PROJECT_GIT_COMMIT),
+    ("post", ROUTE_ADMIN_PROJECT_GIT_DISCARD),
+    ("post", ROUTE_ADMIN_PROJECT_TERMINAL_RUN),
+    ("post", ROUTE_ADMIN_PROJECT_TERMINAL_STOP),
 ];
 
 /// Khai báo security scheme `BearerAuth` chuẩn OpenAPI 3.0.3 cho nhóm `/admin/*`.
@@ -437,6 +458,18 @@ impl utoipa::Modify for BearerAuthAddon {
         polish_routes::admin_ignore_update,
         dashboard_routes::admin_dashboard_snapshot,
         dashboard_routes::admin_dashboard_events,
+        workspace_routes::admin_list_projects,
+        workspace_routes::admin_create_project,
+        workspace_routes::admin_update_project,
+        workspace_routes::admin_delete_project,
+        workspace_routes::admin_project_tree,
+        workspace_routes::admin_project_file,
+        workspace_routes::admin_project_open_ide,
+        workspace_routes::admin_project_git_diff,
+        workspace_routes::admin_project_git_commit,
+        workspace_routes::admin_project_git_discard,
+        workspace_routes::admin_project_terminal_run,
+        workspace_routes::admin_project_terminal_stop,
     ),
     components(schemas(
         OpenAiErrorBody,
@@ -557,6 +590,21 @@ impl utoipa::Modify for BearerAuthAddon {
         DashboardRecentEventDto,
         DashboardAssistantDto,
         DashboardSnapshotDto,
+        ProjectItemDto,
+        ProjectsListResponse,
+        CreateProjectRequest,
+        UpdateProjectRequest,
+        ProjectTreeEntryDto,
+        ProjectTreeResponse,
+        ProjectFileResponse,
+        OpenIdeRequest,
+        GitDiffFileDto,
+        GitDiffResponse,
+        GitCommitRequest,
+        GitDiscardRequest,
+        GitActionResponse,
+        TerminalRunRequest,
+        TerminalStopRequest,
     ))
 )]
 pub struct ApiDoc;

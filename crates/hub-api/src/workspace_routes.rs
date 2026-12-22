@@ -1,0 +1,1624 @@
+//! Các route quản lý Projects, File Tree/Viewer, Open in IDE, Git Review Changes và Light Terminal (SSE)
+//! cho khung Side Pane bên phải của Desktop Chat. Toàn bộ nằm dưới Bearer Auth + OpenAPI 3.0.3.
+
+use crate::schema::{hub_error_to_http, AdminActionResponse, OpenAiErrorEnvelope};
+use crate::ApiAppState;
+use axum::extract::{Path, Query, State};
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use futures_util::stream::Stream;
+use hub_assistant::local_tools::{is_command_denied, is_path_denied};
+use hub_assistant::AssistantProjectRecord;
+use hub_core::HubError;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::collections::HashMap;
+use std::convert::Infallible;
+use std::fs;
+use std::path::{Component, Path as FsPath, PathBuf};
+use std::process::{Command as StdCommand, Stdio};
+use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::process::Command as TokioCommand;
+use tokio::sync::{mpsc, oneshot};
+use utoipa::ToSchema;
+use uuid::Uuid;
+
+pub const ROUTE_ADMIN_PROJECTS: &str = "/admin/projects";
+pub const ROUTE_ADMIN_PROJECT_ITEM: &str = "/admin/projects/{id}";
+pub const ROUTE_ADMIN_PROJECT_TREE: &str = "/admin/projects/{id}/tree";
+pub const ROUTE_ADMIN_PROJECT_FILE: &str = "/admin/projects/{id}/file";
+pub const ROUTE_ADMIN_PROJECT_OPEN_IDE: &str = "/admin/projects/{id}/open-ide";
+pub const ROUTE_ADMIN_PROJECT_GIT_DIFF: &str = "/admin/projects/{id}/git-diff";
+pub const ROUTE_ADMIN_PROJECT_GIT_COMMIT: &str = "/admin/projects/{id}/git-commit";
+pub const ROUTE_ADMIN_PROJECT_GIT_DISCARD: &str = "/admin/projects/{id}/git-discard";
+pub const ROUTE_ADMIN_PROJECT_TERMINAL_RUN: &str = "/admin/projects/{id}/terminal/run";
+pub const ROUTE_ADMIN_PROJECT_TERMINAL_STOP: &str = "/admin/projects/{id}/terminal/stop";
+
+const MAX_FILE_READ_BYTES: usize = 256 * 1024;
+const MAX_UNTRACKED_DIFF_BYTES: u64 = 64 * 1024;
+const MAX_DIFF_FILES: usize = 80;
+const MAX_TERMINAL_OUTPUT_BYTES: usize = 512 * 1024;
+const TERMINAL_TIMEOUT_SECS: u64 = 120;
+const CWD_SENTINEL_PREFIX: &str = "__CODEX_HUB_CWD__:";
+
+const IGNORED_TREE_DIRS: &[&str] = &[
+    ".git",
+    "node_modules",
+    "target",
+    "dist",
+    "build",
+    ".next",
+    ".turbo",
+    "__pycache__",
+    ".venv",
+    ".DS_Store",
+];
+
+fn active_terminals() -> &'static Mutex<HashMap<String, oneshot::Sender<()>>> {
+    static ACTIVE_TERMINALS: OnceLock<Mutex<HashMap<String, oneshot::Sender<()>>>> =
+        OnceLock::new();
+    ACTIVE_TERMINALS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn err_resp(err: &HubError) -> Response {
+    let (status, env) = hub_error_to_http(err);
+    (status, Json(env)).into_response()
+}
+
+fn strip_file_scheme(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("file://") {
+        // Hỗ trợ file:///abs/path hoặc file://localhost/abs/path
+        rest.strip_prefix("localhost").unwrap_or(rest)
+    } else {
+        trimmed
+    }
+}
+
+fn percent_decode_path(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let h1 = (bytes[i + 1] as char).to_digit(16);
+            let h2 = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(a), Some(b)) = (h1, h2) {
+                out.push(((a << 4) | b) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn to_relative_posix(canon_root: &FsPath, target: &FsPath) -> String {
+    let rel = target.strip_prefix(canon_root).unwrap_or(target);
+    rel.components()
+        .filter_map(|c| match c {
+            Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn resolve_project_root(
+    state: &ApiAppState,
+    project_id: &str,
+) -> Result<(AssistantProjectRecord, PathBuf), HubError> {
+    let Some(store) = state.assistant.store() else {
+        return Err(HubError::Internal("assistant.db chưa sẵn sàng.".into()));
+    };
+    let Some(proj) = store.get_project(project_id)? else {
+        return Err(HubError::InvalidRequest(format!(
+            "Không tìm thấy project '{project_id}'."
+        )));
+    };
+    let raw_path = PathBuf::from(&proj.root_path);
+    if !raw_path.is_dir() {
+        return Err(HubError::InvalidRequest(format!(
+            "Thư mục project không còn tồn tại: '{}'.",
+            proj.root_path
+        )));
+    }
+    let canon = fs::canonicalize(&raw_path)
+        .map_err(|e| HubError::InvalidRequest(format!("Không thể xác thực đường dẫn: {e}")))?;
+    if is_path_denied(&canon) {
+        return Err(HubError::InvalidRequest(
+            "Thư mục project nằm trong vùng bảo mật bị chặn.".into(),
+        ));
+    }
+    Ok((proj, canon))
+}
+
+fn resolve_safe_project_path(
+    canon_root: &FsPath,
+    raw_rel_or_abs: &str,
+) -> Result<(PathBuf, String), HubError> {
+    let cleaned = percent_decode_path(strip_file_scheme(raw_rel_or_abs));
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return Err(HubError::InvalidRequest(
+            "Đường dẫn tệp không được để trống.".into(),
+        ));
+    }
+    let input_path = FsPath::new(trimmed);
+    let candidate = if input_path.is_absolute() {
+        input_path.to_path_buf()
+    } else {
+        // Loại bỏ tiền tố "./" nếu có.
+        let stripped = trimmed.strip_prefix("./").unwrap_or(trimmed);
+        canon_root.join(stripped)
+    };
+    let canon_target = fs::canonicalize(&candidate).map_err(|_| {
+        HubError::InvalidRequest(format!("Không tìm thấy tệp hoặc thư mục: '{trimmed}'."))
+    })?;
+    if !canon_target.starts_with(canon_root) {
+        return Err(HubError::InvalidRequest(
+            "Đường dẫn vượt ra ngoài thư mục project (bị chặn để bảo mật).".into(),
+        ));
+    }
+    if is_path_denied(&canon_target) {
+        return Err(HubError::InvalidRequest(
+            "Tệp nằm trong vùng bảo mật bị chặn (denylist).".into(),
+        ));
+    }
+    let rel = to_relative_posix(canon_root, &canon_target);
+    Ok((canon_target, rel))
+}
+
+fn validate_new_relative_or_existing_path(
+    canon_root: &FsPath,
+    raw_path: &str,
+) -> Result<(PathBuf, String), HubError> {
+    let trimmed = raw_path.trim().replace('\\', "/");
+    if trimmed.is_empty() {
+        return Err(HubError::InvalidRequest("Đường dẫn không hợp lệ.".into()));
+    }
+    let p = FsPath::new(&trimmed);
+    if p.is_absolute() {
+        return resolve_safe_project_path(canon_root, &trimmed);
+    }
+    let mut normalized = PathBuf::new();
+    for comp in p.components() {
+        match comp {
+            Component::Normal(s) => {
+                if s == ".git" {
+                    return Err(HubError::InvalidRequest(
+                        "Không cho phép thao tác trực tiếp vào thư mục .git.".into(),
+                    ));
+                }
+                normalized.push(s);
+            }
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(HubError::InvalidRequest(
+                    "Đường dẫn không được chứa '..' hoặc ký tự vượt root.".into(),
+                ));
+            }
+        }
+    }
+    if normalized.as_os_str().is_empty() {
+        return Err(HubError::InvalidRequest("Đường dẫn không hợp lệ.".into()));
+    }
+    let joined = canon_root.join(&normalized);
+    if joined.exists() {
+        let canon_target = fs::canonicalize(&joined)
+            .map_err(|e| HubError::InvalidRequest(format!("Không thể xác thực đường dẫn: {e}")))?;
+        if !canon_target.starts_with(canon_root) || is_path_denied(&canon_target) {
+            return Err(HubError::InvalidRequest(
+                "Đường dẫn vượt root project hoặc bị chặn bảo mật.".into(),
+            ));
+        }
+        return Ok((canon_target, to_relative_posix(canon_root, &joined)));
+    }
+    if is_path_denied(&joined) {
+        return Err(HubError::InvalidRequest(
+            "Đường dẫn nằm trong vùng bảo mật bị chặn.".into(),
+        ));
+    }
+    let rel = to_relative_posix(canon_root, &joined);
+    Ok((joined, rel))
+}
+
+fn quick_git_stats(root: &FsPath) -> (Option<String>, usize) {
+    if !root.is_dir() {
+        return (None, 0);
+    }
+    let branch = StdCommand::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["rev-parse", "--abbrev-ref", "HEAD"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty());
+    if branch.is_none() {
+        return (None, 0);
+    }
+    let dirty = StdCommand::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["status", "--porcelain=v1", "-uall"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .filter_map(|raw_line| {
+                    if raw_line.len() < 4 {
+                        return None;
+                    }
+                    let mut p = raw_line[3..].trim().to_string();
+                    if let Some((_, rhs)) = p.split_once(" -> ") {
+                        p = rhs.trim().to_string();
+                    }
+                    if p.starts_with('"') && p.ends_with('"') && p.len() >= 2 {
+                        p = p[1..p.len() - 1].to_string();
+                    }
+                    (!is_path_denied(&root.join(&p))).then_some(p)
+                })
+                .count()
+        })
+        .unwrap_or(0);
+    (branch, dirty)
+}
+
+fn guess_language(path: &FsPath) -> String {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "rs" => "rust",
+        "ts" => "typescript",
+        "tsx" => "tsx",
+        "js" | "mjs" | "cjs" => "javascript",
+        "jsx" => "jsx",
+        "json" => "json",
+        "toml" => "toml",
+        "yaml" | "yml" => "yaml",
+        "md" | "mdx" => "markdown",
+        "css" | "scss" => "css",
+        "html" | "htm" => "html",
+        "sh" | "zsh" | "bash" => "shell",
+        "sql" => "sql",
+        "xml" | "svg" => "xml",
+        "go" => "go",
+        "py" => "python",
+        "java" => "java",
+        "kt" => "kotlin",
+        "swift" => "swift",
+        "c" | "h" => "c",
+        "cpp" | "cc" | "hpp" => "cpp",
+        _ => "text",
+    }
+    .to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectItemDto {
+    pub id: String,
+    pub name: String,
+    pub root_path: String,
+    pub default_model: Option<String>,
+    pub pinned: bool,
+    pub exists: bool,
+    pub git_branch: Option<String>,
+    pub dirty_count: usize,
+    pub thread_count: u64,
+    pub created_at_ms: u64,
+    pub updated_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ProjectsListResponse {
+    pub object: String,
+    pub data: Vec<ProjectItemDto>,
+}
+
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateProjectRequest {
+    #[serde(default)]
+    pub name: String,
+    pub root_path: String,
+    #[serde(default)]
+    pub default_model: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateProjectRequest {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub pinned: Option<bool>,
+    #[serde(default)]
+    pub default_model: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ProjectTreeQuery {
+    pub q: Option<String>,
+    pub max_entries: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectTreeEntryDto {
+    pub path: String,
+    pub name: String,
+    pub is_dir: bool,
+    pub depth: usize,
+    pub size_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectTreeResponse {
+    pub project_id: String,
+    pub project_name: String,
+    pub root_path: String,
+    pub truncated: bool,
+    pub entries: Vec<ProjectTreeEntryDto>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ProjectFileQuery {
+    pub path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectFileResponse {
+    pub relative_path: String,
+    pub absolute_path: String,
+    pub file_name: String,
+    pub language: String,
+    pub content: String,
+    pub line_count: usize,
+    pub size_bytes: u64,
+    pub truncated: bool,
+    pub is_binary: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenIdeRequest {
+    pub target: String,
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub line: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct GitDiffFileDto {
+    pub path: String,
+    /// `M` (modified), `A` (added), `D` (deleted), `R` (renamed), `?` (untracked)
+    pub status: String,
+    pub staged: bool,
+    pub added: usize,
+    pub deleted: usize,
+    pub diff: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct GitDiffResponse {
+    pub is_git_repo: bool,
+    pub branch: Option<String>,
+    pub total_added: usize,
+    pub total_deleted: usize,
+    pub files: Vec<GitDiffFileDto>,
+}
+
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct GitCommitRequest {
+    pub message: String,
+    #[serde(default)]
+    pub paths: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct GitDiscardRequest {
+    pub path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct GitActionResponse {
+    pub ok: bool,
+    pub message: String,
+    pub output: String,
+}
+
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalRunRequest {
+    pub command: String,
+    #[serde(default)]
+    pub cwd: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalStopRequest {
+    pub run_id: String,
+}
+
+fn to_project_dto(
+    proj: AssistantProjectRecord,
+    thread_counts: &HashMap<String, u64>,
+) -> ProjectItemDto {
+    let p = FsPath::new(&proj.root_path);
+    let exists = p.is_dir();
+    let (git_branch, dirty_count) = if exists {
+        quick_git_stats(p)
+    } else {
+        (None, 0)
+    };
+    let thread_count = thread_counts.get(&proj.id).copied().unwrap_or(0);
+    ProjectItemDto {
+        id: proj.id,
+        name: proj.name,
+        root_path: proj.root_path,
+        default_model: proj.default_model,
+        pinned: proj.pinned,
+        exists,
+        git_branch,
+        dirty_count,
+        thread_count,
+        created_at_ms: proj.created_at_ms,
+        updated_at_ms: proj.updated_at_ms,
+    }
+}
+
+#[utoipa::path(
+    get,
+    path = "/admin/projects",
+    security(("BearerAuth" = [])),
+    responses((status = 200, body = ProjectsListResponse), (status = 500, body = OpenAiErrorEnvelope))
+)]
+pub async fn admin_list_projects(State(state): State<ApiAppState>) -> Response {
+    let Some(store) = state.assistant.store() else {
+        return Json(ProjectsListResponse {
+            object: "list".to_string(),
+            data: Vec::new(),
+        })
+        .into_response();
+    };
+    let projects = match store.list_projects() {
+        Ok(p) => p,
+        Err(err) => return err_resp(&err),
+    };
+    let threads = store.list_threads(None, None, 200);
+    let mut counts: HashMap<String, u64> = HashMap::new();
+    for th in threads {
+        if let Some(pid) = th.project_id {
+            *counts.entry(pid).or_insert(0) += 1;
+        }
+    }
+    let data = projects
+        .into_iter()
+        .map(|p| to_project_dto(p, &counts))
+        .collect();
+    Json(ProjectsListResponse {
+        object: "list".to_string(),
+        data,
+    })
+    .into_response()
+}
+
+#[utoipa::path(
+    post,
+    path = "/admin/projects",
+    security(("BearerAuth" = [])),
+    request_body = CreateProjectRequest,
+    responses((status = 200, body = ProjectItemDto), (status = 400, body = OpenAiErrorEnvelope))
+)]
+pub async fn admin_create_project(
+    State(state): State<ApiAppState>,
+    Json(req): Json<CreateProjectRequest>,
+) -> Response {
+    let Some(store) = state.assistant.store() else {
+        return err_resp(&HubError::Internal("assistant.db chưa sẵn sàng.".into()));
+    };
+    let raw = req.root_path.trim();
+    if raw.is_empty() {
+        return err_resp(&HubError::InvalidRequest(
+            "Vui lòng nhập đường dẫn thư mục project.".into(),
+        ));
+    }
+    // Hỗ trợ mở rộng "~/" thành thư mục home của người dùng.
+    let home_dir = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from);
+    let expanded = if let Some(rest) = raw.strip_prefix("~/") {
+        if let Some(home) = home_dir {
+            home.join(rest)
+        } else {
+            PathBuf::from(raw)
+        }
+    } else if raw == "~" {
+        home_dir.unwrap_or_else(|| PathBuf::from(raw))
+    } else {
+        PathBuf::from(raw)
+    };
+    if !expanded.is_dir() {
+        return err_resp(&HubError::InvalidRequest(format!(
+            "Thư mục không tồn tại hoặc không phải thư mục: '{}'.",
+            expanded.display()
+        )));
+    }
+    let canon = match fs::canonicalize(&expanded) {
+        Ok(c) => c,
+        Err(e) => {
+            return err_resp(&HubError::InvalidRequest(format!(
+                "Không thể chuẩn hóa đường dẫn project: {e}"
+            )))
+        }
+    };
+    if is_path_denied(&canon) {
+        return err_resp(&HubError::InvalidRequest(
+            "Không thể thêm thư mục nhạy cảm trong danh sách chặn bảo mật.".into(),
+        ));
+    }
+    let canon_str = canon.to_string_lossy().into_owned();
+    match store.create_project(&req.name, &canon_str, req.default_model.as_deref()) {
+        Ok(proj) => Json(to_project_dto(proj, &HashMap::new())).into_response(),
+        Err(err) => err_resp(&err),
+    }
+}
+
+#[utoipa::path(
+    patch,
+    path = "/admin/projects/{id}",
+    params(("id" = String, Path)),
+    security(("BearerAuth" = [])),
+    request_body = UpdateProjectRequest,
+    responses((status = 200, body = ProjectItemDto), (status = 400, body = OpenAiErrorEnvelope))
+)]
+pub async fn admin_update_project(
+    State(state): State<ApiAppState>,
+    Path(id): Path<String>,
+    Json(req): Json<UpdateProjectRequest>,
+) -> Response {
+    let Some(store) = state.assistant.store() else {
+        return err_resp(&HubError::Internal("assistant.db chưa sẵn sàng.".into()));
+    };
+    let model_patch = req.default_model.as_deref().map(|s| {
+        let t = s.trim();
+        if t.is_empty() || t.eq_ignore_ascii_case("default") {
+            None
+        } else {
+            Some(t)
+        }
+    });
+    match store.update_project(&id, req.name.as_deref(), req.pinned, model_patch) {
+        Ok(Some(proj)) => {
+            let threads = store.list_threads(None, None, 200);
+            let mut counts: HashMap<String, u64> = HashMap::new();
+            for th in threads {
+                if let Some(pid) = th.project_id {
+                    *counts.entry(pid).or_insert(0) += 1;
+                }
+            }
+            Json(to_project_dto(proj, &counts)).into_response()
+        }
+        Ok(None) => err_resp(&HubError::InvalidRequest(format!(
+            "Không tìm thấy project '{id}'."
+        ))),
+        Err(err) => err_resp(&err),
+    }
+}
+
+#[utoipa::path(
+    delete,
+    path = "/admin/projects/{id}",
+    params(("id" = String, Path)),
+    security(("BearerAuth" = [])),
+    responses((status = 200, body = AdminActionResponse), (status = 400, body = OpenAiErrorEnvelope))
+)]
+pub async fn admin_delete_project(
+    State(state): State<ApiAppState>,
+    Path(id): Path<String>,
+) -> Response {
+    let Some(store) = state.assistant.store() else {
+        return err_resp(&HubError::Internal("assistant.db chưa sẵn sàng.".into()));
+    };
+    match store.delete_project(&id) {
+        Ok(true) => Json(AdminActionResponse {
+            ok: true,
+            message: format!("Đã gỡ project '{id}' (giữ nguyên toàn bộ lịch sử chat)."),
+            count: Some(1),
+        })
+        .into_response(),
+        Ok(false) => err_resp(&HubError::InvalidRequest(format!(
+            "Không tìm thấy project '{id}'."
+        ))),
+        Err(err) => err_resp(&err),
+    }
+}
+
+fn walk_tree_recursive(
+    canon_root: &FsPath,
+    dir: &FsPath,
+    depth: usize,
+    query_lower: Option<&str>,
+    max_entries: usize,
+    entries: &mut Vec<ProjectTreeEntryDto>,
+    truncated: &mut bool,
+) {
+    if depth > 8 || entries.len() >= max_entries {
+        if entries.len() >= max_entries {
+            *truncated = true;
+        }
+        return;
+    }
+    let Ok(read_dir) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut children: Vec<(bool, String, PathBuf, u64)> = Vec::new();
+    for item in read_dir.flatten() {
+        let name = item.file_name().to_string_lossy().into_owned();
+        if IGNORED_TREE_DIRS.contains(&name.as_str()) {
+            continue;
+        }
+        let path = item.path();
+        if is_path_denied(&path) {
+            continue;
+        }
+        let Ok(ft) = item.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        let is_dir = ft.is_dir();
+        let size_bytes = if is_dir {
+            0
+        } else {
+            item.metadata().map(|m| m.len()).unwrap_or(0)
+        };
+        children.push((is_dir, name, path, size_bytes));
+    }
+    // Sắp xếp thư mục trước, file sau; cùng loại theo alphabet không phân biệt hoa thường.
+    children.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| a.1.to_ascii_lowercase().cmp(&b.1.to_ascii_lowercase()))
+    });
+    for (is_dir, name, path, size_bytes) in children {
+        if entries.len() >= max_entries {
+            *truncated = true;
+            return;
+        }
+        let rel = to_relative_posix(canon_root, &path);
+        if let Some(ql) = query_lower {
+            if !is_dir
+                && (rel.to_ascii_lowercase().contains(ql) || name.to_ascii_lowercase().contains(ql))
+            {
+                entries.push(ProjectTreeEntryDto {
+                    path: rel,
+                    name,
+                    is_dir: false,
+                    depth: 0,
+                    size_bytes,
+                });
+            }
+            if is_dir {
+                walk_tree_recursive(
+                    canon_root,
+                    &path,
+                    depth + 1,
+                    query_lower,
+                    max_entries,
+                    entries,
+                    truncated,
+                );
+            }
+        } else {
+            entries.push(ProjectTreeEntryDto {
+                path: rel,
+                name,
+                is_dir,
+                depth,
+                size_bytes,
+            });
+            if is_dir {
+                walk_tree_recursive(
+                    canon_root,
+                    &path,
+                    depth + 1,
+                    None,
+                    max_entries,
+                    entries,
+                    truncated,
+                );
+            }
+        }
+    }
+}
+
+#[utoipa::path(
+    get,
+    path = "/admin/projects/{id}/tree",
+    params(("id" = String, Path)),
+    security(("BearerAuth" = [])),
+    responses((status = 200, body = ProjectTreeResponse), (status = 400, body = OpenAiErrorEnvelope))
+)]
+pub async fn admin_project_tree(
+    State(state): State<ApiAppState>,
+    Path(id): Path<String>,
+    Query(q): Query<ProjectTreeQuery>,
+) -> Response {
+    let (proj, canon_root) = match resolve_project_root(&state, &id) {
+        Ok(pair) => pair,
+        Err(err) => return err_resp(&err),
+    };
+    let max_entries = q.max_entries.unwrap_or(500).clamp(50, 1500);
+    let query_lower =
+        q.q.as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_ascii_lowercase());
+    let mut entries = Vec::new();
+    let mut truncated = false;
+    walk_tree_recursive(
+        &canon_root,
+        &canon_root,
+        0,
+        query_lower.as_deref(),
+        max_entries,
+        &mut entries,
+        &mut truncated,
+    );
+    Json(ProjectTreeResponse {
+        project_id: proj.id,
+        project_name: proj.name,
+        root_path: canon_root.to_string_lossy().into_owned(),
+        truncated,
+        entries,
+    })
+    .into_response()
+}
+
+#[utoipa::path(
+    get,
+    path = "/admin/projects/{id}/file",
+    params(("id" = String, Path)),
+    security(("BearerAuth" = [])),
+    responses((status = 200, body = ProjectFileResponse), (status = 400, body = OpenAiErrorEnvelope))
+)]
+pub async fn admin_project_file(
+    State(state): State<ApiAppState>,
+    Path(id): Path<String>,
+    Query(q): Query<ProjectFileQuery>,
+) -> Response {
+    let (_, canon_root) = match resolve_project_root(&state, &id) {
+        Ok(pair) => pair,
+        Err(err) => return err_resp(&err),
+    };
+    let (canon_target, rel) = match resolve_safe_project_path(&canon_root, &q.path) {
+        Ok(pair) => pair,
+        Err(err) => return err_resp(&err),
+    };
+    if !canon_target.is_file() {
+        return err_resp(&HubError::InvalidRequest(format!(
+            "Đường dẫn không phải là tệp văn bản: '{rel}'."
+        )));
+    }
+    let raw_bytes = match fs::read(&canon_target) {
+        Ok(b) => b,
+        Err(e) => {
+            return err_resp(&HubError::Internal(format!(
+                "Không thể đọc tệp '{rel}': {e}"
+            )))
+        }
+    };
+    let size_bytes = raw_bytes.len() as u64;
+    let probe_len = raw_bytes.len().min(4096);
+    let is_binary = raw_bytes[..probe_len].contains(&0);
+    let file_name = canon_target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(&rel)
+        .to_string();
+    let language = guess_language(&canon_target);
+
+    if is_binary {
+        return Json(ProjectFileResponse {
+            relative_path: rel,
+            absolute_path: canon_target.to_string_lossy().into_owned(),
+            file_name,
+            language,
+            content: String::new(),
+            line_count: 0,
+            size_bytes,
+            truncated: false,
+            is_binary: true,
+        })
+        .into_response();
+    }
+
+    let truncated = raw_bytes.len() > MAX_FILE_READ_BYTES;
+    let slice = if truncated {
+        &raw_bytes[..MAX_FILE_READ_BYTES]
+    } else {
+        &raw_bytes[..]
+    };
+    let content = String::from_utf8_lossy(slice).into_owned();
+    let line_count = content.lines().count();
+    Json(ProjectFileResponse {
+        relative_path: rel,
+        absolute_path: canon_target.to_string_lossy().into_owned(),
+        file_name,
+        language,
+        content,
+        line_count,
+        size_bytes,
+        truncated,
+        is_binary: false,
+    })
+    .into_response()
+}
+
+#[utoipa::path(
+    post,
+    path = "/admin/projects/{id}/open-ide",
+    params(("id" = String, Path)),
+    security(("BearerAuth" = [])),
+    request_body = OpenIdeRequest,
+    responses((status = 200, body = AdminActionResponse), (status = 400, body = OpenAiErrorEnvelope))
+)]
+pub async fn admin_project_open_ide(
+    State(state): State<ApiAppState>,
+    Path(id): Path<String>,
+    Json(req): Json<OpenIdeRequest>,
+) -> Response {
+    let (_, canon_root) = match resolve_project_root(&state, &id) {
+        Ok(pair) => pair,
+        Err(err) => return err_resp(&err),
+    };
+    let target_path = if let Some(rel) = req.path.as_deref().filter(|s| !s.trim().is_empty()) {
+        match resolve_safe_project_path(&canon_root, rel) {
+            Ok((p, _)) => p,
+            Err(err) => return err_resp(&err),
+        }
+    } else {
+        canon_root.clone()
+    };
+    let target_str = target_path.to_string_lossy().into_owned();
+    let kind = req.target.trim().to_ascii_lowercase();
+
+    let spawn_ok = match kind.as_str() {
+        "vscode" => {
+            let mut cmd = StdCommand::new("code");
+            if let Some(line) = req.line.filter(|l| *l > 0) {
+                cmd.arg("-g").arg(format!("{target_str}:{line}"));
+            } else {
+                cmd.arg(&target_str);
+            }
+            if cmd.spawn().is_ok() {
+                true
+            } else {
+                #[cfg(target_os = "macos")]
+                {
+                    StdCommand::new("open")
+                        .args(["-a", "Visual Studio Code", &target_str])
+                        .spawn()
+                        .is_ok()
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    false
+                }
+            }
+        }
+        "cursor" => {
+            let mut cmd = StdCommand::new("cursor");
+            if let Some(line) = req.line.filter(|l| *l > 0) {
+                cmd.arg("-g").arg(format!("{target_str}:{line}"));
+            } else {
+                cmd.arg(&target_str);
+            }
+            if cmd.spawn().is_ok() {
+                true
+            } else {
+                #[cfg(target_os = "macos")]
+                {
+                    StdCommand::new("open")
+                        .args(["-a", "Cursor", &target_str])
+                        .spawn()
+                        .is_ok()
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    false
+                }
+            }
+        }
+        "finder" => {
+            #[cfg(target_os = "macos")]
+            {
+                if target_path.is_file() {
+                    StdCommand::new("open")
+                        .args(["-R", &target_str])
+                        .spawn()
+                        .is_ok()
+                } else {
+                    StdCommand::new("open").arg(&target_str).spawn().is_ok()
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                StdCommand::new("xdg-open").arg(&target_str).spawn().is_ok()
+            }
+        }
+        _ => {
+            return err_resp(&HubError::InvalidRequest(
+                "target phải là 'vscode', 'cursor' hoặc 'finder'.".into(),
+            ));
+        }
+    };
+
+    if spawn_ok {
+        Json(AdminActionResponse {
+            ok: true,
+            message: format!("Đã mở '{target_str}' bằng {kind}."),
+            count: None,
+        })
+        .into_response()
+    } else {
+        err_resp(&HubError::Internal(format!(
+            "Không tìm thấy ứng dụng '{kind}' trên máy."
+        )))
+    }
+}
+
+fn count_diff_lines(diff: &str) -> (usize, usize) {
+    let mut added = 0usize;
+    let mut deleted = 0usize;
+    for line in diff.lines() {
+        if line.starts_with("+++") || line.starts_with("---") || line.starts_with("@@") {
+            continue;
+        }
+        if line.starts_with('+') {
+            added += 1;
+        } else if line.starts_with('-') {
+            deleted += 1;
+        }
+    }
+    (added, deleted)
+}
+
+fn build_untracked_pseudo_diff(root: &FsPath, rel_path: &str) -> String {
+    let full = root.join(rel_path);
+    let Ok(meta) = fs::metadata(&full) else {
+        return String::new();
+    };
+    if !meta.is_file() || meta.len() > MAX_UNTRACKED_DIFF_BYTES {
+        return format!("@@ -0,0 +1 @@\n+ (tệp mới, {} bytes)", meta.len());
+    }
+    let Ok(bytes) = fs::read(&full) else {
+        return String::new();
+    };
+    let probe = bytes.len().min(2048);
+    if bytes[..probe].contains(&0) {
+        return format!("@@ -0,0 +1 @@\n+ (tệp nhị phân, {} bytes)", bytes.len());
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.is_empty() {
+        return "@@ -0,0 +0,0 @@".to_string();
+    }
+    let mut out = format!("@@ -0,0 +1,{} @@\n", lines.len());
+    for l in lines {
+        out.push('+');
+        out.push_str(l);
+        out.push('\n');
+    }
+    out
+}
+
+#[utoipa::path(
+    get,
+    path = "/admin/projects/{id}/git-diff",
+    params(("id" = String, Path)),
+    security(("BearerAuth" = [])),
+    responses((status = 200, body = GitDiffResponse), (status = 400, body = OpenAiErrorEnvelope))
+)]
+pub async fn admin_project_git_diff(
+    State(state): State<ApiAppState>,
+    Path(id): Path<String>,
+) -> Response {
+    let (_, canon_root) = match resolve_project_root(&state, &id) {
+        Ok(pair) => pair,
+        Err(err) => return err_resp(&err),
+    };
+    let is_repo = StdCommand::new("git")
+        .arg("-C")
+        .arg(&canon_root)
+        .args(["rev-parse", "--is-inside-work-tree"])
+        .output()
+        .ok()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if !is_repo {
+        return Json(GitDiffResponse {
+            is_git_repo: false,
+            branch: None,
+            total_added: 0,
+            total_deleted: 0,
+            files: Vec::new(),
+        })
+        .into_response();
+    }
+
+    let branch = StdCommand::new("git")
+        .arg("-C")
+        .arg(&canon_root)
+        .args(["rev-parse", "--abbrev-ref", "HEAD"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let status_out = match StdCommand::new("git")
+        .arg("-C")
+        .arg(&canon_root)
+        .args(["status", "--porcelain=v1", "-uall"])
+        .output()
+    {
+        Ok(o) if o.status.success() => o,
+        Ok(o) => {
+            return err_resp(&HubError::Internal(format!(
+                "git status thất bại: {}",
+                String::from_utf8_lossy(&o.stderr).trim()
+            )))
+        }
+        Err(e) => {
+            return err_resp(&HubError::Internal(format!("Không thể chạy git: {e}")));
+        }
+    };
+
+    let status_text = String::from_utf8_lossy(&status_out.stdout);
+    let mut files = Vec::new();
+    let mut total_added = 0usize;
+    let mut total_deleted = 0usize;
+
+    for raw_line in status_text.lines().take(MAX_DIFF_FILES) {
+        if raw_line.len() < 4 {
+            continue;
+        }
+        let code = &raw_line[..2];
+        let mut path_part = raw_line[3..].trim().to_string();
+        if let Some((_, rhs)) = path_part.split_once(" -> ") {
+            path_part = rhs.trim().to_string();
+        }
+        // Gỡ ngoặc kép khi git quote đường dẫn có khoảng trắng/Unicode.
+        if path_part.starts_with('"') && path_part.ends_with('"') && path_part.len() >= 2 {
+            path_part = path_part[1..path_part.len() - 1].to_string();
+        }
+        if is_path_denied(&canon_root.join(&path_part)) {
+            continue;
+        }
+        let bytes = code.as_bytes();
+        let x = bytes[0] as char;
+        let y = bytes[1] as char;
+        let (status, staged) = if code == "??" {
+            ("?".to_string(), false)
+        } else if x == 'A' || y == 'A' {
+            ("A".to_string(), x != ' ' && x != '?')
+        } else if x == 'D' || y == 'D' {
+            ("D".to_string(), x != ' ' && x != '?')
+        } else if x == 'R' || y == 'R' {
+            ("R".to_string(), x != ' ' && x != '?')
+        } else {
+            ("M".to_string(), x != ' ' && x != '?')
+        };
+
+        let diff = if code == "??" {
+            build_untracked_pseudo_diff(&canon_root, &path_part)
+        } else {
+            let mut out = StdCommand::new("git")
+                .arg("-C")
+                .arg(&canon_root)
+                .args(["diff", "HEAD", "--unified=3", "--", &path_part])
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+                .unwrap_or_default();
+            if out.trim().is_empty() && staged {
+                out = StdCommand::new("git")
+                    .arg("-C")
+                    .arg(&canon_root)
+                    .args(["diff", "--cached", "--unified=3", "--", &path_part])
+                    .output()
+                    .ok()
+                    .filter(|o| o.status.success())
+                    .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+                    .unwrap_or_default();
+            }
+            if out.trim().is_empty() {
+                out = StdCommand::new("git")
+                    .arg("-C")
+                    .arg(&canon_root)
+                    .args(["diff", "--unified=3", "--", &path_part])
+                    .output()
+                    .ok()
+                    .filter(|o| o.status.success())
+                    .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+                    .unwrap_or_default();
+            }
+            // Rút gọn header git diff đầu file cho gọn mắt.
+            if let Some(idx) = out.find("@@") {
+                out[idx..].to_string()
+            } else {
+                out
+            }
+        };
+
+        let (added, deleted) = count_diff_lines(&diff);
+        total_added += added;
+        total_deleted += deleted;
+        files.push(GitDiffFileDto {
+            path: path_part,
+            status,
+            staged,
+            added,
+            deleted,
+            diff,
+        });
+    }
+
+    Json(GitDiffResponse {
+        is_git_repo: true,
+        branch,
+        total_added,
+        total_deleted,
+        files,
+    })
+    .into_response()
+}
+
+#[utoipa::path(
+    post,
+    path = "/admin/projects/{id}/git-commit",
+    params(("id" = String, Path)),
+    security(("BearerAuth" = [])),
+    request_body = GitCommitRequest,
+    responses((status = 200, body = GitActionResponse), (status = 400, body = OpenAiErrorEnvelope))
+)]
+pub async fn admin_project_git_commit(
+    State(state): State<ApiAppState>,
+    Path(id): Path<String>,
+    Json(req): Json<GitCommitRequest>,
+) -> Response {
+    let (_, canon_root) = match resolve_project_root(&state, &id) {
+        Ok(pair) => pair,
+        Err(err) => return err_resp(&err),
+    };
+    let msg = req.message.trim();
+    if msg.is_empty() {
+        return err_resp(&HubError::InvalidRequest(
+            "Vui lòng nhập nội dung commit.".into(),
+        ));
+    }
+
+    let mut add_cmd = StdCommand::new("git");
+    add_cmd.arg("-C").arg(&canon_root).arg("add");
+    if req.paths.is_empty() {
+        add_cmd.arg("-A");
+    } else {
+        add_cmd.arg("--");
+        for p in &req.paths {
+            let (_, rel) = match validate_new_relative_or_existing_path(&canon_root, p) {
+                Ok(pair) => pair,
+                Err(err) => return err_resp(&err),
+            };
+            add_cmd.arg(rel);
+        }
+    }
+    match add_cmd.output() {
+        Ok(o) if !o.status.success() => {
+            return err_resp(&HubError::Internal(format!(
+                "git add thất bại: {}",
+                String::from_utf8_lossy(&o.stderr).trim()
+            )))
+        }
+        Err(e) => return err_resp(&HubError::Internal(format!("Không thể chạy git add: {e}"))),
+        _ => {}
+    }
+
+    match StdCommand::new("git")
+        .arg("-C")
+        .arg(&canon_root)
+        .args(["commit", "-m", msg])
+        .output()
+    {
+        Ok(o) if o.status.success() => {
+            let out = String::from_utf8_lossy(&o.stdout).trim().to_string();
+            Json(GitActionResponse {
+                ok: true,
+                message: "Đã commit thay đổi thành công.".to_string(),
+                output: out,
+            })
+            .into_response()
+        }
+        Ok(o) => {
+            let combined = format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&o.stdout).trim(),
+                String::from_utf8_lossy(&o.stderr).trim()
+            )
+            .trim()
+            .to_string();
+            err_resp(&HubError::InvalidRequest(format!(
+                "git commit không thành công: {combined}"
+            )))
+        }
+        Err(e) => err_resp(&HubError::Internal(format!(
+            "Không thể chạy git commit: {e}"
+        ))),
+    }
+}
+
+#[utoipa::path(
+    post,
+    path = "/admin/projects/{id}/git-discard",
+    params(("id" = String, Path)),
+    security(("BearerAuth" = [])),
+    request_body = GitDiscardRequest,
+    responses((status = 200, body = GitActionResponse), (status = 400, body = OpenAiErrorEnvelope))
+)]
+pub async fn admin_project_git_discard(
+    State(state): State<ApiAppState>,
+    Path(id): Path<String>,
+    Json(req): Json<GitDiscardRequest>,
+) -> Response {
+    let (_, canon_root) = match resolve_project_root(&state, &id) {
+        Ok(pair) => pair,
+        Err(err) => return err_resp(&err),
+    };
+    let (target_path, rel) = match validate_new_relative_or_existing_path(&canon_root, &req.path) {
+        Ok(pair) => pair,
+        Err(err) => return err_resp(&err),
+    };
+    let is_tracked = StdCommand::new("git")
+        .arg("-C")
+        .arg(&canon_root)
+        .args(["ls-files", "--error-unmatch", "--", &rel])
+        .output()
+        .ok()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+
+    if is_tracked {
+        // Thử git restore --staged --worktree trước (hỗ trợ cả staged + unstaged).
+        let restore_out = StdCommand::new("git")
+            .arg("-C")
+            .arg(&canon_root)
+            .args(["restore", "--staged", "--worktree", "--", &rel])
+            .output();
+        let ok = match restore_out {
+            Ok(ref o) if o.status.success() => true,
+            _ => StdCommand::new("git")
+                .arg("-C")
+                .arg(&canon_root)
+                .args(["checkout", "--", &rel])
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false),
+        };
+        if ok {
+            return Json(GitActionResponse {
+                ok: true,
+                message: format!("Đã hoàn tác thay đổi của '{rel}'."),
+                output: rel,
+            })
+            .into_response();
+        }
+        return err_resp(&HubError::Internal(format!(
+            "Không thể hoàn tác thay đổi của '{rel}'."
+        )));
+    }
+
+    if target_path.is_file() {
+        match fs::remove_file(&target_path) {
+            Ok(()) => Json(GitActionResponse {
+                ok: true,
+                message: format!("Đã xóa tệp mới chưa tracked '{rel}'."),
+                output: rel,
+            })
+            .into_response(),
+            Err(e) => err_resp(&HubError::Internal(format!(
+                "Không thể xóa tệp '{rel}': {e}"
+            ))),
+        }
+    } else {
+        err_resp(&HubError::InvalidRequest(format!(
+            "Không tìm thấy tệp để hoàn tác: '{rel}'."
+        )))
+    }
+}
+
+#[utoipa::path(
+    post,
+    path = "/admin/projects/{id}/terminal/run",
+    params(("id" = String, Path)),
+    security(("BearerAuth" = [])),
+    request_body = TerminalRunRequest,
+    responses((status = 200, description = "Luồng SSE stdout/stderr/exit cho terminal nhẹ"))
+)]
+pub async fn admin_project_terminal_run(
+    State(state): State<ApiAppState>,
+    Path(id): Path<String>,
+    Json(req): Json<TerminalRunRequest>,
+) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    let (sse_tx, sse_rx) = mpsc::unbounded_channel::<Event>();
+    let run_id = format!("term_{}", Uuid::new_v4().simple());
+
+    let project_root = resolve_project_root(&state, &id);
+    let command_text = req.command.trim().to_string();
+
+    tokio::spawn(async move {
+        let (_, canon_root) = match project_root {
+            Ok(pair) => pair,
+            Err(err) => {
+                let _ = sse_tx.send(
+                    Event::default()
+                        .event("error")
+                        .data(json!({ "message": err.to_string() }).to_string()),
+                );
+                return;
+            }
+        };
+        if command_text.is_empty() {
+            let _ = sse_tx.send(
+                Event::default()
+                    .event("error")
+                    .data(json!({ "message": "Lệnh không được để trống." }).to_string()),
+            );
+            return;
+        }
+        if is_command_denied(&command_text) {
+            let _ = sse_tx.send(
+                Event::default()
+                    .event("error")
+                    .data(
+                        json!({
+                            "message": "Lệnh bị chặn bởi bộ lọc an toàn (chạm vùng cấm hoặc lệnh phá hoại)."
+                        })
+                        .to_string(),
+                    ),
+            );
+            return;
+        }
+
+        let effective_cwd = match req.cwd.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(c) => match resolve_safe_project_path(&canon_root, c) {
+                Ok((p, _)) if p.is_dir() => p,
+                _ => canon_root.clone(),
+            },
+            None => canon_root.clone(),
+        };
+        let cwd_rel = to_relative_posix(&canon_root, &effective_cwd);
+        let _ = sse_tx.send(
+            Event::default().event("meta").data(
+                json!({
+                    "runId": run_id,
+                    "cwd": if cwd_rel.is_empty() { "." } else { &cwd_rel },
+                })
+                .to_string(),
+            ),
+        );
+
+        let wrapped_cmd = format!(
+            "{command_text}\n__codex_ec=$?\nprintf '\\n{CWD_SENTINEL_PREFIX}%s\\n' \"$(pwd)\"\nexit $__codex_ec"
+        );
+        let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
+        if let Ok(mut guard) = active_terminals().lock() {
+            guard.insert(run_id.clone(), cancel_tx);
+        }
+
+        let mut cmd = if cfg!(windows) {
+            let mut c = TokioCommand::new("powershell");
+            c.args(["-NoProfile", "-Command", &command_text]);
+            c
+        } else {
+            let mut c = TokioCommand::new("/bin/zsh");
+            c.args(["-lc", &wrapped_cmd]);
+            c
+        };
+        cmd.current_dir(&effective_cwd)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                if let Ok(mut guard) = active_terminals().lock() {
+                    guard.remove(&run_id);
+                }
+                let _ =
+                    sse_tx.send(Event::default().event("error").data(
+                        json!({ "message": format!("Không thể chạy lệnh: {e}") }).to_string(),
+                    ));
+                return;
+            }
+        };
+
+        let (line_tx, mut line_rx) = mpsc::unbounded_channel::<(bool, String)>();
+        if let Some(stdout) = child.stdout.take() {
+            let tx = line_tx.clone();
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(stdout).lines();
+                while let Ok(Some(line)) = reader.next_line().await {
+                    if tx.send((false, line)).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        if let Some(stderr) = child.stderr.take() {
+            let tx = line_tx.clone();
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(stderr).lines();
+                while let Ok(Some(line)) = reader.next_line().await {
+                    if tx.send((true, line)).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        drop(line_tx);
+
+        let mut total_bytes = 0usize;
+        let mut truncated_warned = false;
+        let mut cancelled = false;
+        let mut timed_out = false;
+        let mut next_cwd = effective_cwd.clone();
+        let deadline = tokio::time::sleep(Duration::from_secs(TERMINAL_TIMEOUT_SECS));
+        tokio::pin!(deadline);
+
+        let mut exit_code: Option<i32> = None;
+        let mut child_done = false;
+
+        loop {
+            tokio::select! {
+                _ = &mut cancel_rx, if !cancelled => {
+                    cancelled = true;
+                    let _ = child.kill().await;
+                    break;
+                }
+                _ = &mut deadline => {
+                    timed_out = true;
+                    let _ = child.kill().await;
+                    break;
+                }
+                msg = line_rx.recv() => {
+                    match msg {
+                        Some((is_err, line)) => {
+                            if !is_err {
+                                if let Some(raw_cwd) = line.strip_prefix(CWD_SENTINEL_PREFIX) {
+                                    let p = PathBuf::from(raw_cwd.trim());
+                                    if let Ok(c) = fs::canonicalize(&p) {
+                                        if c.starts_with(&canon_root) && c.is_dir() {
+                                            next_cwd = c;
+                                        }
+                                    }
+                                    continue;
+                                }
+                            }
+                            if total_bytes >= MAX_TERMINAL_OUTPUT_BYTES {
+                                if !truncated_warned {
+                                    truncated_warned = true;
+                                    let _ = sse_tx.send(
+                                        Event::default()
+                                            .event("stderr")
+                                            .data(json!({ "line": "[output bị cắt ở giới hạn 512 KB]" }).to_string()),
+                                    );
+                                }
+                                continue;
+                            }
+                            total_bytes += line.len() + 1;
+                            let ev_name = if is_err { "stderr" } else { "stdout" };
+                            let _ = sse_tx.send(
+                                Event::default()
+                                    .event(ev_name)
+                                    .data(json!({ "line": line }).to_string()),
+                            );
+                        }
+                        None => {
+                            if child_done {
+                                break;
+                            }
+                            if let Ok(status) = child.wait().await {
+                                exit_code = status.code();
+                            }
+                            child_done = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        if !child_done {
+            if let Ok(status) = child.wait().await {
+                exit_code = status.code();
+            }
+        }
+        if let Ok(mut guard) = active_terminals().lock() {
+            guard.remove(&run_id);
+        }
+        let next_cwd_rel = to_relative_posix(&canon_root, &next_cwd);
+        let _ = sse_tx.send(
+            Event::default().event("exit").data(
+                json!({
+                    "code": exit_code,
+                    "cancelled": cancelled,
+                    "timedOut": timed_out,
+                    "cwd": if next_cwd_rel.is_empty() { "." } else { &next_cwd_rel },
+                })
+                .to_string(),
+            ),
+        );
+    });
+
+    let stream = futures_util::stream::unfold(sse_rx, |mut rx| async {
+        rx.recv().await.map(|ev| (Ok::<Event, Infallible>(ev), rx))
+    });
+    Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
+}
+
+#[utoipa::path(
+    post,
+    path = "/admin/projects/{id}/terminal/stop",
+    params(("id" = String, Path)),
+    security(("BearerAuth" = [])),
+    request_body = TerminalStopRequest,
+    responses((status = 200, body = AdminActionResponse))
+)]
+pub async fn admin_project_terminal_stop(
+    Path(_id): Path<String>,
+    Json(req): Json<TerminalStopRequest>,
+) -> Json<AdminActionResponse> {
+    let tx_opt = active_terminals()
+        .lock()
+        .ok()
+        .and_then(|mut g| g.remove(req.run_id.trim()));
+    if let Some(tx) = tx_opt {
+        let _ = tx.send(());
+        Json(AdminActionResponse {
+            ok: true,
+            message: format!("Đã gửi tín hiệu dừng lệnh '{}'.", req.run_id),
+            count: Some(1),
+        })
+    } else {
+        Json(AdminActionResponse {
+            ok: false,
+            message: format!("Không tìm thấy tiến trình terminal '{}'.", req.run_id),
+            count: Some(0),
+        })
+    }
+}

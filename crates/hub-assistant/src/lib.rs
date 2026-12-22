@@ -28,8 +28,9 @@ pub use skills::{
     SkillItem, SkillsConfig, SkillsManager, SkillsSnapshot, SuggestedSkillDir, SKILLS_CONFIG_FILE,
 };
 pub use store::{
-    fold_vietnamese_search, AssistantMessageRecord, AssistantStore, MemorySearchBackend,
-    MemorySearchHit, NewAssistantMessage, SessionSearchHit, SqliteFts5Backend, ASSISTANT_DB_FILE,
+    fold_vietnamese_search, AssistantMessageRecord, AssistantProjectRecord, AssistantStore,
+    MemorySearchBackend, MemorySearchHit, NewAssistantMessage, SessionSearchHit, SqliteFts5Backend,
+    ASSISTANT_DB_FILE,
 };
 
 use hub_core::{
@@ -69,6 +70,44 @@ fn local_os_label() -> &'static str {
         "linux" => "Linux",
         other => other,
     }
+}
+
+/// Lấy nhanh nhánh Git và tóm tắt số tệp thay đổi (nếu `workspace` là một git repo).
+pub fn collect_git_context_summary(workspace: &Path) -> Option<(String, String)> {
+    let branch_out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(workspace)
+        .args(["rev-parse", "--abbrev-ref", "HEAD"])
+        .output()
+        .ok()?;
+    if !branch_out.status.success() {
+        return None;
+    }
+    let branch = String::from_utf8_lossy(&branch_out.stdout)
+        .trim()
+        .to_string();
+    if branch.is_empty() {
+        return None;
+    }
+    let status_out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(workspace)
+        .args(["status", "--porcelain=v1", "-uall"])
+        .output()
+        .ok();
+    let status_summary = match status_out {
+        Some(out) if out.status.success() => {
+            let text = String::from_utf8_lossy(&out.stdout);
+            let count = text.lines().filter(|l| !l.trim().is_empty()).count();
+            if count == 0 {
+                "clean".to_string()
+            } else {
+                format!("{count} modified/untracked files")
+            }
+        }
+        _ => "unknown".to_string(),
+    };
+    Some((branch, status_summary))
 }
 
 struct CachedMcpCatalog {
@@ -133,6 +172,8 @@ pub struct AssistantThreadSummary {
     #[serde(default)]
     pub pinned: bool,
     pub message_count: u64,
+    #[serde(default)]
+    pub project_id: Option<String>,
     #[serde(default)]
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
@@ -220,6 +261,8 @@ pub struct AssistantChatOptions<'a> {
     /// Chat/Topic mặc định khi `cronjob_manage` tạo lịch mới từ Telegram.
     pub default_delivery_chat_id: Option<i64>,
     pub default_delivery_topic_id: Option<i64>,
+    /// Ghi đè thư mục làm việc (`cwd`) cho lượt chat thuộc một Project cục bộ.
+    pub workspace_override: Option<PathBuf>,
 }
 
 impl std::fmt::Debug for AssistantChatOptions<'_> {
@@ -508,6 +551,7 @@ impl AssistantService {
                 reasoning_effort: reasoning_effort.map(str::to_string),
                 pinned: false,
                 message_count: 1,
+                project_id: None,
                 created_at_ms: now_ms,
                 updated_at_ms: now_ms,
             });
@@ -810,7 +854,44 @@ impl AssistantService {
         let enable_tools_mode = mcp_catalog.has_active_or_deferred()
             || effective_allow_exec
             || !learning_tool_schemas.is_empty();
-        let workspace = local_tools::resolve_assistant_workspace(&self.hub_home);
+        let scoped_thread_id = if chat_key.starts_with("assistant:") {
+            chat_key.to_string()
+        } else {
+            format!("assistant:{chat_key}")
+        };
+        let resolved_project_workspace: Option<(Option<String>, PathBuf)> =
+            if let Some(ws) = opts.workspace_override.clone() {
+                if ws.is_dir() {
+                    Some((None, ws))
+                } else {
+                    None
+                }
+            } else if let Some(store) = &self.store {
+                store
+                    .get_thread(&scoped_thread_id)
+                    .ok()
+                    .flatten()
+                    .and_then(|t| t.project_id)
+                    .and_then(|pid| {
+                        store.get_project(&pid).ok().flatten().and_then(|p| {
+                            let path = PathBuf::from(&p.root_path);
+                            if path.is_dir() && !local_tools::is_path_denied(&path) {
+                                Some((Some(p.name), path))
+                            } else {
+                                None
+                            }
+                        })
+                    })
+            } else {
+                None
+            };
+        let is_project_workspace = resolved_project_workspace.is_some();
+        let active_project_name = resolved_project_workspace
+            .as_ref()
+            .and_then(|(n, _)| n.clone());
+        let workspace = resolved_project_workspace
+            .map(|(_, p)| p)
+            .unwrap_or_else(|| local_tools::resolve_assistant_workspace(&self.hub_home));
         let media_dir = self.hub_home.join("assistant-inbox");
 
         let build_turn_tools_json = |catalog: &McpToolCatalog| -> Vec<Value> {
@@ -875,11 +956,26 @@ impl AssistantService {
             } else {
                 "Chế độ an toàn: đọc tệp qua `read_file` và gọi công cụ trong danh sách (chưa bật `exec_command`)."
             };
-            normalized.environment_context = Some(format!(
-                "- Thư mục làm việc (cwd): {}\n- Shell: {shell_name}\n- Thời gian: {}\n- Quyền chạy lệnh: {perm_label}",
-                workspace.display(),
-                format_vn_datetime_now(),
-            ));
+            let mut env_lines = vec![
+                format!("- Thư mục làm việc (cwd): {}", workspace.display()),
+                format!("- Shell: {shell_name}"),
+                format!("- Thời gian: {}", format_vn_datetime_now()),
+                format!("- Quyền chạy lệnh: {perm_label}"),
+            ];
+            if is_project_workspace {
+                if let Some(name) = active_project_name.as_deref() {
+                    env_lines.push(format!("- Project: {name}"));
+                }
+                if let Some((branch, status_summary)) = collect_git_context_summary(&workspace) {
+                    env_lines.push(format!("- Git branch: {branch}"));
+                    env_lines.push(format!("- Git status: {status_summary}"));
+                }
+                env_lines.push(
+                    "- Khi trích dẫn tệp mã nguồn trong phản hồi, hãy dùng link Markdown dạng `[tên_tệp](đường_dẫn_tương_đối#L10-L20)` để người dùng bấm mở thẳng ở Side Pane bên phải."
+                        .to_string(),
+                );
+            }
+            normalized.environment_context = Some(env_lines.join("\n"));
         }
         if normalized.permission_context.is_none() && enable_tools_mode {
             normalized.permission_context = Some(NormalizedPermissionContext {
@@ -902,11 +998,6 @@ impl AssistantService {
                 .collect();
         }
         let is_text_only = !enable_tools_mode;
-        let scoped_thread_id = if chat_key.starts_with("assistant:") {
-            chat_key.to_string()
-        } else {
-            format!("assistant:{chat_key}")
-        };
         let source_label = opts
             .source
             .map(str::trim)

@@ -5,6 +5,7 @@ import "./styles/base.css";
 import "./styles/shell.css";
 import "./styles/components.css";
 import "./styles/chat.css";
+import "./styles/workspace.css";
 import "./styles/pages.css";
 import { App } from "./App";
 import { applyThemeMode, loadThemeMode } from "./lib/theme";

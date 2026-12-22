@@ -19,11 +19,17 @@ import {
   ChevronRight,
   Clock,
   Copy,
+  FileDiff,
   FileText,
+  Folder,
+  FolderOpen,
+  FolderPlus,
   ImagePlus,
   Loader2,
   PanelLeftClose,
   PanelLeftOpen,
+  PanelRightClose,
+  PanelRightOpen,
   Pencil,
   Pin,
   PinOff,
@@ -40,6 +46,7 @@ import {
 } from "lucide-react";
 import {
   AssistantMessageItem,
+  AssistantProjectItem,
   AssistantThread,
   ChatAttachmentItem,
   DesktopImageInput,
@@ -57,8 +64,9 @@ import {
   SLASH_COMMANDS,
   SlashCommandDef,
 } from "./ChatCommandPalette";
-import { MarkdownView } from "./MarkdownView";
+import { FileLinkTarget, MarkdownView } from "./MarkdownView";
 import { ModelThinkingPicker } from "./ModelThinkingPicker";
+import { WorkspaceSidePane } from "./WorkspaceSidePane";
 
 type SourceFilter = "all" | "desktop" | "telegram" | "cron";
 
@@ -249,21 +257,40 @@ const MessageRow = memo(function MessageRow({
   m,
   isLastAssistant,
   sending,
+  hasActiveProject,
   onPreview,
   onRegenerate,
   onReusePrompt,
+  onOpenFileLink,
+  onViewChanges,
 }: {
   m: AssistantMessageItem;
   isLastAssistant: boolean;
   sending: boolean;
+  hasActiveProject: boolean;
   onPreview: (url: string, name: string) => void;
   onRegenerate: (messageId: number) => void;
   onReusePrompt: (text: string) => void;
+  onOpenFileLink: (target: FileLinkTarget) => void;
+  onViewChanges: () => void;
 }) {
   const { t } = useI18n();
   const [copied, setCopied] = useState(false);
   const isUser = m.role === "user";
   const tools = useMemo(() => (isUser ? [] : parseToolSummary(m.toolSummary)), [isUser, m.toolSummary]);
+  const maybeChangedFiles = useMemo(
+    () =>
+      hasActiveProject &&
+      tools.some((ev) => {
+        const lower = ev.toolName.toLowerCase();
+        return (
+          lower.includes("exec_command") ||
+          lower.includes("apply_patch") ||
+          lower.includes("write_file")
+        );
+      }),
+    [hasActiveProject, tools],
+  );
   const workedLabel =
     typeof m.workedMs === "number" && m.workedMs > 0
       ? `Worked ${(m.workedMs / 1000).toFixed(1)}s`
@@ -366,7 +393,23 @@ const MessageRow = memo(function MessageRow({
         <div className="chat-assistant-body">
           {tools.length > 0 && <ToolCallsCard tools={tools} />}
 
-          <MarkdownView content={m.content} />
+          {maybeChangedFiles && (
+            <div className="chat-view-changes-bar">
+              <span className="chat-view-changes-left">
+                <FileDiff size={13} />
+                <span>{t("ws.editedFilesHint")}</span>
+              </span>
+              <button
+                type="button"
+                className="btn ws-mini-btn"
+                onClick={onViewChanges}
+              >
+                {t("ws.viewChanges")}
+              </button>
+            </div>
+          )}
+
+          <MarkdownView content={m.content} onOpenFileLink={onOpenFileLink} />
 
           {m.attachments && m.attachments.length > 0 && (
             <div className="chat-att-grid">
@@ -442,6 +485,123 @@ export function AssistantChatTab({
   const isVi = lang === "vi";
 
   const [threads, setThreads] = useState<AssistantThread[]>([]);
+  const [projects, setProjects] = useState<AssistantProjectItem[]>([]);
+  const [selectedProjectId, setSelectedProjectId] = useState<string | null>(null);
+  const [expandedProjects, setExpandedProjects] = useState<Record<string, boolean>>({});
+  const [showAllProjThreads, setShowAllProjThreads] = useState<Record<string, boolean>>({});
+  const [confirmRemoveProjectId, setConfirmRemoveProjectId] = useState<string | null>(null);
+  const [addProjectModalOpen, setAddProjectModalOpen] = useState(false);
+  const [newProjectPath, setNewProjectPath] = useState("");
+  const [newProjectName, setNewProjectName] = useState("");
+  const [addingProject, setAddingProject] = useState(false);
+
+  const [sidePaneOpen, setSidePaneOpen] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem("codex_hub_ws_pane_open_v1") === "1";
+    } catch {
+      return false;
+    }
+  });
+  const [sidePaneWidth, setSidePaneWidth] = useState<number>(() => {
+    try {
+      const saved = Number(window.localStorage.getItem("codex_hub_ws_pane_width_v1"));
+      if (Number.isFinite(saved) && saved >= 360 && saved <= 680) return saved;
+    } catch {
+      // Bỏ qua lỗi quota.
+    }
+    return 480;
+  });
+  const [resizingPane, setResizingPane] = useState(false);
+  const [pendingOpenFile, setPendingOpenFile] = useState<{
+    path: string;
+    startLine?: number;
+    endLine?: number;
+    seq: number;
+  } | null>(null);
+  const [pendingTabSwitch, setPendingTabSwitch] = useState<{
+    kind: "new" | "files" | "changes" | "terminal";
+    seq: number;
+  } | null>(null);
+  const [gitStats, setGitStats] = useState<{
+    dirtyCount: number;
+    totalAdded: number;
+    totalDeleted: number;
+  }>({ dirtyCount: 0, totalAdded: 0, totalDeleted: 0 });
+  const wsSeqRef = useRef(1);
+
+  const toggleSidePane = useCallback(() => {
+    setSidePaneOpen((prev) => {
+      const next = !prev;
+      try {
+        window.localStorage.setItem("codex_hub_ws_pane_open_v1", next ? "1" : "0");
+      } catch {
+        // Bỏ qua lỗi quota.
+      }
+      return next;
+    });
+  }, []);
+
+  // Phím tắt ⌘\ (macOS) / Ctrl+\ để bật/tắt Side Pane bên phải.
+  useEffect(() => {
+    const onKey = (e: globalThis.KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key === "\\") {
+        e.preventDefault();
+        toggleSidePane();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [toggleSidePane]);
+
+  const loadProjects = useCallback(async () => {
+    try {
+      const res = await hubApi.listProjects();
+      setProjects(res.data);
+      setExpandedProjects((prev) => {
+        const next = { ...prev };
+        for (const p of res.data) {
+          if (next[p.id] === undefined) next[p.id] = true;
+        }
+        return next;
+      });
+      return res.data;
+    } catch {
+      return [];
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadProjects();
+  }, [loadProjects]);
+
+  const startPaneResize = useCallback(
+    (startX: number) => {
+      const startW = sidePaneWidth;
+      setResizingPane(true);
+      const onMove = (e: MouseEvent) => {
+        const delta = startX - e.clientX;
+        const clamped = Math.min(680, Math.max(360, startW + delta));
+        setSidePaneWidth(clamped);
+      };
+      const onUp = () => {
+        setResizingPane(false);
+        document.removeEventListener("mousemove", onMove);
+        document.removeEventListener("mouseup", onUp);
+        setSidePaneWidth((latest) => {
+          try {
+            window.localStorage.setItem("codex_hub_ws_pane_width_v1", String(latest));
+          } catch {
+            // Bỏ qua.
+          }
+          return latest;
+        });
+      };
+      document.addEventListener("mousemove", onMove);
+      document.addEventListener("mouseup", onUp);
+    },
+    [sidePaneWidth],
+  );
+
   const [threadListOpen, setThreadListOpen] = useState<boolean>(() => {
     try {
       return window.localStorage.getItem("codex_hub_chat_threads_open_v1") !== "0";
@@ -728,6 +888,96 @@ export function AssistantChatTab({
     [threads, activeThreadId],
   );
 
+  const activeProject = useMemo(() => {
+    if (activeThread?.projectId) {
+      return projects.find((p) => p.id === activeThread.projectId) ?? null;
+    }
+    if (selectedProjectId) {
+      return projects.find((p) => p.id === selectedProjectId) ?? null;
+    }
+    return null;
+  }, [activeThread?.projectId, selectedProjectId, projects]);
+
+  const pinnedThreads = useMemo(
+    () => (debouncedQuery ? [] : threads.filter((th) => th.pinned)),
+    [threads, debouncedQuery],
+  );
+  const projectThreadsMap = useMemo(() => {
+    const map: Record<string, AssistantThread[]> = {};
+    for (const th of threads) {
+      if (th.projectId) {
+        if (!map[th.projectId]) map[th.projectId] = [];
+        map[th.projectId].push(th);
+      }
+    }
+    return map;
+  }, [threads]);
+  const generalThreads = useMemo(
+    () =>
+      debouncedQuery
+        ? threads
+        : threads.filter((th) => !th.pinned && !th.projectId),
+    [threads, debouncedQuery],
+  );
+
+  const handleOpenFileLink = useCallback(
+    (target: FileLinkTarget) => {
+      if (!activeProject && target.path.startsWith("/")) {
+        const matched = projects.find((p) => {
+          const normRoot = p.rootPath.replace(/\/+$/, "");
+          return target.path.startsWith(normRoot + "/");
+        });
+        if (matched) setSelectedProjectId(matched.id);
+      }
+      setSidePaneOpen(true);
+      try {
+        window.localStorage.setItem("codex_hub_ws_pane_open_v1", "1");
+      } catch {
+        // Bỏ qua.
+      }
+      setPendingOpenFile({
+        path: target.path,
+        startLine: target.startLine,
+        endLine: target.endLine,
+        seq: wsSeqRef.current++,
+      });
+    },
+    [activeProject, projects],
+  );
+
+  const handleViewChanges = useCallback(() => {
+    setSidePaneOpen(true);
+    try {
+      window.localStorage.setItem("codex_hub_ws_pane_open_v1", "1");
+    } catch {
+      // Bỏ qua.
+    }
+    setPendingTabSwitch({ kind: "changes", seq: wsSeqRef.current++ });
+  }, []);
+
+  const handleAddProject = useCallback(async () => {
+    if (addingProject) return;
+    const rootPath = newProjectPath.trim();
+    if (!rootPath) return;
+    setAddingProject(true);
+    try {
+      const created = await hubApi.createProject({
+        name: newProjectName.trim() || undefined,
+        rootPath,
+      });
+      setAddProjectModalOpen(false);
+      setNewProjectPath("");
+      setNewProjectName("");
+      setSelectedProjectId(created.id);
+      await loadProjects();
+      notify(t("ws.projectAdded").replace("{name}", created.name));
+    } catch (e) {
+      notify((e as Error).message);
+    } finally {
+      setAddingProject(false);
+    }
+  }, [addingProject, newProjectPath, newProjectName, loadProjects, notify, t]);
+
   const enabledSkills = useMemo(
     () => (skillsSnap?.skills ?? []).filter((s) => s.enabled),
     [skillsSnap],
@@ -775,24 +1025,32 @@ export function AssistantChatTab({
     [activeThreadId, loadThreads],
   );
 
-  const createNewThread = useCallback(async (): Promise<string | null> => {
-    try {
-      const created = await hubApi.createAssistantThread({
-        model: selectedModel || defaultModel || "gemini/auto",
-        reasoningEffort: selectedEffort || null,
-      });
-      setLocalCards([]);
-      setHasMoreHistory(false);
-      setMessages([]);
-      setActiveThreadId(created.threadId);
-      await loadThreads();
-      textareaRef.current?.focus();
-      return created.threadId;
-    } catch (e) {
-      notify(t("assistant.chat.sendErr").replace("{e}", (e as Error).message));
-      return null;
-    }
-  }, [selectedModel, defaultModel, selectedEffort, loadThreads, notify, t]);
+  const createNewThread = useCallback(
+    async (projectIdOverride?: string | null): Promise<string | null> => {
+      try {
+        const targetPid =
+          projectIdOverride !== undefined ? projectIdOverride : activeProject?.id ?? null;
+        const created = await hubApi.createAssistantThread({
+          model: selectedModel || defaultModel || "gemini/auto",
+          reasoningEffort: selectedEffort || null,
+          projectId: targetPid,
+        });
+        if (targetPid) setSelectedProjectId(targetPid);
+        setLocalCards([]);
+        setHasMoreHistory(false);
+        setMessages([]);
+        setActiveThreadId(created.threadId);
+        await loadThreads();
+        void loadProjects();
+        textareaRef.current?.focus();
+        return created.threadId;
+      } catch (e) {
+        notify(t("assistant.chat.sendErr").replace("{e}", (e as Error).message));
+        return null;
+      }
+    },
+    [activeProject?.id, selectedModel, defaultModel, selectedEffort, loadThreads, loadProjects, notify, t],
+  );
 
   const addImageFiles = useCallback(
     async (files: FileList | File[]) => {
@@ -1212,6 +1470,7 @@ export function AssistantChatTab({
           reasoningEffort: selectedEffort || null,
           skillNames: skillsToSend,
           images: imagesToSend,
+          projectId: activeProject?.id ?? null,
         },
         {
           onMeta: (m) => {
@@ -1350,11 +1609,141 @@ export function AssistantChatTab({
     [sending],
   );
 
+  const renderThreadRow = (th: AssistantThread) => {
+    const isSelected = th.threadId === activeThreadId;
+    const isEditing = editingThreadId === th.threadId;
+    return (
+      <div
+        key={th.threadId}
+        className={`chat-thread-item ${isSelected ? "active" : ""}`}
+        onClick={() => {
+          if (!isEditing) {
+            setActiveThreadId(th.threadId);
+            if (th.projectId) setSelectedProjectId(th.projectId);
+          }
+        }}
+      >
+        <div className="chat-thread-top">
+          <span className={sourceBadgeClass(th.source)}>{sourceLabel(th.source)}</span>
+          {th.pinned && <Pin size={11} className="chat-pin-mark" />}
+          {isEditing ? (
+            <div className="row" style={{ flex: 1, gap: 4, flexWrap: "nowrap" }}>
+              <input
+                className="input"
+                style={{ height: 24, padding: "0 6px", fontSize: 12, flex: 1, minWidth: 0 }}
+                value={editingTitle}
+                autoFocus
+                onChange={(e) => setEditingTitle(e.target.value)}
+                onKeyDown={async (e) => {
+                  if (e.key === "Enter") {
+                    await hubApi
+                      .updateAssistantThread(th.threadId, { title: editingTitle })
+                      .catch(() => undefined);
+                    setEditingThreadId(null);
+                    await loadThreads();
+                  } else if (e.key === "Escape") {
+                    setEditingThreadId(null);
+                  }
+                }}
+              />
+              <button
+                type="button"
+                className="chat-icon-btn"
+                onClick={async (e) => {
+                  e.stopPropagation();
+                  await hubApi
+                    .updateAssistantThread(th.threadId, { title: editingTitle })
+                    .catch(() => undefined);
+                  setEditingThreadId(null);
+                  await loadThreads();
+                }}
+              >
+                <Check size={12} />
+              </button>
+            </div>
+          ) : (
+            <span className="chat-thread-title">{th.title}</span>
+          )}
+        </div>
+
+        <div className="chat-thread-meta">
+          <span className="mono chat-thread-model">{th.lastModel}</span>
+          <span>
+            {th.messageCount} · {formatRelativeTime(th.updatedAtMs, isVi)}
+          </span>
+        </div>
+
+        {!isEditing && (
+          <div className="chat-thread-actions" onClick={(e) => e.stopPropagation()}>
+            <button
+              type="button"
+              className="chat-icon-btn"
+              title={th.pinned ? t("assistant.chat.unpin") : t("assistant.chat.pin")}
+              onClick={async () => {
+                await hubApi
+                  .updateAssistantThread(th.threadId, { pinned: !th.pinned })
+                  .catch(() => undefined);
+                await loadThreads();
+              }}
+            >
+              {th.pinned ? <PinOff size={12} /> : <Pin size={12} />}
+            </button>
+            <button
+              type="button"
+              className="chat-icon-btn"
+              title={t("assistant.chat.rename")}
+              onClick={() => {
+                setEditingThreadId(th.threadId);
+                setEditingTitle(th.title);
+              }}
+            >
+              <Pencil size={12} />
+            </button>
+            {confirmDeleteId === th.threadId ? (
+              <button
+                type="button"
+                className="chat-icon-btn danger"
+                title={t("assistant.confirmDelete")}
+                onClick={async () => {
+                  try {
+                    await hubApi.deleteAssistantThread(th.threadId);
+                    setConfirmDeleteId(null);
+                    if (activeThreadId === th.threadId) {
+                      setActiveThreadId(null);
+                      setMessages([]);
+                    }
+                    notify(t("assistant.threadDeleted"));
+                    await loadThreads();
+                  } catch (e) {
+                    notify(
+                      t("assistant.threadDeleteErr").replace("{e}", (e as Error).message),
+                    );
+                  }
+                }}
+              >
+                <Check size={12} />
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="chat-icon-btn"
+                title={t("assistant.deleteThread")}
+                onClick={() => setConfirmDeleteId(th.threadId)}
+              >
+                <Trash2 size={12} />
+              </button>
+            )}
+          </div>
+        )}
+      </div>
+    );
+  };
+
   return (
     <div
       className={`chat-layout ${fullBleed ? "full-bleed" : ""} ${
         threadListOpen ? "" : "threads-collapsed"
-      } ${isDragging ? "dragging" : ""}`}
+      } ${sidePaneOpen ? "with-side-pane" : ""} ${isDragging ? "dragging" : ""}`}
       onDragOver={(e) => {
         e.preventDefault();
         setIsDragging(true);
@@ -1417,137 +1806,155 @@ export function AssistantChatTab({
         </div>
 
         <div className="chat-thread-list">
-          {threads.length === 0 ? (
-            <div className="chat-empty-hint">{t("assistant.chat.noThreads")}</div>
-          ) : (
-            threads.map((th) => {
-              const isSelected = th.threadId === activeThreadId;
-              const isEditing = editingThreadId === th.threadId;
-              return (
-                <div
-                  key={th.threadId}
-                  className={`chat-thread-item ${isSelected ? "active" : ""}`}
-                  onClick={() => !isEditing && setActiveThreadId(th.threadId)}
+          {/* Nhóm Ghim */}
+          {pinnedThreads.length > 0 && (
+            <div className="chat-section-block">
+              <div className="chat-section-head">
+                <span>{t("ws.pinnedSection")}</span>
+              </div>
+              {pinnedThreads.map((th) => renderThreadRow(th))}
+            </div>
+          )}
+
+          {/* Nhóm Projects (giống Codex Desktop) */}
+          {!debouncedQuery && (
+            <div className="chat-section-block">
+              <div className="chat-section-head">
+                <span>{t("ws.projectsSection")}</span>
+                <button
+                  type="button"
+                  className="chat-icon-btn"
+                  title={t("ws.addProject")}
+                  aria-label={t("ws.addProject")}
+                  onClick={() => setAddProjectModalOpen(true)}
                 >
-                  <div className="chat-thread-top">
-                    <span className={sourceBadgeClass(th.source)}>{sourceLabel(th.source)}</span>
-                    {th.pinned && <Pin size={11} className="chat-pin-mark" />}
-                    {isEditing ? (
-                      <div className="row" style={{ flex: 1, gap: 4, flexWrap: "nowrap" }}>
-                        <input
-                          className="input"
-                          style={{ height: 24, padding: "0 6px", fontSize: 12, flex: 1, minWidth: 0 }}
-                          value={editingTitle}
-                          autoFocus
-                          onChange={(e) => setEditingTitle(e.target.value)}
-                          onKeyDown={async (e) => {
-                            if (e.key === "Enter") {
-                              await hubApi
-                                .updateAssistantThread(th.threadId, { title: editingTitle })
-                                .catch(() => undefined);
-                              setEditingThreadId(null);
-                              await loadThreads();
-                            } else if (e.key === "Escape") {
-                              setEditingThreadId(null);
-                            }
-                          }}
-                        />
+                  <FolderPlus size={13} />
+                </button>
+              </div>
+              {projects.map((p) => {
+                const isExpanded = expandedProjects[p.id] !== false;
+                const pThreads = projectThreadsMap[p.id] ?? [];
+                const showAll = showAllProjThreads[p.id] === true;
+                const visibleThreads = showAll ? pThreads : pThreads.slice(0, 5);
+                const isActiveProj = activeProject?.id === p.id;
+                const hasActiveChildThread = Boolean(
+                  activeThread && activeThread.projectId === p.id,
+                );
+                const isProjectSelectedAlone =
+                  isActiveProj && (!hasActiveChildThread || !isExpanded);
+                const isConfirmRm = confirmRemoveProjectId === p.id;
+                return (
+                  <div
+                    key={p.id}
+                    className={`chat-project-group ${
+                      hasActiveChildThread && isExpanded ? "has-active-child" : ""
+                    }`}
+                  >
+                    <div
+                      className={`chat-project-row ${
+                        isProjectSelectedAlone
+                          ? "active"
+                          : hasActiveChildThread && isExpanded
+                            ? "has-active-child"
+                            : ""
+                      }`}
+                      onClick={() => {
+                        setSelectedProjectId(p.id);
+                        setExpandedProjects((prev) => ({ ...prev, [p.id]: !isExpanded }));
+                      }}
+                    >
+                      <div className="chat-project-row-left">
+                        {isExpanded ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+                        {isExpanded ? (
+                          <FolderOpen size={13} className="chat-project-folder-icon" />
+                        ) : (
+                          <Folder size={13} className="chat-project-folder-icon" />
+                        )}
+                        <span className="chat-project-name" title={p.rootPath}>
+                          {p.name}
+                        </span>
+                        {p.dirtyCount > 0 && (
+                          <span className="chat-project-dirty">{p.dirtyCount}</span>
+                        )}
+                      </div>
+                      <div className="chat-project-actions" onClick={(e) => e.stopPropagation()}>
                         <button
                           type="button"
                           className="chat-icon-btn"
-                          onClick={async (e) => {
-                            e.stopPropagation();
-                            await hubApi
-                              .updateAssistantThread(th.threadId, { title: editingTitle })
-                              .catch(() => undefined);
-                            setEditingThreadId(null);
-                            await loadThreads();
-                          }}
+                          title={t("ws.newChatInProject")}
+                          onClick={() => void createNewThread(p.id)}
                         >
-                          <Check size={12} />
+                          <Plus size={12} />
                         </button>
+                        {isConfirmRm ? (
+                          <button
+                            type="button"
+                            className="chat-icon-btn danger"
+                            title={t("ws.confirmRemoveProject")}
+                            onClick={async () => {
+                              try {
+                                await hubApi.deleteProject(p.id);
+                                setConfirmRemoveProjectId(null);
+                                if (selectedProjectId === p.id) setSelectedProjectId(null);
+                                notify(t("ws.projectRemoved"));
+                                await loadProjects();
+                                await loadThreads();
+                              } catch (e) {
+                                notify((e as Error).message);
+                              }
+                            }}
+                          >
+                            <Check size={12} />
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            className="chat-icon-btn"
+                            title={t("ws.removeProject")}
+                            onClick={() => setConfirmRemoveProjectId(p.id)}
+                          >
+                            <Trash2 size={11} />
+                          </button>
+                        )}
                       </div>
-                    ) : (
-                      <span className="chat-thread-title">{th.title}</span>
+                    </div>
+                    {isExpanded && pThreads.length > 0 && (
+                      <div className="chat-project-threads">
+                        {visibleThreads.map((th) => renderThreadRow(th))}
+                        {pThreads.length > 5 && !showAll && (
+                          <button
+                            type="button"
+                            className="chat-show-more-btn"
+                            onClick={() =>
+                              setShowAllProjThreads((prev) => ({ ...prev, [p.id]: true }))
+                            }
+                          >
+                            {t("ws.showMore").replace("{n}", String(pThreads.length - 5))}
+                          </button>
+                        )}
+                      </div>
                     )}
                   </div>
-
-                  <div className="chat-thread-meta">
-                    <span className="mono chat-thread-model">{th.lastModel}</span>
-                    <span>
-                      {th.messageCount} · {formatRelativeTime(th.updatedAtMs, isVi)}
-                    </span>
-                  </div>
-
-                  {!isEditing && (
-                    <div className="chat-thread-actions" onClick={(e) => e.stopPropagation()}>
-                      <button
-                        type="button"
-                        className="chat-icon-btn"
-                        title={th.pinned ? t("assistant.chat.unpin") : t("assistant.chat.pin")}
-                        onClick={async () => {
-                          await hubApi
-                            .updateAssistantThread(th.threadId, { pinned: !th.pinned })
-                            .catch(() => undefined);
-                          await loadThreads();
-                        }}
-                      >
-                        {th.pinned ? <PinOff size={12} /> : <Pin size={12} />}
-                      </button>
-                      <button
-                        type="button"
-                        className="chat-icon-btn"
-                        title={t("assistant.chat.rename")}
-                        onClick={() => {
-                          setEditingThreadId(th.threadId);
-                          setEditingTitle(th.title);
-                        }}
-                      >
-                        <Pencil size={12} />
-                      </button>
-                      {confirmDeleteId === th.threadId ? (
-                        <button
-                          type="button"
-                          className="chat-icon-btn danger"
-                          title={t("assistant.confirmDelete")}
-                          onClick={async () => {
-                            try {
-                              await hubApi.deleteAssistantThread(th.threadId);
-                              setConfirmDeleteId(null);
-                              if (activeThreadId === th.threadId) {
-                                setActiveThreadId(null);
-                                setMessages([]);
-                              }
-                              notify(t("assistant.threadDeleted"));
-                              await loadThreads();
-                            } catch (e) {
-                              notify(
-                                t("assistant.threadDeleteErr").replace(
-                                  "{e}",
-                                  (e as Error).message,
-                                ),
-                              );
-                            }
-                          }}
-                        >
-                          <Check size={12} />
-                        </button>
-                      ) : (
-                        <button
-                          type="button"
-                          className="chat-icon-btn"
-                          title={t("assistant.deleteThread")}
-                          onClick={() => setConfirmDeleteId(th.threadId)}
-                        >
-                          <Trash2 size={12} />
-                        </button>
-                      )}
-                    </div>
-                  )}
-                </div>
-              );
-            })
+                );
+              })}
+            </div>
           )}
+
+          {/* Nhóm Chung / Telegram / Cron */}
+          <div className="chat-section-block">
+            {!debouncedQuery && (
+              <div className="chat-section-head">
+                <span>{t("ws.generalSection")}</span>
+              </div>
+            )}
+            {generalThreads.length === 0 ? (
+              threads.length === 0 ? (
+                <div className="chat-empty-hint">{t("assistant.chat.noThreads")}</div>
+              ) : null
+            ) : (
+              generalThreads.map((th) => renderThreadRow(th))
+            )}
+          </div>
         </div>
       </aside>
 
@@ -1570,6 +1977,12 @@ export function AssistantChatTab({
                 {sourceLabel(activeThread.source)}
               </span>
             )}
+            {activeProject && (
+              <span className="chat-project-chip" title={activeProject.rootPath}>
+                <Folder size={11} />
+                <span>{activeProject.name}</span>
+              </span>
+            )}
             <strong>{activeThread?.title || t("assistant.chat.newThread")}</strong>
             {activeThread && (
               <span className="mono chat-muted" style={{ fontSize: 11 }}>
@@ -1578,17 +1991,31 @@ export function AssistantChatTab({
             )}
           </div>
 
-          <button
-            type="button"
-            className={`badge chat-safety-pill ${securityFullAccess ? "warning" : "ready"}`}
-            title={
-              securityFullAccess ? t("assistant.fullAccessWarn") : t("assistant.chat.safeMode")
-            }
-            onClick={() => void executeSlashCommand("/approval")}
-          >
-            {securityFullAccess ? <ShieldAlert size={11} /> : <ShieldCheck size={11} />}
-            {securityFullAccess ? "Full access" : "Safe"}
-          </button>
+          <div className="chat-header-right">
+            <button
+              type="button"
+              className={`badge chat-safety-pill ${securityFullAccess ? "warning" : "ready"}`}
+              title={
+                securityFullAccess ? t("assistant.fullAccessWarn") : t("assistant.chat.safeMode")
+              }
+              onClick={() => void executeSlashCommand("/approval")}
+            >
+              {securityFullAccess ? <ShieldAlert size={11} /> : <ShieldCheck size={11} />}
+              {securityFullAccess ? "Full access" : "Safe"}
+            </button>
+            <button
+              type="button"
+              className={`chat-show-tab-btn ${sidePaneOpen ? "active" : ""}`}
+              title={`${sidePaneOpen ? t("ws.hideTab") : t("ws.showTab")} (⌘\\)`}
+              onClick={toggleSidePane}
+            >
+              {sidePaneOpen ? <PanelRightClose size={13} /> : <PanelRightOpen size={13} />}
+              <span>{sidePaneOpen ? t("ws.hideTab") : t("ws.showTab")}</span>
+              {gitStats.dirtyCount > 0 && (
+                <span className="chat-tab-dirty-badge">{gitStats.dirtyCount}</span>
+              )}
+            </button>
+          </div>
         </header>
 
         {/* Banner ngữ cảnh Telegram / Cron */}
@@ -1667,9 +2094,12 @@ export function AssistantChatTab({
                   m={m}
                   isLastAssistant={m.id === lastAssistantMessageId}
                   sending={sending}
+                  hasActiveProject={Boolean(activeProject)}
                   onPreview={handlePreview}
                   onRegenerate={handleRegenerate}
                   onReusePrompt={handleReusePrompt}
+                  onOpenFileLink={handleOpenFileLink}
+                  onViewChanges={handleViewChanges}
                 />
               ))
             )}
@@ -1950,6 +2380,107 @@ export function AssistantChatTab({
           <div className="chat-composer-hint">{t("assistant.chat.composerHint")}</div>
         </footer>
       </section>
+
+      {/* Resizer + Side Pane đa tab bên phải */}
+      {sidePaneOpen && (
+        <>
+          <div
+            className={`ws-resizer ${resizingPane ? "dragging" : ""}`}
+            onMouseDown={(e) => {
+              e.preventDefault();
+              startPaneResize(e.clientX);
+            }}
+          />
+          <div style={{ width: sidePaneWidth, flex: `0 0 ${sidePaneWidth}px`, minHeight: 0, display: "flex" }}>
+            <WorkspaceSidePane
+              project={activeProject}
+              projects={projects}
+              onSelectProject={(pid) => setSelectedProjectId(pid)}
+              onAddProjectClick={() => setAddProjectModalOpen(true)}
+              pendingOpenFile={pendingOpenFile}
+              pendingTabSwitch={pendingTabSwitch}
+              onClosePane={() => {
+                setSidePaneOpen(false);
+                try {
+                  window.localStorage.setItem("codex_hub_ws_pane_open_v1", "0");
+                } catch {
+                  // Bỏ qua.
+                }
+              }}
+              onAskAi={(promptText) => {
+                setComposerText(promptText);
+                textareaRef.current?.focus();
+              }}
+              onGitStatsChange={setGitStats}
+              notify={notify}
+            />
+          </div>
+        </>
+      )}
+
+      {/* Modal Thêm Project */}
+      {addProjectModalOpen && (
+        <div
+          className="ws-modal-backdrop"
+          onClick={() => !addingProject && setAddProjectModalOpen(false)}
+        >
+          <div className="ws-modal" onClick={(e) => e.stopPropagation()}>
+            <div className="ws-modal-head">
+              <strong>{t("ws.addProjectTitle")}</strong>
+              <button
+                type="button"
+                className="chat-icon-btn"
+                onClick={() => setAddProjectModalOpen(false)}
+              >
+                <X size={14} />
+              </button>
+            </div>
+            <label className="ws-modal-field">
+              <span>{t("ws.projectPathLabel")}</span>
+              <input
+                className="input mono"
+                placeholder="/Users/you/IdeaProjects/my-app"
+                value={newProjectPath}
+                autoFocus
+                onChange={(e) => setNewProjectPath(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") void handleAddProject();
+                }}
+              />
+            </label>
+            <label className="ws-modal-field">
+              <span>{t("ws.projectNameLabel")}</span>
+              <input
+                className="input"
+                placeholder={t("ws.projectNamePlaceholder")}
+                value={newProjectName}
+                onChange={(e) => setNewProjectName(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") void handleAddProject();
+                }}
+              />
+            </label>
+            <div className="ws-modal-actions">
+              <button
+                type="button"
+                className="btn"
+                onClick={() => setAddProjectModalOpen(false)}
+              >
+                {t("common.cancel")}
+              </button>
+              <button
+                type="button"
+                className="btn primary"
+                disabled={addingProject || !newProjectPath.trim()}
+                onClick={() => void handleAddProject()}
+              >
+                {addingProject ? <Loader2 size={13} className="chat-spin" /> : null}
+                <span>{t("ws.addProject")}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Lightbox phóng to ảnh */}
       {lightbox && (

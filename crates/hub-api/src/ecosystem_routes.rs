@@ -376,6 +376,8 @@ pub struct AssistantThreadDto {
     pub pinned: bool,
     pub message_count: u64,
     #[serde(default)]
+    pub project_id: Option<String>,
+    #[serde(default)]
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
 }
@@ -930,6 +932,7 @@ pub async fn admin_assistant_threads(
             reasoning_effort: t.reasoning_effort,
             pinned: t.pinned,
             message_count: t.message_count,
+            project_id: t.project_id,
             created_at_ms: t.created_at_ms,
             updated_at_ms: t.updated_at_ms,
         })
