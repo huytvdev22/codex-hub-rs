@@ -1186,11 +1186,8 @@
   padding: 10px 12px;
   font-size: 12px;
   line-height: 1.5;
-}
-
-.ws-term-empty {
-  color: var(--text-tertiary);
-  font-size: 12px;
+  cursor: text;
+  outline: none;
 }
 
 .ws-term-line {
@@ -1219,19 +1216,27 @@
   color: var(--danger);
 }
 
-.ws-term-input-row {
+.ws-term-inline-prompt {
   display: flex;
   align-items: center;
   gap: 6px;
-  padding: 8px 10px;
-  border-top: 1px solid var(--border);
-  background: var(--bg-surface);
+  margin-top: 2px;
+  min-height: 22px;
+}
+
+.ws-term-prompt-cwd {
+  color: var(--text-tertiary);
+  font-size: 11.5px;
+  flex-shrink: 0;
+  user-select: none;
 }
 
 .ws-term-prompt {
   color: var(--primary);
   font-weight: 700;
   font-size: 13px;
+  flex-shrink: 0;
+  user-select: none;
 }
 
 .ws-term-input {
@@ -1242,6 +1247,14 @@
   background: transparent;
   color: var(--text-primary);
   font-size: 12.5px;
+  line-height: 1.5;
+  padding: 0;
+}
+
+.ws-term-running-hint {
+  color: var(--text-tertiary);
+  font-size: 11.5px;
+  margin-top: 4px;
 }
 
 /* Modal Thêm Project */

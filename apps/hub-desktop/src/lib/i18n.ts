@@ -338,9 +338,8 @@ const MESSAGES = {
       "Đang tiếp tục ngữ cảnh luồng Telegram — phản hồi hiển thị tại Desktop.",
     "assistant.chat.cronBanner":
       "Đây là kết quả lưu từ tác vụ tự động (Cron). Bạn có thể hỏi tiếp ngay tại đây.",
-    "assistant.chat.welcomeTitle": "Trợ lý cá nhân Codex Hub",
-    "assistant.chat.welcomeDesc":
-      "Dùng chung bộ nhớ Markdown, SQLite FTS5, Skills và lịch sử với Telegram & Cron.",
+    "assistant.chat.welcomeTitle": "Codex Hub",
+    "assistant.chat.welcomeDesc": "Hôm nay bạn muốn làm gì?",
     "assistant.chat.toolsUsed": "Đã gọi {n} công cụ",
     "assistant.chat.runningTool": "Đang chạy tool: {tool}...",
     "assistant.chat.stop": "Dừng",
@@ -1024,9 +1023,8 @@ const MESSAGES = {
       "Continuing a Telegram thread context — replies are shown here on Desktop.",
     "assistant.chat.cronBanner":
       "Saved output from a scheduled Cron job. You can ask follow-up questions here.",
-    "assistant.chat.welcomeTitle": "Codex Hub Personal Assistant",
-    "assistant.chat.welcomeDesc":
-      "Shares Markdown memory, SQLite FTS5, Skills, and history with Telegram & Cron.",
+    "assistant.chat.welcomeTitle": "Codex Hub",
+    "assistant.chat.welcomeDesc": "What should we build?",
     "assistant.chat.toolsUsed": "Called {n} tool(s)",
     "assistant.chat.runningTool": "Running tool: {tool}...",
     "assistant.chat.stop": "Stop",

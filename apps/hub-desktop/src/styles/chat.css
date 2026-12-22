@@ -138,11 +138,11 @@
   position: relative;
   border: 1px solid transparent;
   border-radius: var(--radius-sm);
-  padding: 8px 9px;
+  padding: 6px 9px;
   cursor: pointer;
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 0;
   transition: background var(--duration-micro) var(--ease-enter);
 }
 
@@ -173,8 +173,23 @@
 }
 
 .chat-thread-item:hover .chat-thread-title,
-.chat-thread-item.active .chat-thread-title {
+.chat-thread-item:focus-within .chat-thread-title,
+.chat-thread-item.is-confirming .chat-thread-title {
   padding-right: 68px;
+}
+
+.chat-thread-time {
+  font-size: 11px;
+  color: var(--text-tertiary);
+  flex-shrink: 0;
+  margin-left: auto;
+  white-space: nowrap;
+}
+
+.chat-thread-item:hover .chat-thread-time,
+.chat-thread-item:focus-within .chat-thread-time,
+.chat-thread-item.is-confirming .chat-thread-time {
+  display: none;
 }
 
 .chat-pin-mark {
@@ -182,26 +197,11 @@
   flex-shrink: 0;
 }
 
-.chat-thread-meta {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
-  font-size: 11px;
-  color: var(--text-tertiary);
-}
-
-.chat-thread-model {
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  max-width: 140px;
-}
-
 .chat-thread-actions {
   display: none;
   position: absolute;
-  top: 6px;
+  top: 50%;
+  transform: translateY(-50%);
   right: 6px;
   background: var(--bg-popover);
   border: 1px solid var(--border);
@@ -405,32 +405,6 @@
   margin: 0;
   font-size: var(--text-sm);
   color: var(--text-secondary);
-}
-
-.chat-starters {
-  display: flex;
-  flex-direction: column;
-  gap: 7px;
-  width: 100%;
-  margin-top: 8px;
-}
-
-.chat-starter-btn {
-  text-align: left;
-  padding: 10px 14px;
-  border-radius: var(--radius-md);
-  border: 1px solid var(--border);
-  background: var(--bg-elevated);
-  color: var(--text-secondary);
-  font-size: var(--text-sm);
-  cursor: pointer;
-  transition: all var(--duration-micro) var(--ease-enter);
-}
-
-.chat-starter-btn:hover {
-  background: var(--primary-soft);
-  color: var(--text-primary);
-  border-color: var(--chat-user-border);
 }
 
 /* Centered reading column — Cherry Studio style */

@@ -2059,13 +2059,9 @@ export function AssistantChatTab({
           ) : (
             <span className="chat-thread-title">{th.title}</span>
           )}
-        </div>
-
-        <div className="chat-thread-meta">
-          <span className="mono chat-thread-model">{th.lastModel}</span>
-          <span>
-            {th.messageCount} · {formatRelativeTime(th.updatedAtMs, isVi)}
-          </span>
+          {!isEditing && (
+            <span className="chat-thread-time">{formatRelativeTime(th.updatedAtMs, isVi)}</span>
+          )}
         </div>
 
         {!isEditing && (
@@ -2461,29 +2457,6 @@ export function AssistantChatTab({
                 </div>
                 <div className="chat-welcome-title">{t("assistant.chat.welcomeTitle")}</div>
                 <p className="chat-welcome-desc">{t("assistant.chat.welcomeDesc")}</p>
-                <div className="chat-starters">
-                  {(isVi
-                    ? [
-                        "Tóm tắt các điểm chính trong bộ nhớ hiện tại của mình",
-                        "Tìm lại các cuộc trao đổi gần đây về lịch họp",
-                        "Gợi ý cách tối ưu lịch chạy tự động buổi sáng",
-                      ]
-                    : [
-                        "Summarize the key facts currently stored in my memory",
-                        "Search recent conversations for meeting notes",
-                        "Suggest useful morning cron routines for me",
-                      ]
-                  ).map((prompt) => (
-                    <button
-                      key={prompt}
-                      type="button"
-                      className="chat-starter-btn"
-                      onClick={() => void handleSend(prompt)}
-                    >
-                      {prompt}
-                    </button>
-                  ))}
-                </div>
               </div>
             ) : (
               messages.map((m) => (

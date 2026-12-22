@@ -199,6 +199,7 @@ export function WorkspaceSidePane({
   const [historyIdx, setHistoryIdx] = useState<number>(-1);
   const termAbortRef = useRef<AbortController | null>(null);
   const termScrollRef = useRef<HTMLDivElement | null>(null);
+  const termInputRef = useRef<HTMLInputElement | null>(null);
   const termLineSeqRef = useRef(1);
 
   const activeTab = useMemo(
@@ -418,12 +419,16 @@ export function WorkspaceSidePane({
     return () => window.clearTimeout(timer);
   }, [activeTab?.kind, activeTab?.filePath, activeTab?.startLine, activeFileData]);
 
-  // Auto-scroll terminal log xuống cuối.
+  // Auto-scroll terminal log xuống cuối và tự focus dòng prompt `$` khi rảnh.
   useEffect(() => {
     if (activeTab?.kind !== "terminal") return;
     const el = termScrollRef.current;
     if (el) el.scrollTop = el.scrollHeight;
-  }, [termLines, activeTab?.kind]);
+    if (!termRunning) {
+      const id = window.setTimeout(() => termInputRef.current?.focus(), 10);
+      return () => window.clearTimeout(id);
+    }
+  }, [termLines, activeTab?.kind, termRunning]);
 
   const filteredTree = useMemo(() => {
     const q = treeFilter.trim().toLowerCase();
@@ -505,6 +510,10 @@ export function WorkspaceSidePane({
     if (!cmd) return;
     setTermInput("");
     setHistoryIdx(-1);
+    if (cmd === "clear" || cmd === "cls") {
+      setTermLines([]);
+      return;
+    }
     const nextHist = [cmd, ...termHistory.filter((x) => x !== cmd)].slice(0, 50);
     setTermHistory(nextHist);
     saveTerminalHistory(nextHist);
@@ -560,6 +569,14 @@ export function WorkspaceSidePane({
   };
 
   const handleTermKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
+    if (e.ctrlKey && e.key.toLowerCase() === "c") {
+      e.preventDefault();
+      if (termInput) {
+        pushTermLine("cmd", `${termCwd === "." ? "" : `${termCwd} `}$ ${termInput}^C`);
+        setTermInput("");
+      }
+      return;
+    }
     if (e.key === "Enter") {
       e.preventDefault();
       void handleRunTerminal();
@@ -1099,33 +1116,60 @@ export function WorkspaceSidePane({
               </div>
             </div>
 
-            <div ref={termScrollRef} className="ws-term-output mono">
-              {termLines.length === 0 ? (
-                <div className="ws-term-empty">{t("ws.termHint")}</div>
-              ) : (
-                termLines.map((l) => (
-                  <div
-                    key={l.id}
-                    className={`ws-term-line ${l.kind} ${
-                      l.kind === "exit" && (l.code ?? 0) !== 0 ? "fail" : ""
-                    }`}
-                  >
-                    {l.text || " "}
-                  </div>
-                ))
-              )}
-            </div>
+            <div
+              ref={termScrollRef}
+              className="ws-term-output mono"
+              tabIndex={-1}
+              onClick={() => {
+                if (!termRunning && !window.getSelection()?.toString()) {
+                  termInputRef.current?.focus();
+                }
+              }}
+              onKeyDown={(e) => {
+                if (termRunning && e.ctrlKey && e.key.toLowerCase() === "c") {
+                  e.preventDefault();
+                  void handleStopTerminal();
+                }
+              }}
+            >
+              {termLines.map((l) => (
+                <div
+                  key={l.id}
+                  className={`ws-term-line ${l.kind} ${
+                    l.kind === "exit" && (l.code ?? 0) !== 0 ? "fail" : ""
+                  }`}
+                >
+                  {l.text || " "}
+                </div>
+              ))}
 
-            <div className="ws-term-input-row">
-              <span className="ws-term-prompt mono">$</span>
-              <input
-                className="ws-term-input mono"
-                placeholder={t("ws.termPlaceholder")}
-                value={termInput}
-                disabled={termRunning}
-                onChange={(e) => setTermInput(e.target.value)}
-                onKeyDown={handleTermKeyDown}
-              />
+              {!termRunning ? (
+                <div className="ws-term-inline-prompt">
+                  <span className="ws-term-prompt-cwd">
+                    {project.name}
+                    {termCwd !== "." ? `/${termCwd}` : ""}
+                  </span>
+                  <span className="ws-term-prompt">$</span>
+                  <input
+                    ref={termInputRef}
+                    className="ws-term-input mono"
+                    placeholder={termLines.length === 0 ? t("ws.termPlaceholder") : ""}
+                    value={termInput}
+                    onChange={(e) => setTermInput(e.target.value)}
+                    onKeyDown={handleTermKeyDown}
+                    autoComplete="off"
+                    autoCorrect="off"
+                    autoCapitalize="off"
+                    spellCheck={false}
+                  />
+                </div>
+              ) : (
+                <div className="ws-term-running-hint">
+                  {isVi
+                    ? "Đang chạy... (Ctrl+C hoặc bấm Stop để hủy)"
+                    : "Running... (Ctrl+C or Stop to cancel)"}
+                </div>
+              )}
             </div>
           </div>
         )}
