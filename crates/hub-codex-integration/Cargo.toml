@@ -6,6 +6,7 @@ license.workspace = true
 authors.workspace = true
 
 [dependencies]
+base64.workspace = true
 hub-core.workspace = true
 reqwest.workspace = true
 serde.workspace = true

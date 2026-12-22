@@ -38,29 +38,46 @@ pub const ASSISTANT_IMAGE_ATTACHMENT_HINT: &str =
 /// - `has_coding_tools = false, has_any_tools = true`: biến thể MCP-only gọn cho điện thoại (tránh bịa shell).
 /// - `has_any_tools = false`: trò chuyện văn bản thuần.
 pub fn build_assistant_protocol(has_coding_tools: bool, has_any_tools: bool) -> String {
+    build_assistant_protocol_with_capabilities(
+        has_coding_tools,
+        has_any_tools,
+        has_coding_tools,
+        has_coding_tools,
+    )
+}
+
+/// Bootstrap giao thức `FIRST_HANDSHAKE` theo đúng năng lực thực tế của phiên Assistant
+/// (tránh nhắc `apply_patch` khi phiên in-process không có `apply_patch`, và chỉ nhắc `tool_search` khi có Deferred MCP).
+pub fn build_assistant_protocol_with_capabilities(
+    has_coding_tools: bool,
+    has_any_tools: bool,
+    has_apply_patch: bool,
+    has_deferred: bool,
+) -> String {
     if !has_any_tools {
         return build_text_only_chat_protocol();
     }
+    let deferred_hint = if has_deferred {
+        "\n     (Mở khóa `Deferred`: `<tool_call>{\"name\":\"tool_search\",\"arguments\":{\"query\":\"agent-desktop\"}}</tool_call>`, mỗi lần 1 server.)"
+    } else {
+        ""
+    };
     if !has_coding_tools {
-        return "Lưu ý:\n\
+        let deferred_mcp_note = if has_deferred {
+            "\n   - Khi cần nhóm công cụ `Deferred` (chưa hiện chi tiết), gọi `<tool_call>{\"name\":\"tool_search\",\"arguments\":{\"query\":\"<tên-server-hoặc-từ-khóa>\"}}</tool_call>` (mỗi lần 1 server) để mở khóa rồi gọi trực tiếp bằng tên chính xác."
+        } else {
+            ""
+        };
+        return format!(
+            "Lưu ý:\n\
 Mình dùng ứng dụng Trợ lý cục bộ (Telegram) làm cầu nối gọi các công cụ MCP đã liệt kê bên dưới:\n\
 1. **Mọi câu trả lời** (cả lúc gọi công cụ lẫn lúc trả lời cuối) BẮT BUỘC đặt trong đúng 1 codeblock ````markdown chứa đúng 1 cặp `<webResponse>...</webResponse>` với thẻ mở/đóng trên dòng riêng.\n\
-2. Khi cần gọi công cụ MCP có trong danh sách: **đừng bảo mình tự chạy tay hay từ chối**, và **ĐỪNG dùng MCP/Connectors của web** (`Automations`, `Plugin_Management`). Gửi ngay `<tool_call>{\"name\":\"<TÊN_TOOL>\",\"arguments\":{\"<THAM_SỐ>\":\"<GIÁ_TRỊ>\"}}</tool_call>` bên trong `<webResponse>...</webResponse>` (chỉ dùng đúng tên công cụ đã liệt kê; phiên này không hỗ trợ chạy shell hay sửa file cục bộ). Ứng dụng trên máy mình sẽ chạy hộ và trả `<tool_result>`.\n\
+2. Khi cần gọi công cụ MCP có trong danh sách: **đừng bảo mình tự chạy tay hay từ chối**, và **ĐỪNG dùng MCP/Connectors của web** (`Automations`, `Plugin_Management`). Gửi ngay `<tool_call>{{\"name\":\"<TÊN_TOOL>\",\"arguments\":{{\"<THAM_SỐ>\":\"<GIÁ_TRỊ>\"}}}}</tool_call>` bên trong `<webResponse>...</webResponse>` (chỉ dùng đúng tên công cụ đã liệt kê; phiên này không hỗ trợ chạy shell hay sửa file cục bộ). Ứng dụng trên máy mình sẽ chạy hộ và trả `<tool_result>`.{deferred_mcp_note}\n\
 3. Khi đã đủ thông tin hoặc trả lời hỏi đáp thường: viết câu trả lời Markdown gọn cho màn hình điện thoại ngay bên trong `<webResponse>...</webResponse>`."
-            .to_string();
+        );
     }
-    "Lưu ý:\n\
-Mình dùng ứng dụng Trợ lý cục bộ (Telegram) làm cầu nối thực thi lệnh trên máy của mình:\n\
-1. **Mọi câu trả lời** (cả lúc gọi công cụ lẫn lúc trả lời cuối) BẮT BUỘC đặt trong đúng 1 codeblock Markdown chứa đúng 1 cặp `<webResponse>...</webResponse>` với thẻ mở/đóng trên dòng riêng.\n\
-2. Khi cần thao tác máy, đọc/sửa file, truy cập URL/web bị hạn chế, hoặc gọi MCP cục bộ (kể cả `Deferred`): **đừng bảo mình tự chạy tay hay từ chối**, và **ĐỪNG dùng MCP/Connectors của web** (`Automations`, `Plugin_Management`). Gửi ngay lệnh trong `<webResponse>...</webResponse>` (chỉ kèm `<step_note>` ngắn khi chạy nhiều bước, không viết lời dẫn ngoài lề); ứng dụng trên máy mình sẽ chạy hộ và trả `<tool_result>` (không giới hạn lượt):\n\
-   - Gọi tool (nên đặt nhiều `<tool_call>` song song khi chỉ đọc):\n\
-     ````markdown\n\
-     <webResponse>\n\
-     <tool_call>{\"name\":\"<TÊN_TOOL>\",\"arguments\":{\"<THAM_SỐ>\":\"<GIÁ_TRỊ>\"}}</tool_call>\n\
-     </webResponse>\n\
-     ````\n\
-     (Mở khóa `Deferred`: `<tool_call>{\"name\":\"tool_search\",\"arguments\":{\"query\":\"assistant_telegram\"}}</tool_call>`, mỗi lần 1 server.)\n\
-   - Tạo/sửa file (mỗi lượt 1 file, giữ đúng 100% thụt lề, file mới dùng `*** Add File:` kèm `+` mỗi dòng):\n\
+    let apply_patch_block = if has_apply_patch {
+        "\n   - Tạo/sửa file (mỗi lượt 1 file, giữ đúng 100% thụt lề, file mới dùng `*** Add File:` kèm `+` mỗi dòng):\n\
      ````markdown\n\
      <webResponse>\n\
      <custom_tool_call name=\"apply_patch\">\n\
@@ -73,9 +90,28 @@ Mình dùng ứng dụng Trợ lý cục bộ (Telegram) làm cầu nối thực
      *** End Patch\n\
      </custom_tool_call>\n\
      </webResponse>\n\
-     ````\n\
+     ````"
+    } else {
+        ""
+    };
+    let edit_scope = if has_apply_patch {
+        "đọc/sửa file"
+    } else {
+        "đọc file"
+    };
+    format!(
+        "Lưu ý:\n\
+Mình dùng ứng dụng Trợ lý cục bộ (Telegram) làm cầu nối thực thi lệnh trên máy của mình:\n\
+1. **Mọi câu trả lời** (cả lúc gọi công cụ lẫn lúc trả lời cuối) BẮT BUỘC đặt trong đúng 1 codeblock Markdown chứa đúng 1 cặp `<webResponse>...</webResponse>` với thẻ mở/đóng trên dòng riêng.\n\
+2. Khi cần thao tác máy, {edit_scope}, truy cập URL/web bị hạn chế, hoặc gọi MCP cục bộ (kể cả `Deferred`): **đừng bảo mình tự chạy tay hay từ chối**, và **ĐỪNG dùng MCP/Connectors của web** (`Automations`, `Plugin_Management`). Gửi ngay lệnh trong `<webResponse>...</webResponse>` (chỉ kèm `<step_note>` ngắn khi chạy nhiều bước, không viết lời dẫn ngoài lề); ứng dụng trên máy mình sẽ chạy hộ và trả `<tool_result>` (không giới hạn lượt):\n\
+   - Gọi tool (nên đặt nhiều `<tool_call>` song song khi chỉ đọc):\n\
+     ````markdown\n\
+     <webResponse>\n\
+     <tool_call>{{\"name\":\"<TÊN_TOOL>\",\"arguments\":{{\"<THAM_SỐ>\":\"<GIÁ_TRỊ>\"}}}}</tool_call>\n\
+     </webResponse>\n\
+     ````{deferred_hint}{apply_patch_block}\n\
 3. Khi đã đủ thông tin hoặc trả lời hỏi đáp thường: viết câu trả lời Markdown gọn cho màn hình điện thoại ngay bên trong `<webResponse>...</webResponse>`."
-        .to_string()
+    )
 }
 
 /// Giao thức Structured JSON Output cho luồng Assistant (nhúng nguyên JSON Schema).

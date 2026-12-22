@@ -2,8 +2,8 @@
 
 use futures_util::future::join_all;
 use hub_codex_integration::{
-    call_mcp_tool, list_mcp_servers, list_mcp_tools_with_timeout, resolve_codex_config_path,
-    McpServerConfig, McpToolPolicy,
+    call_mcp_tool_with_media_dir, list_mcp_servers, list_mcp_tools_with_timeout,
+    resolve_codex_config_path, McpServerConfig, McpToolPolicy,
 };
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -13,6 +13,12 @@ use std::time::UNIX_EPOCH;
 
 /// Giới hạn số tool tối đa bơm vào 1 turn Web AI để giữ prompt gọn.
 pub const MAX_MCP_TOOLS_PER_TURN: usize = 64;
+/// Ngưỡng tool mỗi MCP server để giữ eager; vượt quá sẽ tự động đưa vào `Deferred` (mở khóa qua `tool_search`).
+pub const EAGER_MCP_SERVER_MAX_TOOLS: usize = 8;
+/// Số tool tối đa lưu cache cho mỗi deferred server.
+pub const MAX_TOOLS_PER_DEFERRED_SERVER: usize = 80;
+/// Số tool tối đa mở khóa trong 1 lần gọi `tool_search`.
+pub const TOOL_SEARCH_MAX_UNLOCK: usize = 12;
 /// Timeout mặc định gọn khi discovery `tools/list` cho Assistant.
 pub const MCP_DISCOVERY_TIMEOUT_SECS: u64 = 5;
 
@@ -89,11 +95,196 @@ pub struct McpToolCatalog {
     pub tools_json: Vec<Value>,
     pub bindings: BTreeMap<String, McpToolBinding>,
     pub active_servers: Vec<String>,
+    /// Danh sách server quá lớn (> `EAGER_MCP_SERVER_MAX_TOOLS`) được chuyển sang `Deferred`.
+    pub deferred_servers: Vec<McpServerConfig>,
+    /// Cache toàn bộ `(schema, binding)` của từng server deferred để `tool_search` mở khóa tức thì.
+    pub deferred_server_tools: BTreeMap<String, Vec<(Value, McpToolBinding)>>,
 }
 
 impl McpToolCatalog {
     pub fn is_empty(&self) -> bool {
-        self.tools_json.is_empty()
+        self.tools_json.is_empty() && self.deferred_servers.is_empty()
+    }
+
+    pub fn has_active_or_deferred(&self) -> bool {
+        !self.tools_json.is_empty() || !self.deferred_servers.is_empty()
+    }
+
+    /// Trả về danh sách `mcp__<server>` còn công cụ chưa mở khóa để đưa vào `deferred_namespaces`.
+    pub fn deferred_namespaces(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for srv in &self.deferred_servers {
+            let Some(entries) = self.deferred_server_tools.get(&srv.name) else {
+                continue;
+            };
+            let has_locked = entries.iter().any(|(schema, _)| {
+                schema
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .is_some_and(|n| !self.bindings.contains_key(n))
+            });
+            if has_locked {
+                out.push(format!("mcp__{}", sanitize_identifier(srv.name.trim())));
+            }
+        }
+        out
+    }
+
+    /// Mở khóa lại các tool đã lưu trong phiên theo danh sách tên `wire_name`.
+    pub fn restore_unlocked_tools(&mut self, wire_names: &[String]) {
+        if wire_names.is_empty() {
+            return;
+        }
+        let wanted: std::collections::BTreeSet<&str> =
+            wire_names.iter().map(|s| s.as_str()).collect();
+        for entries in self.deferred_server_tools.values() {
+            for (schema, binding) in entries {
+                let Some(name) = schema.get("name").and_then(Value::as_str) else {
+                    continue;
+                };
+                if wanted.contains(name) && !self.bindings.contains_key(name) {
+                    self.tools_json.push(schema.clone());
+                    self.bindings.insert(name.to_string(), binding.clone());
+                }
+            }
+        }
+    }
+
+    /// Tìm kiếm & mở khóa công cụ `Deferred` theo tên server hoặc từ khóa capability tiếng Anh.
+    /// Trả về `(message_cho_model, danh_sach_wire_name_vua_mo_khoa)`.
+    pub fn unlock_tools_by_search(&mut self, query: &str, limit: usize) -> (String, Vec<String>) {
+        let raw_q = query.trim();
+        let max_unlock = limit.clamp(1, TOOL_SEARCH_MAX_UNLOCK);
+        if raw_q.is_empty() {
+            return (
+                "Vui lòng truyền `query` (tên server hoặc từ khóa tiếng Anh mô tả chức năng cần dùng).".to_string(),
+                Vec::new(),
+            );
+        }
+        let q_norm = raw_q.to_ascii_lowercase().replace('-', "_");
+        let q_tokens: Vec<String> = q_norm
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|t| !t.is_empty() && *t != "mcp")
+            .map(ToOwned::to_owned)
+            .collect();
+        if q_tokens.is_empty() {
+            return (
+                "Từ khóa `tool_search` không hợp lệ. Hãy truyền tên server (vd `agent-desktop`) hoặc từ khóa chức năng tiếng Anh (vd `desktop screenshot`).".to_string(),
+                Vec::new(),
+            );
+        }
+
+        let mut scored: Vec<(i32, &str, &(Value, McpToolBinding))> = Vec::new();
+        for (srv_name, entries) in &self.deferred_server_tools {
+            let srv_norm = srv_name.to_ascii_lowercase().replace('-', "_");
+            let srv_exact = srv_norm == q_norm
+                || format!("mcp__{srv_norm}") == q_norm
+                || srv_norm.contains(&q_norm)
+                || q_norm.contains(&srv_norm);
+            let srv_token_hits = q_tokens
+                .iter()
+                .filter(|tok| srv_norm.contains(tok.as_str()))
+                .count() as i32;
+
+            for entry in entries {
+                let (schema, binding) = entry;
+                let Some(wire_name) = schema.get("name").and_then(Value::as_str) else {
+                    continue;
+                };
+                if self.bindings.contains_key(wire_name) {
+                    continue;
+                }
+                let t_norm = binding.tool_name.to_ascii_lowercase().replace('-', "_");
+                let desc_norm = binding.description.to_ascii_lowercase();
+                let mut score = 0i32;
+                if srv_exact {
+                    score += 40;
+                }
+                score += srv_token_hits * 12;
+                for tok in &q_tokens {
+                    if t_norm.contains(tok.as_str()) {
+                        score += 20;
+                    } else if desc_norm.contains(tok.as_str()) {
+                        score += 6;
+                    }
+                }
+                if score > 0 {
+                    // Ưu tiên nhẹ các tool cốt lõi hay dùng khi mở khóa cả server.
+                    if srv_exact
+                        && [
+                            "screenshot",
+                            "list_windows",
+                            "desktop_state",
+                            "window_state",
+                            "click",
+                            "type",
+                            "snapshot",
+                            "send",
+                            "read",
+                        ]
+                        .iter()
+                        .any(|kw| t_norm.contains(kw))
+                    {
+                        score += 8;
+                    }
+                    scored.push((score, srv_name.as_str(), entry));
+                }
+            }
+        }
+
+        if scored.is_empty() {
+            let avail: Vec<String> = self
+                .deferred_servers
+                .iter()
+                .map(|s| s.name.clone())
+                .collect();
+            let hint = if avail.is_empty() {
+                String::new()
+            } else {
+                format!(" Các server Deferred hiện có: {}.", avail.join(", "))
+            };
+            return (
+                format!(
+                    "Tool search returned no tools for \"{raw_q}\". Retry with a server name or descriptive English keywords.{hint}"
+                ),
+                Vec::new(),
+            );
+        }
+
+        scored.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| a.2 .1.tool_name.cmp(&b.2 .1.tool_name))
+        });
+
+        let mut unlocked_names = Vec::new();
+        for (_, srv_name, (schema, binding)) in scored.into_iter().take(max_unlock) {
+            let Some(wire_name) = schema.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            if self.bindings.contains_key(wire_name) {
+                continue;
+            }
+            self.tools_json.push(schema.clone());
+            self.bindings.insert(wire_name.to_string(), binding.clone());
+            if !self
+                .active_servers
+                .iter()
+                .any(|s| s.eq_ignore_ascii_case(srv_name))
+            {
+                self.active_servers.push(srv_name.to_string());
+            }
+            unlocked_names.push(wire_name.to_string());
+        }
+
+        let msg = if unlocked_names.is_empty() {
+            format!("Các công cụ khớp \"{raw_q}\" đã được mở khóa từ trước.")
+        } else {
+            format!(
+                "Tool search loaded these tools — they are now available (full inputSchema is in [TOOL DELTA] above; call directly by EXACT name without calling tools.describe): {}.",
+                unlocked_names.join(", ")
+            )
+        };
+        (msg, unlocked_names)
     }
 
     /// Gộp bộ công cụ nội bộ lên đầu catalog và che (shadow) các MCP server bên ngoài trùng vai trò.
@@ -171,6 +362,18 @@ impl McpToolCatalog {
             }
         }
 
+        for srv in &self.deferred_servers {
+            let srv_lower = srv.name.trim().to_ascii_lowercase();
+            if shadowed.contains(&srv_lower) {
+                continue;
+            }
+            if let Some(entries) = self.deferred_server_tools.get(&srv.name) {
+                out.deferred_servers.push(srv.clone());
+                out.deferred_server_tools
+                    .insert(srv.name.clone(), entries.clone());
+            }
+        }
+
         out
     }
 
@@ -237,40 +440,48 @@ pub async fn discover_enabled_mcp_tools_with_codex_home(
     let results = join_all(futs).await;
 
     let mut catalog = McpToolCatalog::default();
+    let mut seen_wire_names = std::collections::BTreeSet::new();
     for (srv, tools) in results {
-        if catalog.tools_json.len() >= MAX_MCP_TOOLS_PER_TURN {
-            break;
-        }
         if tools.is_empty() {
             continue;
         }
-        let mut added_for_server = false;
-        for t in tools {
-            if catalog.tools_json.len() >= MAX_MCP_TOOLS_PER_TURN {
-                break;
-            }
+        let mut server_entries = Vec::new();
+        for t in tools.into_iter().take(MAX_TOOLS_PER_DEFERRED_SERVER) {
             let wire_name = make_wire_tool_name(&srv.name, &t.tool_name);
-            if catalog.bindings.contains_key(&wire_name) {
+            if !seen_wire_names.insert(wire_name.clone()) {
                 continue;
             }
-            catalog.tools_json.push(json!({
+            let schema = json!({
                 "type": "function",
                 "name": wire_name,
                 "description": t.description,
                 "parameters": t.input_schema,
-            }));
-            catalog.bindings.insert(
-                wire_name,
-                McpToolBinding {
-                    server: srv.clone(),
-                    tool_name: t.tool_name,
-                    description: t.description,
-                },
-            );
-            added_for_server = true;
+            });
+            let binding = McpToolBinding {
+                server: srv.clone(),
+                tool_name: t.tool_name,
+                description: t.description,
+            };
+            server_entries.push((schema, binding));
         }
-        if added_for_server {
+        if server_entries.is_empty() {
+            continue;
+        }
+        if server_entries.len() <= EAGER_MCP_SERVER_MAX_TOOLS
+            && catalog.tools_json.len() + server_entries.len() <= MAX_MCP_TOOLS_PER_TURN
+        {
+            for (schema, binding) in server_entries {
+                if let Some(name) = schema.get("name").and_then(Value::as_str) {
+                    catalog.bindings.insert(name.to_string(), binding);
+                }
+                catalog.tools_json.push(schema);
+            }
             catalog.active_servers.push(srv.name);
+        } else {
+            catalog
+                .deferred_server_tools
+                .insert(srv.name.clone(), server_entries);
+            catalog.deferred_servers.push(srv);
         }
     }
 
@@ -284,11 +495,22 @@ pub async fn execute_mcp_tool(
     arguments: Value,
     security_full_access: bool,
 ) -> Result<String, String> {
+    execute_mcp_tool_with_media_dir(catalog, wire_name, arguments, security_full_access, None).await
+}
+
+/// Thực thi 1 tool call MCP kèm `media_dir` để tự lưu ảnh/audio nhị phân (base64) ra tệp cục bộ.
+pub async fn execute_mcp_tool_with_media_dir(
+    catalog: &McpToolCatalog,
+    wire_name: &str,
+    arguments: Value,
+    security_full_access: bool,
+    media_dir: Option<&Path>,
+) -> Result<String, String> {
     let trimmed = wire_name.trim();
     let normalized_name = trimmed.strip_prefix("functions.").unwrap_or(trimmed);
     let Some(binding) = catalog.bindings.get(normalized_name) else {
         return Err(format!(
-            "Công cụ `{wire_name}` không tồn tại trong danh sách MCP đang bật (phiên trợ lý không hỗ trợ shell cục bộ)."
+            "Công cụ `{wire_name}` chưa được mở khóa hoặc không tồn tại trong danh sách MCP đang bật. Nếu thuộc nhóm Deferred, hãy gọi `tool_search` trước."
         ));
     };
     match binding.server.policy {
@@ -306,7 +528,7 @@ pub async fn execute_mcp_tool(
         }
         _ => {}
     }
-    call_mcp_tool(&binding.server, &binding.tool_name, arguments)
+    call_mcp_tool_with_media_dir(&binding.server, &binding.tool_name, arguments, media_dir)
         .await
         .map_err(|err| {
             format!(
@@ -548,5 +770,68 @@ mod tests {
         assert!(merged
             .bindings
             .contains_key("mcp__agent-desktop__desktop_screenshot"));
+    }
+
+    #[test]
+    fn unlocks_deferred_server_tools_by_server_name_and_capability_keyword() {
+        let mut catalog = McpToolCatalog::default();
+        let srv = McpServerConfig {
+            name: "agent-desktop".into(),
+            enabled: true,
+            transport: McpTransport::Stdio,
+            command: Some("agent-desktop".into()),
+            args: Vec::new(),
+            cwd: None,
+            url: None,
+            env: BTreeMap::new(),
+            headers: BTreeMap::new(),
+            timeout_sec: Some(5),
+            policy: McpToolPolicy::Allow,
+            managed_by_hub: false,
+        };
+        let mut entries = Vec::new();
+        for i in 0..10 {
+            let (t_name, desc) = if i == 0 {
+                ("desktop_screenshot", "Take a PNG screenshot of a window")
+            } else {
+                ("desktop_action", "Generic desktop action")
+            };
+            let tool_name = if i == 0 {
+                t_name.to_string()
+            } else {
+                format!("{t_name}_{i}")
+            };
+            let wire = make_wire_tool_name("agent-desktop", &tool_name);
+            entries.push((
+                json!({
+                    "type": "function",
+                    "name": wire,
+                    "description": desc,
+                    "parameters": { "type": "object", "properties": {} }
+                }),
+                McpToolBinding {
+                    server: srv.clone(),
+                    tool_name,
+                    description: desc.into(),
+                },
+            ));
+        }
+        catalog.deferred_servers.push(srv);
+        catalog
+            .deferred_server_tools
+            .insert("agent-desktop".into(), entries);
+
+        assert_eq!(catalog.deferred_namespaces(), vec!["mcp__agent-desktop"]);
+        let (msg1, unlocked1) = catalog.unlock_tools_by_search("desktop screenshot", 4);
+        assert!(unlocked1.contains(&"mcp__agent-desktop__desktop_screenshot".to_string()));
+        assert!(msg1.contains("[TOOL DELTA]"));
+        assert!(catalog
+            .bindings
+            .contains_key("mcp__agent-desktop__desktop_screenshot"));
+
+        // Mở khóa nốt bằng tên server
+        let (_, unlocked2) = catalog.unlock_tools_by_search("agent_desktop", 12);
+        assert_eq!(unlocked2.len(), 6);
+        assert!(catalog.deferred_namespaces().is_empty());
     }
 }

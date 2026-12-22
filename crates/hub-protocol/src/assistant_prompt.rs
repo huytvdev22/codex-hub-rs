@@ -7,7 +7,7 @@ use crate::assistant_catalog::{
     AssistantToolDelta,
 };
 use crate::assistant_templates::{
-    build_assistant_protocol, build_assistant_structured_json_protocol,
+    build_assistant_protocol_with_capabilities, build_assistant_structured_json_protocol,
     ASSISTANT_CONVERSATION_HINT, ASSISTANT_CONVERSATION_TEXT_ONLY_HINT,
     ASSISTANT_IMAGE_ATTACHMENT_HINT, ASSISTANT_MCP_TOOL_RESULT_HEADER,
     ASSISTANT_MCP_TOOL_TURN_ANCHOR, ASSISTANT_TOOL_ERROR_HEADER, ASSISTANT_TOOL_RESULT_HEADER,
@@ -101,8 +101,8 @@ impl<'a> AssistantPromptCompileInput<'a> {
             directives: AssistantTurnDirectives::default(),
             available_skills: Vec::new(),
             selected_skills_text: None,
-            allow_tools_describe: has_named_tool(&normalized.tools, "tools.describe"),
-            allow_skills_describe: has_named_tool(&normalized.tools, "skills.describe"),
+            allow_tools_describe: !normalized.tools.is_empty(),
+            allow_skills_describe: true,
         }
     }
 }
@@ -331,6 +331,10 @@ impl AssistantPromptCompiler {
             .collect();
         let has_any_tools = input.has_tool_executor && !visible_tools.is_empty();
         let has_coding_tools = has_any_tools && has_coding_shell_or_patch_tool(&visible_tools);
+        let has_apply_patch = has_any_tools && has_named_tool(&visible_tools, "apply_patch");
+        let has_deferred = input.has_tool_executor && !req.deferred_namespaces.is_empty();
+        let allow_tools_describe = input.has_tool_executor && input.allow_tools_describe;
+        let allow_skills_describe = input.has_tool_executor && input.allow_skills_describe;
 
         let user_input_result = req
             .trailing_tool_results
@@ -395,10 +399,8 @@ impl AssistantPromptCompiler {
         };
 
         let available_skills_text = if input.directives.include_available_skills {
-            let rendered = render_assistant_available_skills(
-                &input.available_skills,
-                input.allow_skills_describe,
-            );
+            let rendered =
+                render_assistant_available_skills(&input.available_skills, allow_skills_describe);
             (!rendered.is_empty()).then_some(rendered)
         } else {
             None
@@ -436,7 +438,7 @@ impl AssistantPromptCompiler {
                     &req.tools,
                     &req.deferred_namespaces,
                     req.permission_context.as_ref(),
-                    input.allow_tools_describe,
+                    allow_tools_describe,
                 );
                 metrics.tool_declaration = rendered.chars().count();
                 (!rendered.is_empty()).then_some(rendered)
@@ -514,18 +516,23 @@ impl AssistantPromptCompiler {
             )
         });
 
-        let protocol_text = build_assistant_protocol(has_coding_tools, has_any_tools);
+        let protocol_text = build_assistant_protocol_with_capabilities(
+            has_coding_tools,
+            has_any_tools,
+            has_apply_patch,
+            has_deferred,
+        );
         let conv_hint = if has_any_tools {
             ASSISTANT_CONVERSATION_HINT
         } else {
             ASSISTANT_CONVERSATION_TEXT_ONLY_HINT
         };
-        let tool_result_header = if has_coding_tools {
+        let tool_result_header = if has_apply_patch {
             ASSISTANT_TOOL_RESULT_HEADER
         } else {
             ASSISTANT_MCP_TOOL_RESULT_HEADER
         };
-        let tool_turn_anchor = if has_coding_tools {
+        let tool_turn_anchor = if has_apply_patch {
             ASSISTANT_TOOL_TURN_ANCHOR
         } else {
             ASSISTANT_MCP_TOOL_TURN_ANCHOR
@@ -854,10 +861,25 @@ mod tests {
         assert!(!f_out.final_prompt.contains("get_goal"));
         assert!(!f_out.final_prompt.contains("multi_agent_v1"));
         assert!(!f_out.final_prompt.contains("sandbox_permissions"));
-        assert!(f_out.final_prompt.contains("Công cụ phụ: extra_helper"));
+        assert!(f_out.final_prompt.contains(
+            "Công cụ phụ (gọi tools.describe({\"names\":[...]}) nếu cần schema): extra_helper"
+        ));
+        assert!(f_out.final_prompt.contains("skills.describe"));
         assert!(f_out
             .final_prompt
             .contains("mcp__assistant_telegram (telegram_send_file, telegram_send_photo, telegram_propose_mcp_server)"));
+
+        // Kiểm tra khi có exec_command nhưng KHÔNG có apply_patch -> không in ví dụ apply_patch.
+        let mut no_patch_req = f_req.clone();
+        no_patch_req
+            .tools
+            .retain(|t| t.identity().qualified_name != "apply_patch");
+        let no_patch_out = AssistantPromptCompiler::compile(&AssistantPromptCompileInput::new(
+            &no_patch_req,
+            true,
+        ));
+        assert!(!no_patch_out.final_prompt.contains("apply_patch"));
+        assert!(no_patch_out.final_prompt.contains("tool_search"));
 
         // 3. CONVERSATION (không rò rỉ Plan Mode ngay cả khi text có "duyệt plan")
         let mut c_in = AssistantPromptCompileInput::new(&f_req, false);

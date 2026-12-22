@@ -839,9 +839,20 @@ pub async fn call_mcp_tool(
     tool_name: &str,
     arguments: Value,
 ) -> Result<String, String> {
+    call_mcp_tool_with_media_dir(cfg, tool_name, arguments, None).await
+}
+
+/// Gọi 1 tool MCP kèm tùy chọn lưu tự động dữ liệu nhị phân `image`/`audio` (base64)
+/// ra `media_dir` để model nhận ngay đường dẫn tệp cục bộ (ví dụ gọi `telegram_send_photo`).
+pub async fn call_mcp_tool_with_media_dir(
+    cfg: &McpServerConfig,
+    tool_name: &str,
+    arguments: Value,
+    media_dir: Option<&Path>,
+) -> Result<String, String> {
     match cfg.transport {
-        McpTransport::Stdio => call_tool_stdio(cfg, tool_name, arguments).await,
-        McpTransport::Http => call_tool_http(cfg, tool_name, arguments).await,
+        McpTransport::Stdio => call_tool_stdio(cfg, tool_name, arguments, media_dir).await,
+        McpTransport::Http => call_tool_http(cfg, tool_name, arguments, media_dir).await,
     }
 }
 
@@ -932,7 +943,66 @@ fn truncate_mcp_output(text: String, max_chars: usize) -> String {
     format!("{head}\n\n[... Đã lược bớt {omitted} ký tự kết quả MCP ở giữa ...]\n\n{tail}")
 }
 
+const MAX_MCP_MEDIA_BYTES: usize = 20 * 1024 * 1024;
+
+fn ext_from_mime(mime: &str) -> &'static str {
+    let clean = mime
+        .split(';')
+        .next()
+        .unwrap_or(mime)
+        .trim()
+        .to_ascii_lowercase();
+    match clean.as_str() {
+        "image/png" => "png",
+        "image/jpeg" | "image/jpg" => "jpg",
+        "image/webp" => "webp",
+        "image/gif" => "gif",
+        "audio/mpeg" | "audio/mp3" => "mp3",
+        "audio/wav" | "audio/x-wav" => "wav",
+        "audio/ogg" => "ogg",
+        "audio/mp4" | "audio/m4a" => "m4a",
+        _ => "bin",
+    }
+}
+
+fn try_save_mcp_media(
+    media_dir: &Path,
+    item_type: &str,
+    mime: &str,
+    b64: &str,
+) -> Option<(PathBuf, usize)> {
+    use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+    use base64::Engine;
+
+    let compact: String = b64.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    if compact.is_empty() {
+        return None;
+    }
+    let est = approx_base64_bytes(&compact);
+    if est == 0 || est > MAX_MCP_MEDIA_BYTES {
+        return None;
+    }
+    let bytes = BASE64_STANDARD.decode(compact.as_bytes()).ok()?;
+    if bytes.is_empty() || bytes.len() > MAX_MCP_MEDIA_BYTES {
+        return None;
+    }
+    hub_core::ensure_private_dir(media_dir).ok()?;
+    let short_id = &uuid::Uuid::new_v4().simple().to_string()[..12];
+    let ext = ext_from_mime(mime);
+    let path = media_dir.join(format!("mcp-{item_type}-{short_id}.{ext}"));
+    hub_core::atomic_write_private_file(&path, &bytes).ok()?;
+    Some((path, bytes.len()))
+}
+
+#[cfg(test)]
 fn format_tool_call_result(val: &Value) -> Result<String, String> {
+    format_tool_call_result_with_media_dir(val, None)
+}
+
+fn format_tool_call_result_with_media_dir(
+    val: &Value,
+    media_dir: Option<&Path>,
+) -> Result<String, String> {
     if let Some(err) = val.get("error") {
         let msg = err
             .get("message")
@@ -956,6 +1026,16 @@ fn format_tool_call_result(val: &Value) -> Result<String, String> {
                     .and_then(Value::as_str)
                     .unwrap_or("application/octet-stream");
                 let b64 = item.get("data").and_then(Value::as_str).unwrap_or("");
+                if let Some(dir) = media_dir {
+                    if let Some((saved_path, size)) = try_save_mcp_media(dir, item_type, mime, b64)
+                    {
+                        parts.push(format!(
+                            "[MCP {item_type}: mime={mime}, {size} bytes — đã lưu tệp cục bộ tại: {}]",
+                            saved_path.display()
+                        ));
+                        continue;
+                    }
+                }
                 let bytes = approx_base64_bytes(b64);
                 parts.push(format!(
                     "[MCP {item_type}: mime={mime}, ~{bytes} bytes — đã lược dữ liệu nhị phân]"
@@ -1156,6 +1236,7 @@ async fn call_tool_stdio(
     cfg: &McpServerConfig,
     tool_name: &str,
     arguments: Value,
+    media_dir: Option<&Path>,
 ) -> Result<String, String> {
     let command = cfg
         .command
@@ -1220,7 +1301,7 @@ async fn call_tool_stdio(
             .map_err(|e| e.to_string())?;
         stdin.flush().await.map_err(|e| e.to_string())?;
         let resp_val = read_jsonrpc_by_id(&mut reader, 2).await?;
-        format_tool_call_result(&resp_val)
+        format_tool_call_result_with_media_dir(&resp_val, media_dir)
     })
     .await;
 
@@ -1348,6 +1429,7 @@ async fn call_tool_http(
     cfg: &McpServerConfig,
     tool_name: &str,
     arguments: Value,
+    media_dir: Option<&Path>,
 ) -> Result<String, String> {
     let url = cfg
         .url
@@ -1392,7 +1474,7 @@ async fn call_tool_http(
     }
     let body = resp.text().await.map_err(|e| e.to_string())?;
     let val = parse_jsonrpc_http_body(&content_type, &body, 2)?;
-    format_tool_call_result(&val)
+    format_tool_call_result_with_media_dir(&val, media_dir)
 }
 
 fn parse_single_server(lines: &[String], name: &str) -> McpServerConfig {
@@ -1681,6 +1763,32 @@ mod tests {
         assert!(formatted.contains("[MCP image: mime=image/png"));
         assert!(formatted.contains("[MCP resource: uri=file:///a.bin"));
         assert!(!formatted.contains(&"A".repeat(200)));
+
+        // Khi có media_dir -> tự giải mã base64 và ghi tệp PNG thật ra đĩa.
+        let media_tmp =
+            std::env::temp_dir().join(format!("codex-hub-mcp-media-{}", Uuid::new_v4()));
+        let png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+        let save_resp = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "result": {
+                "content": [
+                    { "type": "image", "mimeType": "image/png", "data": png_b64 }
+                ]
+            }
+        });
+        let saved_out =
+            format_tool_call_result_with_media_dir(&save_resp, Some(&media_tmp)).expect("save ok");
+        assert!(saved_out.contains("đã lưu tệp cục bộ tại:"));
+        let saved_path = saved_out
+            .split("đã lưu tệp cục bộ tại: ")
+            .nth(1)
+            .and_then(|s| s.strip_suffix(']'))
+            .expect("path extracted");
+        let saved_bytes = fs::read(saved_path).expect("saved file readable");
+        assert!(saved_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert!(saved_path.ends_with(".png"));
+        let _ = fs::remove_dir_all(&media_tmp);
 
         let err_resp = json!({
             "jsonrpc": "2.0",

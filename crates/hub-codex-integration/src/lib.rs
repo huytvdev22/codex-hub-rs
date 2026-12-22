@@ -5,9 +5,9 @@ pub mod journal;
 pub mod mcp_toml;
 
 pub use mcp_toml::{
-    call_mcp_tool, delete_mcp_server, detect_external_mcp_sources, import_external_mcp_json,
-    import_from_external_source, is_sensitive_mcp_key, list_mcp_servers, list_mcp_tools,
-    list_mcp_tools_with_timeout, load_mcp_inspect_cache, mask_sensitive_map,
+    call_mcp_tool, call_mcp_tool_with_media_dir, delete_mcp_server, detect_external_mcp_sources,
+    import_external_mcp_json, import_from_external_source, is_sensitive_mcp_key, list_mcp_servers,
+    list_mcp_tools, list_mcp_tools_with_timeout, load_mcp_inspect_cache, mask_sensitive_map,
     save_mcp_inspect_cache, set_mcp_policy, test_mcp_server, toggle_mcp_server, upsert_mcp_server,
     validate_mcp_name, ExternalMcpServerPreview, ExternalMcpSource, McpCachedInspect,
     McpInspectResult, McpServerConfig, McpToolDescriptor, McpToolPolicy, McpToolSummary,

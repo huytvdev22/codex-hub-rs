@@ -1736,6 +1736,7 @@ dependencies = [
 name = "hub-codex-integration"
 version = "1.5.0"
 dependencies = [
+ "base64 0.22.1",
  "hub-core",
  "reqwest 0.12.28",
  "serde",
@@ -1828,8 +1829,10 @@ dependencies = [
  "hub-browser-host",
  "hub-core",
  "hub-protocol",
+ "rand 0.8.8",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "sysinfo",
  "tokio",
  "tracing",

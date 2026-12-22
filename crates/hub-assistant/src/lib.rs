@@ -1,6 +1,7 @@
 //! Dịch vụ trợ lý cục bộ chạy **in-process** trên cùng `WebTurnEngine`.
 //! Tách biệt namespace hội thoại (`assistant:...`) với Codex CLI.
 
+pub mod local_tools;
 pub mod mcp_runtime;
 pub mod memory;
 pub mod personalization;
@@ -15,6 +16,7 @@ pub use skills::{
 
 use hub_core::{
     atomic_write_private_file, ensure_private_dir, HubError, ImageTurnInput, ImageTurnOutput,
+    NormalizedApprovalMechanism, NormalizedPermissionContext, NormalizedSandboxMode,
     NormalizedToolResult, ProviderId, ToolResultKind, DEFAULT_MODEL_ID,
 };
 use hub_protocol::CodexPayloadNormalizer;
@@ -22,11 +24,12 @@ use hub_turn_engine::{
     ModelCatalogEntry, TurnClientType, TurnExecutionRequest, TurnOutcome, WebTurnEngine,
 };
 use mcp_runtime::{
-    compute_mcp_config_fingerprint, discover_enabled_mcp_tools, execute_mcp_tool,
+    compute_mcp_config_fingerprint, discover_enabled_mcp_tools, execute_mcp_tool_with_media_dir,
     McpConfigFingerprint, McpToolCatalog,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -39,6 +42,8 @@ pub const ASSISTANT_THREADS_FILE: &str = "assistant-threads.json";
 pub const ASSISTANT_AUDIT_LOG: &str = "logs/assistant-audit.jsonl";
 const MCP_CACHE_TTL: Duration = Duration::from_secs(180);
 const MAX_ASSISTANT_SKILLS_IN_PROMPT: usize = 25;
+const MAX_ASSISTANT_TOOL_STEPS: usize = 12;
+const VN_UTC_OFFSET_SECS: i64 = 7 * 3_600;
 
 fn local_os_label() -> &'static str {
     match std::env::consts::OS {
@@ -187,6 +192,7 @@ pub struct AssistantService {
     hub_home: PathBuf,
     engine: Arc<WebTurnEngine>,
     mcp_cache: Arc<tokio::sync::Mutex<Option<CachedMcpCatalog>>>,
+    unlocked_tools_by_thread: Arc<tokio::sync::Mutex<HashMap<String, Vec<String>>>>,
 }
 
 impl AssistantService {
@@ -195,6 +201,7 @@ impl AssistantService {
             hub_home: hub_home.into(),
             engine,
             mcp_cache: Arc::new(tokio::sync::Mutex::new(None)),
+            unlocked_tools_by_thread: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
         }
     }
 
@@ -414,15 +421,25 @@ impl AssistantService {
                 .is_some_and(|arr| !arr.is_empty());
             let mut instruction_parts = Vec::new();
             let os_label = local_os_label();
-            let tool_scope_note = if has_tools {
-                "Phiên này chỉ được gọi đúng các công cụ đã khai báo trong yêu cầu (không tự bịa lệnh shell cục bộ nếu không nằm trong danh sách)."
+            let workspace = local_tools::resolve_assistant_workspace(&self.hub_home);
+            let tool_scope_note = if cfg.security_full_access {
+                "Mình đang bật Full access: bạn có thể dùng `exec_command`, `read_file` và các công cụ MCP đã khai báo / mở khóa qua `tool_search`."
+            } else if has_tools {
+                "Phiên này chỉ được gọi đúng các công cụ đã khai báo (hoặc mở khóa qua `tool_search`)."
             } else {
                 "Phiên chat này chỉ trả lời văn bản trực tiếp, không có công cụ chạy lệnh trên máy."
             };
             instruction_parts.push(format!(
-                "Môi trường cục bộ: OS: {os_label} ({}). {tool_scope_note}",
-                std::env::consts::ARCH
+                "Môi trường cục bộ: OS: {os_label} ({}). Workspace: {}. {tool_scope_note}",
+                std::env::consts::ARCH,
+                workspace.display()
             ));
+            if has_tools || cfg.security_full_access {
+                instruction_parts.push(
+                    "Vùng cấm cứng (TUYỆT ĐỐI không đọc/sửa/gửi ra ngoài): ~/.ssh, ~/.gnupg, ~/.aws, ~/.kube, ~/.codex, ~/.codex-hub/telegram.json, ~/Library/Keychains, .env*, *.pem, *.key, id_rsa*."
+                        .to_string(),
+                );
+            }
             if let Some(persona) = cfg
                 .persona_prompt
                 .as_deref()
@@ -555,10 +572,31 @@ impl AssistantService {
         } else {
             McpToolCatalog::default()
         };
-        let mcp_catalog = match opts.builtin_tools.as_deref() {
+        let mut mcp_catalog = match opts.builtin_tools.as_deref() {
             Some(builtin) => base_catalog.with_builtin_tools(builtin),
             None => base_catalog,
         };
+        {
+            let guard = self.unlocked_tools_by_thread.lock().await;
+            if let Some(prev_unlocked) = guard.get(chat_key) {
+                mcp_catalog.restore_unlocked_tools(prev_unlocked);
+            }
+        }
+        let has_deferred = !mcp_catalog.deferred_servers.is_empty();
+        let enable_tools_mode = mcp_catalog.has_active_or_deferred() || cfg.security_full_access;
+        let workspace = local_tools::resolve_assistant_workspace(&self.hub_home);
+        let media_dir = self.hub_home.join("assistant-inbox");
+
+        let build_turn_tools_json = |catalog: &McpToolCatalog| -> Vec<Value> {
+            if !enable_tools_mode {
+                return Vec::new();
+            }
+            let mut list =
+                local_tools::build_local_tool_schemas(cfg.security_full_access, has_deferred);
+            list.extend(catalog.tools_json.iter().cloned());
+            list
+        };
+        let initial_tools_json = build_turn_tools_json(&mcp_catalog);
 
         let mut base_payload = json!({
             "model": model,
@@ -566,12 +604,9 @@ impl AssistantService {
             "input": turn_input,
             "metadata": { "thread_id": chat_key }
         });
-        if !mcp_catalog.is_empty() {
+        if !initial_tools_json.is_empty() {
             if let Some(obj) = base_payload.as_object_mut() {
-                obj.insert(
-                    "tools".to_string(),
-                    Value::Array(mcp_catalog.tools_json.clone()),
-                );
+                obj.insert("tools".to_string(), Value::Array(initial_tools_json));
             }
         }
         let mut payload = self.prepare_payload(base_payload);
@@ -584,7 +619,7 @@ impl AssistantService {
             {
                 extra_sys_parts.push(ch.to_string());
             }
-            if !mcp_catalog.is_empty() {
+            if mcp_catalog.has_active_or_deferred() {
                 if let Some(mcp_block) = mcp_catalog.build_instruction_block() {
                     extra_sys_parts.push(mcp_block);
                 }
@@ -600,6 +635,32 @@ impl AssistantService {
         }
 
         let mut normalized = CodexPayloadNormalizer::normalize(&payload)?;
+        if normalized.environment_context.is_none() {
+            let shell_name = if cfg!(windows) { "powershell" } else { "zsh" };
+            let perm_label = if cfg.security_full_access {
+                "Mình đang mở toàn quyền (Full access) nên bạn có thể dùng `exec_command`, `read_file` và MCP thoải mái trong phạm vi an toàn."
+            } else {
+                "Chế độ an toàn: đọc tệp qua `read_file` và gọi MCP trong danh sách (chưa bật `exec_command`)."
+            };
+            normalized.environment_context = Some(format!(
+                "- Thư mục làm việc (cwd): {}\n- Shell: {shell_name}\n- Thời gian: {}\n- Quyền chạy lệnh: {perm_label}",
+                workspace.display(),
+                format_vn_datetime_now(),
+            ));
+        }
+        if normalized.permission_context.is_none() && enable_tools_mode {
+            normalized.permission_context = Some(NormalizedPermissionContext {
+                sandbox_mode: if cfg.security_full_access {
+                    NormalizedSandboxMode::DangerFullAccess
+                } else {
+                    NormalizedSandboxMode::ReadOnly
+                },
+                approval_mechanism: NormalizedApprovalMechanism::Never,
+                protected_read_only_subpaths: Vec::new(),
+                has_request_permissions_tool: false,
+            });
+        }
+        normalized.deferred_namespaces = mcp_catalog.deferred_namespaces();
         if !opts.images.is_empty() {
             normalized.images = opts
                 .images
@@ -607,10 +668,14 @@ impl AssistantService {
                 .take(hub_core::DEFAULT_MAX_INPUT_IMAGES)
                 .collect();
         }
-        let is_text_only = normalized.tools.is_empty();
+        let is_text_only = !enable_tools_mode;
         self.record_thread(&format!("assistant:{chat_key}"), prompt, &model);
         let started = Instant::now();
-        let max_mcp_steps = if is_text_only { 1usize } else { 4usize };
+        let max_mcp_steps = if is_text_only {
+            1usize
+        } else {
+            MAX_ASSISTANT_TOOL_STEPS
+        };
         let mut current_normalized = normalized;
         let mut last_extraction = "mcp_loop".to_string();
         let mut final_content: Option<String> = None;
@@ -637,8 +702,9 @@ impl AssistantService {
                     "assistant",
                     "chat_turn",
                     &format!(
-                        "model={model}, thread=assistant:{chat_key}, mcp_tools={}",
-                        mcp_catalog.tools_json.len()
+                        "model={model}, thread=assistant:{chat_key}, mcp_tools={}, deferred_servers={}",
+                        mcp_catalog.tools_json.len(),
+                        mcp_catalog.deferred_servers.len(),
                     ),
                     out.is_ok(),
                 );
@@ -664,31 +730,87 @@ impl AssistantService {
                     last_extraction = extraction_source;
                     if !is_text_only && step + 1 < max_mcp_steps {
                         let mut results = Vec::new();
+                        let mut did_unlock = false;
                         for (idx, call) in calls.iter().enumerate() {
                             let call_id = call
                                 .id
                                 .clone()
                                 .unwrap_or_else(|| format!("mcp_{step}_{idx}"));
-                            let builtin_res = match opts.builtin_tools.as_deref() {
-                                Some(builtin) => {
-                                    builtin.execute(&call.name, call.arguments.clone()).await
+                            let bare_name = call
+                                .name
+                                .trim()
+                                .strip_prefix("functions.")
+                                .unwrap_or(call.name.trim());
+                            let (ok, output) = if bare_name.eq_ignore_ascii_case("tool_search") {
+                                let query = call
+                                    .arguments
+                                    .get("query")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("");
+                                let limit = call
+                                    .arguments
+                                    .get("limit")
+                                    .and_then(Value::as_u64)
+                                    .map(|n| n as usize)
+                                    .unwrap_or(mcp_runtime::TOOL_SEARCH_MAX_UNLOCK);
+                                let (msg, newly_unlocked) =
+                                    mcp_catalog.unlock_tools_by_search(query, limit);
+                                if !newly_unlocked.is_empty() {
+                                    did_unlock = true;
+                                    let mut guard = self.unlocked_tools_by_thread.lock().await;
+                                    let entry = guard.entry(chat_key.to_string()).or_default();
+                                    for name in newly_unlocked {
+                                        if !entry.iter().any(|existing| existing == &name) {
+                                            entry.push(name);
+                                        }
+                                    }
                                 }
-                                None => None,
-                            };
-                            let (ok, output) = match builtin_res {
-                                Some(Ok(out)) => (true, out),
-                                Some(Err(err)) => (false, format!("Error: {err}")),
-                                None => match execute_mcp_tool(
-                                    &mcp_catalog,
-                                    &call.name,
-                                    call.arguments.clone(),
-                                    cfg.security_full_access,
-                                )
-                                .await
-                                {
+                                (true, msg)
+                            } else if bare_name.eq_ignore_ascii_case("read_file") {
+                                match local_tools::execute_read_file(&call.arguments, &workspace) {
                                     Ok(out) => (true, out),
                                     Err(err) => (false, format!("Error: {err}")),
-                                },
+                                }
+                            } else if bare_name.eq_ignore_ascii_case("exec_command") {
+                                if cfg.security_full_access {
+                                    match local_tools::execute_exec_command(
+                                        &call.arguments,
+                                        &workspace,
+                                    )
+                                    .await
+                                    {
+                                        Ok(out) => (true, out),
+                                        Err(err) => (false, format!("Error: {err}")),
+                                    }
+                                } else {
+                                    (
+                                        false,
+                                        "Error: Chế độ hiện tại chưa bật Full access nên không thể chạy `exec_command`. Hãy bật Full access qua `/approval` trên Telegram.".to_string(),
+                                    )
+                                }
+                            } else {
+                                let builtin_res = match opts.builtin_tools.as_deref() {
+                                    Some(builtin) => {
+                                        builtin.execute(&call.name, call.arguments.clone()).await
+                                    }
+                                    None => None,
+                                };
+                                match builtin_res {
+                                    Some(Ok(out)) => (true, out),
+                                    Some(Err(err)) => (false, format!("Error: {err}")),
+                                    None => match execute_mcp_tool_with_media_dir(
+                                        &mcp_catalog,
+                                        &call.name,
+                                        call.arguments.clone(),
+                                        cfg.security_full_access,
+                                        Some(&media_dir),
+                                    )
+                                    .await
+                                    {
+                                        Ok(out) => (true, out),
+                                        Err(err) => (false, format!("Error: {err}")),
+                                    },
+                                }
                             };
                             self.append_audit(
                                 "assistant",
@@ -703,6 +825,16 @@ impl AssistantService {
                                 kind: ToolResultKind::Function,
                                 output,
                             });
+                        }
+                        if did_unlock {
+                            let refreshed_tools = build_turn_tools_json(&mcp_catalog);
+                            let temp_payload = json!({ "tools": refreshed_tools });
+                            if let Ok(temp_norm) = CodexPayloadNormalizer::normalize(&temp_payload)
+                            {
+                                current_normalized.tools = temp_norm.tools;
+                            }
+                            current_normalized.deferred_namespaces =
+                                mcp_catalog.deferred_namespaces();
                         }
                         current_normalized.latest_user_instruction = None;
                         current_normalized.trailing_tool_results = results;
@@ -814,6 +946,30 @@ impl AssistantService {
     ) -> Result<ImageTurnOutput, HubError> {
         self.engine.generate_image(provider, input).await
     }
+}
+
+fn format_vn_datetime_now() -> String {
+    let total_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+        + VN_UTC_OFFSET_SECS;
+    let days = total_secs.div_euclid(86_400);
+    let secs_of_day = total_secs.rem_euclid(86_400);
+    let hh = secs_of_day / 3_600;
+    let mm = (secs_of_day % 3_600) / 60;
+    let ss = secs_of_day % 60;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!("{y:04}-{m:02}-{d:02} {hh:02}:{mm:02}:{ss:02} (Asia/Ho_Chi_Minh)")
 }
 
 fn unix_now_ms() -> u64 {
@@ -1229,9 +1385,10 @@ mod tests {
             .expect("mcp audit");
         assert!(mcp_audit.ok);
 
-        // 2. Test text-only retry: tắt MCP, step 2 trả tool_call -> retry có trích đoạn yêu cầu gốc.
+        // 2. Test text-only retry: tắt MCP và tắt Full access, step 2 trả tool_call -> retry có trích đoạn yêu cầu gốc.
         let mut cfg2 = svc.get_config().expect("cfg");
         cfg2.codex_mcp_enabled = false;
+        cfg2.security_full_access = false;
         svc.save_config(&cfg2).expect("save cfg2");
         let retry_res = svc
             .run_text_chat_with_options(
@@ -1469,7 +1626,196 @@ mod tests {
         assert_eq!(captured_prompts.len(), 2);
         assert!(captured_prompts[0].contains("mcp__assistant_telegram__telegram_send_photo"));
         assert!(captured_prompts[1].contains(r#"{"ok":true,"sent":true}"#));
+        assert!(captured_prompts[0].contains("Môi trường làm việc:"));
+        assert!(!captured_prompts[1].contains("Môi trường làm việc:"));
 
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn runs_deferred_mcp_tool_search_emits_delta_and_saves_media() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Mutex;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let url = format!("http://{addr}/mcp");
+        let png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 8192];
+                let Ok(n) = sock.read(&mut buf).await else {
+                    continue;
+                };
+                let raw = String::from_utf8_lossy(&buf[..n]).to_string();
+                let (_, body) = raw.split_once("\r\n\r\n").unwrap_or((&raw, ""));
+                let val: Value = serde_json::from_str(body.trim()).unwrap_or(Value::Null);
+                let method = val.get("method").and_then(Value::as_str).unwrap_or("");
+                let (status, resp_body) = match method {
+                    "initialize" => (
+                        "200 OK",
+                        r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","serverInfo":{"name":"desktop"}}}"#.to_string(),
+                    ),
+                    "notifications/initialized" => ("202 Accepted", String::new()),
+                    "tools/list" => {
+                        let mut tools = vec![json!({
+                            "name": "desktop_screenshot",
+                            "description": "Take a PNG screenshot of the screen",
+                            "inputSchema": {
+                                "type": "object",
+                                "properties": { "screen": { "type": "integer" } }
+                            }
+                        })];
+                        for i in 1..10 {
+                            tools.push(json!({
+                                "name": format!("action_{i}"),
+                                "description": format!("Action {i}"),
+                                "inputSchema": { "type": "object", "properties": {} }
+                            }));
+                        }
+                        (
+                            "200 OK",
+                            json!({ "jsonrpc": "2.0", "id": 2, "result": { "tools": tools } }).to_string(),
+                        )
+                    }
+                    "tools/call" => (
+                        "200 OK",
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": 2,
+                            "result": {
+                                "content": [
+                                    { "type": "image", "mimeType": "image/png", "data": png_b64 }
+                                ]
+                            }
+                        })
+                        .to_string(),
+                    ),
+                    _ => ("200 OK", "{}".to_string()),
+                };
+                let reply = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                let _ = sock.write_all(reply.as_bytes()).await;
+            }
+        });
+
+        let tmp = std::env::temp_dir().join(format!("codex-hub-asst-def-{}", Uuid::new_v4()));
+        let profiles = ProfileStore::new(&tmp);
+        profiles
+            .create_profile(ProviderId::Gemini, "main", Some("Main"))
+            .expect("profile");
+        let limits = LimitStore::new(&tmp);
+        let failover =
+            ProfileFailoverCoordinator::new(profiles, limits.clone(), FailoverSettings::default());
+        let engine = Arc::new(WebTurnEngine::new(
+            Arc::new(MockHost),
+            failover,
+            limits,
+            ModelCatalogStore::new(&tmp),
+            TelemetryStore::new(&tmp),
+            TurnEngineConfig {
+                refusal_reload_backoff_ms: (0, 0),
+                ..TurnEngineConfig::default()
+            },
+        ));
+
+        struct DeferredLoopAdapter {
+            step: AtomicUsize,
+            prompts: Arc<Mutex<Vec<String>>>,
+        }
+        #[async_trait::async_trait]
+        impl WebTextTurnProvider for DeferredLoopAdapter {
+            fn provider_id(&self) -> ProviderId {
+                ProviderId::Gemini
+            }
+            fn origin_url(&self) -> &'static str {
+                "https://gemini.google.com"
+            }
+            async fn run_text_turn(
+                &self,
+                _s: &hub_core::AcquiredSurfaceDescriptor,
+                input: hub_core::WebTextTurnInput,
+            ) -> Result<hub_core::WebTextTurnOutput, HubError> {
+                self.prompts.lock().unwrap().push(input.prompt);
+                let raw = match self.step.fetch_add(1, Ordering::SeqCst) {
+                    0 => "````markdown\n<webResponse>\n<tool_call>{\"name\":\"tool_search\",\"arguments\":{\"query\":\"desktop screenshot\"}}</tool_call>\n</webResponse>\n````",
+                    1 => "````markdown\n<webResponse>\n<tool_call>{\"name\":\"mcp__agent-desktop__desktop_screenshot\",\"arguments\":{}}</tool_call>\n</webResponse>\n````",
+                    _ => "````markdown\n<webResponse>\nĐã chụp và lưu tệp cục bộ xong!\n</webResponse>\n````",
+                };
+                Ok(hub_core::WebTextTurnOutput {
+                    raw_response: raw.into(),
+                    conversation_id: Some("def-conv-1".into()),
+                    extraction_source: "mock".into(),
+                    elapsed_ms: 5,
+                    timing: Default::default(),
+                })
+            }
+        }
+
+        let prompts = Arc::new(Mutex::new(Vec::new()));
+        engine.register_text_provider(Arc::new(DeferredLoopAdapter {
+            step: AtomicUsize::new(0),
+            prompts: Arc::clone(&prompts),
+        }));
+
+        // Đăng ký MCP server 10 tool (vượt ngưỡng 8 -> Deferred) qua config.toml tạm.
+        let codex_home = tmp.join(".codex");
+        fs::create_dir_all(&codex_home).expect("mkdir codex");
+        fs::write(
+            codex_home.join("config.toml"),
+            format!("[mcp_servers.agent-desktop]\nurl = \"{url}\"\nenabled = true\n"),
+        )
+        .expect("write config");
+        let discovered =
+            mcp_runtime::discover_enabled_mcp_tools_with_codex_home(&tmp, Some(&codex_home)).await;
+        assert_eq!(discovered.deferred_servers.len(), 1);
+        assert!(discovered.tools_json.is_empty());
+
+        let svc = AssistantService::new(&tmp, engine);
+        svc.save_config(&AssistantConfig {
+            codex_mcp_enabled: true,
+            security_full_access: true,
+            ..AssistantConfig::default()
+        })
+        .expect("save cfg");
+        {
+            let mut guard = svc.mcp_cache.lock().await;
+            *guard = Some(CachedMcpCatalog {
+                fingerprint: compute_mcp_config_fingerprint(&tmp),
+                fetched_at: Instant::now(),
+                catalog: discovered,
+            });
+        }
+
+        let res = svc
+            .run_text_chat_with_options(
+                "def-thread-1",
+                "chụp màn hình giúp mình",
+                AssistantChatOptions::default(),
+            )
+            .await
+            .expect("deferred loop ok");
+        assert!(res.content.contains("Đã chụp và lưu tệp cục bộ xong!"));
+
+        let captured = prompts.lock().unwrap().clone();
+        assert_eq!(captured.len(), 3);
+        assert!(captured[0].contains("Môi trường làm việc:"));
+        assert!(captured[0].contains("mcp__agent-desktop"));
+        assert!(captured[0].contains("tool_search"));
+        assert!(!captured[1].contains("Môi trường làm việc:"));
+        assert!(captured[1].contains("[TOOL DELTA]"));
+        assert!(captured[1].contains("mcp__agent-desktop__desktop_screenshot"));
+        assert!(captured[2].contains("đã lưu tệp cục bộ tại:"));
+        assert!(captured[2].contains(".png"));
+
+        srv.abort();
         let _ = fs::remove_dir_all(&tmp);
     }
 }

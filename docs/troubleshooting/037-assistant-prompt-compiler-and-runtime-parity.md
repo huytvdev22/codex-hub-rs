@@ -5,7 +5,7 @@
 - **Nguyên nhân gốc rễ:** Khi port sang Rust, chưa tách bộ biên dịch prompt/catalog/session riêng cho `TurnClientType::Assistant`, chưa truyền full JSON schema vào `NormalizedCodexRequest`/`StrictResponseParser`, chưa nối `DUCK_AI_ASSISTANT_CUSTOM_INSTRUCTIONS` và `force_reload_conversation`, đồng thời `memory.rs` và `hub-telegram/src/lib.rs` có sai lệch logic/đường dẫn cục bộ.
 - **Cách sửa:** Bổ sung `structured_json_schema`/`structured_json_strict` & `validate_json_against_schema` (`hub-core`, `hub-protocol::normalizer`, `hub-protocol::parser`); tạo `assistant_templates.rs`, `assistant_catalog.rs`, `assistant_prompt.rs` cách ly khỏi Plan Mode/Codex; thêm `AssistantPromptSessionStore`, internal bridge `tools.describe`/`skills.describe`, validate tool schema, chống lặp tool vừa lỗi và reload `Gemini + CANNED_REFUSAL` trong `hub-turn-engine`; nối `force_reload_conversation` (`adapter-gemini`) & `DUCK_AI_ASSISTANT_CUSTOM_INSTRUCTIONS` (`adapter-duck-ai`); sửa `build_memory_section()`, cách ly skills/personalization trong `hub-assistant`, sửa đường dẫn `memory` trong `hub-telegram`, và bỏ in trùng `USER_INPUT_ANSWER`.
 
-- **Trạng thái:** ⏳ Chờ User Test & Confirm
+- **Trạng thái:** ✅ Đã Confirm
 - **Phạm vi ảnh hưởng:** `hub-core`, `hub-protocol`, `hub-turn-engine`, `hub-assistant`, `hub-telegram`, `adapter-gemini`, `adapter-duck-ai`
 
 ## Các thay đổi chính

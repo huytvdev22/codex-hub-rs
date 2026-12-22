@@ -227,11 +227,25 @@ pub fn compact_short_description(
 pub fn format_deferred_namespace_entry(raw: &str) -> String {
     let normalized = raw.split_whitespace().collect::<Vec<_>>().join(" ");
     let lower = normalized.to_ascii_lowercase();
-    if lower.starts_with("mcp__assistant_telegram") {
+    if lower.starts_with("mcp__assistant_telegram") || lower.starts_with("mcp__assistant-telegram")
+    {
         return "mcp__assistant_telegram (telegram_send_file, telegram_send_photo, telegram_propose_mcp_server)".to_string();
     }
-    if lower.starts_with("mcp__agent_desktop") {
-        return "mcp__agent_desktop (chụp màn hình & điều khiển app desktop)".to_string();
+    if lower.starts_with("mcp__agent_desktop") || lower.starts_with("mcp__agent-desktop") {
+        let label = normalized
+            .split(':')
+            .next()
+            .unwrap_or("mcp__agent_desktop")
+            .trim();
+        return format!("{label} (chụp màn hình & điều khiển app desktop)");
+    }
+    if lower.starts_with("mcp__cua_driver") || lower.starts_with("mcp__cua-driver") {
+        let label = normalized
+            .split(':')
+            .next()
+            .unwrap_or("mcp__cua_driver")
+            .trim();
+        return format!("{label} (điều khiển GUI/browser qua accessibility tree)");
     }
     if let Some((server, desc)) = normalized.split_once(':') {
         let srv = server.trim();
