@@ -2,10 +2,11 @@
 name: codex-hub-e2e-qa
 description: >-
   Runbook và script Node.js kiểm thử toàn diện `codex-hub-rs` (API smoke test,
-  đo RAM/CPU thực tế tách riêng Rust / WebKit / Chrome / defunct, kiểm thử UI
-  Tauri v2 bằng cua-driver, và benchmark Codex CLI đơn/đa tab). Dùng khi cần
-  nghiệm thu bản release mới, điều tra trùng cổng 17841, kiểm tra rò rỉ RAM,
-  hoặc đối chiếu trước/sau tối ưu hiệu năng.
+  kiểm thử Skills E2E cho Codex 2 nguồn + Assistant 1 nguồn, đo RAM/CPU thực tế
+  tách riêng Rust / WebKit / Chrome / defunct, kiểm thử UI Tauri v2 bằng
+  cua-driver, và benchmark Codex CLI đơn/đa tab). Dùng khi cần nghiệm thu bản
+  release mới, điều tra trùng cổng 17841, kiểm tra đồng bộ Skills, kiểm tra rò
+  rỉ RAM, hoặc đối chiếu trước/sau tối ưu hiệu năng.
 ---
 
 # `codex-hub-e2e-qa` — Quy Trình Kiểm Thử & Đo Hiệu Năng `codex-hub-rs`
@@ -41,6 +42,7 @@ Các tiêu chí **PASS** bắt buộc:
 - `GET /admin/storage` → **`401`** khi thiếu Bearer token, **`200`** khi có token.
 - `GET /admin/updater/settings` → `repo` mặc định là **`huytvdev22/codex-hub-rs`**.
 - `GET /admin/diagnostics` → mọi bản ghi mới đều có `category` (`response` / `protocol` / ...), không để `null`.
+- `GET /admin/skills` → `200`, in số skill đang bật/tổng và xác nhận `system=0`.
 
 ## 2. Đo RAM / CPU Thực Tế (Tách chuẩn từng tầng)
 
@@ -112,3 +114,25 @@ Tiêu chí kiểm chứng:
 - Đủ 3 file `index.html`, `styles.css`, `app.js` khác rỗng.
 - `node --check app.js` thoát `0`.
 - Không còn `activeTurns` treo, `defunct: 0`.
+
+## 5. Kiểm Thử Skills E2E (Codex 2 nguồn + Assistant 1 nguồn)
+
+Xác minh đồng thời 3 tầng: cấu hình UI (`GET /admin/skills`), luồng **Codex CLI** (hợp nhất skills dự án `.agents/skills/` từ Codex Host + skills đang bật trên `Ecosystem → Skills`), và luồng **Assistant API** (`POST /clients/assistant/v1/responses`, **chỉ** chứa skills trên `Ecosystem → Skills`):
+
+```sh
+# Tự tạo dự án tạm có `.agents/skills/qa-local-sentinel` (tự dọn sau khi chạy)
+node .agents/skills/codex-hub-e2e-qa/scripts/qa-probe.mjs skills-e2e
+
+# Chạy trên một dự án thật có `.agents/skills/`
+node .agents/skills/codex-hub-e2e-qa/scripts/qa-probe.mjs skills-e2e --project /duong/dan/du-an
+
+# Chỉ kiểm tra GET /admin/skills (không gọi AI live)
+node .agents/skills/codex-hub-e2e-qa/scripts/qa-probe.mjs skills-e2e --skip-live
+```
+
+Tiêu chí **PASS**:
+- **Check 1 (`GET /admin/skills`):** HTTP `200`, không rò skill `.system/` (`openai-docs`, `imagegen`, `skill-creator`, `skill-installer`).
+- **Check 2 (Codex CLI):** có đủ skill cục bộ `.agents/skills/` của dự án, có đủ skills đang bật trên UI (khi tổng ≤ 25), không trùng tên, không có `.system/`.
+- **Check 3 (Assistant API):** khi `assistant.json.skillsEnabled` bật thì thấy đủ skills đang bật trên UI; **không** rò skill riêng của dự án Codex, **không** có `.system/`.
+- **Anti-bot guard:** nếu gặp `google.com/sorry` / *unusual traffic* / `CAPTCHA` → script dừng ngay với exit code `2` (không retry).
+- **Telegram app thật:** phần API đã kiểm chứng đầy đủ danh sách và prompt Turn 1 của Assistant; chỉ cần mở bot Telegram gõ `/skills` để kiểm tra tay giao diện nút bấm inline trên điện thoại.
