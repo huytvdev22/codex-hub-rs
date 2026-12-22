@@ -29,7 +29,7 @@
   "bundle": {
     "active": true,
     "targets": "all",
-    "createUpdaterArtifacts": false,
+    "createUpdaterArtifacts": true,
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
@@ -41,7 +41,7 @@
   },
   "plugins": {
     "updater": {
-      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDQxRDhERTZCMzcxMzA4RUMKUldUc0NCTTNhOTdZUVZVVlpSN285N3pIZy90ODZnSVhzWWRVeFJRZkljVWU3b0RXYUFmWktpN3oK",
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDBFQzI4QjREN0FERTY4MkMKUldRc2FONTZUWXZDRG1sR0t3TFJIeHRobW0wWHpNcmp0bUFRRXlqQkV4eStCRlFDbjFyMHdCa3oK",
       "endpoints": [
         "https://github.com/huytvdev22/codex-hub-rs/releases/latest/download/latest.json"
       ]
