@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Brain, Check, ChevronDown, Cpu, Search } from "lucide-react";
+import { Brain, Check, ChevronDown, Search } from "lucide-react";
 import { ModelItem } from "../lib/api";
 import { useI18n } from "../lib/i18n";
 
@@ -161,24 +161,75 @@ export function ModelThinkingPicker({
 
   const currentEffort =
     THINKING_OPTIONS.find((opt) => opt.value === selectedEffort) ?? THINKING_OPTIONS[0];
+  const isOpen = openPopover === "model" || openPopover === "thinking";
+  const showEffortTag = Boolean(selectedEffort) && !reasoningUnsupported;
 
   return (
     <div ref={containerRef} className="picker-wrap">
-      {/* Model Pill */}
       <div className="picker-anchor">
         <button
           type="button"
-          className={`picker-pill ${openPopover === "model" ? "active" : ""}`}
-          onClick={() => onOpenChange(openPopover === "model" ? null : "model")}
-          title={selectedModel}
+          className={`composer-ghost-btn model-btn ${isOpen ? "active" : ""}`}
+          onClick={() => onOpenChange(isOpen ? null : "model")}
+          title={
+            reasoningUnsupported
+              ? `${selectedModel} · ${t("assistant.chat.thinkingUnsupported")}`
+              : `${selectedModel} · ${t("assistant.reasoningEffort")}: ${
+                  isVi ? currentEffort.labelVi : currentEffort.labelEn
+                }`
+          }
+          aria-expanded={isOpen}
+          aria-haspopup="dialog"
         >
-          <Cpu size={13} />
-          <span className="picker-pill-label">{shortModelLabel(selectedModel, currentModel)}</span>
-          <ChevronDown size={12} />
+          <span className="composer-ghost-label">
+            {shortModelLabel(selectedModel, currentModel)}
+          </span>
+          {showEffortTag && (
+            <span className="composer-effort-tag">
+              {isVi ? currentEffort.labelVi : currentEffort.labelEn}
+            </span>
+          )}
+          <ChevronDown size={12} className="composer-chevron" />
         </button>
 
-        {openPopover === "model" && (
-          <div className="picker-popover model" role="dialog" aria-label="Select model">
+        {isOpen && (
+          <div
+            className="picker-popover model-unified"
+            role="dialog"
+            aria-label={isVi ? "Chọn model và mức độ suy luận" : "Select model and thinking effort"}
+          >
+            {/* Tầng trên: Mức độ suy luận (Thinking) */}
+            <div className="picker-effort-section">
+              <div className="picker-group-label picker-label-with-icon">
+                <Brain size={11} />
+                <span>{t("assistant.chat.thinkingTitle")}</span>
+              </div>
+              {reasoningUnsupported && (
+                <div className="picker-warn">{t("assistant.chat.thinkingUnsupported")}</div>
+              )}
+              <div className="picker-effort-pills" role="group" aria-label={t("assistant.reasoningEffort")}>
+                {THINKING_OPTIONS.map((opt) => {
+                  const active = opt.value === selectedEffort;
+                  return (
+                    <button
+                      key={opt.value || "default"}
+                      type="button"
+                      className={`picker-effort-pill ${active ? "active" : ""} ${
+                        reasoningUnsupported ? "dim" : ""
+                      }`}
+                      title={isVi ? opt.descVi : opt.descEn}
+                      onClick={() => onSelectEffort(opt.value)}
+                    >
+                      {isVi ? opt.labelVi : opt.labelEn}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="picker-divider" />
+
+            {/* Tầng dưới: Tìm kiếm và danh sách Model */}
             <div className="picker-search-wrap">
               <Search size={12} className="picker-search-icon" />
               <input
@@ -224,65 +275,6 @@ export function ModelThinkingPicker({
                   </div>
                 ))
               )}
-            </div>
-          </div>
-        )}
-      </div>
-
-      {/* Thinking Pill */}
-      <div className="picker-anchor">
-        <button
-          type="button"
-          className={`picker-pill ${openPopover === "thinking" ? "active" : ""} ${
-            reasoningUnsupported ? "dim" : ""
-          }`}
-          onClick={() => onOpenChange(openPopover === "thinking" ? null : "thinking")}
-          title={
-            reasoningUnsupported
-              ? t("assistant.chat.thinkingUnsupported")
-              : t("assistant.reasoningEffort")
-          }
-        >
-          <Brain size={13} />
-          <span className="picker-pill-label">
-            {isVi ? currentEffort.labelVi : currentEffort.labelEn}
-          </span>
-          <ChevronDown size={12} />
-        </button>
-
-        {openPopover === "thinking" && (
-          <div className="picker-popover thinking" role="dialog" aria-label="Select thinking effort">
-            <div className="picker-group-label" style={{ padding: "4px 8px 6px" }}>
-              {t("assistant.chat.thinkingTitle")}
-            </div>
-            {reasoningUnsupported && (
-              <div className="picker-warn">{t("assistant.chat.thinkingUnsupported")}</div>
-            )}
-            <div className="picker-list">
-              {THINKING_OPTIONS.map((opt) => {
-                const active = opt.value === selectedEffort;
-                return (
-                  <button
-                    key={opt.value || "default"}
-                    type="button"
-                    className={`picker-item ${active ? "active" : ""}`}
-                    onClick={() => {
-                      onSelectEffort(opt.value);
-                      onOpenChange(null);
-                    }}
-                  >
-                    <div className="picker-item-main">
-                      <div className="picker-item-title">
-                        <span>{isVi ? opt.labelVi : opt.labelEn}</span>
-                      </div>
-                      <div className="picker-item-sub">
-                        {isVi ? opt.descVi : opt.descEn}
-                      </div>
-                    </div>
-                    {active && <Check size={14} className="picker-check" />}
-                  </button>
-                );
-              })}
             </div>
           </div>
         )}

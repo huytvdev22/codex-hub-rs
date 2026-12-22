@@ -305,15 +305,6 @@
   flex-shrink: 0;
 }
 
-.chat-safety-pill {
-  border: 1px solid transparent;
-  cursor: pointer;
-}
-
-.chat-safety-pill:hover {
-  border-color: var(--border-heavy);
-}
-
 .chat-context-banner {
   padding: 6px 16px;
   font-size: 12px;
@@ -733,9 +724,9 @@
   font-size: 12px;
 }
 
-/* Inputbar 16px kiểu Cherry Studio */
+/* Inputbar 16px kiểu Antigravity + Codex Desktop */
 .chat-composer-wrap {
-  padding: 8px 20px 14px;
+  padding: 6px 20px 14px;
   position: relative;
   display: flex;
   flex-direction: column;
@@ -749,19 +740,19 @@
   max-width: var(--chat-reading-width);
   margin: 0 auto;
   border: 1px solid var(--border-heavy);
-  border-radius: var(--radius-lg);
+  border-radius: 16px;
   background: var(--bg-elevated);
-  padding: 10px 12px 9px;
+  padding: 11px 13px 9px;
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 6px;
   box-shadow: var(--shadow-float);
   transition: border-color var(--duration-micro) var(--ease-enter), box-shadow var(--duration-micro) var(--ease-enter);
 }
 
 .chat-composer-card:focus-within {
   border-color: var(--primary);
-  box-shadow: 0 0 0 3px var(--primary-soft), var(--shadow-float);
+  box-shadow: 0 0 0 2px var(--primary-soft), var(--shadow-float);
 }
 
 .chat-chips-row {
@@ -821,8 +812,8 @@
   font-family: var(--font-ui);
   font-size: var(--text-base);
   line-height: 1.5;
-  padding: 2px 2px 0;
-  min-height: 42px;
+  padding: 2px 3px;
+  min-height: 36px;
   max-height: 180px;
   resize: none;
   overflow-y: auto;
@@ -839,22 +830,30 @@
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding-top: 6px;
-  border-top: 1px solid var(--border-light);
-  flex-wrap: wrap;
+  padding-top: 2px;
+  flex-wrap: nowrap;
 }
 
 .chat-toolbar-left {
   display: flex;
   align-items: center;
-  gap: 5px;
-  flex-wrap: wrap;
+  gap: 4px;
+  flex-wrap: nowrap;
+  flex: 1;
   min-width: 0;
+  overflow: visible;
+}
+
+.chat-toolbar-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
 }
 
 .chat-send-circle {
-  width: 32px;
-  height: 32px;
+  width: 30px;
+  height: 30px;
   border-radius: var(--radius-round);
   border: none;
   background: var(--primary);
@@ -878,15 +877,6 @@
 .chat-send-circle.stop {
   background: var(--danger);
   color: #ffffff;
-}
-
-.chat-composer-hint {
-  max-width: var(--chat-reading-width);
-  width: 100%;
-  margin: 0 auto;
-  text-align: center;
-  font-size: 11px;
-  color: var(--text-tertiary);
 }
 
 .chat-skill-option {

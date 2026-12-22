@@ -75,6 +75,7 @@ type SourceFilter = "all" | "desktop" | "telegram" | "cron";
 
 interface LocalSystemCard {
   id: string;
+  kind?: string;
   title: string;
   body?: string;
   rows?: Array<{ label: string; value: string; badge?: "ready" | "warning" | "error" | "neutral" }>;
@@ -680,7 +681,10 @@ export function AssistantChatTab({
   const [selectedEffort, setSelectedEffort] = useState(defaultReasoningEffort || "");
   const [skillsSnap, setSkillsSnap] = useState<SkillsSnapshot | null>(null);
   const [selectedSkills, setSelectedSkills] = useState<string[]>([]);
-  const [activePopover, setActivePopover] = useState<"model" | "thinking" | "skills" | null>(null);
+  const [activePopover, setActivePopover] = useState<
+    "model" | "thinking" | "plus" | "safety" | null
+  >(null);
+  const [savingSafety, setSavingSafety] = useState(false);
 
   const [composerText, setComposerText] = useState("");
   const [slashIndex, setSlashIndex] = useState(0);
@@ -716,7 +720,8 @@ export function AssistantChatTab({
   const pendingScrollRestoreRef = useRef<{ scrollHeight: number; scrollTop: number } | null>(null);
   const scrollToBottomOnNextRenderRef = useRef(false);
   const isNearBottomRef = useRef(true);
-  const skillsPopoverRef = useRef<HTMLDivElement | null>(null);
+  const plusPopoverRef = useRef<HTMLDivElement | null>(null);
+  const safetyPopoverRef = useRef<HTMLDivElement | null>(null);
   const activeThreadIdRef = useRef<string | null>(null);
   activeThreadIdRef.current = activeThreadId;
 
@@ -750,11 +755,14 @@ export function AssistantChatTab({
     return () => window.removeEventListener("keydown", onKey);
   }, [lightbox]);
 
-  // Đóng popover Skills khi click ra ngoài hoặc Escape.
+  // Đóng popover + hoặc Safety khi click ra ngoài hoặc Escape.
   useEffect(() => {
-    if (activePopover !== "skills") return;
+    if (activePopover !== "plus" && activePopover !== "safety") return;
     const onClick = (e: MouseEvent) => {
-      if (skillsPopoverRef.current && !skillsPopoverRef.current.contains(e.target as Node)) {
+      const target = e.target as Node;
+      const refEl =
+        activePopover === "plus" ? plusPopoverRef.current : safetyPopoverRef.current;
+      if (refEl && !refEl.contains(target)) {
         setActivePopover(null);
       }
     };
@@ -768,6 +776,14 @@ export function AssistantChatTab({
       window.removeEventListener("keydown", onKey);
     };
   }, [activePopover]);
+
+  // Tự co giãn chiều cao textarea theo nội dung (36px – 180px).
+  useLayoutEffect(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = `${Math.min(Math.max(el.scrollHeight, 36), 180)}px`;
+  }, [composerText]);
 
   const loadThreads = useCallback(async () => {
     try {
@@ -1312,9 +1328,42 @@ export function AssistantChatTab({
   }, [slashSuggestions.length, composerText]);
 
   const pushLocalCard = useCallback((card: Omit<LocalSystemCard, "id">) => {
-    setLocalCards((prev) => [...prev, { ...card, id: `lc_${Date.now()}_${Math.random()}` }]);
+    setLocalCards((prev) => {
+      const base = card.kind ? prev.filter((c) => c.kind !== card.kind) : prev;
+      return [...base, { ...card, id: `lc_${Date.now()}_${Math.random()}` }];
+    });
     window.setTimeout(() => scrollToBottom(true), 20);
   }, [scrollToBottom]);
+
+  const handleChangeSafetyMode = useCallback(
+    async (nextFull: boolean) => {
+      if (savingSafety) return;
+      setSavingSafety(true);
+      try {
+        const cur = await hubApi.getAssistant();
+        await hubApi.saveAssistant({
+          ...cur,
+          securityFullAccess: nextFull,
+        });
+        await onRefreshConfig?.();
+        setLocalCards((prev) => prev.filter((c) => c.kind !== "approval"));
+        notify(
+          nextFull
+            ? isVi
+              ? "Đã bật Full access."
+              : "Enabled Full access."
+            : isVi
+              ? "Đã chuyển về Safe mode."
+              : "Switched to Safe mode.",
+        );
+      } catch (e) {
+        notify((e as Error).message);
+      } finally {
+        setSavingSafety(false);
+      }
+    },
+    [savingSafety, onRefreshConfig, notify, isVi],
+  );
 
   const handleSelectModel = useCallback(
     async (modelId: string) => {
@@ -1470,7 +1519,7 @@ export function AssistantChatTab({
           searchInputRef.current?.focus();
           return true;
         case "skills":
-          setActivePopover("skills");
+          setActivePopover("plus");
           return true;
         case "memory":
           onNavigateAssistantTab?.("memory");
@@ -1534,6 +1583,7 @@ export function AssistantChatTab({
               hubApi.getTelegram(),
             ]);
             pushLocalCard({
+              kind: "status",
               title: isVi ? "Trạng thái hệ thống (/status)" : "System status (/status)",
               rows: [
                 {
@@ -1572,6 +1622,7 @@ export function AssistantChatTab({
             const res = await hubApi.listLimits();
             const items = res.data ?? [];
             pushLocalCard({
+              kind: "limits",
               title: isVi ? "Quota tài khoản AI Web (/limits)" : "Web AI quotas (/limits)",
               body:
                 items.length === 0
@@ -1600,6 +1651,7 @@ export function AssistantChatTab({
             const res = await hubApi.listMcp();
             const items = res.data ?? [];
             pushLocalCard({
+              kind: "mcp",
               title: isVi ? `Trạng thái MCP (${items.length})` : `MCP status (${items.length})`,
               body:
                 items.length === 0
@@ -1621,6 +1673,7 @@ export function AssistantChatTab({
         case "approval": {
           const isFull = Boolean(securityFullAccess);
           pushLocalCard({
+            kind: "approval",
             title: isVi ? "Chế độ duyệt thao tác (/approval)" : "Safety mode (/approval)",
             body: isFull ? t("assistant.chat.approvalFull") : t("assistant.chat.approvalSafe"),
             rows: [
@@ -1640,26 +1693,8 @@ export function AssistantChatTab({
                     ? "Bật Full access"
                     : "Enable Full access",
                 primary: isFull,
-                onClick: async () => {
-                  try {
-                    const cur = await hubApi.getAssistant();
-                    await hubApi.saveAssistant({
-                      ...cur,
-                      securityFullAccess: !isFull,
-                    });
-                    await onRefreshConfig?.();
-                    notify(
-                      !isFull
-                        ? isVi
-                          ? "Đã bật Full access."
-                          : "Enabled Full access."
-                        : isVi
-                          ? "Đã chuyển về Safe mode."
-                          : "Switched to Safe mode.",
-                    );
-                  } catch (e) {
-                    notify((e as Error).message);
-                  }
+                onClick: () => {
+                  void handleChangeSafetyMode(!isFull);
                 },
               },
               {
@@ -1672,6 +1707,7 @@ export function AssistantChatTab({
         }
         case "menu": {
           pushLocalCard({
+            kind: "menu",
             title: isVi ? "Bảng lệnh nhanh (/menu)" : "Quick command menu (/menu)",
             actions: [
               { label: isVi ? "Trạng thái" : "Status", cmd: "/status" },
@@ -1692,6 +1728,7 @@ export function AssistantChatTab({
         }
         case "help": {
           pushLocalCard({
+            kind: "help",
             title: isVi ? "Hướng dẫn lệnh nhanh (/help)" : "Quick commands guide (/help)",
             rows: SLASH_COMMANDS.map((c) => ({
               label: `/${c.name}${c.argsHint ? ` ${c.argsHint}` : ""}`,
@@ -1716,6 +1753,7 @@ export function AssistantChatTab({
       handleSelectModel,
       handleSelectEffort,
       pushLocalCard,
+      handleChangeSafetyMode,
       isVi,
       securityFullAccess,
       onRefreshConfig,
@@ -2341,17 +2379,6 @@ export function AssistantChatTab({
           <div className="chat-header-right">
             <button
               type="button"
-              className={`badge chat-safety-pill ${securityFullAccess ? "warning" : "ready"}`}
-              title={
-                securityFullAccess ? t("assistant.fullAccessWarn") : t("assistant.chat.safeMode")
-              }
-              onClick={() => void executeSlashCommand("/approval")}
-            >
-              {securityFullAccess ? <ShieldAlert size={11} /> : <ShieldCheck size={11} />}
-              {securityFullAccess ? "Full access" : "Safe"}
-            </button>
-            <button
-              type="button"
               className={`chat-show-tab-btn ${sidePaneOpen ? "active" : ""}`}
               title={`${sidePaneOpen ? t("ws.hideTab") : t("ws.showTab")} (⌘\\)`}
               onClick={toggleSidePane}
@@ -2649,7 +2676,7 @@ export function AssistantChatTab({
             <textarea
               ref={textareaRef}
               className="chat-textarea"
-              rows={2}
+              rows={1}
               value={composerText}
               placeholder={t("assistant.chat.inputPlaceholder")}
               onChange={(e) => {
@@ -2673,45 +2700,51 @@ export function AssistantChatTab({
                     e.target.value = "";
                   }}
                 />
-                <button
-                  type="button"
-                  className="picker-pill icon-only"
-                  title={t("assistant.chat.attachImage")}
-                  onClick={() => fileInputRef.current?.click()}
-                >
-                  <ImagePlus size={14} />
-                </button>
-
-                <ModelThinkingPicker
-                  models={models}
-                  selectedModel={selectedModel}
-                  selectedEffort={selectedEffort}
-                  openPopover={
-                    activePopover === "model" || activePopover === "thinking"
-                      ? activePopover
-                      : null
-                  }
-                  onOpenChange={(next) => setActivePopover(next)}
-                  onSelectModel={(m) => void handleSelectModel(m)}
-                  onSelectEffort={(eff) => void handleSelectEffort(eff)}
-                />
-
-                <div ref={skillsPopoverRef} className="picker-anchor">
+                <div ref={plusPopoverRef} className="picker-anchor">
                   <button
                     type="button"
-                    className={`picker-pill ${activePopover === "skills" ? "active" : ""}`}
+                    className={`composer-ghost-btn plus-btn ${activePopover === "plus" ? "active" : ""}`}
+                    title={t("assistant.chat.plusMenuTitle")}
+                    aria-label={t("assistant.chat.plusMenuTitle")}
+                    aria-expanded={activePopover === "plus"}
                     onClick={() =>
-                      setActivePopover((prev) => (prev === "skills" ? null : "skills"))
+                      setActivePopover((prev) => (prev === "plus" ? null : "plus"))
                     }
                   >
-                    <Sparkles size={13} />
-                    <span className="picker-pill-label">
-                      Skills{selectedSkills.length > 0 ? ` (${selectedSkills.length})` : ""}
-                    </span>
+                    <Plus size={16} />
+                    {selectedSkills.length > 0 && (
+                      <span className="composer-badge-dot">{selectedSkills.length}</span>
+                    )}
                   </button>
-                  {activePopover === "skills" && (
-                    <div className="picker-popover skills" role="dialog" aria-label="Skills">
-                      <div className="picker-group-label" style={{ padding: "4px 8px 6px" }}>
+
+                  {activePopover === "plus" && (
+                    <div
+                      className="picker-popover plus-menu"
+                      role="dialog"
+                      aria-label={t("assistant.chat.plusMenuTitle")}
+                    >
+                      <button
+                        type="button"
+                        className="picker-action-row"
+                        onClick={() => {
+                          setActivePopover(null);
+                          fileInputRef.current?.click();
+                        }}
+                      >
+                        <ImagePlus size={15} style={{ flexShrink: 0, color: "var(--primary)" }} />
+                        <div className="picker-action-main">
+                          <span className="picker-action-title">
+                            {t("assistant.chat.attachImage")}
+                          </span>
+                          <span className="picker-safety-desc">
+                            {t("assistant.chat.attachImageSub")}
+                          </span>
+                        </div>
+                      </button>
+
+                      <div className="picker-divider" />
+
+                      <div className="picker-group-label" style={{ padding: "2px 8px 2px" }}>
                         {t("assistant.chat.pickSkills")}
                       </div>
                       <div className="picker-list">
@@ -2749,34 +2782,138 @@ export function AssistantChatTab({
                     </div>
                   )}
                 </div>
+
+                <ModelThinkingPicker
+                  models={models}
+                  selectedModel={selectedModel}
+                  selectedEffort={selectedEffort}
+                  openPopover={
+                    activePopover === "model" || activePopover === "thinking"
+                      ? activePopover
+                      : null
+                  }
+                  onOpenChange={(next) => setActivePopover(next)}
+                  onSelectModel={(m) => void handleSelectModel(m)}
+                  onSelectEffort={(eff) => void handleSelectEffort(eff)}
+                />
               </div>
 
-              {sending ? (
-                <button
-                  type="button"
-                  className="chat-send-circle stop"
-                  title={t("assistant.chat.stop")}
-                  aria-label={t("assistant.chat.stop")}
-                  onClick={() => void handleStop()}
-                >
-                  <Square size={12} />
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  className="chat-send-circle"
-                  title={t("assistant.chat.send")}
-                  aria-label={t("assistant.chat.send")}
-                  disabled={!composerText.trim() && pendingImages.length === 0}
-                  onClick={() => void handleSend()}
-                >
-                  <ArrowUp size={16} />
-                </button>
-              )}
+              <div className="chat-toolbar-right">
+                <div ref={safetyPopoverRef} className="picker-anchor">
+                  <button
+                    type="button"
+                    className={`composer-ghost-btn safety-btn ${
+                      securityFullAccess ? "full-access" : ""
+                    } ${activePopover === "safety" ? "active" : ""}`}
+                    title={
+                      securityFullAccess
+                        ? t("assistant.fullAccessWarn")
+                        : t("assistant.chat.safeMode")
+                    }
+                    aria-expanded={activePopover === "safety"}
+                    aria-haspopup="dialog"
+                    onClick={() =>
+                      setActivePopover((prev) => (prev === "safety" ? null : "safety"))
+                    }
+                  >
+                    {securityFullAccess ? <ShieldAlert size={13} /> : <ShieldCheck size={13} />}
+                    <span>{securityFullAccess ? "Full access" : "Safe"}</span>
+                    <ChevronDown size={11} className="composer-chevron" />
+                  </button>
+
+                  {activePopover === "safety" && (
+                    <div
+                      className="picker-popover safety-menu"
+                      role="dialog"
+                      aria-label={t("assistant.chat.safetyTitle")}
+                    >
+                      <div className="picker-group-label" style={{ padding: "2px 8px 2px" }}>
+                        {t("assistant.chat.safetyTitle")}
+                      </div>
+                      <button
+                        type="button"
+                        className={`picker-item picker-safety-item ${
+                          !securityFullAccess ? "active" : ""
+                        }`}
+                        disabled={savingSafety}
+                        onClick={() => {
+                          setActivePopover(null);
+                          if (securityFullAccess) void handleChangeSafetyMode(false);
+                        }}
+                      >
+                        <ShieldCheck size={15} className="picker-safety-icon" />
+                        <div className="picker-item-main" style={{ flex: 1 }}>
+                          <div className="picker-item-title">Safe mode</div>
+                          <div className="picker-safety-desc">{t("assistant.chat.safeDesc")}</div>
+                        </div>
+                        {!securityFullAccess && <Check size={14} className="picker-check" />}
+                      </button>
+
+                      <button
+                        type="button"
+                        className={`picker-item picker-safety-item warning-item ${
+                          securityFullAccess ? "active" : ""
+                        }`}
+                        disabled={savingSafety}
+                        onClick={() => {
+                          setActivePopover(null);
+                          if (!securityFullAccess) void handleChangeSafetyMode(true);
+                        }}
+                      >
+                        <ShieldAlert size={15} className="picker-safety-icon warning" />
+                        <div className="picker-item-main" style={{ flex: 1 }}>
+                          <div className="picker-item-title">Full access</div>
+                          <div className="picker-safety-desc">
+                            {t("assistant.chat.fullAccessDesc")}
+                          </div>
+                        </div>
+                        {securityFullAccess && (
+                          <Check size={14} className="picker-check warning" />
+                        )}
+                      </button>
+
+                      <div className="picker-divider" />
+
+                      <button
+                        type="button"
+                        className="picker-action-row subtle"
+                        onClick={() => {
+                          setActivePopover(null);
+                          onNavigateAssistantTab?.("settings");
+                        }}
+                      >
+                        <span>{t("assistant.chat.openAssistantSettings")}</span>
+                        <ChevronRight size={13} />
+                      </button>
+                    </div>
+                  )}
+                </div>
+
+                {sending ? (
+                  <button
+                    type="button"
+                    className="chat-send-circle stop"
+                    title={t("assistant.chat.stop")}
+                    aria-label={t("assistant.chat.stop")}
+                    onClick={() => void handleStop()}
+                  >
+                    <Square size={11} />
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    className="chat-send-circle"
+                    title={t("assistant.chat.send")}
+                    aria-label={t("assistant.chat.send")}
+                    disabled={!composerText.trim() && pendingImages.length === 0}
+                    onClick={() => void handleSend()}
+                  >
+                    <ArrowUp size={15} />
+                  </button>
+                )}
+              </div>
             </div>
           </div>
-
-          <div className="chat-composer-hint">{t("assistant.chat.composerHint")}</div>
         </footer>
       </section>
 

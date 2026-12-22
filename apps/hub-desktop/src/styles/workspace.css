@@ -96,41 +96,34 @@
 .chat-layout.with-side-pane .chat-toolbar-left {
   flex: 1 1 auto;
   min-width: 0;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   align-items: center;
-  gap: 4px;
+  gap: 3px;
 }
 
-.chat-layout.with-side-pane .picker-pill {
+.chat-layout.with-side-pane .composer-ghost-btn {
   height: 26px;
-  padding: 0 7px;
   font-size: 11.5px;
   gap: 4px;
-  max-width: 148px;
 }
 
-.chat-layout.with-side-pane .picker-pill > span {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.chat-layout.with-side-pane .picker-pill.icon-only {
+.chat-layout.with-side-pane .composer-ghost-btn.plus-btn {
   width: 26px;
-  padding: 0;
+}
+
+.chat-layout.with-side-pane .composer-ghost-btn.model-btn {
+  max-width: 190px;
+  padding: 0 6px;
+}
+
+.chat-layout.with-side-pane .composer-ghost-btn.safety-btn {
+  padding: 0 6px;
 }
 
 .chat-layout.with-side-pane .chat-send-circle {
   flex-shrink: 0;
-  width: 30px;
-  height: 30px;
-}
-
-.chat-layout.with-side-pane .chat-composer-hint {
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  font-size: 10.5px;
+  width: 28px;
+  height: 28px;
 }
 
 .chat-layout.with-side-pane .chat-main {
