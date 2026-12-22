@@ -854,6 +854,7 @@ export interface ProjectFileResponse {
   absolutePath: string;
   fileName: string;
   language: string;
+  mimeType?: string;
   content: string;
   lineCount: number;
   sizeBytes: number;
@@ -1679,6 +1680,28 @@ export async function fetchAssistantMediaBlobUrl(relativePath: string): Promise<
   if (controlToken) headers.authorization = `Bearer ${controlToken}`;
   const resp = await fetch(
     `${baseUrl}/admin/assistant/media?path=${encodeURIComponent(relativePath)}`,
+    { method: "GET", headers },
+  );
+  if (!resp.ok) {
+    throw new Error(`HTTP ${resp.status}`);
+  }
+  const blob = await resp.blob();
+  return URL.createObjectURL(blob);
+}
+
+/**
+ * Tải tệp raw media/ảnh từ `/admin/projects/{id}/file-raw` kèm Bearer token và trả về Object URL.
+ * Caller chịu trách nhiệm gọi `URL.revokeObjectURL(url)` khi đổi project hoặc unmount.
+ */
+export async function fetchProjectFileBlobUrl(
+  projectId: string,
+  relativePath: string,
+): Promise<string> {
+  const { baseUrl, controlToken } = await ensureGatewayInfo();
+  const headers: Record<string, string> = {};
+  if (controlToken) headers.authorization = `Bearer ${controlToken}`;
+  const resp = await fetch(
+    `${baseUrl}/admin/projects/${encodeURIComponent(projectId)}/file-raw?path=${encodeURIComponent(relativePath)}`,
     { method: "GET", headers },
   );
   if (!resp.ok) {

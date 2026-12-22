@@ -94,9 +94,9 @@ pub use schema::{
     ModelObject, ModelsListResponse, OpenAiErrorBody, OpenAiErrorEnvelope, ResponseObject,
 };
 pub use workspace_routes::{
-    ROUTE_ADMIN_PROJECTS, ROUTE_ADMIN_PROJECT_FILE, ROUTE_ADMIN_PROJECT_GIT_COMMIT,
-    ROUTE_ADMIN_PROJECT_GIT_DIFF, ROUTE_ADMIN_PROJECT_GIT_DISCARD, ROUTE_ADMIN_PROJECT_ITEM,
-    ROUTE_ADMIN_PROJECT_OPEN_IDE, ROUTE_ADMIN_PROJECT_TERMINAL_RUN,
+    ROUTE_ADMIN_PROJECTS, ROUTE_ADMIN_PROJECT_FILE, ROUTE_ADMIN_PROJECT_FILE_RAW,
+    ROUTE_ADMIN_PROJECT_GIT_COMMIT, ROUTE_ADMIN_PROJECT_GIT_DIFF, ROUTE_ADMIN_PROJECT_GIT_DISCARD,
+    ROUTE_ADMIN_PROJECT_ITEM, ROUTE_ADMIN_PROJECT_OPEN_IDE, ROUTE_ADMIN_PROJECT_TERMINAL_RUN,
     ROUTE_ADMIN_PROJECT_TERMINAL_STOP, ROUTE_ADMIN_PROJECT_TREE,
 };
 
@@ -607,6 +607,10 @@ pub fn build_router(state: ApiAppState) -> Router {
         .route(
             ROUTE_ADMIN_PROJECT_FILE,
             get(workspace_routes::admin_project_file),
+        )
+        .route(
+            ROUTE_ADMIN_PROJECT_FILE_RAW,
+            get(workspace_routes::admin_project_file_raw),
         )
         .route(
             ROUTE_ADMIN_PROJECT_OPEN_IDE,

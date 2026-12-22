@@ -86,9 +86,9 @@ use crate::workspace_routes::{
     GitDiffResponse, GitDiscardRequest, OpenIdeRequest, ProjectFileResponse, ProjectItemDto,
     ProjectTreeEntryDto, ProjectTreeResponse, ProjectsListResponse, TerminalRunRequest,
     TerminalStopRequest, UpdateProjectRequest, ROUTE_ADMIN_PROJECTS, ROUTE_ADMIN_PROJECT_FILE,
-    ROUTE_ADMIN_PROJECT_GIT_COMMIT, ROUTE_ADMIN_PROJECT_GIT_DIFF, ROUTE_ADMIN_PROJECT_GIT_DISCARD,
-    ROUTE_ADMIN_PROJECT_ITEM, ROUTE_ADMIN_PROJECT_OPEN_IDE, ROUTE_ADMIN_PROJECT_TERMINAL_RUN,
-    ROUTE_ADMIN_PROJECT_TERMINAL_STOP, ROUTE_ADMIN_PROJECT_TREE,
+    ROUTE_ADMIN_PROJECT_FILE_RAW, ROUTE_ADMIN_PROJECT_GIT_COMMIT, ROUTE_ADMIN_PROJECT_GIT_DIFF,
+    ROUTE_ADMIN_PROJECT_GIT_DISCARD, ROUTE_ADMIN_PROJECT_ITEM, ROUTE_ADMIN_PROJECT_OPEN_IDE,
+    ROUTE_ADMIN_PROJECT_TERMINAL_RUN, ROUTE_ADMIN_PROJECT_TERMINAL_STOP, ROUTE_ADMIN_PROJECT_TREE,
 };
 use crate::ApiAppState;
 use axum::extract::State;
@@ -269,6 +269,7 @@ pub const REGISTERED_API_ROUTES: &[(&str, &str)] = &[
     ("delete", ROUTE_ADMIN_PROJECT_ITEM),
     ("get", ROUTE_ADMIN_PROJECT_TREE),
     ("get", ROUTE_ADMIN_PROJECT_FILE),
+    ("get", ROUTE_ADMIN_PROJECT_FILE_RAW),
     ("post", ROUTE_ADMIN_PROJECT_OPEN_IDE),
     ("get", ROUTE_ADMIN_PROJECT_GIT_DIFF),
     ("post", ROUTE_ADMIN_PROJECT_GIT_COMMIT),
@@ -465,6 +466,7 @@ impl utoipa::Modify for BearerAuthAddon {
         workspace_routes::admin_delete_project,
         workspace_routes::admin_project_tree,
         workspace_routes::admin_project_file,
+        workspace_routes::admin_project_file_raw,
         workspace_routes::admin_project_open_ide,
         workspace_routes::admin_project_git_diff,
         workspace_routes::admin_project_git_commit,

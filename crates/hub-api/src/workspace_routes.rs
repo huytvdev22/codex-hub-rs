@@ -4,6 +4,7 @@
 use crate::schema::{hub_error_to_http, AdminActionResponse, OpenAiErrorEnvelope};
 use crate::ApiAppState;
 use axum::extract::{Path, Query, State};
+use axum::http::{header, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -16,6 +17,7 @@ use serde_json::json;
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::fs;
+use std::io::Read;
 use std::path::{Component, Path as FsPath, PathBuf};
 use std::process::{Command as StdCommand, Stdio};
 use std::sync::{Mutex, OnceLock};
@@ -30,6 +32,7 @@ pub const ROUTE_ADMIN_PROJECTS: &str = "/admin/projects";
 pub const ROUTE_ADMIN_PROJECT_ITEM: &str = "/admin/projects/{id}";
 pub const ROUTE_ADMIN_PROJECT_TREE: &str = "/admin/projects/{id}/tree";
 pub const ROUTE_ADMIN_PROJECT_FILE: &str = "/admin/projects/{id}/file";
+pub const ROUTE_ADMIN_PROJECT_FILE_RAW: &str = "/admin/projects/{id}/file-raw";
 pub const ROUTE_ADMIN_PROJECT_OPEN_IDE: &str = "/admin/projects/{id}/open-ide";
 pub const ROUTE_ADMIN_PROJECT_GIT_DIFF: &str = "/admin/projects/{id}/git-diff";
 pub const ROUTE_ADMIN_PROJECT_GIT_COMMIT: &str = "/admin/projects/{id}/git-commit";
@@ -38,6 +41,7 @@ pub const ROUTE_ADMIN_PROJECT_TERMINAL_RUN: &str = "/admin/projects/{id}/termina
 pub const ROUTE_ADMIN_PROJECT_TERMINAL_STOP: &str = "/admin/projects/{id}/terminal/stop";
 
 const MAX_FILE_READ_BYTES: usize = 256 * 1024;
+const MAX_RAW_PREVIEW_BYTES: u64 = 25 * 1024 * 1024;
 const MAX_UNTRACKED_DIFF_BYTES: u64 = 64 * 1024;
 const MAX_DIFF_FILES: usize = 80;
 const MAX_TERMINAL_OUTPUT_BYTES: usize = 512 * 1024;
@@ -320,6 +324,34 @@ fn guess_language(path: &FsPath) -> String {
     .to_string()
 }
 
+fn guess_mime_type(path: &FsPath) -> &'static str {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "svg" => "image/svg+xml",
+        "bmp" => "image/bmp",
+        "ico" => "image/x-icon",
+        "avif" => "image/avif",
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "ogg" => "audio/ogg",
+        "m4a" => "audio/mp4",
+        "flac" => "audio/flac",
+        "mp4" => "video/mp4",
+        "webm" => "video/webm",
+        "mov" => "video/quicktime",
+        "pdf" => "application/pdf",
+        _ => "application/octet-stream",
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectItemDto {
@@ -401,6 +433,7 @@ pub struct ProjectFileResponse {
     pub absolute_path: String,
     pub file_name: String,
     pub language: String,
+    pub mime_type: String,
     pub content: String,
     pub line_count: usize,
     pub size_bytes: u64,
@@ -837,23 +870,41 @@ pub async fn admin_project_file(
             "Đường dẫn không phải là tệp văn bản: '{rel}'."
         )));
     }
-    let raw_bytes = match fs::read(&canon_target) {
-        Ok(b) => b,
+    let meta = match fs::metadata(&canon_target) {
+        Ok(m) => m,
         Err(e) => {
             return err_resp(&HubError::Internal(format!(
-                "Không thể đọc tệp '{rel}': {e}"
+                "Không thể đọc thông tin tệp '{rel}': {e}"
             )))
         }
     };
-    let size_bytes = raw_bytes.len() as u64;
-    let probe_len = raw_bytes.len().min(4096);
-    let is_binary = raw_bytes[..probe_len].contains(&0);
+    let size_bytes = meta.len();
     let file_name = canon_target
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or(&rel)
         .to_string();
     let language = guess_language(&canon_target);
+    let mime_type = guess_mime_type(&canon_target).to_string();
+
+    // Chỉ đọc tối đa MAX_FILE_READ_BYTES để tránh nạp tệp binary/ảnh lớn vào RAM.
+    let file = match fs::File::open(&canon_target) {
+        Ok(f) => f,
+        Err(e) => {
+            return err_resp(&HubError::Internal(format!(
+                "Không thể đọc tệp '{rel}': {e}"
+            )))
+        }
+    };
+    let to_read = (size_bytes.min(MAX_FILE_READ_BYTES as u64)) as usize;
+    let mut buf = Vec::with_capacity(to_read);
+    if let Err(e) = file.take(MAX_FILE_READ_BYTES as u64).read_to_end(&mut buf) {
+        return err_resp(&HubError::Internal(format!(
+            "Không thể đọc tệp '{rel}': {e}"
+        )));
+    }
+    let probe_len = buf.len().min(4096);
+    let is_binary = buf[..probe_len].contains(&0);
 
     if is_binary {
         return Json(ProjectFileResponse {
@@ -861,6 +912,7 @@ pub async fn admin_project_file(
             absolute_path: canon_target.to_string_lossy().into_owned(),
             file_name,
             language,
+            mime_type,
             content: String::new(),
             line_count: 0,
             size_bytes,
@@ -870,19 +922,15 @@ pub async fn admin_project_file(
         .into_response();
     }
 
-    let truncated = raw_bytes.len() > MAX_FILE_READ_BYTES;
-    let slice = if truncated {
-        &raw_bytes[..MAX_FILE_READ_BYTES]
-    } else {
-        &raw_bytes[..]
-    };
-    let content = String::from_utf8_lossy(slice).into_owned();
+    let truncated = size_bytes > MAX_FILE_READ_BYTES as u64;
+    let content = String::from_utf8_lossy(&buf).into_owned();
     let line_count = content.lines().count();
     Json(ProjectFileResponse {
         relative_path: rel,
         absolute_path: canon_target.to_string_lossy().into_owned(),
         file_name,
         language,
+        mime_type,
         content,
         line_count,
         size_bytes,
@@ -890,6 +938,68 @@ pub async fn admin_project_file(
         is_binary: false,
     })
     .into_response()
+}
+
+#[utoipa::path(
+    get,
+    path = "/admin/projects/{id}/file-raw",
+    params(("id" = String, Path)),
+    security(("BearerAuth" = [])),
+    responses(
+        (status = 200, description = "Nội dung raw media/file để xem trước trong Desktop UI"),
+        (status = 400, body = OpenAiErrorEnvelope)
+    )
+)]
+pub async fn admin_project_file_raw(
+    State(state): State<ApiAppState>,
+    Path(id): Path<String>,
+    Query(q): Query<ProjectFileQuery>,
+) -> Response {
+    let (_, canon_root) = match resolve_project_root(&state, &id) {
+        Ok(pair) => pair,
+        Err(err) => return err_resp(&err),
+    };
+    let (canon_target, rel) = match resolve_safe_project_path(&canon_root, &q.path) {
+        Ok(pair) => pair,
+        Err(err) => return err_resp(&err),
+    };
+    if !canon_target.is_file() {
+        return err_resp(&HubError::InvalidRequest(format!(
+            "Đường dẫn không phải là tệp hợp lệ: '{rel}'."
+        )));
+    }
+    let meta = match fs::metadata(&canon_target) {
+        Ok(m) => m,
+        Err(e) => {
+            return err_resp(&HubError::Internal(format!(
+                "Không thể đọc thông tin tệp '{rel}': {e}"
+            )))
+        }
+    };
+    if meta.len() > MAX_RAW_PREVIEW_BYTES {
+        return err_resp(&HubError::InvalidRequest(format!(
+            "Tệp quá lớn để xem trước trực tiếp (tối đa 25 MB): '{rel}'."
+        )));
+    }
+    let bytes = match fs::read(&canon_target) {
+        Ok(b) => b,
+        Err(e) => {
+            return err_resp(&HubError::Internal(format!(
+                "Không thể đọc tệp '{rel}': {e}"
+            )))
+        }
+    };
+    let mime = guess_mime_type(&canon_target);
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, mime),
+            (header::CACHE_CONTROL, "private, max-age=30"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        bytes,
+    )
+        .into_response()
 }
 
 #[utoipa::path(
@@ -1659,5 +1769,17 @@ mod tests {
             .as_ref()
             .map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.clone()));
         assert!(raw.as_ref().is_some_and(|p| p.is_dir()));
+    }
+
+    #[test]
+    fn guesses_common_media_mime_types() {
+        assert_eq!(guess_mime_type(FsPath::new("shot.PNG")), "image/png");
+        assert_eq!(guess_mime_type(FsPath::new("icon.svg")), "image/svg+xml");
+        assert_eq!(guess_mime_type(FsPath::new("clip.mp4")), "video/mp4");
+        assert_eq!(guess_mime_type(FsPath::new("doc.pdf")), "application/pdf");
+        assert_eq!(
+            guess_mime_type(FsPath::new("archive.zip")),
+            "application/octet-stream"
+        );
     }
 }

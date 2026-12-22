@@ -11,8 +11,10 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  Code2,
   Copy,
   ExternalLink,
+  Eye,
   FileCode2,
   FileDiff,
   Folder,
@@ -33,9 +35,12 @@ import {
   Terminal as TerminalIcon,
   Trash2,
   X,
+  ZoomIn,
+  ZoomOut,
 } from "lucide-react";
 import {
   AssistantProjectItem,
+  fetchProjectFileBlobUrl,
   GitDiffFileItem,
   GitDiffResponse,
   hubApi,
@@ -123,6 +128,34 @@ function findLineNoFromNode(node: Node | null): number | undefined {
     cur = cur.parentNode;
   }
   return undefined;
+}
+
+type MediaPreviewKind = "image" | "svg" | "audio" | "video" | "pdf";
+
+function detectMediaPreviewKind(filePath?: string, mimeType?: string): MediaPreviewKind | null {
+  const mime = (mimeType || "").toLowerCase();
+  if (mime === "image/svg+xml") return "svg";
+  if (mime.startsWith("image/")) return "image";
+  if (mime.startsWith("audio/")) return "audio";
+  if (mime.startsWith("video/")) return "video";
+  if (mime === "application/pdf") return "pdf";
+  const lower = (filePath || "").toLowerCase();
+  const dot = lower.lastIndexOf(".");
+  if (dot < 0) return null;
+  const ext = lower.slice(dot + 1);
+  if (ext === "svg") return "svg";
+  if (["png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "avif"].includes(ext)) return "image";
+  if (["mp3", "wav", "ogg", "m4a", "flac"].includes(ext)) return "audio";
+  if (["mp4", "webm", "mov"].includes(ext)) return "video";
+  if (ext === "pdf") return "pdf";
+  return null;
+}
+
+function fileExtBadge(filePath?: string): string {
+  const lower = filePath || "";
+  const dot = lower.lastIndexOf(".");
+  if (dot < 0) return "FILE";
+  return lower.slice(dot + 1).toUpperCase();
 }
 
 const TERM_HISTORY_KEY = "codex_hub_term_history_v1";
@@ -265,6 +298,14 @@ export function WorkspaceSidePane({
   const [fileCache, setFileCache] = useState<Record<string, ProjectFileResponse>>({});
   const [fileLoadingPath, setFileLoadingPath] = useState<string | null>(null);
   const [fileErrors, setFileErrors] = useState<Record<string, string>>({});
+  const [fileBlobUrls, setFileBlobUrls] = useState<Record<string, string>>({});
+  const [fileBlobLoadingKey, setFileBlobLoadingKey] = useState<string | null>(null);
+  const [fileBlobErrors, setFileBlobErrors] = useState<Record<string, string>>({});
+  const [imageMeta, setImageMeta] = useState<Record<string, { w: number; h: number }>>({});
+  const [imageZoom100, setImageZoom100] = useState(false);
+  const [svgShowCode, setSvgShowCode] = useState(false);
+  const fileBlobUrlsRef = useRef<Record<string, string>>({});
+  fileBlobUrlsRef.current = fileBlobUrls;
   const [openMenuOpen, setOpenMenuOpen] = useState(false);
   const [copiedPath, setCopiedPath] = useState(false);
   const codeScrollRef = useRef<HTMLDivElement | null>(null);
@@ -300,6 +341,9 @@ export function WorkspaceSidePane({
         window.clearTimeout(slowTimerRef.current);
         slowTimerRef.current = null;
       }
+      for (const url of Object.values(fileBlobUrlsRef.current)) {
+        URL.revokeObjectURL(url);
+      }
     };
   }, []);
 
@@ -328,6 +372,15 @@ export function WorkspaceSidePane({
     setTreeEntries([]);
     setFileCache({});
     setFileErrors({});
+    for (const url of Object.values(fileBlobUrlsRef.current)) {
+      URL.revokeObjectURL(url);
+    }
+    setFileBlobUrls({});
+    setFileBlobErrors({});
+    setFileBlobLoadingKey(null);
+    setImageMeta({});
+    setImageZoom100(false);
+    setSvgShowCode(false);
     setGitDiff(null);
     setExpandedDiffs({});
     setConfirmDiscardPath(null);
@@ -521,12 +574,77 @@ export function WorkspaceSidePane({
   // Cuộn tới dòng được highlight sau khi nạp xong nội dung file.
   const activeFileData =
     activeTab?.kind === "file" && activeTab.filePath ? fileCache[activeTab.filePath] : undefined;
+  const activeMediaKind = useMemo(
+    () =>
+      activeTab?.kind === "file" && activeTab.filePath
+        ? detectMediaPreviewKind(activeTab.filePath, activeFileData?.mimeType)
+        : null,
+    [activeTab?.kind, activeTab?.filePath, activeFileData?.mimeType],
+  );
+  const activeBlobKey =
+    project && activeTab?.kind === "file" && activeTab.filePath
+      ? `${project.id}:${activeTab.filePath}`
+      : null;
+  const activeBlobUrl = activeBlobKey ? fileBlobUrls[activeBlobKey] : undefined;
+  const activeBlobError = activeBlobKey ? fileBlobErrors[activeBlobKey] : undefined;
+  const wantsMediaPreview =
+    Boolean(activeMediaKind) && !(activeMediaKind === "svg" && svgShowCode);
+
+  useEffect(() => {
+    setImageZoom100(false);
+    setSvgShowCode(false);
+  }, [activeTab?.filePath]);
+
+  useEffect(() => {
+    if (!project || activeTab?.kind !== "file" || !activeTab.filePath || !activeBlobKey) return;
+    if (!wantsMediaPreview || !activeFileData) return;
+    if (fileBlobUrlsRef.current[activeBlobKey]) return;
+
+    let cancelled = false;
+    setFileBlobLoadingKey(activeBlobKey);
+    setFileBlobErrors((prev) => {
+      if (!prev[activeBlobKey]) return prev;
+      const next = { ...prev };
+      delete next[activeBlobKey];
+      return next;
+    });
+    fetchProjectFileBlobUrl(project.id, activeTab.filePath)
+      .then((url) => {
+        if (cancelled) {
+          URL.revokeObjectURL(url);
+          return;
+        }
+        setFileBlobUrls((prev) => {
+          if (prev[activeBlobKey]) {
+            URL.revokeObjectURL(url);
+            return prev;
+          }
+          return { ...prev, [activeBlobKey]: url };
+        });
+      })
+      .catch((e) => {
+        if (cancelled) return;
+        setFileBlobErrors((prev) => ({
+          ...prev,
+          [activeBlobKey]: (e as Error).message,
+        }));
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setFileBlobLoadingKey((cur) => (cur === activeBlobKey ? null : cur));
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [project, activeTab?.kind, activeTab?.filePath, activeBlobKey, activeFileData, wantsMediaPreview]);
+
   const highlightedLines = useMemo(
     () =>
-      activeFileData && !activeFileData.isBinary
+      activeFileData && !activeFileData.isBinary && !wantsMediaPreview
         ? tokenizeCodeLines(activeFileData.content, activeTab?.filePath)
         : null,
-    [activeFileData, activeTab?.filePath],
+    [activeFileData, activeTab?.filePath, wantsMediaPreview],
   );
   useEffect(() => {
     if (activeTab?.kind !== "file" || !activeTab.startLine || !activeFileData) return;
@@ -1331,9 +1449,118 @@ export function WorkspaceSidePane({
                 <AlertCircle size={15} />
                 <span>{fileErrors[activeTab.filePath]}</span>
               </div>
+            ) : activeFileData && wantsMediaPreview && activeMediaKind ? (
+              <div className="ws-media-preview-wrap">
+                {fileBlobLoadingKey === activeBlobKey && !activeBlobUrl ? (
+                  <div className="ws-binary-fallback">
+                    <Loader2 size={16} className="chat-spin" />
+                    <span>{t("common.loading")}</span>
+                  </div>
+                ) : activeBlobError ? (
+                  <div className="ws-error-box">
+                    <AlertCircle size={15} />
+                    <span>{activeBlobError}</span>
+                  </div>
+                ) : !activeBlobUrl ? (
+                  <div className="ws-binary-fallback">
+                    <Loader2 size={16} className="chat-spin" />
+                  </div>
+                ) : activeMediaKind === "image" || activeMediaKind === "svg" ? (
+                  <>
+                    <div className="ws-media-preview-stage">
+                      <div className={`ws-image-canvas ${imageZoom100 ? "zoom-100" : ""}`}>
+                        <img
+                          src={activeBlobUrl}
+                          alt={activeFileData.fileName}
+                          className={`ws-image-preview ${imageZoom100 ? "zoom-100" : "fit"}`}
+                          onLoad={(e) => {
+                            const img = e.currentTarget;
+                            if (activeBlobKey && img.naturalWidth > 0) {
+                              setImageMeta((prev) => ({
+                                ...prev,
+                                [activeBlobKey]: { w: img.naturalWidth, h: img.naturalHeight },
+                              }));
+                            }
+                          }}
+                          onClick={() => setImageZoom100((p) => !p)}
+                        />
+                      </div>
+                    </div>
+                    <div className="ws-media-meta-bar">
+                      <div className="ws-media-meta-left mono">
+                        {activeBlobKey && imageMeta[activeBlobKey] && (
+                          <span>
+                            {imageMeta[activeBlobKey].w} × {imageMeta[activeBlobKey].h}
+                          </span>
+                        )}
+                        <span>{formatSize(activeFileData.sizeBytes)}</span>
+                        <span>{fileExtBadge(activeTab.filePath)}</span>
+                      </div>
+                      <div className="ws-media-meta-actions">
+                        {activeMediaKind === "svg" && (
+                          <button
+                            type="button"
+                            className="btn ws-mini-btn"
+                            onClick={() => setSvgShowCode(true)}
+                          >
+                            <Code2 size={12} />
+                            <span>{t("ws.viewCode")}</span>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          className="btn ws-mini-btn"
+                          onClick={() => setImageZoom100((p) => !p)}
+                        >
+                          {imageZoom100 ? <ZoomOut size={12} /> : <ZoomIn size={12} />}
+                          <span>{imageZoom100 ? t("ws.fitView") : t("ws.actualSize")}</span>
+                        </button>
+                      </div>
+                    </div>
+                  </>
+                ) : activeMediaKind === "audio" ? (
+                  <div className="ws-media-preview-stage">
+                    <div className="ws-audio-card">
+                      <div className="ws-audio-title mono">{activeFileData.fileName}</div>
+                      <audio controls src={activeBlobUrl} />
+                      <div className="mono" style={{ fontSize: 11, color: "var(--text-tertiary)" }}>
+                        {formatSize(activeFileData.sizeBytes)} · {fileExtBadge(activeTab.filePath)}
+                      </div>
+                    </div>
+                  </div>
+                ) : activeMediaKind === "video" ? (
+                  <>
+                    <div className="ws-media-preview-stage">
+                      <video controls src={activeBlobUrl} className="ws-video-player" />
+                    </div>
+                    <div className="ws-media-meta-bar">
+                      <div className="ws-media-meta-left mono">
+                        <span>{formatSize(activeFileData.sizeBytes)}</span>
+                        <span>{fileExtBadge(activeTab.filePath)}</span>
+                      </div>
+                    </div>
+                  </>
+                ) : (
+                  <iframe
+                    src={activeBlobUrl}
+                    title={activeFileData.fileName}
+                    className="ws-pdf-frame"
+                  />
+                )}
+              </div>
             ) : activeFileData?.isBinary ? (
-              <div className="chat-empty-hint">
-                {t("ws.binaryFile")} ({formatSize(activeFileData.sizeBytes)})
+              <div className="ws-binary-fallback">
+                <div>
+                  {t("ws.binaryFile")} ({formatSize(activeFileData.sizeBytes)})
+                </div>
+                <button
+                  type="button"
+                  className="btn ws-mini-btn"
+                  onClick={() => void handleOpenInIde("finder", activeTab.filePath)}
+                >
+                  <ExternalLink size={12} />
+                  <span>{t("ws.openInFinder")}</span>
+                </button>
               </div>
             ) : activeFileData ? (
               <div
@@ -1343,6 +1570,19 @@ export function WorkspaceSidePane({
                 onKeyUp={() => syncSelectionAsk("file")}
                 onScroll={() => setSelectionAsk(null)}
               >
+                {activeMediaKind === "svg" && svgShowCode && (
+                  <div className="ws-media-meta-bar" style={{ borderTop: "none", borderBottom: "1px solid var(--border)" }}>
+                    <span className="mono">SVG</span>
+                    <button
+                      type="button"
+                      className="btn ws-mini-btn"
+                      onClick={() => setSvgShowCode(false)}
+                    >
+                      <Eye size={12} />
+                      <span>{t("ws.viewPreview")}</span>
+                    </button>
+                  </div>
+                )}
                 {activeFileData.truncated && (
                   <div className="ws-truncated-banner">{t("ws.fileTruncated")}</div>
                 )}
