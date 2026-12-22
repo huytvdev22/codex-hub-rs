@@ -2,8 +2,85 @@ import { useCallback, useEffect, useState } from "react";
 
 export type ThemeMode = "light" | "dark" | "system";
 export type ResolvedTheme = "light" | "dark";
+export type AccentColor = "emerald" | "blue" | "indigo" | "rose" | "amber" | "graphite";
+export type SurfacePreset = "default" | "slate" | "warm";
+export type FontPreset = "system" | "sans" | "mono";
+export type FontScale = "compact" | "default" | "comfortable";
+
+export interface AppearanceSettings {
+  accent: AccentColor;
+  surface: SurfacePreset;
+  font: FontPreset;
+  fontScale: FontScale;
+}
+
+export interface AccentPresetMeta {
+  id: AccentColor;
+  labelVi: string;
+  labelEn: string;
+  swatchLight: string;
+  swatchDark: string;
+}
+
+export const ACCENT_PRESETS: AccentPresetMeta[] = [
+  {
+    id: "emerald",
+    labelVi: "Xanh ngọc (Mặc định)",
+    labelEn: "Emerald (Default)",
+    swatchLight: "#1a8f5a",
+    swatchDark: "#28b561",
+  },
+  {
+    id: "blue",
+    labelVi: "Xanh đại dương",
+    labelEn: "Ocean Blue",
+    swatchLight: "#0284c7",
+    swatchDark: "#38bdf8",
+  },
+  {
+    id: "indigo",
+    labelVi: "Tím Indigo",
+    labelEn: "Indigo",
+    swatchLight: "#4f46e5",
+    swatchDark: "#818cf8",
+  },
+  {
+    id: "rose",
+    labelVi: "Hồng Rose",
+    labelEn: "Rose",
+    swatchLight: "#e11d48",
+    swatchDark: "#fb7185",
+  },
+  {
+    id: "amber",
+    labelVi: "Vàng hổ phách",
+    labelEn: "Amber",
+    swatchLight: "#d97706",
+    swatchDark: "#fbbf24",
+  },
+  {
+    id: "graphite",
+    labelVi: "Trung tính (ChatGPT)",
+    labelEn: "Graphite (ChatGPT)",
+    swatchLight: "#27272a",
+    swatchDark: "#e5e5e5",
+  },
+];
+
+export const DEFAULT_APPEARANCE: AppearanceSettings = {
+  accent: "emerald",
+  surface: "default",
+  font: "system",
+  fontScale: "default",
+};
 
 const THEME_STORAGE_KEY = "codex_hub_theme_v2";
+const APPEARANCE_STORAGE_KEY = "codex_hub_appearance_v1";
+
+const VALID_ACCENTS = new Set<AccentColor>(["emerald", "blue", "indigo", "rose", "amber", "graphite"]);
+const VALID_SURFACES = new Set<SurfacePreset>(["default", "slate", "warm"]);
+const VALID_FONTS = new Set<FontPreset>(["system", "sans", "mono"]);
+const VALID_SCALES = new Set<FontScale>(["compact", "default", "comfortable"]);
 
 export function loadThemeMode(): ThemeMode {
   try {
@@ -13,6 +90,51 @@ export function loadThemeMode(): ThemeMode {
     // Bỏ qua lỗi localStorage.
   }
   return "dark";
+}
+
+export function loadAppearance(): AppearanceSettings {
+  try {
+    const raw = window.localStorage.getItem(APPEARANCE_STORAGE_KEY);
+    if (raw) {
+      const p = JSON.parse(raw) as Partial<AppearanceSettings>;
+      return {
+        accent: p.accent && VALID_ACCENTS.has(p.accent) ? p.accent : DEFAULT_APPEARANCE.accent,
+        surface:
+          p.surface && VALID_SURFACES.has(p.surface) ? p.surface : DEFAULT_APPEARANCE.surface,
+        font: p.font && VALID_FONTS.has(p.font) ? p.font : DEFAULT_APPEARANCE.font,
+        fontScale:
+          p.fontScale && VALID_SCALES.has(p.fontScale)
+            ? p.fontScale
+            : DEFAULT_APPEARANCE.fontScale,
+      };
+    }
+  } catch {
+    // Bỏ qua lỗi localStorage.
+  }
+  return { ...DEFAULT_APPEARANCE };
+}
+
+export function saveAppearance(next: AppearanceSettings): void {
+  try {
+    window.localStorage.setItem(APPEARANCE_STORAGE_KEY, JSON.stringify(next));
+  } catch {
+    // Bỏ qua lỗi quota.
+  }
+}
+
+export function applyAppearance(settings: AppearanceSettings): void {
+  const root = document.documentElement;
+  if (settings.accent === "emerald") delete root.dataset.accent;
+  else root.dataset.accent = settings.accent;
+
+  if (settings.surface === "default") delete root.dataset.surface;
+  else root.dataset.surface = settings.surface;
+
+  if (settings.font === "system") delete root.dataset.font;
+  else root.dataset.font = settings.font;
+
+  if (settings.fontScale === "default") delete root.dataset.fontScale;
+  else root.dataset.fontScale = settings.fontScale;
 }
 
 export function resolveTheme(mode: ThemeMode): ResolvedTheme {
@@ -74,4 +196,30 @@ export function useThemeMode() {
   }, [themeMode]);
 
   return { themeMode, resolvedTheme, setThemeMode };
+}
+
+export function useAppearance() {
+  const [appearance, setAppearanceState] = useState<AppearanceSettings>(() => loadAppearance());
+
+  const updateAppearance = useCallback((patch: Partial<AppearanceSettings>) => {
+    setAppearanceState((prev) => {
+      const next = { ...prev, ...patch };
+      saveAppearance(next);
+      applyAppearance(next);
+      return next;
+    });
+  }, []);
+
+  const resetAppearance = useCallback(() => {
+    const next = { ...DEFAULT_APPEARANCE };
+    setAppearanceState(next);
+    saveAppearance(next);
+    applyAppearance(next);
+  }, []);
+
+  useEffect(() => {
+    applyAppearance(appearance);
+  }, [appearance]);
+
+  return { appearance, updateAppearance, resetAppearance };
 }

@@ -8,11 +8,13 @@ import "./styles/chat.css";
 import "./styles/workspace.css";
 import "./styles/syntax.css";
 import "./styles/pages.css";
+import "./styles/settings.css";
 import { App } from "./App";
-import { applyThemeMode, loadThemeMode } from "./lib/theme";
+import { applyAppearance, applyThemeMode, loadAppearance, loadThemeMode } from "./lib/theme";
 
-// Áp dụng Theme trước khi render để tránh chớp màn hình (FOUC).
+// Áp dụng Theme & Appearance trước khi render để tránh chớp màn hình (FOUC).
 applyThemeMode(loadThemeMode());
+applyAppearance(loadAppearance());
 
 createRoot(document.getElementById("root")!).render(
   <StrictMode>

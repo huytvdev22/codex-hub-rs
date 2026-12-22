@@ -223,7 +223,8 @@
   background: var(--bg-surface);
 }
 
-.page-scroll-chat {
+.page-scroll-chat,
+.page-scroll-settings {
   padding: 0;
   overflow: hidden;
   display: flex;

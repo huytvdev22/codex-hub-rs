@@ -1,5 +1,28 @@
-import { useEffect, useState } from "react";
-import { Download, Pause, Play, RefreshCw, Save, Sparkles, Stethoscope, Trash2, XCircle } from "lucide-react";
+import { ReactNode, useEffect, useMemo, useState } from "react";
+import {
+  ArrowLeft,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  Cpu,
+  Download,
+  Globe,
+  Palette,
+  Pause,
+  Play,
+  Plug,
+  RefreshCw,
+  RotateCcw,
+  Save,
+  Search,
+  Server,
+  SlidersHorizontal,
+  Sparkles,
+  Stethoscope,
+  Trash2,
+  X,
+  XCircle,
+} from "lucide-react";
 import { relaunch } from "@tauri-apps/plugin-process";
 import { check as checkTauriUpdate } from "@tauri-apps/plugin-updater";
 import {
@@ -7,12 +30,312 @@ import {
   HealthzResponse,
   hubApi,
   HubSettings,
+  ModelItem,
   UiState,
   UpdateCheckResult,
   UpdaterSettings,
 } from "../lib/api";
 import { useI18n } from "../lib/i18n";
-import { ThemeMode } from "../lib/theme";
+import {
+  ACCENT_PRESETS,
+  FontPreset,
+  FontScale,
+  SurfacePreset,
+  ThemeMode,
+  useAppearance,
+} from "../lib/theme";
+import type { AppRoute } from "./DashboardPage";
+
+type SettingsSectionId =
+  | "general"
+  | "appearance"
+  | "gateway"
+  | "browser"
+  | "integrations"
+  | "updates";
+
+interface SearchIndexEntry {
+  section: SettingsSectionId;
+  titleVi: string;
+  titleEn: string;
+  descVi: string;
+  descEn: string;
+  keywords: string;
+}
+
+const SEARCH_INDEX: SearchIndexEntry[] = [
+  {
+    section: "general",
+    titleVi: "Ngôn ngữ giao diện",
+    titleEn: "Interface language",
+    descVi: "Tiếng Việt / English",
+    descEn: "Vietnamese / English",
+    keywords: "language ngon ngu vi en tieng viet english",
+  },
+  {
+    section: "general",
+    titleVi: "Tự khởi động cùng hệ điều hành",
+    titleEn: "Launch at OS login",
+    descVi: "Bật/tắt autoStart khi mở máy",
+    descEn: "Toggle gateway autoStart on boot",
+    keywords: "autostart startup login boot khoi dong",
+  },
+  {
+    section: "general",
+    titleVi: "Mở lại Onboarding",
+    titleEn: "Reopen Onboarding",
+    descVi: "Chạy lại hướng dẫn 4 bước ban đầu",
+    descEn: "Replay initial 4-step setup guide",
+    keywords: "onboarding wizard guide huong dan",
+  },
+  {
+    section: "general",
+    titleVi: "Phím tắt",
+    titleEn: "Keyboard shortcuts",
+    descVi: "⌘B, ⌘\\, gõ / trong ô chat",
+    descEn: "⌘B, ⌘\\, slash commands",
+    keywords: "shortcut hotkey phim tat keyboard",
+  },
+  {
+    section: "appearance",
+    titleVi: "Chế độ màu (Color mode)",
+    titleEn: "Color mode",
+    descVi: "Hệ thống, Sáng hoặc Tối",
+    descEn: "System, Light, or Dark",
+    keywords: "theme color mode dark light system sang toi",
+  },
+  {
+    section: "appearance",
+    titleVi: "Màu nhấn (Accent color)",
+    titleEn: "Accent color",
+    descVi: "Emerald, Ocean Blue, Indigo, Rose, Amber, Graphite",
+    descEn: "Emerald, Ocean Blue, Indigo, Rose, Amber, Graphite",
+    keywords: "accent color mau nhan xanh tim vang do xam chatgpt",
+  },
+  {
+    section: "appearance",
+    titleVi: "Tông nền (Surface theme)",
+    titleEn: "Surface theme",
+    descVi: "Trung tính, Slate mát, hoặc Giấy ấm",
+    descEn: "Default neutral, Slate, or Warm paper",
+    keywords: "surface background nen mau nen slate warm",
+  },
+  {
+    section: "appearance",
+    titleVi: "Font chữ & Cỡ chữ",
+    titleEn: "Font & text size",
+    descVi: "System, Sans, Mono · Gọn, Mặc định, Thoải mái",
+    descEn: "System, Sans, Mono · Compact, Default, Comfortable",
+    keywords: "font size text co chu phong chu mono",
+  },
+  {
+    section: "gateway",
+    titleVi: "Trạng thái Gateway & Doctor",
+    titleEn: "Gateway Status & Doctor",
+    descVi: "Drain/Resume, Cancel all turns, kiểm tra sức khỏe",
+    descEn: "Drain/Resume, Cancel all turns, health check",
+    keywords: "gateway drain resume cancel doctor status suc khoe",
+  },
+  {
+    section: "gateway",
+    titleVi: "Cổng máy chủ (Server Port)",
+    titleEn: "Server Port",
+    descVi: "Cổng HTTP cục bộ (mặc định 17841)",
+    descEn: "Local HTTP port (default 17841)",
+    keywords: "port cong 17841 host server",
+  },
+  {
+    section: "gateway",
+    titleVi: "Model mặc định",
+    titleEn: "Default Model",
+    descVi: "Chọn model gốc cho mọi lượt mới",
+    descEn: "Default model for new turns",
+    keywords: "model default gemini chatgpt claude",
+  },
+  {
+    section: "gateway",
+    titleVi: "Tên Connector",
+    titleEn: "Connector Name",
+    descVi: "Tên hiển thị của Gateway",
+    descEn: "Display name for the Gateway",
+    keywords: "connector name",
+  },
+  {
+    section: "gateway",
+    titleVi: "Chế độ tiết kiệm tài nguyên",
+    titleEn: "Low-resource mode",
+    descVi: "Giới hạn tab Chrome, RAM trống tối thiểu, Stall Timeout",
+    descEn: "Tab caps, min free RAM, stall timeout",
+    keywords: "low resource ram tab idle timeout hieu nang",
+  },
+  {
+    section: "gateway",
+    titleVi: "Tắt âm trình duyệt",
+    titleEn: "Mute browser audio",
+    descVi: "Tắt âm toàn bộ tab chạy nền",
+    descEn: "Mute audio in background tabs",
+    keywords: "mute audio sound am thanh",
+  },
+  {
+    section: "browser",
+    titleVi: "Browser Engine",
+    titleEn: "Browser Engine",
+    descVi: "Native WebView, Tự động hoặc Chrome CDP",
+    descEn: "Native WebView, Auto, or Chrome CDP",
+    keywords: "browser engine webview chrome cdp",
+  },
+  {
+    section: "browser",
+    titleVi: "Số lượt chạy song song / profile",
+    titleEn: "Max concurrent turns / profile",
+    descVi: "Giới hạn 1–4 lượt đồng thời trên cùng profile",
+    descEn: "Limit 1–4 concurrent turns per profile",
+    keywords: "concurrent parallel song song profile",
+  },
+  {
+    section: "browser",
+    titleVi: "Hiện cửa sổ trình duyệt & Lưu lịch sử web",
+    titleEn: "Show browser & Saved web chats",
+    descVi: "Hiển thị cửa sổ khi chạy lượt, lưu chat trên web",
+    descEn: "Show browser window during turns, keep web history",
+    keywords: "show browser saved chats lich su web",
+  },
+  {
+    section: "browser",
+    titleVi: "Cờ thử nghiệm (Experimental)",
+    titleEn: "Experimental flags",
+    descVi: "Bigger context, Skill attachments, Fresh conversation",
+    descEn: "Bigger context, Skill attachments, Fresh conversation",
+    keywords: "experimental flag bigger context skill fresh thu nghiem",
+  },
+  {
+    section: "integrations",
+    titleVi: "Disable Codex auto-compact",
+    titleEn: "Disable Codex auto-compact",
+    descVi: "Đồng bộ model_auto_compact_token_limit = 0",
+    descEn: "Sync model_auto_compact_token_limit = 0",
+    keywords: "codex auto compact config toml",
+  },
+  {
+    section: "integrations",
+    titleVi: "Gỡ tích hợp Codex CLI",
+    titleEn: "Uninstall Codex Integration",
+    descVi: "Xóa cấu hình Codex Hub khỏi ~/.codex",
+    descEn: "Remove Codex Hub config from ~/.codex",
+    keywords: "uninstall disconnect remove codex go ket noi",
+  },
+  {
+    section: "integrations",
+    titleVi: "Profiles, MCP, Skills & Telegram",
+    titleEn: "Profiles, MCP, Skills & Telegram",
+    descVi: "Mở nhanh Setup, Ecosystem hoặc Assistant",
+    descEn: "Jump to Setup, Ecosystem, or Assistant",
+    keywords: "profiles mcp skills telegram setup ecosystem assistant",
+  },
+  {
+    section: "updates",
+    titleVi: "Cập nhật phần mềm",
+    titleEn: "Software updates",
+    descVi: "Kiểm tra phiên bản mới, kênh stable/beta, GitHub repo",
+    descEn: "Check for updates, channel, GitHub repo",
+    keywords: "update version release github stable beta cap nhat",
+  },
+];
+
+function ToggleSwitch({
+  checked,
+  disabled,
+  label,
+  onChange,
+}: {
+  checked: boolean;
+  disabled?: boolean;
+  label: string;
+  onChange: (next: boolean) => void;
+}) {
+  return (
+    <button
+      type="button"
+      role="switch"
+      aria-checked={checked}
+      aria-label={label}
+      disabled={disabled}
+      className={`ui-switch ${checked ? "checked" : ""}`}
+      onClick={() => onChange(!checked)}
+    >
+      <span className="ui-switch-thumb" />
+    </button>
+  );
+}
+
+function SettingRow({
+  title,
+  desc,
+  stacked,
+  alignStart,
+  children,
+}: {
+  title: string;
+  desc?: string;
+  stacked?: boolean;
+  alignStart?: boolean;
+  children: ReactNode;
+}) {
+  return (
+    <div className={`settings-row ${stacked ? "stacked" : ""} ${alignStart ? "align-start" : ""}`}>
+      <div className="settings-row-info">
+        <div className="settings-row-title">{title}</div>
+        {desc && <div className="settings-row-desc">{desc}</div>}
+      </div>
+      {stacked ? children : <div className="settings-row-control">{children}</div>}
+    </div>
+  );
+}
+
+function ColorModeCard({
+  mode,
+  label,
+  active,
+  onClick,
+}: {
+  mode: ThemeMode;
+  label: string;
+  active: boolean;
+  onClick: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      className={`color-mode-card ${active ? "active" : ""}`}
+      aria-pressed={active}
+      onClick={onClick}
+    >
+      <span className={`color-mode-thumb ${mode}`} aria-hidden="true">
+        {mode === "system" ? (
+          <>
+            <span className="cm-half light">
+              <span className="cm-line short" />
+              <span className="cm-line" />
+              <span className="cm-line accent" />
+            </span>
+            <span className="cm-half dark">
+              <span className="cm-line short" />
+              <span className="cm-line" />
+              <span className="cm-line accent" />
+            </span>
+          </>
+        ) : (
+          <span className={`cm-half ${mode}`}>
+            <span className="cm-line short" />
+            <span className="cm-line" />
+            <span className="cm-line accent" />
+          </span>
+        )}
+      </span>
+      <span>{label}</span>
+    </button>
+  );
+}
 
 export function SettingsPage({
   notify,
@@ -21,6 +344,8 @@ export function SettingsPage({
   onChangeThemeMode,
   onChangeUiState,
   onReopenOnboarding,
+  onNavigate,
+  onNavigateAssistantTab,
 }: {
   notify: (msg: string) => void;
   uiState?: UiState;
@@ -28,9 +353,21 @@ export function SettingsPage({
   onChangeThemeMode?: (next: ThemeMode) => void;
   onChangeUiState?: (next: UiState) => void;
   onReopenOnboarding?: () => void;
+  onNavigate?: (route: AppRoute) => void;
+  onNavigateAssistantTab?: (tab: "memory" | "schedules" | "settings") => void;
 }) {
-  const { t } = useI18n();
+  const { lang, t } = useI18n();
+  const isVi = lang === "vi";
+  const { appearance, updateAppearance, resetAppearance } = useAppearance();
+
+  const [activeSection, setActiveSection] = useState<SettingsSectionId>("appearance");
+  const [searchQuery, setSearchQuery] = useState("");
+  const [expOpen, setExpOpen] = useState(false);
+  const [confirmDisconnectCodex, setConfirmDisconnectCodex] = useState(false);
+
   const [settings, setSettings] = useState<HubSettings | null>(null);
+  const [savedSettings, setSavedSettings] = useState<HubSettings | null>(null);
+  const [models, setModels] = useState<ModelItem[]>([]);
   const [health, setHealth] = useState<HealthzResponse | null>(null);
   const [doctor, setDoctor] = useState<DoctorReport | null>(null);
   const [updater, setUpdater] = useState<UpdaterSettings | null>(null);
@@ -42,14 +379,17 @@ export function SettingsPage({
 
   const load = async () => {
     try {
-      const [s, h, u] = await Promise.all([
+      const [s, h, u, m] = await Promise.all([
         hubApi.getSettings(),
         hubApi.healthz(),
         hubApi.getUpdaterSettings().catch(() => null),
+        hubApi.listModels().catch(() => null),
       ]);
       setSettings(s);
+      setSavedSettings(s);
       setHealth(h);
       if (u) setUpdater(u);
+      if (m?.data) setModels(m.data);
     } catch (e) {
       notify(t("settings.loadErr").replace("{e}", (e as Error).message));
     }
@@ -59,12 +399,18 @@ export function SettingsPage({
     void load();
   }, []);
 
+  const isDirty = useMemo(() => {
+    if (!settings || !savedSettings) return false;
+    return JSON.stringify(settings) !== JSON.stringify(savedSettings);
+  }, [settings, savedSettings]);
+
   const handleSave = async () => {
     if (!settings) return;
     setSaving(true);
     try {
       const saved = await hubApi.saveSettings(settings);
       setSettings(saved);
+      setSavedSettings(saved);
       notify(t("settings.saved"));
     } catch (e) {
       notify(t("settings.saveErr").replace("{e}", (e as Error).message));
@@ -72,10 +418,6 @@ export function SettingsPage({
       setSaving(false);
     }
   };
-
-  if (!settings) {
-    return <div className="page-container">{t("settings.loadingCfg")}</div>;
-  }
 
   const handleInstallUpdate = async () => {
     setInstallingUpdate(true);
@@ -112,567 +454,1039 @@ export function SettingsPage({
     }
   };
 
+  const enabledModels = useMemo(() => {
+    const list = models.filter((m) => m.enabled);
+    if (settings?.defaultModel && !list.some((m) => m.id === settings.defaultModel)) {
+      list.unshift({
+        id: settings.defaultModel,
+        owned_by: settings.defaultModel.split("/")[0] || "custom",
+        display_name: settings.defaultModel,
+        priority: 0,
+        supports_reasoning: true,
+        enabled: true,
+      });
+    }
+    return list;
+  }, [models, settings?.defaultModel]);
+
+  const navGroups: Array<{
+    label: string;
+    items: Array<{ id: SettingsSectionId; label: string; icon: ReactNode }>;
+  }> = [
+    {
+      label: t("settings.group.app"),
+      items: [
+        { id: "general", label: t("settings.nav.general"), icon: <SlidersHorizontal size={15} /> },
+        { id: "appearance", label: t("settings.nav.appearance"), icon: <Palette size={15} /> },
+      ],
+    },
+    {
+      label: t("settings.group.runtime"),
+      items: [
+        { id: "gateway", label: t("settings.nav.gateway"), icon: <Server size={15} /> },
+        { id: "browser", label: t("settings.nav.browser"), icon: <Globe size={15} /> },
+      ],
+    },
+    {
+      label: t("settings.group.system"),
+      items: [
+        { id: "integrations", label: t("settings.nav.integrations"), icon: <Plug size={15} /> },
+        { id: "updates", label: t("settings.nav.updates"), icon: <Download size={15} /> },
+      ],
+    },
+  ];
+
+  const sectionLabelMap: Record<SettingsSectionId, string> = {
+    general: t("settings.nav.general"),
+    appearance: t("settings.nav.appearance"),
+    gateway: t("settings.nav.gateway"),
+    browser: t("settings.nav.browser"),
+    integrations: t("settings.nav.integrations"),
+    updates: t("settings.nav.updates"),
+  };
+
+  const trimmedQuery = searchQuery.trim().toLowerCase();
+  const searchResults = useMemo(() => {
+    if (!trimmedQuery) return [];
+    return SEARCH_INDEX.filter((it) => {
+      const hay = `${it.titleVi} ${it.titleEn} ${it.descVi} ${it.descEn} ${it.keywords}`.toLowerCase();
+      return hay.includes(trimmedQuery);
+    });
+  }, [trimmedQuery]);
+
+  const resolvedIsDark =
+    themeMode === "dark" ||
+    (themeMode === "system" &&
+      typeof window !== "undefined" &&
+      window.matchMedia?.("(prefers-color-scheme: dark)").matches);
+
+  const isDefaultAppearance =
+    appearance.accent === "emerald" &&
+    appearance.surface === "default" &&
+    appearance.font === "system" &&
+    appearance.fontScale === "default";
+
   return (
-    <div className="page-container">
-      <div>
-        <h1 className="page-title">{t("settings.title")}</h1>
-        <p className="page-desc">{t("settings.desc")}</p>
-      </div>
-
-      <div className="card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-        <div className="between" style={{ flexWrap: "wrap", gap: 8 }}>
-          <div>
-            <div style={{ fontWeight: 600 }}>{t("settings.gatewayStatus")}</div>
-            <div className="mono" style={{ color: "var(--color-text-tertiary)" }}>
-              http://{settings.host}:{settings.port} · activeTurns={health?.activeTurns ?? 0} ·
-              httpActiveTurns={health?.httpActiveTurns ?? 0}
-            </div>
-          </div>
-          <div className="row" style={{ flexWrap: "wrap", gap: 8 }}>
-            <span className={`badge ${health?.draining ? "cooldown" : "ready"}`}>
-              {health?.draining ? t("settings.draining") : t("settings.running")}
-            </span>
-            <button
-              className="btn"
-              onClick={async () => {
-                if (health?.draining) await hubApi.resume();
-                else await hubApi.drain();
-                await load();
-              }}
-            >
-              {health?.draining ? <Play size={13} /> : <Pause size={13} />}
-              {health?.draining ? t("settings.resume") : t("settings.drain")}
-            </button>
-            <button
-              className="btn danger"
-              onClick={async () => {
-                const res = await hubApi.cancelAllTurns();
-                notify(res.message);
-                await load();
-              }}
-            >
-              <XCircle size={13} /> {t("settings.cancelAllTurns")}
-            </button>
-            <button
-              className="btn"
-              onClick={async () => {
-                try {
-                  const rep = await hubApi.runDoctor();
-                  setDoctor(rep);
-                  notify(rep.ok ? t("settings.doctorOk") : t("settings.doctorWarn"));
-                } catch (e) {
-                  notify(t("settings.doctorErr").replace("{e}", (e as Error).message));
-                }
-              }}
-            >
-              <Stethoscope size={13} /> {t("settings.doctor")}
-            </button>
-          </div>
-        </div>
-
-        {doctor && (
-          <div
-            className="card"
-            style={{ background: "var(--color-bg-elevated)", fontSize: 12, lineHeight: 1.6 }}
-          >
-            <div>
-              <strong>{t("settings.doctorReport")}</strong>{" "}
-              <span className={`badge ${doctor.ok ? "ready" : "cooldown"}`}>
-                {doctor.ok
-                  ? "OK"
-                  : t("settings.doctorWarnings").replace("{n}", String(doctor.warnings.length))}
-              </span>
-            </div>
-            <div className="mono">
-              OS: {doctor.os} · Browsers: {doctor.browserCount} · Profiles: {doctor.profileCount} ·
-              Codex: {doctor.codexConnected ? "Connected" : "Disconnected"}
-            </div>
-            {doctor.warnings.map((w) => (
-              <div key={w} style={{ color: "var(--color-danger)" }}>
-                - {w}
-              </div>
-            ))}
-          </div>
-        )}
-      </div>
-
-      <div className="card" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
-        <label className="between">
-          <div>
-            <div style={{ fontWeight: 500 }}>{t("settings.lowResource")}</div>
-            <div style={{ fontSize: 12, color: "var(--color-text-tertiary)" }}>
-              {t("settings.lowResourceDesc")}
-            </div>
-          </div>
-          <input
-            type="checkbox"
-            checked={settings.lowResource.enabled}
-            onChange={(e) =>
-              setSettings({
-                ...settings,
-                lowResource: { ...settings.lowResource, enabled: e.target.checked },
-              })
-            }
-          />
-        </label>
-
-        <div className="row" style={{ flexWrap: "wrap", gap: 10 }}>
-          <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-            <span style={{ fontSize: 12, color: "var(--color-text-secondary)" }}>
-              {t("settings.maxTotalTabs")}
-            </span>
-            <input
-              className="input"
-              type="number"
-              min={1}
-              max={16}
-              value={settings.lowResource.maxTotalTabs}
-              onChange={(e) =>
-                setSettings({
-                  ...settings,
-                  lowResource: { ...settings.lowResource, maxTotalTabs: Number(e.target.value) || 3 },
-                })
-              }
-              style={{ width: 110 }}
-            />
-          </label>
-          <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-            <span style={{ fontSize: 12, color: "var(--color-text-secondary)" }}>
-              {t("settings.maxIdleTabs")}
-            </span>
-            <input
-              className="input"
-              type="number"
-              min={0}
-              max={16}
-              value={settings.lowResource.maxIdleTabs}
-              onChange={(e) =>
-                setSettings({
-                  ...settings,
-                  lowResource: { ...settings.lowResource, maxIdleTabs: Number(e.target.value) || 2 },
-                })
-              }
-              style={{ width: 110 }}
-            />
-          </label>
-          <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-            <span style={{ fontSize: 12, color: "var(--color-text-secondary)" }}>
-              {t("settings.minFreeRam")}
-            </span>
-            <input
-              className="input"
-              type="number"
-              min={256}
-              value={settings.lowResource.minFreeRamMb}
-              onChange={(e) =>
-                setSettings({
-                  ...settings,
-                  lowResource: {
-                    ...settings.lowResource,
-                    minFreeRamMb: Number(e.target.value) || 1024,
-                  },
-                })
-              }
-              style={{ width: 130 }}
-            />
-          </label>
-          <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-            <span style={{ fontSize: 12, color: "var(--color-text-secondary)" }}>
-              {t("settings.stallTimeout")}
-            </span>
-            <input
-              className="input"
-              type="number"
-              min={30}
-              max={1800}
-              value={settings.stallTimeoutSec}
-              onChange={(e) =>
-                setSettings({ ...settings, stallTimeoutSec: Number(e.target.value) || 180 })
-              }
-              style={{ width: 130 }}
-            />
-          </label>
-        </div>
-
-        <label className="between">
-          <div>
-            <div style={{ fontWeight: 500 }}>{t("settings.muteAudio")}</div>
-            <div style={{ fontSize: 12, color: "var(--color-text-tertiary)" }}>
-              {t("settings.muteAudioDesc")}
-            </div>
-          </div>
-          <input
-            type="checkbox"
-            checked={settings.muteBrowserAudio}
-            onChange={(e) => setSettings({ ...settings, muteBrowserAudio: e.target.checked })}
-          />
-        </label>
-
-        <div className="row" style={{ flexWrap: "wrap", gap: 10 }}>
-          <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-            <span style={{ fontSize: 12, color: "var(--color-text-secondary)" }}>
-              {t("settings.serverPort")}
-            </span>
-            <input
-              className="input"
-              type="number"
-              value={settings.port}
-              onChange={(e) => setSettings({ ...settings, port: Number(e.target.value) || 17841 })}
-              style={{ width: 120 }}
-            />
-          </label>
-          <label style={{ display: "flex", flexDirection: "column", gap: 4, flex: 1 }}>
-            <span style={{ fontSize: 12, color: "var(--color-text-secondary)" }}>
-              {t("settings.defaultModel")}
-            </span>
-            <input
-              className="input"
-              value={settings.defaultModel}
-              onChange={(e) => setSettings({ ...settings, defaultModel: e.target.value })}
-            />
-          </label>
-          <label style={{ display: "flex", flexDirection: "column", gap: 4, flex: 1 }}>
-            <span style={{ fontSize: 12, color: "var(--color-text-secondary)" }}>
-              {t("settings.connectorName")}
-            </span>
-            <input
-              className="input"
-              value={settings.connectorName ?? "Codex Hub"}
-              onChange={(e) => setSettings({ ...settings, connectorName: e.target.value })}
-            />
-          </label>
-        </div>
-      </div>
-
-      <div className="card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-        <strong>{t("settings.advancedTitle")}</strong>
-        <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-          <span className="mono" style={{ fontSize: 12, color: "var(--color-text-secondary)" }}>
-            {t("settings.browserEngine")}
-          </span>
-          <select
-            className="select"
-            style={{ maxWidth: 380 }}
-            value={settings.browserEngine ?? "webview"}
-            onChange={(e) =>
-              setSettings({
-                ...settings,
-                browserEngine: e.target.value as "auto" | "webview" | "chrome",
-              })
-            }
-          >
-            <option value="webview">{t("settings.browserEngineWebview")}</option>
-            <option value="auto">{t("settings.browserEngineAuto")}</option>
-            <option value="chrome">{t("settings.browserEngineChrome")}</option>
-          </select>
-        </label>
-        <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-          <span className="mono" style={{ fontSize: 12, color: "var(--color-text-secondary)" }}>
-            {t("settings.maxConcurrentTurns")}
-          </span>
-          <select
-            className="select"
-            style={{ maxWidth: 380 }}
-            value={String(settings.maxConcurrentTurnsPerProfile ?? 1)}
-            onChange={(e) =>
-              setSettings({
-                ...settings,
-                maxConcurrentTurnsPerProfile: Math.min(4, Math.max(1, Number(e.target.value) || 1)),
-              })
-            }
-          >
-            <option value="1">{t("settings.maxConcurrentTurnsOpt1")}</option>
-            <option value="2">{t("settings.maxConcurrentTurnsOpt2")}</option>
-            <option value="3">{t("settings.maxConcurrentTurnsOpt3")}</option>
-            <option value="4">{t("settings.maxConcurrentTurnsOpt4")}</option>
-          </select>
-          <span style={{ fontSize: 12, color: "var(--color-text-tertiary)" }}>
-            {t("settings.maxConcurrentTurnsHint")}
-          </span>
-        </label>
-        <label className="between">
-          <span style={{ fontSize: 13 }}>{t("settings.showBrowserDuringTurns")}</span>
-          <input
-            type="checkbox"
-            checked={Boolean(settings.showBrowserDuringTurns)}
-            onChange={(e) =>
-              setSettings({ ...settings, showBrowserDuringTurns: e.target.checked })
-            }
-          />
-        </label>
-        <label className="between">
-          <span style={{ fontSize: 13 }}>{t("settings.useSavedChats")}</span>
-          <input
-            type="checkbox"
-            checked={settings.useSavedChats ?? true}
-            onChange={(e) => setSettings({ ...settings, useSavedChats: e.target.checked })}
-          />
-        </label>
-        <label className="between">
-          <span style={{ fontSize: 13 }}>{t("settings.expBiggerContext")}</span>
-          <input
-            type="checkbox"
-            checked={Boolean(settings.experimentalBiggerContext)}
-            onChange={(e) =>
-              setSettings({ ...settings, experimentalBiggerContext: e.target.checked })
-            }
-          />
-        </label>
-        <label className="between">
-          <span style={{ fontSize: 13 }}>{t("settings.expSkillAttachments")}</span>
-          <input
-            type="checkbox"
-            checked={Boolean(settings.experimentalSkillAttachments)}
-            onChange={(e) =>
-              setSettings({ ...settings, experimentalSkillAttachments: e.target.checked })
-            }
-          />
-        </label>
-        <label className="between">
-          <span style={{ fontSize: 13 }}>{t("settings.expFreshConversation")}</span>
-          <input
-            type="checkbox"
-            checked={Boolean(settings.experimentalFreshConversationPerTurn)}
-            onChange={(e) =>
-              setSettings({ ...settings, experimentalFreshConversationPerTurn: e.target.checked })
-            }
-          />
-        </label>
-        <label className="between">
-          <div>
-            <div style={{ fontSize: 13 }}>{t("settings.disableAutoCompact")}</div>
-            <div style={{ fontSize: 12, color: "var(--color-text-tertiary)" }}>
-              {t("settings.disableAutoCompactDesc")}
-            </div>
-          </div>
-          <input
-            type="checkbox"
-            checked={Boolean(settings.disableCodexAutoCompact)}
-            onChange={async (e) => {
-              const disabled = e.target.checked;
-              setSettings({ ...settings, disableCodexAutoCompact: disabled });
-              try {
-                const res = await hubApi.setCodexAutoCompact(disabled);
-                notify(res.message);
-              } catch (err) {
-                notify(t("settings.autoCompactErr").replace("{e}", (err as Error).message));
-              }
-            }}
-          />
-        </label>
-
-        <div className="between" style={{ marginTop: 6 }}>
+    <div className="settings-layout">
+      {/* Sidebar trái kiểu ChatGPT */}
+      <aside className="settings-sidebar" aria-label={t("settings.title")}>
+        {onNavigate && (
           <button
-            className="btn danger"
-            onClick={async () => {
-              try {
-                const res = await hubApi.disconnectCodex();
-                notify(res.message);
-              } catch (e) {
-                notify(t("settings.uninstallCodexErr").replace("{e}", (e as Error).message));
-              }
-            }}
+            type="button"
+            className="settings-back-btn"
+            onClick={() => onNavigate("chat")}
           >
-            <Trash2 size={13} /> {t("settings.uninstallCodex")}
+            <ArrowLeft size={15} />
+            <span>{t("settings.backToChat")}</span>
           </button>
-          <button className="btn primary" disabled={saving} onClick={() => void handleSave()}>
-            <Save size={14} /> {saving ? t("common.loading") : t("common.save")}
-          </button>
-        </div>
-      </div>
+        )}
 
-      {uiState && onChangeUiState && (
-        <div className="card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-          <div className="between">
-            <strong>{t("settings.uiOsTitle")}</strong>
-            {onReopenOnboarding && (
-              <button className="btn" onClick={onReopenOnboarding}>
-                <Sparkles size={13} /> {t("settings.reopenOnboarding")}
-              </button>
-            )}
-          </div>
-          {onChangeThemeMode && (
-            <label className="between">
-              <span style={{ fontSize: 13 }}>{t("settings.theme")}</span>
-              <select
-                className="input"
-                style={{ width: 170 }}
-                value={themeMode ?? "dark"}
-                onChange={(e) => {
-                  const v = e.target.value;
-                  onChangeThemeMode(
-                    v === "light" || v === "dark" || v === "system" ? v : "dark",
-                  );
-                }}
-              >
-                <option value="dark">{t("theme.dark")}</option>
-                <option value="light">{t("theme.light")}</option>
-                <option value="system">{t("theme.system")}</option>
-              </select>
-            </label>
-          )}
-          <label className="between">
-            <span style={{ fontSize: 13 }}>{t("settings.language")}</span>
-            <select
-              className="input"
-              style={{ width: 150 }}
-              value={uiState.language}
-              onChange={(e) =>
-                onChangeUiState({
-                  ...uiState,
-                  language: e.target.value === "en" ? "en" : "vi",
-                })
-              }
-            >
-              <option value="vi">Tiếng Việt</option>
-              <option value="en">English</option>
-            </select>
-          </label>
-          <label className="between">
-            <div>
-              <div style={{ fontSize: 13 }}>{t("settings.autoStart")}</div>
-              <div style={{ fontSize: 12, color: "var(--color-text-tertiary)" }}>
-                {t("settings.autoStartDesc")}
-              </div>
-            </div>
-            <input
-              type="checkbox"
-              checked={uiState.autoStart}
-              onChange={(e) => onChangeUiState({ ...uiState, autoStart: e.target.checked })}
-            />
-          </label>
-        </div>
-      )}
-
-      {updater && (
-        <div className="card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-          <div className="between" style={{ flexWrap: "wrap", gap: 8 }}>
-            <strong>{t("settings.updaterTitle")}</strong>
+        <div className="settings-search-wrap">
+          <Search size={13} className="settings-search-icon" />
+          <input
+            className="input settings-search-input"
+            placeholder={t("settings.searchPlaceholder")}
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+          />
+          {searchQuery && (
             <button
-              className="btn primary"
-              disabled={checkingUpdate}
-              onClick={async () => {
-                setCheckingUpdate(true);
-                try {
-                  const res = await hubApi.checkForUpdates();
-                  setUpdateCheck(res);
-                  notify(res.statusMessage);
-                } catch (e) {
-                  notify(t("settings.updateErr").replace("{e}", (e as Error).message));
-                } finally {
-                  setCheckingUpdate(false);
-                }
-              }}
+              type="button"
+              className="settings-search-clear"
+              aria-label="Clear search"
+              onClick={() => setSearchQuery("")}
             >
-              <RefreshCw size={13} />{" "}
-              {checkingUpdate ? t("common.loading") : t("settings.updaterCheck")}
+              <X size={12} />
             </button>
-          </div>
-          <div style={{ fontSize: 12, color: "var(--color-text-tertiary)" }}>
-            {updater.signingKeyConfigured
-              ? t("settings.updaterSignedReady")
-              : t("settings.updaterNoKey")}
-          </div>
-          <div className="row" style={{ gap: 10, flexWrap: "wrap" }}>
-            <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-              <span style={{ fontSize: 12, color: "var(--color-text-secondary)" }}>
-                {t("settings.updaterChannel")}
-              </span>
-              <select
-                className="input"
-                style={{ width: 130 }}
-                value={updater.channel}
-                onChange={async (e) => {
-                  const next = { ...updater, channel: e.target.value };
-                  setUpdater(await hubApi.saveUpdaterSettings(next));
-                }}
-              >
-                <option value="stable">stable</option>
-                <option value="beta">beta</option>
-              </select>
-            </label>
-            <label style={{ display: "flex", flexDirection: "column", gap: 4, flex: 1 }}>
-              <span style={{ fontSize: 12, color: "var(--color-text-secondary)" }}>
-                {t("settings.updateRepo")}
-              </span>
-              <input
-                className="input"
-                value={updater.repo}
-                onChange={(e) => setUpdater({ ...updater, repo: e.target.value })}
-                onBlur={async () => {
-                  const saved = await hubApi.saveUpdaterSettings(updater);
-                  setUpdater(saved);
-                }}
-              />
-            </label>
-          </div>
-          <label className="between" style={{ fontSize: 13 }}>
-            <span>{t("settings.updaterAutoCheck")}</span>
-            <input
-              type="checkbox"
-              checked={updater.autoCheck}
-              onChange={async (e) => {
-                const next = { ...updater, autoCheck: e.target.checked };
-                setUpdater(await hubApi.saveUpdaterSettings(next));
-              }}
-            />
-          </label>
-          {updateCheck && (
-            <div
-              className="card"
-              style={{ fontSize: 12, display: "flex", flexDirection: "column", gap: 6 }}
-            >
-              <div className="between">
-                <span className="mono">
-                  v{updateCheck.currentVersion} → {updateCheck.latestVersion ?? "—"}
-                </span>
-                <span className={`badge ${updateCheck.updateAvailable ? "cooldown" : "ready"}`}>
-                  {updateCheck.signingKeyConfigured ? "Signed" : "Manual"}
-                </span>
-              </div>
-              <div>{updateCheck.statusMessage}</div>
-              <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
-                {updater.signingKeyConfigured && updateCheck.updateAvailable && (
+          )}
+        </div>
+
+        <nav className="settings-nav-groups">
+          {navGroups.map((group) => (
+            <div key={group.label} className="settings-nav-group">
+              <div className="settings-nav-group-label">{group.label}</div>
+              {group.items.map((item) => {
+                const active = !trimmedQuery && activeSection === item.id;
+                return (
                   <button
-                    className="btn primary"
-                    disabled={installingUpdate}
-                    onClick={() => void handleInstallUpdate()}
-                  >
-                    <Download size={13} />{" "}
-                    {installingUpdate
-                      ? t("settings.updaterDownloading").replace("{p}", String(downloadPct ?? 0))
-                      : t("settings.updaterInstallNow")}
-                  </button>
-                )}
-                {updateCheck.releaseUrl && (
-                  <a
-                    className="btn"
-                    href={updateCheck.releaseUrl}
-                    target="_blank"
-                    rel="noreferrer"
-                    style={{ textDecoration: "none" }}
-                  >
-                    GitHub Releases
-                  </a>
-                )}
-                {updateCheck.latestVersion && updateCheck.updateAvailable && (
-                  <button
-                    className="btn"
-                    onClick={async () => {
-                      const saved = await hubApi.ignoreUpdateVersion(updateCheck.latestVersion);
-                      setUpdater(saved);
-                      setUpdateCheck({ ...updateCheck, ignored: true, updateAvailable: false });
-                      notify(t("settings.updateIgnored"));
+                    key={item.id}
+                    type="button"
+                    className={`settings-nav-item ${active ? "active" : ""}`}
+                    aria-current={active ? "true" : undefined}
+                    onClick={() => {
+                      setSearchQuery("");
+                      setActiveSection(item.id);
                     }}
                   >
-                    {t("settings.updaterIgnore")}
+                    {item.icon}
+                    <span>{item.label}</span>
                   </button>
-                )}
-              </div>
+                );
+              })}
             </div>
-          )}
-        </div>
-      )}
+          ))}
+        </nav>
+      </aside>
+
+      {/* Cột nội dung phải căn giữa max-width 680px */}
+      <section className="settings-main">
+        {!settings ? (
+          <div className="settings-content">
+            <div className="settings-page-desc">{t("settings.loadingCfg")}</div>
+          </div>
+        ) : trimmedQuery ? (
+          <div className="settings-content">
+            <div className="settings-page-head">
+              <h1 className="settings-page-title">{t("settings.searchResultsTitle")}</h1>
+              <p className="settings-page-desc">
+                {searchResults.length > 0
+                  ? `${searchResults.length} ${isVi ? "kết quả cho" : "match(es) for"} “${searchQuery.trim()}”`
+                  : t("settings.searchEmpty")}
+              </p>
+            </div>
+            <div className="settings-search-results">
+              {searchResults.map((hit) => (
+                <button
+                  key={`${hit.section}-${hit.titleEn}`}
+                  type="button"
+                  className="settings-search-hit"
+                  onClick={() => {
+                    setActiveSection(hit.section);
+                    setSearchQuery("");
+                  }}
+                >
+                  <div className="settings-row-info">
+                    <div className="settings-row-title">{isVi ? hit.titleVi : hit.titleEn}</div>
+                    <div className="settings-row-desc">{isVi ? hit.descVi : hit.descEn}</div>
+                  </div>
+                  <span className="badge neutral">{sectionLabelMap[hit.section]}</span>
+                </button>
+              ))}
+            </div>
+          </div>
+        ) : (
+          <div className="settings-content">
+            {/* 1. Chung */}
+            {activeSection === "general" && (
+              <>
+                <div className="settings-page-head">
+                  <h1 className="settings-page-title">{t("settings.nav.general")}</h1>
+                  <p className="settings-page-desc">{t("settings.generalDesc")}</p>
+                </div>
+
+                <div className="settings-section">
+                  <div className="settings-section-label">{t("settings.generalSectionApp")}</div>
+                  {uiState && onChangeUiState && (
+                    <>
+                      <SettingRow title={t("settings.language")}>
+                        <select
+                          className="select settings-control-select"
+                          value={uiState.language}
+                          onChange={(e) =>
+                            onChangeUiState({
+                              ...uiState,
+                              language: e.target.value === "en" ? "en" : "vi",
+                            })
+                          }
+                        >
+                          <option value="vi">Tiếng Việt</option>
+                          <option value="en">English</option>
+                        </select>
+                      </SettingRow>
+
+                      <SettingRow
+                        title={t("settings.autoStart")}
+                        desc={t("settings.autoStartDesc")}
+                      >
+                        <ToggleSwitch
+                          checked={uiState.autoStart}
+                          label={t("settings.autoStart")}
+                          onChange={(next) => onChangeUiState({ ...uiState, autoStart: next })}
+                        />
+                      </SettingRow>
+                    </>
+                  )}
+
+                  {onReopenOnboarding && (
+                    <SettingRow
+                      title={t("settings.reopenOnboarding")}
+                      desc={t("settings.reopenOnboardingDesc")}
+                    >
+                      <button type="button" className="btn" onClick={onReopenOnboarding}>
+                        <Sparkles size={13} /> {t("settings.reopenOnboarding")}
+                      </button>
+                    </SettingRow>
+                  )}
+                </div>
+
+                <div className="settings-section">
+                  <div className="settings-section-label">{t("settings.shortcutsTitle")}</div>
+                  <div className="settings-kbd-list">
+                    <SettingRow title={t("settings.shortcutSidebar")}>
+                      <span className="settings-kbd">⌘B / Ctrl+B</span>
+                    </SettingRow>
+                    <SettingRow title={t("settings.shortcutSidePane")}>
+                      <span className="settings-kbd">⌘\ / Ctrl+\</span>
+                    </SettingRow>
+                    <SettingRow title={t("settings.shortcutSlash")}>
+                      <span className="settings-kbd">/</span>
+                    </SettingRow>
+                  </div>
+                </div>
+              </>
+            )}
+
+            {/* 2. Giao diện (Appearance) */}
+            {activeSection === "appearance" && (
+              <>
+                <div className="settings-page-head">
+                  <h1 className="settings-page-title">{t("settings.nav.appearance")}</h1>
+                  <p className="settings-page-desc">{t("settings.appearanceDesc")}</p>
+                </div>
+
+                <div className="settings-section">
+                  <div className="settings-section-label">{t("settings.visualStyle")}</div>
+
+                  {onChangeThemeMode && (
+                    <SettingRow
+                      title={t("settings.colorMode")}
+                      desc={t("settings.colorModeDesc")}
+                    >
+                      <div className="color-mode-grid">
+                        <ColorModeCard
+                          mode="system"
+                          label={t("theme.system")}
+                          active={themeMode === "system"}
+                          onClick={() => onChangeThemeMode("system")}
+                        />
+                        <ColorModeCard
+                          mode="light"
+                          label={t("theme.light")}
+                          active={themeMode === "light"}
+                          onClick={() => onChangeThemeMode("light")}
+                        />
+                        <ColorModeCard
+                          mode="dark"
+                          label={t("theme.dark")}
+                          active={themeMode === "dark"}
+                          onClick={() => onChangeThemeMode("dark")}
+                        />
+                      </div>
+                    </SettingRow>
+                  )}
+
+                  <SettingRow
+                    title={t("settings.accentColor")}
+                    desc={t("settings.accentColorDesc")}
+                  >
+                    <div className="accent-picker-row" role="radiogroup" aria-label={t("settings.accentColor")}>
+                      {ACCENT_PRESETS.map((preset) => {
+                        const active = appearance.accent === preset.id;
+                        const fill = resolvedIsDark ? preset.swatchDark : preset.swatchLight;
+                        const checkColor =
+                          resolvedIsDark && (preset.id === "graphite" || preset.id === "amber")
+                            ? "#141414"
+                            : "#ffffff";
+                        return (
+                          <button
+                            key={preset.id}
+                            type="button"
+                            role="radio"
+                            aria-checked={active}
+                            className={`accent-swatch-btn ${active ? "active" : ""}`}
+                            title={isVi ? preset.labelVi : preset.labelEn}
+                            aria-label={isVi ? preset.labelVi : preset.labelEn}
+                            onClick={() => updateAppearance({ accent: preset.id })}
+                          >
+                            <span className="accent-swatch-fill" style={{ background: fill }}>
+                              {active && <Check size={11} strokeWidth={3} color={checkColor} />}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </SettingRow>
+
+                  <SettingRow
+                    title={t("settings.surfaceTheme")}
+                    desc={t("settings.surfaceThemeDesc")}
+                  >
+                    <select
+                      className="select settings-control-select"
+                      value={appearance.surface}
+                      onChange={(e) =>
+                        updateAppearance({ surface: e.target.value as SurfacePreset })
+                      }
+                    >
+                      <option value="default">{t("settings.surfaceDefault")}</option>
+                      <option value="slate">{t("settings.surfaceSlate")}</option>
+                      <option value="warm">{t("settings.surfaceWarm")}</option>
+                    </select>
+                  </SettingRow>
+
+                  <SettingRow title={t("settings.fontPreset")} desc={t("settings.fontPresetDesc")}>
+                    <select
+                      className="select settings-control-select"
+                      value={appearance.font}
+                      onChange={(e) => updateAppearance({ font: e.target.value as FontPreset })}
+                    >
+                      <option value="system">{t("settings.fontSystem")}</option>
+                      <option value="sans">{t("settings.fontSans")}</option>
+                      <option value="mono">{t("settings.fontMono")}</option>
+                    </select>
+                  </SettingRow>
+
+                  <SettingRow title={t("settings.fontScale")} desc={t("settings.fontScaleDesc")}>
+                    <select
+                      className="select settings-control-select"
+                      value={appearance.fontScale}
+                      onChange={(e) =>
+                        updateAppearance({ fontScale: e.target.value as FontScale })
+                      }
+                    >
+                      <option value="compact">{t("settings.scaleCompact")}</option>
+                      <option value="default">{t("settings.scaleDefault")}</option>
+                      <option value="comfortable">{t("settings.scaleComfortable")}</option>
+                    </select>
+                  </SettingRow>
+
+                  {!isDefaultAppearance && (
+                    <SettingRow
+                      title={t("settings.resetAppearance")}
+                      desc={t("settings.resetAppearanceDesc")}
+                    >
+                      <button type="button" className="btn" onClick={resetAppearance}>
+                        <RotateCcw size={13} /> {t("settings.resetBtn")}
+                      </button>
+                    </SettingRow>
+                  )}
+                </div>
+              </>
+            )}
+
+            {/* 3. Gateway & Hiệu năng */}
+            {activeSection === "gateway" && (
+              <>
+                <div className="settings-page-head">
+                  <h1 className="settings-page-title">{t("settings.nav.gateway")}</h1>
+                  <p className="settings-page-desc">{t("settings.gatewayDesc")}</p>
+                </div>
+
+                <div className="settings-section">
+                  <div className="settings-section-label">{t("settings.gatewayStatus")}</div>
+                  <SettingRow
+                    title={`http://${settings.host}:${settings.port}`}
+                    desc={`activeTurns=${health?.activeTurns ?? 0} · httpActiveTurns=${health?.httpActiveTurns ?? 0}`}
+                    stacked
+                  >
+                    <div className="settings-status-line">
+                      <span className={`badge ${health?.draining ? "cooldown" : "ready"}`}>
+                        {health?.draining ? t("settings.draining") : t("settings.running")}
+                      </span>
+                      <button
+                        type="button"
+                        className="btn"
+                        onClick={async () => {
+                          if (health?.draining) await hubApi.resume();
+                          else await hubApi.drain();
+                          await load();
+                        }}
+                      >
+                        {health?.draining ? <Play size={13} /> : <Pause size={13} />}
+                        {health?.draining ? t("settings.resume") : t("settings.drain")}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn danger"
+                        onClick={async () => {
+                          const res = await hubApi.cancelAllTurns();
+                          notify(res.message);
+                          await load();
+                        }}
+                      >
+                        <XCircle size={13} /> {t("settings.cancelAllTurns")}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn"
+                        onClick={async () => {
+                          try {
+                            const rep = await hubApi.runDoctor();
+                            setDoctor(rep);
+                            notify(rep.ok ? t("settings.doctorOk") : t("settings.doctorWarn"));
+                          } catch (e) {
+                            notify(t("settings.doctorErr").replace("{e}", (e as Error).message));
+                          }
+                        }}
+                      >
+                        <Stethoscope size={13} /> {t("settings.doctor")}
+                      </button>
+                    </div>
+                    {doctor && (
+                      <div className="settings-inline-box">
+                        <div>
+                          <strong>{t("settings.doctorReport")}</strong>{" "}
+                          <span className={`badge ${doctor.ok ? "ready" : "cooldown"}`}>
+                            {doctor.ok
+                              ? "OK"
+                              : t("settings.doctorWarnings").replace(
+                                  "{n}",
+                                  String(doctor.warnings.length),
+                                )}
+                          </span>
+                        </div>
+                        <div className="mono">
+                          OS: {doctor.os} · Browsers: {doctor.browserCount} · Profiles:{" "}
+                          {doctor.profileCount} · Codex:{" "}
+                          {doctor.codexConnected ? "Connected" : "Disconnected"}
+                        </div>
+                        {doctor.warnings.map((w) => (
+                          <div key={w} style={{ color: "var(--danger)" }}>
+                            - {w}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </SettingRow>
+
+                  <SettingRow title={t("settings.serverPort")}>
+                    <input
+                      className="input settings-control-number"
+                      type="number"
+                      value={settings.port}
+                      onChange={(e) =>
+                        setSettings({ ...settings, port: Number(e.target.value) || 17841 })
+                      }
+                    />
+                  </SettingRow>
+
+                  <SettingRow title={t("settings.defaultModel")}>
+                    <select
+                      className="select settings-control-select"
+                      value={settings.defaultModel}
+                      onChange={(e) =>
+                        setSettings({ ...settings, defaultModel: e.target.value })
+                      }
+                    >
+                      {enabledModels.length > 0 ? (
+                        enabledModels.map((m) => (
+                          <option key={m.id} value={m.id}>
+                            {m.display_name || m.id}
+                          </option>
+                        ))
+                      ) : (
+                        <option value={settings.defaultModel}>{settings.defaultModel}</option>
+                      )}
+                    </select>
+                  </SettingRow>
+
+                  <SettingRow title={t("settings.connectorName")}>
+                    <input
+                      className="input settings-control-input"
+                      value={settings.connectorName ?? "Codex Hub"}
+                      onChange={(e) =>
+                        setSettings({ ...settings, connectorName: e.target.value })
+                      }
+                    />
+                  </SettingRow>
+                </div>
+
+                <div className="settings-section">
+                  <div className="settings-section-label">{t("settings.performanceLabel")}</div>
+                  <SettingRow
+                    title={t("settings.lowResource")}
+                    desc={t("settings.lowResourceDesc")}
+                  >
+                    <ToggleSwitch
+                      checked={settings.lowResource.enabled}
+                      label={t("settings.lowResource")}
+                      onChange={(enabled) =>
+                        setSettings({
+                          ...settings,
+                          lowResource: { ...settings.lowResource, enabled },
+                        })
+                      }
+                    />
+                  </SettingRow>
+
+                  <SettingRow title={t("settings.resourceLimitsTitle")} stacked>
+                    <div className="settings-param-grid">
+                      <label className="settings-param-field">
+                        <span className="settings-param-label">{t("settings.maxTotalTabs")}</span>
+                        <input
+                          className="input"
+                          type="number"
+                          min={1}
+                          max={16}
+                          value={settings.lowResource.maxTotalTabs}
+                          onChange={(e) =>
+                            setSettings({
+                              ...settings,
+                              lowResource: {
+                                ...settings.lowResource,
+                                maxTotalTabs: Number(e.target.value) || 3,
+                              },
+                            })
+                          }
+                        />
+                      </label>
+                      <label className="settings-param-field">
+                        <span className="settings-param-label">{t("settings.maxIdleTabs")}</span>
+                        <input
+                          className="input"
+                          type="number"
+                          min={0}
+                          max={16}
+                          value={settings.lowResource.maxIdleTabs}
+                          onChange={(e) =>
+                            setSettings({
+                              ...settings,
+                              lowResource: {
+                                ...settings.lowResource,
+                                maxIdleTabs: Number(e.target.value) || 2,
+                              },
+                            })
+                          }
+                        />
+                      </label>
+                      <label className="settings-param-field">
+                        <span className="settings-param-label">{t("settings.minFreeRam")}</span>
+                        <input
+                          className="input"
+                          type="number"
+                          min={256}
+                          value={settings.lowResource.minFreeRamMb}
+                          onChange={(e) =>
+                            setSettings({
+                              ...settings,
+                              lowResource: {
+                                ...settings.lowResource,
+                                minFreeRamMb: Number(e.target.value) || 1024,
+                              },
+                            })
+                          }
+                        />
+                      </label>
+                      <label className="settings-param-field">
+                        <span className="settings-param-label">{t("settings.stallTimeout")}</span>
+                        <input
+                          className="input"
+                          type="number"
+                          min={30}
+                          max={1800}
+                          value={settings.stallTimeoutSec}
+                          onChange={(e) =>
+                            setSettings({
+                              ...settings,
+                              stallTimeoutSec: Number(e.target.value) || 180,
+                            })
+                          }
+                        />
+                      </label>
+                    </div>
+                  </SettingRow>
+
+                  <SettingRow
+                    title={t("settings.muteAudio")}
+                    desc={t("settings.muteAudioDesc")}
+                  >
+                    <ToggleSwitch
+                      checked={settings.muteBrowserAudio}
+                      label={t("settings.muteAudio")}
+                      onChange={(muteBrowserAudio) =>
+                        setSettings({ ...settings, muteBrowserAudio })
+                      }
+                    />
+                  </SettingRow>
+                </div>
+              </>
+            )}
+
+            {/* 4. Trình duyệt & Nâng cao */}
+            {activeSection === "browser" && (
+              <>
+                <div className="settings-page-head">
+                  <h1 className="settings-page-title">{t("settings.nav.browser")}</h1>
+                  <p className="settings-page-desc">{t("settings.browserDesc")}</p>
+                </div>
+
+                <div className="settings-section">
+                  <div className="settings-section-label">{t("settings.browserSectionLabel")}</div>
+                  <SettingRow title={t("settings.browserEngine")}>
+                    <select
+                      className="select settings-control-select"
+                      value={settings.browserEngine ?? "webview"}
+                      onChange={(e) =>
+                        setSettings({
+                          ...settings,
+                          browserEngine: e.target.value as "auto" | "webview" | "chrome",
+                        })
+                      }
+                    >
+                      <option value="webview">{t("settings.browserEngineWebview")}</option>
+                      <option value="auto">{t("settings.browserEngineAuto")}</option>
+                      <option value="chrome">{t("settings.browserEngineChrome")}</option>
+                    </select>
+                  </SettingRow>
+
+                  <SettingRow
+                    title={t("settings.maxConcurrentTurns")}
+                    desc={t("settings.maxConcurrentTurnsHint")}
+                  >
+                    <select
+                      className="select settings-control-select"
+                      value={String(settings.maxConcurrentTurnsPerProfile ?? 1)}
+                      onChange={(e) =>
+                        setSettings({
+                          ...settings,
+                          maxConcurrentTurnsPerProfile: Math.min(
+                            4,
+                            Math.max(1, Number(e.target.value) || 1),
+                          ),
+                        })
+                      }
+                    >
+                      <option value="1">{t("settings.maxConcurrentTurnsOpt1")}</option>
+                      <option value="2">{t("settings.maxConcurrentTurnsOpt2")}</option>
+                      <option value="3">{t("settings.maxConcurrentTurnsOpt3")}</option>
+                      <option value="4">{t("settings.maxConcurrentTurnsOpt4")}</option>
+                    </select>
+                  </SettingRow>
+
+                  <SettingRow title={t("settings.showBrowserDuringTurns")}>
+                    <ToggleSwitch
+                      checked={Boolean(settings.showBrowserDuringTurns)}
+                      label={t("settings.showBrowserDuringTurns")}
+                      onChange={(showBrowserDuringTurns) =>
+                        setSettings({ ...settings, showBrowserDuringTurns })
+                      }
+                    />
+                  </SettingRow>
+
+                  <SettingRow title={t("settings.useSavedChats")}>
+                    <ToggleSwitch
+                      checked={settings.useSavedChats ?? true}
+                      label={t("settings.useSavedChats")}
+                      onChange={(useSavedChats) => setSettings({ ...settings, useSavedChats })}
+                    />
+                  </SettingRow>
+                </div>
+
+                {/* Khối gập Experimental giống Advanced > của ChatGPT */}
+                <div className="settings-section">
+                  <button
+                    type="button"
+                    className="settings-collapsible-head"
+                    aria-expanded={expOpen}
+                    onClick={() => setExpOpen((prev) => !prev)}
+                  >
+                    {expOpen ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+                    <span>{t("settings.experimentalToggle")}</span>
+                  </button>
+
+                  {expOpen && (
+                    <>
+                      <SettingRow title={t("settings.expBiggerContext")}>
+                        <ToggleSwitch
+                          checked={Boolean(settings.experimentalBiggerContext)}
+                          label={t("settings.expBiggerContext")}
+                          onChange={(experimentalBiggerContext) =>
+                            setSettings({ ...settings, experimentalBiggerContext })
+                          }
+                        />
+                      </SettingRow>
+                      <SettingRow title={t("settings.expSkillAttachments")}>
+                        <ToggleSwitch
+                          checked={Boolean(settings.experimentalSkillAttachments)}
+                          label={t("settings.expSkillAttachments")}
+                          onChange={(experimentalSkillAttachments) =>
+                            setSettings({ ...settings, experimentalSkillAttachments })
+                          }
+                        />
+                      </SettingRow>
+                      <SettingRow title={t("settings.expFreshConversation")}>
+                        <ToggleSwitch
+                          checked={Boolean(settings.experimentalFreshConversationPerTurn)}
+                          label={t("settings.expFreshConversation")}
+                          onChange={(experimentalFreshConversationPerTurn) =>
+                            setSettings({ ...settings, experimentalFreshConversationPerTurn })
+                          }
+                        />
+                      </SettingRow>
+                    </>
+                  )}
+                </div>
+              </>
+            )}
+
+            {/* 5. Tích hợp & Codex */}
+            {activeSection === "integrations" && (
+              <>
+                <div className="settings-page-head">
+                  <h1 className="settings-page-title">{t("settings.nav.integrations")}</h1>
+                  <p className="settings-page-desc">{t("settings.integrationsDesc")}</p>
+                </div>
+
+                <div className="settings-section">
+                  <div className="settings-section-label">{t("settings.codexSectionLabel")}</div>
+                  <SettingRow
+                    title={t("settings.disableAutoCompact")}
+                    desc={t("settings.disableAutoCompactDesc")}
+                  >
+                    <ToggleSwitch
+                      checked={Boolean(settings.disableCodexAutoCompact)}
+                      label={t("settings.disableAutoCompact")}
+                      onChange={async (disabled) => {
+                        setSettings({ ...settings, disableCodexAutoCompact: disabled });
+                        setSavedSettings((prev) =>
+                          prev ? { ...prev, disableCodexAutoCompact: disabled } : prev,
+                        );
+                        try {
+                          const res = await hubApi.setCodexAutoCompact(disabled);
+                          notify(res.message);
+                        } catch (err) {
+                          notify(t("settings.autoCompactErr").replace("{e}", (err as Error).message));
+                        }
+                      }}
+                    />
+                  </SettingRow>
+
+                  <SettingRow
+                    title={t("settings.uninstallCodex")}
+                    desc={t("settings.uninstallCodexDesc")}
+                  >
+                    {confirmDisconnectCodex ? (
+                      <div className="row" style={{ gap: 6 }}>
+                        <button
+                          type="button"
+                          className="btn"
+                          onClick={() => setConfirmDisconnectCodex(false)}
+                        >
+                          {t("settings.cancelBtn")}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn danger"
+                          onClick={async () => {
+                            try {
+                              const res = await hubApi.disconnectCodex();
+                              notify(res.message);
+                            } catch (e) {
+                              notify(
+                                t("settings.uninstallCodexErr").replace(
+                                  "{e}",
+                                  (e as Error).message,
+                                ),
+                              );
+                            } finally {
+                              setConfirmDisconnectCodex(false);
+                            }
+                          }}
+                        >
+                          <Trash2 size={13} /> {t("settings.confirmBtn")}
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        className="btn danger"
+                        onClick={() => setConfirmDisconnectCodex(true)}
+                      >
+                        <Trash2 size={13} /> {t("settings.uninstallCodex")}
+                      </button>
+                    )}
+                  </SettingRow>
+                </div>
+
+                {onNavigate && (
+                  <div className="settings-section">
+                    <div className="settings-section-label">{t("settings.quickLinksLabel")}</div>
+                    <button
+                      type="button"
+                      className="settings-link-row"
+                      onClick={() => onNavigate("setup")}
+                    >
+                      <div className="settings-row-info">
+                        <div className="settings-row-title">{t("settings.linkSetupTitle")}</div>
+                        <div className="settings-row-desc">{t("settings.linkSetupDesc")}</div>
+                      </div>
+                      <ChevronRight size={15} className="settings-link-row-arrow" />
+                    </button>
+
+                    <button
+                      type="button"
+                      className="settings-link-row"
+                      onClick={() => onNavigate("ecosystem")}
+                    >
+                      <div className="settings-row-info">
+                        <div className="settings-row-title">{t("settings.linkEcoTitle")}</div>
+                        <div className="settings-row-desc">{t("settings.linkEcoDesc")}</div>
+                      </div>
+                      <ChevronRight size={15} className="settings-link-row-arrow" />
+                    </button>
+
+                    <button
+                      type="button"
+                      className="settings-link-row"
+                      onClick={() =>
+                        onNavigateAssistantTab
+                          ? onNavigateAssistantTab("settings")
+                          : onNavigate("assistant")
+                      }
+                    >
+                      <div className="settings-row-info">
+                        <div className="settings-row-title">{t("settings.linkAsstTitle")}</div>
+                        <div className="settings-row-desc">{t("settings.linkAsstDesc")}</div>
+                      </div>
+                      <ChevronRight size={15} className="settings-link-row-arrow" />
+                    </button>
+                  </div>
+                )}
+              </>
+            )}
+
+            {/* 6. Cập nhật */}
+            {activeSection === "updates" && (
+              <>
+                <div className="settings-page-head">
+                  <h1 className="settings-page-title">{t("settings.nav.updates")}</h1>
+                  <p className="settings-page-desc">{t("settings.updaterTitle")}</p>
+                </div>
+
+                {!updater ? (
+                  <div className="settings-row-desc">{t("settings.loadingCfg")}</div>
+                ) : (
+                  <div className="settings-section">
+                    <div className="settings-section-label">
+                      <span className="row" style={{ gap: 6 }}>
+                        <Cpu size={13} />
+                        <span>Codex Hub v{health?.version ?? "1.6.0"}</span>
+                      </span>
+                    </div>
+
+                    <SettingRow
+                      title={t("settings.updaterCheck")}
+                      desc={
+                        updater.signingKeyConfigured
+                          ? t("settings.updaterSignedReady")
+                          : t("settings.updaterNoKey")
+                      }
+                    >
+                      <button
+                        type="button"
+                        className="btn primary"
+                        disabled={checkingUpdate}
+                        onClick={async () => {
+                          setCheckingUpdate(true);
+                          try {
+                            const res = await hubApi.checkForUpdates();
+                            setUpdateCheck(res);
+                            notify(res.statusMessage);
+                          } catch (e) {
+                            notify(t("settings.updateErr").replace("{e}", (e as Error).message));
+                          } finally {
+                            setCheckingUpdate(false);
+                          }
+                        }}
+                      >
+                        <RefreshCw size={13} />{" "}
+                        {checkingUpdate ? t("common.loading") : t("settings.updaterCheck")}
+                      </button>
+                    </SettingRow>
+
+                    <SettingRow title={t("settings.updaterChannel")}>
+                      <select
+                        className="select settings-control-select"
+                        value={updater.channel}
+                        onChange={async (e) => {
+                          const next = { ...updater, channel: e.target.value };
+                          setUpdater(await hubApi.saveUpdaterSettings(next));
+                        }}
+                      >
+                        <option value="stable">stable</option>
+                        <option value="beta">beta</option>
+                      </select>
+                    </SettingRow>
+
+                    <SettingRow title={t("settings.updateRepo")}>
+                      <input
+                        className="input settings-control-input"
+                        value={updater.repo}
+                        onChange={(e) => setUpdater({ ...updater, repo: e.target.value })}
+                        onBlur={async () => {
+                          const saved = await hubApi.saveUpdaterSettings(updater);
+                          setUpdater(saved);
+                        }}
+                      />
+                    </SettingRow>
+
+                    <SettingRow title={t("settings.updaterAutoCheck")}>
+                      <ToggleSwitch
+                        checked={updater.autoCheck}
+                        label={t("settings.updaterAutoCheck")}
+                        onChange={async (autoCheck) => {
+                          const next = { ...updater, autoCheck };
+                          setUpdater(await hubApi.saveUpdaterSettings(next));
+                        }}
+                      />
+                    </SettingRow>
+
+                    {updateCheck && (
+                      <div className="settings-inline-box">
+                        <div className="between">
+                          <span className="mono">
+                            v{updateCheck.currentVersion} → {updateCheck.latestVersion ?? "—"}
+                          </span>
+                          <span
+                            className={`badge ${updateCheck.updateAvailable ? "cooldown" : "ready"}`}
+                          >
+                            {updateCheck.signingKeyConfigured ? "Signed" : "Manual"}
+                          </span>
+                        </div>
+                        <div>{updateCheck.statusMessage}</div>
+                        <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
+                          {updater.signingKeyConfigured && updateCheck.updateAvailable && (
+                            <button
+                              type="button"
+                              className="btn primary"
+                              disabled={installingUpdate}
+                              onClick={() => void handleInstallUpdate()}
+                            >
+                              <Download size={13} />{" "}
+                              {installingUpdate
+                                ? t("settings.updaterDownloading").replace(
+                                    "{p}",
+                                    String(downloadPct ?? 0),
+                                  )
+                                : t("settings.updaterInstallNow")}
+                            </button>
+                          )}
+                          {updateCheck.releaseUrl && (
+                            <a
+                              className="btn"
+                              href={updateCheck.releaseUrl}
+                              target="_blank"
+                              rel="noreferrer"
+                              style={{ textDecoration: "none" }}
+                            >
+                              GitHub Releases
+                            </a>
+                          )}
+                          {updateCheck.latestVersion && updateCheck.updateAvailable && (
+                            <button
+                              type="button"
+                              className="btn"
+                              onClick={async () => {
+                                const saved = await hubApi.ignoreUpdateVersion(
+                                  updateCheck.latestVersion,
+                                );
+                                setUpdater(saved);
+                                setUpdateCheck({
+                                  ...updateCheck,
+                                  ignored: true,
+                                  updateAvailable: false,
+                                });
+                                notify(t("settings.updateIgnored"));
+                              }}
+                            >
+                              {t("settings.updaterIgnore")}
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </>
+            )}
+          </div>
+        )}
+
+        {/* Thanh nổi khi có thay đổi chưa lưu */}
+        {isDirty && settings && savedSettings && (
+          <div className="settings-dirty-bar" role="status" aria-live="polite">
+            <span className="settings-dirty-text">{t("settings.unsavedChanges")}</span>
+            <div className="settings-dirty-actions">
+              <button
+                type="button"
+                className="btn"
+                disabled={saving}
+                onClick={() => setSettings(savedSettings)}
+              >
+                {t("settings.cancelBtn")}
+              </button>
+              <button
+                type="button"
+                className="btn primary"
+                disabled={saving}
+                onClick={() => void handleSave()}
+              >
+                <Save size={13} /> {saving ? t("common.loading") : t("settings.saveChanges")}
+              </button>
+            </div>
+          </div>
+        )}
+      </section>
     </div>
   );
 }

@@ -1,0 +1,602 @@
+/* Settings Page — Bố cục 2 cột kiểu ChatGPT Desktop (Flat Divider Rows, Toggle Switch, Preview Cards) */
+
+.settings-layout {
+  display: grid;
+  grid-template-columns: 232px minmax(0, 1fr);
+  height: 100%;
+  min-height: 0;
+  width: 100%;
+  overflow: hidden;
+  background: var(--bg-surface);
+}
+
+/* Cột trái: Sidebar danh mục Settings */
+.settings-sidebar {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 10px 16px;
+  background: var(--bg-sidebar);
+  border-right: 1px solid var(--border);
+  overflow-y: auto;
+  min-height: 0;
+  user-select: none;
+}
+
+.settings-back-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 30px;
+  padding: 0 8px;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  text-align: left;
+  transition: background var(--duration-micro) var(--ease-enter), color var(--duration-micro) var(--ease-enter);
+}
+
+.settings-back-btn:hover {
+  background: var(--bg-control-hover);
+  color: var(--text-primary);
+}
+
+.settings-search-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+.settings-search-icon {
+  position: absolute;
+  left: 10px;
+  color: var(--text-tertiary);
+  pointer-events: none;
+}
+
+.settings-search-input {
+  width: 100%;
+  height: 32px;
+  padding: 0 28px 0 30px;
+  border-radius: var(--radius-round);
+  background: var(--bg-surface);
+  font-size: 12.5px;
+}
+
+.settings-search-clear {
+  position: absolute;
+  right: 6px;
+  width: 20px;
+  height: 20px;
+  border: none;
+  border-radius: var(--radius-round);
+  background: transparent;
+  color: var(--text-tertiary);
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+}
+
+.settings-search-clear:hover {
+  background: var(--bg-control-hover);
+  color: var(--text-primary);
+}
+
+.settings-nav-groups {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  margin-top: 2px;
+}
+
+.settings-nav-group {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.settings-nav-group-label {
+  padding: 2px 10px 4px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-tertiary);
+  letter-spacing: 0.02em;
+}
+
+.settings-nav-item {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  height: 34px;
+  padding: 0 10px;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 13px;
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+  transition: background var(--duration-micro) var(--ease-enter), color var(--duration-micro) var(--ease-enter);
+}
+
+.settings-nav-item:hover {
+  background: var(--bg-control-hover);
+  color: var(--text-primary);
+}
+
+.settings-nav-item.active {
+  background: var(--bg-control-active);
+  color: var(--text-primary);
+}
+
+.settings-nav-item.active svg {
+  color: var(--primary);
+}
+
+/* Cột phải: Nội dung căn giữa max-width 680px */
+.settings-main {
+  position: relative;
+  overflow-y: auto;
+  min-height: 0;
+  padding: 32px 36px 88px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 24px;
+}
+
+.settings-content {
+  width: 100%;
+  max-width: var(--settings-width);
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+
+.settings-page-head {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding-bottom: 4px;
+}
+
+.settings-page-title {
+  margin: 0;
+  font-size: 22px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  color: var(--text-primary);
+}
+
+.settings-page-desc {
+  margin: 0;
+  font-size: 13px;
+  color: var(--text-secondary);
+  line-height: 1.5;
+}
+
+.settings-section {
+  display: flex;
+  flex-direction: column;
+}
+
+.settings-section-label {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--border-light);
+}
+
+.settings-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 20px;
+  padding: 15px 0;
+  border-bottom: 1px solid var(--border-light);
+}
+
+.settings-row.align-start {
+  align-items: flex-start;
+}
+
+.settings-row.stacked {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 10px;
+}
+
+.settings-row-info {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  flex: 1;
+}
+
+.settings-row-title {
+  font-size: 13.5px;
+  font-weight: 500;
+  color: var(--text-primary);
+}
+
+.settings-row-desc {
+  font-size: 12px;
+  color: var(--text-tertiary);
+  line-height: 1.45;
+}
+
+.settings-row-control {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.settings-control-select {
+  min-width: 196px;
+  max-width: 280px;
+}
+
+.settings-control-input {
+  width: 220px;
+}
+
+.settings-control-number {
+  width: 112px;
+}
+
+.settings-param-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.settings-param-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.settings-param-label {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+
+.settings-param-field .input {
+  width: 100%;
+}
+
+/* Toggle Switch chuẩn macOS / ChatGPT */
+.ui-switch {
+  position: relative;
+  width: 38px;
+  height: 22px;
+  padding: 0;
+  border-radius: var(--radius-round);
+  border: 1px solid transparent;
+  background: var(--border-heavy);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background var(--duration-micro) var(--ease-enter);
+}
+
+.ui-switch.checked {
+  background: var(--primary);
+}
+
+.ui-switch:focus-visible {
+  outline: 2px solid var(--primary-ring);
+  outline-offset: 2px;
+}
+
+.ui-switch:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.ui-switch-thumb {
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: #ffffff;
+  box-shadow: 0 1px 3px rgb(0 0 0 / 22%);
+  transition: transform var(--duration-micro) var(--ease-enter);
+}
+
+:root[data-theme="dark"][data-accent="graphite"] .ui-switch.checked .ui-switch-thumb {
+  background: #141414;
+}
+
+.ui-switch.checked .ui-switch-thumb {
+  transform: translateX(16px);
+}
+
+/* Thẻ xem trước Color Mode (Hệ thống / Sáng / Tối) */
+.color-mode-grid {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.color-mode-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 5px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  cursor: pointer;
+  color: var(--text-tertiary);
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.color-mode-card.active {
+  color: var(--text-primary);
+}
+
+.color-mode-thumb {
+  position: relative;
+  width: 74px;
+  height: 48px;
+  border-radius: 10px;
+  border: 2px solid var(--border);
+  overflow: hidden;
+  display: grid;
+  grid-template-columns: 1fr;
+  transition: border-color var(--duration-micro) var(--ease-enter), box-shadow var(--duration-micro) var(--ease-enter);
+}
+
+.color-mode-card:hover .color-mode-thumb {
+  border-color: var(--border-heavy);
+}
+
+.color-mode-card.active .color-mode-thumb {
+  border-color: var(--primary);
+  box-shadow: 0 0 0 2px var(--primary-soft);
+}
+
+.cm-half {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 4px;
+  padding: 6px;
+}
+
+.cm-half.light {
+  background: #ffffff;
+}
+
+.cm-half.dark {
+  background: #161618;
+}
+
+.color-mode-thumb.system {
+  grid-template-columns: 1fr 1fr;
+}
+
+.cm-line {
+  height: 3px;
+  border-radius: 99px;
+}
+
+.cm-half.light .cm-line {
+  background: #d4d4d8;
+}
+
+.cm-half.dark .cm-line {
+  background: #3f3f46;
+}
+
+.cm-line.accent {
+  background: var(--primary) !important;
+  width: 65%;
+}
+
+.cm-line.short {
+  width: 48%;
+}
+
+/* Chọn màu nhấn (Accent Preset Swatches) */
+.accent-picker-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.accent-swatch-btn {
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border-radius: 50%;
+  border: 2px solid transparent;
+  background: transparent;
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  transition: transform var(--duration-micro) var(--ease-enter), border-color var(--duration-micro) var(--ease-enter);
+}
+
+.accent-swatch-btn:hover {
+  transform: scale(1.08);
+}
+
+.accent-swatch-btn.active {
+  border-color: var(--text-primary);
+}
+
+.accent-swatch-fill {
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  box-shadow: inset 0 0 0 1px rgb(0 0 0 / 12%);
+}
+
+/* Nút gập Advanced > kiểu ChatGPT */
+.settings-collapsible-head {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  width: fit-content;
+  padding: 14px 0 8px;
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.settings-collapsible-head:hover {
+  color: var(--text-primary);
+}
+
+/* Phím tắt */
+.settings-kbd-list {
+  display: flex;
+  flex-direction: column;
+}
+
+.settings-kbd {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 6px;
+  border: 1px solid var(--border-heavy);
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 500;
+}
+
+/* Link card nhẹ ở mục Tích hợp */
+.settings-link-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  width: 100%;
+  padding: 14px 0;
+  border: none;
+  border-bottom: 1px solid var(--border-light);
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+  color: inherit;
+  transition: opacity var(--duration-micro);
+}
+
+.settings-link-row:hover .settings-row-title {
+  color: var(--primary);
+}
+
+.settings-link-row-arrow {
+  color: var(--text-tertiary);
+  flex-shrink: 0;
+}
+
+/* Kết quả tìm kiếm Settings */
+.settings-search-results {
+  display: flex;
+  flex-direction: column;
+}
+
+.settings-search-hit {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 13px 10px;
+  border: none;
+  border-bottom: 1px solid var(--border-light);
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+  border-radius: var(--radius-xs);
+}
+
+.settings-search-hit:hover {
+  background: var(--bg-control-hover);
+}
+
+/* Báo cáo Doctor & Updater info gọn */
+.settings-inline-box {
+  margin-top: 8px;
+  padding: 12px 14px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--bg-elevated);
+  font-size: 12px;
+  line-height: 1.55;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+/* Thanh nổi chưa lưu ở đáy màn hình */
+.settings-dirty-bar {
+  position: sticky;
+  bottom: 12px;
+  width: 100%;
+  max-width: var(--settings-width);
+  margin-top: auto;
+  padding: 10px 14px;
+  border-radius: 12px;
+  border: 1px solid var(--border-heavy);
+  background: var(--bg-popover);
+  box-shadow: var(--shadow-popover);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  z-index: 25;
+}
+
+.settings-dirty-text {
+  font-size: 12.5px;
+  color: var(--text-primary);
+  font-weight: 500;
+}
+
+.settings-dirty-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.settings-status-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+/* Đáp ứng màn hình hẹp hơn */
+@media (max-width: 900px) {
+  .settings-layout {
+    grid-template-columns: 196px minmax(0, 1fr);
+  }
+  .settings-main {
+    padding: 24px 20px 84px;
+  }
+  .settings-param-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}

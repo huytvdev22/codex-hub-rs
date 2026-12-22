@@ -364,7 +364,7 @@ function AppShell() {
           </div>
 
           {route !== "chat" && (
-            <div className="page-scroll">
+            <div className={`page-scroll ${route === "settings" ? "page-scroll-settings" : ""}`}>
               {route === "dashboard" && (
                 <DashboardPage
                   notify={notify}
@@ -406,6 +406,8 @@ function AppShell() {
                   onReopenOnboarding={() =>
                     persistUiState({ ...uiState, onboardingCompleted: false }, true)
                   }
+                  onNavigate={setRoute}
+                  onNavigateAssistantTab={openAssistantTab}
                 />
               )}
             </div>

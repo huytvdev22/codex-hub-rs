@@ -7,7 +7,7 @@
   --ws-diff-del-fg: #7f1d1d;
   --ws-diff-hunk-bg: rgb(2 132 199 / 9%);
   --ws-diff-hunk-fg: #0369a1;
-  --ws-line-hl-bg: rgb(26 143 90 / 16%);
+  --ws-line-hl-bg: var(--primary-soft);
   --ws-line-hl-border: var(--primary);
 }
 
@@ -18,7 +18,7 @@
   --ws-diff-del-fg: #fca5a5;
   --ws-diff-hunk-bg: rgb(56 189 248 / 12%);
   --ws-diff-hunk-fg: #7dd3fc;
-  --ws-line-hl-bg: rgb(40 181 97 / 20%);
+  --ws-line-hl-bg: var(--primary-soft);
   --ws-line-hl-border: var(--primary);
 }
 
