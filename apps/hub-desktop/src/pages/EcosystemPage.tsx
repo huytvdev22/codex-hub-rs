@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useMemo, useState } from "react";
+import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import { PaginationBar } from "../components/PaginationBar";
 import {
   ChevronDown,
@@ -168,6 +168,20 @@ export function EcosystemPage({
     void load();
   }, []);
 
+  // Tự đồng bộ âm thầm khi cửa sổ lấy lại focus nếu không đang mở form chỉnh sửa MCP.
+  const lastFocusRef = useRef(0);
+  useEffect(() => {
+    const onFocus = () => {
+      if (mcpForm || showRawImport) return;
+      const now = Date.now();
+      if (now - lastFocusRef.current < 5000) return;
+      lastFocusRef.current = now;
+      void load();
+    };
+    window.addEventListener("focus", onFocus);
+    return () => window.removeEventListener("focus", onFocus);
+  });
+
   const saveMcpForm = async () => {
     if (!mcpForm) return;
     const name = mcpForm.name.trim();
@@ -289,13 +303,7 @@ export function EcosystemPage({
 
   return (
     <div className={embedded ? "settings-embedded-body" : "page-container"}>
-      {embedded ? (
-        <div className="row" style={{ justifyContent: "flex-end" }}>
-          <button type="button" className="btn" onClick={() => void load()}>
-            <RefreshCw size={13} /> {t("common.refresh")}
-          </button>
-        </div>
-      ) : (
+      {embedded ? null : (
         <div className="between" style={{ flexWrap: "wrap", gap: 10 }}>
           <div>
             <h1 className="page-title">{t("ecosystem.title")}</h1>
@@ -317,9 +325,6 @@ export function EcosystemPage({
                 </button>
               ))}
             </div>
-            <button className="btn" onClick={() => void load()}>
-              <RefreshCw size={14} /> {t("common.refresh")}
-            </button>
           </div>
         </div>
       )}

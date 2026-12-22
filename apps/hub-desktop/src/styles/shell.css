@@ -85,6 +85,34 @@
   cursor: pointer;
 }
 
+.topbar-status-quiet {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 7px;
+  border: none;
+  border-radius: var(--radius-round);
+  background: transparent;
+  cursor: pointer;
+  transition: background var(--duration-micro) var(--ease-enter);
+}
+
+.topbar-status-quiet:hover {
+  background: var(--bg-control-hover);
+}
+
+.topbar-status-quiet:focus:not(:focus-visible) {
+  outline: none;
+}
+
+.topbar-health-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--success);
+  flex-shrink: 0;
+}
+
 .topbar-version {
   color: var(--text-tertiary);
   font-size: 11px;

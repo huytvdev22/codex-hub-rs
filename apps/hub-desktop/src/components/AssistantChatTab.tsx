@@ -1225,6 +1225,20 @@ export function AssistantChatTab({
     };
   }, [activeProject?.id]);
 
+  // Tự đồng bộ gitStats khi quay lại cửa sổ Codex Hub (throttle 3s).
+  useEffect(() => {
+    let lastFocusMs = 0;
+    const onFocus = () => {
+      if (!activeProjectIdRef.current) return;
+      const now = Date.now();
+      if (now - lastFocusMs < 3000) return;
+      lastFocusMs = now;
+      void refreshActiveProjectGitStats(activeProjectIdRef.current);
+    };
+    window.addEventListener("focus", onFocus);
+    return () => window.removeEventListener("focus", onFocus);
+  }, [refreshActiveProjectGitStats]);
+
   const pinnedThreads = useMemo(
     () => (debouncedQuery ? [] : threads.filter((th) => th.pinned)),
     [threads, debouncedQuery],

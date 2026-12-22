@@ -331,6 +331,20 @@ export function WorkspaceSidePane({
     void loadGitDiff(project.id);
   }, [project, loadTree, loadGitDiff, onGitStatsChange]);
 
+  // Tự cập nhật git diff khi quay lại cửa sổ sau khi sửa code ở IDE ngoài (throttle 3s).
+  useEffect(() => {
+    if (!project) return;
+    let lastFocusMs = 0;
+    const onFocus = () => {
+      const now = Date.now();
+      if (now - lastFocusMs < 3000) return;
+      lastFocusMs = now;
+      void loadGitDiff(project.id);
+    };
+    window.addEventListener("focus", onFocus);
+    return () => window.removeEventListener("focus", onFocus);
+  }, [project, loadGitDiff]);
+
   const openKindTab = useCallback(
     (kind: "new" | "files" | "changes" | "terminal") => {
       const titleMap: Record<typeof kind, string> = {

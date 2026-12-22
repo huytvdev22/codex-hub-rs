@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   CheckCircle2,
@@ -98,6 +98,19 @@ export function SetupPage({
     void load();
   }, []);
 
+  // Tự đồng bộ âm thầm khi cửa sổ lấy lại focus (throttle 5s).
+  const lastFocusRef = useRef(0);
+  useEffect(() => {
+    const onFocus = () => {
+      const now = Date.now();
+      if (now - lastFocusRef.current < 5000) return;
+      lastFocusRef.current = now;
+      void load();
+    };
+    window.addEventListener("focus", onFocus);
+    return () => window.removeEventListener("focus", onFocus);
+  });
+
   const hasLoginInProgress = profiles.some((p) => p.loginInProgress);
   useEffect(() => {
     if (!hasLoginInProgress) return;
@@ -178,9 +191,6 @@ export function SetupPage({
               );
             })}
           </div>
-          <button type="button" className="btn" onClick={() => void load()}>
-            <RefreshCw size={13} /> {t("common.refresh")}
-          </button>
         </div>
       ) : (
         <div className="between">
@@ -188,9 +198,6 @@ export function SetupPage({
             <h1 className="page-title">{t("setup.title")}</h1>
             <p className="page-desc">{t("setup.desc")}</p>
           </div>
-          <button className="btn" onClick={() => void load()}>
-            <RefreshCw size={14} /> {t("common.refresh")}
-          </button>
         </div>
       )}
 

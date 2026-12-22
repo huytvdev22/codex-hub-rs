@@ -220,6 +220,8 @@ function AppShell() {
         : t("gateway.running")
       : t("gateway.offline");
 
+  const gwHealthy = !startupError && Boolean(health?.ok) && !health?.draining;
+
   const themeLabel =
     themeMode === "dark"
       ? t("theme.dark")
@@ -258,16 +260,31 @@ function AppShell() {
         </div>
         <div className="topbar-drag-spacer" data-tauri-drag-region />
         <div className="topbar-right">
-          <button
-            type="button"
-            className={`badge topbar-gw-badge ${gwBadgeClass}`}
-            title={`${t("gateway.label")}: ${gwStatusText} · ${baseUrl}`}
-            aria-label={`${t("gateway.label")}: ${gwStatusText}`}
-            onClick={() => setRoute("monitor")}
-          >
-            <span className="dot-live" /> {gwStatusText}
-          </button>
-          <span className="mono topbar-version">v{health?.version ?? "1.6.0"}</span>
+          {gwHealthy ? (
+            <button
+              type="button"
+              className="topbar-status-quiet"
+              title={`${t("gateway.label")}: ${gwStatusText} · ${baseUrl}`}
+              aria-label={`${t("gateway.label")}: ${gwStatusText}`}
+              onClick={() => setRoute("monitor")}
+            >
+              <span className="topbar-health-dot" aria-hidden="true" />
+              <span className="mono topbar-version">v{health?.version ?? "1.6.0"}</span>
+            </button>
+          ) : (
+            <>
+              <button
+                type="button"
+                className={`badge topbar-gw-badge ${gwBadgeClass}`}
+                title={`${t("gateway.label")}: ${gwStatusText} · ${baseUrl}`}
+                aria-label={`${t("gateway.label")}: ${gwStatusText}`}
+                onClick={() => setRoute("monitor")}
+              >
+                <span className="dot-live" /> {gwStatusText}
+              </button>
+              <span className="mono topbar-version">v{health?.version ?? "1.6.0"}</span>
+            </>
+          )}
         </div>
       </header>
 

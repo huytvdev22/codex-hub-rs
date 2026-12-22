@@ -1,5 +1,4 @@
 import { useEffect, useState } from "react";
-import { RefreshCw } from "lucide-react";
 import type { DashboardStreamState } from "../lib/api";
 import { useI18n } from "../lib/i18n";
 import { AppRoute, DashboardPage } from "./DashboardPage";
@@ -25,8 +24,7 @@ export function MonitorPage({
 }) {
   const { t } = useI18n();
   const [tab, setTab] = useState<MonitorTab>("overview");
-  const [refreshSeq, setRefreshSeq] = useState(0);
-  const [streamState, setStreamState] = useState<DashboardStreamState>("connecting");
+  const [streamState, setStreamState] = useState<DashboardStreamState>("live");
   const [diagDeepLink, setDiagDeepLink] = useState<{
     tab: "usage" | "performance" | "diagnostics";
     diagId?: string;
@@ -46,20 +44,16 @@ export function MonitorPage({
     setDiagDeepLink({ tab: "diagnostics", diagId: rpId });
   };
 
+  // Chỉ hiện badge SSE khi mất/đang kết nối lại (Calm UI: khỏe thì im lặng).
+  const showSseWarning = tab === "overview" && streamState !== "live";
   const streamBadgeClass =
-    streamState === "live"
-      ? "ready"
-      : streamState === "polling" || streamState === "connecting"
-        ? "cooldown"
-        : "error";
+    streamState === "polling" || streamState === "connecting" ? "cooldown" : "error";
   const streamBadgeText =
-    streamState === "live"
-      ? t("dash.streamLive")
-      : streamState === "polling"
-        ? t("dash.streamPolling")
-        : streamState === "connecting"
-          ? t("dash.streamConnecting")
-          : t("dash.streamOffline");
+    streamState === "polling"
+      ? t("dash.streamPolling")
+      : streamState === "connecting"
+        ? t("dash.streamConnecting")
+        : t("dash.streamOffline");
 
   return (
     <div className="page-container">
@@ -69,6 +63,11 @@ export function MonitorPage({
           <p className="page-desc">{t("monitor.desc")}</p>
         </div>
         <div className="monitor-header-controls">
+          {showSseWarning && (
+            <span className={`badge ${streamBadgeClass}`}>
+              <span className="dot-live" /> {streamBadgeText}
+            </span>
+          )}
           <div className="tabs" role="tablist" aria-label={t("nav.monitor")}>
             {(["overview", "usage", "performance", "diagnostics"] as MonitorTab[]).map((k) => (
               <button
@@ -89,26 +88,12 @@ export function MonitorPage({
               </button>
             ))}
           </div>
-          {tab === "overview" && (
-            <span className={`badge ${streamBadgeClass}`}>
-              <span className="dot-live" /> {streamBadgeText}
-            </span>
-          )}
-          <button
-            type="button"
-            className="btn"
-            style={{ height: 32 }}
-            onClick={() => setRefreshSeq((s) => s + 1)}
-          >
-            <RefreshCw size={13} /> {t("common.refresh")}
-          </button>
         </div>
       </div>
 
       {tab === "overview" ? (
         <DashboardPage
           embedded
-          refreshSeq={refreshSeq}
           onStreamStateChange={setStreamState}
           notify={notify}
           gatewayStartupError={gatewayStartupError}
@@ -120,7 +105,6 @@ export function MonitorPage({
       ) : (
         <MonitoringPage
           embedded
-          refreshSeq={refreshSeq}
           activeTabOverride={tab}
           notify={notify}
           deepLink={diagDeepLink}

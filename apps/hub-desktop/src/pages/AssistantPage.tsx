@@ -7,7 +7,6 @@ import {
   KeyRound,
   Pencil,
   Plus,
-  RefreshCw,
   Save,
   Search,
   ShieldAlert,
@@ -245,6 +244,22 @@ export function AssistantPage({
     [memory, memDraft],
   );
   const isActiveMemDirty = activeMemTab !== "archive" && dirtyByTab[activeMemTab];
+  const hasAnyMemDirtyRef = useRef(false);
+  hasAnyMemDirtyRef.current = dirtyByTab.profile || dirtyByTab.preferences || dirtyByTab.notes;
+  const lastFocusRefreshRef = useRef(0);
+
+  // Tự đồng bộ âm thầm khi cửa sổ lấy lại focus nếu không có bản nháp chưa lưu.
+  useEffect(() => {
+    const onFocus = () => {
+      if (hasAnyMemDirtyRef.current) return;
+      const now = Date.now();
+      if (now - lastFocusRefreshRef.current < 4000) return;
+      lastFocusRefreshRef.current = now;
+      void load();
+    };
+    window.addEventListener("focus", onFocus);
+    return () => window.removeEventListener("focus", onFocus);
+  });
   const activeMemContent = activeMemTab === "archive" ? memArchive : memDraft[activeMemTab];
 
   const runMemorySearch = useCallback(
@@ -469,15 +484,6 @@ export function AssistantPage({
               <FolderOpen size={13} />
               <span>{memory?.memoryDir ? shortenHomePath(memory.memoryDir) : "~/.codex-hub/memory"}</span>
             </button>
-            <button
-              type="button"
-              className="chat-icon-btn"
-              title={t("common.refresh")}
-              aria-label={t("common.refresh")}
-              onClick={() => void load()}
-            >
-              <RefreshCw size={13} />
-            </button>
           </div>
         </aside>
 
@@ -533,15 +539,6 @@ export function AssistantPage({
                       <Save size={13} /> {isVi ? "Lưu" : "Save"}
                     </button>
                   )}
-
-                  <button
-                    type="button"
-                    className="btn"
-                    style={{ height: 30, fontSize: 12.5 }}
-                    onClick={() => void load()}
-                  >
-                    <RefreshCw size={13} /> {t("common.refresh")}
-                  </button>
                 </div>
               </>
             ) : (
@@ -553,16 +550,6 @@ export function AssistantPage({
                       ? `${schedulesCount.enabled}/${schedulesCount.total} bật`
                       : `${schedulesCount.enabled}/${schedulesCount.total} enabled`}
                   </span>
-                </div>
-                <div className="assistant-doc-actions">
-                  <button
-                    type="button"
-                    className="btn"
-                    style={{ height: 30, fontSize: 12.5 }}
-                    onClick={() => void load()}
-                  >
-                    <RefreshCw size={13} /> {t("common.refresh")}
-                  </button>
                 </div>
               </>
             )}
@@ -733,12 +720,6 @@ export function AssistantPage({
 
   return (
     <div className="settings-embedded-body">
-      <div className="row" style={{ justifyContent: "flex-end" }}>
-        <button type="button" className="btn" onClick={() => void load()}>
-          <RefreshCw size={13} /> {t("common.refresh")}
-        </button>
-      </div>
-
       {activeTab === "settings" && (
         <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
           <div className="card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>

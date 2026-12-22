@@ -24,14 +24,12 @@ type Tab = "usage" | "performance" | "diagnostics";
 export function MonitoringPage({
   notify,
   embedded = false,
-  refreshSeq = 0,
   activeTabOverride,
   deepLink,
   onConsumeDeepLink,
 }: {
   notify: (msg: string) => void;
   embedded?: boolean;
-  refreshSeq?: number;
   activeTabOverride?: Tab;
   deepLink?: { tab: Tab; diagId?: string } | null;
   onConsumeDeepLink?: () => void;
@@ -85,14 +83,20 @@ export function MonitoringPage({
 
   useEffect(() => {
     void load();
-  }, []);
+  }, [tab]);
 
-  const initialRefreshRef = useRef(refreshSeq);
+  // Tự đồng bộ âm thầm khi cửa sổ lấy lại focus (throttle 3s).
+  const lastFocusLoadRef = useRef<number>(0);
   useEffect(() => {
-    if (refreshSeq === initialRefreshRef.current) return;
-    initialRefreshRef.current = refreshSeq;
-    void load();
-  }, [refreshSeq]);
+    const onFocus = () => {
+      const now = Date.now();
+      if (now - lastFocusLoadRef.current < 3000) return;
+      lastFocusLoadRef.current = now;
+      void load();
+    };
+    window.addEventListener("focus", onFocus);
+    return () => window.removeEventListener("focus", onFocus);
+  });
 
   useEffect(() => {
     if (activeTabOverride) setTab(activeTabOverride);

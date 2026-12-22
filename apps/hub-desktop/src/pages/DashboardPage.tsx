@@ -128,7 +128,6 @@ export function DashboardPage({
   notify,
   gatewayStartupError,
   embedded = false,
-  refreshSeq = 0,
   onStreamStateChange,
   onNavigate,
   onOpenSettings,
@@ -138,7 +137,6 @@ export function DashboardPage({
   notify: (msg: string) => void;
   gatewayStartupError?: string | null;
   embedded?: boolean;
-  refreshSeq?: number;
   onStreamStateChange?: (st: DashboardStreamState) => void;
   onNavigate: (route: AppRoute) => void;
   onOpenSettings?: (section: "profiles" | "models" | "assistant") => void;
@@ -180,6 +178,19 @@ export function DashboardPage({
 
   useEffect(() => {
     void loadChartHistory();
+  }, [loadChartHistory]);
+
+  // Tự làm mới dữ liệu biểu đồ khi cửa sổ lấy lại focus (throttle 5s).
+  const lastFocusRefreshRef = useRef<number>(0);
+  useEffect(() => {
+    const onFocus = () => {
+      const now = Date.now();
+      if (now - lastFocusRefreshRef.current < 5000) return;
+      lastFocusRefreshRef.current = now;
+      void loadChartHistory();
+    };
+    window.addEventListener("focus", onFocus);
+    return () => window.removeEventListener("focus", onFocus);
   }, [loadChartHistory]);
 
   // Ghi nhận chuỗi RAM/CPU live (ring buffer 45 mẫu gần nhất) mỗi khi nhận SSE snapshot.
@@ -263,13 +274,6 @@ export function DashboardPage({
       setBusyKey(null);
     }
   }, [notify, loadChartHistory]);
-
-  const initialSeqRef = useRef(refreshSeq);
-  useEffect(() => {
-    if (refreshSeq === initialSeqRef.current) return;
-    initialSeqRef.current = refreshSeq;
-    void manualRefresh();
-  }, [refreshSeq, manualRefresh]);
 
   const alerts = useMemo<DashboardAlert[]>(() => {
     const base = snap?.alerts ? [...snap.alerts] : [];
