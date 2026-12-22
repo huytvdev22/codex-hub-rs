@@ -305,6 +305,9 @@ pub fn run() {
                             }
                         });
 
+                        let scheduler_asst = app_state.assistant.clone();
+                        scheduler_asst.set_delivery_sink(Some(server_tg.clone()));
+                        scheduler_asst.start_scheduler(Some(server_tg.clone()));
                         if let Ok(tg_cfg) = server_tg.get_config() {
                             if tg_cfg.enabled && !tg_cfg.bot_token.trim().is_empty() {
                                 if let Err(err) = server_tg.start() {
@@ -324,6 +327,7 @@ pub fn run() {
                             }
                             let _ = handle_for_emit.emit("gateway-startup-error", msg);
                         }
+                        scheduler_asst.stop_scheduler();
                         server_tg.stop();
                         server_host.shutdown().await;
                     });

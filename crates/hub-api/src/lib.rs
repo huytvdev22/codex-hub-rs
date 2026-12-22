@@ -1,6 +1,7 @@
 //! HTTP/SSE Gateway (`axum` + `utoipa` OpenAPI 3.0.3) tương thích OpenAI Responses API & Codex CLI.
 
 pub mod admin_extra;
+pub mod assistant_chat_routes;
 pub mod codex_routes;
 pub mod dashboard_routes;
 pub mod ecosystem_routes;
@@ -12,6 +13,13 @@ pub mod routes;
 pub mod schema;
 pub mod sse;
 
+pub use assistant_chat_routes::{
+    ROUTE_ADMIN_ASST_CHAT_SEND, ROUTE_ADMIN_ASST_CHAT_STOP, ROUTE_ADMIN_ASST_MEDIA,
+    ROUTE_ADMIN_ASST_MEMORY_REMEMBER, ROUTE_ADMIN_ASST_MEMORY_SEARCH, ROUTE_ADMIN_ASST_SCHEDULES,
+    ROUTE_ADMIN_ASST_SCHEDULE_ITEM, ROUTE_ADMIN_ASST_SCHEDULE_RUN,
+    ROUTE_ADMIN_ASST_SCHEDULE_TOGGLE, ROUTE_ADMIN_ASST_THREAD_CREATE,
+    ROUTE_ADMIN_ASST_THREAD_MESSAGES, ROUTE_ADMIN_ASST_THREAD_PATCH,
+};
 use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::{header, StatusCode};
 use axum::middleware::{self, Next};
@@ -471,11 +479,55 @@ pub fn build_router(state: ApiAppState) -> Router {
         )
         .route(
             ROUTE_ADMIN_ASSISTANT_THREADS,
-            get(ecosystem_routes::admin_assistant_threads),
+            get(ecosystem_routes::admin_assistant_threads)
+                .post(assistant_chat_routes::admin_create_assistant_thread),
         )
         .route(
             ROUTE_ADMIN_ASSISTANT_THREAD_DELETE,
-            delete(ecosystem_routes::admin_delete_assistant_thread),
+            delete(ecosystem_routes::admin_delete_assistant_thread)
+                .patch(assistant_chat_routes::admin_update_assistant_thread),
+        )
+        .route(
+            ROUTE_ADMIN_ASST_THREAD_MESSAGES,
+            get(assistant_chat_routes::admin_get_assistant_messages),
+        )
+        .route(
+            ROUTE_ADMIN_ASST_CHAT_SEND,
+            post(assistant_chat_routes::admin_assistant_chat_send),
+        )
+        .route(
+            ROUTE_ADMIN_ASST_CHAT_STOP,
+            post(assistant_chat_routes::admin_assistant_chat_stop),
+        )
+        .route(
+            ROUTE_ADMIN_ASST_MEDIA,
+            get(assistant_chat_routes::admin_assistant_media),
+        )
+        .route(
+            ROUTE_ADMIN_ASST_MEMORY_REMEMBER,
+            post(assistant_chat_routes::admin_assistant_memory_remember),
+        )
+        .route(
+            ROUTE_ADMIN_ASST_MEMORY_SEARCH,
+            get(assistant_chat_routes::admin_assistant_memory_search),
+        )
+        .route(
+            ROUTE_ADMIN_ASST_SCHEDULES,
+            get(assistant_chat_routes::admin_list_schedules)
+                .post(assistant_chat_routes::admin_create_schedule),
+        )
+        .route(
+            ROUTE_ADMIN_ASST_SCHEDULE_ITEM,
+            put(assistant_chat_routes::admin_update_schedule)
+                .delete(assistant_chat_routes::admin_delete_schedule),
+        )
+        .route(
+            ROUTE_ADMIN_ASST_SCHEDULE_TOGGLE,
+            post(assistant_chat_routes::admin_toggle_schedule),
+        )
+        .route(
+            ROUTE_ADMIN_ASST_SCHEDULE_RUN,
+            post(assistant_chat_routes::admin_run_schedule_now),
         )
         .route(
             ROUTE_ADMIN_ASSISTANT_MEMORY,
@@ -2038,6 +2090,201 @@ mod tests {
             StatusCode::PAYLOAD_TOO_LARGE,
             "Request 3 MiB không được trả 413 Payload Too Large"
         );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn assistant_desktop_chat_memory_media_and_schedules_work() {
+        let tmp = std::env::temp_dir().join(format!("codex-hub-api-desk-{}", Uuid::new_v4()));
+        let app = setup_router(&tmp);
+        let auth = "Bearer test-control-token-123456";
+
+        // 1. Tạo thread Desktop + cập nhật tiêu đề/ghim
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/admin/assistant/threads")
+                    .header("authorization", auth)
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({ "title": "Phiên test", "model": "gemini/auto" }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let created_thread: Value = serde_json::from_str(&read_body_string(r).await).unwrap();
+        let tid = created_thread["threadId"].as_str().unwrap().to_string();
+        assert_eq!(created_thread["source"], "desktop");
+
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PATCH)
+                    .uri(format!("/admin/assistant/threads/{tid}"))
+                    .header("authorization", auth)
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({ "pinned": true, "title": "Đã ghim" }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let patched: Value = serde_json::from_str(&read_body_string(r).await).unwrap();
+        assert_eq!(patched["pinned"], true);
+        assert_eq!(patched["title"], "Đã ghim");
+
+        // 2. Gửi chat Desktop SSE -> nhận event meta + final + lưu lịch sử SQLite
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/admin/assistant/chat/send")
+                    .header("authorization", auth)
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({ "threadId": tid, "message": "Xin chào từ Desktop" }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let sse = read_body_string(r).await;
+        assert!(sse.contains("event: meta"));
+        assert!(sse.contains("event: final"));
+
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!("/admin/assistant/threads/{tid}/messages"))
+                    .header("authorization", auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let msgs: Value = serde_json::from_str(&read_body_string(r).await).unwrap();
+        assert_eq!(msgs["data"].as_array().unwrap().len(), 2);
+
+        // 3. Media chặn path traversal
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/admin/assistant/media?path=../../control-token")
+                    .header("authorization", auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+
+        // 4. Memory remember + FTS5 search bỏ dấu
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/admin/assistant/memory/remember")
+                    .header("authorization", auth)
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({ "note": "Lịch họp review sản phẩm thứ Hai", "tag": "work" })
+                            .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/admin/assistant/memory/search?q=lich+hop")
+                    .header("authorization", auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let mem_res: Value = serde_json::from_str(&read_body_string(r).await).unwrap();
+        assert!(!mem_res["data"].as_array().unwrap().is_empty());
+
+        // 5. Schedules CRUD + toggle
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/admin/assistant/schedules")
+                    .header("authorization", auth)
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "title": "Báo cáo sáng",
+                            "cronOrTime": "0 8 * * *",
+                            "prompt": "Tóm tắt công việc",
+                            "deliveryMode": "desktop_only"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let sched: Value = serde_json::from_str(&read_body_string(r).await).unwrap();
+        let sid = sched["id"].as_str().unwrap().to_string();
+        assert_eq!(sched["allowExec"], false);
+
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/admin/assistant/schedules/{sid}/toggle"))
+                    .header("authorization", auth)
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({ "enabled": false }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let tog: Value = serde_json::from_str(&read_body_string(r).await).unwrap();
+        assert_eq!(tog["enabled"], false);
+
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::DELETE)
+                    .uri(format!("/admin/assistant/schedules/{sid}"))
+                    .header("authorization", auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
 
         let _ = fs::remove_dir_all(&tmp);
     }

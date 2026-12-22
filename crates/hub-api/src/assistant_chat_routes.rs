@@ -1,0 +1,1059 @@
+//! Các route Desktop Chat, Media Preview, Memory Search/Remember và Cron Schedules
+//! cho phân hệ Assistant (toàn bộ nằm dưới Bearer Auth + OpenAPI 3.0.3).
+
+use crate::schema::{hub_error_to_http, AdminActionResponse, OpenAiErrorEnvelope};
+use crate::ApiAppState;
+use axum::extract::{Path, Query, State};
+use axum::http::{header, StatusCode};
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use futures_util::stream::{self, Stream};
+use hub_assistant::media_inbox::{
+    guess_mime_from_path, resolve_safe_inbox_file, save_desktop_image_to_inbox, ChatAttachment,
+    IncomingDesktopImage,
+};
+use hub_assistant::scheduler::{NewScheduleInput, ScheduleEntry};
+use hub_assistant::store::{MemorySearchBackend, SqliteFts5Backend};
+use hub_assistant::{
+    AssistantChatOptions, AssistantTurnEvent, DesktopBuiltinTools, MemoryTab, ToolExecutionRecord,
+};
+use hub_core::HubError;
+use hub_turn_engine::{LiveTurnEvent, LiveTurnPhase};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::convert::Infallible;
+use std::fs;
+use std::path::Path as FsPath;
+use std::sync::{Arc, Mutex};
+use tokio::sync::mpsc;
+use utoipa::ToSchema;
+use uuid::Uuid;
+
+pub const ROUTE_ADMIN_ASST_THREAD_CREATE: &str = "/admin/assistant/threads";
+pub const ROUTE_ADMIN_ASST_THREAD_PATCH: &str = "/admin/assistant/threads/{thread_id}";
+pub const ROUTE_ADMIN_ASST_THREAD_MESSAGES: &str = "/admin/assistant/threads/{thread_id}/messages";
+pub const ROUTE_ADMIN_ASST_CHAT_SEND: &str = "/admin/assistant/chat/send";
+pub const ROUTE_ADMIN_ASST_CHAT_STOP: &str = "/admin/assistant/chat/stop";
+pub const ROUTE_ADMIN_ASST_MEDIA: &str = "/admin/assistant/media";
+pub const ROUTE_ADMIN_ASST_MEMORY_REMEMBER: &str = "/admin/assistant/memory/remember";
+pub const ROUTE_ADMIN_ASST_MEMORY_SEARCH: &str = "/admin/assistant/memory/search";
+
+pub const ROUTE_ADMIN_ASST_SCHEDULES: &str = "/admin/assistant/schedules";
+pub const ROUTE_ADMIN_ASST_SCHEDULE_ITEM: &str = "/admin/assistant/schedules/{id}";
+pub const ROUTE_ADMIN_ASST_SCHEDULE_TOGGLE: &str = "/admin/assistant/schedules/{id}/toggle";
+pub const ROUTE_ADMIN_ASST_SCHEDULE_RUN: &str = "/admin/assistant/schedules/{id}/run";
+
+fn err_resp(err: &HubError) -> Response {
+    let (status, env) = hub_error_to_http(err);
+    (status, Json(env)).into_response()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatAttachmentDto {
+    pub relative_path: String,
+    pub file_name: String,
+    pub kind: String,
+    #[serde(default)]
+    pub mime_type: String,
+    #[serde(default)]
+    pub caption: Option<String>,
+    #[serde(default)]
+    pub size_bytes: u64,
+}
+
+impl From<ChatAttachment> for ChatAttachmentDto {
+    fn from(a: ChatAttachment) -> Self {
+        Self {
+            relative_path: a.relative_path,
+            file_name: a.file_name,
+            kind: a.kind,
+            mime_type: a.mime_type,
+            caption: a.caption,
+            size_bytes: a.size_bytes,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopThreadSummaryDto {
+    pub thread_id: String,
+    pub title: String,
+    pub source: String,
+    pub last_model: String,
+    pub reasoning_effort: Option<String>,
+    pub pinned: bool,
+    pub message_count: u64,
+    pub created_at_ms: u64,
+    pub updated_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateAssistantThreadRequest {
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateAssistantThreadRequest {
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
+    #[serde(default)]
+    pub pinned: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AssistantMessageDto {
+    pub id: i64,
+    pub thread_id: String,
+    pub role: String,
+    pub source: String,
+    pub content: String,
+    pub tool_summary: Option<String>,
+    pub attachments: Vec<ChatAttachmentDto>,
+    pub model: Option<String>,
+    pub reasoning_effort: Option<String>,
+    pub worked_ms: Option<u64>,
+    pub created_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct AssistantMessagesResponse {
+    pub object: String,
+    pub data: Vec<AssistantMessageDto>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct MessagesQuery {
+    pub before_id: Option<i64>,
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ThreadsFilterQuery {
+    pub source: Option<String>,
+    pub q: Option<String>,
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopImageInputDto {
+    pub name: String,
+    #[serde(default)]
+    pub mime_type: Option<String>,
+    pub data_url: String,
+}
+
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopChatSendRequest {
+    pub thread_id: String,
+    pub message: String,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
+    #[serde(default)]
+    pub skill_names: Vec<String>,
+    #[serde(default)]
+    pub images: Vec<DesktopImageInputDto>,
+}
+
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopChatStopRequest {
+    #[serde(default)]
+    pub turn_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct MediaQuery {
+    pub path: String,
+}
+
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RememberRequest {
+    pub note: String,
+    #[serde(default)]
+    pub tag: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct MemorySearchQuery {
+    pub q: Option<String>,
+    pub tab: Option<String>,
+    pub tag: Option<String>,
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct MemorySearchHitDto {
+    pub entry_id: i64,
+    pub tab: String,
+    pub tag: String,
+    pub status: String,
+    pub content: String,
+    pub updated_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct MemorySearchResponse {
+    pub object: String,
+    pub data: Vec<MemorySearchHitDto>,
+    pub archive: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ScheduleEntryDto {
+    pub id: String,
+    pub title: String,
+    pub cron_or_time: String,
+    pub timezone: String,
+    pub prompt: String,
+    pub enabled: bool,
+    pub model: Option<String>,
+    pub pre_script: Option<String>,
+    pub delivery_mode: String,
+    pub delivery_chat_id: Option<i64>,
+    pub delivery_topic_id: Option<i64>,
+    pub grace_minutes: u32,
+    pub allow_exec: bool,
+    pub next_run_at_ms: Option<u64>,
+    pub last_run_at_ms: Option<u64>,
+    pub last_status: Option<String>,
+    pub last_error: Option<String>,
+    pub failure_streak: u32,
+    pub run_count: u64,
+}
+
+impl From<ScheduleEntry> for ScheduleEntryDto {
+    fn from(s: ScheduleEntry) -> Self {
+        Self {
+            id: s.id,
+            title: s.title,
+            cron_or_time: s.cron_or_time,
+            timezone: s.timezone,
+            prompt: s.prompt,
+            enabled: s.enabled,
+            model: s.model,
+            pre_script: s.pre_script,
+            delivery_mode: s.delivery_mode,
+            delivery_chat_id: s.delivery_chat_id,
+            delivery_topic_id: s.delivery_topic_id,
+            grace_minutes: s.grace_minutes,
+            allow_exec: s.allow_exec,
+            next_run_at_ms: s.next_run_at_ms,
+            last_run_at_ms: s.last_run_at_ms,
+            last_status: s.last_status,
+            last_error: s.last_error,
+            failure_streak: s.failure_streak,
+            run_count: s.run_count,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct SchedulesListResponse {
+    pub object: String,
+    pub data: Vec<ScheduleEntryDto>,
+}
+
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct UpsertScheduleRequest {
+    pub title: String,
+    pub cron_or_time: String,
+    #[serde(default)]
+    pub timezone: Option<String>,
+    pub prompt: String,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub pre_script: Option<String>,
+    #[serde(default)]
+    pub delivery_mode: Option<String>,
+    #[serde(default)]
+    pub delivery_chat_id: Option<i64>,
+    #[serde(default)]
+    pub delivery_topic_id: Option<i64>,
+    #[serde(default)]
+    pub grace_minutes: Option<u32>,
+    #[serde(default)]
+    pub allow_exec: bool,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+pub struct ScheduleToggleRequest {
+    pub enabled: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn phase_label_vi(phase: LiveTurnPhase) -> &'static str {
+    match phase {
+        LiveTurnPhase::Queued => "Đang xếp hàng chờ slot...",
+        LiveTurnPhase::Acquiring => "Đang mở phiên trình duyệt...",
+        LiveTurnPhase::Navigating => "Đang tải trang AI Web...",
+        LiveTurnPhase::SelectingModel => "Đang chọn model & thinking...",
+        LiveTurnPhase::Submitting => "Đang gửi yêu cầu...",
+        LiveTurnPhase::Generating => "Đang suy nghĩ & sinh câu trả lời...",
+        LiveTurnPhase::Extracting => "Đang trích xuất phản hồi...",
+    }
+}
+
+fn collect_skill_instructions(
+    assistant: &hub_assistant::AssistantService,
+    explicit_names: &[String],
+    message: &str,
+) -> Option<String> {
+    let mut wanted = std::collections::BTreeSet::new();
+    for n in explicit_names {
+        let t = n.trim();
+        if !t.is_empty() {
+            wanted.insert(t.to_ascii_lowercase());
+        }
+    }
+    for tok in message.split_whitespace() {
+        if let Some(rest) = tok.strip_prefix('$') {
+            let name: String = rest
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+                .collect();
+            let clean = name.trim_end_matches('.').to_ascii_lowercase();
+            if !clean.is_empty() {
+                wanted.insert(clean);
+            }
+        }
+    }
+    if wanted.is_empty() {
+        return None;
+    }
+    let snap = assistant.skills().scan_skills().ok()?;
+    let mut blocks = Vec::new();
+    for sk in snap.skills {
+        if !sk.enabled {
+            continue;
+        }
+        if !wanted.contains(&sk.name.to_ascii_lowercase()) {
+            continue;
+        }
+        if let Ok(body) = fs::read_to_string(&sk.path) {
+            let trimmed = body.trim();
+            if !trimmed.is_empty() {
+                let dir = FsPath::new(&sk.path)
+                    .parent()
+                    .map(|p| p.display().to_string())
+                    .filter(|s| !s.is_empty());
+                let effective =
+                    hub_protocol::summarize_skill_body(trimmed, 4_000, &sk.path, dir.as_deref());
+                blocks.push(format!(
+                    "- Tên skill: {}\n- Đường dẫn: {}\n\n{effective}",
+                    sk.name, sk.path
+                ));
+            }
+        }
+    }
+    (!blocks.is_empty()).then(|| blocks.join("\n\n---\n\n"))
+}
+
+#[utoipa::path(
+    post,
+    path = "/admin/assistant/threads",
+    security(("BearerAuth" = [])),
+    request_body = CreateAssistantThreadRequest,
+    responses((status = 200, body = DesktopThreadSummaryDto), (status = 500, body = OpenAiErrorEnvelope))
+)]
+pub async fn admin_create_assistant_thread(
+    State(state): State<ApiAppState>,
+    Json(req): Json<CreateAssistantThreadRequest>,
+) -> Response {
+    let Some(store) = state.assistant.store() else {
+        return err_resp(&HubError::Internal("assistant.db chưa sẵn sàng.".into()));
+    };
+    let default_model = state
+        .assistant
+        .get_config()
+        .map(|c| c.default_model)
+        .unwrap_or_else(|_| "gemini/auto".to_string());
+    let model = req
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&default_model);
+    let title = req
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Cuộc trò chuyện mới");
+    let thread_id = format!(
+        "assistant:desk_{}",
+        &Uuid::new_v4().simple().to_string()[..12]
+    );
+    match store.upsert_thread(
+        &thread_id,
+        title,
+        "desktop",
+        model,
+        req.reasoning_effort.as_deref(),
+    ) {
+        Ok(t) => Json(DesktopThreadSummaryDto {
+            thread_id: t.thread_id,
+            title: t.title,
+            source: t.source,
+            last_model: t.last_model,
+            reasoning_effort: t.reasoning_effort,
+            pinned: t.pinned,
+            message_count: t.message_count,
+            created_at_ms: t.created_at_ms,
+            updated_at_ms: t.updated_at_ms,
+        })
+        .into_response(),
+        Err(err) => err_resp(&err),
+    }
+}
+
+#[utoipa::path(
+    patch,
+    path = "/admin/assistant/threads/{thread_id}",
+    params(("thread_id" = String, Path)),
+    security(("BearerAuth" = [])),
+    request_body = UpdateAssistantThreadRequest,
+    responses((status = 200, body = DesktopThreadSummaryDto), (status = 400, body = OpenAiErrorEnvelope))
+)]
+pub async fn admin_update_assistant_thread(
+    State(state): State<ApiAppState>,
+    Path(thread_id): Path<String>,
+    Json(req): Json<UpdateAssistantThreadRequest>,
+) -> Response {
+    let Some(store) = state.assistant.store() else {
+        return err_resp(&HubError::Internal("assistant.db chưa sẵn sàng.".into()));
+    };
+    let eff_patch = req.reasoning_effort.as_deref().map(|s| {
+        let trimmed = s.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("default") {
+            None
+        } else {
+            Some(trimmed)
+        }
+    });
+    match store.update_thread_meta(
+        &thread_id,
+        req.title.as_deref(),
+        req.model.as_deref(),
+        eff_patch,
+        req.pinned,
+    ) {
+        Ok(Some(t)) => Json(DesktopThreadSummaryDto {
+            thread_id: t.thread_id,
+            title: t.title,
+            source: t.source,
+            last_model: t.last_model,
+            reasoning_effort: t.reasoning_effort,
+            pinned: t.pinned,
+            message_count: t.message_count,
+            created_at_ms: t.created_at_ms,
+            updated_at_ms: t.updated_at_ms,
+        })
+        .into_response(),
+        Ok(None) => err_resp(&HubError::InvalidRequest(format!(
+            "Không tìm thấy thread '{thread_id}'."
+        ))),
+        Err(err) => err_resp(&err),
+    }
+}
+
+#[utoipa::path(
+    get,
+    path = "/admin/assistant/threads/{thread_id}/messages",
+    params(("thread_id" = String, Path)),
+    security(("BearerAuth" = [])),
+    responses((status = 200, body = AssistantMessagesResponse), (status = 500, body = OpenAiErrorEnvelope))
+)]
+pub async fn admin_get_assistant_messages(
+    State(state): State<ApiAppState>,
+    Path(thread_id): Path<String>,
+    Query(q): Query<MessagesQuery>,
+) -> Response {
+    let Some(store) = state.assistant.store() else {
+        return Json(AssistantMessagesResponse {
+            object: "list".to_string(),
+            data: Vec::new(),
+        })
+        .into_response();
+    };
+    match store.list_messages(&thread_id, q.before_id, q.limit.unwrap_or(60)) {
+        Ok(items) => {
+            let data = items
+                .into_iter()
+                .map(|m| AssistantMessageDto {
+                    id: m.id,
+                    thread_id: m.thread_id,
+                    role: m.role,
+                    source: m.source,
+                    content: m.content,
+                    tool_summary: m.tool_summary,
+                    attachments: m.attachments.into_iter().map(Into::into).collect(),
+                    model: m.model,
+                    reasoning_effort: m.reasoning_effort,
+                    worked_ms: m.worked_ms,
+                    created_at_ms: m.created_at_ms,
+                })
+                .collect();
+            Json(AssistantMessagesResponse {
+                object: "list".to_string(),
+                data,
+            })
+            .into_response()
+        }
+        Err(err) => err_resp(&err),
+    }
+}
+
+#[utoipa::path(
+    post,
+    path = "/admin/assistant/chat/send",
+    security(("BearerAuth" = [])),
+    request_body = DesktopChatSendRequest,
+    responses((status = 200, description = "Luồng SSE tiến độ và kết quả chat Desktop"))
+)]
+pub async fn admin_assistant_chat_send(
+    State(state): State<ApiAppState>,
+    Json(req): Json<DesktopChatSendRequest>,
+) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    let (sse_tx, sse_rx) = mpsc::unbounded_channel::<Event>();
+    let thread_id = {
+        let trimmed = req.thread_id.trim();
+        if trimmed.is_empty() {
+            format!(
+                "assistant:desk_{}",
+                &Uuid::new_v4().simple().to_string()[..12]
+            )
+        } else if trimmed.starts_with("assistant:") {
+            trimmed.to_string()
+        } else {
+            format!("assistant:{trimmed}")
+        }
+    };
+    let chat_key = thread_id
+        .strip_prefix("assistant:")
+        .unwrap_or(&thread_id)
+        .to_string();
+    let turn_id = format!("desk_{}", Uuid::new_v4().simple());
+
+    let _ = sse_tx.send(
+        Event::default()
+            .event("meta")
+            .data(json!({ "turnId": turn_id, "threadId": thread_id }).to_string()),
+    );
+
+    tokio::spawn(async move {
+        let msg = req.message.trim().to_string();
+        if msg.is_empty() && req.images.is_empty() {
+            let _ = sse_tx.send(
+                Event::default()
+                    .event("error")
+                    .data(json!({ "message": "Nội dung tin nhắn trống." }).to_string()),
+            );
+            return;
+        }
+
+        let mut user_atts = Vec::new();
+        let mut norm_images = Vec::new();
+        for raw_img in req.images.into_iter().take(4) {
+            match save_desktop_image_to_inbox(
+                &state.hub_home,
+                &IncomingDesktopImage {
+                    name: raw_img.name,
+                    mime_type: raw_img.mime_type,
+                    data_url: raw_img.data_url,
+                },
+            ) {
+                Ok((att, norm)) => {
+                    user_atts.push(att);
+                    norm_images.push(norm);
+                }
+                Err(e) => {
+                    let _ = sse_tx.send(
+                        Event::default()
+                            .event("error")
+                            .data(json!({ "message": e }).to_string()),
+                    );
+                    return;
+                }
+            }
+        }
+
+        let skill_instructions =
+            collect_skill_instructions(&state.assistant, &req.skill_names, &msg);
+        let (tool_tx, mut tool_rx) = mpsc::unbounded_channel::<AssistantTurnEvent>();
+        let desk_attachments = Arc::new(Mutex::new(Vec::<ChatAttachment>::new()));
+        let builtin_tools = Arc::new(DesktopBuiltinTools::new(
+            &state.hub_home,
+            desk_attachments.clone(),
+            Some(tool_tx.clone()),
+        ));
+
+        let mut live_rx = state.engine.subscribe_live_turns();
+        let forward_tx = sse_tx.clone();
+        let forward_turn_id = turn_id.clone();
+        let (done_tx, mut done_rx) = tokio::sync::watch::channel(false);
+        let forwarder = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = done_rx.changed() => break,
+                    evt = tool_rx.recv() => {
+                        match evt {
+                            Some(AssistantTurnEvent::ToolStart { step, tool_name }) => {
+                                let _ = forward_tx.send(
+                                    Event::default()
+                                        .event("tool_start")
+                                        .data(json!({ "step": step, "toolName": tool_name }).to_string()),
+                                );
+                            }
+                            Some(AssistantTurnEvent::ToolDone { step, tool_name, ok, summary }) => {
+                                let _ = forward_tx.send(
+                                    Event::default()
+                                        .event("tool_done")
+                                        .data(json!({ "step": step, "toolName": tool_name, "ok": ok, "summary": summary }).to_string()),
+                                );
+                            }
+                            Some(AssistantTurnEvent::Attachment(att)) => {
+                                let _ = forward_tx.send(
+                                    Event::default()
+                                        .event("attachment")
+                                        .data(serde_json::to_string(&ChatAttachmentDto::from(att)).unwrap_or_default()),
+                                );
+                            }
+                            None => {}
+                        }
+                    }
+                    r = live_rx.recv() => {
+                        if let Ok(LiveTurnEvent::Updated { turn_id: id, state: ph }) = r {
+                            if id == forward_turn_id {
+                                let _ = forward_tx.send(
+                                    Event::default()
+                                        .event("phase")
+                                        .data(json!({ "phase": format!("{ph:?}"), "label": phase_label_vi(ph) }).to_string()),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        let eff_opt = req
+            .reasoning_effort
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("default"));
+        let model_opt = req
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let channel_ctx = "[KÊNH DESKTOP CHAT]\n- Bạn đang trò chuyện trực tiếp trong cửa sổ Desktop Chat của Codex Hub (không phải Telegram).\n- Để gửi ảnh hoặc tệp cho người dùng xem ngay trong khung chat, gọi `assistant_send_photo` hoặc `assistant_send_file` (không gọi `codex_telegram`).";
+
+        let outcome = state
+            .assistant
+            .run_text_chat_with_options(
+                &chat_key,
+                if msg.is_empty() {
+                    "Hãy xem ảnh đính kèm."
+                } else {
+                    &msg
+                },
+                AssistantChatOptions {
+                    turn_id: Some(turn_id.clone()),
+                    model_override: model_opt,
+                    reasoning_effort: eff_opt,
+                    extra_instructions: skill_instructions.as_deref(),
+                    channel_context: Some(channel_ctx),
+                    source: Some("desktop"),
+                    images: norm_images,
+                    user_attachments: user_atts,
+                    builtin_tools: Some(builtin_tools),
+                    progress_tx: Some(tool_tx),
+                    ..AssistantChatOptions::default()
+                },
+            )
+            .await;
+
+        let _ = done_tx.send(true);
+        let _ = forwarder.await;
+
+        match outcome {
+            Ok(res) => {
+                let atts: Vec<ChatAttachmentDto> = desk_attachments
+                    .lock()
+                    .map(|g| g.iter().cloned().map(Into::into).collect())
+                    .unwrap_or_default();
+                let tools: Vec<ToolExecutionRecord> = res.tool_events;
+                let _ = sse_tx.send(
+                    Event::default().event("final").data(
+                        json!({
+                            "turnId": res.turn_id,
+                            "threadId": thread_id,
+                            "userMessageId": res.user_message_id,
+                            "messageId": res.assistant_message_id,
+                            "content": res.content,
+                            "model": res.model,
+                            "reasoningEffort": res.reasoning_effort,
+                            "workedMs": res.worked_ms,
+                            "attachments": atts,
+                            "toolEvents": tools,
+                        })
+                        .to_string(),
+                    ),
+                );
+            }
+            Err(err) => {
+                let _ = sse_tx.send(
+                    Event::default()
+                        .event("error")
+                        .data(json!({ "message": err.to_string() }).to_string()),
+                );
+            }
+        }
+    });
+
+    let stream = stream::unfold(sse_rx, |mut rx| async move {
+        rx.recv().await.map(|ev| (Ok(ev), rx))
+    });
+    Sse::new(stream).keep_alive(KeepAlive::default())
+}
+
+#[utoipa::path(
+    post,
+    path = "/admin/assistant/chat/stop",
+    security(("BearerAuth" = [])),
+    request_body = DesktopChatStopRequest,
+    responses((status = 200, body = AdminActionResponse))
+)]
+pub async fn admin_assistant_chat_stop(
+    State(state): State<ApiAppState>,
+    Json(req): Json<DesktopChatStopRequest>,
+) -> Json<AdminActionResponse> {
+    let canceled = req
+        .turn_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_some_and(|id| state.engine.cancel_turn(id));
+    Json(AdminActionResponse {
+        ok: canceled,
+        message: if canceled {
+            "Đã gửi yêu cầu dừng lượt xử lý.".to_string()
+        } else {
+            "Không tìm thấy lượt đang chạy tương ứng.".to_string()
+        },
+        count: Some(usize::from(canceled)),
+    })
+}
+
+#[utoipa::path(
+    get,
+    path = "/admin/assistant/media",
+    security(("BearerAuth" = [])),
+    responses((status = 200, description = "Nội dung tệp media trong assistant-inbox"), (status = 400, body = OpenAiErrorEnvelope))
+)]
+pub async fn admin_assistant_media(
+    State(state): State<ApiAppState>,
+    Query(q): Query<MediaQuery>,
+) -> Response {
+    let resolved = match resolve_safe_inbox_file(&state.hub_home, &q.path) {
+        Ok(p) => p,
+        Err(msg) => return err_resp(&HubError::InvalidRequest(msg)),
+    };
+    let bytes = match fs::read(&resolved) {
+        Ok(b) => b,
+        Err(err) => return err_resp(&HubError::Io(err)),
+    };
+    let mime = guess_mime_from_path(&resolved);
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, mime),
+            (header::CACHE_CONTROL, "private, max-age=300"),
+        ],
+        bytes,
+    )
+        .into_response()
+}
+
+#[utoipa::path(
+    post,
+    path = "/admin/assistant/memory/remember",
+    security(("BearerAuth" = [])),
+    request_body = RememberRequest,
+    responses((status = 200, body = AdminActionResponse), (status = 400, body = OpenAiErrorEnvelope))
+)]
+pub async fn admin_assistant_memory_remember(
+    State(state): State<ApiAppState>,
+    Json(req): Json<RememberRequest>,
+) -> Response {
+    match state
+        .assistant
+        .memory()
+        .add_entry(MemoryTab::Notes, &req.note, req.tag.as_deref())
+    {
+        Ok(msg) => {
+            if let Some(st) = state.assistant.store() {
+                let _ = st.sync_memory_index(true);
+            }
+            state
+                .assistant
+                .append_audit("desktop", "remember_note", &msg, true);
+            Json(AdminActionResponse {
+                ok: true,
+                message: msg,
+                count: Some(1),
+            })
+            .into_response()
+        }
+        Err(msg) => err_resp(&HubError::InvalidRequest(msg)),
+    }
+}
+
+#[utoipa::path(
+    get,
+    path = "/admin/assistant/memory/search",
+    security(("BearerAuth" = [])),
+    responses((status = 200, body = MemorySearchResponse))
+)]
+pub async fn admin_assistant_memory_search(
+    State(state): State<ApiAppState>,
+    Query(q): Query<MemorySearchQuery>,
+) -> Json<MemorySearchResponse> {
+    let tab_filter = q.tab.as_deref().and_then(MemoryTab::parse);
+    let data = state
+        .assistant
+        .store()
+        .map(|st| {
+            let backend = SqliteFts5Backend::new(st.clone());
+            backend
+                .search_memory(
+                    q.q.as_deref().unwrap_or(""),
+                    tab_filter,
+                    q.tag.as_deref(),
+                    q.limit.unwrap_or(25),
+                )
+                .unwrap_or_default()
+                .into_iter()
+                .map(|h| MemorySearchHitDto {
+                    entry_id: h.entry_id,
+                    tab: h.tab,
+                    tag: h.tag,
+                    status: h.status,
+                    content: h.content,
+                    updated_at_ms: h.updated_at_ms,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let archive = state.assistant.memory().read_archive();
+    Json(MemorySearchResponse {
+        object: "list".to_string(),
+        data,
+        archive,
+    })
+}
+
+#[utoipa::path(
+    get,
+    path = "/admin/assistant/schedules",
+    security(("BearerAuth" = [])),
+    responses((status = 200, body = SchedulesListResponse))
+)]
+pub async fn admin_list_schedules(State(state): State<ApiAppState>) -> Json<SchedulesListResponse> {
+    let data = state
+        .assistant
+        .schedules()
+        .list()
+        .into_iter()
+        .map(Into::into)
+        .collect();
+    Json(SchedulesListResponse {
+        object: "list".to_string(),
+        data,
+    })
+}
+
+#[utoipa::path(
+    post,
+    path = "/admin/assistant/schedules",
+    security(("BearerAuth" = [])),
+    request_body = UpsertScheduleRequest,
+    responses((status = 200, body = ScheduleEntryDto), (status = 400, body = OpenAiErrorEnvelope))
+)]
+pub async fn admin_create_schedule(
+    State(state): State<ApiAppState>,
+    Json(req): Json<UpsertScheduleRequest>,
+) -> Response {
+    match state.assistant.schedules().create(NewScheduleInput {
+        title: req.title,
+        cron_or_time: req.cron_or_time,
+        timezone: req.timezone,
+        prompt: req.prompt,
+        model: req.model,
+        pre_script: req.pre_script,
+        delivery_mode: req.delivery_mode,
+        delivery_chat_id: req.delivery_chat_id,
+        delivery_topic_id: req.delivery_topic_id,
+        grace_minutes: req.grace_minutes,
+        allow_exec: req.allow_exec,
+        enabled: req.enabled,
+    }) {
+        Ok(entry) => {
+            state.assistant.append_audit(
+                "admin",
+                "schedule_create",
+                &format!("id={}, title={}", entry.id, entry.title),
+                true,
+            );
+            Json(ScheduleEntryDto::from(entry)).into_response()
+        }
+        Err(err) => err_resp(&err),
+    }
+}
+
+#[utoipa::path(
+    put,
+    path = "/admin/assistant/schedules/{id}",
+    params(("id" = String, Path)),
+    security(("BearerAuth" = [])),
+    request_body = UpsertScheduleRequest,
+    responses((status = 200, body = ScheduleEntryDto), (status = 400, body = OpenAiErrorEnvelope))
+)]
+pub async fn admin_update_schedule(
+    State(state): State<ApiAppState>,
+    Path(id): Path<String>,
+    Json(req): Json<UpsertScheduleRequest>,
+) -> Response {
+    let store = state.assistant.schedules();
+    let Some(mut existing) = store.get(&id) else {
+        return err_resp(&HubError::InvalidRequest(format!(
+            "Không tìm thấy lịch chạy '{id}'."
+        )));
+    };
+    existing.title = req.title;
+    existing.cron_or_time = req.cron_or_time;
+    if let Some(tz) = req.timezone.filter(|s| !s.trim().is_empty()) {
+        existing.timezone = tz;
+    }
+    existing.prompt = req.prompt;
+    existing.model = req.model.filter(|s| !s.trim().is_empty());
+    existing.pre_script = req.pre_script.filter(|s| !s.trim().is_empty());
+    if let Some(dm) = req.delivery_mode {
+        existing.delivery_mode = if dm.eq_ignore_ascii_case("desktop_only") {
+            "desktop_only".to_string()
+        } else {
+            "telegram".to_string()
+        };
+    }
+    existing.delivery_chat_id = req.delivery_chat_id;
+    existing.delivery_topic_id = req.delivery_topic_id;
+    if let Some(gm) = req.grace_minutes {
+        existing.grace_minutes = gm;
+    }
+    existing.allow_exec = req.allow_exec;
+    existing.enabled = req.enabled;
+    match store.update(existing) {
+        Ok(saved) => Json(ScheduleEntryDto::from(saved)).into_response(),
+        Err(err) => err_resp(&err),
+    }
+}
+
+#[utoipa::path(
+    delete,
+    path = "/admin/assistant/schedules/{id}",
+    params(("id" = String, Path)),
+    security(("BearerAuth" = [])),
+    responses((status = 200, body = AdminActionResponse), (status = 400, body = OpenAiErrorEnvelope))
+)]
+pub async fn admin_delete_schedule(
+    State(state): State<ApiAppState>,
+    Path(id): Path<String>,
+) -> Response {
+    match state.assistant.schedules().delete(&id) {
+        Ok(true) => Json(AdminActionResponse {
+            ok: true,
+            message: format!("Đã xóa lịch chạy '{id}'."),
+            count: Some(1),
+        })
+        .into_response(),
+        Ok(false) => err_resp(&HubError::InvalidRequest(format!(
+            "Không tìm thấy lịch chạy '{id}'."
+        ))),
+        Err(err) => err_resp(&err),
+    }
+}
+
+#[utoipa::path(
+    post,
+    path = "/admin/assistant/schedules/{id}/toggle",
+    params(("id" = String, Path)),
+    security(("BearerAuth" = [])),
+    request_body = ScheduleToggleRequest,
+    responses((status = 200, body = ScheduleEntryDto), (status = 400, body = OpenAiErrorEnvelope))
+)]
+pub async fn admin_toggle_schedule(
+    State(state): State<ApiAppState>,
+    Path(id): Path<String>,
+    Json(req): Json<ScheduleToggleRequest>,
+) -> Response {
+    match state.assistant.schedules().set_enabled(&id, req.enabled) {
+        Ok(Some(entry)) => Json(ScheduleEntryDto::from(entry)).into_response(),
+        Ok(None) => err_resp(&HubError::InvalidRequest(format!(
+            "Không tìm thấy lịch chạy '{id}'."
+        ))),
+        Err(err) => err_resp(&err),
+    }
+}
+
+#[utoipa::path(
+    post,
+    path = "/admin/assistant/schedules/{id}/run",
+    params(("id" = String, Path)),
+    security(("BearerAuth" = [])),
+    responses((status = 200, body = AdminActionResponse), (status = 502, body = OpenAiErrorEnvelope))
+)]
+pub async fn admin_run_schedule_now(
+    State(state): State<ApiAppState>,
+    Path(id): Path<String>,
+) -> Response {
+    match state.assistant.run_schedule_now(&id).await {
+        Ok(output) => Json(AdminActionResponse {
+            ok: true,
+            message: output.chars().take(400).collect(),
+            count: Some(1),
+        })
+        .into_response(),
+        Err(err) => err_resp(&err),
+    }
+}

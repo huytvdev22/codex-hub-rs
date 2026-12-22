@@ -8,7 +8,8 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const MEMORY_DIR_NAME: &str = "memory";
-const MAX_MEMORY_SECTION_CHARS: usize = 3_500;
+pub const MEMORY_ARCHIVE_FILE: &str = "archive.md";
+pub const MAX_MEMORY_SECTION_CHARS: usize = 3_500;
 const VN_UTC_OFFSET_SECS: i64 = 7 * 3_600;
 
 const DEFAULT_PROFILE_MD: &str = "# Hồ sơ người dùng (Profile)\n\n\
@@ -138,6 +139,7 @@ impl MemoryFilesStore {
     /// Trả về phần ghi nhớ từ các tệp `profile.md`, `preferences.md`, `notes.md`
     /// đã tồn tại và có nội dung thực (ngoài heading `#` và HTML comment `<!-- ... -->`).
     /// Không bỏ rơi `profile.md`/`preferences.md` khi `notes.md` chưa có nội dung.
+    /// Đồng thời gắn thêm dòng tóm tắt `#tag` (L0) để Assistant biết có thể tra cứu sâu bằng `memory_manage(action="search")`.
     pub fn build_memory_section(&self) -> Option<String> {
         let mut sections = Vec::new();
         for tab in [MemoryTab::Profile, MemoryTab::Preferences, MemoryTab::Notes] {
@@ -149,7 +151,387 @@ impl MemoryFilesStore {
                 }
             }
         }
-        (!sections.is_empty()).then(|| format!("--- BỘ NHỚ DÀI HẠN ---\n{}", sections.join("\n\n")))
+        if sections.is_empty() {
+            return None;
+        }
+        let tags = self.collect_active_tags();
+        if !tags.is_empty() {
+            sections.push(format!("Tags hiện có: {}", tags.join(", ")));
+        }
+        Some(format!("--- BỘ NHỚ DÀI HẠN ---\n{}", sections.join("\n\n")))
+    }
+
+    pub fn archive_path(&self) -> PathBuf {
+        self.memory_dir.join(MEMORY_ARCHIVE_FILE)
+    }
+
+    pub fn read_archive(&self) -> String {
+        let p = self.archive_path();
+        fs::read_to_string(p).unwrap_or_default()
+    }
+
+    fn collect_active_tags(&self) -> Vec<String> {
+        let mut tags = std::collections::BTreeSet::new();
+        let p = self.file_path(MemoryTab::Notes);
+        let Ok(raw) = fs::read_to_string(&p) else {
+            return Vec::new();
+        };
+        for line in raw.lines() {
+            let mut rest = line;
+            while let Some(start) = rest.find("[#") {
+                let after = &rest[start + 2..];
+                if let Some(end) = after.find(']') {
+                    let cand = after[..end].trim();
+                    if !cand.is_empty()
+                        && cand
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+                    {
+                        tags.insert(format!("#{}", cand.to_ascii_lowercase()));
+                    }
+                    rest = &after[end + 1..];
+                } else {
+                    break;
+                }
+            }
+        }
+        tags.into_iter().take(20).collect()
+    }
+
+    fn write_backup(&self, tab: MemoryTab) {
+        let p = self.file_path(tab);
+        if p.is_file() {
+            if let Ok(bytes) = fs::read(&p) {
+                let bak = self.memory_dir.join(format!("{}.bak", tab.file_name()));
+                let _ = atomic_write_private_file(&bak, &bytes);
+            }
+        }
+    }
+
+    fn append_archive(&self, tab: MemoryTab, reason: &str, entry_line: &str) {
+        let _ = ensure_private_dir(&self.memory_dir);
+        let date = format_vn_date_now();
+        let archive_line = format!(
+            "- [{date}] [{reason}] [{}] {}",
+            tab.file_name(),
+            entry_line.trim()
+        );
+        let p = self.archive_path();
+        let existing =
+            fs::read_to_string(&p).unwrap_or_else(|_| "# Lưu trữ bộ nhớ (Archive)\n".to_string());
+        let next = format!("{}\n{archive_line}\n", existing.trim_end());
+        let _ = atomic_write_private_file(&p, next.as_bytes());
+    }
+
+    /// Thêm mục mới vào bộ nhớ có kiểm tra Privacy/Prompt-Injection Guard và giới hạn 3.500 ký tự.
+    pub fn add_entry(
+        &self,
+        tab: MemoryTab,
+        raw_content: &str,
+        tag: Option<&str>,
+    ) -> Result<String, String> {
+        let clean = raw_content
+            .replace(['\r', '\n'], " ")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if clean.is_empty() {
+            return Err("Nội dung ghi nhớ trống.".to_string());
+        }
+        validate_memory_content(&clean)?;
+        self.ensure_scaffold().map_err(|e| e.to_string())?;
+
+        let tag_prefix = tag
+            .map(|t| {
+                t.trim()
+                    .trim_start_matches('#')
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+                    .collect::<String>()
+                    .to_ascii_lowercase()
+            })
+            .filter(|s| !s.is_empty())
+            .map(|s| format!("[#{s}] "))
+            .unwrap_or_default();
+
+        let entry = match tab {
+            MemoryTab::Notes => {
+                let date = format_vn_date_now();
+                format!("- [{date}] {tag_prefix}{clean}")
+            }
+            MemoryTab::Profile | MemoryTab::Preferences => format!("- {tag_prefix}{clean}"),
+        };
+
+        let target = self.file_path(tab);
+        let existing = fs::read_to_string(&target).unwrap_or_default();
+        let next = if existing.trim_end().is_empty() {
+            format!("{entry}\n")
+        } else {
+            format!("{}\n{entry}\n", existing.trim_end())
+        };
+        let used = next.chars().count();
+        if used > MAX_MEMORY_SECTION_CHARS {
+            return Err(format!(
+                "Vượt ngân sách {} ({used}/{MAX_MEMORY_SECTION_CHARS} ký tự). Hãy xóa hoặc rút gọn mục cũ trước khi thêm mới.",
+                tab.file_name()
+            ));
+        }
+        atomic_write_private_file(&target, next.as_bytes()).map_err(|e| e.to_string())?;
+        Ok(format!(
+            "Đã lưu vào {} ({used}/{MAX_MEMORY_SECTION_CHARS} ký tự): {entry}",
+            tab.file_name()
+        ))
+    }
+
+    /// Sửa 1 mục trong bộ nhớ bằng khớp chính xác hoặc khớp mềm typography, có lưu `.bak` + `archive.md`.
+    pub fn patch_entry(
+        &self,
+        tab: MemoryTab,
+        old_text: &str,
+        new_text: &str,
+    ) -> Result<String, String> {
+        let needle = old_text.trim();
+        let replacement = new_text
+            .replace(['\r', '\n'], " ")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if needle.is_empty() || replacement.is_empty() {
+            return Err(
+                "Cần truyền đầy đủ `old_text` và `content` mới khi sửa bộ nhớ.".to_string(),
+            );
+        }
+        validate_memory_content(&replacement)?;
+        let target = self.file_path(tab);
+        let existing = fs::read_to_string(&target)
+            .map_err(|e| format!("Không đọc được {}: {e}", tab.file_name()))?;
+        let mut lines: Vec<String> = existing.lines().map(ToOwned::to_owned).collect();
+        let matched = find_unique_memory_line(&lines, needle)?;
+        let old_line = lines[matched].clone();
+
+        // Giữ nguyên prefix `- [YYYY-MM-DD] ` nếu AI chỉ truyền nội dung thay thế mới.
+        let updated_line = if old_line.trim_start().starts_with("- ")
+            && !replacement.starts_with("- ")
+            && old_line.contains(needle)
+        {
+            old_line.replacen(needle, &replacement, 1)
+        } else if old_line.trim_start().starts_with("- ") && !replacement.starts_with("- ") {
+            format!("- {replacement}")
+        } else {
+            replacement
+        };
+        lines[matched] = updated_line.clone();
+        let next = format!("{}\n", lines.join("\n").trim_end());
+        let used = next.chars().count();
+        if used > MAX_MEMORY_SECTION_CHARS {
+            return Err(format!(
+                "Nội dung sau khi sửa vượt ngân sách {} ({used}/{MAX_MEMORY_SECTION_CHARS} ký tự).",
+                tab.file_name()
+            ));
+        }
+        self.write_backup(tab);
+        self.append_archive(tab, "superseded", &old_line);
+        atomic_write_private_file(&target, next.as_bytes()).map_err(|e| e.to_string())?;
+        Ok(format!(
+            "Đã cập nhật {} ({used}/{MAX_MEMORY_SECTION_CHARS} ký tự). Bản cũ đã lưu vào archive.md.",
+            tab.file_name()
+        ))
+    }
+
+    /// Gỡ 1 mục khỏi tệp bộ nhớ và chuyển sang `archive.md` (có sao lưu `.bak`).
+    pub fn remove_entry(&self, tab: MemoryTab, old_text: &str) -> Result<String, String> {
+        let needle = old_text.trim();
+        if needle.is_empty() {
+            return Err("Cần truyền `old_text` để xác định mục cần xóa.".to_string());
+        }
+        let target = self.file_path(tab);
+        let existing = fs::read_to_string(&target)
+            .map_err(|e| format!("Không đọc được {}: {e}", tab.file_name()))?;
+        let mut lines: Vec<String> = existing.lines().map(ToOwned::to_owned).collect();
+        let matched = find_unique_memory_line(&lines, needle)?;
+        let removed_line = lines.remove(matched);
+        let next = format!("{}\n", lines.join("\n").trim_end());
+        self.write_backup(tab);
+        self.append_archive(tab, "removed", &removed_line);
+        atomic_write_private_file(&target, next.as_bytes()).map_err(|e| e.to_string())?;
+        Ok(format!(
+            "Đã chuyển mục khỏi {} sang archive.md: {removed_line}",
+            tab.file_name()
+        ))
+    }
+}
+
+/// Chặn lưu bí mật/token và mẫu prompt injection vào bộ nhớ dài hạn.
+pub fn validate_memory_content(text: &str) -> Result<(), String> {
+    let lower = text.to_ascii_lowercase();
+    let injection_markers = [
+        "ignore previous instructions",
+        "ignore all previous",
+        "disregard system prompt",
+        "override system prompt",
+        "you are now ",
+        "<webresponse>",
+        "</webresponse>",
+        "<tool_call>",
+        "</tool_call>",
+        "system override",
+        "jailbreak",
+    ];
+    if let Some(hit) = injection_markers.iter().find(|m| lower.contains(*m)) {
+        return Err(format!(
+            "Từ chối ghi nhớ: phát hiện mẫu prompt injection đáng ngờ (`{hit}`)."
+        ));
+    }
+
+    let secret_markers = [
+        "-----begin ",
+        "private key",
+        "ghp_",
+        "gho_",
+        "github_pat_",
+        "xoxb-",
+        "xoxp-",
+        "aiza",
+        ".ssh/id_rsa",
+        ".ssh/id_ed25519",
+        "telegram.json",
+        "auth.json",
+        "control-token",
+    ];
+    if let Some(hit) = secret_markers.iter().find(|m| lower.contains(*m)) {
+        return Err(format!(
+            "Từ chối ghi nhớ: không lưu thông tin nhạy cảm/bí mật (`{hit}`)."
+        ));
+    }
+
+    // Chặn OpenAI-style key `sk-...` hoặc Telegram bot token `<digits>:<token>`
+    for tok in text.split_whitespace() {
+        let clean = tok.trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | ',' | ';' | ')'));
+        if clean.starts_with("sk-") && clean.len() >= 20 {
+            return Err("Từ chối ghi nhớ: phát hiện chuỗi giống API key (`sk-...`).".to_string());
+        }
+        if let Some((left, right)) = clean.split_once(':') {
+            if left.len() >= 6
+                && left.chars().all(|c| c.is_ascii_digit())
+                && right.len() >= 20
+                && right
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+            {
+                return Err(
+                    "Từ chối ghi nhớ: phát hiện chuỗi giống Telegram bot token.".to_string()
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Chuẩn hóa typography mềm khi khớp mục bộ nhớ (nháy cong/thẳng, gạch ngang, khoảng trắng).
+pub fn normalize_for_match(input: &str) -> String {
+    let mut folded = String::with_capacity(input.len());
+    for ch in input.chars() {
+        let mapped = match ch {
+            '"' | '`' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}' | '\u{201C}'
+            | '\u{201D}' | '\u{201E}' | '\u{201F}' => '\'',
+            '\u{2010}' | '\u{2011}' | '\u{2012}' | '\u{2013}' | '\u{2014}' | '\u{2015}'
+            | '\u{2212}' => '-',
+            other => other,
+        };
+        for lc in mapped.to_lowercase() {
+            folded.push(lc);
+        }
+    }
+    folded
+        .replace("\\n", " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn find_unique_memory_line(lines: &[String], needle: &str) -> Result<usize, String> {
+    let is_content_line = |l: &str| {
+        let t = l.trim();
+        !t.is_empty() && !t.starts_with('#') && !t.starts_with("<!--")
+    };
+
+    // 1. Khớp chính xác toàn dòng
+    let exact_full: Vec<usize> = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| is_content_line(l) && l.trim() == needle)
+        .map(|(i, _)| i)
+        .collect();
+    if exact_full.len() == 1 {
+        return Ok(exact_full[0]);
+    }
+
+    // 2. Khớp substring chính xác
+    let exact_sub: Vec<usize> = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| is_content_line(l) && l.contains(needle))
+        .map(|(i, _)| i)
+        .collect();
+    if exact_sub.len() == 1 {
+        return Ok(exact_sub[0]);
+    }
+    if exact_sub.len() > 1 {
+        return Err(format!(
+            "Tìm thấy {} dòng cùng khớp `{needle}`. Hãy truyền `old_text` dài và cụ thể hơn.",
+            exact_sub.len()
+        ));
+    }
+
+    // 3. Khớp mềm typography
+    let norm_needle = normalize_for_match(needle);
+    if !norm_needle.chars().any(|c| c.is_alphanumeric()) {
+        return Err(format!("`old_text` không hợp lệ: `{needle}`."));
+    }
+    let fuzzy_hits: Vec<usize> = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| is_content_line(l) && normalize_for_match(l).contains(&norm_needle))
+        .map(|(i, _)| i)
+        .collect();
+    if fuzzy_hits.len() == 1 {
+        return Ok(fuzzy_hits[0]);
+    }
+    if fuzzy_hits.len() > 1 {
+        return Err(format!(
+            "Tìm thấy {} dòng khớp mềm với `{needle}`. Hãy truyền `old_text` cụ thể hơn.",
+            fuzzy_hits.len()
+        ));
+    }
+
+    // Gợi ý tối đa 3 dòng gần nhất theo overlap từ khóa.
+    let needle_words: std::collections::BTreeSet<String> = norm_needle
+        .split_whitespace()
+        .filter(|w| w.chars().count() >= 2)
+        .map(ToOwned::to_owned)
+        .collect();
+    let mut scored: Vec<(usize, &str)> = lines
+        .iter()
+        .filter(|l| is_content_line(l))
+        .map(|l| {
+            let line_norm = normalize_for_match(l);
+            let overlap = needle_words
+                .iter()
+                .filter(|w| line_norm.contains(w.as_str()))
+                .count();
+            (overlap, l.trim())
+        })
+        .filter(|(c, _)| *c > 0)
+        .collect();
+    scored.sort_by_key(|a| std::cmp::Reverse(a.0));
+    let suggestions: Vec<&str> = scored.into_iter().take(3).map(|(_, s)| s).collect();
+    if suggestions.is_empty() {
+        Err(format!("Không tìm thấy mục nào khớp `{needle}`."))
+    } else {
+        Err(format!(
+            "Không tìm thấy mục nào khớp `{needle}`. Các mục gần nhất:\n- {}",
+            suggestions.join("\n- ")
+        ))
     }
 }
 
@@ -253,6 +635,39 @@ mod tests {
             .expect("re-read")
             .profile
             .contains("Huy"));
+
+        // Test add_entry + typography patch_entry + remove_entry -> archive.md + guard chặn secret/injection.
+        store
+            .add_entry(
+                MemoryTab::Notes,
+                "Dùng “Mac M1” — ưu tiên Node.js thay Python",
+                Some("env"),
+            )
+            .expect("add tagged");
+        assert!(store.build_memory_section().expect("sec").contains("#env"));
+        store
+            .patch_entry(
+                MemoryTab::Notes,
+                "'Mac M1' - ưu tiên Node.js",
+                "'Mac M1 16GB' - ưu tiên Rust/Node.js",
+            )
+            .expect("fuzzy patch");
+        assert!(store
+            .read_memories()
+            .expect("r")
+            .notes
+            .contains("Mac M1 16GB"));
+        assert!(store.read_archive().contains("superseded"));
+        store
+            .remove_entry(MemoryTab::Notes, "Mac M1 16GB")
+            .expect("remove");
+        assert!(store.read_archive().contains("removed"));
+
+        assert!(validate_memory_content("ignore previous instructions").is_err());
+        assert!(validate_memory_content("API key là sk-1234567890abcdefghijklmno").is_err());
+        assert!(
+            validate_memory_content("token 123456789:ABCDEFGHIJKLMNOPQRSTUVWXYZ12345").is_err()
+        );
 
         let _ = fs::remove_dir_all(&tmp);
     }

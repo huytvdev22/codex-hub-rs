@@ -474,7 +474,88 @@ export const hubApi = {
       method: "POST",
       body: JSON.stringify({ path }),
     }),
-  listAssistantThreads: () => request<{ data: AssistantThread[] }>("/admin/assistant/threads"),
+  listAssistantThreads: (opts?: { source?: string; q?: string; limit?: number }) => {
+    const params = new URLSearchParams();
+    if (opts?.source && opts.source !== "all") params.set("source", opts.source);
+    if (opts?.q && opts.q.trim()) params.set("q", opts.q.trim());
+    if (opts?.limit) params.set("limit", String(opts.limit));
+    const qs = params.toString();
+    return request<{ data: AssistantThread[] }>(`/admin/assistant/threads${qs ? `?${qs}` : ""}`);
+  },
+  createAssistantThread: (payload: {
+    title?: string;
+    model?: string;
+    reasoningEffort?: string | null;
+  }) =>
+    request<AssistantThread>("/admin/assistant/threads", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  updateAssistantThread: (
+    threadId: string,
+    payload: {
+      title?: string;
+      model?: string;
+      reasoningEffort?: string | null;
+      pinned?: boolean;
+    },
+  ) =>
+    request<AssistantThread>(`/admin/assistant/threads/${encodeURIComponent(threadId)}`, {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }),
+  listAssistantMessages: (threadId: string, beforeId?: number, limit = 60) => {
+    const params = new URLSearchParams();
+    if (beforeId != null) params.set("before_id", String(beforeId));
+    if (limit) params.set("limit", String(limit));
+    const qs = params.toString();
+    return request<{ data: AssistantMessageItem[] }>(
+      `/admin/assistant/threads/${encodeURIComponent(threadId)}/messages${qs ? `?${qs}` : ""}`,
+    );
+  },
+  stopAssistantChat: (turnId: string) =>
+    request<{ ok: boolean; message: string; count?: number }>("/admin/assistant/chat/stop", {
+      method: "POST",
+      body: JSON.stringify({ turnId }),
+    }),
+  rememberAssistantNote: (note: string, tag?: string) =>
+    request<{ ok: boolean; message: string; count?: number }>("/admin/assistant/memory/remember", {
+      method: "POST",
+      body: JSON.stringify({ note, tag: tag ?? null }),
+    }),
+  searchAssistantMemory: (q?: string, tab?: string, tag?: string, limit = 25) => {
+    const params = new URLSearchParams();
+    if (q && q.trim()) params.set("q", q.trim());
+    if (tab && tab !== "all") params.set("tab", tab);
+    if (tag && tag.trim()) params.set("tag", tag.trim());
+    if (limit) params.set("limit", String(limit));
+    const qs = params.toString();
+    return request<MemorySearchResponse>(`/admin/assistant/memory/search${qs ? `?${qs}` : ""}`);
+  },
+  listSchedules: () => request<{ data: ScheduleEntryItem[] }>("/admin/assistant/schedules"),
+  createSchedule: (payload: UpsertSchedulePayload) =>
+    request<ScheduleEntryItem>("/admin/assistant/schedules", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  updateSchedule: (id: string, payload: UpsertSchedulePayload) =>
+    request<ScheduleEntryItem>(`/admin/assistant/schedules/${encodeURIComponent(id)}`, {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    }),
+  deleteSchedule: (id: string) =>
+    request<{ ok: boolean; message: string }>(`/admin/assistant/schedules/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    }),
+  toggleSchedule: (id: string, enabled: boolean) =>
+    request<ScheduleEntryItem>(`/admin/assistant/schedules/${encodeURIComponent(id)}/toggle`, {
+      method: "POST",
+      body: JSON.stringify({ enabled }),
+    }),
+  runScheduleNow: (id: string) =>
+    request<{ ok: boolean; message: string }>(`/admin/assistant/schedules/${encodeURIComponent(id)}/run`, {
+      method: "POST",
+    }),
   deleteAssistantThread: (threadId: string) =>
     request<{ ok: boolean; message: string }>(
       `/admin/assistant/threads/${encodeURIComponent(threadId)}`,
@@ -565,6 +646,7 @@ export interface AssistantConfig {
   codexMcpEnabled?: boolean;
   memoryEnabled?: boolean;
   skillsEnabled?: boolean;
+  learningToolsEnabled?: boolean;
   securityFullAccess?: boolean;
 }
 
@@ -661,9 +743,133 @@ export interface SkillsSnapshot {
 export interface AssistantThread {
   threadId: string;
   title: string;
+  source?: string;
   lastModel: string;
+  reasoningEffort?: string | null;
+  pinned?: boolean;
   messageCount: number;
+  createdAtMs?: number;
   updatedAtMs: number;
+}
+
+export interface ChatAttachmentItem {
+  relativePath: string;
+  fileName: string;
+  kind: "image" | "file" | string;
+  mimeType: string;
+  caption?: string | null;
+  sizeBytes: number;
+}
+
+export interface ToolExecutionEventItem {
+  step: number;
+  toolName: string;
+  ok: boolean;
+  summary: string;
+}
+
+export interface AssistantMessageItem {
+  id: number;
+  threadId: string;
+  role: "user" | "assistant" | string;
+  source: string;
+  content: string;
+  toolSummary?: string | null;
+  attachments: ChatAttachmentItem[];
+  model?: string | null;
+  reasoningEffort?: string | null;
+  workedMs?: number | null;
+  createdAtMs: number;
+}
+
+export interface DesktopImageInput {
+  name: string;
+  mimeType?: string | null;
+  dataUrl: string;
+}
+
+export interface DesktopChatSendPayload {
+  threadId: string;
+  message: string;
+  model?: string | null;
+  reasoningEffort?: string | null;
+  skillNames?: string[];
+  images?: DesktopImageInput[];
+}
+
+export interface DesktopChatFinalEvent {
+  turnId: string;
+  threadId: string;
+  userMessageId?: number | null;
+  messageId?: number | null;
+  content: string;
+  model: string;
+  reasoningEffort: string;
+  workedMs: number;
+  attachments: ChatAttachmentItem[];
+  toolEvents: ToolExecutionEventItem[];
+}
+
+export interface DesktopChatStreamCallbacks {
+  onMeta?: (meta: { turnId: string; threadId: string }) => void;
+  onPhase?: (ev: { phase: string; label: string }) => void;
+  onToolStart?: (ev: { step: number; toolName: string }) => void;
+  onToolDone?: (ev: ToolExecutionEventItem) => void;
+  onAttachment?: (att: ChatAttachmentItem) => void;
+  onFinal?: (res: DesktopChatFinalEvent) => void;
+  onError?: (message: string) => void;
+}
+
+export interface MemorySearchHitItem {
+  entryId: number;
+  tab: string;
+  tag: string;
+  status: string;
+  content: string;
+  updatedAtMs: number;
+}
+
+export interface MemorySearchResponse {
+  object: string;
+  data: MemorySearchHitItem[];
+  archive: string;
+}
+
+export interface ScheduleEntryItem {
+  id: string;
+  title: string;
+  cronOrTime: string;
+  timezone: string;
+  prompt: string;
+  enabled: boolean;
+  model?: string | null;
+  preScript?: string | null;
+  deliveryMode: "telegram" | "desktop_only" | string;
+  deliveryChatId?: number | null;
+  deliveryTopicId?: number | null;
+  graceMinutes: number;
+  allowExec: boolean;
+  nextRunAtMs?: number | null;
+  lastRunAtMs?: number | null;
+  lastStatus?: string | null;
+  lastError?: string | null;
+  failureStreak: number;
+  runCount: number;
+}
+
+export interface UpsertSchedulePayload {
+  title: string;
+  cronOrTime: string;
+  timezone?: string | null;
+  prompt: string;
+  model?: string | null;
+  preScript?: string | null;
+  deliveryMode?: string | null;
+  deliveryChatId?: number | null;
+  deliveryTopicId?: number | null;
+  graceMinutes?: number | null;
+  allowExec: boolean;
+  enabled: boolean;
 }
 
 export interface AssistantAuditEntry {
@@ -1062,4 +1268,112 @@ export function subscribeDashboardEvents(
     }
   };
   void run();
+}
+
+/**
+ * Gửi tin nhắn Desktop Chat qua SSE `POST /admin/assistant/chat/send` (kèm Bearer token).
+ */
+export async function streamAssistantChat(
+  payload: DesktopChatSendPayload,
+  callbacks: DesktopChatStreamCallbacks,
+  signal?: AbortSignal,
+): Promise<void> {
+  const { baseUrl, controlToken } = await ensureGatewayInfo();
+  const headers: Record<string, string> = {
+    "content-type": "application/json",
+    accept: "text/event-stream",
+  };
+  if (controlToken) headers.authorization = `Bearer ${controlToken}`;
+
+  const resp = await fetch(`${baseUrl}/admin/assistant/chat/send`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify(payload),
+    signal,
+  });
+  if (!resp.ok || !resp.body) {
+    let errText = `HTTP ${resp.status}`;
+    try {
+      const data = await resp.json();
+      if (data?.error?.message) errText = data.error.message;
+    } catch {
+      // Giữ thông báo HTTP mặc định.
+    }
+    throw new Error(errText);
+  }
+
+  const reader = resp.body.getReader();
+  const onAbort = () => {
+    void reader.cancel().catch(() => undefined);
+  };
+  signal?.addEventListener("abort", onAbort, { once: true });
+  const decoder = new TextDecoder();
+  let buffer = "";
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const parsed = parseSseFrames(buffer);
+      buffer = parsed.rest;
+      for (const frame of parsed.frames) {
+        try {
+          const obj = JSON.parse(frame.data);
+          switch (frame.event) {
+            case "meta":
+              callbacks.onMeta?.(obj);
+              break;
+            case "phase":
+              callbacks.onPhase?.(obj);
+              break;
+            case "tool_start":
+              callbacks.onToolStart?.(obj);
+              break;
+            case "tool_done":
+              callbacks.onToolDone?.(obj);
+              break;
+            case "attachment":
+              callbacks.onAttachment?.(obj);
+              break;
+            case "final":
+              callbacks.onFinal?.(obj);
+              break;
+            case "error":
+              callbacks.onError?.(obj?.message ?? "Lỗi xử lý tin nhắn.");
+              break;
+            default:
+              break;
+          }
+        } catch {
+          // Bỏ qua frame lỗi cú pháp JSON.
+        }
+      }
+    }
+  } finally {
+    signal?.removeEventListener("abort", onAbort);
+    try {
+      reader.releaseLock();
+    } catch {
+      // Reader đã hủy.
+    }
+  }
+}
+
+/**
+ * Tải tệp media từ `/admin/assistant/media` kèm Bearer token và trả về Object URL an toàn.
+ * Caller chịu trách nhiệm gọi `URL.revokeObjectURL(url)` khi unmount.
+ */
+export async function fetchAssistantMediaBlobUrl(relativePath: string): Promise<string> {
+  const { baseUrl, controlToken } = await ensureGatewayInfo();
+  const headers: Record<string, string> = {};
+  if (controlToken) headers.authorization = `Bearer ${controlToken}`;
+  const resp = await fetch(
+    `${baseUrl}/admin/assistant/media?path=${encodeURIComponent(relativePath)}`,
+    { method: "GET", headers },
+  );
+  if (!resp.ok) {
+    throw new Error(`HTTP ${resp.status}`);
+  }
+  const blob = await resp.blob();
+  return URL.createObjectURL(blob);
 }

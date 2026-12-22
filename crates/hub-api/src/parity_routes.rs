@@ -87,6 +87,8 @@ pub struct AssistantConfigDto {
     pub skills_enabled: bool,
     #[serde(default)]
     pub security_full_access: bool,
+    #[serde(default = "default_asst_true")]
+    pub learning_tools_enabled: bool,
 }
 
 fn default_asst_true() -> bool {
@@ -289,6 +291,7 @@ pub async fn admin_get_assistant(State(state): State<ApiAppState>) -> Response {
             memory_enabled: c.memory_enabled,
             skills_enabled: c.skills_enabled,
             security_full_access: c.security_full_access,
+            learning_tools_enabled: c.learning_tools_enabled,
         })
         .into_response(),
         Err(err) => err_resp(&err),
@@ -331,6 +334,7 @@ pub async fn admin_update_assistant(
         memory_enabled: dto.memory_enabled,
         skills_enabled: dto.skills_enabled,
         security_full_access: dto.security_full_access,
+        learning_tools_enabled: dto.learning_tools_enabled,
     };
     match state.assistant.save_config(&cfg) {
         Ok(()) => Json(AssistantConfigDto {
@@ -343,6 +347,7 @@ pub async fn admin_update_assistant(
             memory_enabled: cfg.memory_enabled,
             skills_enabled: cfg.skills_enabled,
             security_full_access: cfg.security_full_access,
+            learning_tools_enabled: cfg.learning_tools_enabled,
         })
         .into_response(),
         Err(err) => err_resp(&err),

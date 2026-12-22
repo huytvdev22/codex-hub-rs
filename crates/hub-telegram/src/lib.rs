@@ -22,7 +22,10 @@ use api_client::{
     escape_telegram_html, is_retryable_setup_error, sanitize_token, InlineButton,
     InlineKeyboardMarkup, TelegramApiClient, TelegramParseMode,
 };
-use hub_assistant::{AssistantChatOptions, AssistantService, MemoryTab, SkillItem};
+use hub_assistant::{
+    AssistantChatOptions, AssistantService, AssistantTurnEvent, ChatAttachment, MemoryTab,
+    ScheduleDeliverySink, ScheduleEntry, SkillItem,
+};
 use hub_browser_host::ProfileStore;
 use hub_codex_integration::{list_mcp_servers, McpToolPolicy, McpTransport};
 use hub_core::{atomic_write_private_file, HubError, ProviderId};
@@ -983,6 +986,10 @@ async fn handle_slash_command(
             send_approval_view(inner, api, token, chat_id, topic_id, user_id, None).await;
             true
         }
+        "/cron" => {
+            send_cron_view(inner, api, token, chat_id, topic_id, None).await;
+            true
+        }
         _ => false,
     }
 }
@@ -1226,6 +1233,12 @@ async fn handle_callback_query(
             )
             .await;
         }
+        "cron" => {
+            handle_cron_callback(
+                inner, api, token, cb_id, chat_id, topic_id, message_id, rest,
+            )
+            .await;
+        }
         _ => {
             let _ = api.answer_callback_query(token, cb_id, None, false).await;
         }
@@ -1425,6 +1438,10 @@ async fn handle_menu_command_callback(
         "approval" => {
             let _ = api.answer_callback_query(token, cb_id, None, false).await;
             send_approval_view(inner, api, token, chat_id, topic_id, user_id, message_id).await;
+        }
+        "cron" => {
+            let _ = api.answer_callback_query(token, cb_id, None, false).await;
+            send_cron_view(inner, api, token, chat_id, topic_id, message_id).await;
         }
         _ => {
             let _ = api
@@ -2421,7 +2438,8 @@ async fn run_assistant_turn(
         })
     };
 
-    // Theo dõi pha sống từ `WebTurnEngine::subscribe_live_turns()` để cập nhật placeholder.
+    // Theo dõi pha sống từ `WebTurnEngine::subscribe_live_turns()` và tool call từ `progress_tx`.
+    let (tool_tx, mut tool_rx) = tokio::sync::mpsc::unbounded_channel::<AssistantTurnEvent>();
     let progress_task = {
         let mut live_rx = inner.assistant.engine().subscribe_live_turns();
         let api_p = api.clone();
@@ -2435,53 +2453,63 @@ async fn run_assistant_turn(
         tokio::spawn(async move {
             let mut last_phase = String::new();
             loop {
-                let evt = tokio::select! {
+                let next_label: Option<String> = tokio::select! {
                     _ = done_rx.changed() => break,
+                    tool_evt = tool_rx.recv() => match tool_evt {
+                        Some(AssistantTurnEvent::ToolStart { step, tool_name }) => {
+                            Some(format!("🔧 Bước {step}: đang gọi {tool_name}..."))
+                        }
+                        Some(AssistantTurnEvent::ToolDone { step, tool_name, ok, .. }) => {
+                            let mark = if ok { "✅" } else { "⚠️" };
+                            Some(format!("{mark} Bước {step}: xong {tool_name}"))
+                        }
+                        Some(AssistantTurnEvent::Attachment(_)) => None,
+                        None => None,
+                    },
                     r = live_rx.recv() => match r {
-                        Ok(e) => e,
+                        Ok(LiveTurnEvent::Updated { turn_id: id, state }) if id == turn_id_p => {
+                            Some(phase_label_vi(state).to_string())
+                        }
+                        Ok(LiveTurnEvent::Finished { turn_id: id }) if id == turn_id_p => break,
+                        Ok(_) => None,
                         Err(_) => break,
                     }
                 };
-                match evt {
-                    LiveTurnEvent::Updated { turn_id: id, state } if id == turn_id_p => {
-                        let lbl = phase_label_vi(state);
-                        if lbl == last_phase {
-                            continue;
-                        }
-                        last_phase = lbl.to_string();
-                        if let Ok(mut act) = inner_p.active_turns_by_thread.lock() {
-                            if let Some(a) = act.get_mut(&thread_key_p) {
-                                a.status_line = lbl.to_string();
-                            }
-                        }
-                        let is_dirty = inner_p
-                            .active_placeholder_by_thread
-                            .lock()
-                            .ok()
-                            .and_then(|m| m.get(&thread_key_p).map(|(_, d)| *d))
-                            .unwrap_or(true);
-                        if let (Some(pid), false) = (placeholder_id, is_dirty) {
-                            let html = format_live_progress_html(
-                                &model_p,
-                                &effort_label,
-                                lbl,
-                                started_at.elapsed().as_millis() as u64,
-                            );
-                            let _ = api_p
-                                .edit_message_text(
-                                    &token_p,
-                                    chat_id,
-                                    pid,
-                                    &html,
-                                    Some(TelegramParseMode::Html),
-                                    None,
-                                    Some(&stop_kb_p),
-                                )
-                                .await;
+                if let Some(lbl) = next_label {
+                    if lbl == last_phase {
+                        continue;
+                    }
+                    last_phase = lbl.clone();
+                    if let Ok(mut act) = inner_p.active_turns_by_thread.lock() {
+                        if let Some(a) = act.get_mut(&thread_key_p) {
+                            a.status_line = lbl.clone();
                         }
                     }
-                    LiveTurnEvent::Finished { turn_id: id } if id == turn_id_p => break,
-                    _ => {}
+                    let is_dirty = inner_p
+                        .active_placeholder_by_thread
+                        .lock()
+                        .ok()
+                        .and_then(|m| m.get(&thread_key_p).map(|(_, d)| *d))
+                        .unwrap_or(true);
+                    if let (Some(pid), false) = (placeholder_id, is_dirty) {
+                        let html = format_live_progress_html(
+                            &model_p,
+                            &effort_label,
+                            &lbl,
+                            started_at.elapsed().as_millis() as u64,
+                        );
+                        let _ = api_p
+                            .edit_message_text(
+                                &token_p,
+                                chat_id,
+                                pid,
+                                &html,
+                                Some(TelegramParseMode::Html),
+                                None,
+                                Some(&stop_kb_p),
+                            )
+                            .await;
+                    }
                 }
             }
         })
@@ -2511,8 +2539,13 @@ async fn run_assistant_turn(
                 reasoning_effort: effort.as_deref(),
                 extra_instructions: skill_instructions.as_deref(),
                 channel_context: Some(&channel_context),
+                source: Some("telegram"),
                 images: inbox_images,
                 builtin_tools: Some(builtin_tools),
+                progress_tx: Some(tool_tx),
+                default_delivery_chat_id: Some(chat_id),
+                default_delivery_topic_id: topic_id,
+                ..AssistantChatOptions::default()
             },
         )
         .await;
@@ -3118,6 +3151,295 @@ fn complete_pairing_inner(
         .assistant
         .append_audit("telegram", "pair_chat", &format!("chat_id={chat_id}"), true);
     Ok(true)
+}
+
+async fn send_cron_view(
+    inner: &BridgeInner,
+    api: &TelegramApiClient,
+    token: &str,
+    chat_id: i64,
+    topic_id: Option<i64>,
+    edit_message_id: Option<i64>,
+) {
+    let jobs = inner.assistant.schedules().list();
+    let mut lines = vec!["⏰ <b>Lịch chạy tự động (Cron)</b>".to_string()];
+    let mut rows: Vec<Vec<InlineButton>> = Vec::new();
+    if jobs.is_empty() {
+        lines.push("Hiện chưa có lịch nào. Bạn có thể nhắn tự nhiên: <i>\"Mỗi 8h sáng nhắc mình kiểm tra quota\"</i>.".into());
+    } else {
+        for j in jobs.iter().take(12) {
+            let badge = if j.enabled { "🟢 ON" } else { "⏸ PAUSED" };
+            let last = j.last_status.as_deref().unwrap_or("chưa chạy");
+            lines.push(format!(
+                "• {badge} <b>{}</b> (<code>{}</code>)\n  Lịch: <code>{}</code> ({}) · Gần nhất: {} · Lỗi: {}",
+                escape_telegram_html(&j.title),
+                escape_telegram_html(&j.id),
+                escape_telegram_html(&j.cron_or_time),
+                escape_telegram_html(&j.timezone),
+                escape_telegram_html(last),
+                j.failure_streak
+            ));
+            let toggle_label = if j.enabled {
+                format!("⏸ {}", truncate_chars(&j.title, 12))
+            } else {
+                format!("▶️ {}", truncate_chars(&j.title, 12))
+            };
+            rows.push(vec![
+                InlineButton {
+                    text: toggle_label,
+                    callback_data: format!("cron:tg:{}", j.id),
+                },
+                InlineButton {
+                    text: "⚡ Chạy".into(),
+                    callback_data: format!("cron:run:{}", j.id),
+                },
+                InlineButton {
+                    text: "🗑".into(),
+                    callback_data: format!("cron:del:{}", j.id),
+                },
+            ]);
+        }
+    }
+    rows.push(vec![
+        InlineButton {
+            text: "🔄 Làm mới".into(),
+            callback_data: "cron:rf".into(),
+        },
+        menu_back_button(),
+    ]);
+    let markup = InlineKeyboardMarkup {
+        inline_keyboard: rows,
+    };
+    let text = lines.join("\n");
+    if let Some(mid) = edit_message_id {
+        let _ = api
+            .edit_message_text(
+                token,
+                chat_id,
+                mid,
+                &text,
+                Some(TelegramParseMode::Html),
+                None,
+                Some(&markup),
+            )
+            .await;
+    } else {
+        let _ = api
+            .send_message(
+                token,
+                chat_id,
+                topic_id,
+                &text,
+                Some(TelegramParseMode::Html),
+                None,
+                Some(&markup),
+                None,
+            )
+            .await;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_cron_callback(
+    inner: &Arc<BridgeInner>,
+    api: &Arc<TelegramApiClient>,
+    token: &str,
+    cb_id: &str,
+    chat_id: i64,
+    topic_id: Option<i64>,
+    message_id: Option<i64>,
+    rest: &str,
+) {
+    let store = inner.assistant.schedules();
+    if rest == "rf" {
+        let _ = api
+            .answer_callback_query(token, cb_id, Some("Đã làm mới."), false)
+            .await;
+        send_cron_view(inner, api, token, chat_id, topic_id, message_id).await;
+        return;
+    }
+    if let Some(id) = rest.strip_prefix("tg:") {
+        let next_enabled = store.get(id).is_some_and(|j| !j.enabled);
+        let msg = match store.set_enabled(id, next_enabled) {
+            Ok(Some(_)) => {
+                if next_enabled {
+                    "Đã bật lại lịch."
+                } else {
+                    "Đã tạm dừng lịch."
+                }
+            }
+            _ => "Không tìm thấy lịch.",
+        };
+        let _ = api
+            .answer_callback_query(token, cb_id, Some(msg), false)
+            .await;
+        send_cron_view(inner, api, token, chat_id, topic_id, message_id).await;
+        return;
+    }
+    if let Some(id) = rest.strip_prefix("del:") {
+        let ok = store.delete(id).unwrap_or(false);
+        let _ = api
+            .answer_callback_query(
+                token,
+                cb_id,
+                Some(if ok {
+                    "Đã xóa lịch."
+                } else {
+                    "Không tìm thấy lịch."
+                }),
+                false,
+            )
+            .await;
+        send_cron_view(inner, api, token, chat_id, topic_id, message_id).await;
+        return;
+    }
+    if let Some(id) = rest.strip_prefix("run:") {
+        let _ = api
+            .answer_callback_query(token, cb_id, Some("Đang kích hoạt chạy ngay..."), false)
+            .await;
+        let asst = inner.assistant.clone();
+        let job_id = id.to_string();
+        tokio::spawn(async move {
+            let _ = asst.run_schedule_now(&job_id).await;
+        });
+        return;
+    }
+    let _ = api.answer_callback_query(token, cb_id, None, false).await;
+}
+
+#[async_trait::async_trait]
+impl ScheduleDeliverySink for TelegramBridge {
+    async fn deliver_schedule_result(
+        &self,
+        job: &ScheduleEntry,
+        text: &str,
+        attachments: &[ChatAttachment],
+        _is_alert: bool,
+    ) -> Result<(), String> {
+        let cfg = self.get_config().map_err(|e| e.to_string())?;
+        let token = cfg.bot_token.trim();
+        if token.is_empty() {
+            return Err("Chưa cấu hình bot_token Telegram.".to_string());
+        }
+        let Some(chat_id) = job
+            .delivery_chat_id
+            .or_else(|| cfg.allowed_chat_ids.first().copied())
+        else {
+            return Err("Chưa có chat_id đích để gửi kết quả lịch chạy.".to_string());
+        };
+        let topic_id = job.delivery_topic_id;
+        let api = TelegramApiClient::new(cfg.effective_api_base(), 30);
+        let empty_kb = InlineKeyboardMarkup::empty();
+        if text.chars().count() <= LONG_MESSAGE_THRESHOLD {
+            if let Some(md_v2) = convert_markdown_to_telegram_v2(text) {
+                if md_v2.chars().count() <= 4_096 {
+                    deliver_final_text(
+                        &api,
+                        token,
+                        chat_id,
+                        topic_id,
+                        None,
+                        None,
+                        &md_v2,
+                        Some(TelegramParseMode::MarkdownV2),
+                        Some(text),
+                        &empty_kb,
+                    )
+                    .await;
+                } else {
+                    deliver_final_text(
+                        &api,
+                        token,
+                        chat_id,
+                        topic_id,
+                        None,
+                        None,
+                        &escape_telegram_html(text),
+                        Some(TelegramParseMode::Html),
+                        Some(text),
+                        &empty_kb,
+                    )
+                    .await;
+                }
+            } else {
+                deliver_final_text(
+                    &api,
+                    token,
+                    chat_id,
+                    topic_id,
+                    None,
+                    None,
+                    &escape_telegram_html(text),
+                    Some(TelegramParseMode::Html),
+                    Some(text),
+                    &empty_kb,
+                )
+                .await;
+            }
+        } else {
+            let excerpt: String = text.chars().take(1_500).collect();
+            let _ = api
+                .send_message(
+                    token,
+                    chat_id,
+                    topic_id,
+                    &format!(
+                        "{}...\n\n📄 <i>Nội dung đầy đủ được đính kèm bên dưới.</i>",
+                        escape_telegram_html(&excerpt)
+                    ),
+                    Some(TelegramParseMode::Html),
+                    Some(text),
+                    None,
+                    None,
+                )
+                .await;
+            let _ = api
+                .send_document_bytes(
+                    token,
+                    chat_id,
+                    topic_id,
+                    &format!("cron-{}.md", job.id),
+                    "text/markdown; charset=utf-8",
+                    text.as_bytes().to_vec(),
+                    None,
+                )
+                .await;
+        }
+        for att in attachments {
+            if let Ok(full_path) =
+                hub_assistant::resolve_safe_inbox_file(&self.inner.hub_home, &att.relative_path)
+            {
+                if let Ok(bytes) = fs::read(&full_path) {
+                    if att.kind == "image" && bytes.len() <= 10 * 1024 * 1024 {
+                        let _ = api
+                            .send_photo_bytes(
+                                token,
+                                chat_id,
+                                topic_id,
+                                &att.file_name,
+                                &att.mime_type,
+                                bytes,
+                                att.caption.as_deref(),
+                            )
+                            .await;
+                    } else {
+                        let _ = api
+                            .send_document_bytes_plain(
+                                token,
+                                chat_id,
+                                topic_id,
+                                &att.file_name,
+                                &att.mime_type,
+                                bytes,
+                                att.caption.as_deref(),
+                            )
+                            .await;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 fn unix_now_ms() -> u64 {

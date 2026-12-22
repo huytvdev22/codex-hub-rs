@@ -17,6 +17,10 @@ const ASSISTANT_CORE_TOOLS: &[&str] = &[
     "list_dir",
     "search_files",
     "grep_code",
+    "memory_manage",
+    "session_search",
+    "skill_manage",
+    "cronjob_manage",
 ];
 
 /// Dữ liệu chênh lệch công cụ (và lỗi schema nếu có) giữa lượt trước và lượt hiện tại.
@@ -212,6 +216,20 @@ pub fn compact_short_description(
             "Mở khóa các công cụ Deferred theo tên server (1 server mỗi lần).".to_string()
         }
         "view_image" => "Xem nội dung ảnh cục bộ từ đường dẫn trên máy.".to_string(),
+        "memory_manage" => {
+            "Đọc tìm kiếm hoặc cập nhật bộ nhớ dài hạn (add/patch/remove/search).".to_string()
+        }
+        "session_search" => {
+            "Tìm kiếm lịch sử hội thoại cũ (FTS5 có dấu & không dấu) hoặc đọc theo thread_id."
+                .to_string()
+        }
+        "skill_manage" => {
+            "Tạo, sửa hoặc lưu trữ kỹ năng riêng trong ~/.codex-hub/skills/.".to_string()
+        }
+        "cronjob_manage" => {
+            "Quản lý lịch chạy tự động (list/create/update/pause/resume/run_now/delete)."
+                .to_string()
+        }
         _ => {
             let first = tool
                 .description()

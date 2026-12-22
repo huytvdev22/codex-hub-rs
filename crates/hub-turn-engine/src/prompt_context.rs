@@ -30,6 +30,7 @@ const IGNORED_SKILL_DIR_NAMES: &[&str] = &[
     ".next",
     ".nuxt",
     ".venv",
+    ".archive",
     "venv",
     "node_modules",
     "dist",

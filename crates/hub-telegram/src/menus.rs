@@ -26,6 +26,7 @@ pub fn default_bot_commands() -> Vec<TelegramBotCommand> {
         ("memory", "Xem bộ nhớ trợ lý"),
         ("remember", "Ghi nhớ nhanh vào notes.md"),
         ("limits", "Xem quota tài khoản AI Web"),
+        ("cron", "Xem & quản lý lịch chạy tự động"),
         ("model", "Đổi model AI cho luồng hiện tại"),
         ("approval", "Chọn chế độ duyệt thao tác (ask/auto/full)"),
         ("new", "Bắt đầu cuộc hội thoại mới"),
@@ -71,6 +72,7 @@ pub fn build_command_menu_markup() -> InlineKeyboardMarkup {
             ],
             vec![
                 btn("❓ Trợ giúp", "cmd:help"),
+                btn("⏰ Lịch chạy", "cmd:cron"),
                 btn("📌 Ghim Menu lên đầu", "cmd:pin"),
             ],
         ],
@@ -91,6 +93,7 @@ pub fn build_welcome_help_html() -> String {
         "• /memory — Xem bộ nhớ trợ lý (notes, profile, preferences)",
         "• /remember &lt;nội dung&gt; — Ghi nhớ nhanh vào notes.md",
         "• /limits — Xem quota tài khoản AI Web",
+        "• /cron — Xem, bật/tắt &amp; chạy ngay lịch tự động",
         "• /model — Chọn model AI cho luồng này",
         "• /approval (hoặc /approve) — Chọn chế độ duyệt thao tác (Ask / Approve for me / Full access)",
         "• /new — Tạo phiên hội thoại mới",
@@ -355,11 +358,11 @@ mod tests {
 
     #[test]
     fn parses_commands_mentions_and_builds_menu() {
-        assert_eq!(default_bot_commands().len(), 14);
+        assert_eq!(default_bot_commands().len(), 15);
         let menu = build_command_menu_markup();
         assert_eq!(menu.inline_keyboard.len(), 5);
         let total_btns: usize = menu.inline_keyboard.iter().map(|r| r.len()).sum();
-        assert_eq!(total_btns, 14);
+        assert_eq!(total_btns, 15);
 
         assert_eq!(
             parse_slash_command("/menu@MyHubBot arg"),

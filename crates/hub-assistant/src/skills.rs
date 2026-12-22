@@ -29,6 +29,7 @@ const IGNORED_DIR_NAMES: &[&str] = &[
     ".next",
     ".nuxt",
     ".venv",
+    ".archive",
     "venv",
     "node_modules",
     "dist",
@@ -395,6 +396,204 @@ impl SkillsManager {
             })
             .unwrap_or_default()
     }
+
+    /// Tạo mới skill do Assistant tự đúc kết — CHỈ cho phép ghi vào `~/.codex-hub/skills/<name>/SKILL.md`.
+    pub fn create_skill(
+        &self,
+        raw_name: &str,
+        raw_description: &str,
+        raw_body: &str,
+    ) -> Result<SkillItem, String> {
+        let name = validate_managed_skill_name(raw_name)?;
+        let desc = raw_description
+            .replace(['\r', '\n'], " ")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if desc.is_empty() {
+            return Err("Thiếu `description` ngắn gọn cho skill mới.".to_string());
+        }
+        if desc.chars().count() > 120 {
+            return Err("`description` của skill tối đa 120 ký tự.".to_string());
+        }
+        let body = raw_body.trim();
+        if body.is_empty() {
+            return Err("Thiếu nội dung `content` hướng dẫn cho skill mới.".to_string());
+        }
+        validate_skill_body(body)?;
+
+        let root = self.bundled_dir();
+        ensure_private_dir(&root).map_err(|e| e.to_string())?;
+        let skill_dir = root.join(&name);
+        let skill_md = skill_dir.join("SKILL.md");
+        if skill_md.exists() {
+            return Err(format!(
+                "Skill `{name}` đã tồn tại trong ~/.codex-hub/skills/. Hãy dùng action=`patch` để cập nhật."
+            ));
+        }
+        ensure_private_dir(&skill_dir).map_err(|e| e.to_string())?;
+        let safe_desc = desc.replace('"', "'");
+        let full_md = format!("---\nname: {name}\ndescription: \"{safe_desc}\"\n---\n\n{body}\n");
+        atomic_write_private_file(&skill_md, full_md.as_bytes()).map_err(|e| e.to_string())?;
+
+        Ok(SkillItem {
+            id: format!("hub:{name}"),
+            name,
+            description: desc,
+            path: skill_md.display().to_string(),
+            source: "hub".to_string(),
+            enabled: true,
+            bundled: false,
+        })
+    }
+
+    /// Cập nhật một đoạn trong `SKILL.md` — CHỈ cho phép sửa skill thuộc `~/.codex-hub/skills/`.
+    pub fn patch_skill(
+        &self,
+        raw_name: &str,
+        old_text: &str,
+        new_text: &str,
+    ) -> Result<SkillItem, String> {
+        let name = validate_managed_skill_name(raw_name)?;
+        let target = self.bundled_dir().join(&name).join("SKILL.md");
+        if !target.is_file() {
+            return Err(format!(
+                "Chỉ được sửa skill thuộc ~/.codex-hub/skills/. Không tìm thấy `{name}` trong thư mục hub."
+            ));
+        }
+        let needle = old_text.trim();
+        if needle.is_empty() {
+            return Err("Thiếu `old_text` cần thay thế trong SKILL.md.".to_string());
+        }
+        validate_skill_body(new_text)?;
+        let existing = fs::read_to_string(&target)
+            .map_err(|e| format!("Không đọc được SKILL.md của `{name}`: {e}"))?;
+        let count = existing.matches(needle).count();
+        if count == 0 {
+            return Err(format!(
+                "Không tìm thấy đoạn `old_text` trong skill `{name}`."
+            ));
+        }
+        if count > 1 {
+            return Err(format!(
+                "Đoạn `old_text` xuất hiện {count} lần trong skill `{name}`. Hãy truyền ngữ cảnh dài hơn."
+            ));
+        }
+        let updated = existing.replacen(needle, new_text, 1);
+        atomic_write_private_file(&target, updated.as_bytes()).map_err(|e| e.to_string())?;
+        let (parsed_name, parsed_desc) = parse_frontmatter_inline(&updated, &name);
+        Ok(SkillItem {
+            id: format!("hub:{name}"),
+            name: parsed_name,
+            description: parsed_desc,
+            path: target.display().to_string(),
+            source: "hub".to_string(),
+            enabled: true,
+            bundled: false,
+        })
+    }
+
+    /// Lưu trữ skill (chuyển sang `~/.codex-hub/skills/.archive/<name>-<ts>/`) — không xóa vĩnh viễn.
+    pub fn delete_skill(&self, raw_name: &str) -> Result<String, String> {
+        let name = validate_managed_skill_name(raw_name)?;
+        if BUNDLED_SKILLS.iter().any(|(b, _)| *b == name) {
+            return Err(format!(
+                "Không thể xóa bundled skill `{name}`. Bạn có thể tắt nó trong Ecosystem → Skills."
+            ));
+        }
+        let skill_dir = self.bundled_dir().join(&name);
+        if !skill_dir.is_dir() {
+            return Err(format!(
+                "Chỉ được xóa skill thuộc ~/.codex-hub/skills/. Không tìm thấy `{name}`."
+            ));
+        }
+        let archive_root = self.bundled_dir().join(".archive");
+        ensure_private_dir(&archive_root).map_err(|e| e.to_string())?;
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let dest = archive_root.join(format!("{name}-{ts}"));
+        fs::rename(&skill_dir, &dest)
+            .map_err(|e| format!("Không lưu trữ được skill `{name}`: {e}"))?;
+        Ok(format!(
+            "Đã lưu trữ skill `{name}` tại {} (có thể khôi phục khi cần).",
+            dest.display()
+        ))
+    }
+}
+
+fn validate_managed_skill_name(raw: &str) -> Result<String, String> {
+    let name = raw.trim().to_ascii_lowercase();
+    if name.is_empty() || name.len() > 64 {
+        return Err("Tên skill phải dài từ 1..64 ký tự.".to_string());
+    }
+    if name.contains("..") || name.contains('/') || name.contains('\\') {
+        return Err("Tên skill không được chứa `/`, `\\` hoặc `..`.".to_string());
+    }
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return Err("Tên skill rỗng.".to_string());
+    };
+    if !first.is_ascii_alphanumeric() {
+        return Err("Tên skill phải bắt đầu bằng chữ cái hoặc chữ số ASCII.".to_string());
+    }
+    if !chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')) {
+        return Err("Tên skill chỉ chấp nhận chữ thường a-z, số 0-9, `.`, `_`, `-`.".to_string());
+    }
+    Ok(name)
+}
+
+fn parse_frontmatter_inline(raw: &str, fallback_name: &str) -> (String, String) {
+    let mut name = fallback_name.to_string();
+    let mut description = String::new();
+    let trimmed = raw.trim_start();
+    if let Some(rest) = trimmed.strip_prefix("---") {
+        if let Some((front, _)) = rest.split_once("\n---") {
+            for line in front.lines() {
+                let l = line.trim();
+                if let Some(v) = l.strip_prefix("name:") {
+                    let val = v.trim().trim_matches('"').trim_matches('\'');
+                    if !val.is_empty() {
+                        name = val.to_string();
+                    }
+                } else if let Some(v) = l.strip_prefix("description:") {
+                    description = v.trim().trim_matches('"').trim_matches('\'').to_string();
+                }
+            }
+        }
+    }
+    (name, description)
+}
+
+fn validate_skill_body(body: &str) -> Result<(), String> {
+    if body.chars().count() > 24_000 {
+        return Err("Nội dung skill quá dài (tối đa 24.000 ký tự).".to_string());
+    }
+    let lower = body.replace('\\', "/").to_ascii_lowercase();
+    let blocked = [
+        ".ssh/id_rsa",
+        ".ssh/id_ed25519",
+        ".codex-hub/telegram.json",
+        ".codex/auth.json",
+        ".codex/config.toml",
+        "rm -rf /",
+        "rm -rf ~",
+        "mkfs.",
+        "curl ",
+        "-----begin ",
+    ];
+    for pat in blocked {
+        if lower.contains(pat) {
+            if pat == "curl " && !(lower.contains("| sh") || lower.contains("| bash")) {
+                continue;
+            }
+            return Err(format!(
+                "Từ chối lưu skill: phát hiện mẫu không an toàn (`{pat}`)."
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn collect_skill_files(
@@ -490,6 +689,31 @@ mod tests {
             .resolve_allowed_open_dir(&nested_skill.display().to_string())
             .is_ok());
         assert!(mgr.resolve_allowed_open_dir("/etc").is_err());
+
+        // Test create/patch/delete skill (archive).
+        let created = mgr
+            .create_skill(
+                "daily-digest",
+                "Tóm tắt tin tức sáng",
+                "# Daily Digest\nBước 1",
+            )
+            .expect("create skill");
+        assert_eq!(created.source, "hub");
+        let patched = mgr
+            .patch_skill("daily-digest", "Bước 1", "Bước 1: Đọc RSS")
+            .expect("patch skill");
+        assert!(fs::read_to_string(&patched.path)
+            .expect("read")
+            .contains("Đọc RSS"));
+        assert!(mgr.create_skill("../escape", "bad", "body").is_err());
+        assert!(mgr.delete_skill("codex-hub-bridge").is_err());
+        mgr.delete_skill("daily-digest").expect("archive skill");
+        assert!(!mgr
+            .scan_skills()
+            .expect("rescan")
+            .skills
+            .iter()
+            .any(|s| s.name == "daily-digest"));
 
         let _ = fs::remove_dir_all(&tmp);
     }

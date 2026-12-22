@@ -1,0 +1,1232 @@
+//! Kho lưu trữ SQLite + FTS5 cục bộ (`~/.codex-hub/assistant.db`, quyền `0600`)
+//! cho hội thoại Assistant hợp nhất (Desktop / Telegram / Cron / API) và derived index của Memory.
+//!
+//! Nguyên tắc:
+//! - Markdown (`~/.codex-hub/memory/*.md`) là Single Source of Truth; `memory_index` chỉ là chỉ mục dẫn xuất.
+//! - Không giữ `MutexGuard<Connection>` qua `.await`; mọi hàm đều đồng bộ, ngắn gọn và an toàn luồng.
+//! - Tìm kiếm FTS5 chuẩn hóa Tiếng Việt không dấu (`content_folded`) và hạ hạng `source = 'cron'`.
+
+use crate::media_inbox::ChatAttachment;
+use crate::memory::{MemoryFilesStore, MemoryTab};
+use crate::AssistantThreadSummary;
+use hub_core::{ensure_private_dir, HubError};
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub const ASSISTANT_DB_FILE: &str = "assistant.db";
+const LEGACY_THREADS_FILE: &str = "assistant-threads.json";
+const MAX_SEARCH_CONTENT_CHARS: usize = 1_500;
+
+/// Bản ghi tin nhắn đầy đủ lưu trong `assistant.db`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AssistantMessageRecord {
+    pub id: i64,
+    pub thread_id: String,
+    pub role: String,
+    pub source: String,
+    pub content: String,
+    #[serde(default)]
+    pub tool_summary: Option<String>,
+    #[serde(default)]
+    pub attachments: Vec<ChatAttachment>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
+    #[serde(default)]
+    pub worked_ms: Option<u64>,
+    pub created_at_ms: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewAssistantMessage<'a> {
+    pub thread_id: &'a str,
+    pub role: &'a str,
+    pub source: &'a str,
+    pub content: &'a str,
+    pub tool_summary: Option<&'a str>,
+    pub attachments: &'a [ChatAttachment],
+    pub model: Option<&'a str>,
+    pub reasoning_effort: Option<&'a str>,
+    pub worked_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MemorySearchHit {
+    pub entry_id: i64,
+    pub tab: String,
+    pub tag: String,
+    pub status: String,
+    pub content: String,
+    pub updated_at_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionSearchHit {
+    pub message_id: i64,
+    pub thread_id: String,
+    pub thread_title: String,
+    pub role: String,
+    pub source: String,
+    pub snippet: String,
+    pub created_at_ms: u64,
+}
+
+/// Giao diện trừu tượng tìm kiếm bộ nhớ & hội thoại (mặc định: `SqliteFts5Backend`).
+pub trait MemorySearchBackend: Send + Sync {
+    fn search_memory(
+        &self,
+        query: &str,
+        tab_filter: Option<MemoryTab>,
+        tag_filter: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<MemorySearchHit>, HubError>;
+
+    fn search_sessions(
+        &self,
+        query: &str,
+        thread_filter: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<SessionSearchHit>, HubError>;
+}
+
+/// Chuẩn hóa chuỗi Tiếng Việt về chữ thường không dấu để FTS5 khớp cả có dấu lẫn không dấu.
+pub fn fold_vietnamese_search(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        let mapped = match ch {
+            'á' | 'à' | 'ả' | 'ã' | 'ạ' | 'ă' | 'ắ' | 'ằ' | 'ẳ' | 'ẵ' | 'ặ' | 'â' | 'ấ' | 'ầ'
+            | 'ẩ' | 'ẫ' | 'ậ' | 'Á' | 'À' | 'Ả' | 'Ã' | 'Ạ' | 'Ă' | 'Ắ' | 'Ằ' | 'Ẳ' | 'Ẵ' | 'Ặ'
+            | 'Â' | 'Ấ' | 'Ầ' | 'Ẩ' | 'Ẫ' | 'Ậ' => 'a',
+            'đ' | 'Đ' => 'd',
+            'é' | 'è' | 'ẻ' | 'ẽ' | 'ẹ' | 'ê' | 'ế' | 'ề' | 'ể' | 'ễ' | 'ệ' | 'É' | 'È' | 'Ẻ'
+            | 'Ẽ' | 'Ẹ' | 'Ê' | 'Ế' | 'Ề' | 'Ể' | 'Ễ' | 'Ệ' => 'e',
+            'í' | 'ì' | 'ỉ' | 'ĩ' | 'ị' | 'Í' | 'Ì' | 'Ỉ' | 'Ĩ' | 'Ị' => 'i',
+            'ó' | 'ò' | 'ỏ' | 'õ' | 'ọ' | 'ô' | 'ố' | 'ồ' | 'ổ' | 'ỗ' | 'ộ' | 'ơ' | 'ớ' | 'ờ'
+            | 'ở' | 'ỡ' | 'ợ' | 'Ó' | 'Ò' | 'Ỏ' | 'Õ' | 'Ọ' | 'Ô' | 'Ố' | 'Ồ' | 'Ổ' | 'Ỗ' | 'Ộ'
+            | 'Ơ' | 'Ớ' | 'Ờ' | 'Ở' | 'Ỡ' | 'Ợ' => 'o',
+            'ú' | 'ù' | 'ủ' | 'ũ' | 'ụ' | 'ư' | 'ứ' | 'ừ' | 'ử' | 'ữ' | 'ự' | 'Ú' | 'Ù' | 'Ủ'
+            | 'Ũ' | 'Ụ' | 'Ư' | 'Ứ' | 'Ừ' | 'Ử' | 'Ữ' | 'Ự' => 'u',
+            'ý' | 'ỳ' | 'ỷ' | 'ỹ' | 'ỵ' | 'Ý' | 'Ỳ' | 'Ỷ' | 'Ỹ' | 'Ỵ' => 'y',
+            other => {
+                for lc in other.to_lowercase() {
+                    out.push(lc);
+                }
+                continue;
+            }
+        };
+        out.push(mapped);
+    }
+    out
+}
+
+/// Sanitize chuỗi query thành biểu thức FTS5 an toàn (bọc ngoặc kép từng token).
+fn build_safe_fts_query(raw: &str) -> Option<String> {
+    let folded = fold_vietnamese_search(raw);
+    let tokens: Vec<String> = folded
+        .split(|c: char| !c.is_alphanumeric() && c != '_')
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .take(12)
+        .map(|t| {
+            let escaped = t.replace('"', "");
+            format!("\"{escaped}\"*")
+        })
+        .collect();
+    if tokens.is_empty() {
+        None
+    } else {
+        Some(tokens.join(" OR "))
+    }
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    let count = text.chars().count();
+    if count <= max_chars {
+        return text.to_string();
+    }
+    let head: String = text.chars().take(max_chars.saturating_sub(3)).collect();
+    format!("{head}...")
+}
+
+fn unix_now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn map_sqlite_err(e: rusqlite::Error) -> HubError {
+    HubError::Internal(format!("Lỗi SQLite assistant.db: {e}"))
+}
+
+fn set_private_file_perm(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = fs::metadata(path) {
+            let mut perm = meta.permissions();
+            perm.set_mode(0o600);
+            let _ = fs::set_permissions(path, perm);
+        }
+    }
+}
+
+fn extract_tag_from_line(line: &str) -> String {
+    let mut rest = line;
+    while let Some(start) = rest.find("[#") {
+        let after = &rest[start + 2..];
+        if let Some(end) = after.find(']') {
+            let candidate = after[..end].trim();
+            if !candidate.is_empty()
+                && candidate
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+            {
+                return candidate.to_ascii_lowercase();
+            }
+            rest = &after[end + 1..];
+        } else {
+            break;
+        }
+    }
+    for tok in line.split_whitespace() {
+        if let Some(tag) = tok.strip_prefix('#') {
+            let clean: String = tag
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+                .collect();
+            if !clean.is_empty() && !tok.starts_with("##") {
+                return clean.to_ascii_lowercase();
+            }
+        }
+    }
+    String::new()
+}
+
+/// Kho SQLite + FTS5 thread-safe.
+pub struct AssistantStore {
+    hub_home: PathBuf,
+    db_path: PathBuf,
+    conn: Mutex<Connection>,
+}
+
+impl AssistantStore {
+    pub fn open(hub_home: impl Into<PathBuf>) -> Result<Self, HubError> {
+        let hub_home = hub_home.into();
+        ensure_private_dir(&hub_home)?;
+        let db_path = hub_home.join(ASSISTANT_DB_FILE);
+        let conn = Connection::open(&db_path).map_err(map_sqlite_err)?;
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA busy_timeout = 5000;
+             PRAGMA foreign_keys = ON;
+             CREATE TABLE IF NOT EXISTS threads (
+                 thread_id TEXT PRIMARY KEY,
+                 title TEXT NOT NULL,
+                 source TEXT NOT NULL DEFAULT 'api',
+                 last_model TEXT NOT NULL,
+                 reasoning_effort TEXT,
+                 pinned INTEGER NOT NULL DEFAULT 0,
+                 message_count INTEGER NOT NULL DEFAULT 0,
+                 unlocked_tools_json TEXT NOT NULL DEFAULT '[]',
+                 created_at_ms INTEGER NOT NULL,
+                 updated_at_ms INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS messages (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 thread_id TEXT NOT NULL,
+                 role TEXT NOT NULL,
+                 source TEXT NOT NULL,
+                 content_raw TEXT NOT NULL,
+                 content_folded TEXT NOT NULL,
+                 tool_summary TEXT,
+                 attachments_json TEXT NOT NULL DEFAULT '[]',
+                 model TEXT,
+                 reasoning_effort TEXT,
+                 worked_ms INTEGER,
+                 created_at_ms INTEGER NOT NULL,
+                 FOREIGN KEY(thread_id) REFERENCES threads(thread_id) ON DELETE CASCADE
+             );
+             CREATE INDEX IF NOT EXISTS idx_messages_thread_id ON messages(thread_id, id);
+             CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+                 content_raw,
+                 content_folded,
+                 thread_id UNINDEXED,
+                 source UNINDEXED
+             );
+             CREATE TABLE IF NOT EXISTS memory_index (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 tab TEXT NOT NULL,
+                 tag TEXT NOT NULL DEFAULT '',
+                 status TEXT NOT NULL DEFAULT 'active',
+                 content_raw TEXT NOT NULL,
+                 content_folded TEXT NOT NULL,
+                 updated_at_ms INTEGER NOT NULL
+             );
+             CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(
+                 content_raw,
+                 content_folded,
+                 tab UNINDEXED,
+                 tag UNINDEXED
+             );
+             CREATE TABLE IF NOT EXISTS meta_kv (
+                 key TEXT PRIMARY KEY,
+                 value TEXT NOT NULL
+             );",
+        )
+        .map_err(map_sqlite_err)?;
+        set_private_file_perm(&db_path);
+
+        let store = Self {
+            hub_home,
+            db_path,
+            conn: Mutex::new(conn),
+        };
+        let _ = store.migrate_legacy_threads_if_empty();
+        let _ = store.sync_memory_index(false);
+        Ok(store)
+    }
+
+    pub fn db_path(&self) -> &Path {
+        &self.db_path
+    }
+
+    fn migrate_legacy_threads_if_empty(&self) -> Result<(), HubError> {
+        let legacy_path = self.hub_home.join(LEGACY_THREADS_FILE);
+        if !legacy_path.is_file() {
+            return Ok(());
+        }
+        let Ok(raw) = fs::read_to_string(&legacy_path) else {
+            return Ok(());
+        };
+        let Ok(items) = serde_json::from_str::<Vec<AssistantThreadSummary>>(&raw) else {
+            return Ok(());
+        };
+        if items.is_empty() {
+            return Ok(());
+        }
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| HubError::Internal("Khóa assistant.db bị poison.".into()))?;
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM threads", [], |r| r.get(0))
+            .map_err(map_sqlite_err)?;
+        if count > 0 {
+            return Ok(());
+        }
+        for item in items {
+            let inferred_source = if item.thread_id.contains("cron:") {
+                "cron"
+            } else if item.thread_id.contains("tg:") || item.thread_id.contains("telegram") {
+                "telegram"
+            } else if !item.source.trim().is_empty() {
+                item.source.as_str()
+            } else {
+                "api"
+            };
+            let _ = conn.execute(
+                "INSERT OR IGNORE INTO threads
+                 (thread_id, title, source, last_model, reasoning_effort, pinned, message_count, unlocked_tools_json, created_at_ms, updated_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, '[]', ?8, ?9)",
+                params![
+                    item.thread_id,
+                    item.title,
+                    inferred_source,
+                    item.last_model,
+                    item.reasoning_effort,
+                    i64::from(item.pinned),
+                    item.message_count as i64,
+                    if item.created_at_ms > 0 {
+                        item.created_at_ms as i64
+                    } else {
+                        item.updated_at_ms as i64
+                    },
+                    item.updated_at_ms as i64,
+                ],
+            );
+        }
+        Ok(())
+    }
+
+    fn compute_memory_fingerprint(&self) -> String {
+        let mem = MemoryFilesStore::new(&self.hub_home);
+        let mut parts = Vec::new();
+        for tab in [MemoryTab::Profile, MemoryTab::Preferences, MemoryTab::Notes] {
+            let p = mem.file_path(tab);
+            match fs::metadata(&p) {
+                Ok(m) => {
+                    let mtime = m
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                        .map(|d| d.as_nanos())
+                        .unwrap_or(0);
+                    parts.push(format!("{}:{}:{mtime}", tab.file_name(), m.len()));
+                }
+                Err(_) => parts.push(format!("{}:missing", tab.file_name())),
+            }
+        }
+        parts.join("|")
+    }
+
+    /// Đồng bộ chỉ mục dẫn xuất `memory_index` + `memory_fts` từ 3 tệp Markdown nguồn chân lý.
+    pub fn sync_memory_index(&self, force: bool) -> Result<(), HubError> {
+        let fp = self.compute_memory_fingerprint();
+        let mem = MemoryFilesStore::new(&self.hub_home);
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| HubError::Internal("Khóa assistant.db bị poison.".into()))?;
+        if !force {
+            let prev: Option<String> = conn
+                .query_row(
+                    "SELECT value FROM meta_kv WHERE key = 'memory_fingerprint'",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(map_sqlite_err)?;
+            if prev.as_deref() == Some(fp.as_str()) {
+                return Ok(());
+            }
+        }
+
+        let now = unix_now_ms() as i64;
+        let tx = conn.transaction().map_err(map_sqlite_err)?;
+        tx.execute("DELETE FROM memory_fts", [])
+            .map_err(map_sqlite_err)?;
+        tx.execute("DELETE FROM memory_index", [])
+            .map_err(map_sqlite_err)?;
+
+        for tab in [MemoryTab::Profile, MemoryTab::Preferences, MemoryTab::Notes] {
+            let p = mem.file_path(tab);
+            if !p.is_file() {
+                continue;
+            }
+            let Ok(raw) = fs::read_to_string(&p) else {
+                continue;
+            };
+            let tab_str = match tab {
+                MemoryTab::Profile => "profile",
+                MemoryTab::Preferences => "preferences",
+                MemoryTab::Notes => "notes",
+            };
+            for line in raw.lines() {
+                let t = line.trim();
+                if t.is_empty() || t.starts_with('#') || t.starts_with("<!--") {
+                    continue;
+                }
+                let tag = extract_tag_from_line(t);
+                let status = if t.to_ascii_lowercase().contains("[superseded]") {
+                    "superseded"
+                } else {
+                    "active"
+                };
+                let folded = fold_vietnamese_search(t);
+                tx.execute(
+                    "INSERT INTO memory_index (tab, tag, status, content_raw, content_folded, updated_at_ms)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![tab_str, tag, status, t, folded, now],
+                )
+                .map_err(map_sqlite_err)?;
+                let row_id = tx.last_insert_rowid();
+                tx.execute(
+                    "INSERT INTO memory_fts (rowid, content_raw, content_folded, tab, tag)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![row_id, t, folded, tab_str, tag],
+                )
+                .map_err(map_sqlite_err)?;
+            }
+        }
+        tx.execute(
+            "INSERT INTO meta_kv (key, value) VALUES ('memory_fingerprint', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![fp],
+        )
+        .map_err(map_sqlite_err)?;
+        tx.commit().map_err(map_sqlite_err)?;
+        Ok(())
+    }
+
+    /// Tạo hoặc cập nhật thông tin luồng hội thoại (không ghi đè `source` gốc nếu luồng đã tồn tại).
+    pub fn upsert_thread(
+        &self,
+        thread_id: &str,
+        title: &str,
+        source: &str,
+        model: &str,
+        reasoning_effort: Option<&str>,
+    ) -> Result<AssistantThreadSummary, HubError> {
+        let now = unix_now_ms() as i64;
+        let clean_title: String = title.trim().chars().take(80).collect();
+        let effective_title = if clean_title.is_empty() {
+            "Cuộc trò chuyện mới".to_string()
+        } else {
+            clean_title
+        };
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| HubError::Internal("Khóa assistant.db bị poison.".into()))?;
+        conn.execute(
+            "INSERT INTO threads (thread_id, title, source, last_model, reasoning_effort, pinned, message_count, unlocked_tools_json, created_at_ms, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, 0, 0, '[]', ?6, ?6)
+             ON CONFLICT(thread_id) DO UPDATE SET
+                 last_model = excluded.last_model,
+                 reasoning_effort = COALESCE(excluded.reasoning_effort, threads.reasoning_effort),
+                 updated_at_ms = excluded.updated_at_ms",
+            params![thread_id, effective_title, source, model, reasoning_effort, now],
+        )
+        .map_err(map_sqlite_err)?;
+        row_to_thread(&conn, thread_id)
+    }
+
+    /// Cập nhật tiêu đề, model, reasoning effort hoặc trạng thái ghim của thread.
+    pub fn update_thread_meta(
+        &self,
+        thread_id: &str,
+        title: Option<&str>,
+        model: Option<&str>,
+        reasoning_effort: Option<Option<&str>>,
+        pinned: Option<bool>,
+    ) -> Result<Option<AssistantThreadSummary>, HubError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| HubError::Internal("Khóa assistant.db bị poison.".into()))?;
+        let exists: Option<String> = conn
+            .query_row(
+                "SELECT thread_id FROM threads WHERE thread_id = ?1",
+                params![thread_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(map_sqlite_err)?;
+        if exists.is_none() {
+            return Ok(None);
+        }
+        if let Some(t) = title.map(str::trim).filter(|s| !s.is_empty()) {
+            let capped: String = t.chars().take(80).collect();
+            conn.execute(
+                "UPDATE threads SET title = ?1 WHERE thread_id = ?2",
+                params![capped, thread_id],
+            )
+            .map_err(map_sqlite_err)?;
+        }
+        if let Some(m) = model.map(str::trim).filter(|s| !s.is_empty()) {
+            conn.execute(
+                "UPDATE threads SET last_model = ?1 WHERE thread_id = ?2",
+                params![m, thread_id],
+            )
+            .map_err(map_sqlite_err)?;
+        }
+        if let Some(eff_opt) = reasoning_effort {
+            conn.execute(
+                "UPDATE threads SET reasoning_effort = ?1 WHERE thread_id = ?2",
+                params![eff_opt, thread_id],
+            )
+            .map_err(map_sqlite_err)?;
+        }
+        if let Some(pin) = pinned {
+            conn.execute(
+                "UPDATE threads SET pinned = ?1 WHERE thread_id = ?2",
+                params![i64::from(pin), thread_id],
+            )
+            .map_err(map_sqlite_err)?;
+        }
+        Ok(Some(row_to_thread(&conn, thread_id)?))
+    }
+
+    pub fn get_thread(&self, thread_id: &str) -> Result<Option<AssistantThreadSummary>, HubError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| HubError::Internal("Khóa assistant.db bị poison.".into()))?;
+        conn.query_row(
+            "SELECT thread_id, title, source, last_model, reasoning_effort, pinned, message_count, created_at_ms, updated_at_ms
+             FROM threads WHERE thread_id = ?1",
+            params![thread_id],
+            |r| {
+                Ok(AssistantThreadSummary {
+                    thread_id: r.get(0)?,
+                    title: r.get(1)?,
+                    source: r.get(2)?,
+                    last_model: r.get(3)?,
+                    reasoning_effort: r.get(4)?,
+                    pinned: r.get::<_, i64>(5)? != 0,
+                    message_count: r.get::<_, i64>(6)?.max(0) as u64,
+                    created_at_ms: r.get::<_, i64>(7)?.max(0) as u64,
+                    updated_at_ms: r.get::<_, i64>(8)?.max(0) as u64,
+                })
+            },
+        )
+        .optional()
+        .map_err(map_sqlite_err)
+    }
+
+    pub fn list_threads(
+        &self,
+        source_filter: Option<&str>,
+        query: Option<&str>,
+        limit: usize,
+    ) -> Vec<AssistantThreadSummary> {
+        let cap = limit.clamp(1, 200) as i64;
+        let Ok(conn) = self.conn.lock() else {
+            return Vec::new();
+        };
+        let src = source_filter
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"));
+        let q = query.map(str::trim).filter(|s| !s.is_empty());
+
+        if let Some(q_raw) = q {
+            let folded = fold_vietnamese_search(q_raw);
+            let like_pat = format!("%{folded}%");
+            let mut ids_from_fts = Vec::new();
+            if let Some(fts_q) = build_safe_fts_query(q_raw) {
+                if let Ok(mut stmt) = conn.prepare(
+                    "SELECT DISTINCT thread_id FROM messages_fts WHERE messages_fts MATCH ?1 LIMIT 200",
+                ) {
+                    if let Ok(rows) = stmt.query_map(params![fts_q], |r| r.get::<_, String>(0)) {
+                        for id in rows.flatten() {
+                            ids_from_fts.push(id);
+                        }
+                    }
+                }
+            }
+            let Ok(mut stmt) = conn.prepare(
+                "SELECT thread_id, title, source, last_model, reasoning_effort, pinned, message_count, created_at_ms, updated_at_ms
+                 FROM threads
+                 ORDER BY pinned DESC, updated_at_ms DESC",
+            ) else {
+                return Vec::new();
+            };
+            let Ok(rows) = stmt.query_map([], map_thread_row) else {
+                return Vec::new();
+            };
+            let mut out = Vec::new();
+            for item in rows.flatten() {
+                if let Some(sf) = src {
+                    if !item.source.eq_ignore_ascii_case(sf) {
+                        continue;
+                    }
+                }
+                let title_folded = fold_vietnamese_search(&item.title);
+                let matched = title_folded.contains(&folded)
+                    || item.thread_id.to_ascii_lowercase().contains(&folded)
+                    || ids_from_fts.iter().any(|id| id == &item.thread_id)
+                    || like_pat == "%%";
+                if matched {
+                    out.push(item);
+                    if out.len() >= cap as usize {
+                        break;
+                    }
+                }
+            }
+            return out;
+        }
+
+        let sql = if src.is_some() {
+            "SELECT thread_id, title, source, last_model, reasoning_effort, pinned, message_count, created_at_ms, updated_at_ms
+             FROM threads WHERE LOWER(source) = LOWER(?1)
+             ORDER BY pinned DESC, updated_at_ms DESC LIMIT ?2"
+        } else {
+            "SELECT thread_id, title, source, last_model, reasoning_effort, pinned, message_count, created_at_ms, updated_at_ms
+             FROM threads ORDER BY pinned DESC, updated_at_ms DESC LIMIT ?1"
+        };
+        let Ok(mut stmt) = conn.prepare(sql) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        if let Some(sf) = src {
+            if let Ok(rows) = stmt.query_map(params![sf, cap], map_thread_row) {
+                for r in rows.flatten() {
+                    out.push(r);
+                }
+            }
+        } else if let Ok(rows) = stmt.query_map(params![cap], map_thread_row) {
+            for r in rows.flatten() {
+                out.push(r);
+            }
+        }
+        out
+    }
+
+    pub fn delete_thread(&self, thread_id: &str) -> Result<bool, HubError> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| HubError::Internal("Khóa assistant.db bị poison.".into()))?;
+        let tx = conn.transaction().map_err(map_sqlite_err)?;
+        tx.execute(
+            "DELETE FROM messages_fts WHERE thread_id = ?1",
+            params![thread_id],
+        )
+        .map_err(map_sqlite_err)?;
+        let affected = tx
+            .execute(
+                "DELETE FROM threads WHERE thread_id = ?1",
+                params![thread_id],
+            )
+            .map_err(map_sqlite_err)?;
+        tx.commit().map_err(map_sqlite_err)?;
+        Ok(affected > 0)
+    }
+
+    /// Ghi tin nhắn mới vào `messages`, đồng bộ `messages_fts` và tăng `message_count`.
+    pub fn append_message(
+        &self,
+        msg: NewAssistantMessage<'_>,
+    ) -> Result<AssistantMessageRecord, HubError> {
+        let now = unix_now_ms() as i64;
+        let folded = fold_vietnamese_search(msg.content);
+        let atts_json = serde_json::to_string(msg.attachments).unwrap_or_else(|_| "[]".to_string());
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| HubError::Internal("Khóa assistant.db bị poison.".into()))?;
+        let tx = conn.transaction().map_err(map_sqlite_err)?;
+
+        let title_fallback: String = if msg.role == "user" {
+            let trimmed = msg.content.trim();
+            if trimmed.is_empty() {
+                "Cuộc trò chuyện mới".to_string()
+            } else {
+                trimmed.chars().take(60).collect()
+            }
+        } else {
+            "Cuộc trò chuyện mới".to_string()
+        };
+        tx.execute(
+            "INSERT INTO threads (thread_id, title, source, last_model, reasoning_effort, pinned, message_count, unlocked_tools_json, created_at_ms, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, 0, 0, '[]', ?6, ?6)
+             ON CONFLICT(thread_id) DO NOTHING",
+            params![
+                msg.thread_id,
+                title_fallback,
+                msg.source,
+                msg.model.unwrap_or("gemini/auto"),
+                msg.reasoning_effort,
+                now
+            ],
+        )
+        .map_err(map_sqlite_err)?;
+
+        tx.execute(
+            "INSERT INTO messages (thread_id, role, source, content_raw, content_folded, tool_summary, attachments_json, model, reasoning_effort, worked_ms, created_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                msg.thread_id,
+                msg.role,
+                msg.source,
+                msg.content,
+                folded,
+                msg.tool_summary,
+                atts_json,
+                msg.model,
+                msg.reasoning_effort,
+                msg.worked_ms.map(|v| v as i64),
+                now,
+            ],
+        )
+        .map_err(map_sqlite_err)?;
+        let msg_id = tx.last_insert_rowid();
+        tx.execute(
+            "INSERT INTO messages_fts (rowid, content_raw, content_folded, thread_id, source)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![msg_id, msg.content, folded, msg.thread_id, msg.source],
+        )
+        .map_err(map_sqlite_err)?;
+        tx.execute(
+            "UPDATE threads
+             SET message_count = message_count + 1,
+                 updated_at_ms = ?1,
+                 last_model = COALESCE(?2, last_model)
+             WHERE thread_id = ?3",
+            params![now, msg.model, msg.thread_id],
+        )
+        .map_err(map_sqlite_err)?;
+        tx.commit().map_err(map_sqlite_err)?;
+
+        Ok(AssistantMessageRecord {
+            id: msg_id,
+            thread_id: msg.thread_id.to_string(),
+            role: msg.role.to_string(),
+            source: msg.source.to_string(),
+            content: msg.content.to_string(),
+            tool_summary: msg.tool_summary.map(str::to_string),
+            attachments: msg.attachments.to_vec(),
+            model: msg.model.map(str::to_string),
+            reasoning_effort: msg.reasoning_effort.map(str::to_string),
+            worked_ms: msg.worked_ms,
+            created_at_ms: now as u64,
+        })
+    }
+
+    /// Lấy lịch sử tin nhắn theo thứ tự thời gian tăng dần (hỗ trợ phân trang `before_id`).
+    pub fn list_messages(
+        &self,
+        thread_id: &str,
+        before_id: Option<i64>,
+        limit: usize,
+    ) -> Result<Vec<AssistantMessageRecord>, HubError> {
+        let cap = limit.clamp(1, 200) as i64;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| HubError::Internal("Khóa assistant.db bị poison.".into()))?;
+        let mut rows_out = Vec::new();
+        if let Some(before) = before_id {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, thread_id, role, source, content_raw, tool_summary, attachments_json, model, reasoning_effort, worked_ms, created_at_ms
+                     FROM messages WHERE thread_id = ?1 AND id < ?2
+                     ORDER BY id DESC LIMIT ?3",
+                )
+                .map_err(map_sqlite_err)?;
+            let mapped = stmt
+                .query_map(params![thread_id, before, cap], map_message_row)
+                .map_err(map_sqlite_err)?;
+            for item in mapped.flatten() {
+                rows_out.push(item);
+            }
+        } else {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, thread_id, role, source, content_raw, tool_summary, attachments_json, model, reasoning_effort, worked_ms, created_at_ms
+                     FROM messages WHERE thread_id = ?1
+                     ORDER BY id DESC LIMIT ?2",
+                )
+                .map_err(map_sqlite_err)?;
+            let mapped = stmt
+                .query_map(params![thread_id, cap], map_message_row)
+                .map_err(map_sqlite_err)?;
+            for item in mapped.flatten() {
+                rows_out.push(item);
+            }
+        }
+        rows_out.reverse();
+        Ok(rows_out)
+    }
+
+    /// Đọc cửa sổ ±`radius` tin nhắn quanh `around_message_id` (chế độ L2 của `session_search`).
+    pub fn read_message_window(
+        &self,
+        thread_id: &str,
+        around_message_id: i64,
+        radius: usize,
+    ) -> Result<Vec<AssistantMessageRecord>, HubError> {
+        let r = radius.clamp(1, 10) as i64;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| HubError::Internal("Khóa assistant.db bị poison.".into()))?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, thread_id, role, source, content_raw, tool_summary, attachments_json, model, reasoning_effort, worked_ms, created_at_ms
+                 FROM messages
+                 WHERE thread_id = ?1 AND id BETWEEN ?2 AND ?3
+                 ORDER BY id ASC",
+            )
+            .map_err(map_sqlite_err)?;
+        let mut out = Vec::new();
+        let mapped = stmt
+            .query_map(
+                params![
+                    thread_id,
+                    around_message_id.saturating_sub(r),
+                    around_message_id.saturating_add(r)
+                ],
+                map_message_row,
+            )
+            .map_err(map_sqlite_err)?;
+        for mut item in mapped.flatten() {
+            item.content = truncate_chars(&item.content, MAX_SEARCH_CONTENT_CHARS);
+            out.push(item);
+        }
+        Ok(out)
+    }
+
+    pub fn load_unlocked_tools(&self, thread_id: &str) -> Vec<String> {
+        let Ok(conn) = self.conn.lock() else {
+            return Vec::new();
+        };
+        conn.query_row(
+            "SELECT unlocked_tools_json FROM threads WHERE thread_id = ?1",
+            params![thread_id],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
+        .unwrap_or_default()
+    }
+
+    pub fn save_unlocked_tools(&self, thread_id: &str, tools: &[String]) {
+        let Ok(json_str) = serde_json::to_string(tools) else {
+            return;
+        };
+        let Ok(conn) = self.conn.lock() else {
+            return;
+        };
+        let _ = conn.execute(
+            "UPDATE threads SET unlocked_tools_json = ?1 WHERE thread_id = ?2",
+            params![json_str, thread_id],
+        );
+    }
+
+    pub fn search_memory_fts(
+        &self,
+        query: &str,
+        tab_filter: Option<MemoryTab>,
+        tag_filter: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<MemorySearchHit>, HubError> {
+        self.sync_memory_index(false)?;
+        let cap = limit.clamp(1, 30);
+        let tab_str = tab_filter.map(|t| match t {
+            MemoryTab::Profile => "profile",
+            MemoryTab::Preferences => "preferences",
+            MemoryTab::Notes => "notes",
+        });
+        let tag_clean = tag_filter
+            .map(|s| s.trim().trim_start_matches('#').to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| HubError::Internal("Khóa assistant.db bị poison.".into()))?;
+
+        let Some(fts_q) = build_safe_fts_query(query) else {
+            // Query rỗng -> liệt kê các mục mới nhất theo filter.
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, tab, tag, status, content_raw, updated_at_ms
+                     FROM memory_index
+                     WHERE (?1 IS NULL OR tab = ?1)
+                       AND (?2 IS NULL OR tag = ?2)
+                     ORDER BY id DESC LIMIT ?3",
+                )
+                .map_err(map_sqlite_err)?;
+            let mut out = Vec::new();
+            let rows = stmt
+                .query_map(params![tab_str, tag_clean, cap as i64], |r| {
+                    Ok(MemorySearchHit {
+                        entry_id: r.get(0)?,
+                        tab: r.get(1)?,
+                        tag: r.get(2)?,
+                        status: r.get(3)?,
+                        content: truncate_chars(&r.get::<_, String>(4)?, MAX_SEARCH_CONTENT_CHARS),
+                        updated_at_ms: r.get::<_, i64>(5)?.max(0) as u64,
+                    })
+                })
+                .map_err(map_sqlite_err)?;
+            for item in rows.flatten() {
+                out.push(item);
+            }
+            return Ok(out);
+        };
+
+        let mut stmt = conn
+            .prepare(
+                "SELECT m.id, m.tab, m.tag, m.status, m.content_raw, m.updated_at_ms, bm25(memory_fts) AS rank
+                 FROM memory_fts
+                 JOIN memory_index m ON m.id = memory_fts.rowid
+                 WHERE memory_fts MATCH ?1
+                   AND (?2 IS NULL OR m.tab = ?2)
+                   AND (?3 IS NULL OR m.tag = ?3)
+                 ORDER BY rank ASC, m.id DESC
+                 LIMIT ?4",
+            )
+            .map_err(map_sqlite_err)?;
+        let mut out = Vec::new();
+        let rows = stmt
+            .query_map(params![fts_q, tab_str, tag_clean, cap as i64], |r| {
+                Ok(MemorySearchHit {
+                    entry_id: r.get(0)?,
+                    tab: r.get(1)?,
+                    tag: r.get(2)?,
+                    status: r.get(3)?,
+                    content: truncate_chars(&r.get::<_, String>(4)?, MAX_SEARCH_CONTENT_CHARS),
+                    updated_at_ms: r.get::<_, i64>(5)?.max(0) as u64,
+                })
+            })
+            .map_err(map_sqlite_err)?;
+        for item in rows.flatten() {
+            out.push(item);
+        }
+        Ok(out)
+    }
+
+    pub fn search_sessions_fts(
+        &self,
+        query: &str,
+        thread_filter: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<SessionSearchHit>, HubError> {
+        let cap = limit.clamp(1, 20);
+        let tf = thread_filter.map(str::trim).filter(|s| !s.is_empty());
+        let Some(fts_q) = build_safe_fts_query(query) else {
+            return Ok(Vec::new());
+        };
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| HubError::Internal("Khóa assistant.db bị poison.".into()))?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT m.id, m.thread_id, t.title, m.role, m.source, m.content_raw, m.created_at_ms, bm25(messages_fts) AS rank
+                 FROM messages_fts
+                 JOIN messages m ON m.id = messages_fts.rowid
+                 JOIN threads t ON t.thread_id = m.thread_id
+                 WHERE messages_fts MATCH ?1
+                   AND (?2 IS NULL OR m.thread_id = ?2)
+                 LIMIT 80",
+            )
+            .map_err(map_sqlite_err)?;
+
+        let now = unix_now_ms() as f64;
+        let mut scored: Vec<(f64, SessionSearchHit)> = Vec::new();
+        let rows = stmt
+            .query_map(params![fts_q, tf], |r| {
+                let rank: f64 = r.get(7)?;
+                let created_ms = r.get::<_, i64>(6)?.max(0) as u64;
+                let source: String = r.get(4)?;
+                let raw: String = r.get(5)?;
+                Ok((
+                    rank,
+                    SessionSearchHit {
+                        message_id: r.get(0)?,
+                        thread_id: r.get(1)?,
+                        thread_title: r.get(2)?,
+                        role: r.get(3)?,
+                        source,
+                        snippet: truncate_chars(&raw, MAX_SEARCH_CONTENT_CHARS),
+                        created_at_ms: created_ms,
+                    },
+                ))
+            })
+            .map_err(map_sqlite_err)?;
+
+        for item in rows.flatten() {
+            let (bm25, hit) = item;
+            // BM25 trong SQLite FTS5 càng âm càng liên quan; chuyển sang điểm dương.
+            let mut score = -bm25;
+            // Ưu tiên nhẹ tin nhắn mới hơn (trong vòng 30 ngày).
+            let age_days = ((now - hit.created_at_ms as f64).max(0.0)) / 86_400_000.0;
+            score += (1.0 / (1.0 + age_days / 7.0)) * 0.8;
+            // Hạ hạng mạnh nguồn `cron` dưới chat tương tác thật để tránh recall blindness.
+            if hit.source.eq_ignore_ascii_case("cron") {
+                score -= 10.0;
+            }
+            scored.push((score, hit));
+        }
+
+        scored.sort_by(|a, b| {
+            b.0.partial_cmp(&a.0)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| b.1.created_at_ms.cmp(&a.1.created_at_ms))
+        });
+
+        Ok(scored.into_iter().take(cap).map(|(_, h)| h).collect())
+    }
+}
+
+fn map_thread_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<AssistantThreadSummary> {
+    Ok(AssistantThreadSummary {
+        thread_id: r.get(0)?,
+        title: r.get(1)?,
+        source: r.get(2)?,
+        last_model: r.get(3)?,
+        reasoning_effort: r.get(4)?,
+        pinned: r.get::<_, i64>(5)? != 0,
+        message_count: r.get::<_, i64>(6)?.max(0) as u64,
+        created_at_ms: r.get::<_, i64>(7)?.max(0) as u64,
+        updated_at_ms: r.get::<_, i64>(8)?.max(0) as u64,
+    })
+}
+
+fn row_to_thread(conn: &Connection, thread_id: &str) -> Result<AssistantThreadSummary, HubError> {
+    conn.query_row(
+        "SELECT thread_id, title, source, last_model, reasoning_effort, pinned, message_count, created_at_ms, updated_at_ms
+         FROM threads WHERE thread_id = ?1",
+        params![thread_id],
+        map_thread_row,
+    )
+    .map_err(map_sqlite_err)
+}
+
+fn map_message_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<AssistantMessageRecord> {
+    let atts_raw: String = r.get(6)?;
+    let attachments: Vec<ChatAttachment> = serde_json::from_str(&atts_raw).unwrap_or_default();
+    Ok(AssistantMessageRecord {
+        id: r.get(0)?,
+        thread_id: r.get(1)?,
+        role: r.get(2)?,
+        source: r.get(3)?,
+        content: r.get(4)?,
+        tool_summary: r.get(5)?,
+        attachments,
+        model: r.get(7)?,
+        reasoning_effort: r.get(8)?,
+        worked_ms: r.get::<_, Option<i64>>(9)?.map(|v| v.max(0) as u64),
+        created_at_ms: r.get::<_, i64>(10)?.max(0) as u64,
+    })
+}
+
+/// Triển khai mặc định `MemorySearchBackend` bằng SQLite FTS5.
+pub struct SqliteFts5Backend {
+    store: Arc<AssistantStore>,
+}
+
+impl SqliteFts5Backend {
+    pub fn new(store: Arc<AssistantStore>) -> Self {
+        Self { store }
+    }
+}
+
+impl MemorySearchBackend for SqliteFts5Backend {
+    fn search_memory(
+        &self,
+        query: &str,
+        tab_filter: Option<MemoryTab>,
+        tag_filter: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<MemorySearchHit>, HubError> {
+        self.store
+            .search_memory_fts(query, tab_filter, tag_filter, limit)
+    }
+
+    fn search_sessions(
+        &self,
+        query: &str,
+        thread_filter: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<SessionSearchHit>, HubError> {
+        self.store.search_sessions_fts(query, thread_filter, limit)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use uuid::Uuid;
+
+    #[test]
+    fn folds_vietnamese_searches_fts5_and_demotes_cron() {
+        let tmp = std::env::temp_dir().join(format!("codex-hub-store-{}", Uuid::new_v4()));
+        let store = AssistantStore::open(&tmp).expect("open store");
+
+        assert_eq!(
+            fold_vietnamese_search("Lịch họp ĐẶC BIỆT"),
+            "lich hop dac biet"
+        );
+
+        store
+            .append_message(NewAssistantMessage {
+                thread_id: "assistant:cron:daily",
+                role: "assistant",
+                source: "cron",
+                content: "Báo cáo tự động: lịch họp sáng mai lúc 9h với team backend",
+                tool_summary: None,
+                attachments: &[],
+                model: Some("gemini/auto"),
+                reasoning_effort: None,
+                worked_ms: Some(1200),
+            })
+            .expect("append cron");
+
+        store
+            .append_message(NewAssistantMessage {
+                thread_id: "assistant:tg:1",
+                role: "user",
+                source: "telegram",
+                content: "Nhắc mình lịch họp sáng mai với anh Minh nhé",
+                tool_summary: None,
+                attachments: &[],
+                model: Some("gemini/auto"),
+                reasoning_effort: None,
+                worked_ms: None,
+            })
+            .expect("append tg");
+
+        let hits = store
+            .search_sessions_fts("lich hop", None, 10)
+            .expect("fts search");
+        assert_eq!(hits.len(), 2);
+        // Phiên chat tương tác (telegram) phải xếp trên cron dù cron có cùng từ khóa.
+        assert_eq!(hits[0].source, "telegram");
+        assert_eq!(hits[1].source, "cron");
+
+        let win = store
+            .read_message_window("assistant:tg:1", hits[0].message_id, 2)
+            .expect("window");
+        assert_eq!(win.len(), 1);
+
+        // Di trú unlocked tools
+        store.save_unlocked_tools("assistant:tg:1", &["mcp__demo__ping".to_string()]);
+        assert_eq!(
+            store.load_unlocked_tools("assistant:tg:1"),
+            vec!["mcp__demo__ping".to_string()]
+        );
+
+        // Xóa thread đã có tin nhắn không được lỗi FTS5 và không còn xuất hiện khi tìm lại.
+        assert!(store
+            .delete_thread("assistant:tg:1")
+            .expect("delete thread"));
+        let after_delete = store
+            .search_sessions_fts("lich hop", None, 10)
+            .expect("fts search after delete");
+        assert!(after_delete.iter().all(|h| h.thread_id != "assistant:tg:1"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn migrates_legacy_threads_and_indexes_memory_markdown() {
+        let tmp = std::env::temp_dir().join(format!("codex-hub-store-mig-{}", Uuid::new_v4()));
+        fs::create_dir_all(&tmp).expect("mkdir");
+        let legacy = serde_json::json!([
+            {
+                "threadId": "assistant:tg:42",
+                "title": "Chat cũ",
+                "lastModel": "gemini/auto",
+                "messageCount": 3,
+                "updatedAtMs": 1700000000000u64
+            }
+        ]);
+        fs::write(tmp.join(LEGACY_THREADS_FILE), legacy.to_string()).expect("write legacy");
+
+        let mem = MemoryFilesStore::new(&tmp);
+        mem.write_memory_file(
+            MemoryTab::Notes,
+            "# Notes\n- [2026-12-22] [#work] Ưu tiên hoàn thiện giao diện chat Desktop\n",
+        )
+        .expect("write notes");
+
+        let store = AssistantStore::open(&tmp).expect("open store");
+        let threads = store.list_threads(None, None, 20);
+        assert_eq!(threads.len(), 1);
+        assert_eq!(threads[0].thread_id, "assistant:tg:42");
+        assert_eq!(threads[0].source, "telegram");
+
+        let mem_hits = store
+            .search_memory_fts("giao dien", Some(MemoryTab::Notes), Some("work"), 5)
+            .expect("mem search");
+        assert_eq!(mem_hits.len(), 1);
+        assert_eq!(mem_hits[0].tag, "work");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}

@@ -7,12 +7,14 @@ authors.workspace = true
 
 [dependencies]
 async-trait.workspace = true
+base64.workspace = true
 dirs.workspace = true
 futures-util.workspace = true
 hub-codex-integration.workspace = true
 hub-core.workspace = true
 hub-protocol.workspace = true
 hub-turn-engine.workspace = true
+rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

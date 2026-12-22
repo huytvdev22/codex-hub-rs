@@ -592,6 +592,8 @@ async fn run_serve(
 
     let assistant = Arc::new(AssistantService::new(&hub_home, engine.clone()));
     let telegram = Arc::new(TelegramBridge::new(&hub_home, assistant.clone()));
+    assistant.set_delivery_sink(Some(telegram.clone()));
+    assistant.start_scheduler(Some(telegram.clone()));
     if let Ok(tg_cfg) = telegram.get_config() {
         if tg_cfg.enabled && !tg_cfg.bot_token.trim().is_empty() {
             if let Err(e) = telegram.start() {
@@ -612,7 +614,7 @@ async fn run_serve(
         ApiAppState {
             hub_home,
             engine,
-            assistant,
+            assistant: assistant.clone(),
             telegram: telegram.clone(),
             chrome_host: Some(chrome_host.clone()),
             shutdown_tx: Some(shutdown_tx),
@@ -623,6 +625,7 @@ async fn run_serve(
         shutdown_rx,
     )
     .await;
+    assistant.stop_scheduler();
 
     telegram.stop();
     chrome_host.shutdown().await;

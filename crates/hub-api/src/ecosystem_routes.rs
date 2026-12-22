@@ -367,8 +367,16 @@ pub struct SkillDirRequest {
 pub struct AssistantThreadDto {
     pub thread_id: String,
     pub title: String,
+    #[serde(default)]
+    pub source: String,
     pub last_model: String,
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
+    #[serde(default)]
+    pub pinned: bool,
     pub message_count: u64,
+    #[serde(default)]
+    pub created_at_ms: u64,
     pub updated_at_ms: u64,
 }
 
@@ -905,16 +913,24 @@ pub async fn admin_sync_bundled_skills(State(state): State<ApiAppState>) -> Resp
 )]
 pub async fn admin_assistant_threads(
     State(state): State<ApiAppState>,
+    axum::extract::Query(q): axum::extract::Query<crate::assistant_chat_routes::ThreadsFilterQuery>,
 ) -> Json<AssistantThreadsResponse> {
-    let data = state
-        .assistant
-        .list_threads()
+    let items = if let Some(store) = state.assistant.store() {
+        store.list_threads(q.source.as_deref(), q.q.as_deref(), q.limit.unwrap_or(100))
+    } else {
+        state.assistant.list_threads()
+    };
+    let data = items
         .into_iter()
         .map(|t| AssistantThreadDto {
             thread_id: t.thread_id,
             title: t.title,
+            source: t.source,
             last_model: t.last_model,
+            reasoning_effort: t.reasoning_effort,
+            pinned: t.pinned,
             message_count: t.message_count,
+            created_at_ms: t.created_at_ms,
             updated_at_ms: t.updated_at_ms,
         })
         .collect();

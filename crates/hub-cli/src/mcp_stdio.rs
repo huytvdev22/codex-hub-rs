@@ -4,27 +4,13 @@
 //! - `telegram` (`telegram_status`, `telegram_send_message`)
 
 use anyhow::Result;
-use hub_assistant::{AssistantAuditEntry, ASSISTANT_AUDIT_LOG};
-use hub_core::{atomic_write_private_file, ensure_private_dir};
+use hub_assistant::{AssistantAuditEntry, NewScheduleInput, ScheduleStore, ASSISTANT_AUDIT_LOG};
+use hub_core::ensure_private_dir;
 use hub_telegram::TelegramConfig;
-use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::fs;
 use std::io::{self, BufRead, Write};
 use std::path::Path;
-use uuid::Uuid;
-
-const SCHEDULES_FILE: &str = "schedules.json";
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ScheduleEntry {
-    id: String,
-    title: String,
-    cron_or_time: String,
-    prompt: String,
-    enabled: bool,
-}
 
 pub async fn run_mcp_stdio(server_kind: &str, hub_home: &Path) -> Result<()> {
     ensure_private_dir(hub_home)?;
@@ -193,7 +179,7 @@ async fn handle_tool_call(
 ) -> std::result::Result<Value, (i32, String)> {
     let text = match (kind, name) {
         ("schedule", "schedule_list") => {
-            let items = load_schedules(hub_home);
+            let items = ScheduleStore::new(hub_home).list();
             serde_json::to_string_pretty(&items).unwrap_or_else(|_| "[]".into())
         }
         ("schedule", "schedule_create") => {
@@ -215,25 +201,23 @@ async fn handle_tool_call(
             if title.is_empty() || cron_or_time.is_empty() || prompt.is_empty() {
                 return Err((-32602, "Thiếu title, cronOrTime hoặc prompt.".into()));
             }
-            let mut items = load_schedules(hub_home);
-            let entry = ScheduleEntry {
-                id: format!("sch_{}", &Uuid::new_v4().simple().to_string()[..8]),
-                title: title.to_string(),
-                cron_or_time: cron_or_time.to_string(),
-                prompt: prompt.to_string(),
-                enabled: true,
-            };
-            items.push(entry.clone());
-            save_schedules(hub_home, &items).map_err(|e| (-32000, e.to_string()))?;
+            let entry = ScheduleStore::new(hub_home)
+                .create(NewScheduleInput {
+                    title: title.to_string(),
+                    cron_or_time: cron_or_time.to_string(),
+                    prompt: prompt.to_string(),
+                    enabled: true,
+                    ..NewScheduleInput::default()
+                })
+                .map_err(|e| (-32000, e.to_string()))?;
             serde_json::to_string_pretty(&entry).unwrap_or_else(|_| "{}".into())
         }
         ("schedule", "schedule_delete") => {
             let id = args.get("id").and_then(Value::as_str).unwrap_or("").trim();
-            let mut items = load_schedules(hub_home);
-            let before = items.len();
-            items.retain(|x| x.id != id);
-            save_schedules(hub_home, &items).map_err(|e| (-32000, e.to_string()))?;
-            json!({ "deleted": before != items.len(), "id": id }).to_string()
+            let deleted = ScheduleStore::new(hub_home)
+                .delete(id)
+                .map_err(|e| (-32000, e.to_string()))?;
+            json!({ "deleted": deleted, "id": id }).to_string()
         }
         ("telegram" | "assistant-telegram", "telegram_status") => {
             let cfg = TelegramConfig::load_or_default(hub_home).unwrap_or_default();
@@ -314,18 +298,4 @@ async fn handle_tool_call(
     Ok(json!({
         "content": [{ "type": "text", "text": text }]
     }))
-}
-
-fn load_schedules(hub_home: &Path) -> Vec<ScheduleEntry> {
-    let p = hub_home.join(SCHEDULES_FILE);
-    fs::read_to_string(&p)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
-}
-
-fn save_schedules(hub_home: &Path, items: &[ScheduleEntry]) -> Result<()> {
-    let bytes = serde_json::to_vec_pretty(items)?;
-    atomic_write_private_file(&hub_home.join(SCHEDULES_FILE), &bytes)?;
-    Ok(())
 }
