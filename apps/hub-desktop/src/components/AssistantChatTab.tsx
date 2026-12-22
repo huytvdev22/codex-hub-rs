@@ -2990,7 +2990,13 @@ export function AssistantChatTab({
               }}
               onAskAi={(promptText) => {
                 setComposerText(promptText);
-                textareaRef.current?.focus();
+                window.setTimeout(() => {
+                  const el = textareaRef.current;
+                  if (!el) return;
+                  el.focus();
+                  const len = promptText.length;
+                  el.setSelectionRange(len, len);
+                }, 0);
               }}
               onGitStatsChange={setGitStats}
               notify={notify}

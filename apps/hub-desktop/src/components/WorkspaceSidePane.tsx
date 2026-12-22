@@ -25,7 +25,6 @@ import {
   RotateCcw,
   Search,
   Sparkles,
-  Square,
   Terminal as TerminalIcon,
   Trash2,
   X,
@@ -59,6 +58,66 @@ interface TerminalLine {
   kind: "cmd" | "stdout" | "stderr" | "meta" | "exit";
   text: string;
   code?: number | null;
+}
+
+interface SelectionAskState {
+  source: "terminal" | "file";
+  text: string;
+  top: number;
+  left: number;
+  filePath?: string;
+  startLine?: number;
+  endLine?: number;
+}
+
+function codeFenceLangForPath(filePath?: string): string {
+  if (!filePath) return "text";
+  const lower = filePath.toLowerCase();
+  const dot = lower.lastIndexOf(".");
+  if (dot < 0) return "text";
+  const ext = lower.slice(dot + 1);
+  const map: Record<string, string> = {
+    ts: "ts",
+    tsx: "tsx",
+    js: "js",
+    jsx: "jsx",
+    mjs: "js",
+    cjs: "js",
+    rs: "rust",
+    css: "css",
+    scss: "scss",
+    html: "html",
+    htm: "html",
+    json: "json",
+    toml: "toml",
+    md: "markdown",
+    sh: "bash",
+    zsh: "bash",
+    bash: "bash",
+    sql: "sql",
+    yaml: "yaml",
+    yml: "yaml",
+    xml: "xml",
+    py: "python",
+    java: "java",
+    go: "go",
+  };
+  return map[ext] ?? "text";
+}
+
+function findLineNoFromNode(node: Node | null): number | undefined {
+  let cur: Node | null = node;
+  while (cur) {
+    if (cur instanceof HTMLElement) {
+      const attr = cur.getAttribute("data-line-no");
+      if (attr) {
+        const parsed = Number.parseInt(attr, 10);
+        if (Number.isFinite(parsed) && parsed > 0) return parsed;
+      }
+    }
+    cur = cur.parentNode;
+  }
+  return undefined;
 }
 
 const TERM_HISTORY_KEY = "codex_hub_term_history_v1";
@@ -211,13 +270,25 @@ export function WorkspaceSidePane({
   const [termInput, setTermInput] = useState("");
   const [termCwd, setTermCwd] = useState<string>(".");
   const [termRunning, setTermRunning] = useState(false);
+  const [termSlowRunning, setTermSlowRunning] = useState(false);
   const [termRunId, setTermRunId] = useState<string | null>(null);
   const [termHistory, setTermHistory] = useState<string[]>(loadTerminalHistory);
   const [historyIdx, setHistoryIdx] = useState<number>(-1);
+  const [selectionAsk, setSelectionAsk] = useState<SelectionAskState | null>(null);
   const termAbortRef = useRef<AbortController | null>(null);
+  const slowTimerRef = useRef<number | null>(null);
   const termScrollRef = useRef<HTMLDivElement | null>(null);
   const termInputRef = useRef<HTMLInputElement | null>(null);
   const termLineSeqRef = useRef(1);
+
+  useEffect(() => {
+    return () => {
+      if (slowTimerRef.current !== null) {
+        window.clearTimeout(slowTimerRef.current);
+        slowTimerRef.current = null;
+      }
+    };
+  }, []);
 
   const activeTab = useMemo(
     () => tabs.find((x) => x.id === activeTabId) ?? tabs[0],
@@ -457,16 +528,130 @@ export function WorkspaceSidePane({
     return () => window.clearTimeout(timer);
   }, [activeTab?.kind, activeTab?.filePath, activeTab?.startLine, activeFileData]);
 
-  // Auto-scroll terminal log xuống cuối và tự focus dòng prompt `$` khi rảnh.
+  // Xóa nút nổi Hỏi AI khi đổi tab/project, nhấn Escape hoặc bỏ chọn văn bản.
+  useEffect(() => {
+    setSelectionAsk(null);
+  }, [activeTabId, project?.id]);
+
+  useEffect(() => {
+    if (!selectionAsk) return;
+    const onKey = (e: globalThis.KeyboardEvent) => {
+      if (e.key === "Escape") setSelectionAsk(null);
+    };
+    const onSelectionChange = () => {
+      const sel = window.getSelection();
+      if (!sel || sel.isCollapsed || !sel.toString().trim()) {
+        setSelectionAsk(null);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    document.addEventListener("selectionchange", onSelectionChange);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      document.removeEventListener("selectionchange", onSelectionChange);
+    };
+  }, [selectionAsk]);
+
+  const syncSelectionAsk = useCallback(
+    (source: "terminal" | "file") => {
+      window.requestAnimationFrame(() => {
+        const containerEl = source === "terminal" ? termScrollRef.current : codeScrollRef.current;
+        if (!containerEl) {
+          setSelectionAsk(null);
+          return;
+        }
+        const activeEl = document.activeElement;
+        if (source === "terminal" && activeEl && activeEl === termInputRef.current) {
+          setSelectionAsk(null);
+          return;
+        }
+        const sel = window.getSelection();
+        if (!sel || sel.isCollapsed || sel.rangeCount === 0) {
+          setSelectionAsk(null);
+          return;
+        }
+        const text = sel.toString();
+        if (text.trim().length < 2) {
+          setSelectionAsk(null);
+          return;
+        }
+        if (
+          !sel.anchorNode ||
+          !sel.focusNode ||
+          !containerEl.contains(sel.anchorNode) ||
+          !containerEl.contains(sel.focusNode)
+        ) {
+          setSelectionAsk(null);
+          return;
+        }
+        const range = sel.getRangeAt(0);
+        if (
+          source === "terminal" &&
+          range.commonAncestorContainer instanceof HTMLElement &&
+          range.commonAncestorContainer.closest(".ws-term-inline-prompt")
+        ) {
+          setSelectionAsk(null);
+          return;
+        }
+        const rect = range.getBoundingClientRect();
+        if (rect.width === 0 && rect.height === 0) {
+          setSelectionAsk(null);
+          return;
+        }
+        const cRect = containerEl.getBoundingClientRect();
+        const preferTop = rect.top - 36;
+        const top =
+          preferTop >= cRect.top + 4
+            ? preferTop
+            : Math.min(cRect.bottom - 34, rect.bottom + 8);
+        const padX = cRect.width > 130 ? 58 : 16;
+        const left = Math.min(
+          Math.max(cRect.left + padX, rect.left + rect.width / 2),
+          cRect.right - padX,
+        );
+
+        let startLine: number | undefined;
+        let endLine: number | undefined;
+        let filePath: string | undefined;
+        if (source === "file") {
+          filePath = activeTab?.kind === "file" ? activeTab.filePath : undefined;
+          const aLine = findLineNoFromNode(range.startContainer);
+          const bLine = findLineNoFromNode(range.endContainer);
+          if (aLine !== undefined && bLine !== undefined) {
+            startLine = Math.min(aLine, bLine);
+            endLine = Math.max(aLine, bLine);
+          } else {
+            startLine = aLine ?? bLine;
+            endLine = startLine;
+          }
+        }
+
+        setSelectionAsk({
+          source,
+          text,
+          top,
+          left,
+          filePath,
+          startLine,
+          endLine,
+        });
+      });
+    },
+    [activeTab?.kind, activeTab?.filePath],
+  );
+
+  // Auto-scroll terminal log xuống cuối; chỉ auto-focus khi vừa mở tab terminal.
   useEffect(() => {
     if (activeTab?.kind !== "terminal") return;
     const el = termScrollRef.current;
     if (el) el.scrollTop = el.scrollHeight;
-    if (!termRunning) {
-      const id = window.setTimeout(() => termInputRef.current?.focus(), 10);
-      return () => window.clearTimeout(id);
-    }
-  }, [termLines, activeTab?.kind, termRunning]);
+  }, [termLines, activeTab?.kind]);
+
+  useEffect(() => {
+    if (activeTab?.kind !== "terminal") return;
+    const id = window.setTimeout(() => termInputRef.current?.focus(), 10);
+    return () => window.clearTimeout(id);
+  }, [activeTab?.kind]);
 
   const filteredTree = useMemo(() => {
     const q = treeFilter.trim().toLowerCase();
@@ -558,6 +743,13 @@ export function WorkspaceSidePane({
 
     pushTermLine("cmd", `${termCwd === "." ? "" : `${termCwd} `}$ ${cmd}`);
     setTermRunning(true);
+    if (slowTimerRef.current !== null) {
+      window.clearTimeout(slowTimerRef.current);
+    }
+    slowTimerRef.current = window.setTimeout(() => {
+      setTermSlowRunning(true);
+      slowTimerRef.current = null;
+    }, 350);
     const controller = new AbortController();
     termAbortRef.current = controller;
 
@@ -593,6 +785,11 @@ export function WorkspaceSidePane({
         pushTermLine("stderr", (e as Error).message);
       }
     } finally {
+      if (slowTimerRef.current !== null) {
+        window.clearTimeout(slowTimerRef.current);
+        slowTimerRef.current = null;
+      }
+      setTermSlowRunning(false);
       termAbortRef.current = null;
       setTermRunId(null);
       setTermRunning(false);
@@ -609,6 +806,10 @@ export function WorkspaceSidePane({
   const handleTermKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
     if (e.ctrlKey && e.key.toLowerCase() === "c") {
       e.preventDefault();
+      if (termRunning) {
+        void handleStopTerminal();
+        return;
+      }
       if (termInput) {
         pushTermLine("cmd", `${termCwd === "." ? "" : `${termCwd} `}$ ${termInput}^C`);
         setTermInput("");
@@ -617,6 +818,7 @@ export function WorkspaceSidePane({
     }
     if (e.key === "Enter") {
       e.preventDefault();
+      if (termRunning) return;
       void handleRunTerminal();
       return;
     }
@@ -641,7 +843,39 @@ export function WorkspaceSidePane({
     }
   };
 
+  const handleAskAiSelection = (sel: SelectionAskState) => {
+    const raw = sel.text.trim();
+    if (!raw) return;
+    const clipped = raw.length > 4000 ? `${raw.slice(0, 4000)}\n... [truncated]` : raw;
+    let prompt: string;
+    if (sel.source === "terminal") {
+      const cwdLabel = termCwd && termCwd !== "." ? ` (${termCwd})` : "";
+      prompt = isVi
+        ? `Mình vừa chọn đoạn output sau trong terminal của project \`${project?.name ?? ""}\`${cwdLabel}, giải thích hoặc giúp mình xử lý nhé:\n\`\`\`text\n${clipped}\n\`\`\``
+        : `I selected this output from the terminal in project \`${project?.name ?? ""}\`${cwdLabel}. Please explain or help handle it:\n\`\`\`text\n${clipped}\n\`\`\``;
+    } else {
+      const lang = codeFenceLangForPath(sel.filePath);
+      const lineRange =
+        sel.startLine !== undefined
+          ? sel.endLine !== undefined && sel.endLine !== sel.startLine
+            ? ` (L${sel.startLine}–L${sel.endLine})`
+            : ` (L${sel.startLine})`
+          : "";
+      const pathLabel = sel.filePath ?? "file";
+      prompt = isVi
+        ? `Giúp mình xem và giải thích đoạn code sau trong \`${pathLabel}\`${lineRange}:\n\`\`\`${lang}\n${clipped}\n\`\`\``
+        : `Please review and explain this code snippet from \`${pathLabel}\`${lineRange}:\n\`\`\`${lang}\n${clipped}\n\`\`\``;
+    }
+    onAskAi(prompt);
+    setSelectionAsk(null);
+    window.getSelection()?.removeAllRanges();
+  };
+
   const handleAskAiAboutError = () => {
+    if (selectionAsk?.source === "terminal") {
+      handleAskAiSelection(selectionAsk);
+      return;
+    }
     const tail = termLines
       .slice(-30)
       .map((l) => l.text)
@@ -977,7 +1211,13 @@ export function WorkspaceSidePane({
                 {t("ws.binaryFile")} ({formatSize(activeFileData.sizeBytes)})
               </div>
             ) : activeFileData ? (
-              <div ref={codeScrollRef} className="ws-code-scroll mono">
+              <div
+                ref={codeScrollRef}
+                className="ws-code-scroll mono"
+                onMouseUp={() => syncSelectionAsk("file")}
+                onKeyUp={() => syncSelectionAsk("file")}
+                onScroll={() => setSelectionAsk(null)}
+              >
                 {activeFileData.truncated && (
                   <div className="ws-truncated-banner">{t("ws.fileTruncated")}</div>
                 )}
@@ -1127,19 +1367,9 @@ export function WorkspaceSidePane({
               <div className="ws-term-cwd mono" title={project.rootPath}>
                 <TerminalIcon size={12} />
                 <span>{termCwd}</span>
-                {termRunning && <span className="ws-term-live-dot" />}
+                {termSlowRunning && <span className="ws-term-live-dot" />}
               </div>
               <div className="ws-term-actions">
-                {termRunning && (
-                  <button
-                    type="button"
-                    className="btn danger ws-mini-btn"
-                    onClick={() => void handleStopTerminal()}
-                  >
-                    <Square size={10} />
-                    <span>{t("ws.termStop")}</span>
-                  </button>
-                )}
                 <button
                   type="button"
                   className="btn ws-mini-btn"
@@ -1164,8 +1394,11 @@ export function WorkspaceSidePane({
               ref={termScrollRef}
               className="ws-term-output mono"
               tabIndex={-1}
+              onMouseUp={() => syncSelectionAsk("terminal")}
+              onKeyUp={() => syncSelectionAsk("terminal")}
+              onScroll={() => setSelectionAsk(null)}
               onClick={() => {
-                if (!termRunning && !window.getSelection()?.toString()) {
+                if (!window.getSelection()?.toString()) {
                   termInputRef.current?.focus();
                 }
               }}
@@ -1187,37 +1420,58 @@ export function WorkspaceSidePane({
                 </div>
               ))}
 
-              {!termRunning ? (
-                <div className="ws-term-inline-prompt">
-                  <span className="ws-term-prompt-cwd">
-                    {project.name}
-                    {termCwd !== "." ? `/${termCwd}` : ""}
-                  </span>
-                  <span className="ws-term-prompt">$</span>
-                  <input
-                    ref={termInputRef}
-                    className="ws-term-input mono"
-                    placeholder={termLines.length === 0 ? t("ws.termPlaceholder") : ""}
-                    value={termInput}
-                    onChange={(e) => setTermInput(e.target.value)}
-                    onKeyDown={handleTermKeyDown}
-                    autoComplete="off"
-                    autoCorrect="off"
-                    autoCapitalize="off"
-                    spellCheck={false}
-                  />
-                </div>
-              ) : (
-                <div className="ws-term-running-hint">
-                  {isVi
-                    ? "Đang chạy... (Ctrl+C hoặc bấm Stop để hủy)"
-                    : "Running... (Ctrl+C or Stop to cancel)"}
-                </div>
-              )}
+              <div className="ws-term-inline-prompt">
+                <span className="ws-term-prompt-cwd">
+                  {project.name}
+                  {termCwd !== "." ? `/${termCwd}` : ""}
+                </span>
+                <span className="ws-term-prompt">$</span>
+                <input
+                  ref={termInputRef}
+                  className="ws-term-input mono"
+                  placeholder={
+                    termSlowRunning
+                      ? isVi
+                        ? "Đang chạy... (Ctrl+C để hủy)"
+                        : "Running... (Ctrl+C to cancel)"
+                      : termLines.length === 0
+                        ? t("ws.termPlaceholder")
+                        : ""
+                  }
+                  value={termInput}
+                  onChange={(e) => setTermInput(e.target.value)}
+                  onKeyDown={handleTermKeyDown}
+                  autoComplete="off"
+                  autoCorrect="off"
+                  autoCapitalize="off"
+                  spellCheck={false}
+                />
+              </div>
             </div>
           </div>
         )}
       </div>
+
+      {selectionAsk && (
+        <button
+          type="button"
+          className="ws-selection-ask-pill"
+          style={{ top: selectionAsk.top, left: selectionAsk.left }}
+          onMouseDown={(e) => e.preventDefault()}
+          onClick={() => handleAskAiSelection(selectionAsk)}
+        >
+          <Sparkles size={12} />
+          <span>{t("ws.askAiSelection")}</span>
+          {selectionAsk.source === "file" && selectionAsk.startLine !== undefined && (
+            <span className="ws-selection-ask-lines mono">
+              {selectionAsk.endLine !== undefined &&
+              selectionAsk.endLine !== selectionAsk.startLine
+                ? `L${selectionAsk.startLine}–L${selectionAsk.endLine}`
+                : `L${selectionAsk.startLine}`}
+            </span>
+          )}
+        </button>
+      )}
     </aside>
   );
 }

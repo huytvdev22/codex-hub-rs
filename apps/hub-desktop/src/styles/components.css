@@ -345,6 +345,10 @@ textarea.input {
   align-items: center;
 }
 
+.picker-anchor.model-anchor {
+  position: relative;
+}
+
 .composer-ghost-btn {
   height: 28px;
   border-radius: 8px;
@@ -476,6 +480,7 @@ textarea.input {
 .picker-popover.model-sleek {
   left: 0;
   right: auto;
+  bottom: calc(100% + 6px);
   width: 274px;
   padding: 6px;
   gap: 2px;

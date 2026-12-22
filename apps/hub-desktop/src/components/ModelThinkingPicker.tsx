@@ -439,7 +439,7 @@ export function ModelThinkingPicker({
 
   return (
     <div ref={containerRef} className="picker-wrap">
-      <div className="picker-anchor">
+      <div className="picker-anchor model-anchor">
         <button
           type="button"
           className={`composer-ghost-btn model-btn ${isOpen ? "active" : ""}`}
