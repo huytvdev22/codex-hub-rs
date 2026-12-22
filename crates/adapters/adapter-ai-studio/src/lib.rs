@@ -8,7 +8,7 @@ pub mod speech;
 use async_trait::async_trait;
 use hub_cdp::{
     block_downloads, CdpPageSession, CdpSessionConfig, HumanInteractionDriver,
-    HumanInteractionProfileName, InsertTextOptions,
+    HumanInteractionProfileName, InsertTextOptions, JS_SCROLL_ELEMENT_TO_BOTTOM,
 };
 use hub_core::{
     AcquiredSurfaceDescriptor, DiscoveredModel, HubError, ModelDiscoveryProvider, ProviderId,
@@ -684,6 +684,8 @@ impl WebTextTurnProvider for AiStudioAdapter {
                         }};
                     }}
                     const last = turns[turns.length - 1];
+                    {JS_SCROLL_ELEMENT_TO_BOTTOM}
+                    __codexScrollToBottom(last);
                     const hasFooter = Boolean(last.querySelector({footer_sel_json}));
                     const hasLoading = Boolean(last.querySelector('ms-chat-loading-indicator, [class*="loading-indicator" i]'));
                     const clone = last.cloneNode(true);

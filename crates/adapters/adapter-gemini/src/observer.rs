@@ -9,7 +9,8 @@ use crate::selectors::{
 use crate::url::detect_gemini_signed_out_dom;
 use crate::usage_limit::{detect_gemini_limit_reached_error, extract_reset_at_hint};
 use hub_cdp::{
-    clear_salvaged_clipboard, read_salvaged_clipboard, CdpPageSession, GenerationNetworkTracker,
+    clear_salvaged_clipboard, poll_salvaged_clipboard, CdpPageSession, GenerationNetworkTracker,
+    JS_SCROLL_ELEMENT_TO_BOTTOM,
 };
 use hub_core::{HubError, ProviderId};
 use hub_protocol::html_to_clean_markdown;
@@ -186,11 +187,13 @@ pub(crate) fn build_copy_click_js_for_baseline(baseline: &GeminiResponseBaseline
   }};
   {helpers}
 
+  {JS_SCROLL_ELEMENT_TO_BOTTOM}
   const responses = Array.from(document.querySelectorAll({resp_sel}));
   const found = __findNewResponse(responses, {baseline_ids}, {baseline_count}, {baseline_text});
   const latestResp = found.resp;
   if (!latestResp) return {{ clicked: false, usedCodeCopy: false, singleCodeBlock: false }};
 
+  __codexScrollToBottom(latestResp);
   const panel = __getAnswerPanel(latestResp) || latestResp;
 
   const outerCodeBlocks = Array.from(panel.querySelectorAll({code_block_sel}))
@@ -218,6 +221,7 @@ pub(crate) fn build_copy_click_js_for_baseline(baseline: &GeminiResponseBaseline
   }}
 
   if (target && typeof target.click === 'function') {{
+    try {{ target.scrollIntoView({{ block: 'center', behavior: 'instant' }}); }} catch {{}}
     target.click();
     return {{ clicked: true, usedCodeCopy, singleCodeBlock, codeBlocks: outerCodeBlocks.length, hasSvgPreview }};
   }}
@@ -332,6 +336,28 @@ fn is_response_completed(
     completed_with_copy || completed_by_stability
 }
 
+/// Chống kẹt trạng thái trên `WKWebView` chạy ẩn đối với phản hồi rất dài (vd `.srt` 19KB+):
+/// chỉ cho phép chốt khi đã có nút Copy ở footer, không còn request `StreamGenerate` đang bay,
+/// không có `<webResponse>` mở dở và nội dung đã đứng im liên tục >= `threshold`.
+fn is_stale_generating_with_copy_settled(
+    has_valid_new: bool,
+    has_copy_control: bool,
+    net_in_flight: bool,
+    candidate_text: &str,
+    quiet_elapsed: Duration,
+    threshold: Duration,
+) -> bool {
+    if !has_valid_new || !has_copy_control || net_in_flight || candidate_text.trim().is_empty() {
+        return false;
+    }
+    let has_unclosed_envelope =
+        candidate_text.contains("<webResponse>") && !candidate_text.contains("</webResponse>");
+    if has_unclosed_envelope {
+        return false;
+    }
+    quiet_elapsed >= threshold
+}
+
 /// Theo dõi DOM cho tới khi Gemini hoàn tất câu trả lời (hoặc phát hiện limit / auth / timeout).
 pub async fn observe_gemini_response(
     session: &CdpPageSession,
@@ -347,6 +373,7 @@ pub async fn observe_gemini_response(
     let mut last_thought_sig = String::new();
     let mut stable_cycles = 0u8;
     let mut seen_generating = false;
+    let mut quiet_with_copy_since: Option<Instant> = None;
 
     // Nhịp mở đầu tương ứng `shouldDelayFirstObservation()` ở bản cũ: cho Gemini thời gian
     // khởi phát `StreamGenerate` / mount trạng thái generating trước vòng poll đầu tiên.
@@ -439,10 +466,25 @@ pub async fn observe_gemini_response(
             last_text = candidate_text.clone();
             last_activity = Instant::now();
             stable_cycles = 0;
+            quiet_with_copy_since = None;
         } else if effective_generating || candidate_text.is_empty() {
             stable_cycles = 0;
+            if has_valid_new
+                && snap.has_copy_control
+                && !net_in_flight
+                && !candidate_text.is_empty()
+            {
+                quiet_with_copy_since.get_or_insert_with(Instant::now);
+            } else {
+                quiet_with_copy_since = None;
+            }
         } else if has_valid_new {
             stable_cycles = stable_cycles.saturating_add(1);
+            if snap.has_copy_control && !net_in_flight && !candidate_text.is_empty() {
+                quiet_with_copy_since.get_or_insert_with(Instant::now);
+            } else {
+                quiet_with_copy_since = None;
+            }
         }
 
         let done_by_stability = is_response_completed(
@@ -453,8 +495,20 @@ pub async fn observe_gemini_response(
             stable_cycles,
             seen_generating || net_seen,
         );
+        let stale_with_copy_settled = quiet_with_copy_since
+            .map(|since| {
+                is_stale_generating_with_copy_settled(
+                    has_valid_new,
+                    snap.has_copy_control,
+                    net_in_flight,
+                    &candidate_text,
+                    since.elapsed(),
+                    Duration::from_secs(6),
+                )
+            })
+            .unwrap_or(false);
 
-        if done_by_stability {
+        if done_by_stability || stale_with_copy_settled {
             // Ưu tiên 1: kiểm tra xem nội dung cuối có phải thông báo limit ngắn không.
             if let Some(limit_msg) = detect_gemini_limit_reached_error(&candidate_text) {
                 return Err(HubError::QuotaExhausted {
@@ -541,24 +595,13 @@ pub(crate) async fn try_copy_new_response(
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false);
 
-    // Poll ngắn mỗi 40ms trong tối đa 2.2s thay vì sleep(80ms) cứng.
-    let deadline = Instant::now() + Duration::from_millis(2_200);
-    loop {
-        if let Ok(Some(text)) = read_salvaged_clipboard(session, Duration::from_millis(400)).await {
-            if !text.trim().is_empty() {
-                return Some(if used_code_copy {
-                    normalize_copied_gemini_snippet(&text)
-                } else {
-                    text
-                });
-            }
-        }
-        if Instant::now() >= deadline {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(40)).await;
-    }
-    None
+    // Poll ngắn mỗi 40ms trong tối đa 2.2s thay vì sleep cứng.
+    let text = poll_salvaged_clipboard(session, Duration::from_millis(2_200)).await?;
+    Some(if used_code_copy {
+        normalize_copied_gemini_snippet(&text)
+    } else {
+        text
+    })
 }
 
 #[cfg(test)]
@@ -651,6 +694,8 @@ async fn read_dom_status(
   }}
 
   const answerPanel = __getAnswerPanel(latestResp);
+  {JS_SCROLL_ELEMENT_TO_BOTTOM}
+  __codexScrollToBottom(latestResp);
   const panel = answerPanel || latestResp;
   const responseId = __getResponseId(latestResp);
   const turnStatus = latestResp.getAttribute('data-turn-status');
@@ -822,5 +867,42 @@ mod tests {
         assert!(is_response_completed(true, false, false, "hi", 3, true));
         assert!(!is_response_completed(true, false, false, "hi", 5, false));
         assert!(is_response_completed(true, false, false, "hi", 6, false));
+    }
+
+    #[test]
+    fn copy_click_js_scrolls_to_bottom_and_target_into_view() {
+        let js = build_copy_click_js_for_baseline(&GeminiResponseBaseline::default());
+        assert!(js.contains("__codexScrollToBottom"));
+        assert!(js.contains("scrollIntoView"));
+    }
+
+    #[test]
+    fn stale_generating_settles_only_with_copy_idle_net_and_closed_envelope() {
+        let six_sec = Duration::from_secs(6);
+        assert!(!is_stale_generating_with_copy_settled(
+            true, true, true, "done", six_sec, six_sec
+        ));
+        assert!(!is_stale_generating_with_copy_settled(
+            true, false, false, "done", six_sec, six_sec
+        ));
+        assert!(!is_stale_generating_with_copy_settled(
+            true,
+            true,
+            false,
+            "<webResponse>open",
+            six_sec,
+            six_sec
+        ));
+        assert!(!is_stale_generating_with_copy_settled(
+            true,
+            true,
+            false,
+            "done",
+            Duration::from_secs(3),
+            six_sec
+        ));
+        assert!(is_stale_generating_with_copy_settled(
+            true, true, false, "done", six_sec, six_sec
+        ));
     }
 }

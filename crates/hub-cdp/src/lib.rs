@@ -12,7 +12,10 @@ pub mod webview_bridge;
 
 use serde::{Deserialize, Serialize};
 
-pub use clipboard::{clear_salvaged_clipboard, install_clipboard_salvage, read_salvaged_clipboard};
+pub use clipboard::{
+    build_clipboard_salvage_script, clear_salvaged_clipboard, install_clipboard_salvage,
+    poll_salvaged_clipboard, read_salvaged_clipboard, JS_SCROLL_ELEMENT_TO_BOTTOM,
+};
 pub use connection::{CdpConnection, CdpEvent};
 pub use downloads::{allow_downloads_to, block_downloads};
 pub use files::{attach_in_memory_files, FileAttachMode, InMemoryFile};

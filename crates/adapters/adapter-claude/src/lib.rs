@@ -5,9 +5,10 @@ pub mod selectors;
 
 use async_trait::async_trait;
 use hub_cdp::{
-    attach_in_memory_files, block_downloads, install_clipboard_salvage, read_salvaged_clipboard,
-    CdpPageSession, CdpSessionConfig, FileAttachMode, HumanInteractionDriver,
-    HumanInteractionProfileName, InMemoryFile, InsertTextOptions,
+    attach_in_memory_files, block_downloads, clear_salvaged_clipboard, install_clipboard_salvage,
+    poll_salvaged_clipboard, CdpPageSession, CdpSessionConfig, FileAttachMode,
+    HumanInteractionDriver, HumanInteractionProfileName, InMemoryFile, InsertTextOptions,
+    JS_SCROLL_ELEMENT_TO_BOTTOM,
 };
 use hub_core::{
     AcquiredSurfaceDescriptor, DiscoveredModel, HubError, ModelDiscoveryProvider,
@@ -815,6 +816,8 @@ impl WebTextTurnProvider for ClaudeAdapter {
                         return {{ count: msgs.length, streaming, html: '', len: 0, noticeText }};
                     }}
                     const last = msgs[msgs.length - 1];
+                    {JS_SCROLL_ELEMENT_TO_BOTTOM}
+                    __codexScrollToBottom(last);
                     const txt = last.innerText || last.textContent || '';
                     return {{ count: msgs.length, streaming, html: last.innerHTML || '', len: txt.length, noticeText }};
                 }})()"#
@@ -872,13 +875,16 @@ impl WebTextTurnProvider for ClaudeAdapter {
         let copy_sel_json =
             serde_json::to_string(CLAUDE_ACTION_BAR_COPY).unwrap_or_else(|_| "\"\"".to_string());
         notify_phase(TurnExecutionPhase::Extracting);
+        let _ = clear_salvaged_clipboard(&session, Duration::from_millis(500)).await;
         let clicked_copy: bool = session
             .eval_json(
                 &format!(
                     r#"(() => {{
                         const btns = Array.from(document.querySelectorAll({copy_sel_json}));
                         if (!btns.length) return false;
-                        btns[btns.length - 1].click();
+                        const btn = btns[btns.length - 1];
+                        try {{ btn.scrollIntoView({{ block: 'center', behavior: 'instant' }}); }} catch {{}}
+                        btn.click();
                         return true;
                     }})()"#
                 ),
@@ -888,17 +894,10 @@ impl WebTextTurnProvider for ClaudeAdapter {
             .unwrap_or(false);
 
         let (raw_response, extraction_source) = if clicked_copy {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            if let Ok(Some(clip)) = read_salvaged_clipboard(&session, Duration::from_secs(2)).await
+            if let Some(clip) =
+                poll_salvaged_clipboard(&session, Duration::from_millis(1_500)).await
             {
-                if !clip.trim().is_empty() {
-                    (clip, "clipboard-copy".to_string())
-                } else {
-                    (
-                        html_to_clean_markdown(&raw_html),
-                        "dom-markdown".to_string(),
-                    )
-                }
+                (clip, "clipboard-copy".to_string())
             } else {
                 (
                     html_to_clean_markdown(&raw_html),

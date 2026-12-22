@@ -42,4 +42,10 @@ mod tests {
         assert!(md.contains("Tiêu đề"));
         assert!(md.contains("**Rust**"));
     }
+
+    #[test]
+    fn preserves_srt_line_breaks_from_br_tags() {
+        let md = html_to_clean_markdown("<p>1<br>00:00:06,433 --&gt; 00:00:10,057<br>Hello</p>");
+        assert_eq!(md, "1\n00:00:06,433 --> 00:00:10,057\nHello");
+    }
 }

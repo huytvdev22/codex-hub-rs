@@ -6,6 +6,7 @@ use async_trait::async_trait;
 use hub_cdp::{
     attach_in_memory_files, block_downloads, CdpPageSession, CdpSessionConfig, FileAttachMode,
     HumanInteractionDriver, HumanInteractionProfileName, InMemoryFile, InsertTextOptions,
+    JS_SCROLL_ELEMENT_TO_BOTTOM,
 };
 use hub_core::{
     AcquiredSurfaceDescriptor, DiscoveredModel, HubError, ModelDiscoveryProvider, ProviderId,
@@ -423,6 +424,8 @@ impl WebTextTurnProvider for M365CopilotAdapter {
                         return {{ count: msgs.length, generating, html: '', txt: '', len: 0 }};
                     }}
                     const last = msgs[msgs.length - 1];
+                    {JS_SCROLL_ELEMENT_TO_BOTTOM}
+                    __codexScrollToBottom(last);
                     const txt = last.innerText || last.textContent || '';
                     return {{ count: msgs.length, generating, html: last.innerHTML || '', txt, len: txt.length }};
                 }})()"#
