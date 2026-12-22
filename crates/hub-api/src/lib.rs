@@ -15,9 +15,9 @@ pub mod sse;
 pub mod workspace_routes;
 
 pub use assistant_chat_routes::{
-    ROUTE_ADMIN_ASST_CHAT_SEND, ROUTE_ADMIN_ASST_CHAT_STOP, ROUTE_ADMIN_ASST_MEDIA,
-    ROUTE_ADMIN_ASST_MEMORY_REMEMBER, ROUTE_ADMIN_ASST_MEMORY_SEARCH, ROUTE_ADMIN_ASST_SCHEDULES,
-    ROUTE_ADMIN_ASST_SCHEDULE_ITEM, ROUTE_ADMIN_ASST_SCHEDULE_RUN,
+    ROUTE_ADMIN_ASST_CHAT_SEND, ROUTE_ADMIN_ASST_CHAT_STOP, ROUTE_ADMIN_ASST_EVENTS,
+    ROUTE_ADMIN_ASST_MEDIA, ROUTE_ADMIN_ASST_MEMORY_REMEMBER, ROUTE_ADMIN_ASST_MEMORY_SEARCH,
+    ROUTE_ADMIN_ASST_SCHEDULES, ROUTE_ADMIN_ASST_SCHEDULE_ITEM, ROUTE_ADMIN_ASST_SCHEDULE_RUN,
     ROUTE_ADMIN_ASST_SCHEDULE_TOGGLE, ROUTE_ADMIN_ASST_THREAD_CREATE,
     ROUTE_ADMIN_ASST_THREAD_MESSAGES, ROUTE_ADMIN_ASST_THREAD_PATCH,
 };
@@ -497,6 +497,10 @@ pub fn build_router(state: ApiAppState) -> Router {
         .route(
             ROUTE_ADMIN_ASST_THREAD_MESSAGES,
             get(assistant_chat_routes::admin_get_assistant_messages),
+        )
+        .route(
+            ROUTE_ADMIN_ASST_EVENTS,
+            get(assistant_chat_routes::admin_assistant_events),
         )
         .route(
             ROUTE_ADMIN_ASST_CHAT_SEND,
@@ -2631,6 +2635,60 @@ mod tests {
             .find(|x| x["threadId"] == tid)
             .expect("thread preserved");
         assert!(found["projectId"].is_null());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn assistant_events_requires_auth_and_streams_initial_snapshot() {
+        let tmp = std::env::temp_dir().join(format!("codex-hub-asst-sse-{}", uuid::Uuid::new_v4()));
+        let app = setup_router(&tmp);
+        let auth = "Bearer test-control-token-123456";
+
+        // Thiếu token -> 401
+        let r_unauth = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/admin/assistant/events")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // Có token -> 200 text/event-stream và phát frame snapshot đầu tiên ngay
+        let r_ok = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/admin/assistant/events")
+                    .header("authorization", auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_ok.status(), StatusCode::OK);
+        let ct = r_ok
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(ct.contains("text/event-stream"), "content-type: {ct}");
+
+        use futures_util::StreamExt;
+        let mut data_stream = r_ok.into_body().into_data_stream();
+        let bytes = tokio::time::timeout(std::time::Duration::from_secs(2), data_stream.next())
+            .await
+            .expect("first SSE frame timeout")
+            .expect("stream ended")
+            .expect("frame ok");
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(text.contains("event: snapshot"), "first frame: {text}");
+        assert!(text.contains("activeTurns"), "first frame: {text}");
 
         let _ = fs::remove_dir_all(&tmp);
     }

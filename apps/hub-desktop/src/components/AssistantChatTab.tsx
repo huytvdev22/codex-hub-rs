@@ -55,6 +55,7 @@ import {
   SkillsSnapshot,
   StepChecklistItem,
   streamAssistantChat,
+  subscribeAssistantEvents,
   ToolExecutionEventItem,
 } from "../lib/api";
 import { useI18n } from "../lib/i18n";
@@ -78,6 +79,19 @@ interface LocalSystemCard {
   body?: string;
   rows?: Array<{ label: string; value: string; badge?: "ready" | "warning" | "error" | "neutral" }>;
   actions?: Array<{ label: string; cmd?: string; onClick?: () => void; primary?: boolean }>;
+}
+
+interface RemoteLiveTurnState {
+  turnId: string;
+  source: string;
+  model: string;
+  startedAtMs: number;
+  phase: string;
+  focus: string;
+  steps: StepChecklistItem[];
+  tools: ToolExecutionEventItem[];
+  runningTool: RunningToolInfo | null;
+  attachments: ChatAttachmentItem[];
 }
 
 const PAGE_SIZE = 30;
@@ -685,8 +699,16 @@ export function AssistantChatTab({
   const [liveTools, setLiveTools] = useState<ToolExecutionEventItem[]>([]);
   const [liveAttachments, setLiveAttachments] = useState<ChatAttachmentItem[]>([]);
   const [elapsedSec, setElapsedSec] = useState(0);
+  const [remoteLiveByThread, setRemoteLiveByThread] = useState<Record<string, RemoteLiveTurnState>>(
+    {},
+  );
+  const [remoteElapsedSec, setRemoteElapsedSec] = useState(0);
 
   const abortRef = useRef<AbortController | null>(null);
+  const threadsRefreshTimerRef = useRef<number | null>(null);
+  const sendingThreadIdRef = useRef<string | null>(null);
+  sendingThreadIdRef.current = sending ? sendingThreadId : null;
+  const loadThreadsRef = useRef<() => Promise<unknown>>(async () => undefined);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -860,16 +882,190 @@ export function AssistantChatTab({
       .catch(() => undefined);
   }, []);
 
-  // Báo trạng thái đang chạy nền lên App Shell để hiện chấm xanh trên Icon Rail.
+  const hasRemoteLive = Object.keys(remoteLiveByThread).length > 0;
+  const activeRemoteLive =
+    activeThreadId && !(sending && sendingThreadId === activeThreadId)
+      ? remoteLiveByThread[activeThreadId] ?? null
+      : null;
+
+  loadThreadsRef.current = loadThreads;
+
+  // Báo trạng thái đang chạy nền (Desktop hoặc Telegram/Cron) lên App Shell để hiện chấm xanh trên Icon Rail.
   useEffect(() => {
-    onBusyChange?.(sending);
-  }, [sending, onBusyChange]);
+    onBusyChange?.(sending || hasRemoteLive);
+  }, [sending, hasRemoteLive, onBusyChange]);
 
   useEffect(() => {
     return () => {
       onBusyChange?.(false);
     };
   }, [onBusyChange]);
+
+  // Đăng ký luồng SSE đồng bộ realtime Telegram ↔ Desktop ↔ Cron suốt vòng đời mounted.
+  useEffect(() => {
+    const controller = new AbortController();
+    const scheduleRefreshThreads = () => {
+      if (threadsRefreshTimerRef.current) {
+        window.clearTimeout(threadsRefreshTimerRef.current);
+      }
+      threadsRefreshTimerRef.current = window.setTimeout(() => {
+        threadsRefreshTimerRef.current = null;
+        void loadThreadsRef.current();
+      }, 220);
+    };
+
+    subscribeAssistantEvents(
+      {
+        onSnapshot: ({ activeTurns }) => {
+          const nextMap: Record<string, RemoteLiveTurnState> = {};
+          for (const item of activeTurns) {
+            if (sendingThreadIdRef.current === item.threadId) continue;
+            nextMap[item.threadId] = {
+              turnId: item.turnId,
+              source: item.source,
+              model: item.model,
+              startedAtMs: item.startedAtMs,
+              phase: item.phase ?? "",
+              focus: item.focus ?? "",
+              steps: Array.isArray(item.steps) ? item.steps : [],
+              tools: Array.isArray(item.tools) ? item.tools : [],
+              runningTool: item.runningTool
+                ? { toolName: item.runningTool.toolName, target: item.runningTool.target ?? null }
+                : null,
+              attachments: Array.isArray(item.attachments) ? item.attachments : [],
+            };
+          }
+          setRemoteLiveByThread(nextMap);
+        },
+        onTurnStarted: (ev) => {
+          if (sendingThreadIdRef.current !== ev.threadId) {
+            setRemoteLiveByThread((prev) => ({
+              ...prev,
+              [ev.threadId]: {
+                turnId: ev.turnId,
+                source: ev.source,
+                model: ev.model,
+                startedAtMs: ev.startedAtMs || Date.now(),
+                phase: "",
+                focus: "",
+                steps: [],
+                tools: [],
+                runningTool: null,
+                attachments: [],
+              },
+            }));
+            if (ev.userMessage && activeThreadIdRef.current === ev.threadId) {
+              if (isNearBottomRef.current) {
+                scrollToBottomOnNextRenderRef.current = true;
+              }
+              setMessages((prev) => mergeMessagesById(prev, [ev.userMessage!]));
+            }
+          }
+          scheduleRefreshThreads();
+        },
+        onPhase: (ev) => {
+          if (sendingThreadIdRef.current === ev.threadId) return;
+          setRemoteLiveByThread((prev) => {
+            const cur = prev[ev.threadId];
+            if (!cur || cur.turnId !== ev.turnId) return prev;
+            return { ...prev, [ev.threadId]: { ...cur, phase: ev.label || ev.phase } };
+          });
+        },
+        onFocus: (ev) => {
+          if (sendingThreadIdRef.current === ev.threadId) return;
+          setRemoteLiveByThread((prev) => {
+            const cur = prev[ev.threadId];
+            if (!cur || cur.turnId !== ev.turnId) return prev;
+            return { ...prev, [ev.threadId]: { ...cur, focus: ev.text } };
+          });
+        },
+        onSteps: (ev) => {
+          if (sendingThreadIdRef.current === ev.threadId) return;
+          setRemoteLiveByThread((prev) => {
+            const cur = prev[ev.threadId];
+            if (!cur || cur.turnId !== ev.turnId) return prev;
+            return { ...prev, [ev.threadId]: { ...cur, steps: ev.steps } };
+          });
+        },
+        onToolStart: (ev) => {
+          if (sendingThreadIdRef.current === ev.threadId) return;
+          setRemoteLiveByThread((prev) => {
+            const cur = prev[ev.threadId];
+            if (!cur || cur.turnId !== ev.turnId) return prev;
+            return {
+              ...prev,
+              [ev.threadId]: {
+                ...cur,
+                runningTool: { toolName: ev.toolName, target: ev.target ?? null },
+              },
+            };
+          });
+        },
+        onToolDone: (ev) => {
+          if (sendingThreadIdRef.current === ev.threadId) return;
+          setRemoteLiveByThread((prev) => {
+            const cur = prev[ev.threadId];
+            if (!cur || cur.turnId !== ev.turnId) return prev;
+            return {
+              ...prev,
+              [ev.threadId]: {
+                ...cur,
+                runningTool: null,
+                tools: [
+                  ...cur.tools,
+                  {
+                    step: ev.step,
+                    toolName: ev.toolName,
+                    ok: ev.ok,
+                    summary: ev.summary,
+                    target: ev.target ?? null,
+                  },
+                ],
+              },
+            };
+          });
+        },
+        onAttachment: (ev) => {
+          if (sendingThreadIdRef.current === ev.threadId) return;
+          setRemoteLiveByThread((prev) => {
+            const cur = prev[ev.threadId];
+            if (!cur || cur.turnId !== ev.turnId) return prev;
+            return {
+              ...prev,
+              [ev.threadId]: {
+                ...cur,
+                attachments: [...cur.attachments, ev.attachment],
+              },
+            };
+          });
+        },
+        onTurnFinished: (ev) => {
+          setRemoteLiveByThread((prev) => {
+            if (!prev[ev.threadId] || prev[ev.threadId].turnId !== ev.turnId) return prev;
+            const next = { ...prev };
+            delete next[ev.threadId];
+            return next;
+          });
+          if (ev.assistantMessage && activeThreadIdRef.current === ev.threadId) {
+            if (isNearBottomRef.current) {
+              scrollToBottomOnNextRenderRef.current = true;
+            }
+            setMessages((prev) => mergeMessagesById(prev, [ev.assistantMessage!]));
+          }
+          scheduleRefreshThreads();
+        },
+      },
+      controller.signal,
+    );
+
+    return () => {
+      controller.abort();
+      if (threadsRefreshTimerRef.current) {
+        window.clearTimeout(threadsRefreshTimerRef.current);
+        threadsRefreshTimerRef.current = null;
+      }
+    };
+  }, []);
 
   // Đồng bộ Skills và cuộn xuống đáy khi quay lại tab Chat từ menu khác.
   useEffect(() => {
@@ -916,7 +1112,7 @@ export function AssistantChatTab({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeThreadId, loadInitialMessages]);
 
-  // Đếm giây live khi đang gửi.
+  // Đếm giây live khi đang gửi từ Desktop hoặc từ Telegram/Cron.
   useEffect(() => {
     if (!sending) {
       setElapsedSec(0);
@@ -928,6 +1124,21 @@ export function AssistantChatTab({
     }, 500);
     return () => window.clearInterval(id);
   }, [sending]);
+
+  useEffect(() => {
+    if (!activeRemoteLive) {
+      setRemoteElapsedSec(0);
+      return;
+    }
+    const update = () => {
+      setRemoteElapsedSec(
+        Math.max(0, Math.floor((Date.now() - activeRemoteLive.startedAtMs) / 1000)),
+      );
+    };
+    update();
+    const id = window.setInterval(update, 500);
+    return () => window.clearInterval(id);
+  }, [activeRemoteLive]);
 
   // Tự cuộn nhẹ khi có tool progress mới nếu người dùng đang ở gần đáy.
   useEffect(() => {
@@ -1753,6 +1964,14 @@ export function AssistantChatTab({
       >
         <div className="chat-thread-top">
           <span className={sourceBadgeClass(th.source)}>{sourceLabel(th.source)}</span>
+          {((sending && sendingThreadId === th.threadId) ||
+            Boolean(remoteLiveByThread[th.threadId])) && (
+            <span
+              className="chat-thread-live-dot"
+              title={isVi ? "Đang xử lý trực tiếp" : "Running live"}
+              aria-hidden="true"
+            />
+          )}
           {th.pinned && <Pin size={11} className="chat-pin-mark" />}
           {isEditing ? (
             <div className="row" style={{ flex: 1, gap: 4, flexWrap: "nowrap" }}>
@@ -2278,8 +2497,8 @@ export function AssistantChatTab({
               </div>
             ))}
 
-            {/* Khối tiến độ live (dòng Focus khi khảo sát -> Card Checklist khi AI chốt plan) */}
-            {sending && (!sendingThreadId || sendingThreadId === activeThreadId) && (
+            {/* Khối tiến độ live (Desktop gửi trực tiếp hoặc đồng bộ realtime từ Telegram/Cron) */}
+            {sending && (!sendingThreadId || sendingThreadId === activeThreadId) ? (
               <div className="chat-msg-row assistant">
                 <div className="chat-live-progress-wrap">
                   <LiveStepsCard
@@ -2317,6 +2536,60 @@ export function AssistantChatTab({
                   )}
                 </div>
               </div>
+            ) : (
+              activeRemoteLive && (
+                <div className="chat-msg-row assistant">
+                  <div className="chat-live-progress-wrap">
+                    <LiveStepsCard
+                      live
+                      steps={activeRemoteLive.steps}
+                      focusText={
+                        activeRemoteLive.focus ||
+                        (activeRemoteLive.runningTool
+                          ? t("assistant.chat.runningTool").replace(
+                              "{tool}",
+                              activeRemoteLive.runningTool.toolName,
+                            )
+                          : activeRemoteLive.phase ||
+                            (activeRemoteLive.source === "telegram"
+                              ? isVi
+                                ? "Telegram · Đang xử lý..."
+                                : "Telegram · Working..."
+                              : isVi
+                                ? "Đang xử lý..."
+                                : "Working..."))
+                      }
+                      elapsedSec={remoteElapsedSec}
+                      stopLabel={t("assistant.chat.stop")}
+                      onStop={() => {
+                        void hubApi
+                          .stopAssistantChat(activeRemoteLive.turnId)
+                          .catch((e: unknown) => notify((e as Error).message));
+                      }}
+                    />
+                    {(activeRemoteLive.tools.length > 0 || activeRemoteLive.runningTool) && (
+                      <ToolActivityCard
+                        tools={activeRemoteLive.tools}
+                        runningTool={activeRemoteLive.runningTool}
+                        defaultOpen
+                        isVi={isVi}
+                        onOpenFileLink={handleOpenFileLink}
+                      />
+                    )}
+                    {activeRemoteLive.attachments.length > 0 && (
+                      <div className="chat-att-grid">
+                        {activeRemoteLive.attachments.map((att, idx) => (
+                          <MediaAttachment
+                            key={`remote-live-${att.relativePath}-${idx}`}
+                            att={att}
+                            onPreview={handlePreview}
+                          />
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )
             )}
           </div>
 

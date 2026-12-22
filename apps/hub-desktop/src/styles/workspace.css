@@ -1858,3 +1858,12 @@
   gap: 8px;
   min-width: 0;
 }
+
+.chat-thread-live-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--primary);
+  flex-shrink: 0;
+  animation: rail-live-pulse 1.5s ease-in-out infinite;
+}

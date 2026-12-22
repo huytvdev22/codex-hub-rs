@@ -429,6 +429,7 @@ impl utoipa::Modify for BearerAuthAddon {
         ecosystem_routes::admin_delete_assistant_thread,
         assistant_chat_routes::admin_update_assistant_thread,
         assistant_chat_routes::admin_get_assistant_messages,
+        assistant_chat_routes::admin_assistant_events,
         assistant_chat_routes::admin_assistant_chat_send,
         assistant_chat_routes::admin_assistant_chat_stop,
         assistant_chat_routes::admin_assistant_media,

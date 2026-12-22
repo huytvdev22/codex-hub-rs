@@ -311,6 +311,280 @@ pub struct ToolExecutionRecord {
     pub target: Option<String>,
 }
 
+/// Snapshot công cụ đang thực thi trong một lượt Assistant.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunningToolSnapshot {
+    pub step: usize,
+    pub tool_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+}
+
+/// Ảnh chụp trạng thái hiện tại của một lượt Assistant đang chạy (dùng cho đồng bộ realtime Telegram ↔ Desktop).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActiveAssistantTurnSnapshot {
+    pub thread_id: String,
+    pub turn_id: String,
+    pub source: String,
+    pub model: String,
+    pub started_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focus: Option<String>,
+    #[serde(default)]
+    pub steps: Vec<StepChecklistItem>,
+    #[serde(default)]
+    pub tools: Vec<ToolExecutionRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub running_tool: Option<RunningToolSnapshot>,
+    #[serde(default)]
+    pub attachments: Vec<ChatAttachment>,
+}
+
+/// Sự kiện realtime phát cho mọi client (Desktop Chat SSE) bất kể lượt chạy xuất phát từ Telegram, Desktop hay Cron.
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum AssistantRealtimeEvent {
+    TurnStarted {
+        #[serde(rename = "threadId")]
+        thread_id: String,
+        #[serde(rename = "turnId")]
+        turn_id: String,
+        source: String,
+        model: String,
+        #[serde(rename = "startedAtMs")]
+        started_at_ms: u64,
+        #[serde(rename = "userMessage", skip_serializing_if = "Option::is_none")]
+        user_message: Option<AssistantMessageRecord>,
+    },
+    FocusUpdated {
+        #[serde(rename = "threadId")]
+        thread_id: String,
+        #[serde(rename = "turnId")]
+        turn_id: String,
+        text: String,
+    },
+    StepsUpdated {
+        #[serde(rename = "threadId")]
+        thread_id: String,
+        #[serde(rename = "turnId")]
+        turn_id: String,
+        steps: Vec<StepChecklistItem>,
+    },
+    ToolStart {
+        #[serde(rename = "threadId")]
+        thread_id: String,
+        #[serde(rename = "turnId")]
+        turn_id: String,
+        step: usize,
+        #[serde(rename = "toolName")]
+        tool_name: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        target: Option<String>,
+    },
+    ToolDone {
+        #[serde(rename = "threadId")]
+        thread_id: String,
+        #[serde(rename = "turnId")]
+        turn_id: String,
+        record: ToolExecutionRecord,
+    },
+    AttachmentAdded {
+        #[serde(rename = "threadId")]
+        thread_id: String,
+        #[serde(rename = "turnId")]
+        turn_id: String,
+        attachment: ChatAttachment,
+    },
+    TurnFinished {
+        #[serde(rename = "threadId")]
+        thread_id: String,
+        #[serde(rename = "turnId")]
+        turn_id: String,
+        source: String,
+        ok: bool,
+        #[serde(rename = "assistantMessage", skip_serializing_if = "Option::is_none")]
+        assistant_message: Option<AssistantMessageRecord>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+}
+
+/// RAII Guard bảo đảm `active_turns` luôn được dọn sạch và phát `TurnFinished` khi lượt kết thúc/lỗi/hủy.
+struct ActiveTurnGuard {
+    thread_id: String,
+    turn_id: String,
+    source: String,
+    active_turns: Arc<std::sync::Mutex<HashMap<String, ActiveAssistantTurnSnapshot>>>,
+    realtime_tx: tokio::sync::broadcast::Sender<AssistantRealtimeEvent>,
+    finished: bool,
+}
+
+impl ActiveTurnGuard {
+    fn start(
+        active_turns: Arc<std::sync::Mutex<HashMap<String, ActiveAssistantTurnSnapshot>>>,
+        realtime_tx: tokio::sync::broadcast::Sender<AssistantRealtimeEvent>,
+        snapshot: ActiveAssistantTurnSnapshot,
+        user_message: Option<AssistantMessageRecord>,
+    ) -> Self {
+        let thread_id = snapshot.thread_id.clone();
+        let turn_id = snapshot.turn_id.clone();
+        let source = snapshot.source.clone();
+        let model = snapshot.model.clone();
+        let started_at_ms = snapshot.started_at_ms;
+        if let Ok(mut guard) = active_turns.lock() {
+            guard.insert(thread_id.clone(), snapshot);
+        }
+        let _ = realtime_tx.send(AssistantRealtimeEvent::TurnStarted {
+            thread_id: thread_id.clone(),
+            turn_id: turn_id.clone(),
+            source: source.clone(),
+            model,
+            started_at_ms,
+            user_message,
+        });
+        Self {
+            thread_id,
+            turn_id,
+            source,
+            active_turns,
+            realtime_tx,
+            finished: false,
+        }
+    }
+
+    fn update_focus(&self, text: &str) {
+        if let Ok(mut guard) = self.active_turns.lock() {
+            if let Some(snap) = guard.get_mut(&self.thread_id) {
+                if snap.turn_id == self.turn_id {
+                    snap.focus = Some(text.to_string());
+                }
+            }
+        }
+        let _ = self.realtime_tx.send(AssistantRealtimeEvent::FocusUpdated {
+            thread_id: self.thread_id.clone(),
+            turn_id: self.turn_id.clone(),
+            text: text.to_string(),
+        });
+    }
+
+    fn update_steps(&self, steps: Vec<StepChecklistItem>) {
+        if let Ok(mut guard) = self.active_turns.lock() {
+            if let Some(snap) = guard.get_mut(&self.thread_id) {
+                if snap.turn_id == self.turn_id {
+                    snap.steps = steps.clone();
+                }
+            }
+        }
+        let _ = self.realtime_tx.send(AssistantRealtimeEvent::StepsUpdated {
+            thread_id: self.thread_id.clone(),
+            turn_id: self.turn_id.clone(),
+            steps,
+        });
+    }
+
+    fn tool_start(&self, step: usize, tool_name: &str, target: Option<String>) {
+        if let Ok(mut guard) = self.active_turns.lock() {
+            if let Some(snap) = guard.get_mut(&self.thread_id) {
+                if snap.turn_id == self.turn_id {
+                    snap.running_tool = Some(RunningToolSnapshot {
+                        step,
+                        tool_name: tool_name.to_string(),
+                        target: target.clone(),
+                    });
+                }
+            }
+        }
+        let _ = self.realtime_tx.send(AssistantRealtimeEvent::ToolStart {
+            thread_id: self.thread_id.clone(),
+            turn_id: self.turn_id.clone(),
+            step,
+            tool_name: tool_name.to_string(),
+            target,
+        });
+    }
+
+    fn tool_done(&self, record: ToolExecutionRecord) {
+        if let Ok(mut guard) = self.active_turns.lock() {
+            if let Some(snap) = guard.get_mut(&self.thread_id) {
+                if snap.turn_id == self.turn_id {
+                    snap.running_tool = None;
+                    snap.tools.push(record.clone());
+                }
+            }
+        }
+        let _ = self.realtime_tx.send(AssistantRealtimeEvent::ToolDone {
+            thread_id: self.thread_id.clone(),
+            turn_id: self.turn_id.clone(),
+            record,
+        });
+    }
+
+    fn add_attachment(&self, attachment: ChatAttachment) {
+        if let Ok(mut guard) = self.active_turns.lock() {
+            if let Some(snap) = guard.get_mut(&self.thread_id) {
+                if snap.turn_id == self.turn_id {
+                    snap.attachments.push(attachment.clone());
+                }
+            }
+        }
+        let _ = self
+            .realtime_tx
+            .send(AssistantRealtimeEvent::AttachmentAdded {
+                thread_id: self.thread_id.clone(),
+                turn_id: self.turn_id.clone(),
+                attachment,
+            });
+    }
+
+    fn finish_ok(mut self, assistant_message: Option<AssistantMessageRecord>) {
+        self.finished = true;
+        if let Ok(mut guard) = self.active_turns.lock() {
+            if guard
+                .get(&self.thread_id)
+                .is_some_and(|s| s.turn_id == self.turn_id)
+            {
+                guard.remove(&self.thread_id);
+            }
+        }
+        let _ = self.realtime_tx.send(AssistantRealtimeEvent::TurnFinished {
+            thread_id: self.thread_id.clone(),
+            turn_id: self.turn_id.clone(),
+            source: self.source.clone(),
+            ok: true,
+            assistant_message,
+            error: None,
+        });
+    }
+}
+
+impl Drop for ActiveTurnGuard {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        if let Ok(mut guard) = self.active_turns.lock() {
+            if guard
+                .get(&self.thread_id)
+                .is_some_and(|s| s.turn_id == self.turn_id)
+            {
+                guard.remove(&self.thread_id);
+            }
+        }
+        let _ = self.realtime_tx.send(AssistantRealtimeEvent::TurnFinished {
+            thread_id: self.thread_id.clone(),
+            turn_id: self.turn_id.clone(),
+            source: self.source.clone(),
+            ok: false,
+            assistant_message: None,
+            error: Some("Lượt xử lý đã kết thúc hoặc bị hủy.".to_string()),
+        });
+    }
+}
+
 /// Kết quả chi tiết của một lượt chat trợ lý kèm metadata hiệu năng.
 #[derive(Debug, Clone)]
 pub struct AssistantChatResult {
@@ -555,6 +829,8 @@ pub struct AssistantService {
     delivery_sink: Arc<std::sync::Mutex<Option<Arc<dyn ScheduleDeliverySink>>>>,
     scheduler_stop_tx: Arc<std::sync::Mutex<Option<tokio::sync::watch::Sender<bool>>>>,
     scheduler_run_lock: Arc<tokio::sync::Mutex<()>>,
+    realtime_tx: tokio::sync::broadcast::Sender<AssistantRealtimeEvent>,
+    active_turns: Arc<std::sync::Mutex<HashMap<String, ActiveAssistantTurnSnapshot>>>,
 }
 
 impl AssistantService {
@@ -567,6 +843,7 @@ impl AssistantService {
                 None
             }
         };
+        let (realtime_tx, _) = tokio::sync::broadcast::channel(256);
         Self {
             hub_home: home,
             engine,
@@ -576,6 +853,39 @@ impl AssistantService {
             delivery_sink: Arc::new(std::sync::Mutex::new(None)),
             scheduler_stop_tx: Arc::new(std::sync::Mutex::new(None)),
             scheduler_run_lock: Arc::new(tokio::sync::Mutex::new(())),
+            realtime_tx,
+            active_turns: Arc::new(std::sync::Mutex::new(HashMap::new())),
+        }
+    }
+
+    /// Đăng ký nhận luồng sự kiện realtime cho mọi lượt Assistant (Telegram, Desktop, Cron).
+    pub fn subscribe_realtime(&self) -> tokio::sync::broadcast::Receiver<AssistantRealtimeEvent> {
+        self.realtime_tx.subscribe()
+    }
+
+    /// Trả về snapshot các lượt Assistant đang chạy để client vừa mở app đồng bộ ngay lập tức.
+    pub fn list_active_turns(&self) -> Vec<ActiveAssistantTurnSnapshot> {
+        self.active_turns
+            .lock()
+            .map(|g| g.values().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// Tìm `thread_id` tương ứng với một `turn_id` đang chạy.
+    pub fn active_thread_id_for_turn(&self, turn_id: &str) -> Option<String> {
+        self.active_turns.lock().ok().and_then(|g| {
+            g.values()
+                .find(|s| s.turn_id == turn_id)
+                .map(|s| s.thread_id.clone())
+        })
+    }
+
+    /// Cập nhật nhãn phase hiện tại của một lượt đang chạy.
+    pub fn update_active_turn_phase(&self, turn_id: &str, phase_label: &str) {
+        if let Ok(mut guard) = self.active_turns.lock() {
+            if let Some(snap) = guard.values_mut().find(|s| s.turn_id == turn_id) {
+                snap.phase = Some(phase_label.to_string());
+            }
         }
     }
 
@@ -1244,7 +1554,7 @@ impl AssistantService {
             &model,
             effort_opt.as_deref(),
         );
-        let user_message_id = self.store.as_ref().and_then(|s| {
+        let user_message_record = self.store.as_ref().and_then(|s| {
             s.append_message(NewAssistantMessage {
                 thread_id: &scoped_thread_id,
                 role: "user",
@@ -1257,8 +1567,26 @@ impl AssistantService {
                 worked_ms: None,
             })
             .ok()
-            .map(|r| r.id)
         });
+        let user_message_id = user_message_record.as_ref().map(|r| r.id);
+        let turn_guard = ActiveTurnGuard::start(
+            self.active_turns.clone(),
+            self.realtime_tx.clone(),
+            ActiveAssistantTurnSnapshot {
+                thread_id: scoped_thread_id.clone(),
+                turn_id: turn_id.clone(),
+                source: source_label.to_string(),
+                model: model.clone(),
+                started_at_ms: unix_now_ms(),
+                phase: None,
+                focus: None,
+                steps: Vec::new(),
+                tools: Vec::new(),
+                running_tool: None,
+                attachments: Vec::new(),
+            },
+            user_message_record,
+        );
         let started = Instant::now();
         let max_mcp_steps = if is_text_only {
             1usize
@@ -1341,15 +1669,21 @@ impl AssistantService {
                         if let Some(parsed) = parse_step_note_content(raw_note) {
                             let (steps_changed, focus_opt) =
                                 apply_parsed_step_note(&mut active_steps, parsed);
-                            if let Some(tx) = &opts.progress_tx {
-                                if steps_changed {
+                            if steps_changed {
+                                turn_guard.update_steps(active_steps.clone());
+                            }
+                            if let Some(text) = focus_opt {
+                                emitted_focus = true;
+                                turn_guard.update_focus(&text);
+                                if let Some(tx) = &opts.progress_tx {
+                                    let _ = tx.send(AssistantTurnEvent::FocusUpdated { text });
+                                }
+                            }
+                            if steps_changed {
+                                if let Some(tx) = &opts.progress_tx {
                                     let _ = tx.send(AssistantTurnEvent::StepsUpdated {
                                         steps: active_steps.clone(),
                                     });
-                                }
-                                if let Some(text) = focus_opt {
-                                    emitted_focus = true;
-                                    let _ = tx.send(AssistantTurnEvent::FocusUpdated { text });
                                 }
                             }
                         }
@@ -1363,6 +1697,7 @@ impl AssistantService {
                                 .unwrap_or(first_call.name.trim());
                             let fallback_focus =
                                 describe_tool_focus(bare_first, &first_call.arguments);
+                            turn_guard.update_focus(&fallback_focus);
                             if let Some(tx) = &opts.progress_tx {
                                 let _ = tx.send(AssistantTurnEvent::FocusUpdated {
                                     text: fallback_focus,
@@ -1384,6 +1719,7 @@ impl AssistantService {
                                 .strip_prefix("functions.")
                                 .unwrap_or(call.name.trim());
                             let target = extract_tool_target(bare_name, &call.arguments);
+                            turn_guard.tool_start(step + 1, bare_name, target.clone());
                             if let Some(tx) = &opts.progress_tx {
                                 let _ = tx.send(AssistantTurnEvent::ToolStart {
                                     step: step + 1,
@@ -1544,7 +1880,7 @@ impl AssistantService {
                                                     v.get("fileName").and_then(Value::as_str),
                                                     v.get("kind").and_then(Value::as_str),
                                                 ) {
-                                                    collected_assistant_atts.push(ChatAttachment {
+                                                    let att = ChatAttachment {
                                                         relative_path: rp.to_string(),
                                                         file_name: fnm.to_string(),
                                                         kind: knd.to_string(),
@@ -1561,7 +1897,9 @@ impl AssistantService {
                                                             .get("sizeBytes")
                                                             .and_then(Value::as_u64)
                                                             .unwrap_or(0),
-                                                    });
+                                                    };
+                                                    turn_guard.add_attachment(att.clone());
+                                                    collected_assistant_atts.push(att);
                                                 }
                                             }
                                         }
@@ -1589,13 +1927,15 @@ impl AssistantService {
                                 .chars()
                                 .take(140)
                                 .collect();
-                            tool_events.push(ToolExecutionRecord {
+                            let record = ToolExecutionRecord {
                                 step: step + 1,
                                 tool_name: bare_name.to_string(),
                                 ok,
                                 summary: short_summary.clone(),
                                 target: target.clone(),
-                            });
+                            };
+                            tool_events.push(record.clone());
+                            turn_guard.tool_done(record);
                             if let Some(tx) = &opts.progress_tx {
                                 let _ = tx.send(AssistantTurnEvent::ToolDone {
                                     step: step + 1,
@@ -1714,7 +2054,7 @@ impl AssistantService {
             }))
             .ok()
         };
-        let assistant_message_id = self.store.as_ref().and_then(|s| {
+        let assistant_message_record = self.store.as_ref().and_then(|s| {
             s.append_message(NewAssistantMessage {
                 thread_id: &scoped_thread_id,
                 role: "assistant",
@@ -1727,8 +2067,9 @@ impl AssistantService {
                 worked_ms: Some(worked_ms),
             })
             .ok()
-            .map(|r| r.id)
         });
+        let assistant_message_id = assistant_message_record.as_ref().map(|r| r.id);
+        turn_guard.finish_ok(assistant_message_record);
 
         Ok(AssistantChatResult {
             turn_id,
@@ -2844,5 +3185,114 @@ mod tests {
         )
         .expect("patch target");
         assert_eq!(patch, "src/app.js");
+    }
+
+    #[tokio::test]
+    async fn realtime_events_emit_turn_started_and_finished_and_clear_active_turns() {
+        let tmp = std::env::temp_dir().join(format!("codex-hub-rt-{}", Uuid::new_v4()));
+        let profiles = ProfileStore::new(&tmp);
+        profiles
+            .create_profile(ProviderId::Gemini, "main", Some("Main"))
+            .expect("profile");
+        let limits = LimitStore::new(&tmp);
+        let failover =
+            ProfileFailoverCoordinator::new(profiles, limits.clone(), FailoverSettings::default());
+        let engine = Arc::new(WebTurnEngine::new(
+            Arc::new(MockHost),
+            failover,
+            limits,
+            ModelCatalogStore::new(&tmp),
+            TelemetryStore::new(&tmp),
+            TurnEngineConfig::default(),
+        ));
+        engine.register_text_provider(Arc::new(MockProvider));
+        let svc = AssistantService::new(&tmp, engine);
+        let mut rx = svc.subscribe_realtime();
+
+        let _ = svc
+            .run_text_chat_with_options(
+                "tg:999:0:1",
+                "xin chào realtime",
+                AssistantChatOptions {
+                    source: Some("telegram"),
+                    disable_learning_tools: true,
+                    ..AssistantChatOptions::default()
+                },
+            )
+            .await
+            .expect("chat ok");
+
+        let mut saw_started = false;
+        let mut saw_finished = false;
+        while let Ok(ev) = rx.try_recv() {
+            match ev {
+                AssistantRealtimeEvent::TurnStarted {
+                    thread_id,
+                    source,
+                    user_message,
+                    ..
+                } => {
+                    assert_eq!(thread_id, "assistant:tg:999:0:1");
+                    assert_eq!(source, "telegram");
+                    assert_eq!(
+                        user_message.as_ref().map(|m| m.source.as_str()),
+                        Some("telegram")
+                    );
+                    saw_started = true;
+                }
+                AssistantRealtimeEvent::TurnFinished {
+                    thread_id,
+                    ok,
+                    assistant_message,
+                    ..
+                } => {
+                    assert_eq!(thread_id, "assistant:tg:999:0:1");
+                    assert!(ok);
+                    assert!(assistant_message.is_some());
+                    saw_finished = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_started, "phải phát TurnStarted");
+        assert!(saw_finished, "phải phát TurnFinished");
+        assert!(svc.list_active_turns().is_empty());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn active_turn_guard_cleans_up_on_drop_error() {
+        let active_turns = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let (tx, mut rx) = tokio::sync::broadcast::channel(16);
+        {
+            let _guard = ActiveTurnGuard::start(
+                active_turns.clone(),
+                tx,
+                ActiveAssistantTurnSnapshot {
+                    thread_id: "assistant:tg:1:0:0".into(),
+                    turn_id: "t-drop-1".into(),
+                    source: "telegram".into(),
+                    model: "gemini/auto".into(),
+                    started_at_ms: 123,
+                    phase: None,
+                    focus: None,
+                    steps: Vec::new(),
+                    tools: Vec::new(),
+                    running_tool: None,
+                    attachments: Vec::new(),
+                },
+                None,
+            );
+            assert_eq!(active_turns.lock().expect("lock").len(), 1);
+        }
+        assert!(active_turns.lock().expect("lock").is_empty());
+        let ev1 = rx.try_recv().expect("started");
+        assert!(matches!(ev1, AssistantRealtimeEvent::TurnStarted { .. }));
+        let ev2 = rx.try_recv().expect("finished");
+        assert!(matches!(
+            ev2,
+            AssistantRealtimeEvent::TurnFinished { ok: false, .. }
+        ));
     }
 }

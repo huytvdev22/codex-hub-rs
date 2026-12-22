@@ -972,6 +972,55 @@ export interface DesktopChatStreamCallbacks {
   onError?: (message: string) => void;
 }
 
+export interface ActiveAssistantTurnItem {
+  threadId: string;
+  turnId: string;
+  source: string;
+  model: string;
+  startedAtMs: number;
+  phase?: string | null;
+  focus?: string | null;
+  steps: StepChecklistItem[];
+  tools: ToolExecutionEventItem[];
+  runningTool?: { step: number; toolName: string; target?: string | null } | null;
+  attachments: ChatAttachmentItem[];
+}
+
+export interface AssistantRealtimeCallbacks {
+  onSnapshot?: (ev: { activeTurns: ActiveAssistantTurnItem[] }) => void;
+  onTurnStarted?: (ev: {
+    threadId: string;
+    turnId: string;
+    source: string;
+    model: string;
+    startedAtMs: number;
+    userMessage?: AssistantMessageItem | null;
+  }) => void;
+  onPhase?: (ev: { threadId: string; turnId: string; phase: string; label: string }) => void;
+  onFocus?: (ev: { threadId: string; turnId: string; text: string }) => void;
+  onSteps?: (ev: { threadId: string; turnId: string; steps: StepChecklistItem[] }) => void;
+  onToolStart?: (ev: {
+    threadId: string;
+    turnId: string;
+    step: number;
+    toolName: string;
+    target?: string | null;
+  }) => void;
+  onToolDone?: (
+    ev: ToolExecutionEventItem & { threadId: string; turnId: string },
+  ) => void;
+  onAttachment?: (ev: { threadId: string; turnId: string; attachment: ChatAttachmentItem }) => void;
+  onTurnFinished?: (ev: {
+    threadId: string;
+    turnId: string;
+    source: string;
+    ok: boolean;
+    assistantMessage?: AssistantMessageItem | null;
+    error?: string | null;
+  }) => void;
+  onState?: (state: DashboardStreamState) => void;
+}
+
 export interface MemorySearchHitItem {
   entryId: number;
   tab: string;
@@ -1517,6 +1566,107 @@ export async function streamAssistantChat(
       // Reader đã hủy.
     }
   }
+}
+
+/**
+ * Đăng ký SSE `GET /admin/assistant/events` để đồng bộ realtime tin nhắn và tiến độ
+ * Telegram ↔ Desktop ↔ Cron. Tự động kết nối lại với backoff khi rớt mạng.
+ */
+export function subscribeAssistantEvents(
+  callbacks: AssistantRealtimeCallbacks,
+  signal: AbortSignal,
+): void {
+  const run = async () => {
+    let backoffMs = 2000;
+    while (!signal.aborted) {
+      callbacks.onState?.("connecting");
+      let reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+      const onAbort = () => {
+        void reader?.cancel().catch(() => undefined);
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+      try {
+        const { baseUrl, controlToken } = await ensureGatewayInfo();
+        if (signal.aborted) return;
+        const headers: Record<string, string> = { accept: "text/event-stream" };
+        if (controlToken) headers.authorization = `Bearer ${controlToken}`;
+        const resp = await fetch(`${baseUrl}/admin/assistant/events`, {
+          method: "GET",
+          headers,
+          signal,
+        });
+        if (!resp.ok || !resp.body) {
+          throw new Error(`HTTP ${resp.status}`);
+        }
+        callbacks.onState?.("live");
+        backoffMs = 2000;
+        reader = resp.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = "";
+        while (!signal.aborted) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const parsed = parseSseFrames(buffer);
+          buffer = parsed.rest;
+          for (const frame of parsed.frames) {
+            try {
+              const obj = JSON.parse(frame.data);
+              switch (frame.event) {
+                case "snapshot":
+                  callbacks.onSnapshot?.({
+                    activeTurns: Array.isArray(obj?.activeTurns) ? obj.activeTurns : [],
+                  });
+                  break;
+                case "turn_started":
+                  callbacks.onTurnStarted?.(obj);
+                  break;
+                case "phase":
+                  callbacks.onPhase?.(obj);
+                  break;
+                case "focus":
+                  callbacks.onFocus?.(obj);
+                  break;
+                case "steps":
+                  if (Array.isArray(obj?.steps)) callbacks.onSteps?.(obj);
+                  break;
+                case "tool_start":
+                  callbacks.onToolStart?.(obj);
+                  break;
+                case "tool_done":
+                  callbacks.onToolDone?.(obj);
+                  break;
+                case "attachment":
+                  if (obj?.attachment) callbacks.onAttachment?.(obj);
+                  break;
+                case "turn_finished":
+                  callbacks.onTurnFinished?.(obj);
+                  break;
+                default:
+                  break;
+              }
+            } catch {
+              // Bỏ qua frame lỗi cú pháp JSON.
+            }
+          }
+        }
+      } catch {
+        if (signal.aborted) return;
+        callbacks.onState?.("offline");
+      } finally {
+        signal.removeEventListener("abort", onAbort);
+        try {
+          reader?.releaseLock();
+        } catch {
+          // Reader đã hủy.
+        }
+      }
+      if (signal.aborted) return;
+      await sleepAbortable(backoffMs, signal);
+      backoffMs = Math.min(10000, Math.round(backoffMs * 1.6));
+    }
+  };
+  void run();
 }
 
 /**

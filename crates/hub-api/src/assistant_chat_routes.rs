@@ -16,7 +16,8 @@ use hub_assistant::media_inbox::{
 use hub_assistant::scheduler::{NewScheduleInput, ScheduleEntry};
 use hub_assistant::store::{MemorySearchBackend, SqliteFts5Backend};
 use hub_assistant::{
-    AssistantChatOptions, AssistantTurnEvent, DesktopBuiltinTools, MemoryTab, ToolExecutionRecord,
+    AssistantChatOptions, AssistantRealtimeEvent, AssistantTurnEvent, DesktopBuiltinTools,
+    MemoryTab, ToolExecutionRecord,
 };
 use hub_core::HubError;
 use hub_turn_engine::{LiveTurnEvent, LiveTurnPhase};
@@ -33,6 +34,7 @@ use uuid::Uuid;
 pub const ROUTE_ADMIN_ASST_THREAD_CREATE: &str = "/admin/assistant/threads";
 pub const ROUTE_ADMIN_ASST_THREAD_PATCH: &str = "/admin/assistant/threads/{thread_id}";
 pub const ROUTE_ADMIN_ASST_THREAD_MESSAGES: &str = "/admin/assistant/threads/{thread_id}/messages";
+pub const ROUTE_ADMIN_ASST_EVENTS: &str = "/admin/assistant/events";
 pub const ROUTE_ADMIN_ASST_CHAT_SEND: &str = "/admin/assistant/chat/send";
 pub const ROUTE_ADMIN_ASST_CHAT_STOP: &str = "/admin/assistant/chat/stop";
 pub const ROUTE_ADMIN_ASST_MEDIA: &str = "/admin/assistant/media";
@@ -1139,4 +1141,212 @@ pub async fn admin_run_schedule_now(
         .into_response(),
         Err(err) => err_resp(&err),
     }
+}
+
+fn msg_record_to_dto(rec: hub_assistant::AssistantMessageRecord) -> AssistantMessageDto {
+    AssistantMessageDto {
+        id: rec.id,
+        thread_id: rec.thread_id,
+        role: rec.role,
+        source: rec.source,
+        content: rec.content,
+        tool_summary: rec.tool_summary,
+        attachments: rec
+            .attachments
+            .into_iter()
+            .map(ChatAttachmentDto::from)
+            .collect(),
+        model: rec.model,
+        reasoning_effort: rec.reasoning_effort,
+        worked_ms: rec.worked_ms,
+        created_at_ms: rec.created_at_ms,
+    }
+}
+
+/// Luồng SSE đồng bộ realtime mọi hội thoại & tiến độ Assistant (Telegram ↔ Desktop ↔ Cron).
+#[utoipa::path(
+    get,
+    path = "/admin/assistant/events",
+    security(("BearerAuth" = [])),
+    responses(
+        (status = 200, description = "Luồng SSE đồng bộ realtime hội thoại & tiến độ Assistant", content_type = "text/event-stream")
+    )
+)]
+pub async fn admin_assistant_events(
+    State(state): State<ApiAppState>,
+) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    let (tx, rx) = mpsc::unbounded_channel::<Event>();
+    let assistant = state.assistant.clone();
+    let mut realtime_rx = assistant.subscribe_realtime();
+    let mut live_rx = state.engine.subscribe_live_turns();
+
+    // Gửi ảnh chụp trạng thái các lượt đang chạy ngay khi client vừa kết nối.
+    let initial_snapshot = assistant.list_active_turns();
+    let _ = tx.send(
+        Event::default()
+            .event("snapshot")
+            .data(json!({ "activeTurns": initial_snapshot }).to_string()),
+    );
+
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                ev = realtime_rx.recv() => {
+                    match ev {
+                        Ok(AssistantRealtimeEvent::TurnStarted {
+                            thread_id,
+                            turn_id,
+                            source,
+                            model,
+                            started_at_ms,
+                            user_message,
+                        }) => {
+                            let payload = json!({
+                                "threadId": thread_id,
+                                "turnId": turn_id,
+                                "source": source,
+                                "model": model,
+                                "startedAtMs": started_at_ms,
+                                "userMessage": user_message.map(msg_record_to_dto),
+                            });
+                            if tx.send(Event::default().event("turn_started").data(payload.to_string())).is_err() {
+                                break;
+                            }
+                        }
+                        Ok(AssistantRealtimeEvent::FocusUpdated { thread_id, turn_id, text }) => {
+                            let payload = json!({
+                                "threadId": thread_id,
+                                "turnId": turn_id,
+                                "text": text,
+                            });
+                            if tx.send(Event::default().event("focus").data(payload.to_string())).is_err() {
+                                break;
+                            }
+                        }
+                        Ok(AssistantRealtimeEvent::StepsUpdated { thread_id, turn_id, steps }) => {
+                            let payload = json!({
+                                "threadId": thread_id,
+                                "turnId": turn_id,
+                                "steps": steps,
+                            });
+                            if tx.send(Event::default().event("steps").data(payload.to_string())).is_err() {
+                                break;
+                            }
+                        }
+                        Ok(AssistantRealtimeEvent::ToolStart {
+                            thread_id,
+                            turn_id,
+                            step,
+                            tool_name,
+                            target,
+                        }) => {
+                            let payload = json!({
+                                "threadId": thread_id,
+                                "turnId": turn_id,
+                                "step": step,
+                                "toolName": tool_name,
+                                "target": target,
+                            });
+                            if tx.send(Event::default().event("tool_start").data(payload.to_string())).is_err() {
+                                break;
+                            }
+                        }
+                        Ok(AssistantRealtimeEvent::ToolDone {
+                            thread_id,
+                            turn_id,
+                            record,
+                        }) => {
+                            let payload = json!({
+                                "threadId": thread_id,
+                                "turnId": turn_id,
+                                "step": record.step,
+                                "toolName": record.tool_name,
+                                "ok": record.ok,
+                                "summary": record.summary,
+                                "target": record.target,
+                            });
+                            if tx.send(Event::default().event("tool_done").data(payload.to_string())).is_err() {
+                                break;
+                            }
+                        }
+                        Ok(AssistantRealtimeEvent::AttachmentAdded {
+                            thread_id,
+                            turn_id,
+                            attachment,
+                        }) => {
+                            let payload = json!({
+                                "threadId": thread_id,
+                                "turnId": turn_id,
+                                "attachment": ChatAttachmentDto::from(attachment),
+                            });
+                            if tx.send(Event::default().event("attachment").data(payload.to_string())).is_err() {
+                                break;
+                            }
+                        }
+                        Ok(AssistantRealtimeEvent::TurnFinished {
+                            thread_id,
+                            turn_id,
+                            source,
+                            ok,
+                            assistant_message,
+                            error,
+                        }) => {
+                            let payload = json!({
+                                "threadId": thread_id,
+                                "turnId": turn_id,
+                                "source": source,
+                                "ok": ok,
+                                "assistantMessage": assistant_message.map(msg_record_to_dto),
+                                "error": error,
+                            });
+                            if tx.send(Event::default().event("turn_finished").data(payload.to_string())).is_err() {
+                                break;
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            let snap = assistant.list_active_turns();
+                            if tx.send(
+                                Event::default()
+                                    .event("snapshot")
+                                    .data(json!({ "activeTurns": snap }).to_string()),
+                            ).is_err() {
+                                break;
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+                live = live_rx.recv() => {
+                    match live {
+                        Ok(LiveTurnEvent::Updated { turn_id, state: ph }) => {
+                            if let Some(thread_id) = assistant.active_thread_id_for_turn(&turn_id) {
+                                let label = phase_label_vi(ph);
+                                assistant.update_active_turn_phase(&turn_id, label);
+                                let payload = json!({
+                                    "threadId": thread_id,
+                                    "turnId": turn_id,
+                                    "phase": format!("{ph:?}"),
+                                    "label": label,
+                                });
+                                if tx.send(Event::default().event("phase").data(payload.to_string())).is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+                _ = tx.closed() => break,
+            }
+        }
+    });
+
+    let stream = tokio_stream::wrappers::UnboundedReceiverStream::new(rx);
+    Sse::new(stream::StreamExt::map(stream, Ok)).keep_alive(
+        KeepAlive::new()
+            .interval(std::time::Duration::from_secs(15))
+            .text("ping"),
+    )
 }
