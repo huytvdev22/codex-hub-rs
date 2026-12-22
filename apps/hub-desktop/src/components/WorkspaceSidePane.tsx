@@ -142,6 +142,7 @@ export function WorkspaceSidePane({
   onAddProjectClick,
   pendingOpenFile,
   pendingTabSwitch,
+  onConsumePendingTab,
   onClosePane,
   onAskAi,
   onGitStatsChange,
@@ -153,18 +154,34 @@ export function WorkspaceSidePane({
   onAddProjectClick: () => void;
   pendingOpenFile: { path: string; startLine?: number; endLine?: number; seq: number } | null;
   pendingTabSwitch: { kind: "new" | "files" | "changes" | "terminal"; seq: number } | null;
+  onConsumePendingTab?: () => void;
   onClosePane: () => void;
   onAskAi: (promptText: string) => void;
-  onGitStatsChange?: (stats: { dirtyCount: number; totalAdded: number; totalDeleted: number }) => void;
+  onGitStatsChange?: (stats: {
+    isGitRepo: boolean;
+    dirtyCount: number;
+    totalAdded: number;
+    totalDeleted: number;
+  }) => void;
   notify: (msg: string) => void;
 }) {
   const { t, lang } = useI18n();
   const isVi = lang === "vi";
 
-  const [tabs, setTabs] = useState<WorkspaceTabItem[]>([
-    { id: "new", kind: "new", title: t("ws.newTab") },
-  ]);
-  const [activeTabId, setActiveTabId] = useState<string>("new");
+  const [tabs, setTabs] = useState<WorkspaceTabItem[]>(() => {
+    const base: WorkspaceTabItem[] = [{ id: "new", kind: "new", title: t("ws.newTab") }];
+    const initialKind = pendingTabSwitch?.kind;
+    if (initialKind && initialKind !== "new") {
+      const titleMap: Record<"files" | "changes" | "terminal", string> = {
+        files: t("ws.files"),
+        changes: t("ws.changes"),
+        terminal: t("ws.terminal"),
+      };
+      return [...base, { id: initialKind, kind: initialKind, title: titleMap[initialKind] }];
+    }
+    return base;
+  });
+  const [activeTabId, setActiveTabId] = useState<string>(() => pendingTabSwitch?.kind ?? "new");
 
   // File tree & quick search
   const [treeEntries, setTreeEntries] = useState<ProjectTreeEntry[]>([]);
@@ -219,8 +236,11 @@ export function WorkspaceSidePane({
     return () => document.removeEventListener("mousedown", onDown);
   }, [openMenuOpen]);
 
-  // Reset cache khi đổi project.
+  // Reset cache khi đổi project thật (bỏ qua lần mount đầu để không ghi đè tab vừa mở từ "View changes").
+  const prevProjectIdRef = useRef<string | undefined>(project?.id);
   useEffect(() => {
+    if (prevProjectIdRef.current === project?.id) return;
+    prevProjectIdRef.current = project?.id;
     setTreeEntries([]);
     setFileCache({});
     setFileErrors({});
@@ -259,6 +279,7 @@ export function WorkspaceSidePane({
         const res = await hubApi.getProjectGitDiff(projectId);
         setGitDiff(res);
         onGitStatsChange?.({
+          isGitRepo: res.isGitRepo,
           dirtyCount: res.files.length,
           totalAdded: res.totalAdded,
           totalDeleted: res.totalDeleted,
@@ -303,7 +324,7 @@ export function WorkspaceSidePane({
   // Tự động tải git stats và tree khi chọn project.
   useEffect(() => {
     if (!project) {
-      onGitStatsChange?.({ dirtyCount: 0, totalAdded: 0, totalDeleted: 0 });
+      onGitStatsChange?.({ isGitRepo: false, dirtyCount: 0, totalAdded: 0, totalDeleted: 0 });
       return;
     }
     void loadTree(project.id);
@@ -389,12 +410,15 @@ export function WorkspaceSidePane({
   }, [pendingOpenFile, openFileTab]);
 
   // Nhận yêu cầu chuyển tab nhanh (vd bấm "View changes" trong Chat).
-  const lastTabSeqRef = useRef<number>(0);
+  const lastTabSeqRef = useRef<number>(pendingTabSwitch?.seq ?? 0);
   useEffect(() => {
-    if (!pendingTabSwitch || pendingTabSwitch.seq === lastTabSeqRef.current) return;
-    lastTabSeqRef.current = pendingTabSwitch.seq;
-    openKindTab(pendingTabSwitch.kind);
-  }, [pendingTabSwitch, openKindTab]);
+    if (!pendingTabSwitch) return;
+    if (pendingTabSwitch.seq !== lastTabSeqRef.current) {
+      lastTabSeqRef.current = pendingTabSwitch.seq;
+      openKindTab(pendingTabSwitch.kind);
+    }
+    onConsumePendingTab?.();
+  }, [pendingTabSwitch, openKindTab, onConsumePendingTab]);
 
   // Cuộn tới dòng được highlight sau khi nạp xong nội dung file.
   const activeFileData =
@@ -644,7 +668,13 @@ export function WorkspaceSidePane({
                   role="tab"
                   aria-selected={isActive}
                   className="ws-tab-btn"
-                  onClick={() => setActiveTabId(tab.id)}
+                  onClick={() => {
+                    setActiveTabId(tab.id);
+                    if (project) {
+                      if (tab.kind === "changes") void loadGitDiff(project.id);
+                      if (tab.kind === "files") void loadTree(project.id);
+                    }
+                  }}
                 >
                   <span className="ws-tab-icon">{renderTabIcon(tab)}</span>
                   <span className="ws-tab-title">{tab.title}</span>

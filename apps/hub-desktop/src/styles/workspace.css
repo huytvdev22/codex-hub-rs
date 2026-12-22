@@ -416,6 +416,13 @@
   border: 1px solid var(--border);
   background: var(--bg-elevated);
   font-size: 12px;
+  cursor: pointer;
+  transition: border-color var(--duration-micro) var(--ease-enter), background var(--duration-micro) var(--ease-enter);
+}
+
+.chat-view-changes-bar:hover {
+  border-color: var(--border-heavy);
+  background: var(--bg-control-hover);
 }
 
 .chat-view-changes-left {

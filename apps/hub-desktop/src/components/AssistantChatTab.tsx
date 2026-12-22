@@ -260,7 +260,7 @@ const MessageRow = memo(function MessageRow({
   m,
   isLastAssistant,
   sending,
-  hasActiveProject,
+  projectGitStats,
   onPreview,
   onRegenerate,
   onReusePrompt,
@@ -270,7 +270,12 @@ const MessageRow = memo(function MessageRow({
   m: AssistantMessageItem;
   isLastAssistant: boolean;
   sending: boolean;
-  hasActiveProject: boolean;
+  projectGitStats: {
+    isGitRepo: boolean;
+    dirtyCount: number;
+    totalAdded: number;
+    totalDeleted: number;
+  } | null;
   onPreview: (url: string, name: string) => void;
   onRegenerate: (messageId: number) => void;
   onReusePrompt: (text: string) => void;
@@ -285,18 +290,8 @@ const MessageRow = memo(function MessageRow({
     () => (isUser ? { tools: [], steps: [] } : parseToolSummary(m.toolSummary)),
     [isUser, m.toolSummary],
   );
-  const maybeChangedFiles = useMemo(
-    () =>
-      hasActiveProject &&
-      tools.some((ev) => {
-        const lower = ev.toolName.toLowerCase();
-        return (
-          lower.includes("exec_command") ||
-          lower.includes("apply_patch") ||
-          lower.includes("write_file")
-        );
-      }),
-    [hasActiveProject, tools],
+  const showChangesBar = Boolean(
+    isLastAssistant && projectGitStats?.isGitRepo && projectGitStats.dirtyCount > 0,
   );
   const workedLabel =
     typeof m.workedMs === "number" && m.workedMs > 0
@@ -428,16 +423,38 @@ const MessageRow = memo(function MessageRow({
             </div>
           )}
 
-          {maybeChangedFiles && (
-            <div className="chat-view-changes-bar">
+          {showChangesBar && projectGitStats && (
+            <div
+              className="chat-view-changes-bar"
+              role="button"
+              tabIndex={0}
+              onClick={onViewChanges}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" || e.key === " ") {
+                  e.preventDefault();
+                  onViewChanges();
+                }
+              }}
+            >
               <span className="chat-view-changes-left">
                 <FileDiff size={13} />
-                <span>{t("ws.editedFilesHint")}</span>
+                <span>
+                  {isVi
+                    ? `${projectGitStats.dirtyCount} tệp thay đổi`
+                    : `${projectGitStats.dirtyCount} ${projectGitStats.dirtyCount === 1 ? "file" : "files"} changed`}
+                </span>
+                <span className="ws-diff-stats mono">
+                  <span className="add">+{projectGitStats.totalAdded}</span>
+                  <span className="del">-{projectGitStats.totalDeleted}</span>
+                </span>
               </span>
               <button
                 type="button"
                 className="btn ws-mini-btn"
-                onClick={onViewChanges}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onViewChanges();
+                }}
               >
                 {t("ws.viewChanges")}
               </button>
@@ -553,11 +570,33 @@ export function AssistantChatTab({
     seq: number;
   } | null>(null);
   const [gitStats, setGitStats] = useState<{
+    isGitRepo: boolean;
     dirtyCount: number;
     totalAdded: number;
     totalDeleted: number;
-  }>({ dirtyCount: 0, totalAdded: 0, totalDeleted: 0 });
+  }>({ isGitRepo: false, dirtyCount: 0, totalAdded: 0, totalDeleted: 0 });
+  const activeProjectIdRef = useRef<string | null>(null);
   const wsSeqRef = useRef(1);
+
+  const refreshActiveProjectGitStats = useCallback(async (projectId?: string | null) => {
+    const pid = projectId ?? activeProjectIdRef.current;
+    if (!pid) {
+      setGitStats({ isGitRepo: false, dirtyCount: 0, totalAdded: 0, totalDeleted: 0 });
+      return;
+    }
+    try {
+      const res = await hubApi.getProjectGitDiff(pid);
+      if (activeProjectIdRef.current !== pid) return;
+      setGitStats({
+        isGitRepo: res.isGitRepo,
+        dirtyCount: res.files.length,
+        totalAdded: res.totalAdded,
+        totalDeleted: res.totalDeleted,
+      });
+    } catch {
+      // Giữ nguyên state hiện tại nếu request lỗi tạm thời.
+    }
+  }, []);
 
   const toggleSidePane = useCallback(() => {
     setSidePaneOpen((prev) => {
@@ -1058,6 +1097,9 @@ export function AssistantChatTab({
             }
             setMessages((prev) => mergeMessagesById(prev, [ev.assistantMessage!]));
           }
+          if (activeProjectIdRef.current) {
+            void refreshActiveProjectGitStats(activeProjectIdRef.current);
+          }
           scheduleRefreshThreads();
         },
       },
@@ -1156,6 +1198,32 @@ export function AssistantChatTab({
     }
     return null;
   }, [activeThread?.projectId, selectedProjectId, projects]);
+
+  useEffect(() => {
+    const pid = activeProject?.id ?? null;
+    activeProjectIdRef.current = pid;
+    let cancelled = false;
+    if (!pid) {
+      setGitStats({ isGitRepo: false, dirtyCount: 0, totalAdded: 0, totalDeleted: 0 });
+      return;
+    }
+    setGitStats({ isGitRepo: false, dirtyCount: 0, totalAdded: 0, totalDeleted: 0 });
+    void hubApi
+      .getProjectGitDiff(pid)
+      .then((res) => {
+        if (cancelled || activeProjectIdRef.current !== pid) return;
+        setGitStats({
+          isGitRepo: res.isGitRepo,
+          dirtyCount: res.files.length,
+          totalAdded: res.totalAdded,
+          totalDeleted: res.totalDeleted,
+        });
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [activeProject?.id]);
 
   const pinnedThreads = useMemo(
     () => (debouncedQuery ? [] : threads.filter((th) => th.pinned)),
@@ -1889,6 +1957,9 @@ export function AssistantChatTab({
               }
             }
             void loadThreads();
+            if (activeProjectIdRef.current) {
+              void refreshActiveProjectGitStats(activeProjectIdRef.current);
+            }
           },
           onError: (msg) => {
             notify(t("assistant.chat.sendErr").replace("{e}", msg));
@@ -2471,7 +2542,7 @@ export function AssistantChatTab({
                   m={m}
                   isLastAssistant={m.id === lastAssistantMessageId}
                   sending={isActiveThreadRunning}
-                  hasActiveProject={Boolean(activeProject)}
+                  projectGitStats={activeProject ? gitStats : null}
                   onPreview={handlePreview}
                   onRegenerate={handleRegenerate}
                   onReusePrompt={handleReusePrompt}
@@ -2894,6 +2965,7 @@ export function AssistantChatTab({
               onAddProjectClick={() => setAddProjectModalOpen(true)}
               pendingOpenFile={pendingOpenFile}
               pendingTabSwitch={pendingTabSwitch}
+              onConsumePendingTab={() => setPendingTabSwitch(null)}
               onClosePane={() => {
                 setSidePaneOpen(false);
                 try {

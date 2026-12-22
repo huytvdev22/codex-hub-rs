@@ -1083,7 +1083,13 @@ pub async fn admin_project_git_diff(
     let status_out = match StdCommand::new("git")
         .arg("-C")
         .arg(&canon_root)
-        .args(["status", "--porcelain=v1", "-uall"])
+        .args([
+            "-c",
+            "core.quotepath=false",
+            "status",
+            "--porcelain=v1",
+            "-uall",
+        ])
         .output()
     {
         Ok(o) if o.status.success() => o,
