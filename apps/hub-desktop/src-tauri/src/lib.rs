@@ -57,6 +57,94 @@ fn get_gateway_info(state: State<'_, DesktopRuntimeState>) -> GatewayInfo {
     info
 }
 
+#[tauri::command]
+async fn pick_project_folder() -> Result<Option<String>, String> {
+    tokio::task::spawn_blocking(move || {
+        #[cfg(target_os = "macos")]
+        {
+            let output = std::process::Command::new("osascript")
+                .args([
+                    "-e",
+                    r#"POSIX path of (choose folder with prompt "Chọn thư mục Project")"#,
+                ])
+                .output()
+                .map_err(|e| format!("Không thể mở hộp thoại Finder: {e}"))?;
+            if output.status.success() {
+                let raw = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                let normalized = if raw.len() > 1 {
+                    raw.trim_end_matches('/').to_string()
+                } else {
+                    raw
+                };
+                if normalized.is_empty() {
+                    return Ok(None);
+                }
+                return Ok(Some(normalized));
+            }
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            if stderr.contains("-128") || stderr.to_ascii_lowercase().contains("canceled") {
+                return Ok(None);
+            }
+            Err(format!("Không thể chọn thư mục: {}", stderr.trim()))
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let script = concat!(
+                "Add-Type -AssemblyName System.Windows.Forms; ",
+                "$d = New-Object System.Windows.Forms.FolderBrowserDialog; ",
+                "$d.Description = 'Chọn thư mục Project'; ",
+                "if ($d.ShowDialog() -eq 'OK') { Write-Output $d.SelectedPath }"
+            );
+            let output = std::process::Command::new("powershell")
+                .args(["-NoProfile", "-STA", "-Command", script])
+                .output()
+                .map_err(|e| format!("Không thể mở hộp thoại chọn thư mục: {e}"))?;
+            if output.status.success() {
+                let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                return Ok((!path.is_empty()).then_some(path));
+            }
+            Ok(None)
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            let try_zenity = std::process::Command::new("zenity")
+                .args([
+                    "--file-selection",
+                    "--directory",
+                    "--title=Chọn thư mục Project",
+                ])
+                .output();
+            if let Ok(output) = try_zenity {
+                if output.status.success() {
+                    let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                    return Ok((!path.is_empty()).then_some(path));
+                }
+                if output.status.code() == Some(1) {
+                    return Ok(None);
+                }
+            }
+            let try_kdialog = std::process::Command::new("kdialog")
+                .args([
+                    "--getexistingdirectory",
+                    ".",
+                    "--title",
+                    "Chọn thư mục Project",
+                ])
+                .output();
+            if let Ok(output) = try_kdialog {
+                if output.status.success() {
+                    let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                    return Ok((!path.is_empty()).then_some(path));
+                }
+                return Ok(None);
+            }
+            Err("Không tìm thấy hộp thoại chọn thư mục hệ thống (zenity/kdialog).".to_string())
+        }
+    })
+    .await
+    .map_err(|e| format!("Lỗi tác vụ chọn thư mục: {e}"))?
+}
+
 fn open_or_recreate_main_window(app_handle: &tauri::AppHandle) {
     if let Some(win) = app_handle.get_webview_window("main") {
         let _ = win.show();
@@ -216,7 +304,7 @@ pub fn run() {
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(runtime_state)
-        .invoke_handler(tauri::generate_handler![get_gateway_info])
+        .invoke_handler(tauri::generate_handler![get_gateway_info, pick_project_folder])
         .setup(move |app| {
             if let Some((
                 api_cfg,

@@ -218,6 +218,7 @@ pub enum TurnOutcome {
         conversation_id: Option<String>,
         calls: Vec<StrictWebToolCall>,
         commentary: Option<String>,
+        step_note: Option<String>,
         extraction_source: String,
         usage: TokenUsageEstimate,
         breakdown: PerformanceMetricsBreakdown,
@@ -1617,7 +1618,10 @@ impl WebTurnEngine {
                         });
                     }
                     StrictWebResponseResult::ToolCalls {
-                        calls, commentary, ..
+                        calls,
+                        commentary,
+                        step_note,
+                        ..
                     } => {
                         if is_assistant && has_tool_executor {
                             // 1. Internal bridge: `tools.describe` / `skills.describe`.
@@ -1870,6 +1874,7 @@ impl WebTurnEngine {
                             conversation_id: active_conv_id,
                             calls,
                             commentary,
+                            step_note,
                             extraction_source: output.extraction_source,
                             usage,
                             breakdown,

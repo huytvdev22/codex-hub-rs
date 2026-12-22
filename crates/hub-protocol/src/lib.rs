@@ -40,7 +40,8 @@ pub use canned_refusal::is_web_canned_refusal;
 pub use markdown::html_to_clean_markdown;
 pub use normalizer::CodexPayloadNormalizer;
 pub use parser::{
-    validate_json_against_schema, StrictResponseParser, StrictWebResponseResult, StrictWebToolCall,
+    parse_step_note_content, validate_json_against_schema, ParsedStepNote, StepChecklistItem,
+    StepChecklistStatus, StrictResponseParser, StrictWebResponseResult, StrictWebToolCall,
 };
 pub use prompt::{
     extract_explicit_skill_mentions, is_silent_search_no_match, should_inject_bridge_refresh,

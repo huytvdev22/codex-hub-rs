@@ -2463,8 +2463,12 @@ async fn run_assistant_turn(
                             let mark = if ok { "✅" } else { "⚠️" };
                             Some(format!("{mark} Bước {step}: xong {tool_name}"))
                         }
-                        Some(AssistantTurnEvent::Attachment(_)) => None,
-                        None => None,
+                        Some(AssistantTurnEvent::FocusUpdated { text }) => {
+                            Some(format!("⏳ {text}"))
+                        }
+                        Some(AssistantTurnEvent::StepsUpdated { .. })
+                        | Some(AssistantTurnEvent::Attachment(_))
+                        | None => None,
                     },
                     r = live_rx.recv() => match r {
                         Ok(LiveTurnEvent::Updated { turn_id: id, state }) if id == turn_id_p => {

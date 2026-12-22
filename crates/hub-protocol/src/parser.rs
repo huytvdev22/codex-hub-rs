@@ -22,6 +22,36 @@ const TOOL_OPEN: &str = "<tool_call>";
 const TOOL_CLOSE: &str = "</tool_call>";
 const PATCH_CLOSE: &str = "</custom_tool_call>";
 
+/// Trạng thái từng mục trong checklist tiến độ `<step_note>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StepChecklistStatus {
+    Pending,
+    InProgress,
+    Done,
+    Failed,
+}
+
+/// Một mục trong danh sách checklist tiến độ của trợ lý.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StepChecklistItem {
+    pub title: String,
+    pub status: StepChecklistStatus,
+}
+
+/// Kết quả phân tích nội dung bên trong thẻ `<step_note>...</step_note>`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ParsedStepNote {
+    /// Danh sách kế hoạch GFM checklist (`- [x]`, `- [ ]`, `- [~]`, `- [!]`).
+    Checklist { items: Vec<StepChecklistItem> },
+    /// Chỉ lệnh chuyển bước ngắn (`step: N`, `bước: N`, chỉ số 1-based).
+    AdvanceTo { step_index: usize },
+    /// Một dòng ghi chú trạng thái ngắn (Focus).
+    Focus { text: String },
+}
+
 /// Một lời gọi công cụ hợp lệ đã bóc ra từ `<webResponse>`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StrictWebToolCall {
@@ -44,6 +74,8 @@ pub enum StrictWebResponseResult {
         calls: Vec<StrictWebToolCall>,
         #[serde(skip_serializing_if = "Option::is_none")]
         commentary: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        step_note: Option<String>,
         raw_response: String,
     },
     ProtocolError {
@@ -222,8 +254,8 @@ impl StrictResponseParser {
             );
         }
 
-        // 5. Loại bỏ `<step_note>...</step_note>` nếu có (chỉ ghi chú nội bộ giữ mạch, không hiển thị lên UI).
-        let (body_without_notes, _step_notes) = strip_step_notes(&body);
+        // 5. Loại bỏ `<step_note>...</step_note>` khỏi nội dung trả lời nhưng giữ nguyên raw note cho luồng Assistant.
+        let (body_without_notes, raw_step_note) = strip_step_notes_raw(&body);
 
         // 6. Chặn thẻ `<thought>` / `<thinking>` nằm ngoài codeblock.
         let body_outside_code = strip_markdown_code_blocks(&body_without_notes);
@@ -258,6 +290,7 @@ impl StrictResponseParser {
             return StrictWebResponseResult::ToolCalls {
                 calls: extraction.calls,
                 commentary,
+                step_note: raw_step_note,
                 raw_response: raw_response.to_string(),
             };
         }
@@ -860,6 +893,182 @@ fn extract_current_step_line(note: &str) -> Option<String> {
     None
 }
 
+fn truncate_note_chars(text: &str, max_chars: usize) -> String {
+    let count = text.chars().count();
+    if count <= max_chars {
+        return text.to_string();
+    }
+    let head: String = text.chars().take(max_chars.saturating_sub(1)).collect();
+    format!("{head}…")
+}
+
+fn clean_note_line(raw: &str) -> String {
+    let mut line = raw.trim();
+    if let Some(rest) = line
+        .strip_prefix("- ")
+        .or_else(|| line.strip_prefix("* "))
+        .or_else(|| line.strip_prefix("• "))
+    {
+        line = rest.trim();
+    }
+    line.replace("**", "").replace('`', "").trim().to_string()
+}
+
+fn parse_checklist_line(raw: &str) -> Option<StepChecklistItem> {
+    let mut s = raw.trim();
+    // Bỏ bullet `- `, `* `, `• ` hoặc số thứ tự `1. ` / `1) `
+    if let Some(rest) = s
+        .strip_prefix("- ")
+        .or_else(|| s.strip_prefix("* "))
+        .or_else(|| s.strip_prefix("• "))
+    {
+        s = rest.trim();
+    } else {
+        let digits_len = s.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if digits_len > 0 && digits_len <= 2 {
+            let after_digits = &s[digits_len..];
+            if let Some(rest) = after_digits
+                .strip_prefix(". ")
+                .or_else(|| after_digits.strip_prefix(") "))
+            {
+                s = rest.trim();
+            }
+        }
+    }
+    if !s.starts_with('[') || s.len() < 4 {
+        return None;
+    }
+    let close_idx = s.find(']')?;
+    if close_idx != 2 {
+        return None;
+    }
+    let marker = s.as_bytes()[1] as char;
+    let status = match marker {
+        'x' | 'X' => StepChecklistStatus::Done,
+        '~' | '>' | '-' => StepChecklistStatus::InProgress,
+        '!' => StepChecklistStatus::Failed,
+        ' ' => StepChecklistStatus::Pending,
+        _ => return None,
+    };
+    let title = s[close_idx + 1..].trim().replace("**", "");
+    if title.is_empty() {
+        return None;
+    }
+    Some(StepChecklistItem {
+        title: truncate_note_chars(&title, 140),
+        status,
+    })
+}
+
+fn parse_advance_step_command(raw: &str) -> Option<usize> {
+    let lines: Vec<&str> = raw
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if lines.len() != 1 {
+        return None;
+    }
+    let lowered = clean_note_line(lines[0]).to_lowercase();
+    let rest = lowered
+        .strip_prefix("step:")
+        .or_else(|| lowered.strip_prefix("step "))
+        .or_else(|| lowered.strip_prefix("buoc:"))
+        .or_else(|| lowered.strip_prefix("buoc "))
+        .or_else(|| lowered.strip_prefix("bước:"))
+        .or_else(|| lowered.strip_prefix("bước "))?;
+    let token = rest.split_whitespace().next()?;
+    let n = token.trim_end_matches('/').parse::<usize>().ok()?;
+    (1..=12).contains(&n).then_some(n)
+}
+
+/// Phân tích nội dung thô của `<step_note>` thành Checklist GFM, chỉ lệnh `step: N`, hoặc dòng Focus.
+pub fn parse_step_note_content(raw: &str) -> Option<ParsedStepNote> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    // 1. Ưu tiên GFM Checklist nếu có >= 2 dòng checkbox.
+    let mut items: Vec<StepChecklistItem> = Vec::new();
+    for line in trimmed.lines() {
+        if let Some(item) = parse_checklist_line(line) {
+            items.push(item);
+            if items.len() >= 12 {
+                break;
+            }
+        }
+    }
+    if items.len() >= 2 {
+        let has_in_progress = items
+            .iter()
+            .any(|it| it.status == StepChecklistStatus::InProgress);
+        if !has_in_progress {
+            if let Some(first_pending) = items
+                .iter_mut()
+                .find(|it| it.status == StepChecklistStatus::Pending)
+            {
+                first_pending.status = StepChecklistStatus::InProgress;
+            }
+        }
+        return Some(ParsedStepNote::Checklist { items });
+    }
+    // 2. Chỉ lệnh chuyển bước ngắn (`step: 2`, `bước: 2`).
+    if let Some(step_index) = parse_advance_step_command(trimmed) {
+        return Some(ParsedStepNote::AdvanceTo { step_index });
+    }
+    // 3. Nhãn `Bước này:` / `This step:` truyền thống.
+    if let Some(step) = extract_current_step_line(trimmed) {
+        return Some(ParsedStepNote::Focus {
+            text: truncate_note_chars(&step, 140),
+        });
+    }
+    // 4. Dòng trần ngắn không nhãn (mẫu thực tế Assistant).
+    let non_empty: Vec<&str> = trimmed
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if !non_empty.is_empty() && non_empty.len() <= 2 {
+        let candidate = clean_note_line(non_empty[0]);
+        let lower = candidate.to_lowercase();
+        let is_meta_label = lower.starts_with("mục tiêu:")
+            || lower.starts_with("muc tieu:")
+            || lower.starts_with("tiến độ:")
+            || lower.starts_with("tien do:")
+            || lower.starts_with("bước trước:")
+            || lower.starts_with("buoc truoc:");
+        if !candidate.is_empty() && !is_meta_label {
+            return Some(ParsedStepNote::Focus {
+                text: truncate_note_chars(&candidate, 140),
+            });
+        }
+    }
+    None
+}
+
+fn strip_step_notes_raw(body: &str) -> (String, Option<String>) {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    let Some(re) = RE
+        .get_or_init(|| Regex::new(r"(?is)<step_note>(.*?)</step_note>").ok())
+        .as_ref()
+    else {
+        return (body.to_string(), None);
+    };
+
+    let mut raw_notes = Vec::new();
+    for cap in re.captures_iter(body) {
+        if let Some(m) = cap.get(1) {
+            let trimmed = m.as_str().trim();
+            if !trimmed.is_empty() {
+                raw_notes.push(trimmed.to_string());
+            }
+        }
+    }
+    let cleaned = re.replace_all(body, "").into_owned();
+    let joined = (!raw_notes.is_empty()).then(|| raw_notes.join("\n"));
+    (cleaned, joined)
+}
+
 fn strip_step_notes(body: &str) -> (String, Option<String>) {
     static RE: OnceLock<Option<Regex>> = OnceLock::new();
     let Some(re) = RE
@@ -1352,11 +1561,61 @@ mod tests {
 
         let wrapped = format!("<webResponse>\n{body}\n</webResponse>");
         match StrictResponseParser::parse(&wrapped) {
-            StrictWebResponseResult::ToolCalls { commentary, .. } => {
+            StrictWebResponseResult::ToolCalls {
+                commentary,
+                step_note,
+                ..
+            } => {
                 assert!(commentary.is_none());
+                assert!(step_note
+                    .as_deref()
+                    .is_some_and(|s| s.contains("Chạy lệnh kiểm tra Xcode")));
             }
             other => panic!("Kỳ vọng ToolCalls, nhận được: {other:?}"),
         }
+    }
+
+    #[test]
+    fn parses_step_note_checklist_advance_and_plain_focus() {
+        let gfm = "- [x] Khảo sát mã nguồn\n- [ ] Sửa parser\n- [ ] Viết UI card";
+        match parse_step_note_content(gfm) {
+            Some(ParsedStepNote::Checklist { items }) => {
+                assert_eq!(items.len(), 3);
+                assert_eq!(items[0].status, StepChecklistStatus::Done);
+                assert_eq!(items[1].status, StepChecklistStatus::InProgress);
+                assert_eq!(items[2].status, StepChecklistStatus::Pending);
+            }
+            other => panic!("Kỳ vọng Checklist, nhận: {other:?}"),
+        }
+
+        let explicit = "- [x] Bước A\n- [~] Bước B\n- [!] Bước C";
+        match parse_step_note_content(explicit) {
+            Some(ParsedStepNote::Checklist { items }) => {
+                assert_eq!(items[0].status, StepChecklistStatus::Done);
+                assert_eq!(items[1].status, StepChecklistStatus::InProgress);
+                assert_eq!(items[2].status, StepChecklistStatus::Failed);
+            }
+            other => panic!("Kỳ vọng Checklist explicit, nhận: {other:?}"),
+        }
+
+        assert_eq!(
+            parse_step_note_content("step: 2"),
+            Some(ParsedStepNote::AdvanceTo { step_index: 2 })
+        );
+        assert_eq!(
+            parse_step_note_content("Bước: 3"),
+            Some(ParsedStepNote::AdvanceTo { step_index: 3 })
+        );
+        assert_eq!(
+            parse_step_note_content("Chụp màn hình macOS lưu vào thư mục inbox"),
+            Some(ParsedStepNote::Focus {
+                text: "Chụp màn hình macOS lưu vào thư mục inbox".to_string()
+            })
+        );
+        assert_eq!(
+            parse_step_note_content("- Mục tiêu: Demo\n- Bước trước: Xong"),
+            None
+        );
     }
 
     #[test]

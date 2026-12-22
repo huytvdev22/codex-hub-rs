@@ -21,6 +21,29 @@ body,
   font-size: var(--text-base);
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+input,
+textarea,
+[contenteditable="true"],
+.chat-user-text,
+.chat-assistant-body .md-root,
+.chat-assistant-body .md-root *,
+.chat-local-body,
+.chat-tool-summary,
+.ws-code-scroll,
+.ws-code-scroll *,
+.ws-diff-body,
+.ws-diff-body *,
+.ws-term-output,
+.ws-term-output *,
+.page-content pre,
+.page-content code,
+.page-content td {
+  user-select: text;
+  -webkit-user-select: text;
 }
 
 /* Scrollbar mảnh kiểu macOS cho cả Light & Dark */

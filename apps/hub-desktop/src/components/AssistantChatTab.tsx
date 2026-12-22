@@ -17,7 +17,6 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
-  Clock,
   Copy,
   FileDiff,
   FileText,
@@ -53,7 +52,9 @@ import {
   fetchAssistantMediaBlobUrl,
   hubApi,
   ModelItem,
+  pickProjectFolder,
   SkillsSnapshot,
+  StepChecklistItem,
   streamAssistantChat,
   ToolExecutionEventItem,
 } from "../lib/api";
@@ -64,6 +65,7 @@ import {
   SLASH_COMMANDS,
   SlashCommandDef,
 } from "./ChatCommandPalette";
+import { LiveStepsCard } from "./LiveStepsCard";
 import { FileLinkTarget, MarkdownView } from "./MarkdownView";
 import { ModelThinkingPicker } from "./ModelThinkingPicker";
 import { WorkspaceSidePane } from "./WorkspaceSidePane";
@@ -116,20 +118,45 @@ function sourceBadgeClass(src?: string): string {
   return "chat-src-badge desk";
 }
 
-function parseToolSummary(raw?: string | null): ToolExecutionEventItem[] {
-  if (!raw) return [];
+function parseToolSummary(raw?: string | null): {
+  tools: ToolExecutionEventItem[];
+  steps: StepChecklistItem[];
+} {
+  if (!raw) return { tools: [], steps: [] };
   try {
     const parsed = JSON.parse(raw);
     if (Array.isArray(parsed)) {
-      return parsed.filter(
-        (x): x is ToolExecutionEventItem =>
-          typeof x === "object" && x !== null && typeof x.toolName === "string",
-      );
+      return {
+        tools: parsed.filter(
+          (x): x is ToolExecutionEventItem =>
+            typeof x === "object" && x !== null && typeof x.toolName === "string",
+        ),
+        steps: [],
+      };
+    }
+    if (parsed && typeof parsed === "object") {
+      const rec = parsed as { tools?: unknown; steps?: unknown };
+      const tools = Array.isArray(rec.tools)
+        ? rec.tools.filter(
+            (x): x is ToolExecutionEventItem =>
+              typeof x === "object" && x !== null && typeof (x as ToolExecutionEventItem).toolName === "string",
+          )
+        : [];
+      const steps = Array.isArray(rec.steps)
+        ? rec.steps.filter(
+            (x): x is StepChecklistItem =>
+              typeof x === "object" &&
+              x !== null &&
+              typeof (x as StepChecklistItem).title === "string" &&
+              typeof (x as StepChecklistItem).status === "string",
+          )
+        : [];
+      return { tools, steps };
     }
   } catch {
     // Có thể là tóm tắt chuỗi cũ không phải JSON.
   }
-  return [];
+  return { tools: [], steps: [] };
 }
 
 function mergeMessagesById(
@@ -277,7 +304,10 @@ const MessageRow = memo(function MessageRow({
   const { t } = useI18n();
   const [copied, setCopied] = useState(false);
   const isUser = m.role === "user";
-  const tools = useMemo(() => (isUser ? [] : parseToolSummary(m.toolSummary)), [isUser, m.toolSummary]);
+  const { tools, steps } = useMemo(
+    () => (isUser ? { tools: [], steps: [] } : parseToolSummary(m.toolSummary)),
+    [isUser, m.toolSummary],
+  );
   const maybeChangedFiles = useMemo(
     () =>
       hasActiveProject &&
@@ -391,6 +421,14 @@ const MessageRow = memo(function MessageRow({
         </div>
 
         <div className="chat-assistant-body">
+          {steps.length > 0 && (
+            <LiveStepsCard
+              steps={steps}
+              completedSummaryLabel={
+                workedLabel ? `${steps.length} bước · ${workedLabel}` : `${steps.length} bước`
+              }
+            />
+          )}
           {tools.length > 0 && <ToolCallsCard tools={tools} />}
 
           {maybeChangedFiles && (
@@ -493,6 +531,8 @@ export function AssistantChatTab({
   const [addProjectModalOpen, setAddProjectModalOpen] = useState(false);
   const [newProjectPath, setNewProjectPath] = useState("");
   const [newProjectName, setNewProjectName] = useState("");
+  const [showManualPath, setShowManualPath] = useState(false);
+  const [pickingFolder, setPickingFolder] = useState(false);
   const [addingProject, setAddingProject] = useState(false);
 
   const [sidePaneOpen, setSidePaneOpen] = useState<boolean>(() => {
@@ -658,6 +698,8 @@ export function AssistantChatTab({
   const [sending, setSending] = useState(false);
   const [activeTurnId, setActiveTurnId] = useState<string | null>(null);
   const [livePhase, setLivePhase] = useState("");
+  const [liveFocus, setLiveFocus] = useState("");
+  const [liveSteps, setLiveSteps] = useState<StepChecklistItem[]>([]);
   const [liveTool, setLiveTool] = useState("");
   const [liveTools, setLiveTools] = useState<ToolExecutionEventItem[]>([]);
   const [liveAttachments, setLiveAttachments] = useState<ChatAttachmentItem[]>([]);
@@ -955,6 +997,50 @@ export function AssistantChatTab({
     setPendingTabSwitch({ kind: "changes", seq: wsSeqRef.current++ });
   }, []);
 
+  const handlePickProjectFolder = useCallback(async () => {
+    if (pickingFolder) return;
+    setPickingFolder(true);
+    try {
+      const picked = await pickProjectFolder();
+      if (!picked) return;
+      const oldBase = newProjectPath.replace(/\/+$/, "").split("/").pop() ?? "";
+      const nextBase = picked.replace(/\/+$/, "").split("/").pop() ?? "";
+      setNewProjectPath(picked);
+      setNewProjectName((prev) => {
+        const trimmed = prev.trim();
+        if (!trimmed || (oldBase && trimmed === oldBase)) {
+          return nextBase;
+        }
+        return prev;
+      });
+    } catch (e) {
+      notify(t("ws.pickFolderErr").replace("{e}", (e as Error).message));
+      setShowManualPath(true);
+    } finally {
+      setPickingFolder(false);
+    }
+  }, [pickingFolder, newProjectPath, notify, t]);
+
+  const handleSelectProjectFromPane = useCallback(
+    async (pid: string) => {
+      setSelectedProjectId(pid);
+      setExpandedProjects((prev) => ({ ...prev, [pid]: true }));
+      const isUnassignedDesktop =
+        activeThread &&
+        (activeThread.source || "desktop").toLowerCase() === "desktop" &&
+        !activeThread.projectId;
+      if (isUnassignedDesktop && activeThread) {
+        try {
+          await hubApi.updateAssistantThread(activeThread.threadId, { projectId: pid });
+          await Promise.all([loadProjects(), loadThreads()]);
+        } catch (e) {
+          notify((e as Error).message);
+        }
+      }
+    },
+    [activeThread, loadProjects, loadThreads, notify],
+  );
+
   const handleAddProject = useCallback(async () => {
     if (addingProject) return;
     const rootPath = newProjectPath.trim();
@@ -965,18 +1051,29 @@ export function AssistantChatTab({
         name: newProjectName.trim() || undefined,
         rootPath,
       });
+      const isUnassignedDesktop =
+        activeThread &&
+        (activeThread.source || "desktop").toLowerCase() === "desktop" &&
+        !activeThread.projectId;
+      if (isUnassignedDesktop && activeThread) {
+        await hubApi
+          .updateAssistantThread(activeThread.threadId, { projectId: created.id })
+          .catch(() => undefined);
+      }
       setAddProjectModalOpen(false);
       setNewProjectPath("");
       setNewProjectName("");
+      setShowManualPath(false);
       setSelectedProjectId(created.id);
-      await loadProjects();
+      setExpandedProjects((prev) => ({ ...prev, [created.id]: true }));
+      await Promise.all([loadProjects(), loadThreads()]);
       notify(t("ws.projectAdded").replace("{name}", created.name));
     } catch (e) {
       notify((e as Error).message);
     } finally {
       setAddingProject(false);
     }
-  }, [addingProject, newProjectPath, newProjectName, loadProjects, notify, t]);
+  }, [addingProject, newProjectPath, newProjectName, activeThread, loadProjects, loadThreads, notify, t]);
 
   const enabledSkills = useMemo(
     () => (skillsSnap?.skills ?? []).filter((s) => s.enabled),
@@ -1454,6 +1551,8 @@ export function AssistantChatTab({
     setPendingImages([]);
     setSending(true);
     setLivePhase(isVi ? "Đang gửi yêu cầu..." : "Submitting...");
+    setLiveFocus("");
+    setLiveSteps([]);
     setLiveTool("");
     setLiveTools([]);
     setLiveAttachments([]);
@@ -1480,6 +1579,12 @@ export function AssistantChatTab({
             }
           },
           onPhase: (p) => setLivePhase(p.label || p.phase),
+          onFocus: (ev) => {
+            if (ev.text) setLiveFocus(ev.text);
+          },
+          onSteps: (ev) => {
+            if (Array.isArray(ev.steps)) setLiveSteps(ev.steps);
+          },
           onToolStart: (ev) => {
             setLiveTool(ev.toolName);
           },
@@ -1518,6 +1623,8 @@ export function AssistantChatTab({
       setSending(false);
       setActiveTurnId(null);
       setLivePhase("");
+      setLiveFocus("");
+      setLiveSteps([]);
       setLiveTool("");
     }
   };
@@ -2150,34 +2257,24 @@ export function AssistantChatTab({
               </div>
             ))}
 
-            {/* Khối tiến độ live */}
+            {/* Khối tiến độ live (dòng Focus khi khảo sát -> Card Checklist khi AI chốt plan) */}
             {sending && (
               <div className="chat-msg-row assistant">
-                <div className="chat-bubble assistant chat-live-card">
-                  <div className="between" style={{ gap: 10 }}>
-                    <div className="row" style={{ gap: 8 }}>
-                      <span className="chat-pulse-dot" />
-                      <span style={{ fontSize: 13 }}>
-                        {liveTool
-                          ? t("assistant.chat.runningTool").replace("{tool}", liveTool)
-                          : livePhase || (isVi ? "Đang xử lý..." : "Working...")}
-                      </span>
-                    </div>
-                    <div className="row" style={{ gap: 8, flexWrap: "nowrap" }}>
-                      <span className="mono chat-muted" style={{ fontSize: 11 }}>
-                        <Clock size={11} style={{ verticalAlign: "-1px" }} /> {elapsedSec}s
-                      </span>
-                      <button
-                        type="button"
-                        className="btn danger"
-                        style={{ height: 26, fontSize: 12, padding: "0 10px" }}
-                        onClick={() => void handleStop()}
-                      >
-                        <Square size={11} /> {t("assistant.chat.stop")}
-                      </button>
-                    </div>
-                  </div>
-                  {liveTools.length > 0 && <ToolCallsCard tools={liveTools} defaultOpen />}
+                <div className="chat-assistant-body" style={{ width: "100%", maxWidth: "min(620px, 100%)" }}>
+                  <LiveStepsCard
+                    live
+                    steps={liveSteps}
+                    focusText={
+                      liveFocus ||
+                      (liveTool
+                        ? t("assistant.chat.runningTool").replace("{tool}", liveTool)
+                        : livePhase || (isVi ? "Đang xử lý..." : "Working..."))
+                    }
+                    elapsedSec={elapsedSec}
+                    stopLabel={t("assistant.chat.stop")}
+                    onStop={() => void handleStop()}
+                  />
+                  {liveTools.length > 0 && <ToolCallsCard tools={liveTools} />}
                   {liveAttachments.length > 0 && (
                     <div className="chat-att-grid">
                       {liveAttachments.map((att, idx) => (
@@ -2395,7 +2492,7 @@ export function AssistantChatTab({
             <WorkspaceSidePane
               project={activeProject}
               projects={projects}
-              onSelectProject={(pid) => setSelectedProjectId(pid)}
+              onSelectProject={(pid) => void handleSelectProjectFromPane(pid)}
               onAddProjectClick={() => setAddProjectModalOpen(true)}
               pendingOpenFile={pendingOpenFile}
               pendingTabSwitch={pendingTabSwitch}
@@ -2418,53 +2515,127 @@ export function AssistantChatTab({
         </>
       )}
 
-      {/* Modal Thêm Project */}
+      {/* Modal Tạo Project (chọn thư mục Finder native giống ChatGPT) */}
       {addProjectModalOpen && (
         <div
           className="ws-modal-backdrop"
-          onClick={() => !addingProject && setAddProjectModalOpen(false)}
+          onClick={() => {
+            if (!addingProject) {
+              setAddProjectModalOpen(false);
+              setShowManualPath(false);
+            }
+          }}
         >
-          <div className="ws-modal" onClick={(e) => e.stopPropagation()}>
+          <div className="ws-modal ws-modal-chatgpt" onClick={(e) => e.stopPropagation()}>
             <div className="ws-modal-head">
-              <strong>{t("ws.addProjectTitle")}</strong>
+              <strong className="ws-modal-title">{t("ws.addProjectTitle")}</strong>
               <button
                 type="button"
                 className="chat-icon-btn"
-                onClick={() => setAddProjectModalOpen(false)}
+                aria-label={t("common.cancel")}
+                onClick={() => {
+                  setAddProjectModalOpen(false);
+                  setShowManualPath(false);
+                }}
               >
-                <X size={14} />
+                <X size={15} />
               </button>
             </div>
-            <label className="ws-modal-field">
-              <span>{t("ws.projectPathLabel")}</span>
+
+            <div className="ws-proj-name-field">
+              <Folder size={15} className="ws-proj-name-icon" />
               <input
-                className="input mono"
-                placeholder="/Users/you/IdeaProjects/my-app"
-                value={newProjectPath}
-                autoFocus
-                onChange={(e) => setNewProjectPath(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter") void handleAddProject();
-                }}
-              />
-            </label>
-            <label className="ws-modal-field">
-              <span>{t("ws.projectNameLabel")}</span>
-              <input
-                className="input"
+                className="ws-proj-name-input"
                 placeholder={t("ws.projectNamePlaceholder")}
                 value={newProjectName}
+                autoFocus
                 onChange={(e) => setNewProjectName(e.target.value)}
                 onKeyDown={(e) => {
-                  if (e.key === "Enter") void handleAddProject();
+                  if (e.key === "Enter" && newProjectPath.trim()) void handleAddProject();
                 }}
               />
-            </label>
+            </div>
+
+            <div className="ws-source-folders-label">{t("ws.sourceFolders")}</div>
+            <div className="ws-folder-dropzone">
+              {newProjectPath.trim() ? (
+                <div className="ws-folder-selected-card">
+                  <div className="ws-folder-selected-left">
+                    <FolderOpen size={15} className="chat-project-folder-icon" />
+                    <span className="ws-folder-selected-path mono" title={newProjectPath}>
+                      {newProjectPath}
+                    </span>
+                  </div>
+                  <div className="ws-folder-selected-actions">
+                    <button
+                      type="button"
+                      className="btn ws-mini-btn"
+                      disabled={pickingFolder}
+                      onClick={() => void handlePickProjectFolder()}
+                    >
+                      {t("ws.changeFolderBtn")}
+                    </button>
+                    <button
+                      type="button"
+                      className="chat-icon-btn"
+                      aria-label="Clear"
+                      onClick={() => setNewProjectPath("")}
+                    >
+                      <X size={13} />
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <>
+                  <div className="ws-folder-dropzone-hint">{t("ws.pickFolderHint")}</div>
+                  <button
+                    type="button"
+                    className="ws-folder-pick-btn"
+                    disabled={pickingFolder}
+                    onClick={() => void handlePickProjectFolder()}
+                  >
+                    {pickingFolder ? (
+                      <Loader2 size={14} className="chat-spin" />
+                    ) : (
+                      <FolderPlus size={14} />
+                    )}
+                    <span>{t("ws.pickFolderBtn")}</span>
+                  </button>
+                </>
+              )}
+            </div>
+
+            <button
+              type="button"
+              className="ws-manual-path-toggle"
+              onClick={() => setShowManualPath((prev) => !prev)}
+            >
+              {showManualPath ? t("ws.hideManualPath") : t("ws.manualPathToggle")}
+            </button>
+
+            {showManualPath && (
+              <label className="ws-modal-field">
+                <span>{t("ws.projectPathLabel")}</span>
+                <input
+                  className="input mono"
+                  placeholder="/Users/you/IdeaProjects/my-app"
+                  value={newProjectPath}
+                  onChange={(e) => setNewProjectPath(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && newProjectPath.trim()) void handleAddProject();
+                  }}
+                />
+              </label>
+            )}
+
             <div className="ws-modal-actions">
               <button
                 type="button"
                 className="btn"
-                onClick={() => setAddProjectModalOpen(false)}
+                onClick={() => {
+                  setAddProjectModalOpen(false);
+                  setShowManualPath(false);
+                }}
               >
                 {t("common.cancel")}
               </button>
@@ -2475,7 +2646,7 @@ export function AssistantChatTab({
                 onClick={() => void handleAddProject()}
               >
                 {addingProject ? <Loader2 size={13} className="chat-spin" /> : null}
-                <span>{t("ws.addProject")}</span>
+                <span>{t("ws.createProjectBtn")}</span>
               </button>
             </div>
           </div>

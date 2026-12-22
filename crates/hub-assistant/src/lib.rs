@@ -13,6 +13,9 @@ pub mod skills;
 pub mod store;
 
 pub use desktop_tools::DesktopBuiltinTools;
+pub use hub_protocol::{
+    parse_step_note_content, ParsedStepNote, StepChecklistItem, StepChecklistStatus,
+};
 pub use mcp_runtime::BuiltinToolProvider;
 pub use media_inbox::{
     resolve_safe_inbox_file, save_desktop_image_to_inbox, stage_local_file_in_inbox,
@@ -230,6 +233,12 @@ pub enum AssistantTurnEvent {
         ok: bool,
         summary: String,
     },
+    FocusUpdated {
+        text: String,
+    },
+    StepsUpdated {
+        steps: Vec<StepChecklistItem>,
+    },
     Attachment(ChatAttachment),
 }
 
@@ -294,6 +303,8 @@ pub struct ToolExecutionRecord {
     pub tool_name: String,
     pub ok: bool,
     pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
 }
 
 /// Kết quả chi tiết của một lượt chat trợ lý kèm metadata hiệu năng.
@@ -308,6 +319,114 @@ pub struct AssistantChatResult {
     pub user_message_id: Option<i64>,
     pub assistant_message_id: Option<i64>,
     pub tool_events: Vec<ToolExecutionRecord>,
+    pub steps: Vec<StepChecklistItem>,
+}
+
+fn short_single_line(raw: &str, max_chars: usize) -> String {
+    let first = raw
+        .lines()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or("")
+        .trim();
+    let count = first.chars().count();
+    if count <= max_chars {
+        first.to_string()
+    } else {
+        let head: String = first.chars().take(max_chars.saturating_sub(1)).collect();
+        format!("{head}…")
+    }
+}
+
+fn extract_tool_target(bare_name: &str, args: &Value) -> Option<String> {
+    let lower = bare_name.to_ascii_lowercase();
+    let val = if lower == "exec_command" || lower == "shell_command" {
+        args.get("cmd")
+            .or_else(|| args.get("command"))
+            .and_then(Value::as_str)
+    } else if lower == "read_file" {
+        args.get("path").and_then(Value::as_str)
+    } else if lower == "session_search" || lower == "tool_search" {
+        args.get("query").and_then(Value::as_str)
+    } else if lower == "memory_manage" {
+        args.get("action").and_then(Value::as_str)
+    } else {
+        args.get("path")
+            .or_else(|| args.get("file_path"))
+            .or_else(|| args.get("url"))
+            .or_else(|| args.get("query"))
+            .and_then(Value::as_str)
+    };
+    val.map(|s| short_single_line(s, 64))
+        .filter(|s| !s.is_empty())
+}
+
+fn describe_tool_focus(bare_name: &str, args: &Value) -> String {
+    let lower = bare_name.to_ascii_lowercase();
+    let target = extract_tool_target(bare_name, args);
+    match lower.as_str() {
+        "read_file" => match target {
+            Some(p) => {
+                let name = Path::new(&p)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(&p);
+                format!("Đọc tệp {name}")
+            }
+            None => "Đọc tệp trong workspace".to_string(),
+        },
+        "exec_command" | "shell_command" => match target {
+            Some(c) => format!("Chạy lệnh: {c}"),
+            None => "Chạy lệnh cục bộ".to_string(),
+        },
+        "memory_manage" => "Cập nhật/tra cứu bộ nhớ".to_string(),
+        "session_search" => match target {
+            Some(q) => format!("Tìm hội thoại: {q}"),
+            None => "Tìm kiếm hội thoại cũ".to_string(),
+        },
+        "skill_manage" => "Quản lý kỹ năng".to_string(),
+        "cronjob_manage" => "Quản lý lịch chạy tự động".to_string(),
+        "tool_search" => match target {
+            Some(q) => format!("Mở khóa công cụ: {q}"),
+            None => "Mở khóa công cụ MCP".to_string(),
+        },
+        _ => format!("Đang chạy {bare_name}"),
+    }
+}
+
+/// Áp dụng `<step_note>` đã phân tích vào danh sách checklist hiện tại của lượt chat.
+/// Trả về `(checklist_changed, focus_text)`.
+pub fn apply_parsed_step_note(
+    active_steps: &mut Vec<StepChecklistItem>,
+    parsed: ParsedStepNote,
+) -> (bool, Option<String>) {
+    match parsed {
+        ParsedStepNote::Checklist { items } => {
+            *active_steps = items;
+            let current_title = active_steps
+                .iter()
+                .find(|s| s.status == StepChecklistStatus::InProgress)
+                .map(|s| s.title.clone());
+            (true, current_title)
+        }
+        ParsedStepNote::AdvanceTo { step_index } => {
+            if active_steps.is_empty() || step_index == 0 || step_index > active_steps.len() {
+                return (false, None);
+            }
+            let target_idx = step_index - 1;
+            for (i, item) in active_steps.iter_mut().enumerate() {
+                if i < target_idx {
+                    item.status = StepChecklistStatus::Done;
+                } else if i == target_idx {
+                    item.status = StepChecklistStatus::InProgress;
+                } else if item.status == StepChecklistStatus::InProgress {
+                    item.status = StepChecklistStatus::Pending;
+                }
+            }
+            let title = active_steps.get(target_idx).map(|s| s.title.clone());
+            (true, title)
+        }
+        ParsedStepNote::Focus { text } => (false, Some(text)),
+    }
 }
 
 /// Dịch vụ Assistant dùng chung cho `/clients/assistant/v1/*`, Desktop Chat, `hub-telegram` và Cron.
@@ -1036,6 +1155,7 @@ impl AssistantService {
         let mut final_content: Option<String> = None;
         let mut tool_call_counts: HashMap<String, usize> = HashMap::new();
         let mut tool_events: Vec<ToolExecutionRecord> = Vec::new();
+        let mut active_steps: Vec<StepChecklistItem> = Vec::new();
         let mut collected_assistant_atts: Vec<ChatAttachment> = Vec::new();
 
         for step in 0..max_mcp_steps {
@@ -1075,17 +1195,66 @@ impl AssistantService {
                     extraction_source,
                     ..
                 } => {
+                    if !active_steps.is_empty() {
+                        for item in &mut active_steps {
+                            if item.status == StepChecklistStatus::InProgress
+                                || item.status == StepChecklistStatus::Pending
+                            {
+                                item.status = StepChecklistStatus::Done;
+                            }
+                        }
+                        if let Some(tx) = &opts.progress_tx {
+                            let _ = tx.send(AssistantTurnEvent::StepsUpdated {
+                                steps: active_steps.clone(),
+                            });
+                        }
+                    }
                     final_content = Some(content);
                     last_extraction = extraction_source;
                     break;
                 }
                 TurnOutcome::ToolCalls {
                     commentary,
+                    step_note,
                     calls,
                     extraction_source,
                     ..
                 } => {
                     last_extraction = extraction_source;
+                    let mut emitted_focus = false;
+                    if let Some(raw_note) = step_note.as_deref() {
+                        if let Some(parsed) = parse_step_note_content(raw_note) {
+                            let (steps_changed, focus_opt) =
+                                apply_parsed_step_note(&mut active_steps, parsed);
+                            if let Some(tx) = &opts.progress_tx {
+                                if steps_changed {
+                                    let _ = tx.send(AssistantTurnEvent::StepsUpdated {
+                                        steps: active_steps.clone(),
+                                    });
+                                }
+                                if let Some(text) = focus_opt {
+                                    emitted_focus = true;
+                                    let _ = tx.send(AssistantTurnEvent::FocusUpdated { text });
+                                }
+                            }
+                        }
+                    }
+                    if !emitted_focus {
+                        if let Some(first_call) = calls.first() {
+                            let bare_first = first_call
+                                .name
+                                .trim()
+                                .strip_prefix("functions.")
+                                .unwrap_or(first_call.name.trim());
+                            let fallback_focus =
+                                describe_tool_focus(bare_first, &first_call.arguments);
+                            if let Some(tx) = &opts.progress_tx {
+                                let _ = tx.send(AssistantTurnEvent::FocusUpdated {
+                                    text: fallback_focus,
+                                });
+                            }
+                        }
+                    }
                     if !is_text_only && step + 1 < max_mcp_steps {
                         let mut results = Vec::new();
                         let mut did_unlock = false;
@@ -1300,11 +1469,13 @@ impl AssistantService {
                                 .chars()
                                 .take(140)
                                 .collect();
+                            let target = extract_tool_target(bare_name, &call.arguments);
                             tool_events.push(ToolExecutionRecord {
                                 step: step + 1,
                                 tool_name: bare_name.to_string(),
                                 ok,
                                 summary: short_summary.clone(),
+                                target,
                             });
                             if let Some(tx) = &opts.progress_tx {
                                 let _ = tx.send(AssistantTurnEvent::ToolDone {
@@ -1411,10 +1582,17 @@ impl AssistantService {
         let extraction_source = last_extraction;
         let worked_ms = started.elapsed().as_millis() as u64;
         let used_effort = effort_opt.unwrap_or_else(|| "default".to_string());
-        let tool_summary_json = if tool_events.is_empty() {
+        let tool_summary_json = if active_steps.is_empty() && tool_events.is_empty() {
             None
-        } else {
+        } else if active_steps.is_empty() {
             serde_json::to_string(&tool_events).ok()
+        } else {
+            serde_json::to_string(&json!({
+                "version": 2,
+                "steps": active_steps,
+                "tools": tool_events,
+            }))
+            .ok()
         };
         let assistant_message_id = self.store.as_ref().and_then(|s| {
             s.append_message(NewAssistantMessage {
@@ -1442,6 +1620,7 @@ impl AssistantService {
             user_message_id,
             assistant_message_id,
             tool_events,
+            steps: active_steps,
         })
     }
 
@@ -2452,5 +2631,53 @@ mod tests {
         assert_eq!(msgs[1].role, "assistant");
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn step_note_state_machine_supports_survey_then_checklist_and_advance() {
+        let mut steps = Vec::new();
+        // 1. Khảo sát ban đầu: Focus không tạo checklist giả.
+        let (changed, focus) = apply_parsed_step_note(
+            &mut steps,
+            ParsedStepNote::Focus {
+                text: "Đọc cấu trúc dự án".to_string(),
+            },
+        );
+        assert!(!changed);
+        assert!(steps.is_empty());
+        assert_eq!(focus.as_deref(), Some("Đọc cấu trúc dự án"));
+
+        // 2. Sau khi khảo sát xong, AI tự lên checklist.
+        let (changed, focus) = apply_parsed_step_note(
+            &mut steps,
+            parse_step_note_content("- [x] Khảo sát dự án\n- [ ] Sửa backend\n- [ ] Hoàn thiện UI")
+                .expect("checklist"),
+        );
+        assert!(changed);
+        assert_eq!(steps.len(), 3);
+        assert_eq!(steps[0].status, StepChecklistStatus::Done);
+        assert_eq!(steps[1].status, StepChecklistStatus::InProgress);
+        assert_eq!(steps[2].status, StepChecklistStatus::Pending);
+        assert_eq!(focus.as_deref(), Some("Sửa backend"));
+
+        // 3. Vòng sau chỉ gửi Focus thì KHÔNG được xóa checklist đang mở.
+        let (changed, focus) = apply_parsed_step_note(
+            &mut steps,
+            ParsedStepNote::Focus {
+                text: "Đang sửa parser.rs".to_string(),
+            },
+        );
+        assert!(!changed);
+        assert_eq!(steps.len(), 3);
+        assert_eq!(focus.as_deref(), Some("Đang sửa parser.rs"));
+
+        // 4. Chuyển bước ngắn `step: 3`.
+        let (changed, focus) =
+            apply_parsed_step_note(&mut steps, ParsedStepNote::AdvanceTo { step_index: 3 });
+        assert!(changed);
+        assert_eq!(steps[0].status, StepChecklistStatus::Done);
+        assert_eq!(steps[1].status, StepChecklistStatus::Done);
+        assert_eq!(steps[2].status, StepChecklistStatus::InProgress);
+        assert_eq!(focus.as_deref(), Some("Hoàn thiện UI"));
     }
 }

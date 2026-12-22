@@ -901,11 +901,19 @@ export interface ChatAttachmentItem {
   sizeBytes: number;
 }
 
+export type StepChecklistStatus = "pending" | "in_progress" | "done" | "failed";
+
+export interface StepChecklistItem {
+  title: string;
+  status: StepChecklistStatus;
+}
+
 export interface ToolExecutionEventItem {
   step: number;
   toolName: string;
   ok: boolean;
   summary: string;
+  target?: string | null;
 }
 
 export interface AssistantMessageItem {
@@ -949,11 +957,14 @@ export interface DesktopChatFinalEvent {
   workedMs: number;
   attachments: ChatAttachmentItem[];
   toolEvents: ToolExecutionEventItem[];
+  steps?: StepChecklistItem[];
 }
 
 export interface DesktopChatStreamCallbacks {
   onMeta?: (meta: { turnId: string; threadId: string }) => void;
   onPhase?: (ev: { phase: string; label: string }) => void;
+  onFocus?: (ev: { text: string }) => void;
+  onSteps?: (ev: { steps: StepChecklistItem[] }) => void;
   onToolStart?: (ev: { step: number; toolName: string }) => void;
   onToolDone?: (ev: ToolExecutionEventItem) => void;
   onAttachment?: (att: ChatAttachmentItem) => void;
@@ -1467,6 +1478,14 @@ export async function streamAssistantChat(
             case "phase":
               callbacks.onPhase?.(obj);
               break;
+            case "focus":
+              callbacks.onFocus?.(obj);
+              break;
+            case "steps":
+              if (Array.isArray(obj?.steps)) {
+                callbacks.onSteps?.({ steps: obj.steps });
+              }
+              break;
             case "tool_start":
               callbacks.onToolStart?.(obj);
               break;
@@ -1517,6 +1536,17 @@ export async function fetchAssistantMediaBlobUrl(relativePath: string): Promise<
   }
   const blob = await resp.blob();
   return URL.createObjectURL(blob);
+}
+
+/**
+ * Mở hộp thoại chọn thư mục gốc của hệ điều hành (Finder trên macOS).
+ */
+export async function pickProjectFolder(): Promise<string | null> {
+  if (typeof window === "undefined" || !("__TAURI_INTERNALS__" in window)) {
+    return null;
+  }
+  const picked = await invoke<string | null>("pick_project_folder");
+  return picked && picked.trim() ? picked.trim() : null;
 }
 
 /**

@@ -103,7 +103,8 @@ Mình dùng ứng dụng Trợ lý cục bộ (Telegram) làm cầu nối gọi 
         "Lưu ý:\n\
 Mình dùng ứng dụng Trợ lý cục bộ (Telegram) làm cầu nối thực thi lệnh trên máy của mình:\n\
 1. **Mọi câu trả lời** (cả lúc gọi công cụ lẫn lúc trả lời cuối) BẮT BUỘC đặt trong đúng 1 codeblock Markdown chứa đúng 1 cặp `<webResponse>...</webResponse>` với thẻ mở/đóng trên dòng riêng.\n\
-2. Khi cần thao tác máy, {edit_scope}, truy cập URL/web bị hạn chế, hoặc gọi MCP cục bộ (kể cả `Deferred`): **đừng bảo mình tự chạy tay hay từ chối**, và **ĐỪNG dùng MCP/Connectors của web** (`Automations`, `Plugin_Management`). Gửi ngay lệnh trong `<webResponse>...</webResponse>` (chỉ kèm `<step_note>` ngắn khi chạy nhiều bước, không viết lời dẫn ngoài lề); ứng dụng trên máy mình sẽ chạy hộ và trả `<tool_result>` (không giới hạn lượt):\n\
+2. Khi cần thao tác máy, {edit_scope}, truy cập URL/web bị hạn chế, hoặc gọi MCP cục bộ (kể cả `Deferred`): **đừng bảo mình tự chạy tay hay từ chối**, và **ĐỪNG dùng MCP/Connectors của web** (`Automations`, `Plugin_Management`). Gửi ngay lệnh trong `<webResponse>...</webResponse>` (không viết lời dẫn ngoài lề); ứng dụng trên máy mình sẽ chạy hộ và trả `<tool_result>` (không giới hạn lượt):\n\
+   - Về `<step_note>` đặt ngay trên `<tool_call>`: **bạn tự quyết định** có cần checklist hay không (nhiều tool call có thể gộp vào 1–2 mục lớn). Tác vụ ngắn/đang khảo sát chỉ cần 1 dòng trần `<step_note>Mô tả ngắn đang làm gì</step_note>` (hoặc bỏ qua). Khi đã nắm rõ đủ thông tin và muốn lên kế hoạch nhiều chặng, viết checklist GFM ngắn (2–8 mục): `- [x]` đã xong, `- [ ]` đang làm/chờ; ở vòng sau chỉ cần cập nhật khi chuyển mục (gửi lại danh sách hoặc `<step_note>step: N</step_note>`).\n\
    - Gọi tool (nên đặt nhiều `<tool_call>` song song khi chỉ đọc):\n\
      ````markdown\n\
      <webResponse>\n\

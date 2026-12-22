@@ -681,6 +681,20 @@ pub async fn admin_assistant_chat_send(
                                         .data(json!({ "step": step, "toolName": tool_name, "ok": ok, "summary": summary }).to_string()),
                                 );
                             }
+                            Some(AssistantTurnEvent::FocusUpdated { text }) => {
+                                let _ = forward_tx.send(
+                                    Event::default()
+                                        .event("focus")
+                                        .data(json!({ "text": text }).to_string()),
+                                );
+                            }
+                            Some(AssistantTurnEvent::StepsUpdated { steps }) => {
+                                let _ = forward_tx.send(
+                                    Event::default()
+                                        .event("steps")
+                                        .data(json!({ "steps": steps }).to_string()),
+                                );
+                            }
                             Some(AssistantTurnEvent::Attachment(att)) => {
                                 let _ = forward_tx.send(
                                     Event::default()
@@ -795,6 +809,7 @@ pub async fn admin_assistant_chat_send(
                             "workedMs": res.worked_ms,
                             "attachments": atts,
                             "toolEvents": tools,
+                            "steps": res.steps,
                         })
                         .to_string(),
                     ),
