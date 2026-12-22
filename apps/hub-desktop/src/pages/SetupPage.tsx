@@ -27,9 +27,11 @@ const PROVIDERS = [
 export function SetupPage({
   notify,
   gatewayStartupError,
+  embedded = false,
 }: {
   notify: (msg: string) => void;
   gatewayStartupError?: string | null;
+  embedded?: boolean;
 }) {
   const { t } = useI18n();
   const [selectedProvider, setSelectedProvider] = useState("gemini");
@@ -153,16 +155,44 @@ export function SetupPage({
   };
 
   return (
-    <div className="page-container">
-      <div className="between">
-        <div>
-          <h1 className="page-title">{t("setup.title")}</h1>
-          <p className="page-desc">{t("setup.desc")}</p>
+    <div className={embedded ? "settings-embedded-body" : "page-container"}>
+      {embedded ? (
+        <div className="between" style={{ gap: 8, flexWrap: "wrap" }}>
+          <div className="models-provider-pills" role="tablist" aria-label={t("setup.providers")}>
+            {PROVIDERS.map((prov) => {
+              const count = profiles.filter(
+                (p) => p.provider === prov.id && !p.disabled && p.status === "ready",
+              ).length;
+              return (
+                <button
+                  key={prov.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={selectedProvider === prov.id}
+                  className={`models-pill-btn ${selectedProvider === prov.id ? "active" : ""}`}
+                  onClick={() => setSelectedProvider(prov.id)}
+                >
+                  <span>{prov.name.replace("Google ", "").replace(" Web", "")}</span>
+                  <span className="models-pill-count">{count}</span>
+                </button>
+              );
+            })}
+          </div>
+          <button type="button" className="btn" onClick={() => void load()}>
+            <RefreshCw size={13} /> {t("common.refresh")}
+          </button>
         </div>
-        <button className="btn" onClick={() => void load()}>
-          <RefreshCw size={14} /> {t("common.refresh")}
-        </button>
-      </div>
+      ) : (
+        <div className="between">
+          <div>
+            <h1 className="page-title">{t("setup.title")}</h1>
+            <p className="page-desc">{t("setup.desc")}</p>
+          </div>
+          <button className="btn" onClick={() => void load()}>
+            <RefreshCw size={14} /> {t("common.refresh")}
+          </button>
+        </div>
+      )}
 
       {!gatewayStartupError && browsers.length === 0 && (
         <div className="banner-warn">
@@ -187,30 +217,32 @@ export function SetupPage({
         </div>
       )}
 
-      <div className="split-setup">
-        <div className="card" style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-          <div style={{ fontSize: 11, color: "var(--color-text-tertiary)", padding: "0 8px 6px" }}>
-            {t("setup.providers")}
+      <div className={embedded ? "settings-setup-single" : "split-setup"}>
+        {!embedded && (
+          <div className="card" style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+            <div style={{ fontSize: 11, color: "var(--color-text-tertiary)", padding: "0 8px 6px" }}>
+              {t("setup.providers")}
+            </div>
+            {PROVIDERS.map((prov) => {
+              const count = profiles.filter(
+                (p) => p.provider === prov.id && !p.disabled && p.status === "ready",
+              ).length;
+              return (
+                <button
+                  key={prov.id}
+                  className={`provider-row ${selectedProvider === prov.id ? "active" : ""}`}
+                  disabled={!prov.available}
+                  onClick={() => setSelectedProvider(prov.id)}
+                >
+                  <span>{prov.name}</span>
+                  <span className={`badge ${prov.available ? (count > 0 ? "ready" : "neutral") : "neutral"}`}>
+                    {`${count} ${t("setup.readyCount")}`}
+                  </span>
+                </button>
+              );
+            })}
           </div>
-          {PROVIDERS.map((prov) => {
-            const count = profiles.filter(
-              (p) => p.provider === prov.id && !p.disabled && p.status === "ready",
-            ).length;
-            return (
-              <button
-                key={prov.id}
-                className={`provider-row ${selectedProvider === prov.id ? "active" : ""}`}
-                disabled={!prov.available}
-                onClick={() => setSelectedProvider(prov.id)}
-              >
-                <span>{prov.name}</span>
-                <span className={`badge ${prov.available ? (count > 0 ? "ready" : "neutral") : "neutral"}`}>
-                  {`${count} ${t("setup.readyCount")}`}
-                </span>
-              </button>
-            );
-          })}
-        </div>
+        )}
 
         <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
           <form className="card row" onSubmit={(e) => void handleAdd(e)}>

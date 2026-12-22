@@ -24,15 +24,7 @@ import {
 } from "../lib/api";
 import { MessageKey, useI18n } from "../lib/i18n";
 
-export type AppRoute =
-  | "dashboard"
-  | "chat"
-  | "setup"
-  | "models"
-  | "monitoring"
-  | "ecosystem"
-  | "assistant"
-  | "settings";
+export type AppRoute = "chat" | "monitor" | "assistant" | "settings";
 
 const TURN_PHASES = [
   "queued",
@@ -125,12 +117,18 @@ function profileBadgeClass(status: string): string {
 export function DashboardPage({
   notify,
   gatewayStartupError,
+  embedded = false,
   onNavigate,
+  onOpenSettings,
+  onOpenMonitoringTab,
   onOpenDiagnostic,
 }: {
   notify: (msg: string) => void;
   gatewayStartupError?: string | null;
+  embedded?: boolean;
   onNavigate: (route: AppRoute) => void;
+  onOpenSettings?: (section: "profiles" | "models" | "assistant") => void;
+  onOpenMonitoringTab?: (tab: "usage" | "performance" | "diagnostics") => void;
   onOpenDiagnostic: (rpId: string) => void;
 }) {
   const { t } = useI18n();
@@ -239,7 +237,8 @@ export function DashboardPage({
         notify(`Đã kiểm tra lại hạn mức ${alert.provider}/${alert.profileId}.`);
         await manualRefresh();
       } else {
-        onNavigate("setup");
+        if (onOpenSettings) onOpenSettings("profiles");
+        else onNavigate("settings");
       }
     } catch (e) {
       notify(`Lỗi thao tác nhanh: ${(e as Error).message}`);
@@ -349,12 +348,16 @@ export function DashboardPage({
           : t("dash.streamOffline");
 
   return (
-    <div className="page-container">
+    <div className={embedded ? "monitor-embedded-body" : "page-container"}>
       <div className="between">
-        <div>
-          <h1 className="page-title">{t("dash.title")}</h1>
-          <p className="page-desc">{t("dash.desc")}</p>
-        </div>
+        {embedded ? (
+          <div />
+        ) : (
+          <div>
+            <h1 className="page-title">{t("dash.title")}</h1>
+            <p className="page-desc">{t("dash.desc")}</p>
+          </div>
+        )}
         <div className="row">
           <span className={`badge ${streamBadgeClass}`}>
             <span className="dot-live" /> {streamBadgeText}
@@ -539,7 +542,9 @@ export function DashboardPage({
             <button
               className="btn"
               style={{ height: 26, padding: "0 8px", fontSize: 12 }}
-              onClick={() => onNavigate("setup")}
+              onClick={() =>
+                onOpenSettings ? onOpenSettings("profiles") : onNavigate("settings")
+              }
             >
               {t("dash.profiles.openSetup")} <ArrowRight size={12} />
             </button>
@@ -695,7 +700,9 @@ export function DashboardPage({
                 <button
                   className="btn"
                   style={{ height: 26, padding: "0 8px", fontSize: 11 }}
-                  onClick={() => onNavigate("assistant")}
+                  onClick={() =>
+                    onOpenSettings ? onOpenSettings("assistant") : onNavigate("assistant")
+                  }
                 >
                   {t("dash.res.openAssistant")}
                 </button>
@@ -712,7 +719,9 @@ export function DashboardPage({
           <button
             className="btn"
             style={{ height: 26, padding: "0 8px", fontSize: 12 }}
-            onClick={() => onNavigate("monitoring")}
+            onClick={() =>
+              onOpenMonitoringTab ? onOpenMonitoringTab("diagnostics") : onNavigate("monitor")
+            }
           >
             {t("dash.events.openDiag")} <ArrowRight size={12} />
           </button>

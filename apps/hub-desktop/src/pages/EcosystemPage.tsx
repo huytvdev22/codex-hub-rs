@@ -97,10 +97,21 @@ function parentDirOf(filePath: string): string {
   return idx > 0 ? filePath.slice(0, idx) : filePath;
 }
 
-export function EcosystemPage({ notify }: { notify: (msg: string) => void }) {
+export function EcosystemPage({
+  notify,
+  embeddedSection,
+}: {
+  notify: (msg: string) => void;
+  embeddedSection?: Tab;
+}) {
   const { lang, t } = useI18n();
   const isVi = lang === "vi";
-  const [tab, setTab] = useState<Tab>("mcp");
+  const [tab, setTab] = useState<Tab>(embeddedSection ?? "mcp");
+  const embedded = Boolean(embeddedSection);
+
+  useEffect(() => {
+    if (embeddedSection) setTab(embeddedSection);
+  }, [embeddedSection]);
   const [mcpPage, setMcpPage] = useState(1);
   const [mcpPageSize, setMcpPageSize] = useState(10);
   const [skillPage, setSkillPage] = useState(1);
@@ -277,33 +288,41 @@ export function EcosystemPage({ notify }: { notify: (msg: string) => void }) {
   const activeSkillsCount = (skills?.skills ?? []).filter((s) => s.enabled).length;
 
   return (
-    <div className="page-container">
-      <div className="between" style={{ flexWrap: "wrap", gap: 10 }}>
-        <div>
-          <h1 className="page-title">{t("ecosystem.title")}</h1>
-          <p className="page-desc">{t("ecosystem.desc")}</p>
-        </div>
-        <div className="row" style={{ flexWrap: "wrap", gap: 8 }}>
-          <div className="tabs">
-            {(["mcp", "personalization", "skills"] as Tab[]).map((k) => (
-              <button
-                key={k}
-                className={`tab-btn ${tab === k ? "active" : ""}`}
-                onClick={() => setTab(k)}
-              >
-                {k === "mcp"
-                  ? t("ecosystem.tabMcp")
-                  : k === "personalization"
-                    ? t("ecosystem.tabPersonalization")
-                    : t("ecosystem.tabSkills")}
-              </button>
-            ))}
-          </div>
-          <button className="btn" onClick={() => void load()}>
-            <RefreshCw size={14} /> {t("common.refresh")}
+    <div className={embedded ? "settings-embedded-body" : "page-container"}>
+      {embedded ? (
+        <div className="row" style={{ justifyContent: "flex-end" }}>
+          <button type="button" className="btn" onClick={() => void load()}>
+            <RefreshCw size={13} /> {t("common.refresh")}
           </button>
         </div>
-      </div>
+      ) : (
+        <div className="between" style={{ flexWrap: "wrap", gap: 10 }}>
+          <div>
+            <h1 className="page-title">{t("ecosystem.title")}</h1>
+            <p className="page-desc">{t("ecosystem.desc")}</p>
+          </div>
+          <div className="row" style={{ flexWrap: "wrap", gap: 8 }}>
+            <div className="tabs">
+              {(["mcp", "personalization", "skills"] as Tab[]).map((k) => (
+                <button
+                  key={k}
+                  className={`tab-btn ${tab === k ? "active" : ""}`}
+                  onClick={() => setTab(k)}
+                >
+                  {k === "mcp"
+                    ? t("ecosystem.tabMcp")
+                    : k === "personalization"
+                      ? t("ecosystem.tabPersonalization")
+                      : t("ecosystem.tabSkills")}
+                </button>
+              ))}
+            </div>
+            <button className="btn" onClick={() => void load()}>
+              <RefreshCw size={14} /> {t("common.refresh")}
+            </button>
+          </div>
+        </div>
+      )}
 
       {tab === "mcp" && (
         <>

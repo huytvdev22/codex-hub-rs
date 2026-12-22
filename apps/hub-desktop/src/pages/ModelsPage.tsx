@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { RefreshCw, RotateCcw, Search } from "lucide-react";
+import { RefreshCw, RotateCcw, Search, X } from "lucide-react";
 import { PaginationBar } from "../components/PaginationBar";
 import { hubApi, ModelItem } from "../lib/api";
 import { useI18n } from "../lib/i18n";
@@ -7,13 +7,22 @@ import { useI18n } from "../lib/i18n";
 const ALL_PROVIDERS = "all";
 
 const PROVIDER_OPTIONS = [
-  { id: "gemini", label: "Google Gemini" },
-  { id: "chatgpt", label: "ChatGPT Web" },
-  { id: "claude", label: "Claude Web" },
-  { id: "ai-studio", label: "Google AI Studio" },
+  { id: "gemini", label: "Gemini" },
+  { id: "chatgpt", label: "ChatGPT" },
+  { id: "claude", label: "Claude" },
+  { id: "ai-studio", label: "AI Studio" },
   { id: "duck-ai", label: "Duck.ai" },
-  { id: "m365-copilot", label: "M365 Copilot" },
+  { id: "m365-copilot", label: "M365" },
 ];
+
+const PROVIDER_FULL_LABEL: Record<string, string> = {
+  gemini: "Google Gemini",
+  chatgpt: "ChatGPT Web",
+  claude: "Claude Web",
+  "ai-studio": "Google AI Studio",
+  "duck-ai": "Duck.ai",
+  "m365-copilot": "M365 Copilot",
+};
 
 function getModelProvider(model: ModelItem): string {
   const owned = model.owned_by?.trim().toLowerCase();
@@ -22,7 +31,13 @@ function getModelProvider(model: ModelItem): string {
   return slashIdx > 0 ? model.id.slice(0, slashIdx).toLowerCase() : "";
 }
 
-export function ModelsPage({ notify }: { notify: (msg: string) => void }) {
+export function ModelsPage({
+  notify,
+  embedded = false,
+}: {
+  notify: (msg: string) => void;
+  embedded?: boolean;
+}) {
   const { lang, t } = useI18n();
   const isVi = lang === "vi";
   const [models, setModels] = useState<ModelItem[]>([]);
@@ -72,7 +87,11 @@ export function ModelsPage({ notify }: { notify: (msg: string) => void }) {
     return models.filter((m) => {
       if (!isAllProviders && getModelProvider(m) !== selectedProvider) return false;
       if (!q) return true;
-      return m.id.toLowerCase().includes(q) || m.display_name.toLowerCase().includes(q);
+      return (
+        m.id.toLowerCase().includes(q) ||
+        m.display_name.toLowerCase().includes(q) ||
+        getModelProvider(m).toLowerCase().includes(q)
+      );
     });
   }, [isAllProviders, models, selectedProvider, searchQuery]);
 
@@ -133,207 +152,218 @@ export function ModelsPage({ notify }: { notify: (msg: string) => void }) {
   };
 
   const isSelectedOn = providerEnabled[selectedProvider] ?? true;
-  const selectedProviderLabel =
-    PROVIDER_OPTIONS.find((p) => p.id === selectedProvider)?.label ?? selectedProvider;
+  const selectedProviderLabel = PROVIDER_FULL_LABEL[selectedProvider] ?? selectedProvider;
   const enabledProviderCount = PROVIDER_OPTIONS.filter(
     (p) => providerEnabled[p.id] ?? true,
   ).length;
 
   return (
-    <div className="page-container">
-      <div className="between">
-        <div style={{ minInlineSize: 0 }}>
-          <h1 id="models-page-title" className="page-title">
-            {t("models.title")}
-          </h1>
-          <p className="page-desc">{t("models.desc")}</p>
-        </div>
-        <div className="row" style={{ gap: 8 }}>
-          <button className="btn" onClick={() => void handleReset()}>
+    <div className={embedded ? "settings-embedded-body" : "page-container"}>
+      {!embedded && (
+        <div className="between">
+          <div style={{ minInlineSize: 0 }}>
+            <h1 id="models-page-title" className="page-title">
+              {t("models.title")}
+            </h1>
+            <p className="page-desc">{t("models.desc")}</p>
+          </div>
+          <button type="button" className="btn" onClick={() => void handleReset()}>
             <RotateCcw size={14} /> {t("models.reset")}
           </button>
         </div>
-      </div>
+      )}
 
-      <div className="card models-toolbar" style={{ padding: "10px 14px" }}>
-        <div className="models-toolbar-left">
-          <select
-            className="select models-provider-select"
-            value={selectedProvider}
-            onChange={(e) => {
-              setSelectedProvider(e.target.value);
-              setPage(1);
-            }}
-          >
-            <option value={ALL_PROVIDERS}>
-              {t("models.allProviders")} ({models.length})
-            </option>
-            {PROVIDER_OPTIONS.map((p) => (
-              <option key={p.id} value={p.id}>
-                {p.label} ({modelCountByProvider[p.id] ?? 0})
-              </option>
-            ))}
-          </select>
-          <div style={{ position: "relative", display: "inline-flex", alignItems: "center" }}>
-            <Search
-              size={13}
-              style={{
-                position: "absolute",
-                left: 9,
-                color: "var(--text-tertiary)",
-                pointerEvents: "none",
-              }}
-            />
-            <input
-              className="input"
-              style={{ paddingLeft: 28, width: 210 }}
-              placeholder={isVi ? "Tìm model..." : "Search models..."}
-              value={searchQuery}
-              onChange={(e) => {
-                setSearchQuery(e.target.value);
-                setPage(1);
-              }}
-            />
-          </div>
-          <span
-            className={`badge ${
-              isAllProviders ? "neutral" : isSelectedOn ? "ready" : "paused"
-            }`}
-            style={{ minInlineSize: 120, justifyContent: "center" }}
-          >
-            {isAllProviders
-              ? t("models.providersActiveCount")
-                  .replace("{on}", String(enabledProviderCount))
-                  .replace("{total}", String(PROVIDER_OPTIONS.length))
-              : isSelectedOn
-                ? t("models.providerOn")
-                : t("models.providerOff")}
-          </span>
-        </div>
-
-        <div className="models-toolbar-actions">
-          <button
-            className="btn"
-            style={{ minInlineSize: 112, justifyContent: "center" }}
-            disabled={isAllProviders}
-            title={isAllProviders ? t("models.selectProviderHint") : undefined}
-            onClick={() => void handleToggleProvider()}
-          >
-            {!isAllProviders && !isSelectedOn
-              ? t("models.enableProvider")
-              : t("models.disableProvider")}
-          </button>
-          <button
-            className="btn primary"
-            style={{ minInlineSize: 140, justifyContent: "center" }}
-            disabled={isAllProviders || busy}
-            title={
-              isAllProviders
-                ? t("models.selectProviderHint")
-                : `${t("models.fetch")} (${selectedProviderLabel})`
-            }
-            onClick={() => void handleRefresh()}
-          >
-            <RefreshCw size={14} /> {busy ? t("models.scanning") : t("models.fetch")}
-          </button>
-        </div>
-      </div>
-
-      <div
-        className="card table-wrap"
-        tabIndex={0}
-        role="region"
-        aria-labelledby="models-page-title"
-      >
-        <table className="table models-table">
-          <colgroup>
-            <col style={{ width: "28%" }} />
-            <col />
-            <col style={{ width: "96px" }} />
-            <col style={{ width: "180px" }} />
-            <col style={{ width: "110px" }} />
-          </colgroup>
-          <thead>
-            <tr>
-              <th>{t("models.colId")}</th>
-              <th>{t("models.colName")}</th>
-              <th>{t("models.colPriority")}</th>
-              <th>{t("models.colReasoning")}</th>
-              <th>{t("models.colStatus")}</th>
-            </tr>
-          </thead>
-          <tbody>
-            {filteredModels.length === 0 ? (
-              <tr>
-                <td
-                  colSpan={5}
-                  style={{
-                    textAlign: "center",
-                    padding: "24px 12px",
-                    color: "var(--color-text-tertiary)",
-                  }}
-                >
-                  {isAllProviders
-                    ? t("models.emptyAll")
-                    : t("models.emptyProvider").replace(/\{p\}/g, selectedProviderLabel)}
-                </td>
-              </tr>
-            ) : (
-              pagedModels.map((m) => {
-                const provOn = providerEnabled[getModelProvider(m)] ?? true;
-                return (
-                  <tr key={m.id} style={provOn ? undefined : { opacity: 0.52 }}>
-                    <td className="mono">{m.id}</td>
-                    <td>
-                      {m.display_name}
-                      {!provOn && (
-                        <span className="badge paused" style={{ marginLeft: 8 }}>
-                          {t("models.providerOff")}
-                        </span>
-                      )}
-                    </td>
-                    <td className="mono">{m.priority}</td>
-                    <td>
-                      <select
-                        className="select models-effort-select"
-                        value={m.reasoning_override ?? ""}
-                        onChange={(e) => void handleOverride(m.id, m.enabled, e.target.value)}
-                      >
-                        <option value="">{t("models.effortDefault")}</option>
-                        <option value="low">{t("models.effortLow")}</option>
-                        <option value="medium">{t("models.effortMedium")}</option>
-                        <option value="high">{t("models.effortHigh")}</option>
-                      </select>
-                    </td>
-                    <td>
-                      <button
-                        className={`btn models-status-btn ${m.enabled ? "primary" : ""}`}
-                        onClick={() =>
-                          void handleOverride(m.id, !m.enabled, m.reasoning_override ?? "")
-                        }
-                      >
-                        {m.enabled ? t("models.on") : t("models.off")}
-                      </button>
-                    </td>
-                  </tr>
-                );
-              })
-            )}
-          </tbody>
-        </table>
-        <PaginationBar
-          totalItems={filteredModels.length}
-          page={page}
-          pageSize={pageSize}
-          pageSizeOptions={[15, 30, 50]}
-          onPageChange={setPage}
-          onPageSizeChange={(nextSize) => {
-            setPageSize(nextSize);
+      {/* Hàng 1: Thanh Provider Pills ngang */}
+      <div className="models-provider-pills" role="tablist" aria-label="Providers">
+        <button
+          type="button"
+          role="tab"
+          aria-selected={isAllProviders}
+          className={`models-pill-btn ${isAllProviders ? "active" : ""}`}
+          onClick={() => {
+            setSelectedProvider(ALL_PROVIDERS);
             setPage(1);
           }}
-          isVi={isVi}
-        />
+        >
+          <span>{isVi ? "Tất cả" : "All"}</span>
+          <span className="models-pill-count">{models.length}</span>
+        </button>
+        {PROVIDER_OPTIONS.map((p) => {
+          const active = selectedProvider === p.id;
+          const isOn = providerEnabled[p.id] ?? true;
+          return (
+            <button
+              key={p.id}
+              type="button"
+              role="tab"
+              aria-selected={active}
+              className={`models-pill-btn ${active ? "active" : ""} ${!isOn ? "dim" : ""}`}
+              onClick={() => {
+                setSelectedProvider(p.id);
+                setPage(1);
+              }}
+            >
+              <span>{p.label}</span>
+              <span className="models-pill-count">{modelCountByProvider[p.id] ?? 0}</span>
+            </button>
+          );
+        })}
       </div>
+
+      {/* Hàng 2: Tìm kiếm + điều khiển Provider + Reset */}
+      <div className="models-subbar">
+        <div className="models-search-wrap">
+          <Search size={13} className="models-search-icon" />
+          <input
+            className="input models-search-input"
+            placeholder={isVi ? "Tìm model theo tên hoặc ID..." : "Search model by name or ID..."}
+            value={searchQuery}
+            onChange={(e) => {
+              setSearchQuery(e.target.value);
+              setPage(1);
+            }}
+          />
+          {searchQuery && (
+            <button
+              type="button"
+              className="settings-search-clear"
+              aria-label="Clear"
+              onClick={() => {
+                setSearchQuery("");
+                setPage(1);
+              }}
+            >
+              <X size={12} />
+            </button>
+          )}
+        </div>
+
+        <div className="models-subbar-actions">
+          {isAllProviders ? (
+            <span className="badge neutral">
+              {t("models.providersActiveCount")
+                .replace("{on}", String(enabledProviderCount))
+                .replace("{total}", String(PROVIDER_OPTIONS.length))}
+            </span>
+          ) : (
+            <>
+              <label className="models-provider-toggle">
+                <span>{isSelectedOn ? t("models.providerOn") : t("models.providerOff")}</span>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={isSelectedOn}
+                  aria-label={`${selectedProviderLabel} toggle`}
+                  className={`ui-switch ${isSelectedOn ? "checked" : ""}`}
+                  onClick={() => void handleToggleProvider()}
+                >
+                  <span className="ui-switch-thumb" />
+                </button>
+              </label>
+              <button
+                type="button"
+                className="btn"
+                disabled={busy}
+                onClick={() => void handleRefresh()}
+              >
+                <RefreshCw size={13} />
+                <span>{busy ? t("models.scanning") : t("models.fetch")}</span>
+              </button>
+            </>
+          )}
+
+          {embedded && (
+            <button
+              type="button"
+              className="btn"
+              title={t("models.reset")}
+              onClick={() => void handleReset()}
+            >
+              <RotateCcw size={13} />
+              <span>{t("models.reset")}</span>
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Danh sách Model dạng Flat Divider Rows */}
+      <div className="model-flat-list" role="list">
+        {filteredModels.length === 0 ? (
+          <div className="model-flat-empty">
+            {isAllProviders
+              ? t("models.emptyAll")
+              : t("models.emptyProvider").replace(/\{p\}/g, selectedProviderLabel)}
+          </div>
+        ) : (
+          pagedModels.map((m) => {
+            const prov = getModelProvider(m);
+            const provOn = providerEnabled[prov] ?? true;
+            return (
+              <div
+                key={m.id}
+                role="listitem"
+                className={`model-flat-row ${!provOn || !m.enabled ? "is-dim" : ""}`}
+              >
+                <div className="model-flat-info">
+                  <div className="model-flat-title-line">
+                    <span className="model-flat-name">{m.display_name || m.id}</span>
+                    {m.supports_reasoning && (
+                      <span className="picker-reasoning-badge">Thinking</span>
+                    )}
+                    {isAllProviders && (
+                      <span className="badge neutral" style={{ fontSize: 10 }}>
+                        {prov}
+                      </span>
+                    )}
+                    {!provOn && <span className="badge paused">{t("models.providerOff")}</span>}
+                  </div>
+                  <div className="mono model-flat-id">{m.id}</div>
+                </div>
+
+                <div className="model-flat-controls">
+                  <select
+                    className="select model-flat-effort"
+                    aria-label={`${m.id} reasoning effort`}
+                    disabled={!m.supports_reasoning}
+                    value={m.reasoning_override ?? ""}
+                    onChange={(e) => void handleOverride(m.id, m.enabled, e.target.value)}
+                  >
+                    <option value="">{t("models.effortDefault")}</option>
+                    <option value="low">{t("models.effortLow")}</option>
+                    <option value="medium">{t("models.effortMedium")}</option>
+                    <option value="high">{t("models.effortHigh")}</option>
+                  </select>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={m.enabled}
+                    aria-label={`${m.display_name || m.id} enabled`}
+                    className={`ui-switch ${m.enabled ? "checked" : ""}`}
+                    onClick={() =>
+                      void handleOverride(m.id, !m.enabled, m.reasoning_override ?? "")
+                    }
+                  >
+                    <span className="ui-switch-thumb" />
+                  </button>
+                </div>
+              </div>
+            );
+          })
+        )}
+      </div>
+
+      <PaginationBar
+        totalItems={filteredModels.length}
+        page={page}
+        pageSize={pageSize}
+        pageSizeOptions={[15, 30, 50]}
+        onPageChange={setPage}
+        onPageSizeChange={(nextSize) => {
+          setPageSize(nextSize);
+          setPage(1);
+        }}
+        isVi={isVi}
+      />
     </div>
   );
 }

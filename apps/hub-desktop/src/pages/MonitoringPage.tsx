@@ -18,10 +18,14 @@ type Tab = "usage" | "performance" | "diagnostics";
 
 export function MonitoringPage({
   notify,
+  embedded = false,
+  activeTabOverride,
   deepLink,
   onConsumeDeepLink,
 }: {
   notify: (msg: string) => void;
+  embedded?: boolean;
+  activeTabOverride?: Tab;
   deepLink?: { tab: Tab; diagId?: string } | null;
   onConsumeDeepLink?: () => void;
 }) {
@@ -75,6 +79,10 @@ export function MonitoringPage({
   useEffect(() => {
     void load();
   }, []);
+
+  useEffect(() => {
+    if (activeTabOverride) setTab(activeTabOverride);
+  }, [activeTabOverride]);
 
   useEffect(() => {
     if (!deepLink) return;
@@ -134,29 +142,37 @@ export function MonitoringPage({
   };
 
   return (
-    <div className="page-container">
-      <div className="between">
-        <div>
-          <h1 className="page-title">{t("monitoring.title")}</h1>
-          <p className="page-desc">{t("monitoring.desc")}</p>
-        </div>
-        <div className="row">
-          <div className="tabs">
-            {(["usage", "performance", "diagnostics"] as Tab[]).map((t) => (
-              <button
-                key={t}
-                className={`tab-btn ${tab === t ? "active" : ""}`}
-                onClick={() => setTab(t)}
-              >
-                {t === "usage" ? "Usage" : t === "performance" ? "Performance" : "Diagnostics"}
-              </button>
-            ))}
-          </div>
-          <button className="btn" onClick={() => void load()}>
-            <RefreshCw size={14} /> Làm mới
+    <div className={embedded ? "monitor-embedded-body" : "page-container"}>
+      {embedded ? (
+        <div className="row" style={{ justifyContent: "flex-end" }}>
+          <button type="button" className="btn" onClick={() => void load()}>
+            <RefreshCw size={14} /> {t("common.refresh")}
           </button>
         </div>
-      </div>
+      ) : (
+        <div className="between">
+          <div>
+            <h1 className="page-title">{t("monitoring.title")}</h1>
+            <p className="page-desc">{t("monitoring.desc")}</p>
+          </div>
+          <div className="row">
+            <div className="tabs">
+              {(["usage", "performance", "diagnostics"] as Tab[]).map((t) => (
+                <button
+                  key={t}
+                  className={`tab-btn ${tab === t ? "active" : ""}`}
+                  onClick={() => setTab(t)}
+                >
+                  {t === "usage" ? "Usage" : t === "performance" ? "Performance" : "Diagnostics"}
+                </button>
+              ))}
+            </div>
+            <button className="btn" onClick={() => void load()}>
+              <RefreshCw size={14} /> Làm mới
+            </button>
+          </div>
+        </div>
+      )}
 
       {tab === "usage" && (
         <>

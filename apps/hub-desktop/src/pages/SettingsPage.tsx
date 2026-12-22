@@ -1,25 +1,31 @@
 import { ReactNode, useEffect, useMemo, useState } from "react";
 import {
   ArrowLeft,
+  Bot,
   Check,
   ChevronDown,
   ChevronRight,
   Cpu,
   Download,
   Globe,
+  Layers,
   Palette,
   Pause,
   Play,
   Plug,
+  Puzzle,
   RefreshCw,
   RotateCcw,
   Save,
   Search,
   Server,
+  ServerCog,
   SlidersHorizontal,
   Sparkles,
   Stethoscope,
   Trash2,
+  UserCog,
+  Wrench,
   X,
   XCircle,
 } from "lucide-react";
@@ -44,11 +50,21 @@ import {
   ThemeMode,
   useAppearance,
 } from "../lib/theme";
+import { AssistantPage } from "./AssistantPage";
 import type { AppRoute } from "./DashboardPage";
+import { EcosystemPage } from "./EcosystemPage";
+import { ModelsPage } from "./ModelsPage";
+import { SetupPage } from "./SetupPage";
 
-type SettingsSectionId =
+export type SettingsSectionId =
   | "general"
   | "appearance"
+  | "personalization"
+  | "profiles"
+  | "models"
+  | "assistant"
+  | "mcp"
+  | "skills"
   | "gateway"
   | "browser"
   | "integrations"
@@ -225,12 +241,52 @@ const SEARCH_INDEX: SearchIndexEntry[] = [
     keywords: "uninstall disconnect remove codex go ket noi",
   },
   {
-    section: "integrations",
-    titleVi: "Profiles, MCP, Skills & Telegram",
-    titleEn: "Profiles, MCP, Skills & Telegram",
-    descVi: "Mở nhanh Setup, Ecosystem hoặc Assistant",
-    descEn: "Jump to Setup, Ecosystem, or Assistant",
-    keywords: "profiles mcp skills telegram setup ecosystem assistant",
+    section: "personalization",
+    titleVi: "Cá nhân hóa (Personalization)",
+    titleEn: "Personalization",
+    descVi: "Chỉ dẫn tùy chỉnh, phong cách trả lời cho Codex & Assistant",
+    descEn: "Custom instructions and tone for Codex & Assistant",
+    keywords: "personalization persona custom prompt ca nhan hoa",
+  },
+  {
+    section: "profiles",
+    titleVi: "Tài khoản & Profiles",
+    titleEn: "Accounts & Profiles",
+    descVi: "Đăng nhập web AI, Failover, Cache/Storage và kết nối Codex",
+    descEn: "Sign in web AI accounts, Failover, Storage, Codex setup",
+    keywords: "profiles login account failover storage cache setup tai khoan",
+  },
+  {
+    section: "models",
+    titleVi: "Models & Providers",
+    titleEn: "Models & Providers",
+    descVi: "Bật/tắt provider, model, quét lại và cấu hình Thinking mặc định",
+    descEn: "Toggle providers, models, refresh catalog, default Thinking",
+    keywords: "models providers gemini chatgpt claude aistudio duck m365 thinking",
+  },
+  {
+    section: "assistant",
+    titleVi: "Cấu hình Trợ lý & Telegram",
+    titleEn: "Assistant & Telegram Settings",
+    descVi: "Bot token, pairing, model Telegram, quyền Full access & Audit",
+    descEn: "Bot token, pairing, Telegram model, Full access & Audit",
+    keywords: "assistant telegram bot token pairing audit full access",
+  },
+  {
+    section: "mcp",
+    titleVi: "MCP Servers",
+    titleEn: "MCP Servers",
+    descVi: "Thêm, chỉnh sửa, kiểm thử và bật/tắt MCP servers",
+    descEn: "Add, edit, inspect, and toggle MCP servers",
+    keywords: "mcp server stdio http tool policy",
+  },
+  {
+    section: "skills",
+    titleVi: "Kỹ năng (Skills)",
+    titleEn: "Skills",
+    descVi: "Quản lý thư mục SKILL.md, đồng bộ và bật/tắt kỹ năng",
+    descEn: "Manage SKILL.md folders, sync, and toggle skills",
+    keywords: "skills skill md ky nang bundled",
   },
   {
     section: "updates",
@@ -341,20 +397,26 @@ export function SettingsPage({
   notify,
   uiState,
   themeMode,
+  initialSection,
+  onConsumeInitialSection,
+  gatewayStartupError,
+  onOpenChatThread,
   onChangeThemeMode,
   onChangeUiState,
   onReopenOnboarding,
   onNavigate,
-  onNavigateAssistantTab,
 }: {
   notify: (msg: string) => void;
   uiState?: UiState;
   themeMode?: ThemeMode;
+  initialSection?: SettingsSectionId | null;
+  onConsumeInitialSection?: () => void;
+  gatewayStartupError?: string | null;
+  onOpenChatThread?: (threadId: string) => void;
   onChangeThemeMode?: (next: ThemeMode) => void;
   onChangeUiState?: (next: UiState) => void;
   onReopenOnboarding?: () => void;
   onNavigate?: (route: AppRoute) => void;
-  onNavigateAssistantTab?: (tab: "memory" | "schedules" | "settings") => void;
 }) {
   const { lang, t } = useI18n();
   const isVi = lang === "vi";
@@ -364,6 +426,13 @@ export function SettingsPage({
   const [searchQuery, setSearchQuery] = useState("");
   const [expOpen, setExpOpen] = useState(false);
   const [confirmDisconnectCodex, setConfirmDisconnectCodex] = useState(false);
+
+  useEffect(() => {
+    if (!initialSection) return;
+    setSearchQuery("");
+    setActiveSection(initialSection);
+    onConsumeInitialSection?.();
+  }, [initialSection, onConsumeInitialSection]);
 
   const [settings, setSettings] = useState<HubSettings | null>(null);
   const [savedSettings, setSavedSettings] = useState<HubSettings | null>(null);
@@ -478,18 +547,33 @@ export function SettingsPage({
       items: [
         { id: "general", label: t("settings.nav.general"), icon: <SlidersHorizontal size={15} /> },
         { id: "appearance", label: t("settings.nav.appearance"), icon: <Palette size={15} /> },
+        {
+          id: "personalization",
+          label: t("settings.nav.personalization"),
+          icon: <UserCog size={15} />,
+        },
       ],
     },
     {
-      label: t("settings.group.runtime"),
+      label: t("settings.group.ai"),
       items: [
-        { id: "gateway", label: t("settings.nav.gateway"), icon: <Server size={15} /> },
-        { id: "browser", label: t("settings.nav.browser"), icon: <Globe size={15} /> },
+        { id: "profiles", label: t("settings.nav.profiles"), icon: <ServerCog size={15} /> },
+        { id: "models", label: t("settings.nav.models"), icon: <Layers size={15} /> },
+        { id: "assistant", label: t("settings.nav.assistant"), icon: <Bot size={15} /> },
+      ],
+    },
+    {
+      label: t("settings.group.extensions"),
+      items: [
+        { id: "mcp", label: t("settings.nav.mcp"), icon: <Wrench size={15} /> },
+        { id: "skills", label: t("settings.nav.skills"), icon: <Puzzle size={15} /> },
       ],
     },
     {
       label: t("settings.group.system"),
       items: [
+        { id: "gateway", label: t("settings.nav.gateway"), icon: <Server size={15} /> },
+        { id: "browser", label: t("settings.nav.browser"), icon: <Globe size={15} /> },
         { id: "integrations", label: t("settings.nav.integrations"), icon: <Plug size={15} /> },
         { id: "updates", label: t("settings.nav.updates"), icon: <Download size={15} /> },
       ],
@@ -499,11 +583,24 @@ export function SettingsPage({
   const sectionLabelMap: Record<SettingsSectionId, string> = {
     general: t("settings.nav.general"),
     appearance: t("settings.nav.appearance"),
+    personalization: t("settings.nav.personalization"),
+    profiles: t("settings.nav.profiles"),
+    models: t("settings.nav.models"),
+    assistant: t("settings.nav.assistant"),
+    mcp: t("settings.nav.mcp"),
+    skills: t("settings.nav.skills"),
     gateway: t("settings.nav.gateway"),
     browser: t("settings.nav.browser"),
     integrations: t("settings.nav.integrations"),
     updates: t("settings.nav.updates"),
   };
+
+  const isWideSection =
+    activeSection === "profiles" ||
+    activeSection === "models" ||
+    activeSection === "assistant" ||
+    activeSection === "mcp" ||
+    activeSection === "skills";
 
   const trimmedQuery = searchQuery.trim().toLowerCase();
   const searchResults = useMemo(() => {
@@ -625,7 +722,77 @@ export function SettingsPage({
             </div>
           </div>
         ) : (
-          <div className="settings-content">
+          <div className={`settings-content ${isWideSection ? "wide" : ""}`}>
+            {/* Cá nhân hóa (nhúng từ EcosystemPage) */}
+            {activeSection === "personalization" && (
+              <>
+                <div className="settings-page-head">
+                  <h1 className="settings-page-title">{t("settings.nav.personalization")}</h1>
+                  <p className="settings-page-desc">{t("settings.personalizationDesc")}</p>
+                </div>
+                <EcosystemPage notify={notify} embeddedSection="personalization" />
+              </>
+            )}
+
+            {/* Tài khoản & Profiles (nhúng từ SetupPage) */}
+            {activeSection === "profiles" && (
+              <>
+                <div className="settings-page-head">
+                  <h1 className="settings-page-title">{t("settings.nav.profiles")}</h1>
+                  <p className="settings-page-desc">{t("settings.profilesDesc")}</p>
+                </div>
+                <SetupPage embedded notify={notify} gatewayStartupError={gatewayStartupError} />
+              </>
+            )}
+
+            {/* Models (thiết kế lại Flat Divider Rows + Provider Pills) */}
+            {activeSection === "models" && (
+              <>
+                <div className="settings-page-head">
+                  <h1 className="settings-page-title">{t("settings.nav.models")}</h1>
+                  <p className="settings-page-desc">{t("models.desc")}</p>
+                </div>
+                <ModelsPage embedded notify={notify} />
+              </>
+            )}
+
+            {/* Trợ lý & Telegram (nhúng từ AssistantPage mode="settings") */}
+            {activeSection === "assistant" && (
+              <>
+                <div className="settings-page-head">
+                  <h1 className="settings-page-title">{t("settings.nav.assistant")}</h1>
+                  <p className="settings-page-desc">{t("settings.assistantDesc")}</p>
+                </div>
+                <AssistantPage
+                  mode="settings"
+                  notify={notify}
+                  onOpenChatThread={onOpenChatThread}
+                />
+              </>
+            )}
+
+            {/* MCP Servers */}
+            {activeSection === "mcp" && (
+              <>
+                <div className="settings-page-head">
+                  <h1 className="settings-page-title">{t("settings.nav.mcp")}</h1>
+                  <p className="settings-page-desc">{t("settings.mcpDesc")}</p>
+                </div>
+                <EcosystemPage notify={notify} embeddedSection="mcp" />
+              </>
+            )}
+
+            {/* Skills */}
+            {activeSection === "skills" && (
+              <>
+                <div className="settings-page-head">
+                  <h1 className="settings-page-title">{t("settings.nav.skills")}</h1>
+                  <p className="settings-page-desc">{t("settings.skillsDesc")}</p>
+                </div>
+                <EcosystemPage notify={notify} embeddedSection="skills" />
+              </>
+            )}
+
             {/* 1. Chung */}
             {activeSection === "general" && (
               <>
@@ -1258,50 +1425,44 @@ export function SettingsPage({
                   </SettingRow>
                 </div>
 
-                {onNavigate && (
-                  <div className="settings-section">
-                    <div className="settings-section-label">{t("settings.quickLinksLabel")}</div>
-                    <button
-                      type="button"
-                      className="settings-link-row"
-                      onClick={() => onNavigate("setup")}
-                    >
-                      <div className="settings-row-info">
-                        <div className="settings-row-title">{t("settings.linkSetupTitle")}</div>
-                        <div className="settings-row-desc">{t("settings.linkSetupDesc")}</div>
-                      </div>
-                      <ChevronRight size={15} className="settings-link-row-arrow" />
-                    </button>
+                <div className="settings-section">
+                  <div className="settings-section-label">{t("settings.quickLinksLabel")}</div>
+                  <button
+                    type="button"
+                    className="settings-link-row"
+                    onClick={() => setActiveSection("profiles")}
+                  >
+                    <div className="settings-row-info">
+                      <div className="settings-row-title">{t("settings.linkSetupTitle")}</div>
+                      <div className="settings-row-desc">{t("settings.linkSetupDesc")}</div>
+                    </div>
+                    <ChevronRight size={15} className="settings-link-row-arrow" />
+                  </button>
 
-                    <button
-                      type="button"
-                      className="settings-link-row"
-                      onClick={() => onNavigate("ecosystem")}
-                    >
-                      <div className="settings-row-info">
-                        <div className="settings-row-title">{t("settings.linkEcoTitle")}</div>
-                        <div className="settings-row-desc">{t("settings.linkEcoDesc")}</div>
-                      </div>
-                      <ChevronRight size={15} className="settings-link-row-arrow" />
-                    </button>
+                  <button
+                    type="button"
+                    className="settings-link-row"
+                    onClick={() => setActiveSection("mcp")}
+                  >
+                    <div className="settings-row-info">
+                      <div className="settings-row-title">{t("settings.linkEcoTitle")}</div>
+                      <div className="settings-row-desc">{t("settings.linkEcoDesc")}</div>
+                    </div>
+                    <ChevronRight size={15} className="settings-link-row-arrow" />
+                  </button>
 
-                    <button
-                      type="button"
-                      className="settings-link-row"
-                      onClick={() =>
-                        onNavigateAssistantTab
-                          ? onNavigateAssistantTab("settings")
-                          : onNavigate("assistant")
-                      }
-                    >
-                      <div className="settings-row-info">
-                        <div className="settings-row-title">{t("settings.linkAsstTitle")}</div>
-                        <div className="settings-row-desc">{t("settings.linkAsstDesc")}</div>
-                      </div>
-                      <ChevronRight size={15} className="settings-link-row-arrow" />
-                    </button>
-                  </div>
-                )}
+                  <button
+                    type="button"
+                    className="settings-link-row"
+                    onClick={() => setActiveSection("assistant")}
+                  >
+                    <div className="settings-row-info">
+                      <div className="settings-row-title">{t("settings.linkAsstTitle")}</div>
+                      <div className="settings-row-desc">{t("settings.linkAsstDesc")}</div>
+                    </div>
+                    <ChevronRight size={15} className="settings-link-row-arrow" />
+                  </button>
+                </div>
               </>
             )}
 

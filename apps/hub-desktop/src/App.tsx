@@ -3,13 +3,9 @@ import {
   Activity,
   AlertTriangle,
   Bot,
-  Layers,
-  LayoutDashboard,
   MessageSquare,
   Monitor,
   Moon,
-  Puzzle,
-  ServerCog,
   Settings,
   Sun,
   X,
@@ -20,12 +16,9 @@ import { I18nProvider, Lang, useI18n } from "./lib/i18n";
 import { cycleThemeMode, useThemeMode } from "./lib/theme";
 import { AssistantPage } from "./pages/AssistantPage";
 import { ChatPage } from "./pages/ChatPage";
-import { AppRoute, DashboardPage } from "./pages/DashboardPage";
-import { EcosystemPage } from "./pages/EcosystemPage";
-import { ModelsPage } from "./pages/ModelsPage";
-import { MonitoringPage } from "./pages/MonitoringPage";
-import { SettingsPage } from "./pages/SettingsPage";
-import { SetupPage } from "./pages/SetupPage";
+import type { AppRoute } from "./pages/DashboardPage";
+import { MonitorPage, MonitorTab } from "./pages/MonitorPage";
+import { SettingsPage, SettingsSectionId } from "./pages/SettingsPage";
 
 type Route = AppRoute;
 
@@ -62,13 +55,15 @@ function AppShell() {
   // Mặc định mở thẳng Chat theo chuẩn Cherry Studio V2.
   const [route, setRoute] = useState<Route>("chat");
   const [monitoringDeepLink, setMonitoringDeepLink] = useState<{
-    tab: "usage" | "performance" | "diagnostics";
+    tab: MonitorTab;
     diagId?: string;
   } | null>(null);
   const consumeDeepLink = useCallback(() => setMonitoringDeepLink(null), []);
-  const openDiagnosticFromDashboard = useCallback((rpId: string) => {
-    setMonitoringDeepLink({ tab: "diagnostics", diagId: rpId });
-    setRoute("monitoring");
+  const [settingsDeepLink, setSettingsDeepLink] = useState<SettingsSectionId | null>(null);
+  const consumeSettingsDeepLink = useCallback(() => setSettingsDeepLink(null), []);
+  const openSettingsSection = useCallback((section: SettingsSectionId) => {
+    setSettingsDeepLink(section);
+    setRoute("settings");
   }, []);
   const [chatBusy, setChatBusy] = useState(false);
   const [chatDeepLinkThreadId, setChatDeepLinkThreadId] = useState<string | null>(null);
@@ -81,10 +76,17 @@ function AppShell() {
     setChatDeepLinkThreadId(threadId);
     setRoute("chat");
   }, []);
-  const openAssistantTab = useCallback((tab: "memory" | "schedules" | "settings") => {
-    setAssistantDeepLinkTab(tab);
-    setRoute("assistant");
-  }, []);
+  const openAssistantTab = useCallback(
+    (tab: "memory" | "schedules" | "settings") => {
+      if (tab === "settings") {
+        openSettingsSection("assistant");
+        return;
+      }
+      setAssistantDeepLinkTab(tab);
+      setRoute("assistant");
+    },
+    [openSettingsSection],
+  );
 
   const [health, setHealth] = useState<HealthzResponse | null>(null);
   const [baseUrl, setBaseUrl] = useState("http://127.0.0.1:17841");
@@ -227,11 +229,7 @@ function AppShell() {
 
   const navItems: Array<{ id: Route; label: string; icon: React.ReactNode }> = [
     { id: "chat", label: t("nav.chat"), icon: <MessageSquare size={18} /> },
-    { id: "dashboard", label: t("nav.dashboard"), icon: <LayoutDashboard size={18} /> },
-    { id: "setup", label: t("nav.setup"), icon: <ServerCog size={18} /> },
-    { id: "models", label: t("nav.models"), icon: <Layers size={18} /> },
-    { id: "monitoring", label: t("nav.monitoring"), icon: <Activity size={18} /> },
-    { id: "ecosystem", label: t("nav.ecosystem"), icon: <Puzzle size={18} /> },
+    { id: "monitor", label: t("nav.monitor"), icon: <Activity size={18} /> },
     { id: "assistant", label: t("nav.assistant"), icon: <Bot size={18} /> },
   ];
 
@@ -265,7 +263,7 @@ function AppShell() {
             className={`badge topbar-gw-badge ${gwBadgeClass}`}
             title={`${t("gateway.label")}: ${gwStatusText} · ${baseUrl}`}
             aria-label={`${t("gateway.label")}: ${gwStatusText}`}
-            onClick={() => setRoute("dashboard")}
+            onClick={() => setRoute("monitor")}
           >
             <span className="dot-live" /> {gwStatusText}
           </button>
@@ -365,28 +363,19 @@ function AppShell() {
 
           {route !== "chat" && (
             <div className={`page-scroll ${route === "settings" ? "page-scroll-settings" : ""}`}>
-              {route === "dashboard" && (
-                <DashboardPage
+              {route === "monitor" && (
+                <MonitorPage
                   notify={notify}
                   gatewayStartupError={startupError}
-                  onNavigate={setRoute}
-                  onOpenDiagnostic={openDiagnosticFromDashboard}
-                />
-              )}
-              {route === "setup" && (
-                <SetupPage notify={notify} gatewayStartupError={startupError} />
-              )}
-              {route === "models" && <ModelsPage notify={notify} />}
-              {route === "monitoring" && (
-                <MonitoringPage
-                  notify={notify}
                   deepLink={monitoringDeepLink}
                   onConsumeDeepLink={consumeDeepLink}
+                  onNavigate={setRoute}
+                  onOpenSettings={openSettingsSection}
                 />
               )}
-              {route === "ecosystem" && <EcosystemPage notify={notify} />}
               {route === "assistant" && (
                 <AssistantPage
+                  mode="workspace"
                   initialTab={assistantDeepLinkTab}
                   onConsumeInitialTab={consumeAssistantDeepLink}
                   onOpenChatThread={openChatThread}
@@ -398,6 +387,10 @@ function AppShell() {
                   notify={notify}
                   uiState={uiState}
                   themeMode={themeMode}
+                  initialSection={settingsDeepLink}
+                  onConsumeInitialSection={consumeSettingsDeepLink}
+                  gatewayStartupError={startupError}
+                  onOpenChatThread={openChatThread}
                   onChangeThemeMode={setThemeMode}
                   onChangeUiState={(next) => {
                     setLang(next.language);
@@ -407,7 +400,6 @@ function AppShell() {
                     persistUiState({ ...uiState, onboardingCompleted: false }, true)
                   }
                   onNavigate={setRoute}
-                  onNavigateAssistantTab={openAssistantTab}
                 />
               )}
             </div>

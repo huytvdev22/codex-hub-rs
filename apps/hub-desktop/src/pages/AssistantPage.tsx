@@ -7,7 +7,6 @@ import {
   RefreshCw,
   Save,
   Search,
-  Settings2,
   ShieldAlert,
   Trash2,
 } from "lucide-react";
@@ -37,11 +36,13 @@ const MEMORY_TABS: Array<{ id: MemoryViewTab; file: string }> = [
 ];
 
 export function AssistantPage({
+  mode = "workspace",
   initialTab,
   onConsumeInitialTab,
   onOpenChatThread,
   notify,
 }: {
+  mode?: "workspace" | "settings";
   initialTab?: PageTab | null;
   onConsumeInitialTab?: () => void;
   onOpenChatThread?: (threadId: string) => void;
@@ -49,7 +50,8 @@ export function AssistantPage({
 }) {
   const { lang, t } = useI18n();
   const isVi = lang === "vi";
-  const [activeTab, setActiveTab] = useState<PageTab>("memory");
+  const isSettingsMode = mode === "settings";
+  const [activeTab, setActiveTab] = useState<PageTab>(isSettingsMode ? "settings" : "memory");
 
   const [cfg, setCfg] = useState<AssistantConfig>({
     enabled: true,
@@ -156,10 +158,16 @@ export function AssistantPage({
   }, []);
 
   useEffect(() => {
+    if (isSettingsMode) {
+      setActiveTab("settings");
+      return;
+    }
     if (!initialTab) return;
-    setActiveTab(initialTab);
+    if (initialTab === "memory" || initialTab === "schedules") {
+      setActiveTab(initialTab);
+    }
     onConsumeInitialTab?.();
-  }, [initialTab, onConsumeInitialTab]);
+  }, [initialTab, onConsumeInitialTab, isSettingsMode]);
 
   useEffect(() => {
     if (!pairing?.active) return;
@@ -205,44 +213,44 @@ export function AssistantPage({
   };
 
   return (
-    <div className="page-container">
-      <div className="between" style={{ flexWrap: "wrap", gap: 10 }}>
-        <div>
-          <h1 className="page-title">{t("assistant.title")}</h1>
-          <p className="page-desc">{t("assistant.desc")}</p>
-        </div>
-        <div className="row" style={{ gap: 8 }}>
-          <div className="tabs">
-            <button
-              type="button"
-              className={`tab-btn ${activeTab === "memory" ? "active" : ""}`}
-              onClick={() => setActiveTab("memory")}
-            >
-              <Brain size={13} style={{ verticalAlign: "-2px", marginRight: 5 }} />
-              {t("assistant.tabMemory")}
-            </button>
-            <button
-              type="button"
-              className={`tab-btn ${activeTab === "schedules" ? "active" : ""}`}
-              onClick={() => setActiveTab("schedules")}
-            >
-              <CalendarClock size={13} style={{ verticalAlign: "-2px", marginRight: 5 }} />
-              {t("assistant.tabSchedules")}
-            </button>
-            <button
-              type="button"
-              className={`tab-btn ${activeTab === "settings" ? "active" : ""}`}
-              onClick={() => setActiveTab("settings")}
-            >
-              <Settings2 size={13} style={{ verticalAlign: "-2px", marginRight: 5 }} />
-              {t("assistant.tabSettings")}
-            </button>
-          </div>
-          <button className="btn" onClick={() => void load()}>
-            <RefreshCw size={14} /> {t("common.refresh")}
+    <div className={isSettingsMode ? "settings-embedded-body" : "page-container"}>
+      {isSettingsMode ? (
+        <div className="row" style={{ justifyContent: "flex-end" }}>
+          <button type="button" className="btn" onClick={() => void load()}>
+            <RefreshCw size={13} /> {t("common.refresh")}
           </button>
         </div>
-      </div>
+      ) : (
+        <div className="between" style={{ flexWrap: "wrap", gap: 10 }}>
+          <div>
+            <h1 className="page-title">{t("assistant.title")}</h1>
+            <p className="page-desc">{t("assistant.desc")}</p>
+          </div>
+          <div className="row" style={{ gap: 8 }}>
+            <div className="tabs">
+              <button
+                type="button"
+                className={`tab-btn ${activeTab === "memory" ? "active" : ""}`}
+                onClick={() => setActiveTab("memory")}
+              >
+                <Brain size={13} style={{ verticalAlign: "-2px", marginRight: 5 }} />
+                {t("assistant.tabMemory")}
+              </button>
+              <button
+                type="button"
+                className={`tab-btn ${activeTab === "schedules" ? "active" : ""}`}
+                onClick={() => setActiveTab("schedules")}
+              >
+                <CalendarClock size={13} style={{ verticalAlign: "-2px", marginRight: 5 }} />
+                {t("assistant.tabSchedules")}
+              </button>
+            </div>
+            <button className="btn" onClick={() => void load()}>
+              <RefreshCw size={14} /> {t("common.refresh")}
+            </button>
+          </div>
+        </div>
+      )}
 
       {activeTab === "memory" && (
         <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
