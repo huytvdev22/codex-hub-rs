@@ -1,86 +1,220 @@
+/* Codex Hub UI v2 — Design Tokens (Cherry Studio-inspired, Emerald Green, Light & Dark) */
+
 :root {
-  color-scheme: dark;
+  color-scheme: light;
 
-  /* Neutrals */
-  --gray-0: #ffffff;
-  --gray-100: #ededed;
-  --gray-300: #afafaf;
-  --gray-500: #5d5d5d;
-  --gray-600: #414141;
-  --gray-700: #303030;
-  --gray-750: #282828;
-  --gray-800: #212121;
-  --gray-900: #181818;
-  --gray-1000: #0d0d0d;
+  /* Neutrals (Light) */
+  --bg-app: #ffffff;
+  --bg-rail: #f4f4f5;
+  --bg-sidebar: #fafafa;
+  --bg-surface: #ffffff;
+  --bg-elevated: #f8f8f9;
+  --bg-popover: #ffffff;
+  --bg-muted: #f2f2f3;
+  --bg-control: rgb(0 0 0 / 3%);
+  --bg-control-hover: rgb(0 0 0 / 6%);
+  --bg-control-active: rgb(0 0 0 / 9%);
+  --bg-code: #f5f6f7;
+  --bg-code-head: #eceef0;
+  --bg-backdrop: rgb(0 0 0 / 38%);
+  --bg-toast: #18181b;
+  --text-toast: #fafafa;
 
-  /* Accents & Semantic */
-  --blue-100: #99ceff;
-  --blue-300: #339cff;
-  --blue-900: #00284d;
-  --green-300: #40c977;
-  --orange-300: #ff8549;
-  --red-300: #ff6764;
-  --red-400: #fa423e;
+  /* Text (Light) */
+  --text-primary: #171717;
+  --text-secondary: #525252;
+  --text-tertiary: #737373;
+  --text-disabled: #a3a3a3;
 
-  /* Surfaces */
-  --color-background-surface-under: #000000;
-  --color-background-surface: var(--gray-900);
-  --color-background-sidebar: var(--gray-800);
-  --color-background-elevated: var(--gray-750);
-  --color-background-control: rgb(255 255 255 / 3%);
-  --color-background-control-hover: rgb(255 255 255 / 7%);
-  --color-background-control-active: rgb(255 255 255 / 10%);
-  --color-background-button-secondary: rgb(255 255 255 / 5%);
-  --color-background-button-secondary-hover: rgb(255 255 255 / 8%);
-  --color-background-status-success: rgb(4 184 76 / 16%);
-  --color-background-status-warning: rgb(255 133 73 / 12%);
-  --color-background-status-error: rgb(250 66 62 / 13%);
+  /* Emerald Green Primary Accent (Light) */
+  --primary: #1a8f5a;
+  --primary-hover: #157a4c;
+  --primary-fg: #ffffff;
+  --primary-soft: rgb(26 143 90 / 10%);
+  --primary-ring: rgb(26 143 90 / 38%);
+  --chat-user-bg: rgb(26 143 90 / 10%);
+  --chat-user-border: rgb(26 143 90 / 24%);
 
-  /* Text */
-  --color-text-primary: var(--gray-0);
-  --color-text-secondary: rgb(255 255 255 / 70%);
-  --color-text-tertiary: rgb(255 255 255 / 50%);
-  --color-text-disabled: rgb(255 255 255 / 32%);
-  --color-text-accent: var(--blue-100);
-  --color-text-success: var(--green-300);
-  --color-text-warning: var(--orange-300);
-  --color-text-error: var(--red-300);
+  /* Semantic Status (Light) */
+  --success: #15803d;
+  --success-bg: rgb(22 163 74 / 12%);
+  --success-border: rgb(22 163 74 / 30%);
+  --warning: #c2410c;
+  --warning-bg: rgb(234 88 12 / 11%);
+  --warning-border: rgb(234 88 12 / 30%);
+  --danger: #dc2626;
+  --danger-bg: rgb(220 38 38 / 10%);
+  --danger-border: rgb(220 38 38 / 28%);
+  --info: #0369a1;
+  --info-bg: rgb(2 132 199 / 10%);
 
-  /* Borders */
-  --color-border: rgb(255 255 255 / 8%);
-  --color-border-light: rgb(255 255 255 / 4%);
-  --color-border-heavy: rgb(255 255 255 / 16%);
-  --color-border-focus: rgb(51 156 255 / 70%);
+  /* Borders (Light) */
+  --border: #e5e5e7;
+  --border-light: #efefef;
+  --border-heavy: #d4d4d8;
+  --border-focus: var(--primary-ring);
+
+  /* Shadows */
+  --shadow-popover: 0 12px 32px rgb(0 0 0 / 12%), 0 2px 8px rgb(0 0 0 / 6%);
+  --shadow-float: 0 6px 18px rgb(0 0 0 / 10%);
+
+  /* Scrollbar */
+  --scrollbar-thumb: rgb(0 0 0 / 18%);
+  --scrollbar-thumb-hover: rgb(0 0 0 / 30%);
 
   /* Typography */
   --font-ui: "OpenAI Sans", -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", sans-serif;
   --font-mono: ui-monospace, "SFMono-Regular", "SF Mono", Menlo, Consolas, monospace;
   --text-xs: 11px;
-  --text-sm: 12px;
+  --text-sm: 12.5px;
   --text-base: 14px;
   --text-lg: 16px;
-  --text-title: 24px;
+  --text-title: 22px;
 
   /* Layout & Spacing */
-  --height-titlebar: 46px;
+  --rail-width: 52px;
+  --secondary-width: 264px;
+  --height-titlebar: 44px;
   --height-row: 30px;
   --height-control: 32px;
-  --sidebar-width: 252px;
+  --chat-reading-width: 820px;
   --content-width: 720px;
-  --settings-width: 672px;
+  --settings-width: 680px;
   --content-width-medium: 1120px;
-  --content-width-wide: 1600px;
+  --content-width-wide: 1520px;
 
   /* Radii */
-  --radius-xs: 4px;
-  --radius-sm: 7px;
-  --radius-md: 10px;
-  --radius-lg: 14px;
+  --radius-xs: 5px;
+  --radius-sm: 8px;
+  --radius-md: 12px;
+  --radius-lg: 16px;
   --radius-round: 999px;
 
   /* Motion */
   --ease-enter: cubic-bezier(0.16, 1, 0.3, 1);
   --ease-exit: cubic-bezier(0.4, 0, 1, 1);
   --duration-micro: 140ms;
-  --duration-panel: 300ms;
+  --duration-panel: 240ms;
+
+  /* Compatibility aliases cho toàn bộ 8 trang hiện có */
+  --gray-0: #171717;
+  --gray-100: #262626;
+  --gray-300: #525252;
+  --gray-500: #737373;
+  --gray-600: #d4d4d8;
+  --gray-700: #e5e5e7;
+  --gray-750: #f4f4f5;
+  --gray-800: #f4f4f5;
+  --gray-900: #ffffff;
+  --gray-1000: #f5f6f7;
+
+  --blue-100: var(--primary);
+  --blue-300: var(--primary);
+  --blue-900: var(--primary-soft);
+  --green-300: var(--success);
+  --orange-300: var(--warning);
+  --red-300: var(--danger);
+  --red-400: var(--danger);
+
+  --color-background-surface-under: var(--bg-app);
+  --color-background-surface: var(--bg-surface);
+  --color-background-sidebar: var(--bg-sidebar);
+  --color-background-elevated: var(--bg-elevated);
+  --color-background-control: var(--bg-control);
+  --color-background-control-hover: var(--bg-control-hover);
+  --color-background-control-active: var(--bg-control-active);
+  --color-background-button-secondary: var(--bg-control);
+  --color-background-button-secondary-hover: var(--bg-control-hover);
+  --color-background-status-success: var(--success-bg);
+  --color-background-status-warning: var(--warning-bg);
+  --color-background-status-error: var(--danger-bg);
+
+  --color-text-primary: var(--text-primary);
+  --color-text-secondary: var(--text-secondary);
+  --color-text-tertiary: var(--text-tertiary);
+  --color-text-disabled: var(--text-disabled);
+  --color-text-accent: var(--primary);
+  --color-text-success: var(--success);
+  --color-text-warning: var(--warning);
+  --color-text-error: var(--danger);
+
+  --color-border: var(--border);
+  --color-border-light: var(--border-light);
+  --color-border-heavy: var(--border-heavy);
+  --color-border-focus: var(--border-focus);
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+
+  /* Neutrals (Dark — Cherry Studio V2) */
+  --bg-app: #141414;
+  --bg-rail: #181818;
+  --bg-sidebar: #1c1c1c;
+  --bg-surface: #141414;
+  --bg-elevated: #1e1e1e;
+  --bg-popover: #222222;
+  --bg-muted: #262626;
+  --bg-control: rgb(255 255 255 / 4%);
+  --bg-control-hover: rgb(255 255 255 / 8%);
+  --bg-control-active: rgb(255 255 255 / 11%);
+  --bg-code: #0f1011;
+  --bg-code-head: #18191b;
+  --bg-backdrop: rgb(0 0 0 / 68%);
+  --bg-toast: #262626;
+  --text-toast: #ededed;
+
+  /* Text (Dark) */
+  --text-primary: #ededed;
+  --text-secondary: #a3a3a3;
+  --text-tertiary: #7a7a7a;
+  --text-disabled: #525252;
+
+  /* Emerald Green Primary Accent (Dark) */
+  --primary: #28b561;
+  --primary-hover: #32c96f;
+  --primary-fg: #08180e;
+  --primary-soft: rgb(40 181 97 / 14%);
+  --primary-ring: rgb(40 181 97 / 45%);
+  --chat-user-bg: rgb(40 181 97 / 14%);
+  --chat-user-border: rgb(40 181 97 / 28%);
+
+  /* Semantic Status (Dark) */
+  --success: #40c977;
+  --success-bg: rgb(40 181 97 / 15%);
+  --success-border: rgb(40 181 97 / 32%);
+  --warning: #ff9f5a;
+  --warning-bg: rgb(255 133 73 / 13%);
+  --warning-border: rgb(255 133 73 / 34%);
+  --danger: #ff706c;
+  --danger-bg: rgb(250 66 62 / 14%);
+  --danger-border: rgb(250 66 62 / 34%);
+  --info: #7cc4fa;
+  --info-bg: rgb(56 189 248 / 12%);
+
+  /* Borders (Dark) */
+  --border: rgb(255 255 255 / 9%);
+  --border-light: rgb(255 255 255 / 5%);
+  --border-heavy: rgb(255 255 255 / 16%);
+  --border-focus: var(--primary-ring);
+
+  /* Shadows */
+  --shadow-popover: 0 16px 40px rgb(0 0 0 / 56%), 0 2px 10px rgb(0 0 0 / 32%);
+  --shadow-float: 0 8px 24px rgb(0 0 0 / 42%);
+
+  /* Scrollbar */
+  --scrollbar-thumb: rgb(255 255 255 / 14%);
+  --scrollbar-thumb-hover: rgb(255 255 255 / 26%);
+
+  /* Compatibility aliases (Dark) */
+  --gray-0: #ededed;
+  --gray-100: #d4d4d4;
+  --gray-300: #a3a3a3;
+  --gray-500: #737373;
+  --gray-600: #404040;
+  --gray-700: #2e2e2e;
+  --gray-750: #222222;
+  --gray-800: #1c1c1c;
+  --gray-900: #141414;
+  --gray-1000: #0f1011;
 }

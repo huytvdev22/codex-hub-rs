@@ -3,20 +3,21 @@ import {
   Activity,
   AlertTriangle,
   Bot,
-  Globe,
   Layers,
   LayoutDashboard,
   MessageSquare,
-  PanelLeftClose,
-  PanelLeftOpen,
+  Monitor,
+  Moon,
   Puzzle,
   ServerCog,
   Settings,
+  Sun,
   X,
 } from "lucide-react";
 import { OnboardingModal } from "./components/OnboardingModal";
 import { getApiBaseUrl, getGatewayInfo, HealthzResponse, hubApi, UiState } from "./lib/api";
 import { I18nProvider, Lang, useI18n } from "./lib/i18n";
+import { cycleThemeMode, useThemeMode } from "./lib/theme";
 import { AssistantPage } from "./pages/AssistantPage";
 import { ChatPage } from "./pages/ChatPage";
 import { AppRoute, DashboardPage } from "./pages/DashboardPage";
@@ -57,7 +58,9 @@ function loadLocalUiState(): UiState {
 
 function AppShell() {
   const { lang, setLang, t } = useI18n();
-  const [route, setRoute] = useState<Route>("dashboard");
+  const { themeMode, setThemeMode } = useThemeMode();
+  // Mặc định mở thẳng Chat theo chuẩn Cherry Studio V2.
+  const [route, setRoute] = useState<Route>("chat");
   const [monitoringDeepLink, setMonitoringDeepLink] = useState<{
     tab: "usage" | "performance" | "diagnostics";
     diagId?: string;
@@ -81,6 +84,7 @@ function AppShell() {
     setAssistantDeepLinkTab(tab);
     setRoute("assistant");
   }, []);
+
   const [health, setHealth] = useState<HealthzResponse | null>(null);
   const [baseUrl, setBaseUrl] = useState("http://127.0.0.1:17841");
   const [startupError, setStartupError] = useState<string | null>(null);
@@ -89,9 +93,7 @@ function AppShell() {
   const [uiState, setUiState] = useState<UiState>(loadLocalUiState);
   const [remoteUiLoaded, setRemoteUiLoaded] = useState(false);
   const saveTimerRef = useRef<number | null>(null);
-  const draggingRef = useRef(false);
   const userMutatedUiRef = useRef(false);
-  const [isResizingSidebar, setIsResizingSidebar] = useState(false);
 
   const persistUiState = useCallback((next: UiState, immediate = false) => {
     userMutatedUiRef.current = true;
@@ -109,30 +111,7 @@ function AppShell() {
     else saveTimerRef.current = window.setTimeout(writeRemote, 300);
   }, []);
 
-  const updateUiState = useCallback(
-    (updater: (curr: UiState) => UiState, immediate = false) => {
-      userMutatedUiRef.current = true;
-      setUiState((curr) => {
-        const next = updater(curr);
-        try {
-          window.localStorage.setItem(LS_KEY, JSON.stringify(next));
-        } catch {
-          // Bỏ qua lỗi quota.
-        }
-        const writeRemote = () => {
-          void hubApi.saveUiState(next).catch(() => undefined);
-        };
-        if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
-        if (immediate) writeRemote();
-        else saveTimerRef.current = window.setTimeout(writeRemote, 300);
-        return next;
-      });
-    },
-    [],
-  );
-
-  const isErrorToast =
-    toast !== null && /^(lỗi|error|không)\b/i.test(toast.trim());
+  const isErrorToast = toast !== null && /^(lỗi|error|không)\b/i.test(toast.trim());
 
   const notify = useCallback((msg: string) => {
     setToast(msg);
@@ -144,7 +123,6 @@ function AppShell() {
     }, timeoutMs);
   }, []);
 
-  // Tự động xóa toast ngay khi chuyển tab trong sidebar.
   useEffect(() => {
     if (toastTimerRef.current) {
       window.clearTimeout(toastTimerRef.current);
@@ -166,7 +144,6 @@ function AppShell() {
           autoStart: Boolean(remote.autoStart),
         };
         setRemoteUiLoaded(true);
-        // Không ghi đè nếu người dùng đã tự thao tác sidebar/ngôn ngữ trước khi API trả về.
         if (!userMutatedUiRef.current) {
           setUiState(normalized);
           setLang(normalized.language);
@@ -204,37 +181,17 @@ function AppShell() {
     return () => window.clearInterval(id);
   }, [setLang]);
 
-  useEffect(() => {
-    const onMove = (e: MouseEvent) => {
-      if (!draggingRef.current) return;
-      const w = Math.min(420, Math.max(240, Math.round(e.clientX)));
-      setUiState((curr) => ({ ...curr, sidebarWidth: w, sidebarOpen: true }));
-    };
-    const onUp = () => {
-      if (!draggingRef.current) return;
-      draggingRef.current = false;
-      setIsResizingSidebar(false);
-      updateUiState((curr) => curr, false);
-    };
-    window.addEventListener("mousemove", onMove);
-    window.addEventListener("mouseup", onUp);
-    return () => {
-      window.removeEventListener("mousemove", onMove);
-      window.removeEventListener("mouseup", onUp);
-    };
-  }, [updateUiState]);
-
-  // Phím tắt Cmd/Ctrl + B bật/tắt nhanh Side Menu.
+  // Phím tắt ⌘B / Ctrl+B bật/tắt Secondary Sidebar (ví dụ danh sách hội thoại trong Chat).
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "b") {
         e.preventDefault();
-        updateUiState((curr) => ({ ...curr, sidebarOpen: !curr.sidebarOpen }), true);
+        window.dispatchEvent(new CustomEvent("codex-hub:toggle-secondary-sidebar"));
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [updateUiState]);
+  }, []);
 
   const handleLangChange = (nextLang: Lang) => {
     setLang(nextLang);
@@ -242,10 +199,10 @@ function AppShell() {
   };
 
   const titleKey =
-    route === "dashboard"
-      ? "title.dashboard"
-      : route === "chat"
-        ? "title.chat"
+    route === "chat"
+      ? "title.chat"
+      : route === "dashboard"
+        ? "title.dashboard"
         : route === "setup"
           ? "title.setup"
           : route === "models"
@@ -258,172 +215,156 @@ function AppShell() {
                   ? "title.assistant"
                   : "title.settings";
 
-  return (
-    <div
-      className={`app-shell ${uiState.sidebarOpen ? "" : "sidebar-collapsed"} ${
-        isResizingSidebar ? "resizing" : ""
-      }`}
-      style={
-        uiState.sidebarOpen
-          ? ({ ["--sidebar-width" as string]: `${uiState.sidebarWidth}px` } as React.CSSProperties)
-          : undefined
-      }
-    >
-      <aside className="sidebar" aria-hidden={!uiState.sidebarOpen}>
-        <div className="brand">
-          <div className="brand-mark">CH</div>
-          <div>
-            <div className="brand-title">Codex Hub</div>
-            <div className="brand-sub">{t("app.subtitle")}</div>
-          </div>
-        </div>
+  const gwDotClass = startupError
+    ? "err"
+    : health
+      ? health.draining
+        ? "warn"
+        : "ok"
+      : "err";
+  const gwStatusText = startupError
+    ? t("gateway.portConflict")
+    : health
+      ? health.draining
+        ? t("gateway.draining")
+        : t("gateway.running")
+      : t("gateway.offline");
 
-        <nav className="nav-list">
-          <button
-            className={`nav-item ${route === "dashboard" ? "active" : ""}`}
-            onClick={() => setRoute("dashboard")}
-          >
-            <LayoutDashboard size={16} /> {t("nav.dashboard")}
-          </button>
-          <button
-            className={`nav-item ${route === "chat" ? "active" : ""}`}
-            onClick={() => setRoute("chat")}
-          >
-            <MessageSquare size={16} /> {t("nav.chat")}
-          </button>
-          <button
-            className={`nav-item ${route === "setup" ? "active" : ""}`}
-            onClick={() => setRoute("setup")}
-          >
-            <ServerCog size={16} /> {t("nav.setup")}
-          </button>
-          <button
-            className={`nav-item ${route === "models" ? "active" : ""}`}
-            onClick={() => setRoute("models")}
-          >
-            <Layers size={16} /> {t("nav.models")}
-          </button>
-          <button
-            className={`nav-item ${route === "monitoring" ? "active" : ""}`}
-            onClick={() => setRoute("monitoring")}
-          >
-            <Activity size={16} /> {t("nav.monitoring")}
-          </button>
-          <button
-            className={`nav-item ${route === "ecosystem" ? "active" : ""}`}
-            onClick={() => setRoute("ecosystem")}
-          >
-            <Puzzle size={16} /> {t("nav.ecosystem")}
-          </button>
-          <button
-            className={`nav-item ${route === "assistant" ? "active" : ""}`}
-            onClick={() => setRoute("assistant")}
-          >
-            <Bot size={16} /> {t("nav.assistant")}
-          </button>
-          <button
-            className={`nav-item ${route === "settings" ? "active" : ""}`}
-            onClick={() => setRoute("settings")}
-          >
-            <Settings size={16} /> {t("nav.settings")}
-          </button>
+  const themeLabel =
+    themeMode === "dark"
+      ? t("theme.dark")
+      : themeMode === "light"
+        ? t("theme.light")
+        : t("theme.system");
+
+  const navItems: Array<{ id: Route; label: string; icon: React.ReactNode }> = [
+    { id: "chat", label: t("nav.chat"), icon: <MessageSquare size={18} /> },
+    { id: "dashboard", label: t("nav.dashboard"), icon: <LayoutDashboard size={18} /> },
+    { id: "setup", label: t("nav.setup"), icon: <ServerCog size={18} /> },
+    { id: "models", label: t("nav.models"), icon: <Layers size={18} /> },
+    { id: "monitoring", label: t("nav.monitoring"), icon: <Activity size={18} /> },
+    { id: "ecosystem", label: t("nav.ecosystem"), icon: <Puzzle size={18} /> },
+    { id: "assistant", label: t("nav.assistant"), icon: <Bot size={18} /> },
+  ];
+
+  return (
+    <div className="app-shell">
+      {/* Left Icon Rail — 52px kiểu Cherry Studio V2 */}
+      <aside className="icon-rail" aria-label="Main navigation">
+        <button
+          type="button"
+          className="rail-logo"
+          title="Codex Hub"
+          aria-label="Codex Hub"
+          onClick={() => setRoute("chat")}
+        >
+          CH
+        </button>
+
+        <nav className="rail-nav">
+          {navItems.map((item) => (
+            <button
+              key={item.id}
+              type="button"
+              className={`rail-btn ${route === item.id ? "active" : ""}`}
+              title={item.label}
+              aria-label={item.label}
+              aria-current={route === item.id ? "page" : undefined}
+              onClick={() => setRoute(item.id)}
+            >
+              {item.icon}
+            </button>
+          ))}
         </nav>
 
-        <div className="sidebar-footer">
-          <div className="between">
-            <span style={{ fontSize: 12, color: "var(--color-text-secondary)" }}>
-              {t("gateway.label")}
-            </span>
-            <span
-              className={`badge ${
-                startupError ? "error" : health ? (health.draining ? "cooldown" : "ready") : "error"
-              }`}
-            >
-              {startupError
-                ? t("gateway.portConflict")
-                : health
-                  ? health.draining
-                    ? t("gateway.draining")
-                    : t("gateway.running")
-                  : t("gateway.offline")}
-            </span>
-          </div>
-          <div className="mono" style={{ color: "var(--color-text-tertiary)" }}>
-            {baseUrl}
-          </div>
-        </div>
+        <div className="rail-footer">
+          <button
+            type="button"
+            className="rail-status-btn"
+            title={`${t("gateway.label")}: ${gwStatusText} · ${baseUrl}`}
+            aria-label={`${t("gateway.label")}: ${gwStatusText}`}
+            onClick={() => setRoute("dashboard")}
+          >
+            <span className={`rail-gw-dot ${gwDotClass}`} />
+          </button>
 
-        <div
-          className="sidebar-resizer"
-          title="Drag to resize sidebar (240px–420px)"
-          onMouseDown={() => {
-            draggingRef.current = true;
-            setIsResizingSidebar(true);
-          }}
-        />
+          <button
+            type="button"
+            className="rail-btn"
+            title={`${t("theme.toggle")}: ${themeLabel}`}
+            aria-label={`${t("theme.toggle")}: ${themeLabel}`}
+            onClick={() => setThemeMode(cycleThemeMode(themeMode))}
+          >
+            {themeMode === "dark" ? (
+              <Moon size={16} />
+            ) : themeMode === "light" ? (
+              <Sun size={16} />
+            ) : (
+              <Monitor size={16} />
+            )}
+          </button>
+
+          <button
+            type="button"
+            className="rail-btn rail-lang-btn mono"
+            title="Switch language VI / EN"
+            aria-label={lang.toUpperCase()}
+            onClick={() => handleLangChange(lang === "vi" ? "en" : "vi")}
+          >
+            {lang.toUpperCase()}
+          </button>
+
+          <button
+            type="button"
+            className={`rail-btn ${route === "settings" ? "active" : ""}`}
+            title={t("nav.settings")}
+            aria-label={t("nav.settings")}
+            aria-current={route === "settings" ? "page" : undefined}
+            onClick={() => setRoute("settings")}
+          >
+            <Settings size={17} />
+          </button>
+        </div>
       </aside>
 
+      {/* Main Workspace */}
       <main className="main-area">
         <header className="titlebar">
-          <div className="row" style={{ gap: 10 }}>
-            <button
-              className="btn"
-              style={{ height: 28, padding: "0 8px" }}
-              title={`${t("sidebar.toggle")} (⌘B / Ctrl+B)`}
-              onClick={() =>
-                updateUiState((curr) => ({ ...curr, sidebarOpen: !curr.sidebarOpen }), true)
-              }
-            >
-              {uiState.sidebarOpen ? <PanelLeftClose size={14} /> : <PanelLeftOpen size={14} />}
-            </button>
-            <div style={{ fontSize: 13, color: "var(--color-text-secondary)" }}>{t(titleKey)}</div>
+          <div className="titlebar-left">
+            <div className="titlebar-title">{t(titleKey)}</div>
           </div>
-          <div className="row" style={{ gap: 8 }}>
-            <span className="mono">v{health?.version ?? "1.6.0"}</span>
-            <button
-              className="btn"
-              style={{ height: 28, padding: "0 8px", fontSize: 12 }}
-              onClick={() => handleLangChange(lang === "vi" ? "en" : "vi")}
-              title="Switch language VI/EN"
-            >
-              <Globe size={13} /> {lang.toUpperCase()}
-            </button>
+          <div className="row" style={{ gap: 8, flexWrap: "nowrap" }}>
+            <span className={`badge ${startupError ? "error" : health ? (health.draining ? "cooldown" : "ready") : "error"}`}>
+              <span className="dot-live" /> {gwStatusText}
+            </span>
+            <span className="mono" style={{ color: "var(--text-tertiary)" }}>
+              v{health?.version ?? "1.6.0"}
+            </span>
           </div>
         </header>
 
         {startupError && (
-          <div
-            style={{
-              background: "rgba(239, 68, 68, 0.16)",
-              borderBottom: "1px solid rgba(239, 68, 68, 0.45)",
-              color: "#fecaca",
-              padding: "10px 18px",
-              fontSize: 13,
-              display: "flex",
-              alignItems: "center",
-              gap: 10,
-            }}
-          >
+          <div className="startup-error-banner">
             <AlertTriangle size={16} />
             <span>{startupError}</span>
           </div>
         )}
 
         <div className={`page-scroll ${route === "chat" ? "page-scroll-chat" : ""}`}>
-          {route === "dashboard" && (
-            <DashboardPage
-              notify={notify}
-              gatewayStartupError={startupError}
-              onNavigate={setRoute}
-              onOpenDiagnostic={openDiagnosticFromDashboard}
-            />
-          )}
           {route === "chat" && (
             <ChatPage
               initialThreadId={chatDeepLinkThreadId}
               onConsumeInitialThread={consumeChatDeepLink}
               onNavigateAssistantTab={openAssistantTab}
               notify={notify}
+            />
+          )}
+          {route === "dashboard" && (
+            <DashboardPage
+              notify={notify}
+              gatewayStartupError={startupError}
+              onNavigate={setRoute}
+              onOpenDiagnostic={openDiagnosticFromDashboard}
             />
           )}
           {route === "setup" && (
@@ -450,6 +391,8 @@ function AppShell() {
             <SettingsPage
               notify={notify}
               uiState={uiState}
+              themeMode={themeMode}
+              onChangeThemeMode={setThemeMode}
               onChangeUiState={(next) => {
                 setLang(next.language);
                 persistUiState(next, true);

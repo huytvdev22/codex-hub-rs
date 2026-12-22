@@ -77,7 +77,7 @@ export function OnboardingModal({
     <div className="modal-backdrop">
       <div className="modal-card">
         <div className="row" style={{ gap: 10 }}>
-          <Sparkles size={20} color="#3b82f6" />
+          <Sparkles size={20} color="var(--primary)" />
           <div>
             <h2 style={{ margin: 0, fontSize: 18 }}>{t("onboarding.title")}</h2>
             <div style={{ fontSize: 12, color: "var(--color-text-secondary)" }}>

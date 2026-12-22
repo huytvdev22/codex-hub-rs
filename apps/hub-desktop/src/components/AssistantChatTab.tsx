@@ -12,6 +12,8 @@ import {
 } from "react";
 import {
   ArrowDown,
+  ArrowUp,
+  Bot,
   Check,
   ChevronDown,
   ChevronRight,
@@ -20,15 +22,14 @@ import {
   FileText,
   ImagePlus,
   Loader2,
-  MessageSquarePlus,
   PanelLeftClose,
   PanelLeftOpen,
   Pencil,
   Pin,
   PinOff,
+  Plus,
   RotateCcw,
   Search,
-  Send,
   ShieldAlert,
   ShieldCheck,
   Sparkles,
@@ -300,48 +301,38 @@ const MessageRow = memo(function MessageRow({
     window.setTimeout(() => setCopied(false), 1500);
   };
 
-  return (
-    <div className={`chat-msg-row ${isUser ? "user" : "assistant"}`}>
-      <div className={`chat-bubble ${isUser ? "user" : "assistant"}`}>
-        {!isUser && tools.length > 0 && <ToolCallsCard tools={tools} />}
-
-        {isUser ? (
+  if (isUser) {
+    return (
+      <div className="chat-msg-row user">
+        <div className="chat-user-bubble">
           <div className="chat-user-text">{m.content}</div>
-        ) : (
-          <MarkdownView content={m.content} />
-        )}
 
-        {m.attachments && m.attachments.length > 0 && (
-          <div className="chat-att-grid">
-            {m.attachments.map((att, idx) => (
-              <MediaAttachment
-                key={`${att.relativePath}-${idx}`}
-                att={att}
-                onPreview={onPreview}
-              />
-            ))}
-          </div>
-        )}
+          {m.attachments && m.attachments.length > 0 && (
+            <div className="chat-att-grid">
+              {m.attachments.map((att, idx) => (
+                <MediaAttachment
+                  key={`${att.relativePath}-${idx}`}
+                  att={att}
+                  onPreview={onPreview}
+                />
+              ))}
+            </div>
+          )}
 
-        <div className="chat-msg-meta-row">
-          <div className="chat-msg-footer mono">
-            {clockText && <span title={fullDateText}>{clockText}</span>}
-            {!isUser && m.model && <span>· {m.model}</span>}
-            {!isUser && m.reasoningEffort && <span>· {m.reasoningEffort}</span>}
-            {!isUser && workedLabel && <span>· {workedLabel}</span>}
-            {isUser && m.source && m.source !== "desktop" && <span>· {m.source}</span>}
-          </div>
-
-          <div className="chat-msg-actions">
-            <button
-              type="button"
-              className="chat-icon-btn"
-              title={copied ? t("assistant.chat.copiedMsg") : t("assistant.chat.copyMsg")}
-              onClick={() => void handleCopy()}
-            >
-              {copied ? <Check size={12} /> : <Copy size={12} />}
-            </button>
-            {isUser && (
+          <div className="chat-msg-meta-row">
+            <div className="chat-msg-footer mono">
+              {clockText && <span title={fullDateText}>{clockText}</span>}
+              {m.source && m.source !== "desktop" && <span>· {m.source}</span>}
+            </div>
+            <div className="chat-msg-actions">
+              <button
+                type="button"
+                className="chat-icon-btn"
+                title={copied ? t("assistant.chat.copiedMsg") : t("assistant.chat.copyMsg")}
+                onClick={() => void handleCopy()}
+              >
+                {copied ? <Check size={12} /> : <Copy size={12} />}
+              </button>
               <button
                 type="button"
                 className="chat-icon-btn"
@@ -350,17 +341,73 @@ const MessageRow = memo(function MessageRow({
               >
                 <Pencil size={12} />
               </button>
-            )}
-            {!isUser && isLastAssistant && !sending && (
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="chat-msg-row assistant">
+      <div className="chat-assistant-row">
+        <div className="chat-assistant-head">
+          <span className="chat-assistant-avatar" aria-hidden="true">
+            <Bot size={13} />
+          </span>
+          <span className="chat-assistant-name">{m.model || "Assistant"}</span>
+          {clockText && (
+            <span className="mono chat-muted" title={fullDateText}>
+              {clockText}
+            </span>
+          )}
+        </div>
+
+        <div className="chat-assistant-body">
+          {tools.length > 0 && <ToolCallsCard tools={tools} />}
+
+          <MarkdownView content={m.content} />
+
+          {m.attachments && m.attachments.length > 0 && (
+            <div className="chat-att-grid">
+              {m.attachments.map((att, idx) => (
+                <MediaAttachment
+                  key={`${att.relativePath}-${idx}`}
+                  att={att}
+                  onPreview={onPreview}
+                />
+              ))}
+            </div>
+          )}
+
+          <div className="chat-msg-meta-row">
+            <div className="chat-msg-footer mono">
+              {m.reasoningEffort && <span>{m.reasoningEffort}</span>}
+              {workedLabel && (
+                <span>{m.reasoningEffort ? `· ${workedLabel}` : workedLabel}</span>
+              )}
+            </div>
+
+            <div className="chat-msg-actions">
               <button
                 type="button"
                 className="chat-icon-btn"
-                title={t("assistant.chat.regenerate")}
-                onClick={() => onRegenerate(m.id)}
+                title={copied ? t("assistant.chat.copiedMsg") : t("assistant.chat.copyMsg")}
+                onClick={() => void handleCopy()}
               >
-                <RotateCcw size={12} />
+                {copied ? <Check size={13} /> : <Copy size={13} />}
               </button>
-            )}
+              {isLastAssistant && !sending && (
+                <button
+                  type="button"
+                  className="chat-icon-btn"
+                  title={t("assistant.chat.regenerate")}
+                  onClick={() => onRegenerate(m.id)}
+                >
+                  <RotateCcw size={13} />
+                </button>
+              )}
+            </div>
           </div>
         </div>
       </div>
@@ -413,6 +460,13 @@ export function AssistantChatTab({
       return next;
     });
   }, []);
+
+  // Lắng nghe phím tắt ⌘B / Ctrl+B từ App shell để ẩn/hiện cột danh sách hội thoại.
+  useEffect(() => {
+    const onToggle = () => toggleThreadList();
+    window.addEventListener("codex-hub:toggle-secondary-sidebar", onToggle);
+    return () => window.removeEventListener("codex-hub:toggle-secondary-sidebar", onToggle);
+  }, [toggleThreadList]);
   const [sourceFilter, setSourceFilter] = useState<SourceFilter>("all");
   const [searchInput, setSearchInput] = useState("");
   const [debouncedQuery, setDebouncedQuery] = useState("");
@@ -1310,29 +1364,36 @@ export function AssistantChatTab({
     >
       {/* Cột trái: Danh sách luồng hội thoại hợp nhất */}
       <aside className="chat-sidebar" aria-hidden={!threadListOpen}>
-        <button className="btn primary" style={{ width: "100%" }} onClick={() => void createNewThread()}>
-          <MessageSquarePlus size={14} /> {t("assistant.chat.newThread")}
-        </button>
-
-        <div className="chat-search-wrap">
-          <Search size={13} className="chat-search-icon" />
-          <input
-            ref={searchInputRef}
-            className="input chat-search-input"
-            placeholder={t("assistant.chat.searchPlaceholder")}
-            value={searchInput}
-            onChange={(e) => setSearchInput(e.target.value)}
-          />
-          {searchInput && (
-            <button
-              type="button"
-              className="chat-icon-btn"
-              onClick={() => setSearchInput("")}
-              aria-label="Clear"
-            >
-              <X size={12} />
-            </button>
-          )}
+        <div className="chat-sidebar-top">
+          <div className="chat-search-wrap">
+            <Search size={13} className="chat-search-icon" />
+            <input
+              ref={searchInputRef}
+              className="input chat-search-input"
+              placeholder={t("assistant.chat.searchPlaceholder")}
+              value={searchInput}
+              onChange={(e) => setSearchInput(e.target.value)}
+            />
+            {searchInput && (
+              <button
+                type="button"
+                className="chat-icon-btn"
+                onClick={() => setSearchInput("")}
+                aria-label="Clear"
+              >
+                <X size={12} />
+              </button>
+            )}
+          </div>
+          <button
+            type="button"
+            className="chat-new-icon-btn"
+            title={t("assistant.chat.newThread")}
+            aria-label={t("assistant.chat.newThread")}
+            onClick={() => void createNewThread()}
+          >
+            <Plus size={16} />
+          </button>
         </div>
 
         <div className="chat-filter-pills">
@@ -1570,6 +1631,9 @@ export function AssistantChatTab({
               <div className="chat-empty-hint">{t("common.loading")}</div>
             ) : messages.length === 0 && localCards.length === 0 ? (
               <div className="chat-welcome">
+                <div className="chat-welcome-badge" aria-hidden="true">
+                  <Sparkles size={20} />
+                </div>
                 <div className="chat-welcome-title">{t("assistant.chat.welcomeTitle")}</div>
                 <p className="chat-welcome-desc">{t("assistant.chat.welcomeDesc")}</p>
                 <div className="chat-starters">
@@ -1861,21 +1925,23 @@ export function AssistantChatTab({
               {sending ? (
                 <button
                   type="button"
-                  className="btn danger"
-                  style={{ height: 32, padding: "0 12px", flexShrink: 0 }}
+                  className="chat-send-circle stop"
+                  title={t("assistant.chat.stop")}
+                  aria-label={t("assistant.chat.stop")}
                   onClick={() => void handleStop()}
                 >
-                  <Square size={12} /> {t("assistant.chat.stop")}
+                  <Square size={12} />
                 </button>
               ) : (
                 <button
                   type="button"
-                  className="btn primary"
-                  style={{ height: 32, padding: "0 14px", flexShrink: 0 }}
+                  className="chat-send-circle"
+                  title={t("assistant.chat.send")}
+                  aria-label={t("assistant.chat.send")}
                   disabled={!composerText.trim() && pendingImages.length === 0}
                   onClick={() => void handleSend()}
                 >
-                  <Send size={13} /> {t("assistant.chat.send")}
+                  <ArrowUp size={16} />
                 </button>
               )}
             </div>

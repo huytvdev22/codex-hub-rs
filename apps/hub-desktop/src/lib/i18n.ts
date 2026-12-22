@@ -33,6 +33,11 @@ const MESSAGES = {
     "gateway.offline": "Mất kết nối",
     "gateway.portConflict": "Trùng cổng",
     "sidebar.toggle": "Ẩn/hiện thanh bên",
+    "theme.toggle": "Đổi giao diện",
+    "theme.dark": "Tối (Dark)",
+    "theme.light": "Sáng (Light)",
+    "theme.system": "Theo hệ thống",
+    "settings.theme": "Chủ đề giao diện",
     "setup.title": "Setup & Multi-Profile",
     "setup.desc":
       "Quản lý phiên trình duyệt cô lập (--user-data-dir riêng từng profile) và chế độ chạy kép HeadlessNew / Headed.",
@@ -585,6 +590,11 @@ const MESSAGES = {
     "gateway.offline": "Offline",
     "gateway.portConflict": "Port Conflict",
     "sidebar.toggle": "Toggle sidebar",
+    "theme.toggle": "Switch theme",
+    "theme.dark": "Dark",
+    "theme.light": "Light",
+    "theme.system": "System",
+    "settings.theme": "Appearance theme",
     "setup.title": "Setup & Multi-Profile",
     "setup.desc":
       "Manage isolated browser profiles (per-profile --user-data-dir) with dual HeadlessNew / Headed modes.",

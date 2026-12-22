@@ -12,15 +12,20 @@ import {
   UpdaterSettings,
 } from "../lib/api";
 import { useI18n } from "../lib/i18n";
+import { ThemeMode } from "../lib/theme";
 
 export function SettingsPage({
   notify,
   uiState,
+  themeMode,
+  onChangeThemeMode,
   onChangeUiState,
   onReopenOnboarding,
 }: {
   notify: (msg: string) => void;
   uiState?: UiState;
+  themeMode?: ThemeMode;
+  onChangeThemeMode?: (next: ThemeMode) => void;
   onChangeUiState?: (next: UiState) => void;
   onReopenOnboarding?: () => void;
 }) {
@@ -484,6 +489,26 @@ export function SettingsPage({
               </button>
             )}
           </div>
+          {onChangeThemeMode && (
+            <label className="between">
+              <span style={{ fontSize: 13 }}>{t("settings.theme")}</span>
+              <select
+                className="input"
+                style={{ width: 170 }}
+                value={themeMode ?? "dark"}
+                onChange={(e) => {
+                  const v = e.target.value;
+                  onChangeThemeMode(
+                    v === "light" || v === "dark" || v === "system" ? v : "dark",
+                  );
+                }}
+              >
+                <option value="dark">{t("theme.dark")}</option>
+                <option value="light">{t("theme.light")}</option>
+                <option value="system">{t("theme.system")}</option>
+              </select>
+            </label>
+          )}
           <label className="between">
             <span style={{ fontSize: 13 }}>{t("settings.language")}</span>
             <select

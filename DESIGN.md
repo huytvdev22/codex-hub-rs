@@ -1,167 +1,168 @@
-# Design System & UX Specification — `Codex Hub` (`codex-hub-rs`)
+# Design System & UX Specification v2 — `Codex Hub` (`codex-hub-rs`)
 
-> Tài liệu khóa chuẩn giao diện cho **Desktop Control Center (`apps/hub-desktop`, Tauri v2 + React 19)**, **CLI (`codex-hub`)** và **API DX**.
-
-## 1. Triết lý thiết kế
-- **Dark-first Developer Tool:** Tối giản, độ tương phản cao, mật độ thông tin hợp lý, không hiệu ứng thừa.
-- **Tốc độ phản hồi tức thì:** Mọi micro-interaction `< 140ms`; panel transition `300ms`.
-- **Song ngữ tự nhiên (EN / VI):** Toàn bộ nhãn UI, trạng thái lỗi và thông báo CLI đều dễ hiểu cho cả dev Việt và Anh.
-- **Nhận diện nhất quán `Codex Hub`:** Icon ứng dụng chuẩn squircle (`824/1024` trên macOS, `92%` trên Windows).
+> Tài liệu khóa chuẩn giao diện cho **Desktop Control Center (`apps/hub-desktop`, Tauri v2 + React 19)**, **CLI (`codex-hub`)** và **API DX**.  
+> **Định hướng UI v2:** Lấy cảm hứng từ **Cherry Studio V2** — Neutral-First, Surface-Based Hierarchy, **Emerald Green** làm màu nhấn chủ đạo, hỗ trợ đầy đủ **Light / Dark / System**, mở thẳng màn **`Chat`** khi khởi chạy.
 
 ---
 
-## 2. Design Tokens chuẩn
+## 1. Triết lý thiết kế
+- **Neutral-First & Surface Hierarchy:** Dùng các lớp bề mặt trung tính (`--bg-rail` → `--bg-sidebar` → `--bg-surface` → `--bg-elevated`) và viền mảnh `1px` để tạo chiều sâu thay cho đổ bóng nặng hay gradient màu mè.
+- **Emerald Green Accent:** Dịu mắt khi làm việc dài giờ trên cả nền sáng (`#1a8f5a`) lẫn nền tối (`#28b561`).
+- **Dual Theme (Light / Dark / System):** Chuyển nóng 1 chạm ngay trên Icon Rail hoặc trong `Settings`, tự đồng bộ `color-scheme` và thanh cuộn hệ thống.
+- **Nhẹ & Phản hồi tức thì:** Giữ nguyên stack **Tauri v2 + React 19 + CSS Variables thuần** (không kéo Ant Design / Tailwind nặng RAM). Micro-interaction `140ms`; panel transition `240ms`.
+- **Song ngữ tự nhiên (VI / EN):** Toàn bộ nhãn UI, tooltip, thông báo lỗi và CLI đều rõ nghĩa ở cả Tiếng Việt và Tiếng Anh.
+- **Nhận diện nhất quán `Codex Hub`:** Logo squircle `CH` màu Emerald (`--primary`).
 
-Trích xuất chính xác từ bộ token gốc của `Codex Hub`:
+---
 
-```css
-:root {
-  color-scheme: dark;
+## 2. Design Tokens v2 (Light & Dark)
 
-  /* Neutrals */
-  --gray-0: #ffffff;
-  --gray-100: #ededed;
-  --gray-300: #afafaf;
-  --gray-500: #5d5d5d;
-  --gray-600: #414141;
-  --gray-700: #303030;
-  --gray-750: #282828;
-  --gray-800: #212121;
-  --gray-900: #181818;
-  --gray-1000: #0d0d0d;
+Nguồn chân lý: `apps/hub-desktop/src/styles/tokens.css`.
 
-  /* Accents & Semantic */
-  --blue-100: #99ceff;
-  --blue-300: #339cff;
-  --blue-900: #00284d;
-  --green-300: #40c977;
-  --orange-300: #ff8549;
-  --red-300: #ff6764;
-  --red-400: #fa423e;
+### 2.1. Light Mode (`:root`)
+| Token | Giá trị | Mục đích |
+| --- | --- | --- |
+| `--bg-app` | `#ffffff` | Nền gốc cửa sổ |
+| `--bg-rail` | `#f4f4f5` | Icon Rail trái (`52px`) |
+| `--bg-sidebar` | `#fafafa` | Secondary panel (danh sách thread, provider) |
+| `--bg-surface` | `#ffffff` | Khung nội dung chính (Chat canvas, page canvas) |
+| `--bg-elevated` | `#f8f8f9` | Card, Inputbar, Popover |
+| `--bg-muted` | `#f2f2f3` | Control hover / segmented track |
+| `--bg-code` | `#f6f6f7` | Nền fenced code block & inline code |
+| `--text-primary` | `#171717` | Văn bản chính |
+| `--text-secondary` | `#525252` | Văn bản phụ |
+| `--text-tertiary` | `#737373` | Metadata, placeholder |
+| `--primary` | `#1a8f5a` | Emerald accent chính |
+| `--primary-hover` | `#157a4c` | Hover accent |
+| `--primary-soft` | `rgb(26 143 90 / 10%)` | Nền active/avatar/badge nhẹ |
+| `--chat-user-bg` | `rgb(26 143 90 / 10%)` | Bong bóng tin nhắn User |
+| `--chat-user-border` | `rgb(26 143 90 / 22%)` | Viền bong bóng User |
+| `--border` | `#e5e5e7` | Viền chính `1px` |
+| `--border-light` | `#efefef` | Viền phân cách trong bảng/card |
+| `--border-heavy` | `#d4d4d8` | Viền nhấn (Inputbar, Popover) |
 
-  /* Surfaces */
-  --color-background-surface-under: #000000;
-  --color-background-surface: var(--gray-900);
-  --color-background-sidebar: var(--gray-800);
-  --color-background-elevated: var(--gray-750);
-  --color-background-control: rgb(255 255 255 / 3%);
-  --color-background-control-hover: rgb(255 255 255 / 7%);
-  --color-background-control-active: rgb(255 255 255 / 10%);
-  --color-background-button-secondary: rgb(255 255 255 / 5%);
-  --color-background-button-secondary-hover: rgb(255 255 255 / 8%);
-  --color-background-status-success: rgb(4 184 76 / 16%);
-  --color-background-status-warning: rgb(255 133 73 / 12%);
-  --color-background-status-error: rgb(250 66 62 / 13%);
+### 2.2. Dark Mode (`:root[data-theme="dark"]`)
+| Token | Giá trị | Mục đích |
+| --- | --- | --- |
+| `--bg-app` | `#141414` | Nền gốc cửa sổ |
+| `--bg-rail` | `#181818` | Icon Rail trái (`52px`) |
+| `--bg-sidebar` | `#1c1c1c` | Secondary panel |
+| `--bg-surface` | `#141414` | Khung nội dung chính |
+| `--bg-elevated` | `#1e1e1e` | Card, Inputbar, Popover |
+| `--bg-muted` | `#262626` | Control hover / active track |
+| `--bg-code` | `#111111` | Nền fenced code block |
+| `--text-primary` | `#ededed` | Văn bản chính |
+| `--text-secondary` | `#a3a3a3` | Văn bản phụ |
+| `--text-tertiary` | `#737373` | Metadata, placeholder |
+| `--primary` | `#28b561` | Emerald accent chính |
+| `--primary-hover` | `#32c96f` | Hover accent |
+| `--primary-soft` | `rgb(40 181 97 / 14%)` | Nền active/avatar/badge nhẹ |
+| `--chat-user-bg` | `rgb(40 181 97 / 14%)` | Bong bóng tin nhắn User |
+| `--chat-user-border` | `rgb(40 181 97 / 28%)` | Viền bong bóng User |
+| `--border` | `rgb(255 255 255 / 9%)` | Viền chính `1px` |
+| `--border-light` | `rgb(255 255 255 / 5%)` | Viền phân cách trong bảng/card |
+| `--border-heavy` | `rgb(255 255 255 / 16%)` | Viền nhấn |
 
-  /* Text */
-  --color-text-primary: var(--gray-0);
-  --color-text-secondary: rgb(255 255 255 / 70%);
-  --color-text-tertiary: rgb(255 255 255 / 50%);
-  --color-text-disabled: rgb(255 255 255 / 32%);
-  --color-text-accent: var(--blue-100);
-  --color-text-success: var(--green-300);
-  --color-text-warning: var(--orange-300);
-  --color-text-error: var(--red-300);
+### 2.3. Typography, Spacing, Radius & Motion
+- **Font UI:** `"OpenAI Sans", -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", sans-serif`
+- **Font Mono:** `ui-monospace, "SFMono-Regular", "SF Mono", Menlo, Consolas, monospace`
+- **Sizes:** `--text-xs: 11px`, `--text-sm: 12px`, `--text-base: 14px`, `--text-lg: 16px`, `--text-title: 22px`
+- **Layout:** `--rail-width: 52px`, `--secondary-width: 264px`, `--height-titlebar: 44px`, `--height-control: 32px`, `--chat-reading-width: 820px`
+- **Radii:** `--radius-xs: 5px`, `--radius-sm: 8px`, `--radius-md: 12px`, `--radius-lg: 16px`, `--radius-round: 999px`
+- **Motion:** `--duration-micro: 140ms`, `--duration-panel: 240ms`, `--ease-enter: cubic-bezier(0.16, 1, 0.3, 1)`
 
-  /* Borders */
-  --color-border: rgb(255 255 255 / 8%);
-  --color-border-light: rgb(255 255 255 / 4%);
-  --color-border-heavy: rgb(255 255 255 / 16%);
-  --color-border-focus: rgb(51 156 255 / 70%);
+---
 
-  /* Typography */
-  --font-ui: "OpenAI Sans", -apple-system, BlinkMacSystemFont, "SF Pro Text", "Hiragino Sans", "Yu Gothic UI", "Meiryo", "Segoe UI", sans-serif;
-  --font-mono: ui-monospace, "SFMono-Regular", "SF Mono", Menlo, Consolas, monospace;
-  --text-xs: 11px;
-  --text-sm: 12px;
-  --text-base: 14px;
-  --text-lg: 16px;
-  --text-title: 24px;
+## 3. Kiến trúc CSS 6 module (`apps/hub-desktop/src/styles/`)
 
-  /* Layout & Spacing */
-  --height-titlebar: 46px;
-  --height-row: 30px;
-  --height-control: 32px;
-  --sidebar-width: 252px;
-  --content-width: 720px;
-  --settings-width: 672px;
-  --content-width-medium: 1120px;
-  --content-width-wide: 1600px;
-
-  /* Radii */
-  --radius-xs: 4px;
-  --radius-sm: 7px;
-  --radius-md: 10px;
-  --radius-lg: 14px;
-  --radius-round: 999px;
-
-  /* Motion */
-  --ease-enter: cubic-bezier(0.16, 1, 0.3, 1);
-  --ease-exit: cubic-bezier(0.4, 0, 1, 1);
-  --duration-micro: 140ms;
-  --duration-panel: 300ms;
-}
+```text
+styles/
+├── tokens.css      # Light/Dark semantic tokens + alias tương thích ngược --color-*
+├── base.css        # Reset, typography, scrollbar mảnh, helper layout (.row, .between, .mono)
+├── shell.css       # Icon Rail 52px, Titlebar 44px, Workspace Canvas, Toast, Modal
+├── components.css  # Button, Card, Input/Select, Segmented Tabs, Badge, Table, Alert, Picker, Command Palette
+├── chat.css        # Secondary Thread Sidebar, Assistant Flat Message, User Bubble, Markdown, Inputbar 16px
+└── pages.css       # Dashboard KPIs/7-phase bar, Setup Master–Detail, Models, Monitoring, Ecosystem, Cron
 ```
 
 ---
 
-## 3. Bố cục Desktop Control Center (`apps/hub-desktop` — Chặng 4)
+## 4. Kiến trúc App Shell 3 lớp
 
-Khung cửa sổ sử dụng Sidebar cố định `--sidebar-width: 252px`, Titlebar `--height-titlebar: 46px`, vùng nội dung rộng tối đa `--content-width-wide: 1600px` cho các màn quản trị nhiều dữ liệu:
+```text
+┌───────┬──────────────────┬──────────────────────────────────────────────────┐
+│ Rail  │ Titlebar (44px)  │ Tiêu đề trang · Version · Trạng thái            │
+│ 52px  ├──────────────────┼──────────────────────────────────────────────────┤
+│ [CH]  │ Secondary Panel  │                                                  │
+│       │ (264px, ẩn/hiện  │          Workspace Canvas                        │
+│ Chat* │  bằng ⌘B/Ctrl+B) │   (Chat reading max-width: 820px;                │
+│ Dash  │                  │    Admin pages max-width: 1520px)                │
+│ Setup │                  │                                                  │
+│ Model │                  │                                                  │
+│ Monit │                  │                                                  │
+│ Eco   │                  │                                                  │
+│ Asst  │                  │                                                  │
+│       │                  │                                                  │
+│  ● GW │                  │                                                  │
+│  ◐ Th │                  │                                                  │
+│  VI   │                  │                                                  │
+│  ⚙    │                  │                                                  │
+└───────┴──────────────────┴──────────────────────────────────────────────────┘
+```
 
-### 3.0. Màn **Dashboard** (Trang mặc định — Realtime Control Overview)
-- Trả lời nhanh 3 câu hỏi trong 3 giây: **Có ổn không? Đang làm gì? Cần tôi bấm gì không?**
-- **Cực nhẹ CPU/RAM (`0%` overhead nền):** Không dùng thư viện biểu đồ nặng hay `<canvas>`. Chỉ dùng HTML/CSS thuần kết hợp luồng SSE `GET /admin/dashboard/events` (fallback poll 5s khi rớt kết nối). Luồng SSE **tự đóng ngay** khi rời tab Dashboard hoặc ẩn cửa sổ xuống System Tray (`visibilitychange` / `AbortController`); bộ lấy mẫu `sysinfo` chỉ chạy khi có client Dashboard mở (throttle `1.2s`, cache size TTL `30s`).
-- **Bố cục 5 khối:**
-  1. **Action Required:** chỉ hiện khi có cảnh báo (`port_conflict`, `chrome_missing`, `profile_blocked_captcha`, `profile_signed_out`, `profile_quota_exhausted`, `zombie_detected`, `high_cache`, `codex_disconnected`) kèm đúng **1 nút xử lý trực tiếp**.
-  2. **4 KPI Cards:** `Gateway & Codex`, `Live Turns` (`X chạy · Y chờ`), `RAM / CPU` (`Rust + Chrome`), và `Hôm nay (24h)` (tổng lượt, tỷ lệ OK %, `avg totalMs`, lỗi/blocked).
-  3. **Live Turns & Hàng đợi:** danh sách turn đang chạy & chờ slot Semaphore, thanh tiến độ 7 pha CSS thuần (`queued → acquiring → navigating → selecting_model → submitting → generating → extracting`), đồng hồ `elapsed` live (chỉ chạy interval khi có turn), nút `Hủy` / `Hủy tất cả`.
-  4. **2 cột song song:** **Sức khỏe Profiles** (trạng thái, số tab active, cooldown reset, nút nhanh `Show Browser` / `Refresh`) và **Tài nguyên & Tiến trình** (Rust Core, Chrome Managed, renderers/heavy/ext, `defunct`, dung lượng cache + nút `Dọn Cache`, tóm tắt Assistant/Telegram).
-  5. **Sự kiện gần nhất (8 dòng):** bấm vào 1 dòng nhảy thẳng sang `Monitoring → Diagnostics` và mở chi tiết `rp_...` tương ứng.
-
-### 3.1. Màn **Setup** (Master–Detail + Multi-Profile Grid)
-- **Cột trái (Master):** Danh sách providers (`Gemini` đầu tiên ở MVP 1; các provider sau mở khóa ở Chặng 5) kèm trạng thái bật/tắt nhanh và số profile đang sẵn sàng.
-- **Cột phải (Detail):** Lưới thẻ Profile:
-  - Huy hiệu trạng thái: `Ready` (xanh), `Signed out` (đỏ), `Cooldown / Resets at HH:mm` (cam), `Paused` (xám).
-  - Hành động trên từng thẻ:
-    - **Sign in:** Mở cửa sổ trình duyệt thật (`Headed`) trỏ vào đúng `--user-data-dir` của profile.
-    - **Show / Hide Browser:** Chuyển nóng giữa chế độ gỡ lỗi (`Headed`) và chạy ngầm (`HeadlessNew`).
-    - **Fetch Models:** Quét model thực tế riêng cho profile đó.
-    - **Pause / Resume:** Ngủ đông profile mà không xóa session.
-    - **Delete:** Xác nhận 2 bước, dọn sạch thư mục `user-data/` mồ côi.
-- **Export / Import `.codexprofiles`:** Đóng gói/nhập cấu hình profile có mã hóa *(Chặng 6)*.
-- **Banner thiếu trình duyệt:** Chỉ hiển thị khi `BrowserLocator` không tìm thấy Chrome/Edge/Brave/Chromium, cung cấp 1 nút tải *Chrome for Testing* vào `~/.codex-hub/browser/`.
-
-### 3.2. Màn **Models**
-- Bật/tắt toàn bộ provider đồng bộ với trạng thái trong Setup.
-- Luôn ưu tiên `<provider>/auto` ở đầu danh sách (`priority: 0`).
-- Cho phép cấu hình override reasoning/thinking level mặc định.
-
-### 3.3. Màn **Monitoring** (`Usage` · `Performance` · `Diagnostics`)
-- **Usage:** Hạn mức từng profile, mốc giờ reset (`Resets at HH:mm`), thống kê lượt Chat / Image / TTS.
-- **Performance:** Biểu đồ & bảng breakdown (`acquire_ms`, `cdp_connect_ms`, `model_select_ms`, `time_to_submit_ms`, `total_turn_ms`) đọc từ `performance.jsonl`.
-- **Diagnostics:** Lọc theo `category` (`browser`, `quota`, `loop_guard`, `bridge`, `protocol`), xem chi tiết `rp_...` (raw response vs extracted response) và `turn-traces/`.
-
-### 3.4. Màn **Settings** & **System Tray**
-- **Low-resource mode:** Bật/tắt giới hạn trần **3 tab**, tối đa **2 tab idle** kèm RAM guard.
-- **Mute browser audio:** Tắt âm toàn bộ tab trình duyệt nền.
-- **Autostart & Server Port:** Cấu hình bind `127.0.0.1:17841`, khởi động cùng hệ điều hành.
-- **Auto-Updater:** Kiểm tra và cập nhật phiên bản mới qua `tauri-plugin-updater`.
-- **System Tray Menu:** Hiện trạng thái gateway (`Running` / `Draining` / `Stopped`), số tab active, đổi profile nhanh, mở cửa sổ chính, thoát an toàn.
+- **Đáy Icon Rail (`52px`):**
+  - Chấm trạng thái Gateway (xanh/cam/đỏ, click nhảy về `Dashboard`).
+  - Nút đổi Theme xoay vòng: `Dark → Light → System` (`Moon` / `Sun` / `Monitor`).
+  - Nút đổi ngôn ngữ `VI` / `EN`.
+  - Nút `Settings`.
 
 ---
 
-## 4. Chuẩn CLI UX (`codex-hub`)
+## 5. Đặc tả 8 màn hình
 
+### 5.1. **Chat** *(màn mặc định khi mở app)*
+- **Cột trái (`264px`, thu gọn `0px` bằng `⌘B / Ctrl+B` hoặc nút trên header):** ô tìm kiếm FTS5 dạng pill + nút `+` tạo hội thoại mới trên cùng 1 hàng, segmented filter (`Tất cả | Desktop | Telegram | Cron`), danh sách luồng tối giản (badge nguồn `DESK`/`TG`/`CRON`, ghim, đổi tên inline, xóa 2 bước).
+- **Header mỏng (`44px`):** nút thu gọn cột trái, badge nguồn, tiêu đề thread, bộ đếm `đã tải/tổng`, badge `Safe / Full access` (click mở `/approval`).
+- **Luồng tin nhắn (`max-width: 820px` căn giữa, Lazy Load `before_id` `PAGE_SIZE = 30`):**
+  - **Assistant (phẳng kiểu Cherry Studio):** không đóng khung hộp nặng; có avatar tròn `24px` (`--primary-soft` / `--primary`) + tên model + giờ `HH:mm`; `<MarkdownView />` thoáng (H1–H6, checklist, nested list, bảng GFM, blockquote, code block có Copy); hàng action nhỏ bên dưới (`Copy`, `Regenerate`, `effort · Worked Xs`).
+  - **User:** bong bóng bo `14px` nền `--chat-user-bg` viền `--chat-user-border`, căn phải; hàng action `Copy` / `Dùng lại`.
+- **Inputbar (`border-radius: 16px`):** `<textarea>` tự co giãn (`42–180px`), thanh công cụ dưới gồm: icon đính kèm ảnh, `Model` pill (popover nhóm theo provider + badge `Thinking`), `Thinking` pill (5 mức + cảnh báo nếu model không hỗ trợ), `Skills` pill, và **nút Gửi tròn `32×32` màu `--primary`** (đang chạy đổi sang nút Dừng tròn đỏ).
+- **15 lệnh gạch chéo `/` chuẩn Telegram:** `/menu`, `/new`, `/stop`, `/threads`, `/model`, `/thinking`, `/skills`, `/remember`, `/memory`, `/cron`, `/status`, `/limits`, `/mcp`, `/approval`, `/help`. Popover nổi phía trên toàn bộ Inputbar, không che ô nhập liệu.
+
+### 5.2. **Dashboard**
+- Trả lời nhanh 3 câu hỏi: **Có ổn không? Đang làm gì? Cần bấm gì không?**
+- 5 khối phẳng trên bề mặt `--bg-elevated` (viền `1px`): Action Required, 4 KPI Cards, Live Turns & thanh tiến độ 7 pha thuần CSS, 2 cột Profiles Health / Tài nguyên & Tiến trình, bảng Sự kiện gần nhất (8 dòng).
+- Luồng SSE tự đóng khi rời tab hoặc ẩn cửa sổ.
+
+### 5.3. **Setup** (Master–Detail + Multi-Profile Grid)
+- Cột trái danh sách provider kèm số profile sẵn sàng; cột phải lưới thẻ profile (`Ready` xanh, `Signed out` đỏ, `Cooldown` cam, `Paused` xám) với `Sign in`, `Show / Hide Browser`, `Fetch Models`, `Pause / Resume`, `Delete` 2 bước.
+
+### 5.4. **Models**
+- Bật/tắt provider đồng bộ với Setup, ưu tiên `<provider>/auto`, ghi đè reasoning override.
+
+### 5.5. **Monitoring** (`Usage` · `Performance` · `Diagnostics`)
+- Tách `Chat`/`Image`/`TTS`, bảng breakdown latency từ `performance.jsonl`, xem raw vs extracted `rp_...`.
+
+### 5.6. **Ecosystem** (`MCP Servers` · `Personalization` · `Skills`)
+- Quản lý MCP server (ẩn secret, 1-click import, test tools), personalization/memory hint, skills directory & turn-1 preview.
+
+### 5.7. **Assistant** (`Bộ nhớ` · `Lịch chạy (Cron)` · `Cấu hình & Telegram`)
+- Bộ nhớ Markdown + FTS5 + `archive.md` chỉ đọc; lịch Cron 24/7 (`allowExec` mặc định tắt, nhảy xem kết quả sang `Chat`); ghép đôi Telegram TTL 10 phút + Audit log.
+
+### 5.8. **Settings** & **System Tray**
+- Chọn **Theme (`Dark` / `Light` / `System`)**, Ngôn ngữ (`VI` / `EN`), Low-resource mode, Mute browser audio, Server Port, Autostart, Auto-Updater.
+
+---
+
+## 6. Chuẩn CLI UX (`codex-hub`)
 - Mọi lệnh chẩn đoán/quản trị hỗ trợ cờ **`--json`** cho script và CI.
 - Thông báo lỗi luôn nêu **nguyên nhân cụ thể + bước khắc phục** (không ném stack trace thô).
-- Exit code `0` khi đạt điều kiện khỏe mạnh/thành công, khác `0` khi thiếu phụ thuộc bắt buộc hoặc lỗi.
-- Không ghi dữ liệu vào `~/.codex-hub` ngoài chủ đích kiểm tra (hỗ trợ `CODEX_HUB_HOME`).
+- Exit code `0` khi thành công/khỏe mạnh, khác `0` khi lỗi hoặc thiếu phụ thuộc.
+- Hỗ trợ biến môi trường `CODEX_HUB_HOME`.
 
 ---
 
-## 5. Chuẩn API DX (`hub-api`)
-
+## 7. Chuẩn API DX (`hub-api`)
 - Swagger UI trực quan tại `GET /docs` (`/swagger`).
 - OpenAPI 3.0.3 schema chuẩn tại `GET /openapi.json` (`/swagger.json`).
 - Định dạng lỗi đồng nhất tương thích OpenAI:
