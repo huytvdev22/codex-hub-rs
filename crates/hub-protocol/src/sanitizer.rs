@@ -1,7 +1,12 @@
 //! Khử boilerplate nội bộ của Codex CLI và trích xuất ngữ cảnh môi trường/quyền hạn/namespace.
 //! Dùng bộ quét chuỗi tường minh `O(n)` (không dùng lookaround/backreference vì crate `regex` không hỗ trợ).
 
-use hub_core::{NormalizedApprovalMechanism, NormalizedPermissionContext, NormalizedSandboxMode};
+use hub_core::{
+    NormalizedApprovalMechanism, NormalizedHostSkill, NormalizedPermissionContext,
+    NormalizedSandboxMode, NormalizedSelectedSkill,
+};
+use serde_json::{Map, Value};
+use std::collections::{BTreeMap, BTreeSet};
 
 const STRIP_XML_BLOCK_TAGS: &[&str] = &[
     "environment_context",
@@ -484,6 +489,311 @@ pub fn extract_permission_context(
     })
 }
 
+/// Trích toàn bộ `<root>...</root>` trong `<workspace_roots>` của `environment_context`.
+pub fn extract_workspace_roots(env_text: &str) -> Vec<String> {
+    let lower = env_text.to_ascii_lowercase();
+    let Some(start) = lower.find("<workspace_roots>") else {
+        return Vec::new();
+    };
+    let body_start = start + "<workspace_roots>".len();
+    let Some(rel_end) = lower[body_start..].find("</workspace_roots>") else {
+        return Vec::new();
+    };
+    let block = &env_text[body_start..body_start + rel_end];
+    extract_all_xml_blocks(block, "root")
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+/// Kiểm tra một message chỉ chứa `<skills_instructions>...</skills_instructions>`.
+pub fn is_host_skills_only_message(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    if !lower.contains("<skills_instructions>") {
+        return false;
+    }
+    strip_xml_blocks(text, "skills_instructions")
+        .trim()
+        .is_empty()
+}
+
+/// Kiểm tra một `input` item có phải là skill được người dùng chọn (`skills.selected_skill_instructions` hoặc `<skill>...</skill>`).
+pub fn is_selected_skill_item(item_obj: &Map<String, Value>, text: &str) -> bool {
+    if let Some(kinds) = item_obj
+        .get("internal_chat_message_metadata_passthrough")
+        .and_then(|m| m.get("content_item_kinds"))
+        .and_then(Value::as_array)
+    {
+        if kinds
+            .iter()
+            .filter_map(Value::as_str)
+            .any(|k| k == "skills.selected_skill_instructions")
+        {
+            return true;
+        }
+    }
+    let trimmed = text.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    lower.starts_with("<skill>")
+        && lower.ends_with("</skill>")
+        && lower.contains("<name>")
+        && lower.contains("</name>")
+        && lower.contains("<path>")
+        && lower.contains("</path>")
+}
+
+/// Parse nội dung `<skill><name>...</name><path>...</path>...</skill>` thành `NormalizedSelectedSkill`.
+pub fn parse_selected_skill(text: &str) -> Option<NormalizedSelectedSkill> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let inner = extract_all_xml_blocks(trimmed, "skill")
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| trimmed.to_string());
+    let name = extract_all_xml_blocks(&inner, "name")
+        .into_iter()
+        .next()
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    let path = extract_all_xml_blocks(&inner, "path")
+        .into_iter()
+        .next()
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    if name.is_empty() && path.is_empty() {
+        return None;
+    }
+    let body = strip_xml_blocks(&strip_xml_blocks(&inner, "name"), "path")
+        .trim()
+        .to_string();
+    if body.is_empty() {
+        return None;
+    }
+    Some(NormalizedSelectedSkill {
+        name: if name.is_empty() {
+            "unnamed-skill".to_string()
+        } else {
+            name
+        },
+        path,
+        body,
+    })
+}
+
+/// Trích danh sách metadata skills do Codex CLI / Desktop gửi lên trong `<skills_instructions>...</skills_instructions>`.
+pub fn extract_host_skills(text: &str, workspace_roots: &[String]) -> Vec<NormalizedHostSkill> {
+    if !text.to_ascii_lowercase().contains("<skills_instructions>") {
+        return Vec::new();
+    }
+    let blocks = extract_all_xml_blocks(text, "skills_instructions");
+    if blocks.is_empty() {
+        return Vec::new();
+    }
+
+    let mut results = Vec::new();
+    let mut seen = BTreeSet::new();
+    for block in blocks {
+        let roots_map = parse_skill_roots_map(&block);
+        let list_section =
+            extract_markdown_subsection(&block, "Available skills").unwrap_or(block.as_str());
+        for raw_line in list_section.lines() {
+            let line = raw_line.trim();
+            if !line.starts_with("- ") {
+                continue;
+            }
+            let Some((name, description, short_path)) = parse_available_skill_line(line) else {
+                continue;
+            };
+            if name.is_empty() || short_path.is_empty() {
+                continue;
+            }
+            let (absolute_path, root_path) = resolve_short_skill_path(&short_path, &roots_map);
+            let dedup_key = format!("{}::{}", name.to_ascii_lowercase(), absolute_path);
+            if !seen.insert(dedup_key) {
+                continue;
+            }
+            let source =
+                classify_host_skill_source(&absolute_path, root_path.as_deref(), workspace_roots);
+            results.push(NormalizedHostSkill {
+                name,
+                description,
+                short_path,
+                absolute_path,
+                source,
+            });
+        }
+    }
+    results
+}
+
+fn extract_all_xml_blocks(text: &str, tag: &str) -> Vec<String> {
+    let lower = text.to_ascii_lowercase();
+    let open = format!("<{}>", tag.to_ascii_lowercase());
+    let close = format!("</{}>", tag.to_ascii_lowercase());
+    let mut out = Vec::new();
+    let mut cursor = 0usize;
+    while let Some(rel_start) = lower[cursor..].find(&open) {
+        let body_start = cursor + rel_start + open.len();
+        let Some(rel_end) = lower[body_start..].find(&close) else {
+            break;
+        };
+        let body_end = body_start + rel_end;
+        out.push(text[body_start..body_end].to_string());
+        cursor = body_end + close.len();
+    }
+    out
+}
+
+fn extract_markdown_subsection<'a>(text: &'a str, heading_title: &str) -> Option<&'a str> {
+    let target = heading_title.to_ascii_lowercase();
+    let mut start_byte: Option<usize> = None;
+    let mut offset = 0usize;
+    for chunk in text.split_inclusive('\n') {
+        let trimmed = chunk.trim();
+        if let Some(after_hashes) = trimmed.strip_prefix("###") {
+            let title = after_hashes.trim();
+            if start_byte.is_none() {
+                if title.to_ascii_lowercase() == target {
+                    start_byte = Some(offset + chunk.len());
+                }
+            } else {
+                return start_byte.map(|s| &text[s..offset]);
+            }
+        }
+        offset += chunk.len();
+    }
+    start_byte.map(|s| &text[s..])
+}
+
+fn parse_skill_roots_map(body: &str) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    let Some(section) = extract_markdown_subsection(body, "Skill roots") else {
+        return map;
+    };
+    for raw_line in section.lines() {
+        let trimmed = raw_line.trim();
+        let Some(after_dash) = trimmed.strip_prefix('-') else {
+            continue;
+        };
+        let Some((lhs, rhs)) = after_dash.split_once('=') else {
+            continue;
+        };
+        let alias = lhs.trim().trim_matches('`').trim();
+        let path = rhs.trim().trim_matches('`').trim();
+        if !alias.is_empty() && !path.is_empty() {
+            map.insert(alias.to_string(), path.to_string());
+        }
+    }
+    map
+}
+
+fn parse_available_skill_line(line: &str) -> Option<(String, String, String)> {
+    let after_dash = line.strip_prefix("- ")?.trim();
+    let lower = after_dash.to_ascii_lowercase();
+    let file_marker = "(file:";
+    let marker_idx = lower.rfind(file_marker)?;
+    let close_rel = after_dash[marker_idx..].rfind(')')?;
+    let path_start = marker_idx + file_marker.len();
+    let path_end = marker_idx + close_rel;
+    if path_start > path_end {
+        return None;
+    }
+    let short_path = after_dash[path_start..path_end].trim().to_string();
+    let before = after_dash[..marker_idx].trim();
+    if short_path.is_empty() || before.is_empty() {
+        return None;
+    }
+    if let Some((name, desc)) = before.split_once(':') {
+        let n = name.trim().to_string();
+        let d = desc.trim().to_string();
+        if !n.is_empty() {
+            return Some((n, d, short_path));
+        }
+    }
+    Some((before.to_string(), String::new(), short_path))
+}
+
+fn resolve_short_skill_path(
+    short_path: &str,
+    roots_map: &BTreeMap<String, String>,
+) -> (String, Option<String>) {
+    let normalized_short = short_path.replace('\\', "/");
+    if let Some((alias, rest)) = normalized_short.split_once('/') {
+        if let Some(root_path) = roots_map.get(alias) {
+            let joined = join_root_and_relative(root_path, rest);
+            return (joined, Some(root_path.clone()));
+        }
+    }
+    if let Some(root_path) = roots_map.get(short_path) {
+        return (root_path.clone(), Some(root_path.clone()));
+    }
+    (short_path.to_string(), None)
+}
+
+fn join_root_and_relative(root_path: &str, relative_path: &str) -> String {
+    let mut clean_rel = relative_path.trim();
+    while let Some(rest) = clean_rel
+        .strip_prefix("./")
+        .or_else(|| clean_rel.strip_prefix(".\\"))
+        .or_else(|| clean_rel.strip_prefix('/'))
+        .or_else(|| clean_rel.strip_prefix('\\'))
+    {
+        clean_rel = rest;
+    }
+    if clean_rel.is_empty() {
+        return root_path.to_string();
+    }
+    let uses_backslash = root_path.contains('\\') && !root_path.contains('/');
+    let clean_root = root_path.trim_end_matches(['/', '\\']);
+    if uses_backslash {
+        format!("{clean_root}\\{}", clean_rel.replace('/', "\\"))
+    } else {
+        format!("{clean_root}/{}", clean_rel.replace('\\', "/"))
+    }
+}
+
+fn normalize_slash_lower(value: &str) -> String {
+    value
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_ascii_lowercase()
+}
+
+fn classify_host_skill_source(
+    absolute_path: &str,
+    root_path: Option<&str>,
+    workspace_roots: &[String],
+) -> String {
+    let norm_path = normalize_slash_lower(absolute_path);
+    let norm_root = root_path.map(normalize_slash_lower).unwrap_or_default();
+
+    if norm_root.ends_with("/.system")
+        || norm_root.contains("/.codex/skills/.system")
+        || norm_path.contains("/.codex/skills/.system/")
+        || norm_path.contains("/.system/")
+    {
+        return "system".to_string();
+    }
+
+    for ws in workspace_roots {
+        let norm_ws = normalize_slash_lower(ws);
+        if !norm_ws.is_empty()
+            && (norm_path == norm_ws || norm_path.starts_with(&format!("{norm_ws}/")))
+        {
+            return "workspace".to_string();
+        }
+    }
+
+    if !absolute_path.trim().is_empty() {
+        "user".to_string()
+    } else {
+        "unknown".to_string()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -541,5 +851,54 @@ Known mode names are Default and Plan.
             out,
             "[webResponse][tool_call]{\"name\":\"exec_command\"}[/tool_call][/webResponse]"
         );
+    }
+
+    #[test]
+    fn extracts_host_skills_workspace_roots_and_selected_skill() {
+        let env = r#"
+<cwd>/Users/demo/app</cwd>
+<workspace_roots>
+  <root>/Users/demo/app</root>
+  <root>/Users/demo/shared</root>
+</workspace_roots>
+"#;
+        let roots = extract_workspace_roots(env);
+        assert_eq!(roots, vec!["/Users/demo/app", "/Users/demo/shared"]);
+
+        let raw_skills = r#"
+<skills_instructions>
+### Skill roots
+- `ws` = `/Users/demo/app/.agents/skills`
+- `home` = `/Users/demo/.codex/skills`
+
+### Available skills
+- daily-podcast-operator: Operate podcast studio (file: ws/daily-podcast-operator/SKILL.md)
+- gemini-image: Generate images (file: home/gemini-image/SKILL.md)
+- bare-skill (file: ws/bare-skill/SKILL.md)
+- openai-docs: System docs (file: home/.system/openai-docs/SKILL.md)
+</skills_instructions>
+"#;
+        let parsed = extract_host_skills(raw_skills, &roots);
+        assert_eq!(parsed.len(), 4);
+        assert_eq!(parsed[0].name, "daily-podcast-operator");
+        assert_eq!(parsed[0].source, "workspace");
+        assert_eq!(
+            parsed[0].absolute_path,
+            "/Users/demo/app/.agents/skills/daily-podcast-operator/SKILL.md"
+        );
+        assert_eq!(parsed[1].name, "gemini-image");
+        assert_eq!(parsed[1].source, "user");
+        assert_eq!(parsed[2].name, "bare-skill");
+        assert_eq!(parsed[2].description, "");
+        assert_eq!(parsed[2].source, "workspace");
+        assert_eq!(parsed[3].name, "openai-docs");
+        assert_eq!(parsed[3].source, "system");
+        assert!(is_host_skills_only_message(raw_skills));
+
+        let selected_raw = "<skill>\n<name>daily-podcast-operator</name>\n<path>/Users/demo/app/.agents/skills/daily-podcast-operator/SKILL.md</path>\n# Guide\nRun MCP\n</skill>";
+        let sel = parse_selected_skill(selected_raw).expect("selected skill");
+        assert_eq!(sel.name, "daily-podcast-operator");
+        assert!(sel.body.contains("Run MCP"));
+        assert!(!sel.body.contains("<name>"));
     }
 }

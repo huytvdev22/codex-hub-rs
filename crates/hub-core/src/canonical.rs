@@ -195,6 +195,32 @@ pub enum CollaborationMode {
     Plan,
 }
 
+/// Metadata skill do Codex CLI / Desktop gửi lên trong `<skills_instructions>...</skills_instructions>`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NormalizedHostSkill {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub short_path: String,
+    #[serde(default)]
+    pub absolute_path: String,
+    /// `"workspace"` | `"user"` | `"system"` | `"unknown"`.
+    #[serde(default)]
+    pub source: String,
+}
+
+/// Skill được người dùng kích hoạt trực tiếp qua `/skill` hoặc `$skill` trong payload Codex.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NormalizedSelectedSkill {
+    pub name: String,
+    #[serde(default)]
+    pub path: String,
+    pub body: String,
+}
+
 /// Ranh giới chuẩn hóa duy nhất đưa vào Prompt Compiler và Adapters.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -241,4 +267,8 @@ pub struct NormalizedCodexRequest {
     pub structured_json_schema: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub structured_json_strict: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub available_skills: Vec<NormalizedHostSkill>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub selected_skills: Vec<NormalizedSelectedSkill>,
 }

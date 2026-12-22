@@ -1,17 +1,20 @@
 //! Chuẩn hóa payload OpenAI Responses API từ Codex CLI sang `NormalizedCodexRequest`.
 
 use crate::sanitizer::{
-    extract_deferred_tool_namespaces, extract_environment_context, extract_permission_context,
-    extract_workspace_cwd, is_codex_auxiliary_developer_message, sanitize_codex_boilerplate,
+    extract_deferred_tool_namespaces, extract_environment_context, extract_host_skills,
+    extract_permission_context, extract_workspace_cwd, extract_workspace_roots,
+    is_codex_auxiliary_developer_message, is_host_skills_only_message, is_selected_skill_item,
+    parse_selected_skill, sanitize_codex_boilerplate,
 };
 use hub_core::{
     CollaborationMode, HubError, NormalizedCodexRequest, NormalizedCustomTool,
-    NormalizedExecutionPolicy, NormalizedFunctionTool, NormalizedImageAttachment, NormalizedTool,
-    NormalizedToolIdentity, NormalizedToolResult, NormalizedTurn, NormalizedTurnRole,
-    ToolResultKind, DEFAULT_MAX_INPUT_IMAGES,
+    NormalizedExecutionPolicy, NormalizedFunctionTool, NormalizedHostSkill,
+    NormalizedImageAttachment, NormalizedSelectedSkill, NormalizedTool, NormalizedToolIdentity,
+    NormalizedToolResult, NormalizedTurn, NormalizedTurnRole, ToolResultKind,
+    DEFAULT_MAX_INPUT_IMAGES,
 };
 use serde_json::{Map, Value};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 /// Bộ chuẩn hóa thuần CPU không phụ thuộc mạng hay trình duyệt.
 pub struct CodexPayloadNormalizer;
@@ -62,6 +65,9 @@ impl CodexPayloadNormalizer {
         let mut system_instructions = Vec::new();
         let mut environment_context: Option<String> = None;
         let mut deferred_namespaces: Vec<String> = Vec::new();
+        let mut raw_host_skill_texts: Vec<String> = Vec::new();
+        let mut selected_skills: Vec<NormalizedSelectedSkill> = Vec::new();
+        let mut skipped_skill_item_indices: BTreeSet<usize> = BTreeSet::new();
         let mut push_unique_ns = |items: Vec<String>| {
             for ns in items {
                 if !deferred_namespaces.iter().any(|existing| existing == &ns) {
@@ -72,6 +78,9 @@ impl CodexPayloadNormalizer {
         if let Some(inst) = obj.get("instructions").and_then(Value::as_str) {
             if environment_context.is_none() {
                 environment_context = extract_environment_context(inst);
+            }
+            if inst.to_ascii_lowercase().contains("<skills_instructions>") {
+                raw_host_skill_texts.push(inst.to_string());
             }
             push_unique_ns(extract_deferred_tool_namespaces(inst));
             let sanitized = sanitize_codex_boilerplate(inst);
@@ -139,7 +148,7 @@ impl CodexPayloadNormalizer {
                 }
             }
             Some(Value::Array(items)) => {
-                for item in items {
+                for (item_idx, item) in items.iter().enumerate() {
                     input_items.push(item);
                     if let Some(item_obj) = item.as_object() {
                         record_call_metadata(item_obj, &mut call_meta);
@@ -152,6 +161,19 @@ impl CodexPayloadNormalizer {
                             let text = extract_message_text(item_obj.get("content"));
                             if environment_context.is_none() {
                                 environment_context = extract_environment_context(&text);
+                            }
+                            if text.to_ascii_lowercase().contains("<skills_instructions>") {
+                                raw_host_skill_texts.push(text.clone());
+                                if is_host_skills_only_message(&text) {
+                                    skipped_skill_item_indices.insert(item_idx);
+                                }
+                            }
+                            if !text.is_empty() && is_selected_skill_item(item_obj, &text) {
+                                if let Some(parsed) = parse_selected_skill(&text) {
+                                    selected_skills.push(parsed);
+                                }
+                                skipped_skill_item_indices.insert(item_idx);
+                                continue;
                             }
                             if role == "developer" || role == "system" {
                                 push_unique_ns(extract_deferred_tool_namespaces(&text));
@@ -180,7 +202,8 @@ impl CodexPayloadNormalizer {
         let mut latest_user_instruction = None;
         if !input_items.is_empty() {
             for (idx, item) in input_items.iter().enumerate() {
-                if consumed_tail_indices.contains(&idx) {
+                if consumed_tail_indices.contains(&idx) || skipped_skill_item_indices.contains(&idx)
+                {
                     continue;
                 }
                 let Some(item_obj) = item.as_object() else {
@@ -327,6 +350,26 @@ impl CodexPayloadNormalizer {
         let workspace_cwd = environment_context
             .as_deref()
             .and_then(extract_workspace_cwd);
+        let mut workspace_roots = environment_context
+            .as_deref()
+            .map(extract_workspace_roots)
+            .unwrap_or_default();
+        if let Some(ref cwd) = workspace_cwd {
+            if !workspace_roots.iter().any(|r| r == cwd) {
+                workspace_roots.insert(0, cwd.clone());
+            }
+        }
+        let mut available_skills: Vec<NormalizedHostSkill> = Vec::new();
+        let mut seen_available_names = BTreeSet::new();
+        for raw_skill_text in &raw_host_skill_texts {
+            for entry in extract_host_skills(raw_skill_text, &workspace_roots) {
+                let key = entry.name.trim().to_ascii_lowercase();
+                if key.is_empty() || !seen_available_names.insert(key) {
+                    continue;
+                }
+                available_skills.push(entry);
+            }
+        }
 
         Ok(NormalizedCodexRequest {
             model,
@@ -351,6 +394,8 @@ impl CodexPayloadNormalizer {
             structured_json_schema_properties,
             structured_json_schema,
             structured_json_strict,
+            available_skills,
+            selected_skills,
         })
     }
 }
@@ -937,5 +982,45 @@ mod tests {
         assert!(compiled
             .final_prompt
             .contains("id=\"call_e1\" name=\"exec_command\""));
+    }
+
+    #[test]
+    fn normalizes_codex_host_skills_and_selected_skill_without_polluting_turns() {
+        let payload = serde_json::json!({
+            "model": "gemini/auto",
+            "input": [
+                {
+                    "role": "developer",
+                    "content": "<environment_context><cwd>/Users/demo/podcast</cwd><workspace_roots><root>/Users/demo/podcast</root></workspace_roots></environment_context>"
+                },
+                {
+                    "role": "user",
+                    "content": "<skills_instructions>\n### Skill roots\n- `ws` = `/Users/demo/podcast/.agents/skills`\n- `home` = `/Users/demo/.codex/skills`\n### Available skills\n- daily-podcast-operator: Operate studio (file: ws/daily-podcast-operator/SKILL.md)\n- gemini-image: Gen image (file: home/gemini-image/SKILL.md)\n- openai-docs: System docs (file: home/.system/openai-docs/SKILL.md)\n</skills_instructions>"
+                },
+                {
+                    "role": "user",
+                    "content": "<skill>\n<name>daily-podcast-operator</name>\n<path>/Users/demo/podcast/.agents/skills/daily-podcast-operator/SKILL.md</path>\nBody podcast\n</skill>"
+                },
+                {
+                    "role": "user",
+                    "content": "bạn có skill nào"
+                }
+            ]
+        });
+
+        let norm = CodexPayloadNormalizer::normalize(&payload).expect("normalize ok");
+        assert_eq!(norm.available_skills.len(), 3);
+        assert_eq!(norm.available_skills[0].name, "daily-podcast-operator");
+        assert_eq!(norm.available_skills[0].source, "workspace");
+        assert_eq!(norm.available_skills[1].source, "user");
+        assert_eq!(norm.available_skills[2].source, "system");
+        assert_eq!(norm.selected_skills.len(), 1);
+        assert_eq!(norm.selected_skills[0].name, "daily-podcast-operator");
+        assert_eq!(norm.selected_skills[0].body, "Body podcast");
+        assert_eq!(
+            norm.latest_user_instruction.as_deref(),
+            Some("bạn có skill nào")
+        );
+        assert!(norm.prior_history.is_empty());
     }
 }

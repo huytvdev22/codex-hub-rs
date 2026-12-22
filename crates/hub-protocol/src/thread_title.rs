@@ -244,6 +244,8 @@ mod tests {
             structured_json_schema_properties: Vec::new(),
             structured_json_schema: None,
             structured_json_strict: None,
+            available_skills: Vec::new(),
+            selected_skills: Vec::new(),
         }
     }
 

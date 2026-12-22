@@ -26,7 +26,7 @@ import {
 import { useI18n } from "../lib/i18n";
 
 type Tab = "mcp" | "personalization" | "skills";
-type SkillSourceFilter = "all" | "hub" | "codex" | "custom";
+type SkillSourceFilter = "all" | "workspace" | "hub" | "codex" | "custom";
 
 interface KvRow {
   id: number;
@@ -1199,7 +1199,7 @@ export function EcosystemPage({ notify }: { notify: (msg: string) => void }) {
           <div className="card table-wrap">
             <div className="between" style={{ marginBottom: 10, flexWrap: "wrap", gap: 8 }}>
               <div className="tabs">
-                {(["all", "hub", "codex", "custom"] as SkillSourceFilter[]).map((f) => (
+                {(["all", "workspace", "hub", "codex", "custom"] as SkillSourceFilter[]).map((f) => (
                   <button
                     key={f}
                     className={`tab-btn ${skillFilter === f ? "active" : ""}`}

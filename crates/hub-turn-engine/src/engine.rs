@@ -1313,8 +1313,8 @@ impl WebTurnEngine {
                     let (skills, selected_skills_text) =
                         crate::prompt_context::load_codex_skills_context(
                             hub_home,
+                            &req.normalized,
                             existing_conv_id.is_none(),
-                            req.normalized.latest_user_instruction.as_deref(),
                         );
                     compile_input.skills = skills;
                     compile_input.selected_skills_text = selected_skills_text;

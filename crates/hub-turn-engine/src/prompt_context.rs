@@ -87,13 +87,6 @@ struct SkillsConfigRaw {
     disabled_skills: Vec<String>,
 }
 
-struct ScannedSkill {
-    name: String,
-    description: String,
-    path: PathBuf,
-    enabled: bool,
-}
-
 /// Mở rộng tiền tố `~/` theo `home_dir` truyền vào (hỗ trợ test deterministic).
 pub fn expand_tilde_path_with_home(raw: &str, home_dir: Option<&Path>) -> PathBuf {
     let trimmed = raw.trim();
@@ -346,66 +339,172 @@ pub fn load_personalization_prompt(hub_home: &Path) -> Option<String> {
     (!lines.is_empty()).then(|| format!("[CÁ NHÂN HÓA]\n{}", lines.join("\n")))
 }
 
-/// Quét danh mục skill đang bật (chỉ gửi ở Turn 1) và tự bung nội dung `$tên-skill` (ở mọi lượt).
+/// Nạp danh mục & nội dung skills cho luồng Codex CLI / ChatGPT Desktop bằng cách hợp nhất **2 nguồn**:
+/// 1. Skills do chính Codex Host gửi lên (`req.available_skills` từ `<skills_instructions>`, ưu tiên `workspace` trước `user`, lọc bỏ `system` & `disabled_skills`).
+/// 2. Toàn bộ skills đang BẬT trên giao diện cấu hình `Ecosystem → Skills` (`scan_unified_skills(hub_home, false)`).
+///
+/// Khử trùng theo tên (ưu tiên Nguồn 1 trước Nguồn 2) và tôn trọng `disabled_skills`.
 pub fn load_codex_skills_context(
     hub_home: &Path,
+    req: &hub_core::NormalizedCodexRequest,
     is_new_conversation: bool,
-    latest_user_instruction: Option<&str>,
 ) -> (Vec<SkillCatalogEntry>, Option<String>) {
-    let mentions = latest_user_instruction
+    let home = dirs::home_dir();
+    load_codex_skills_context_with_home(hub_home, home.as_deref(), req, is_new_conversation)
+}
+
+/// Bản deterministic cho unit test có thể chỉ định `home_dir`.
+pub fn load_codex_skills_context_with_home(
+    hub_home: &Path,
+    home_dir: Option<&Path>,
+    req: &hub_core::NormalizedCodexRequest,
+    is_new_conversation: bool,
+) -> (Vec<SkillCatalogEntry>, Option<String>) {
+    let mentions = req
+        .latest_user_instruction
+        .as_deref()
         .map(extract_explicit_skill_mentions)
         .unwrap_or_default();
-    if !is_new_conversation && mentions.is_empty() {
+    if !is_new_conversation && mentions.is_empty() && req.selected_skills.is_empty() {
         return (Vec::new(), None);
     }
 
-    let scanned = scan_skills_light(hub_home);
-    if scanned.is_empty() {
-        return (Vec::new(), None);
-    }
+    let cfg: SkillsConfigRaw = fs::read_to_string(hub_home.join(SKILLS_CONFIG_FILE))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    let disabled_lower: BTreeSet<String> = cfg
+        .disabled_skills
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    // Nguồn 2: danh sách skills cấu hình trên giao diện `Ecosystem → Skills`.
+    let ui_skills = scan_unified_skills_with_home(hub_home, home_dir, false);
 
     let catalog = if is_new_conversation {
-        scanned
+        let mut merged: Vec<SkillCatalogEntry> = Vec::new();
+        let mut seen_catalog_names = BTreeSet::new();
+
+        // Ưu tiên Nguồn 1: skills từ Codex Host (`workspace` trước `user`, bỏ `system` & `disabled_skills`).
+        let mut host_entries: Vec<&hub_core::NormalizedHostSkill> = req
+            .available_skills
             .iter()
-            .filter(|s| s.enabled)
-            .take(MAX_CODEX_SKILLS_IN_PROMPT)
-            .map(|s| SkillCatalogEntry {
-                name: s.name.clone(),
-                description: s.description.clone(),
+            .filter(|s| {
+                let src = s.source.trim().to_ascii_lowercase();
+                let name_lower = s.name.trim().to_ascii_lowercase();
+                src != "system" && !name_lower.is_empty() && !disabled_lower.contains(&name_lower)
             })
-            .collect()
+            .collect();
+        host_entries.sort_by_key(|s| match s.source.trim().to_ascii_lowercase().as_str() {
+            "workspace" => 0u8,
+            "user" => 1u8,
+            _ => 2u8,
+        });
+        for s in host_entries {
+            let key = s.name.trim().to_ascii_lowercase();
+            if seen_catalog_names.insert(key) {
+                merged.push(SkillCatalogEntry {
+                    name: s.name.clone(),
+                    description: s.description.clone(),
+                });
+            }
+        }
+
+        // Bổ sung Nguồn 2: skills đang BẬT trên giao diện cấu hình `Ecosystem → Skills`.
+        for s in ui_skills.iter().filter(|s| s.enabled) {
+            let key = s.name.trim().to_ascii_lowercase();
+            if !key.is_empty() && seen_catalog_names.insert(key) {
+                merged.push(SkillCatalogEntry {
+                    name: s.name.clone(),
+                    description: s.description.clone(),
+                });
+            }
+        }
+
+        merged.truncate(MAX_CODEX_SKILLS_IN_PROMPT);
+        merged
     } else {
         Vec::new()
     };
 
     let mut selected_blocks = Vec::new();
+    let mut seen_names_lower = BTreeSet::new();
     let mut seen_paths = BTreeSet::new();
-    for mention in mentions {
-        let lower = mention.to_ascii_lowercase();
-        let Some(hit) = scanned
-            .iter()
-            .find(|s| s.enabled && (s.name == mention || s.name.to_ascii_lowercase() == lower))
-        else {
-            continue;
-        };
-        if !seen_paths.insert(hit.path.clone()) {
+
+    // Bước A: Ưu tiên các `<skill>` do Codex Host đã đóng gói sẵn trong lượt này.
+    for sel in &req.selected_skills {
+        let name_lower = sel.name.trim().to_ascii_lowercase();
+        if name_lower.is_empty() || !seen_names_lower.insert(name_lower) {
             continue;
         }
-        let Ok(raw_body) = fs::read_to_string(&hit.path) else {
+        let body = sel.body.trim();
+        if body.is_empty() {
+            continue;
+        }
+        let path_str = sel.path.trim();
+        if !path_str.is_empty() {
+            seen_paths.insert(PathBuf::from(path_str));
+        }
+        let skill_dir = (!path_str.is_empty())
+            .then(|| Path::new(path_str))
+            .and_then(Path::parent)
+            .map(|p| p.display().to_string())
+            .filter(|s| !s.is_empty() && s != ".");
+        let mut meta = vec![format!("- Tên skill: {}", sel.name)];
+        if !path_str.is_empty() {
+            meta.push(format!("- Đường dẫn SKILL.md: {path_str}"));
+        }
+        if let Some(dir) = skill_dir.as_deref() {
+            meta.push(format!("- Thư mục gốc skill: {dir}"));
+        }
+        let effective =
+            summarize_skill_body(body, MAX_SKILL_BODY_CHARS, path_str, skill_dir.as_deref());
+        selected_blocks.push(format!("{}\n\n{effective}", meta.join("\n")));
+    }
+
+    // Bước B: Quét thêm `$tên-skill` tường minh (ưu tiên Nguồn 1, sau đó Nguồn 2).
+    for mention in mentions {
+        let lower = mention.to_ascii_lowercase();
+        if seen_names_lower.contains(&lower) {
+            continue;
+        }
+        let resolved: Option<(String, PathBuf)> = req
+            .available_skills
+            .iter()
+            .find(|s| s.name == mention || s.name.to_ascii_lowercase() == lower)
+            .filter(|s| !s.absolute_path.trim().is_empty())
+            .map(|s| (s.name.clone(), PathBuf::from(&s.absolute_path)))
+            .or_else(|| {
+                ui_skills
+                    .iter()
+                    .find(|s| {
+                        s.enabled && (s.name == mention || s.name.to_ascii_lowercase() == lower)
+                    })
+                    .map(|s| (s.name.clone(), s.path.clone()))
+            });
+        let Some((skill_name, skill_path)) = resolved else {
+            continue;
+        };
+        if !seen_paths.insert(skill_path.clone()) {
+            continue;
+        }
+        let Ok(raw_body) = fs::read_to_string(&skill_path) else {
             continue;
         };
         let trimmed = raw_body.trim();
         if trimmed.is_empty() {
             continue;
         }
-        let path_str = hit.path.display().to_string();
-        let skill_dir = hit
-            .path
+        seen_names_lower.insert(lower);
+        let path_str = skill_path.display().to_string();
+        let skill_dir = skill_path
             .parent()
             .map(|p| p.display().to_string())
             .filter(|s| !s.is_empty() && s != ".");
         let mut meta = vec![
-            format!("- Tên skill: {}", hit.name),
+            format!("- Tên skill: {skill_name}"),
             format!("- Đường dẫn SKILL.md: {path_str}"),
         ];
         if let Some(dir) = skill_dir.as_deref() {
@@ -428,18 +527,6 @@ pub fn load_codex_skills_context(
     });
 
     (catalog, selected_text)
-}
-
-fn scan_skills_light(hub_home: &Path) -> Vec<ScannedSkill> {
-    scan_unified_skills(hub_home, false)
-        .into_iter()
-        .map(|s| ScannedSkill {
-            name: s.name,
-            description: s.description,
-            path: s.path,
-            enabled: s.enabled,
-        })
-        .collect()
 }
 
 fn parse_skill_frontmatter(raw: &str, fallback_name: &str) -> (String, String) {
@@ -862,6 +949,117 @@ mod tests {
         );
         assert_eq!(desc_off["count"], 0);
         assert_eq!(desc_off["disabled"], true);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn codex_skills_merge_host_payload_and_ui_configured_skills_deduplicated() {
+        let base = std::env::temp_dir().join(format!("codex-hub-codex-sk-{}", Uuid::new_v4()));
+        let hub_home = base.join("hub");
+        let fake_home = base.join("home");
+        fs::create_dir_all(&hub_home).expect("mkdir hub");
+
+        // Nguồn 2 (giao diện Ecosystem -> Skills): workspace + extra_dirs + codex + 1 skill đã tắt.
+        let asst_ws = fake_home.join("CodexAssistant").join("skills");
+        write_skill(&asst_ws, "agy", "agy", "Assistant agy", "AGY body");
+
+        let extra_root = base.join("extra-skills");
+        write_skill(
+            &extra_root,
+            "extra-ui-skill",
+            "extra-ui-skill",
+            "Extra UI skill",
+            "Extra UI body",
+        );
+        write_skill(
+            &extra_root,
+            "disabled-skill",
+            "disabled-skill",
+            "Should be hidden",
+            "Hidden body",
+        );
+        fs::write(
+            hub_home.join(SKILLS_CONFIG_FILE),
+            serde_json::json!({
+                "extraDirs": [extra_root.display().to_string()],
+                "disabledSkills": ["disabled-skill"]
+            })
+            .to_string(),
+        )
+        .expect("write skills-config.json");
+
+        let codex_root = fake_home.join(".codex").join("skills");
+        write_skill(
+            &codex_root,
+            "gemini-image",
+            "gemini-image",
+            "UI gemini-image desc",
+            "Img body",
+        );
+
+        let mut host_req = hub_protocol::CodexPayloadNormalizer::normalize(&serde_json::json!({
+            "model": "gemini/auto",
+            "input": "hãy chạy $extra-ui-skill giúp mình"
+        }))
+        .expect("norm");
+        // Nguồn 1: Codex Host gửi lên.
+        host_req.available_skills = vec![
+            hub_core::NormalizedHostSkill {
+                name: "gemini-image".into(),
+                description: "Host user img desc".into(),
+                short_path: "home/gemini-image/SKILL.md".into(),
+                absolute_path: codex_root
+                    .join("gemini-image")
+                    .join("SKILL.md")
+                    .display()
+                    .to_string(),
+                source: "user".into(),
+            },
+            hub_core::NormalizedHostSkill {
+                name: "daily-podcast-operator".into(),
+                description: "Podcast ws".into(),
+                short_path: "ws/daily-podcast-operator/SKILL.md".into(),
+                absolute_path: "/demo/podcast/.agents/skills/daily-podcast-operator/SKILL.md"
+                    .into(),
+                source: "workspace".into(),
+            },
+            hub_core::NormalizedHostSkill {
+                name: "openai-docs".into(),
+                description: "System".into(),
+                short_path: "sys/openai-docs/SKILL.md".into(),
+                absolute_path: "/demo/.codex/skills/.system/openai-docs/SKILL.md".into(),
+                source: "system".into(),
+            },
+        ];
+        host_req.selected_skills = vec![hub_core::NormalizedSelectedSkill {
+            name: "daily-podcast-operator".into(),
+            path: "/demo/podcast/.agents/skills/daily-podcast-operator/SKILL.md".into(),
+            body: "Quy trình Podcast".into(),
+        }];
+
+        let (host_cat, sel_text) =
+            load_codex_skills_context_with_home(&hub_home, Some(&fake_home), &host_req, true);
+        let names: Vec<&str> = host_cat.iter().map(|s| s.name.as_str()).collect();
+        // Nguồn 1 (workspace -> user) đứng trước, sau đó bổ sung Nguồn 2 (khử trùng tên gemini-image).
+        assert_eq!(
+            names,
+            vec![
+                "daily-podcast-operator",
+                "gemini-image",
+                "agy",
+                "extra-ui-skill"
+            ]
+        );
+        // Trùng tên gemini-image giữ mô tả từ Nguồn 1 (Codex Host).
+        assert_eq!(host_cat[1].description, "Host user img desc");
+        assert!(!names.contains(&"openai-docs"));
+        assert!(!names.contains(&"disabled-skill"));
+
+        // Selected skills gồm cả `<skill>` từ Nguồn 1 lẫn `$extra-ui-skill` từ Nguồn 2.
+        let sel = sel_text.unwrap_or_default();
+        assert!(sel.contains("Quy trình Podcast"));
+        assert!(sel.contains("Extra UI body"));
 
         let _ = fs::remove_dir_all(&base);
     }

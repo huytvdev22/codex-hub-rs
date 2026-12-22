@@ -5,7 +5,7 @@
 - **Nguyên nhân gốc rễ:** Tồn tại 2 hàm quét skill tách rời — `SkillsManager::scan_skills()` (`hub-assistant`) quét `~/.codex-hub/skills`, `~/.codex/skills` (kèm `.system/`) và `extra_dirs`, còn `scan_assistant_skills_only()` (`hub-turn-engine`) chỉ quét `~/.codex-hub/skills` (đang không tồn tại trên máy), bỏ qua `~/CodexAssistant/skills/` và `~/.codex/skills/`; đồng thời `prepare_payload()` còn bơm lặp `[KỸ NĂNG KHẢ DỤNG]` và `local_tools.rs` chặn cả `~/.codex/skills/`.
 - **Cách sửa:** Hợp nhất vào `scan_unified_skills()` trong `hub-turn-engine::prompt_context` (ưu tiên `workspace` > `hub` > `custom` > `codex`, luôn loại bỏ `.system/`, tôn trọng `disabled_skills` và `assistant.json.skillsEnabled`); cho `SkillsManager`, `AssistantPromptCompiler`, `skills.describe` và `/skills` dùng chung 1 nguồn; bỏ bơm lặp `[KỸ NĂNG KHẢ DỤNG]` ở `hub-assistant`; phân nhóm `codex` vào `- Cá nhân:`; và mở ngoại lệ an toàn cho `~/.codex/skills/` trong `local_tools.rs` (giữ chặn `auth.json`, `config.toml` và `..`).
 
-- **Trạng thái:** ⏳ Chờ User Test & Confirm
+- **Trạng thái:** ✅ Đã Confirm
 - **Phạm vi ảnh hưởng:** `hub-turn-engine`, `hub-protocol`, `hub-assistant`, `hub-telegram`
 
 ## Chi tiết thay đổi
