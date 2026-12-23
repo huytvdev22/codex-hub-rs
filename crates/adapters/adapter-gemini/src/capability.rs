@@ -12,8 +12,75 @@ use hub_cdp::{
 use hub_core::{HubError, ProviderId};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use std::sync::OnceLock;
-use std::time::Duration;
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+const NO_THINKING_LEVEL_CACHE_TTL: Duration = Duration::from_secs(30 * 60);
+static NO_THINKING_LEVEL_CACHE: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+
+fn no_thinking_cache() -> &'static Mutex<HashMap<String, Instant>> {
+    NO_THINKING_LEVEL_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn no_thinking_cache_key(profile_id: &str, clean_slug: &str) -> String {
+    format!(
+        "{}:{}",
+        profile_id.trim().to_ascii_lowercase(),
+        clean_slug.trim().to_ascii_lowercase()
+    )
+}
+
+fn is_known_without_thinking_level(profile_id: &str, clean_slug: &str) -> bool {
+    let key = no_thinking_cache_key(profile_id, clean_slug);
+    let Ok(mut map) = no_thinking_cache().lock() else {
+        return false;
+    };
+    if let Some(&saved_at) = map.get(&key) {
+        if saved_at.elapsed() < NO_THINKING_LEVEL_CACHE_TTL {
+            return true;
+        }
+        map.remove(&key);
+    }
+    false
+}
+
+fn mark_known_without_thinking_level(profile_id: &str, clean_slug: &str) {
+    let key = no_thinking_cache_key(profile_id, clean_slug);
+    if let Ok(mut map) = no_thinking_cache().lock() {
+        map.insert(key, Instant::now());
+    }
+}
+
+fn clear_known_without_thinking_level(profile_id: &str, clean_slug: &str) {
+    let key = no_thinking_cache_key(profile_id, clean_slug);
+    if let Ok(mut map) = no_thinking_cache().lock() {
+        map.remove(&key);
+    }
+}
+
+fn should_stop_waiting_auto_item(
+    is_auto: bool,
+    item_count: usize,
+    stable_non_auto_polls: u8,
+) -> bool {
+    is_auto && item_count >= 2 && stable_non_auto_polls >= 2
+}
+
+fn should_skip_reopen_for_thinking(
+    current_is_auto: bool,
+    item_count: usize,
+    has_thinking_trigger: bool,
+) -> bool {
+    !current_is_auto && item_count > 0 && !has_thinking_trigger
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ThinkingSelectOutcome {
+    Selected,
+    TriggerMissing,
+    Failed,
+}
 
 /// Mức độ suy luận (Thinking level) trên Gemini Web.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -205,8 +272,14 @@ impl GeminiCapabilityPicker {
             .unwrap_or(&target.model_slug)
             .to_ascii_lowercase();
 
+        let current_is_auto = is_auto_mode_label(&combined_label);
+        let parsed_ui_effort = parse_effort_from_ui_text(&combined_label);
+        if parsed_ui_effort.is_some() && !is_auto_target {
+            clear_known_without_thinking_level(profile_id, &clean_slug);
+        }
+
         let model_already_matches = if is_auto_target {
-            is_auto_mode_label(&combined_label)
+            current_is_auto
         } else {
             strip_gemini_ui_icon_tokens(&combined_label)
                 .to_ascii_lowercase()
@@ -215,7 +288,10 @@ impl GeminiCapabilityPicker {
 
         let effort_already_matches = match target.reasoning_effort {
             None => true,
-            Some(req_eff) => parse_effort_from_ui_text(&combined_label) == Some(req_eff),
+            Some(req_eff) => {
+                parsed_ui_effort == Some(req_eff)
+                    || (!is_auto_target && is_known_without_thinking_level(profile_id, &clean_slug))
+            }
         };
 
         // 0-click fast-path!
@@ -254,6 +330,7 @@ impl GeminiCapabilityPicker {
 
         // Tìm radio item khớp model mục tiêu (chờ render menu ngắn nếu radio items hydrate chậm).
         let mut model_selected = model_already_matches;
+        let mut skip_reopen_for_thinking = false;
         if !model_selected {
             let match_info = wait_for_model_item_state(
                 session,
@@ -263,6 +340,15 @@ impl GeminiCapabilityPicker {
                 MODE_MENU_ITEM_POLL_INTERVAL,
             )
             .await?;
+            skip_reopen_for_thinking = !is_auto_target
+                && should_skip_reopen_for_thinking(
+                    current_is_auto,
+                    match_info.item_count,
+                    match_info.has_thinking_trigger,
+                );
+            if skip_reopen_for_thinking {
+                mark_known_without_thinking_level(profile_id, &clean_slug);
+            }
             if match_info.is_quota_locked {
                 close_menu_escape(session).await;
                 return Err(HubError::QuotaExhausted {
@@ -368,8 +454,8 @@ impl GeminiCapabilityPicker {
         // Chọn Thinking level nếu được yêu cầu và có submenu.
         let mut thinking_selected = effort_already_matches;
         if let Some(effort) = target.reasoning_effort {
-            if !thinking_selected {
-                thinking_selected = try_select_thinking_level(
+            if !thinking_selected && !skip_reopen_for_thinking {
+                match try_select_thinking_level(
                     session,
                     driver,
                     effort,
@@ -378,7 +464,21 @@ impl GeminiCapabilityPicker {
                     &menu_open_js,
                     &policy,
                 )
-                .await;
+                .await
+                {
+                    ThinkingSelectOutcome::Selected => {
+                        thinking_selected = true;
+                        if !is_auto_target {
+                            clear_known_without_thinking_level(profile_id, &clean_slug);
+                        }
+                    }
+                    ThinkingSelectOutcome::TriggerMissing => {
+                        if !is_auto_target {
+                            mark_known_without_thinking_level(profile_id, &clean_slug);
+                        }
+                    }
+                    ThinkingSelectOutcome::Failed => {}
+                }
             }
         }
 
@@ -394,6 +494,8 @@ impl GeminiCapabilityPicker {
 struct MatchedModelItem {
     is_quota_locked: bool,
     element_expr: Option<String>,
+    item_count: usize,
+    has_thinking_trigger: bool,
 }
 
 /// Thời gian tối đa chờ nút `bard-mode-menu-button` hydrate trên tab mới (chọn model cụ thể).
@@ -430,10 +532,26 @@ async fn wait_for_model_item_state(
     interval: Duration,
 ) -> Result<MatchedModelItem, HubError> {
     let deadline = std::time::Instant::now() + timeout;
+    let mut stable_non_auto_polls: u8 = 0;
+    let mut prev_item_count: usize = 0;
     loop {
         let info = find_model_item_state(session, clean_slug, is_auto).await?;
         if info.is_quota_locked || info.element_expr.is_some() {
             return Ok(info);
+        }
+        if is_auto && info.item_count >= 2 {
+            if info.item_count == prev_item_count {
+                stable_non_auto_polls = stable_non_auto_polls.saturating_add(1);
+            } else {
+                prev_item_count = info.item_count;
+                stable_non_auto_polls = 1;
+            }
+            if should_stop_waiting_auto_item(is_auto, info.item_count, stable_non_auto_polls) {
+                return Ok(info);
+            }
+        } else {
+            prev_item_count = info.item_count;
+            stable_non_auto_polls = 0;
         }
         if std::time::Instant::now() >= deadline {
             return Ok(info);
@@ -475,23 +593,21 @@ async fn read_menu_item_labels(session: &CdpPageSession) -> Vec<String> {
     session.eval_read_state(&js).await.unwrap_or_default()
 }
 
-async fn find_model_item_state(
-    session: &CdpPageSession,
-    clean_slug: &str,
-    is_auto: bool,
-) -> Result<MatchedModelItem, HubError> {
+fn build_model_item_probe_js(clean_slug: &str, is_auto: bool) -> String {
     let menu_json = serde_json::to_string(GEMINI_MODE_MENU).unwrap_or_default();
     let radio_json = serde_json::to_string(GEMINI_MODE_RADIO_ITEM).unwrap_or_default();
     let slug_json = serde_json::to_string(clean_slug).unwrap_or_default();
     let is_auto_js = if is_auto { "true" } else { "false" };
     let visible_menu_expr = js_find_visible_mode_menu(&menu_json);
+    let thinking_trig_expr = js_find_thinking_trigger_expr(&visible_menu_expr);
 
-    let js = format!(
+    format!(
         r#"(() => {{
   const menu = {visible_menu_expr};
-  if (!menu) return {{ foundIndex: -1, isQuotaLocked: false }};
+  if (!menu) return {{ foundIndex: -1, isQuotaLocked: false, itemCount: 0, hasThinkingTrigger: false }};
   const items = Array.from(menu.querySelectorAll({radio_json}))
     .filter((el) => !el.closest('.submenu-container, [data-nested]'));
+  const hasThinkingTrigger = Boolean(({thinking_trig_expr}));
   const targetSlug = {slug_json};
   const isAuto = {is_auto_js};
   for (let i = 0; i < items.length; i += 1) {{
@@ -506,18 +622,33 @@ async fn find_model_item_state(
         modeId.startsWith('upsell_') ||
         el.getAttribute('aria-disabled') === 'true' ||
         el.hasAttribute('disabled');
-      return {{ foundIndex: i, isQuotaLocked: locked }};
+      return {{ foundIndex: i, isQuotaLocked: locked, itemCount: items.length, hasThinkingTrigger }};
     }}
   }}
-  return {{ foundIndex: -1, isQuotaLocked: false }};
+  return {{ foundIndex: -1, isQuotaLocked: false, itemCount: items.length, hasThinkingTrigger }};
 }})()"#
-    );
+    )
+}
+
+async fn find_model_item_state(
+    session: &CdpPageSession,
+    clean_slug: &str,
+    is_auto: bool,
+) -> Result<MatchedModelItem, HubError> {
+    let menu_json = serde_json::to_string(GEMINI_MODE_MENU).unwrap_or_default();
+    let radio_json = serde_json::to_string(GEMINI_MODE_RADIO_ITEM).unwrap_or_default();
+    let visible_menu_expr = js_find_visible_mode_menu(&menu_json);
+    let js = build_model_item_probe_js(clean_slug, is_auto);
 
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct ProbeRes {
         found_index: i64,
         is_quota_locked: bool,
+        #[serde(default)]
+        item_count: usize,
+        #[serde(default)]
+        has_thinking_trigger: bool,
     }
 
     let res: ProbeRes = session.eval_read_state(&js).await?;
@@ -533,6 +664,8 @@ async fn find_model_item_state(
     Ok(MatchedModelItem {
         is_quota_locked: res.is_quota_locked,
         element_expr,
+        item_count: res.item_count,
+        has_thinking_trigger: res.has_thinking_trigger,
     })
 }
 
@@ -643,14 +776,14 @@ async fn try_select_thinking_level(
     visible_menu_expr: &str,
     menu_open_js: &str,
     policy: &VerifiedClickPolicy,
-) -> bool {
+) -> ThinkingSelectOutcome {
     // 2a. Sau khi chọn model (vd Helium), Gemini tự đóng Mode Picker -> mở lại nếu cần.
     let menu_open: bool = session.eval_read_state(menu_open_js).await.unwrap_or(false);
     if !menu_open {
         tokio::time::sleep(Duration::from_millis(120)).await;
         if let Err(err) = ensure_mode_menu_open(session, trig_expr, menu_open_js, policy).await {
             tracing::warn!(%err, ?effort, "Không mở lại được Mode Picker để chọn Thinking level");
-            return false;
+            return ThinkingSelectOutcome::Failed;
         }
         tokio::time::sleep(Duration::from_millis(120)).await;
     }
@@ -679,12 +812,12 @@ async fn try_select_thinking_level(
             });
     if !trig_probe.found {
         tracing::debug!(?effort, "Mode Picker không có mục Thinking level (bỏ qua)");
-        return false;
+        return ThinkingSelectOutcome::TriggerMissing;
     }
 
-    // 2c. Fast-path bên trong menu: nếu mức hiện tại đã khớp thì trả true luôn (0 click thừa).
+    // 2c. Fast-path bên trong menu: nếu mức hiện tại đã khớp thì trả Selected luôn (0 click thừa).
     if parse_effort_from_ui_text(&trig_probe.text) == Some(effort) {
-        return true;
+        return ThinkingSelectOutcome::Selected;
     }
 
     let submenu_expr = js_find_thinking_submenu_expr(visible_menu_expr);
@@ -838,11 +971,11 @@ async fn try_select_thinking_level(
             idx = sub_probe.idx,
             "Không mở được hoặc không tìm thấy mục trong submenu Thinking level"
         );
-        return false;
+        return ThinkingSelectOutcome::Failed;
     }
 
     if sub_probe.checked {
-        return true;
+        return ThinkingSelectOutcome::Selected;
     }
 
     // 2f. Click chọn effort + post-condition tương thích cửa sổ hẹp (không chỉ đòi chữ trên header).
@@ -907,7 +1040,7 @@ async fn try_select_thinking_level(
         })
         .await;
     if clicked.is_ok() {
-        return true;
+        return ThinkingSelectOutcome::Selected;
     }
 
     let fallback_click_js = format!(
@@ -920,8 +1053,10 @@ async fn try_select_thinking_level(
     let ok = verify_effort_applied().await;
     if !ok {
         tracing::warn!(?effort, "Không xác nhận được Thinking level sau khi click");
+        ThinkingSelectOutcome::Failed
+    } else {
+        ThinkingSelectOutcome::Selected
     }
-    ok
 }
 
 /// Đoạn JS chọn nút Mode Picker theo đúng thứ tự ưu tiên (tránh fallback `aria-label` bắt nhầm nút khác
@@ -1097,5 +1232,49 @@ mod tests {
         assert!(sub_js.contains("[role=\"menu\"][data-nested]"));
         assert!(sub_js.contains("m !== mainMenu"));
         assert!(sub_js.contains("matchingRadios.length >= 2"));
+    }
+
+    #[test]
+    fn stops_waiting_early_when_auto_absent_from_populated_menu() {
+        assert!(!should_stop_waiting_auto_item(false, 2, 2));
+        assert!(!should_stop_waiting_auto_item(true, 1, 3));
+        assert!(!should_stop_waiting_auto_item(true, 2, 1));
+        assert!(should_stop_waiting_auto_item(true, 2, 2));
+        assert!(should_stop_waiting_auto_item(true, 3, 2));
+    }
+
+    #[test]
+    fn skips_reopen_for_thinking_only_when_current_model_is_non_auto() {
+        assert!(should_skip_reopen_for_thinking(false, 2, false));
+        assert!(!should_skip_reopen_for_thinking(true, 2, false));
+        assert!(!should_skip_reopen_for_thinking(false, 0, false));
+        assert!(!should_skip_reopen_for_thinking(false, 2, true));
+    }
+
+    #[test]
+    fn caches_missing_thinking_level_per_profile_and_model() {
+        let profile = "test-no-thinking-profile-u4";
+        clear_known_without_thinking_level(profile, "helium");
+        clear_known_without_thinking_level(profile, "neon");
+        assert!(!is_known_without_thinking_level(profile, "helium"));
+
+        mark_known_without_thinking_level(profile, "Helium");
+        assert!(is_known_without_thinking_level(profile, "helium"));
+        assert!(is_known_without_thinking_level(
+            " TEST-NO-THINKING-PROFILE-U4 ",
+            "HELIUM"
+        ));
+        assert!(!is_known_without_thinking_level(profile, "neon"));
+
+        clear_known_without_thinking_level(profile, "helium");
+        assert!(!is_known_without_thinking_level(profile, "helium"));
+    }
+
+    #[test]
+    fn model_item_probe_js_reports_item_count_and_thinking_trigger() {
+        let js = build_model_item_probe_js("helium", false);
+        assert!(js.contains("itemCount: items.length"));
+        assert!(js.contains("hasThinkingTrigger"));
+        assert!(js.contains("thinking\\s*level"));
     }
 }
