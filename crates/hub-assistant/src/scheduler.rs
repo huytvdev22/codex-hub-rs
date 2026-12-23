@@ -395,6 +395,20 @@ pub fn validate_pre_script_name(raw: &str) -> Result<PathBuf, String> {
     Ok(rel.to_path_buf())
 }
 
+fn to_node_path(p: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let s = p.to_string_lossy();
+        if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{rest}"));
+        }
+        if let Some(rest) = s.strip_prefix(r"\\?\") {
+            return PathBuf::from(rest);
+        }
+    }
+    p.to_path_buf()
+}
+
 /// Chạy `pre_script` bằng `node` với timeout 60s, cắt output ≤ 12.000 ký tự.
 pub async fn run_pre_script(hub_home: &Path, script_rel: &str) -> Result<String, String> {
     let rel = validate_pre_script_name(script_rel)?;
@@ -409,9 +423,11 @@ pub async fn run_pre_script(hub_home: &Path, script_rel: &str) -> Result<String,
         return Err("`pre_script` nằm ngoài ~/.codex-hub/scripts/.".to_string());
     }
 
+    let node_script = to_node_path(&canonical_script);
+    let node_root = to_node_path(&canonical_root);
     let mut cmd = Command::new("node");
-    cmd.arg(&canonical_script)
-        .current_dir(&canonical_root)
+    cmd.arg(&node_script)
+        .current_dir(&node_root)
         .kill_on_drop(true)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())

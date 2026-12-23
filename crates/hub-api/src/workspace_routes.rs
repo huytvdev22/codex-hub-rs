@@ -1561,8 +1561,19 @@ pub async fn admin_project_terminal_run(
             c.args(["-NoProfile", "-Command", &command_text]);
             c
         } else {
-            let mut c = TokioCommand::new("/bin/zsh");
-            c.args(["-lc", &wrapped_cmd]);
+            let shell = if std::path::Path::new("/bin/zsh").is_file() {
+                "/bin/zsh"
+            } else if std::path::Path::new("/bin/bash").is_file() {
+                "/bin/bash"
+            } else {
+                "/bin/sh"
+            };
+            let mut c = TokioCommand::new(shell);
+            if shell == "/bin/sh" {
+                c.args(["-c", &wrapped_cmd]);
+            } else {
+                c.args(["-lc", &wrapped_cmd]);
+            }
             c
         };
         cmd.current_dir(&effective_cwd)

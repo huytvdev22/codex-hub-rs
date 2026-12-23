@@ -138,6 +138,22 @@ jobs:
           includeDebug: false
           includeUpdaterJson: false
 
+      - name: Tag macOS updater archives with target architecture
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          MAC_DIR="apps/hub-desktop/src-tauri/target/${{ matrix.target }}/release/bundle/macos"
+          if [ -d "$MAC_DIR" ]; then
+            for f in "$MAC_DIR"/*.app.tar.gz; do
+              [ -f "$f" ] || continue
+              mv -v "$f" "$MAC_DIR/Codex.Hub_${{ matrix.target }}.app.tar.gz"
+            done
+            for f in "$MAC_DIR"/*.app.tar.gz.sig; do
+              [ -f "$f" ] || continue
+              mv -v "$f" "$MAC_DIR/Codex.Hub_${{ matrix.target }}.app.tar.gz.sig"
+            done
+          fi
+
       - uses: actions/upload-artifact@v4
         with:
           name: release-desktop-${{ matrix.target }}
@@ -176,6 +192,14 @@ jobs:
         run: |
           mkdir -p release-flat
           find release-assets -type f -print0 | xargs -0 -I{} mv -v "{}" release-flat/
+          for f in release-flat/*; do
+            [ -f "$f" ] || continue
+            base="$(basename "$f")"
+            clean="${base// /.}"
+            if [ "$base" != "$clean" ]; then
+              mv -v "$f" "release-flat/$clean"
+            fi
+          done
           TAG="${GITHUB_REF_NAME}"
           VERSION="${TAG#v}"
           BASE_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}"
