@@ -235,9 +235,8 @@ impl GeminiCapabilityPicker {
 
         // Mở Mode Picker menu với VerifiedCdpClick (ưu tiên nút trigger đang hit-testable — tránh trúng nút bị ẩn/inert khi thu hẹp cửa sổ).
         let trig_expr = visible_trigger_element_expr();
-        let menu_open_js = format!(
-            "(() => {{ const m = document.querySelector({menu_json}); if (!m) return false; const st = getComputedStyle(m); return st.display !== 'none' && st.visibility !== 'hidden'; }})()"
-        );
+        let visible_menu_expr = js_find_visible_mode_menu(&menu_json);
+        let menu_open_js = format!("Boolean({visible_menu_expr})");
         if let Err(click_err) =
             VerifiedCdpClick::click_element_expr(session, &trig_expr, None, &policy, || async {
                 let is_open: bool = session
@@ -264,7 +263,9 @@ impl GeminiCapabilityPicker {
                 .await
                 .unwrap_or(false);
             if !is_open_after_fallback {
-                return Err(click_err);
+                return Err(HubError::Upstream(format!(
+                    "Không mở được Mode Picker Gemini: {click_err}"
+                )));
             }
         }
 
@@ -292,7 +293,7 @@ impl GeminiCapabilityPicker {
                 });
             }
             if let Some(target_expr) = match_info.element_expr {
-                let _ = VerifiedCdpClick::click_element_expr(
+                let item_click_res = VerifiedCdpClick::click_element_expr(
                     session,
                     &target_expr,
                     None,
@@ -324,7 +325,45 @@ impl GeminiCapabilityPicker {
                         })
                     },
                 )
-                .await?;
+                .await;
+                if let Err(click_err) = item_click_res {
+                    let dom_click_js = format!(
+                        "(() => {{ const el = ({target_expr}); if (!el) return false; try {{ el.click(); return true; }} catch {{ return false; }} }})()"
+                    );
+                    let _: Result<bool, _> = session
+                        .eval_json(&dom_click_js, Duration::from_secs(2))
+                        .await;
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    let s = read_trigger_snapshot(session)
+                        .await
+                        .unwrap_or(TriggerSnapshot {
+                            visible: false,
+                            disabled: false,
+                            primary_text: String::new(),
+                            secondary_text: String::new(),
+                            aria_label: String::new(),
+                            raw_text: String::new(),
+                        });
+                    let text = format!("{} {} {}", s.primary_text, s.secondary_text, s.raw_text);
+                    let matched_after_fallback = if is_auto_target {
+                        is_auto_mode_label(&text)
+                    } else {
+                        strip_gemini_ui_icon_tokens(&text)
+                            .to_ascii_lowercase()
+                            .contains(&clean_slug)
+                    };
+                    let menu_closed_after_fallback = !session
+                        .eval_read_state::<bool>(&menu_open_js)
+                        .await
+                        .unwrap_or(false);
+                    if !matched_after_fallback && !menu_closed_after_fallback {
+                        close_menu_escape(session).await;
+                        return Err(HubError::Upstream(format!(
+                            "Không bấm được mục model '{}' trong Mode Picker: {click_err}",
+                            target.model_slug
+                        )));
+                    }
+                }
                 model_selected = true;
             } else if !is_auto_target {
                 let labels = read_menu_item_labels(session).await;
@@ -409,12 +448,29 @@ async fn wait_for_model_item_state(
     }
 }
 
+fn js_find_visible_mode_menu(menu_json: &str) -> String {
+    format!(
+        r#"(() => {{
+  const menus = Array.from(document.querySelectorAll({menu_json}));
+  for (const m of menus) {{
+    const r = m.getBoundingClientRect();
+    const st = getComputedStyle(m);
+    if (r.width > 0 && r.height > 0 && st.display !== 'none' && st.visibility !== 'hidden') {{
+      return m;
+    }}
+  }}
+  return document.querySelector({menu_json});
+}})()"#
+    )
+}
+
 async fn read_menu_item_labels(session: &CdpPageSession) -> Vec<String> {
     let menu_json = serde_json::to_string(GEMINI_MODE_MENU).unwrap_or_default();
     let radio_json = serde_json::to_string(GEMINI_MODE_RADIO_ITEM).unwrap_or_default();
+    let visible_menu_expr = js_find_visible_mode_menu(&menu_json);
     let js = format!(
         r#"(() => {{
-  const menu = document.querySelector({menu_json});
+  const menu = {visible_menu_expr};
   if (!menu) return [];
   return Array.from(menu.querySelectorAll({radio_json}))
     .filter((el) => !el.closest('.submenu-container, [data-nested]'))
@@ -434,10 +490,11 @@ async fn find_model_item_state(
     let radio_json = serde_json::to_string(GEMINI_MODE_RADIO_ITEM).unwrap_or_default();
     let slug_json = serde_json::to_string(clean_slug).unwrap_or_default();
     let is_auto_js = if is_auto { "true" } else { "false" };
+    let visible_menu_expr = js_find_visible_mode_menu(&menu_json);
 
     let js = format!(
         r#"(() => {{
-  const menu = document.querySelector({menu_json});
+  const menu = {visible_menu_expr};
   if (!menu) return {{ foundIndex: -1, isQuotaLocked: false }};
   const items = Array.from(menu.querySelectorAll({radio_json}))
     .filter((el) => !el.closest('.submenu-container, [data-nested]'));
@@ -472,7 +529,7 @@ async fn find_model_item_state(
     let res: ProbeRes = session.eval_read_state(&js).await?;
     let element_expr = if res.found_index >= 0 {
         Some(format!(
-            "Array.from((document.querySelector({menu_json}) || document).querySelectorAll({radio_json})).filter((el) => !el.closest('.submenu-container, [data-nested]'))[{}]",
+            "(() => {{ const menu = ({visible_menu_expr}) || document; const el = Array.from(menu.querySelectorAll({radio_json})).filter((item) => !item.closest('.submenu-container, [data-nested]'))[{}]; if (el && typeof el.scrollIntoView === 'function') {{ try {{ el.scrollIntoView({{ block: 'center', inline: 'center', behavior: 'instant' }}); }} catch {{}} }} return el || null; }})()",
             res.found_index
         ))
     } else {
@@ -721,5 +778,14 @@ mod tests {
         assert!(js.contains("document.elementFromPoint(x, y)"));
         assert!(js.contains("isHitTestable"));
         assert!(js.contains("pointerEvents"));
+    }
+
+    #[test]
+    fn visible_mode_menu_finder_uses_query_selector_all_and_visibility() {
+        let js = js_find_visible_mode_menu("\"[role='menu']\"");
+        assert!(js.contains("querySelectorAll"));
+        assert!(js.contains("getBoundingClientRect"));
+        assert!(js.contains("display !== 'none'"));
+        assert!(js.contains("visibility !== 'hidden'"));
     }
 }
