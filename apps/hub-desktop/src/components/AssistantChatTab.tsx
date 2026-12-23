@@ -1645,6 +1645,38 @@ export function AssistantChatTab({
 
       const localTurn = localLiveByThreadRef.current[targetTid];
       if (localTurn) {
+        // Giữ lại ngay các bước/tool đã render khi bấm Stop (tránh xóa trắng giao diện).
+        const hasPartial =
+          localTurn.tools.length > 0 ||
+          localTurn.steps.length > 0 ||
+          localTurn.attachments.length > 0;
+        if (hasPartial && activeThreadIdRef.current === targetTid) {
+          const toolSummary =
+            localTurn.steps.length > 0
+              ? JSON.stringify({
+                  version: 2,
+                  steps: localTurn.steps,
+                  tools: localTurn.tools,
+                })
+              : JSON.stringify(localTurn.tools);
+          const partialMsg: AssistantMessageItem = {
+            id: -Date.now(),
+            threadId: targetTid,
+            role: "assistant",
+            source: localTurn.source || "desktop",
+            content: isVi
+              ? `Đã dừng giữa chừng (đã chạy ${localTurn.tools.length} lệnh/công cụ). Nhắn "check tiếp" hoặc "tiếp tục" để AI làm tiếp từ tiến độ này.`
+              : `Stopped mid-turn (${localTurn.tools.length} tool call(s) completed). Send "continue" to resume from this progress.`,
+            toolSummary,
+            attachments: localTurn.attachments,
+            model: localTurn.model || null,
+            reasoningEffort: null,
+            workedMs: Math.max(0, Date.now() - localTurn.startedAtMs),
+            createdAtMs: Date.now(),
+          };
+          setMessages((prev) => [...prev.filter((m) => m.id > 0), partialMsg]);
+        }
+
         abortByThreadRef.current.get(targetTid)?.abort();
         abortByThreadRef.current.delete(targetTid);
         if (localTurn.turnId) {
@@ -1656,6 +1688,21 @@ export function AssistantChatTab({
           delete next[targetTid];
           return next;
         });
+        if (hasPartial && activeThreadIdRef.current === targetTid) {
+          window.setTimeout(() => {
+            if (activeThreadIdRef.current !== targetTid) return;
+            void hubApi
+              .listAssistantMessages(targetTid, undefined, 10)
+              .then((res) => {
+                if (activeThreadIdRef.current !== targetTid) return;
+                setMessages((prev) => {
+                  const clean = prev.filter((m) => m.id > 0);
+                  return mergeMessagesById(clean, res.data);
+                });
+              })
+              .catch(() => undefined);
+          }, 400);
+        }
         return;
       }
 
@@ -1666,7 +1713,7 @@ export function AssistantChatTab({
           .catch((e: unknown) => notify((e as Error).message));
       }
     },
-    [remoteLiveByThread, notify],
+    [remoteLiveByThread, notify, isVi],
   );
 
   const executeSlashCommand = useCallback(

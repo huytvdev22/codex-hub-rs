@@ -1630,7 +1630,59 @@ impl AssistantService {
                     out.is_ok(),
                 );
             }
-            let out = out?;
+            let out = match out {
+                Ok(v) => v,
+                Err(err) => {
+                    // Lưu lại tiến độ tool/steps dở dang vào SQLite khi người dùng dừng hoặc lỗi giữa chừng
+                    // để UI không mất kết quả và lượt sau ("check tiếp") AI vẫn nhớ các bước đã chạy.
+                    if !tool_events.is_empty()
+                        || !active_steps.is_empty()
+                        || !collected_assistant_atts.is_empty()
+                    {
+                        let err_lower = err.to_string().to_lowercase();
+                        let is_cancel = err_lower.contains("cancel")
+                            || err_lower.contains("đã hủy")
+                            || err_lower.contains("bị hủy")
+                            || err_lower.contains("đã dừng");
+                        let summary_json = if active_steps.is_empty() {
+                            serde_json::to_string(&tool_events).ok()
+                        } else {
+                            serde_json::to_string(&json!({
+                                "version": 2,
+                                "steps": active_steps,
+                                "tools": tool_events,
+                            }))
+                            .ok()
+                        };
+                        let partial_text = if is_cancel {
+                            format!(
+                                "Đã dừng giữa chừng (đã chạy {} lệnh/công cụ). Nhắn \"check tiếp\" hoặc \"tiếp tục\" để AI làm tiếp từ tiến độ này.",
+                                tool_events.len()
+                            )
+                        } else {
+                            format!(
+                                "Lượt chạy bị gián đoạn (đã chạy {} lệnh/công cụ): {err}",
+                                tool_events.len()
+                            )
+                        };
+                        let used_effort = effort_opt.unwrap_or_else(|| "default".to_string());
+                        if let Some(s) = self.store.as_ref() {
+                            let _ = s.append_message(NewAssistantMessage {
+                                thread_id: &scoped_thread_id,
+                                role: "assistant",
+                                source: source_label,
+                                content: &partial_text,
+                                tool_summary: summary_json.as_deref(),
+                                attachments: &collected_assistant_atts,
+                                model: Some(&model),
+                                reasoning_effort: Some(&used_effort),
+                                worked_ms: Some(started.elapsed().as_millis() as u64),
+                            });
+                        }
+                    }
+                    return Err(err);
+                }
+            };
 
             match out {
                 TurnOutcome::FinalAnswer {
