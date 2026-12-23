@@ -865,13 +865,28 @@ export function AssistantChatTab({
       setLoadingMessages(true);
       setHasMoreHistory(false);
       pendingScrollRestoreRef.current = null;
+      scrollToBottomOnNextRenderRef.current = true;
+      isNearBottomRef.current = true;
+      setShowScrollBottom(false);
       try {
         const res = await hubApi.listAssistantMessages(threadId, undefined, PAGE_SIZE);
         if (activeThreadIdRef.current !== threadId) return;
         setMessages(res.data);
         setHasMoreHistory(res.data.length >= PAGE_SIZE);
         scrollToBottomOnNextRenderRef.current = true;
+        // Cuộn lại sau 1–2 frame để bù chiều cao khi Markdown/code block/ảnh render xong.
+        window.requestAnimationFrame(() => {
+          if (activeThreadIdRef.current !== threadId) return;
+          const el = messagesContainerRef.current;
+          if (el && isNearBottomRef.current) el.scrollTop = el.scrollHeight;
+          window.requestAnimationFrame(() => {
+            if (activeThreadIdRef.current !== threadId) return;
+            const el2 = messagesContainerRef.current;
+            if (el2 && isNearBottomRef.current) el2.scrollTop = el2.scrollHeight;
+          });
+        });
       } catch (e) {
+        scrollToBottomOnNextRenderRef.current = false;
         notify(t("assistant.chat.loadMsgErr").replace("{e}", (e as Error).message));
       } finally {
         if (activeThreadIdRef.current === threadId) {
@@ -922,11 +937,12 @@ export function AssistantChatTab({
       isNearBottomRef.current = true;
       setShowScrollBottom(false);
     }
-  }, [messages.length, loadingMessages]);
+  }, [activeThreadId, messages, loadingMessages]);
 
   const handleMessagesScroll = useCallback(() => {
     const el = messagesContainerRef.current;
     if (!el) return;
+    if (scrollToBottomOnNextRenderRef.current) return;
     const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
     const nearBottom = distFromBottom < 220;
     isNearBottomRef.current = nearBottom;
