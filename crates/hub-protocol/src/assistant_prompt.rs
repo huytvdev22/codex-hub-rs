@@ -7,7 +7,7 @@ use crate::assistant_catalog::{
     AssistantToolDelta,
 };
 use crate::assistant_templates::{
-    build_assistant_protocol_with_capabilities, build_assistant_structured_json_protocol,
+    build_assistant_protocol_for_tools, build_assistant_structured_json_protocol,
     ASSISTANT_CONVERSATION_HINT, ASSISTANT_CONVERSATION_TEXT_ONLY_HINT,
     ASSISTANT_IMAGE_ATTACHMENT_HINT, ASSISTANT_MCP_TOOL_RESULT_HEADER,
     ASSISTANT_MCP_TOOL_TURN_ANCHOR, ASSISTANT_TOOL_ERROR_HEADER, ASSISTANT_TOOL_RESULT_HEADER,
@@ -332,6 +332,7 @@ impl AssistantPromptCompiler {
         let has_any_tools = input.has_tool_executor && !visible_tools.is_empty();
         let has_coding_tools = has_any_tools && has_coding_shell_or_patch_tool(&visible_tools);
         let has_apply_patch = has_any_tools && has_named_tool(&visible_tools, "apply_patch");
+        let has_read_file = has_any_tools && has_named_tool(&visible_tools, "read_file");
         let has_deferred = input.has_tool_executor && !req.deferred_namespaces.is_empty();
         let allow_tools_describe = input.has_tool_executor && input.allow_tools_describe;
         let allow_skills_describe = input.has_tool_executor && input.allow_skills_describe;
@@ -516,11 +517,12 @@ impl AssistantPromptCompiler {
             )
         });
 
-        let protocol_text = build_assistant_protocol_with_capabilities(
+        let protocol_text = build_assistant_protocol_for_tools(
             has_coding_tools,
             has_any_tools,
             has_apply_patch,
             has_deferred,
+            has_read_file,
         );
         let conv_hint = if has_any_tools {
             ASSISTANT_CONVERSATION_HINT
@@ -1095,5 +1097,28 @@ mod tests {
         assert!(rendered.contains("- Dự án: agy"));
         assert!(rendered.contains("- Cá nhân: hub-skill, custom-skill, gemini-image"));
         assert!(!rendered.contains("openai-docs"));
+    }
+
+    #[test]
+    fn cron_safe_mode_with_read_file_explains_local_file_access() {
+        let mut req = base_req();
+        req.latest_user_instruction = Some("Đọc logs.txt và tóm tắt.".into());
+        req.tools = vec![
+            fn_tool(
+                "read_file",
+                "Đọc tệp văn bản",
+                json!({ "type": "object", "required": ["path"], "properties": { "path": { "type": "string" } } }),
+            ),
+            fn_tool(
+                "memory_manage",
+                "Tìm kiếm bộ nhớ",
+                json!({ "type": "object", "required": ["action"], "properties": { "action": { "type": "string" } } }),
+            ),
+        ];
+        let out = AssistantPromptCompiler::compile(&AssistantPromptCompileInput::new(&req, true));
+        assert!(out
+            .final_prompt
+            .contains("có sẵn `read_file` để đọc tệp văn bản trên máy"));
+        assert!(!out.final_prompt.contains("exec_command"));
     }
 }

@@ -109,7 +109,11 @@ pub fn build_learning_tool_schemas(
                     "cronOrTime": { "type": "string", "description": "Cron 5 trường ('0 8 * * *'), interval ('every 2h', '30m') hoặc ISO ('2026-12-23T08:00')." },
                     "prompt": { "type": "string", "description": "Yêu cầu Assistant sẽ chạy khi đến giờ." },
                     "timezone": { "type": "string", "description": "Múi giờ (mặc định Asia/Ho_Chi_Minh)." },
-                    "preScript": { "type": "string", "description": "Tên file .mjs trong ~/.codex-hub/scripts/ (tùy chọn)." },
+                    "preScript": { "type": "string", "description": "Tên file .mjs trong ~/.codex-hub/scripts/ (chạy bằng Node.js; không nhận lệnh shell thô)." },
+                    "preCommand": { "type": "string", "description": "Lệnh shell/PowerShell inline chạy trước khi gọi AI (chỉ hoạt động khi allowExec=true)." },
+                    "replyToCurrentThread": { "type": "boolean", "description": "Mặc định true khi tạo từ Desktop chat để gửi kết quả thẳng về luồng hiện tại; false để tách luồng CRON riêng." },
+                    "targetThreadId": { "type": "string", "description": "ID thread đích cụ thể để gửi kết quả (tùy chọn)." },
+                    "allowExec": { "type": "boolean", "description": "Cho phép phiên Cron chạy exec_command / preCommand (chỉ bật được khi phiên hiện tại đang bật Full access; mặc định false)." },
                     "deliveryMode": { "type": "string", "enum": ["telegram", "desktop_only"] },
                     "graceMinutes": { "type": "integer", "description": "Cửa sổ chạy bù theo phút (0 = bỏ qua nếu lỡ)." }
                 }
@@ -355,6 +359,8 @@ pub async fn execute_cronjob_manage(
     args: &Value,
     default_chat_id: Option<i64>,
     default_topic_id: Option<i64>,
+    current_thread_id: Option<&str>,
+    allow_exec_from_session: bool,
 ) -> Result<String, String> {
     let store: ScheduleStore = assistant.schedules();
     let action = args
@@ -395,6 +401,52 @@ pub async fn execute_cronjob_manage(
                 .and_then(Value::as_str)
                 .unwrap_or("");
             let prompt = args.get("prompt").and_then(Value::as_str).unwrap_or("");
+            let delivery_mode_raw = args
+                .get("deliveryMode")
+                .or_else(|| args.get("delivery_mode"))
+                .and_then(Value::as_str);
+            let is_desktop_mode = delivery_mode_raw.is_some_and(|dm| {
+                dm.eq_ignore_ascii_case("desktop_only") || dm.eq_ignore_ascii_case("desktop")
+            });
+            let reply_to_current = args
+                .get("replyToCurrentThread")
+                .or_else(|| args.get("reply_to_current_thread"))
+                .and_then(Value::as_bool);
+            let explicit_target = args
+                .get("targetThreadId")
+                .or_else(|| args.get("target_thread_id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let target_thread_id = explicit_target.or_else(|| {
+                let cur = current_thread_id?.trim();
+                if cur.is_empty() {
+                    return None;
+                }
+                let should_attach = match reply_to_current {
+                    Some(flag) => flag,
+                    None => is_desktop_mode || cur.starts_with("assistant:desk_"),
+                };
+                should_attach.then(|| cur.to_string())
+            });
+            let requested_allow_exec = args
+                .get("allowExec")
+                .or_else(|| args.get("allow_exec"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if requested_allow_exec && !allow_exec_from_session {
+                return Err(
+                    "Không thể bật `allowExec = true` khi phiên hiện tại chưa bật Full access."
+                        .to_string(),
+                );
+            }
+            let allow_exec = requested_allow_exec && allow_exec_from_session;
+            let pre_command = args
+                .get("preCommand")
+                .or_else(|| args.get("pre_command"))
+                .and_then(Value::as_str)
+                .map(str::to_string);
             let created = store
                 .create(NewScheduleInput {
                     title: title.to_string(),
@@ -413,11 +465,9 @@ pub async fn execute_cronjob_manage(
                         .or_else(|| args.get("pre_script"))
                         .and_then(Value::as_str)
                         .map(str::to_string),
-                    delivery_mode: args
-                        .get("deliveryMode")
-                        .or_else(|| args.get("delivery_mode"))
-                        .and_then(Value::as_str)
-                        .map(str::to_string),
+                    pre_command,
+                    target_thread_id,
+                    delivery_mode: delivery_mode_raw.map(str::to_string),
                     delivery_chat_id: args
                         .get("deliveryChatId")
                         .and_then(Value::as_i64)
@@ -431,13 +481,16 @@ pub async fn execute_cronjob_manage(
                         .or_else(|| args.get("grace_minutes"))
                         .and_then(Value::as_u64)
                         .map(|n| n as u32),
-                    // Bảo mật: không cho Assistant tự bật allow_exec khi tạo lịch từ chat.
-                    allow_exec: false,
+                    allow_exec,
                     enabled: true,
                 })
                 .map_err(|e| e.to_string())?;
+            let target_note = match created.target_thread_id.as_deref() {
+                Some(tid) => format!(" → gửi về thread `{tid}`"),
+                None => String::new(),
+            };
             Ok(format!(
-                "Đã tạo lịch chạy `{}` (**{}**): `{}` ({}).",
+                "Đã tạo lịch chạy `{}` (**{}**): `{}` ({}){target_note}.",
                 created.id, created.title, created.cron_or_time, created.timezone
             ))
         }
@@ -475,12 +528,50 @@ pub async fn execute_cronjob_manage(
             {
                 job.timezone = tz.trim().to_string();
             }
-            if let Some(dm) = args.get("deliveryMode").and_then(Value::as_str) {
+            if let Some(dm) = args
+                .get("deliveryMode")
+                .or_else(|| args.get("delivery_mode"))
+                .and_then(Value::as_str)
+            {
                 job.delivery_mode = if dm.eq_ignore_ascii_case("desktop_only") {
                     "desktop_only".to_string()
                 } else {
                     "telegram".to_string()
                 };
+            }
+            if let Some(ps) = args
+                .get("preScript")
+                .or_else(|| args.get("pre_script"))
+                .and_then(Value::as_str)
+            {
+                job.pre_script = (!ps.trim().is_empty()).then(|| ps.trim().to_string());
+            }
+            if let Some(pc) = args
+                .get("preCommand")
+                .or_else(|| args.get("pre_command"))
+                .and_then(Value::as_str)
+            {
+                job.pre_command = (!pc.trim().is_empty()).then(|| pc.trim().to_string());
+            }
+            if let Some(tid) = args
+                .get("targetThreadId")
+                .or_else(|| args.get("target_thread_id"))
+                .and_then(Value::as_str)
+            {
+                job.target_thread_id = (!tid.trim().is_empty()).then(|| tid.trim().to_string());
+            }
+            if let Some(req_exec) = args
+                .get("allowExec")
+                .or_else(|| args.get("allow_exec"))
+                .and_then(Value::as_bool)
+            {
+                if req_exec && !allow_exec_from_session {
+                    return Err(
+                        "Không thể bật `allowExec = true` khi phiên hiện tại chưa bật Full access."
+                            .to_string(),
+                    );
+                }
+                job.allow_exec = req_exec;
             }
             let saved = store.update(job).map_err(|e| e.to_string())?;
             Ok(format!(

@@ -241,6 +241,8 @@ pub struct ScheduleEntryDto {
     pub enabled: bool,
     pub model: Option<String>,
     pub pre_script: Option<String>,
+    pub pre_command: Option<String>,
+    pub target_thread_id: Option<String>,
     pub delivery_mode: String,
     pub delivery_chat_id: Option<i64>,
     pub delivery_topic_id: Option<i64>,
@@ -265,6 +267,8 @@ impl From<ScheduleEntry> for ScheduleEntryDto {
             enabled: s.enabled,
             model: s.model,
             pre_script: s.pre_script,
+            pre_command: s.pre_command,
+            target_thread_id: s.target_thread_id,
             delivery_mode: s.delivery_mode,
             delivery_chat_id: s.delivery_chat_id,
             delivery_topic_id: s.delivery_topic_id,
@@ -298,6 +302,10 @@ pub struct UpsertScheduleRequest {
     pub model: Option<String>,
     #[serde(default)]
     pub pre_script: Option<String>,
+    #[serde(default)]
+    pub pre_command: Option<String>,
+    #[serde(default)]
+    pub target_thread_id: Option<String>,
     #[serde(default)]
     pub delivery_mode: Option<String>,
     #[serde(default)]
@@ -1007,6 +1015,8 @@ pub async fn admin_create_schedule(
         prompt: req.prompt,
         model: req.model,
         pre_script: req.pre_script,
+        pre_command: req.pre_command,
+        target_thread_id: req.target_thread_id,
         delivery_mode: req.delivery_mode,
         delivery_chat_id: req.delivery_chat_id,
         delivery_topic_id: req.delivery_topic_id,
@@ -1054,6 +1064,8 @@ pub async fn admin_update_schedule(
     existing.prompt = req.prompt;
     existing.model = req.model.filter(|s| !s.trim().is_empty());
     existing.pre_script = req.pre_script.filter(|s| !s.trim().is_empty());
+    existing.pre_command = req.pre_command.filter(|s| !s.trim().is_empty());
+    existing.target_thread_id = req.target_thread_id.filter(|s| !s.trim().is_empty());
     if let Some(dm) = req.delivery_mode {
         existing.delivery_mode = if dm.eq_ignore_ascii_case("desktop_only") {
             "desktop_only".to_string()

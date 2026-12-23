@@ -47,12 +47,30 @@ pub fn build_assistant_protocol(has_coding_tools: bool, has_any_tools: bool) -> 
 }
 
 /// Bootstrap giao thức `FIRST_HANDSHAKE` theo đúng năng lực thực tế của phiên Assistant
-/// (tránh nhắc `apply_patch` khi phiên in-process không có `apply_patch`, và chỉ nhắc `tool_search` khi có Deferred MCP).
+/// (giữ nguyên chữ ký 4 tham số tương thích ngược).
 pub fn build_assistant_protocol_with_capabilities(
     has_coding_tools: bool,
     has_any_tools: bool,
     has_apply_patch: bool,
     has_deferred: bool,
+) -> String {
+    build_assistant_protocol_for_tools(
+        has_coding_tools,
+        has_any_tools,
+        has_apply_patch,
+        has_deferred,
+        has_coding_tools,
+    )
+}
+
+/// Bootstrap giao thức `FIRST_HANDSHAKE` phân biệt rõ `has_read_file` khi chạy Safe mode / Cron
+/// (không có shell/apply_patch nhưng VẪN có `read_file` cục bộ).
+pub fn build_assistant_protocol_for_tools(
+    has_coding_tools: bool,
+    has_any_tools: bool,
+    has_apply_patch: bool,
+    has_deferred: bool,
+    has_read_file: bool,
 ) -> String {
     if !has_any_tools {
         return build_text_only_chat_protocol();
@@ -68,11 +86,22 @@ pub fn build_assistant_protocol_with_capabilities(
         } else {
             ""
         };
+        let (bridge_intro, cap_note) = if has_read_file {
+            (
+                "Mình dùng ứng dụng Trợ lý cục bộ (Desktop/Telegram) làm cầu nối gọi các công cụ cục bộ (bao gồm `read_file` đọc tệp trên máy) và các công cụ MCP đã liệt kê bên dưới:",
+                "phiên này có sẵn `read_file` để đọc tệp văn bản trên máy nhưng chưa bật chạy shell hay sửa file cục bộ",
+            )
+        } else {
+            (
+                "Mình dùng ứng dụng Trợ lý cục bộ (Telegram) làm cầu nối gọi các công cụ MCP đã liệt kê bên dưới:",
+                "phiên này không hỗ trợ chạy shell hay sửa file cục bộ",
+            )
+        };
         return format!(
             "Lưu ý:\n\
-Mình dùng ứng dụng Trợ lý cục bộ (Telegram) làm cầu nối gọi các công cụ MCP đã liệt kê bên dưới:\n\
+{bridge_intro}\n\
 1. **Mọi câu trả lời** (cả lúc gọi công cụ lẫn lúc trả lời cuối) BẮT BUỘC đặt thẳng trong đúng 1 cặp `[[RESP]]` và `[[/RESP]]` trên dòng riêng (không bọc thêm codeblock ````markdown bên ngoài toàn bộ phản hồi).\n\
-2. Khi cần gọi công cụ MCP có trong danh sách: **đừng bảo mình tự chạy tay hay từ chối**, và **ĐỪNG dùng MCP/Connectors của web** (`Automations`, `Plugin_Management`). Gửi ngay `[[CALL]]` chứa ```` ```json ... ``` ```` (để web không tự escape dấu `_`) bên trong `[[RESP]]...[[/RESP]]` (chỉ dùng đúng tên công cụ đã liệt kê; phiên này không hỗ trợ chạy shell hay sửa file cục bộ). Ứng dụng trên máy mình sẽ chạy hộ và trả `<tool_result>`.{deferred_mcp_note}\n\
+2. Khi cần gọi công cụ có trong danh sách (kể cả `read_file` nếu có): **đừng bảo mình tự chạy tay hay từ chối**, và **ĐỪNG dùng MCP/Connectors của web** (`Automations`, `Plugin_Management`). Gửi ngay `[[CALL]]` chứa ```` ```json ... ``` ```` (để web không tự escape dấu `_`) bên trong `[[RESP]]...[[/RESP]]` (chỉ dùng đúng tên công cụ đã liệt kê; {cap_note}). Ứng dụng trên máy mình sẽ chạy hộ và trả `<tool_result>`.{deferred_mcp_note}\n\
    [[RESP]]\n\
    [[CALL]]\n\
    ```json\n\

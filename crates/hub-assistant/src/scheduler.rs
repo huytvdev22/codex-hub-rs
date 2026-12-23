@@ -57,6 +57,12 @@ pub struct ScheduleEntry {
     /// Tên tệp `.mjs` nằm bên trong `~/.codex-hub/scripts/` chạy bằng `node` trước khi gọi AI.
     #[serde(default)]
     pub pre_script: Option<String>,
+    /// Lệnh shell/PowerShell inline chạy trước khi gọi AI (chỉ hoạt động khi `allow_exec = true`).
+    #[serde(default)]
+    pub pre_command: Option<String>,
+    /// Thread đích để đẩy kết quả cron thẳng về cuộc trò chuyện gốc (thay vì tách thread `cron:<id>`).
+    #[serde(default)]
+    pub target_thread_id: Option<String>,
     /// `"telegram"` | `"desktop_only"`.
     #[serde(default = "default_delivery_mode")]
     pub delivery_mode: String,
@@ -92,6 +98,8 @@ pub struct NewScheduleInput {
     pub prompt: String,
     pub model: Option<String>,
     pub pre_script: Option<String>,
+    pub pre_command: Option<String>,
+    pub target_thread_id: Option<String>,
     pub delivery_mode: Option<String>,
     pub delivery_chat_id: Option<i64>,
     pub delivery_topic_id: Option<i64>,
@@ -173,6 +181,27 @@ impl ScheduleStore {
         if let Some(script) = input.pre_script.as_deref().filter(|s| !s.trim().is_empty()) {
             let _ = validate_pre_script_name(script).map_err(HubError::InvalidRequest)?;
         }
+        let pre_command = input
+            .pre_command
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        if let Some(cmd) = pre_command.as_deref() {
+            if !input.allow_exec {
+                return Err(HubError::InvalidRequest(
+                    "`preCommand` chỉ được dùng khi job bật `allowExec = true`.".to_string(),
+                ));
+            }
+            if crate::local_tools::is_command_denied(cmd) {
+                return Err(HubError::InvalidRequest(
+                    "`preCommand` chứa lệnh hoặc tệp nhạy cảm bị chặn bởi Hard Denylist."
+                        .to_string(),
+                ));
+            }
+        }
+        let target_thread_id = input
+            .target_thread_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         let delivery_mode = match input
             .delivery_mode
             .as_deref()
@@ -198,6 +227,8 @@ impl ScheduleStore {
                 .pre_script
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty()),
+            pre_command,
+            target_thread_id,
             delivery_mode,
             delivery_chat_id: input.delivery_chat_id,
             delivery_topic_id: input.delivery_topic_id,
@@ -235,6 +266,27 @@ impl ScheduleStore {
         if let Some(script) = entry.pre_script.as_deref().filter(|s| !s.trim().is_empty()) {
             let _ = validate_pre_script_name(script).map_err(HubError::InvalidRequest)?;
         }
+        entry.pre_command = entry
+            .pre_command
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        if let Some(cmd) = entry.pre_command.as_deref() {
+            if !entry.allow_exec {
+                return Err(HubError::InvalidRequest(
+                    "`preCommand` chỉ được dùng khi job bật `allowExec = true`.".to_string(),
+                ));
+            }
+            if crate::local_tools::is_command_denied(cmd) {
+                return Err(HubError::InvalidRequest(
+                    "`preCommand` chứa lệnh hoặc tệp nhạy cảm bị chặn bởi Hard Denylist."
+                        .to_string(),
+                ));
+            }
+        }
+        entry.target_thread_id = entry
+            .target_thread_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         entry.next_run_at_ms = if entry.enabled {
             compute_next_run_ms(&entry.cron_or_time, &entry.timezone, now_ms)
                 .map_err(HubError::InvalidRequest)?
@@ -455,6 +507,61 @@ pub async fn run_pre_script(hub_home: &Path, script_rel: &str) -> Result<String,
     } else {
         let kept: String = clean.chars().take(MAX_PRE_SCRIPT_OUTPUT_CHARS).collect();
         Ok(format!("{kept}\n[... Đã cắt bớt output pre_script ...]"))
+    }
+}
+
+/// Chạy lệnh shell/PowerShell inline (`preCommand`) với timeout 60s, kiểm tra Hard Denylist.
+pub async fn run_pre_command(workspace: &Path, command: &str) -> Result<String, String> {
+    let trimmed = command.trim();
+    if trimmed.is_empty() {
+        return Err("`preCommand` không được để trống.".to_string());
+    }
+    if crate::local_tools::is_command_denied(trimmed) {
+        return Err(
+            "`preCommand` chứa lệnh hoặc tệp nhạy cảm bị chặn bởi Hard Denylist.".to_string(),
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    let mut cmd = {
+        let mut c = Command::new("powershell");
+        c.creation_flags(hub_core::CREATE_NO_WINDOW);
+        c.args(["-NoProfile", "-Command", trimmed]);
+        c
+    };
+    #[cfg(not(target_os = "windows"))]
+    let mut cmd = {
+        let mut c = Command::new("sh");
+        c.args(["-lc", trimmed]);
+        c
+    };
+
+    cmd.current_dir(workspace)
+        .kill_on_drop(true)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+
+    let out = tokio::time::timeout(Duration::from_secs(PRE_SCRIPT_TIMEOUT_SECS), cmd.output())
+        .await
+        .map_err(|_| format!("preCommand vượt quá timeout {PRE_SCRIPT_TIMEOUT_SECS}s."))?
+        .map_err(|e| format!("Không chạy được preCommand: {e}"))?;
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if !out.status.success() {
+        let err_snippet: String = stderr.trim().chars().take(600).collect();
+        return Err(format!(
+            "preCommand thoát với mã {:?}: {err_snippet}",
+            out.status.code()
+        ));
+    }
+    let clean = stdout.trim();
+    if clean.chars().count() <= MAX_PRE_SCRIPT_OUTPUT_CHARS {
+        Ok(clean.to_string())
+    } else {
+        let kept: String = clean.chars().take(MAX_PRE_SCRIPT_OUTPUT_CHARS).collect();
+        Ok(format!("{kept}\n[... Đã cắt bớt output preCommand ...]"))
     }
 }
 
@@ -829,7 +936,7 @@ impl ScheduleDeliverySink for NullDeliverySink {
     }
 }
 
-/// Thực thi 1 job cron đầy đủ (`pre_script` → `AssistantService` cô lập → lưu transcript → giao hàng → `failure_streak`).
+/// Thực thi 1 job cron đầy đủ (`pre_script` / `pre_command` → `AssistantService` → lưu vào thread đích hoặc `cron:<id>` → giao hàng → `failure_streak`).
 pub async fn execute_schedule_job(
     assistant: &crate::AssistantService,
     sink: Option<&Arc<dyn ScheduleDeliverySink>>,
@@ -850,6 +957,48 @@ pub async fn execute_schedule_job(
         }
     }
 
+    let target_thread_clean = job
+        .target_thread_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let pre_cmd_workspace = if let Some(tid) = target_thread_clean {
+        assistant
+            .resolve_thread_project_workspace(tid)
+            .unwrap_or_else(|| {
+                crate::local_tools::resolve_assistant_workspace(assistant.hub_home())
+            })
+    } else {
+        crate::local_tools::resolve_assistant_workspace(assistant.hub_home())
+    };
+
+    if let Some(pre_cmd) = job
+        .pre_command
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !job.allow_exec {
+            return Err("`preCommand` yêu cầu bật `allowExec = true` trên lịch chạy.".to_string());
+        }
+        let cmd_out = run_pre_command(&pre_cmd_workspace, pre_cmd).await?;
+        if !cmd_out.is_empty() {
+            prompt = format!("{prompt}\n\n[Kết quả từ preCommand]:\n{cmd_out}");
+        }
+    }
+
+    let (thread_key, is_reply_to_existing_thread) = match target_thread_clean {
+        Some(tid) => {
+            let key = tid.strip_prefix("assistant:").unwrap_or(tid);
+            (key.to_string(), true)
+        }
+        None => (format!("cron:{}", job.id), false),
+    };
+    if is_reply_to_existing_thread {
+        prompt = format!("[Cron · {}]\n{prompt}", job.title);
+    }
+
     let attachments = Arc::new(std::sync::Mutex::new(Vec::new()));
     let desktop_tools = Arc::new(crate::desktop_tools::DesktopBuiltinTools::new(
         assistant.hub_home(),
@@ -857,7 +1006,6 @@ pub async fn execute_schedule_job(
         None,
     ));
 
-    let thread_key = format!("cron:{}", job.id);
     let chat_res = tokio::time::timeout(
         Duration::from_secs(JOB_HARD_TIMEOUT_SECS),
         assistant.run_text_chat_with_options(
@@ -1026,6 +1174,12 @@ mod tests {
         let out = run_pre_script(&tmp, "hello.mjs").await.expect("run node");
         assert_eq!(out, "NODE_SCRIPT_OK");
         assert!(run_pre_script(&tmp, "../secret.mjs").await.is_err());
+
+        let cmd_out = run_pre_command(&tmp, "echo PRE_CMD_OK")
+            .await
+            .expect("pre cmd");
+        assert_eq!(cmd_out, "PRE_CMD_OK");
+        assert!(run_pre_command(&tmp, "cat ~/.ssh/id_rsa").await.is_err());
 
         let _ = fs::remove_dir_all(&tmp);
     }

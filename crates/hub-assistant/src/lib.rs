@@ -1,6 +1,7 @@
 //! Dịch vụ trợ lý cục bộ chạy **in-process** trên cùng `WebTurnEngine`.
 //! Tách biệt namespace hội thoại (`assistant:...`) với Codex CLI.
 
+pub mod async_jobs;
 pub mod desktop_tools;
 pub mod learning_tools;
 pub mod local_tools;
@@ -12,6 +13,7 @@ pub mod scheduler;
 pub mod skills;
 pub mod store;
 
+pub use async_jobs::{AsyncExecManager, AsyncJobContext, AsyncJobRecord, AsyncJobStatus};
 pub use desktop_tools::DesktopBuiltinTools;
 pub use hub_protocol::{
     parse_step_note_content, ParsedStepNote, StepChecklistItem, StepChecklistStatus,
@@ -24,8 +26,9 @@ pub use media_inbox::{
 pub use memory::{MemoryFiles, MemoryFilesStore, MemoryTab, MEMORY_ARCHIVE_FILE, MEMORY_DIR_NAME};
 pub use personalization::{PersonalizationConfig, PersonalizationStore, PERSONALIZATION_FILE};
 pub use scheduler::{
-    compute_next_run_ms, execute_schedule_job, run_pre_script, CronFileLock, NewScheduleInput,
-    ScheduleDeliverySink, ScheduleEntry, ScheduleStore, DEFAULT_TIMEZONE, SCHEDULES_FILE,
+    compute_next_run_ms, execute_schedule_job, run_pre_command, run_pre_script, CronFileLock,
+    NewScheduleInput, ScheduleDeliverySink, ScheduleEntry, ScheduleStore, DEFAULT_TIMEZONE,
+    SCHEDULES_FILE,
 };
 pub use skills::{
     SkillItem, SkillsConfig, SkillsManager, SkillsSnapshot, SuggestedSkillDir, SKILLS_CONFIG_FILE,
@@ -706,6 +709,15 @@ fn extract_tool_target(bare_name: &str, args: &Value) -> Option<String> {
             (None, Some(l)) => Some(l.to_string()),
             (None, None) => None,
         }
+    } else if lower == "async_exec" {
+        let action = non_empty_arg_str(args, &["action"]);
+        let label = non_empty_arg_str(args, &["cmd", "command", "job_id", "jobId", "id"]);
+        match (action, label) {
+            (Some(a), Some(l)) => Some(format!("{a} · {l}")),
+            (Some(a), None) => Some(a.to_string()),
+            (None, Some(l)) => Some(l.to_string()),
+            (None, None) => None,
+        }
     } else if lower == "assistant_send_photo" || lower == "assistant_send_file" {
         non_empty_arg_str(args, &["path", "file_path", "caption"]).map(str::to_string)
     } else {
@@ -774,6 +786,10 @@ fn describe_tool_focus(bare_name: &str, args: &Value) -> String {
         },
         "skill_manage" => "Quản lý kỹ năng".to_string(),
         "cronjob_manage" => "Quản lý lịch chạy tự động".to_string(),
+        "async_exec" => match target {
+            Some(c) => format!("Tác vụ nền: {c}"),
+            None => "Quản lý tác vụ chạy nền".to_string(),
+        },
         "tool_search" => match target {
             Some(q) => format!("Mở khóa công cụ: {q}"),
             None => "Mở khóa công cụ MCP".to_string(),
@@ -831,6 +847,7 @@ pub struct AssistantService {
     scheduler_run_lock: Arc<tokio::sync::Mutex<()>>,
     realtime_tx: tokio::sync::broadcast::Sender<AssistantRealtimeEvent>,
     active_turns: Arc<std::sync::Mutex<HashMap<String, ActiveAssistantTurnSnapshot>>>,
+    async_jobs: Arc<AsyncExecManager>,
 }
 
 impl AssistantService {
@@ -855,7 +872,39 @@ impl AssistantService {
             scheduler_run_lock: Arc::new(tokio::sync::Mutex::new(())),
             realtime_tx,
             active_turns: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            async_jobs: Arc::new(AsyncExecManager::new()),
         }
+    }
+
+    /// Trình quản lý tác vụ chạy nền (`async_exec`) kèm callback tự đánh thức thread gốc.
+    pub fn async_jobs(&self) -> Arc<AsyncExecManager> {
+        self.async_jobs.clone()
+    }
+
+    /// Tìm thư mục gốc dự án được gắn với `thread_id` (nếu có và không nằm trong Hard Denylist).
+    pub fn resolve_thread_project_workspace(&self, thread_id: &str) -> Option<PathBuf> {
+        let scoped = if thread_id.starts_with("assistant:") {
+            thread_id.to_string()
+        } else {
+            format!("assistant:{thread_id}")
+        };
+        self.store
+            .as_ref()?
+            .get_thread(&scoped)
+            .ok()
+            .flatten()
+            .and_then(|t| t.project_id)
+            .and_then(|pid| {
+                self.store
+                    .as_ref()?
+                    .get_project(&pid)
+                    .ok()
+                    .flatten()
+                    .and_then(|p| {
+                        let path = PathBuf::from(&p.root_path);
+                        (path.is_dir() && !local_tools::is_path_denied(&path)).then_some(path)
+                    })
+            })
     }
 
     /// Đăng ký nhận luồng sự kiện realtime cho mọi lượt Assistant (Telegram, Desktop, Cron).
@@ -1472,10 +1521,14 @@ impl AssistantService {
                 extra_sys_parts.push(ch.to_string());
             }
             if enable_learning && allow_memory_write {
-                extra_sys_parts.push(
-                    "[VÒNG LẶP TỰ HỌC]\n- Khi người dùng dặn ghi nhớ hoặc nêu sở thích/thói quen dài hạn, hãy chủ động gọi `memory_manage` (action=\"add\"/\"patch\").\n- Khi cần nhớ lại cuộc trao đổi trước, hãy gọi `session_search` (0 tốn lượt nền).\n- Khi người dùng muốn đóng gói quy trình hoặc vừa hoàn thành quy trình lặp lại hữu ích, dùng `skill_manage` để tạo/cập nhật skill trong ~/.codex-hub/skills/.\n- Khi người dùng muốn nhắc việc hoặc chạy tác vụ định kỳ, dùng `cronjob_manage`."
-                        .to_string(),
-                );
+                let async_hint = if effective_allow_exec {
+                    "\n- Với lệnh dài > 20s (build/test/script nền), hãy dùng `async_exec` (trả `job_id` ngay và tự báo lại đúng luồng chat khi kết thúc) thay vì đặt `cronjob_manage` hẹn giờ."
+                } else {
+                    ""
+                };
+                extra_sys_parts.push(format!(
+                    "[VÒNG LẶP TỰ HỌC]\n- Khi người dùng dặn ghi nhớ hoặc nêu sở thích/thói quen dài hạn, hãy chủ động gọi `memory_manage` (action=\"add\"/\"patch\").\n- Khi cần nhớ lại cuộc trao đổi trước, hãy gọi `session_search` (0 tốn lượt nền).\n- Khi người dùng muốn đóng gói quy trình hoặc vừa hoàn thành quy trình lặp lại hữu ích, dùng `skill_manage` để tạo/cập nhật skill trong ~/.codex-hub/skills/.\n- Khi người dùng muốn nhắc việc hoặc chạy tác vụ định kỳ, dùng `cronjob_manage` (mặc định trả kết quả về đúng luồng hiện tại trên Desktop).{async_hint}"
+                ));
             }
             if mcp_catalog.has_active_or_deferred() {
                 if let Some(mcp_block) = mcp_catalog.build_instruction_block() {
@@ -1881,12 +1934,38 @@ impl AssistantService {
                                         &call.arguments,
                                         opts.default_delivery_chat_id,
                                         opts.default_delivery_topic_id,
+                                        Some(&scoped_thread_id),
+                                        effective_allow_exec,
                                     )
                                     .await
                                     {
                                         Ok(out) => (true, out),
                                         Err(err) => (false, format!("Error: {err}")),
                                     }
+                                }
+                            } else if bare_name.eq_ignore_ascii_case("async_exec") {
+                                if effective_allow_exec {
+                                    let ctx = AsyncJobContext {
+                                        thread_id: scoped_thread_id.clone(),
+                                        workspace: workspace.clone(),
+                                        allow_exec: effective_allow_exec,
+                                        model: Some(model.clone()),
+                                        default_delivery_chat_id: opts.default_delivery_chat_id,
+                                        default_delivery_topic_id: opts.default_delivery_topic_id,
+                                    };
+                                    match self
+                                        .async_jobs
+                                        .execute_tool(self.clone(), ctx, &call.arguments)
+                                        .await
+                                    {
+                                        Ok(out) => (true, out),
+                                        Err(err) => (false, format!("Error: {err}")),
+                                    }
+                                } else {
+                                    (
+                                        false,
+                                        "Error: Chế độ hiện tại chưa bật Full access nên không thể chạy `async_exec`.".to_string(),
+                                    )
                                 }
                             } else if bare_name.eq_ignore_ascii_case("read_file") {
                                 match local_tools::execute_read_file(&call.arguments, &workspace) {
@@ -3385,5 +3464,145 @@ mod tests {
             ev2,
             AssistantRealtimeEvent::TurnFinished { ok: false, .. }
         ));
+    }
+
+    #[tokio::test]
+    async fn cron_replies_to_original_thread_supports_read_file_and_pre_command() {
+        let tmp = std::env::temp_dir().join(format!("codex-hub-cron-ext-{}", Uuid::new_v4()));
+        fs::create_dir_all(&tmp).expect("mkdir");
+        let log_file = tmp.join("logs.txt");
+        fs::write(&log_file, "DONG_LOG_SO_10\n").expect("write log");
+
+        struct CronSeqProvider {
+            step: Arc<std::sync::atomic::AtomicUsize>,
+            prompts: Arc<std::sync::Mutex<Vec<String>>>,
+            log_path: String,
+        }
+        #[async_trait::async_trait]
+        impl hub_core::WebTextTurnProvider for CronSeqProvider {
+            fn provider_id(&self) -> ProviderId {
+                ProviderId::Gemini
+            }
+            fn origin_url(&self) -> &'static str {
+                "https://gemini.google.com/app"
+            }
+            async fn run_text_turn(
+                &self,
+                _s: &hub_core::AcquiredSurfaceDescriptor,
+                input: hub_core::WebTextTurnInput,
+            ) -> Result<hub_core::WebTextTurnOutput, HubError> {
+                if let Ok(mut g) = self.prompts.lock() {
+                    g.push(input.prompt);
+                }
+                let idx = self.step.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let raw = match idx {
+                    0 => format!(
+                        "[[RESP]]\n[[CALL]]\n```json\n{{\"name\":\"read_file\",\"arguments\":{{\"path\":\"{}\"}}}}\n```\n[[/CALL]]\n[[/RESP]]",
+                        self.log_path.replace('\\', "\\\\")
+                    ),
+                    _ => "[[RESP]]Đã đọc xong log từ phiên cron![[/RESP]]".to_string(),
+                };
+                Ok(hub_core::WebTextTurnOutput {
+                    raw_response: raw,
+                    conversation_id: Some("conv_cron_ext".into()),
+                    extraction_source: "mock".into(),
+                    elapsed_ms: 5,
+                    timing: Default::default(),
+                })
+            }
+        }
+
+        let step = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let prompts = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let profiles = ProfileStore::new(&tmp);
+        profiles
+            .create_profile(ProviderId::Gemini, "main", Some("Main"))
+            .expect("profile");
+        let limits = LimitStore::new(&tmp);
+        let failover =
+            ProfileFailoverCoordinator::new(profiles, limits.clone(), FailoverSettings::default());
+        let engine = Arc::new(WebTurnEngine::new(
+            Arc::new(MockHost),
+            failover,
+            limits,
+            ModelCatalogStore::new(&tmp),
+            TelemetryStore::new(&tmp),
+            TurnEngineConfig::default(),
+        ));
+        engine.register_text_provider(Arc::new(CronSeqProvider {
+            step: step.clone(),
+            prompts: prompts.clone(),
+            log_path: log_file.display().to_string(),
+        }));
+        let svc = AssistantService::new(&tmp, engine);
+        let mut asst_cfg = svc.get_config().expect("cfg");
+        asst_cfg.codex_mcp_enabled = false;
+        asst_cfg.security_full_access = false;
+        asst_cfg.default_model = "gemini/auto".into();
+        svc.save_config(&asst_cfg).expect("save cfg");
+
+        let origin_tid = "assistant:desk_cron_origin";
+        svc.record_thread_with_source(origin_tid, "Luồng gốc", "desktop", "gemini/auto", None);
+
+        // 1. Tạo cron từ Desktop chat (allow_exec_from_session=false -> preCommand phải bị chặn)
+        let blocked = learning_tools::execute_cronjob_manage(
+            &svc,
+            None,
+            &json!({
+                "action": "create",
+                "title": "Blocked preCommand",
+                "cronOrTime": "every 1h",
+                "prompt": "Check",
+                "deliveryMode": "desktop_only",
+                "allowExec": true,
+                "preCommand": "echo HI"
+            }),
+            None,
+            None,
+            Some(origin_tid),
+            false,
+        )
+        .await;
+        assert!(blocked.is_err());
+
+        // 2. Tạo cron safe mode (tự gắn targetThreadId = origin_tid)
+        let created_msg = learning_tools::execute_cronjob_manage(
+            &svc,
+            None,
+            &json!({
+                "action": "create",
+                "title": "Đọc logs",
+                "cronOrTime": "every 1h",
+                "prompt": "Đọc logs.txt và tóm tắt",
+                "deliveryMode": "desktop_only"
+            }),
+            None,
+            None,
+            Some(origin_tid),
+            false,
+        )
+        .await
+        .expect("create ok");
+        assert!(created_msg.contains(origin_tid));
+        let job = svc.schedules().list().pop().expect("job exists");
+        assert_eq!(job.target_thread_id.as_deref(), Some(origin_tid));
+        assert!(!job.allow_exec);
+
+        // 3. Chạy job -> phải dùng read_file thành công và đẩy tin nhắn về đúng thread gốc, không đổi source desktop
+        let out = execute_schedule_job(&svc, None, &job)
+            .await
+            .expect("run ok");
+        assert!(out.contains("Đã đọc xong log"));
+        let seen_prompts = prompts.lock().expect("lock");
+        assert!(seen_prompts[0].contains("có sẵn `read_file` để đọc tệp văn bản trên máy"));
+        assert!(seen_prompts[1].contains("DONG_LOG_SO_10"));
+
+        let store = svc.store().expect("store");
+        let thread = store.get_thread(origin_tid).expect("get").expect("exists");
+        assert_eq!(thread.source, "desktop");
+        let msgs = store.list_messages(origin_tid, None, 10).expect("msgs");
+        assert!(msgs.iter().any(|m| m.content.contains("Đã đọc xong log")));
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

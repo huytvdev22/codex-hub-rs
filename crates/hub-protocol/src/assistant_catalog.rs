@@ -8,6 +8,7 @@ const HIDDEN_ASSISTANT_TOOLS: &[&str] = &["get_goal", "create_goal", "update_goa
 
 const ASSISTANT_CORE_TOOLS: &[&str] = &[
     "exec_command",
+    "async_exec",
     "apply_patch",
     "request_permissions",
     "request_user_input",
@@ -228,6 +229,10 @@ pub fn compact_short_description(
         }
         "cronjob_manage" => {
             "Quản lý lịch chạy tự động (list/create/update/pause/resume/run_now/delete)."
+                .to_string()
+        }
+        "async_exec" => {
+            "Chạy lệnh dài ở nền, trả job_id ngay và tự báo lại đúng luồng chat khi hoàn tất."
                 .to_string()
         }
         _ => {

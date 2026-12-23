@@ -1046,6 +1046,8 @@ export interface ScheduleEntryItem {
   enabled: boolean;
   model?: string | null;
   preScript?: string | null;
+  preCommand?: string | null;
+  targetThreadId?: string | null;
   deliveryMode: "telegram" | "desktop_only" | string;
   deliveryChatId?: number | null;
   deliveryTopicId?: number | null;
@@ -1066,6 +1068,8 @@ export interface UpsertSchedulePayload {
   prompt: string;
   model?: string | null;
   preScript?: string | null;
+  preCommand?: string | null;
+  targetThreadId?: string | null;
   deliveryMode?: string | null;
   deliveryChatId?: number | null;
   deliveryTopicId?: number | null;

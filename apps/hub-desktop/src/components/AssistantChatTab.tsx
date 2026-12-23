@@ -18,6 +18,7 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  ChevronUp,
   Copy,
   FileDiff,
   FileText,
@@ -295,7 +296,10 @@ const MessageRow = memo(function MessageRow({
   const { lang, t } = useI18n();
   const isVi = lang === "vi";
   const [copied, setCopied] = useState(false);
+  const [userExpanded, setUserExpanded] = useState(false);
   const isUser = m.role === "user";
+  const userLineCount = useMemo(() => (isUser ? m.content.split("\n").length : 0), [isUser, m.content]);
+  const isLongUserMsg = isUser && (m.content.length > 420 || userLineCount > 8);
   const { tools, steps } = useMemo(
     () => (isUser ? { tools: [], steps: [] } : parseToolSummary(m.toolSummary)),
     [isUser, m.toolSummary],
@@ -344,7 +348,34 @@ const MessageRow = memo(function MessageRow({
     return (
       <div className="chat-msg-row user">
         <div className="chat-user-bubble">
-          <div className="chat-user-text">{m.content}</div>
+          <div
+            className={`chat-user-text${isLongUserMsg && !userExpanded ? " collapsed" : ""}`}
+          >
+            {m.content}
+          </div>
+          {isLongUserMsg && (
+            <button
+              type="button"
+              className="chat-user-expand-btn"
+              onClick={() => setUserExpanded((v) => !v)}
+            >
+              {userExpanded ? (
+                <>
+                  <ChevronUp size={13} />
+                  <span>{t("assistant.chat.showLess")}</span>
+                </>
+              ) : (
+                <>
+                  <ChevronDown size={13} />
+                  <span>
+                    {t("assistant.chat.showMore")
+                      .replace("{lines}", String(userLineCount))
+                      .replace("{chars}", String(m.content.length))}
+                  </span>
+                </>
+              )}
+            </button>
+          )}
 
           {m.attachments && m.attachments.length > 0 && (
             <div className="chat-att-grid">

@@ -455,6 +455,34 @@
   font-size: var(--text-base);
 }
 
+.chat-user-text.collapsed {
+  max-height: 156px;
+  overflow: hidden;
+  -webkit-mask-image: linear-gradient(to bottom, #000 62%, transparent 100%);
+  mask-image: linear-gradient(to bottom, #000 62%, transparent 100%);
+}
+
+.chat-user-expand-btn {
+  align-self: flex-start;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  margin-top: 2px;
+  border-radius: 999px;
+  border: 1px solid var(--chat-user-border);
+  background: transparent;
+  color: var(--primary);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 0.15s ease, opacity 0.15s ease;
+}
+
+.chat-user-expand-btn:hover {
+  background: var(--primary-soft);
+}
+
 /* Flat Assistant Response (NO heavy box) */
 .chat-assistant-row {
   width: 100%;

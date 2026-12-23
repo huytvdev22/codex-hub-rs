@@ -174,6 +174,15 @@ function classifyTool(toolName: string, target?: string | null): ClassifiedTool 
     };
   }
 
+  if (lower === "async_exec") {
+    return {
+      kind: "command",
+      verbVi: "Chạy nền",
+      verbEn: "Background",
+      detail: cleanTarget || raw,
+    };
+  }
+
   if (lower === "assistant_send_photo") {
     return {
       kind: "media",

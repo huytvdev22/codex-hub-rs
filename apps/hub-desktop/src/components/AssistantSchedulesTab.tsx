@@ -31,6 +31,8 @@ const EMPTY_FORM: UpsertSchedulePayload = {
   prompt: "",
   model: null,
   preScript: null,
+  preCommand: null,
+  targetThreadId: null,
   deliveryMode: "telegram",
   deliveryChatId: null,
   deliveryTopicId: null,
@@ -121,6 +123,8 @@ export function AssistantSchedulesTab({
       prompt: entry.prompt,
       model: entry.model ?? null,
       preScript: entry.preScript ?? null,
+      preCommand: entry.preCommand ?? null,
+      targetThreadId: entry.targetThreadId ?? null,
       deliveryMode: entry.deliveryMode || "telegram",
       deliveryChatId: entry.deliveryChatId ?? null,
       deliveryTopicId: entry.deliveryTopicId ?? null,
@@ -146,6 +150,8 @@ export function AssistantSchedulesTab({
         prompt: form.prompt.trim(),
         model: form.model?.trim() || null,
         preScript: form.preScript?.trim() || null,
+        preCommand: form.preCommand?.trim() || null,
+        targetThreadId: form.targetThreadId?.trim() || null,
         graceMinutes: Math.max(0, Number(form.graceMinutes) || 15),
       };
       if (editingId) {
@@ -393,6 +399,16 @@ export function AssistantSchedulesTab({
                           </span>
                         )}
                         {job.preScript && <span className="badge neutral mono">{job.preScript}</span>}
+                        {job.preCommand && (
+                          <span className="badge neutral mono" title={job.preCommand}>
+                            preCmd
+                          </span>
+                        )}
+                        {job.targetThreadId && (
+                          <span className="badge ready mono" title={job.targetThreadId}>
+                            reply:thread
+                          </span>
+                        )}
                       </div>
                       {job.lastError && (
                         <div style={{ fontSize: 11, color: "var(--danger)", marginTop: 4 }}>

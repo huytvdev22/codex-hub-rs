@@ -222,6 +222,21 @@ pub fn build_local_tool_schemas(allow_exec_command: bool, include_tool_search: b
                 }
             }
         }));
+        tools.push(json!({
+            "type": "function",
+            "name": "async_exec",
+            "description": "Chạy lệnh dài ở nền (build/test/deploy > 20s), trả về job_id ngay lập tức và tự động gửi output cuối về đúng luồng chat khi kết thúc (không cần đặt cronjob_manage).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["start", "list", "status", "cancel"], "description": "Mặc định start nếu truyền cmd." },
+                    "cmd": { "type": "string", "description": "Lệnh shell/PowerShell chạy nền khi action=start." },
+                    "workdir": { "type": "string", "description": "Thư mục làm việc (tùy chọn)." },
+                    "timeout_secs": { "type": "integer", "description": "Timeout tối đa (10..3600 giây, mặc định 1800)." },
+                    "job_id": { "type": "string", "description": "ID job cho action=status/cancel." }
+                }
+            }
+        }));
     }
     tools.push(json!({
         "type": "function",
