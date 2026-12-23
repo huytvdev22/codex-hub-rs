@@ -22,6 +22,41 @@ use serde::{Deserialize, Serialize};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
+const GEMINI_DOM_POLL_TIMEOUT_MS: u64 = 8_000;
+const MAX_CONSECUTIVE_EVAL_ERRORS: u8 = 4;
+const POLL_ERROR_RETRY_DELAY: Duration = Duration::from_millis(350);
+
+fn gemini_dom_eval_timeout(session: &CdpPageSession) -> Duration {
+    session
+        .read_state_timeout()
+        .max(Duration::from_millis(GEMINI_DOM_POLL_TIMEOUT_MS))
+}
+
+fn should_retry_poll_error(err: &HubError, session_closed: bool, consecutive_errors: u8) -> bool {
+    if session_closed || consecutive_errors >= MAX_CONSECUTIVE_EVAL_ERRORS {
+        return false;
+    }
+    match err {
+        HubError::BrowserIdleTimeout { .. } => true,
+        HubError::Upstream(msg) => {
+            !msg.contains("đã đóng") && !msg.contains("Không tìm thấy cửa sổ")
+        }
+        _ => false,
+    }
+}
+
+fn compute_poll_interval(effective_generating: bool, text_len: usize) -> Duration {
+    if effective_generating {
+        if text_len >= 4_000 {
+            Duration::from_millis(320)
+        } else {
+            Duration::from_millis(220)
+        }
+    } else {
+        Duration::from_millis(160)
+    }
+}
+
 /// Chuẩn hóa văn bản lấy được từ nút Copy của Gemini (bỏ escape dư do `htmd`/Markdown, không bọc lại fence 4-backtick).
 pub fn normalize_copied_gemini_snippet(raw: &str) -> String {
     static ESCAPED_WRAP: OnceLock<Regex> = OnceLock::new();
@@ -277,10 +312,10 @@ pub async fn capture_response_baseline(
   }};
 }})()"#
     );
-    session.eval_read_state(&js).await
+    session
+        .eval_json(&js, gemini_dom_eval_timeout(session))
+        .await
 }
-
-/// Hàm thuần quyết định phản hồi mới có hợp lệ để cập nhật/chốt hay không.
 fn is_valid_new_response(
     has_new_response: bool,
     matched_by_id_or_count: bool,
@@ -390,6 +425,7 @@ pub async fn observe_gemini_response(
     let mut stable_cycles = 0u8;
     let mut seen_generating = false;
     let mut quiet_with_copy_since: Option<Instant> = None;
+    let mut consecutive_eval_errors = 0u8;
 
     // Nhịp mở đầu tương ứng `shouldDelayFirstObservation()` ở bản cũ: cho Gemini thời gian
     // khởi phát `StreamGenerate` / mount trạng thái generating trước vòng poll đầu tiên.
@@ -404,7 +440,40 @@ pub async fn observe_gemini_response(
             });
         }
 
-        let snap = read_dom_status(session, baseline).await?;
+        let snap = match read_dom_status(session, baseline).await {
+            Ok(s) => {
+                consecutive_eval_errors = 0;
+                s
+            }
+            Err(err) => {
+                if session.is_closed() {
+                    return Err(HubError::Upstream(
+                        "Cửa sổ/phiên trình duyệt Gemini đã bị đóng giữa chừng.".to_string(),
+                    ));
+                }
+                consecutive_eval_errors = consecutive_eval_errors.saturating_add(1);
+                if should_retry_poll_error(&err, false, consecutive_eval_errors) {
+                    if hard_start.elapsed() >= hard_timeout {
+                        return Err(HubError::BrowserHardTimeout {
+                            elapsed_ms: hard_start.elapsed().as_millis() as u64,
+                            message: "Gemini vượt quá thời gian tối đa cho phép của turn"
+                                .to_string(),
+                        });
+                    }
+                    if last_activity.elapsed() >= idle_timeout {
+                        return Err(err);
+                    }
+                    tracing::warn!(
+                        consecutive_eval_errors,
+                        error = %err,
+                        "Nhịp đọc DOM Gemini gặp lỗi tạm thời, thử lại ở vòng poll kế tiếp"
+                    );
+                    tokio::time::sleep(POLL_ERROR_RETRY_DELAY).await;
+                    continue;
+                }
+                return Err(err);
+            }
+        };
 
         // 1. Kiểm tra sớm banner hết hạn mức.
         if let Some(limit_text) = snap
@@ -600,7 +669,7 @@ pub async fn observe_gemini_response(
             });
         }
 
-        tokio::time::sleep(Duration::from_millis(160)).await;
+        tokio::time::sleep(compute_poll_interval(effective_generating, last_text.len())).await;
     }
 }
 
@@ -610,7 +679,10 @@ pub(crate) async fn try_copy_new_response(
 ) -> Option<String> {
     let _ = clear_salvaged_clipboard(session, Duration::from_millis(500)).await;
     let click_js = build_copy_click_js_for_baseline(baseline);
-    let click_res: serde_json::Value = session.eval_read_state(&click_js).await.ok()?;
+    let click_res: serde_json::Value = session
+        .eval_json(&click_js, gemini_dom_eval_timeout(session))
+        .await
+        .ok()?;
     let clicked = click_res
         .get("clicked")
         .and_then(serde_json::Value::as_bool)
@@ -637,13 +709,11 @@ pub(crate) async fn try_copy_latest_response(session: &CdpPageSession) -> Option
     try_copy_new_response(session, &GeminiResponseBaseline::default()).await
 }
 
-async fn read_dom_status(
-    session: &CdpPageSession,
-    baseline: &GeminiResponseBaseline,
-) -> Result<DomStatusSnapshot, HubError> {
+pub(crate) fn build_dom_status_js(baseline: &GeminiResponseBaseline) -> String {
     let resp_sel = serde_json::to_string(GEMINI_ASSISTANT_RESPONSE).unwrap_or_default();
     let stop_sel = serde_json::to_string(GEMINI_STOP_BUTTON).unwrap_or_default();
     let think_act_sel = serde_json::to_string(GEMINI_THINKING_ACTIVITY).unwrap_or_default();
+    let think_box_sel = serde_json::to_string(GEMINI_THINKING_CONTAINERS).unwrap_or_default();
     let copy_sel = serde_json::to_string(GEMINI_FOOTER_COPY_BUTTON).unwrap_or_default();
     let code_copy_sel = serde_json::to_string(GEMINI_CODE_COPY_BUTTON).unwrap_or_default();
     let redo_sel = serde_json::to_string(GEMINI_REDO_BUTTON).unwrap_or_default();
@@ -658,7 +728,7 @@ async fn read_dom_status(
         serde_json::to_string(&baseline.latest_text).unwrap_or_else(|_| "\"\"".into());
     let helpers = js_response_helpers();
 
-    let js = format!(
+    format!(
         r#"(() => {{
   const isVisible = (el) => {{
     if (!el) return false;
@@ -731,32 +801,46 @@ async fn read_dom_status(
     || (turnStatus !== null && turnStatus !== 'settled');
   const isGenerating = stopVisible || isBusy;
 
-  const clone = __cleanResponseClone(panel);
+  const hasCopyControl = Array.from(latestResp.querySelectorAll({copy_sel})).some(isVisible)
+    || Array.from(latestResp.querySelectorAll({code_copy_sel})).some(isVisible)
+    || Array.from(latestResp.querySelectorAll({redo_sel})).some(isVisible);
+
+  const lightweightStreaming = isGenerating && !hasCopyControl;
   let singleCodeBlockText = null;
-  const preBlocks = Array.from(clone.querySelectorAll('pre'));
-  if (preBlocks.length === 1) {{
-    const singlePre = preBlocks[0];
-    const codeEl = singlePre.querySelector('code') || singlePre;
-    const extractedCode = (codeEl.textContent || '').trim();
-    const outsideClone = clone.cloneNode(true);
-    for (const blk of outsideClone.querySelectorAll('pre')) {{
-      blk.remove();
+  let rawHtml = '';
+  let rawText = '';
+
+  if (lightweightStreaming) {{
+    if (!answerPanel) {{
+      rawText = '';
+    }} else if (!answerPanel.querySelector({think_box_sel})) {{
+      rawText = (answerPanel.textContent || '').trim();
+    }} else {{
+      rawText = (__cleanResponseClone(answerPanel).textContent || '').trim();
     }}
-    const outsideText = (outsideClone.textContent || '').trim();
-    if (!outsideText && extractedCode) {{
-      singleCodeBlockText = extractedCode;
+  }} else {{
+    const clone = __cleanResponseClone(panel);
+    const preBlocks = Array.from(clone.querySelectorAll('pre'));
+    if (preBlocks.length === 1) {{
+      const singlePre = preBlocks[0];
+      const codeEl = singlePre.querySelector('code') || singlePre;
+      const extractedCode = (codeEl.textContent || '').trim();
+      const outsideClone = clone.cloneNode(true);
+      for (const blk of outsideClone.querySelectorAll('pre')) {{
+        blk.remove();
+      }}
+      const outsideText = (outsideClone.textContent || '').trim();
+      if (!outsideText && extractedCode) {{
+        singleCodeBlockText = extractedCode;
+      }}
     }}
+    rawHtml = (clone.innerHTML || '').trim();
+    rawText = (clone.innerText || clone.textContent || '').trim();
   }}
-  const rawHtml = (clone.innerHTML || '').trim();
-  const rawText = (clone.innerText || clone.textContent || '').trim();
 
   const thoughtNodes = Array.from(latestResp.querySelectorAll({think_act_sel}));
   const isThinking = isGenerating && thoughtNodes.some(isVisible) && !rawText;
   const thoughtSignature = thoughtNodes.map((n) => (n.textContent || '').slice(0, 120)).join('|');
-
-  const hasCopyControl = Array.from(latestResp.querySelectorAll({copy_sel})).some(isVisible)
-    || Array.from(latestResp.querySelectorAll({code_copy_sel})).some(isVisible)
-    || Array.from(latestResp.querySelectorAll({redo_sel})).some(isVisible);
 
   return {{
     responseCount: responses.length,
@@ -775,9 +859,17 @@ async fn read_dom_status(
     errorBannerText,
   }};
 }})()"#
-    );
+    )
+}
 
-    session.eval_read_state(&js).await
+async fn read_dom_status(
+    session: &CdpPageSession,
+    baseline: &GeminiResponseBaseline,
+) -> Result<DomStatusSnapshot, HubError> {
+    let js = build_dom_status_js(baseline);
+    session
+        .eval_json(&js, gemini_dom_eval_timeout(session))
+        .await
 }
 
 #[cfg(test)]
@@ -971,5 +1063,83 @@ mod tests {
             Duration::from_secs(3),
             Duration::from_secs(3),
         ));
+    }
+
+    #[test]
+    fn poll_error_retry_respects_closed_session_and_consecutive_limit() {
+        let timeout_err = HubError::BrowserIdleTimeout {
+            elapsed_ms: 8_000,
+            message: "timeout".to_string(),
+        };
+        assert!(should_retry_poll_error(&timeout_err, false, 1));
+        assert!(should_retry_poll_error(&timeout_err, false, 3));
+        assert!(!should_retry_poll_error(&timeout_err, false, 4));
+        assert!(!should_retry_poll_error(&timeout_err, true, 1));
+
+        let transient_upstream = HubError::Upstream("Lỗi IPC tạm thời".to_string());
+        assert!(should_retry_poll_error(&transient_upstream, false, 1));
+
+        let closed_msg =
+            HubError::Upstream("Cửa sổ Native WebView 'wv-gemini' đã đóng".to_string());
+        assert!(!should_retry_poll_error(&closed_msg, false, 1));
+
+        let missing_win =
+            HubError::Upstream("Không tìm thấy cửa sổ Native WebView 'wv-gemini'".to_string());
+        assert!(!should_retry_poll_error(&missing_win, false, 1));
+
+        let quota = HubError::QuotaExhausted {
+            provider: ProviderId::Gemini,
+            profile_id: "main".to_string(),
+            reset_at: None,
+            message: "limit".to_string(),
+        };
+        assert!(!should_retry_poll_error(&quota, false, 1));
+
+        let auth = HubError::AuthRequired {
+            provider: ProviderId::Gemini,
+            profile_id: "main".to_string(),
+            message: "auth".to_string(),
+        };
+        assert!(!should_retry_poll_error(&auth, false, 1));
+    }
+
+    #[test]
+    fn adaptive_poll_interval_slows_down_for_long_streaming_responses() {
+        assert_eq!(compute_poll_interval(false, 0), Duration::from_millis(160));
+        assert_eq!(
+            compute_poll_interval(false, 12_000),
+            Duration::from_millis(160)
+        );
+        assert_eq!(compute_poll_interval(true, 100), Duration::from_millis(220));
+        assert_eq!(
+            compute_poll_interval(true, 3_999),
+            Duration::from_millis(220)
+        );
+        assert_eq!(
+            compute_poll_interval(true, 4_000),
+            Duration::from_millis(320)
+        );
+    }
+
+    #[test]
+    fn dom_status_js_uses_lightweight_streaming_branch_before_full_extraction() {
+        let js = build_dom_status_js(&GeminiResponseBaseline::default());
+        let copy_idx = js
+            .find("const hasCopyControl =")
+            .expect("hasCopyControl must be computed before extraction");
+        let light_idx = js
+            .find("const lightweightStreaming = isGenerating && !hasCopyControl;")
+            .expect("lightweightStreaming flag missing");
+        let raw_html_idx = js
+            .find("rawHtml = (clone.innerHTML || '').trim();")
+            .expect("full rawHtml extraction missing");
+        let outside_clone_idx = js
+            .find("const outsideClone = clone.cloneNode(true);")
+            .expect("outsideClone extraction missing");
+        assert!(copy_idx < light_idx);
+        assert!(light_idx < raw_html_idx);
+        assert!(light_idx < outside_clone_idx);
+        assert!(js.contains("if (!answerPanel)"));
+        assert!(js.contains("answerPanel.textContent"));
     }
 }
