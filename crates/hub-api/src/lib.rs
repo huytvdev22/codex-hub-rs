@@ -1755,7 +1755,10 @@ mod tests {
             let _ = axum::serve(listener, app).await;
         });
 
-        let client = reqwest::Client::new();
+        let client = reqwest::Client::builder()
+            .pool_max_idle_per_host(0)
+            .build()
+            .expect("client");
         let mut resp = client
             .post(format!("http://{addr}/v1/responses"))
             .json(&json!({
@@ -1937,7 +1940,10 @@ mod tests {
             let _ = axum::serve(listener, app).await;
         });
 
-        let client = reqwest::Client::new();
+        let client = reqwest::Client::builder()
+            .pool_max_idle_per_host(0)
+            .build()
+            .expect("client");
         let mut resp = client
             .get(format!("http://{addr}{ROUTE_ADMIN_DASHBOARD_EVENTS}"))
             .header("authorization", "Bearer dash-sse-tok")

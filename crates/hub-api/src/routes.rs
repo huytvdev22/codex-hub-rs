@@ -1278,16 +1278,18 @@ pub(crate) async fn execute_responses_flow(
                 res = &mut engine_fut => break res,
                 _ = sse_tx.closed() => {
                     tracing::info!(turn_id = %turn_id_for_cancel, "SSE client đã ngắt kết nối — tự động hủy turn.");
-                    let _ = state.engine.cancel_turn(&turn_id_for_cancel);
-                    let _ = tokio::time::timeout(Duration::from_secs(3), &mut engine_fut).await;
+                    if state.engine.cancel_turn(&turn_id_for_cancel) {
+                        let _ = tokio::time::timeout(Duration::from_secs(3), &mut engine_fut).await;
+                    }
                     return;
                 }
                 maybe_ev = status_rx.recv() => {
                     if let Some(TurnStatusEvent::Heartbeat { .. }) = maybe_ev {
                         if sse_tx.send(Ok(make_heartbeat_event())).await.is_err() {
                             tracing::info!(turn_id = %turn_id_for_cancel, "Gửi SSE heartbeat thất bại — tự động hủy turn.");
-                            let _ = state.engine.cancel_turn(&turn_id_for_cancel);
-                            let _ = tokio::time::timeout(Duration::from_secs(3), &mut engine_fut).await;
+                            if state.engine.cancel_turn(&turn_id_for_cancel) {
+                                let _ = tokio::time::timeout(Duration::from_secs(3), &mut engine_fut).await;
+                            }
                             return;
                         }
                     }

@@ -1389,6 +1389,14 @@ impl WebTurnEngine {
                 let mut hb_interval = tokio::time::interval(Duration::from_millis(heartbeat_ms));
                 hb_interval.tick().await;
 
+                if *cancel_rx.borrow() {
+                    surface_guard.disarm();
+                    let _ = self.host.release_surface(&surface.surface_id, false).await;
+                    return Err(HubError::Upstream(
+                        "Lượt chạy đã bị hủy theo yêu cầu".into(),
+                    ));
+                }
+
                 let turn_res = loop {
                     tokio::select! {
                         res = &mut run_fut => break res,
