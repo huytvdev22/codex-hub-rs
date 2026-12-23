@@ -358,6 +358,32 @@ fn is_stale_generating_with_copy_settled(
     quiet_elapsed >= threshold
 }
 
+/// Khi Gemini đã thực sự ngừng sinh (`!effective_generating`), có nút Copy, không còn request mạng
+/// đang bay và nội dung đứng im >= `threshold` nhưng DOM bị nuốt mất `</webResponse>` (ví dụ do
+/// nested 3-backtick đóng sớm khối ngoài khiến trình duyệt coi `</webResponse>` là thẻ HTML rỗng),
+/// vẫn phải cho phép bấm Copy để lấy trọn bản Markdown gốc từ clipboard.
+fn is_swallowed_close_ready_to_copy(
+    has_valid_new: bool,
+    effective_generating: bool,
+    has_copy_control: bool,
+    net_in_flight: bool,
+    candidate_text: &str,
+    quiet_elapsed: Duration,
+    threshold: Duration,
+) -> bool {
+    if !has_valid_new
+        || effective_generating
+        || !has_copy_control
+        || net_in_flight
+        || candidate_text.trim().is_empty()
+    {
+        return false;
+    }
+    let missing_close =
+        candidate_text.contains("<webResponse>") && !candidate_text.contains("</webResponse>");
+    missing_close && quiet_elapsed >= threshold
+}
+
 /// Theo dõi DOM cho tới khi Gemini hoàn tất câu trả lời (hoặc phát hiện limit / auth / timeout).
 pub async fn observe_gemini_response(
     session: &CdpPageSession,
@@ -507,8 +533,21 @@ pub async fn observe_gemini_response(
                 )
             })
             .unwrap_or(false);
+        let swallowed_close_settled = quiet_with_copy_since
+            .map(|since| {
+                is_swallowed_close_ready_to_copy(
+                    has_valid_new,
+                    effective_generating,
+                    snap.has_copy_control,
+                    net_in_flight,
+                    &candidate_text,
+                    since.elapsed(),
+                    Duration::from_secs(3),
+                )
+            })
+            .unwrap_or(false);
 
-        if done_by_stability || stale_with_copy_settled {
+        if done_by_stability || stale_with_copy_settled || swallowed_close_settled {
             // Ưu tiên 1: kiểm tra xem nội dung cuối có phải thông báo limit ngắn không.
             if let Some(limit_msg) = detect_gemini_limit_reached_error(&candidate_text) {
                 return Err(HubError::QuotaExhausted {
@@ -903,6 +942,47 @@ mod tests {
         ));
         assert!(is_stale_generating_with_copy_settled(
             true, true, false, "done", six_sec, six_sec
+        ));
+    }
+
+    #[test]
+    fn swallowed_close_triggers_copy_only_when_idle_with_copy_and_not_generating() {
+        let incomplete = "```markdown\n<webResponse>\nNoi dung bi nuot the dong";
+        assert!(!is_swallowed_close_ready_to_copy(
+            true,
+            true, // vẫn đang generating
+            true,
+            false,
+            incomplete,
+            Duration::from_secs(10),
+            Duration::from_secs(3),
+        ));
+        assert!(!is_swallowed_close_ready_to_copy(
+            true,
+            false,
+            true,
+            true, // vẫn còn request đang bay
+            incomplete,
+            Duration::from_secs(10),
+            Duration::from_secs(3),
+        ));
+        assert!(!is_swallowed_close_ready_to_copy(
+            true,
+            false,
+            true,
+            false,
+            incomplete,
+            Duration::from_secs(2), // chưa đủ 3s ổn định
+            Duration::from_secs(3),
+        ));
+        assert!(is_swallowed_close_ready_to_copy(
+            true,
+            false,
+            true,
+            false,
+            incomplete,
+            Duration::from_secs(3),
+            Duration::from_secs(3),
         ));
     }
 }

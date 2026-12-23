@@ -1685,4 +1685,46 @@ mod tests {
             }
         ));
     }
+
+    #[test]
+    fn trello_sq_uv_onxz_gemini_markdown_fence_with_nested_blocks() {
+        let single_outer = "```markdown\n<webResponse>\nĐã hoàn tất thử nghiệm **Giai đoạn 1 — Hotfix Apache Tomcat `10.1.59`** trên repo `backend/gpp-uiux-shortenlink` (chưa commit/push)[cite: 1].\n\n### 3. Kết quả kiểm chứng `tomcat-embed-core`\n- **Sau khi sửa** (`:UIUX-ShortenLink:dependencies --configuration runtimeClasspath --no-daemon`):\n  ```text\n  |    |    +--- org.apache.tomcat.embed:tomcat-embed-core:10.1.42 -> 10.1.59\n  |    |         \\--- org.apache.tomcat.embed:tomcat-embed-core:10.1.59\n  ```\n [cite: 1]\n\n### 5. `git --no-pager diff`\n```diff\ndiff --git a/build.gradle b/build.gradle\n+    ext['tomcat.version'] = '10.1.59'\n```\n[cite: 1]\n\nBạn review xong muốn mình commit/push nhánh `fix/attt-tomcat-10.1.59` luôn?\n</webResponse>\n```";
+        let res1 = StrictResponseParser::parse(single_outer);
+        assert!(
+            matches!(
+                res1,
+                StrictWebResponseResult::FinalAnswer {
+                    has_envelope: true,
+                    ..
+                }
+            ),
+            "single outer 3-tick fence failed: {res1:?}"
+        );
+
+        let double_outer = format!("{single_outer}\n```");
+        let res2 = StrictResponseParser::parse(&double_outer);
+        assert!(
+            matches!(
+                res2,
+                StrictWebResponseResult::FinalAnswer {
+                    has_envelope: true,
+                    ..
+                }
+            ),
+            "double trailing 3-tick fence failed: {res2:?}"
+        );
+
+        let nested_outer = format!("```\n{single_outer}\n```");
+        let res3 = StrictResponseParser::parse(&nested_outer);
+        assert!(
+            matches!(
+                res3,
+                StrictWebResponseResult::FinalAnswer {
+                    has_envelope: true,
+                    ..
+                }
+            ),
+            "nested outer 3-tick fence failed: {res3:?}"
+        );
+    }
 }
