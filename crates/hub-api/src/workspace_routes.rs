@@ -50,7 +50,9 @@ const MAX_TERMINAL_OUTPUT_BYTES: usize = 512 * 1024;
 const TERMINAL_TIMEOUT_SECS: u64 = 120;
 const CWD_SENTINEL_PREFIX: &str = "__CODEX_HUB_CWD__:";
 
-const IGNORED_TREE_DIRS: &[&str] = &[
+const HIDDEN_OS_ENTRIES: &[&str] = &[".DS_Store", "Thumbs.db", "desktop.ini"];
+const HIDDEN_SECURITY_DIRS: &[&str] = &[".git", ".ssh", ".gnupg", ".aws"];
+const HEAVY_IGNORED_DIRS: &[&str] = &[
     ".git",
     "node_modules",
     "target",
@@ -60,7 +62,6 @@ const IGNORED_TREE_DIRS: &[&str] = &[
     ".turbo",
     "__pycache__",
     ".venv",
-    ".DS_Store",
 ];
 
 fn active_terminals() -> &'static Mutex<HashMap<String, oneshot::Sender<()>>> {
@@ -400,6 +401,7 @@ pub struct UpdateProjectRequest {
 #[derive(Debug, Clone, Deserialize)]
 pub struct ProjectTreeQuery {
     pub q: Option<String>,
+    pub dir: Option<String>,
     pub max_entries: Option<usize>,
 }
 
@@ -411,6 +413,10 @@ pub struct ProjectTreeEntryDto {
     pub is_dir: bool,
     pub depth: usize,
     pub size_bytes: u64,
+    #[serde(default)]
+    pub has_children: bool,
+    #[serde(default)]
+    pub muted: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -705,11 +711,175 @@ pub async fn admin_delete_project(
     }
 }
 
+fn is_hidden_os_or_security(name: &str) -> bool {
+    HIDDEN_OS_ENTRIES.contains(&name) || HIDDEN_SECURITY_DIRS.contains(&name)
+}
+
+fn dir_has_visible_children(dir: &FsPath) -> bool {
+    let Ok(read_dir) = fs::read_dir(dir) else {
+        return false;
+    };
+    for item in read_dir.flatten() {
+        let name = item.file_name().to_string_lossy().into_owned();
+        if !is_hidden_os_or_security(&name) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Đọc trực tiếp 1 cấp thư mục thực tế trên ổ đĩa (không cắt cụt do thư mục khác,
+/// hiển thị cả `node_modules`/`dist`/dotfiles với `muted = true`).
+fn list_single_dir_entries(
+    canon_root: &FsPath,
+    target_dir: &FsPath,
+    base_depth: usize,
+    max_entries: usize,
+) -> (Vec<ProjectTreeEntryDto>, bool) {
+    let Ok(read_dir) = fs::read_dir(target_dir) else {
+        return (Vec::new(), false);
+    };
+    let mut children: Vec<(bool, String, PathBuf, u64, bool)> = Vec::new();
+    for item in read_dir.flatten() {
+        let name = item.file_name().to_string_lossy().into_owned();
+        if is_hidden_os_or_security(&name) {
+            continue;
+        }
+        let path = item.path();
+        let Ok(ft) = item.file_type() else {
+            continue;
+        };
+        let (is_dir, size_bytes) = if ft.is_symlink() {
+            let Ok(canon_target) = fs::canonicalize(&path) else {
+                continue;
+            };
+            if !canon_target.starts_with(canon_root) {
+                continue;
+            }
+            let Ok(meta) = fs::metadata(&canon_target) else {
+                continue;
+            };
+            let d = meta.is_dir();
+            (d, if d { 0 } else { meta.len() })
+        } else {
+            let d = ft.is_dir();
+            let sz = if d {
+                0
+            } else {
+                item.metadata().map(|m| m.len()).unwrap_or(0)
+            };
+            (d, sz)
+        };
+        let muted = HEAVY_IGNORED_DIRS.contains(&name.as_str()) || name.starts_with('.');
+        children.push((is_dir, name, path, size_bytes, muted));
+    }
+    children.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| a.1.to_ascii_lowercase().cmp(&b.1.to_ascii_lowercase()))
+    });
+
+    let truncated = children.len() > max_entries;
+    let entries = children
+        .into_iter()
+        .take(max_entries)
+        .map(|(is_dir, name, path, size_bytes, muted)| {
+            let rel = to_relative_posix(canon_root, &path);
+            let has_children = is_dir && dir_has_visible_children(&path);
+            ProjectTreeEntryDto {
+                path: rel,
+                name,
+                is_dir,
+                depth: base_depth,
+                size_bytes,
+                has_children,
+                muted,
+            }
+        })
+        .collect();
+    (entries, truncated)
+}
+
+/// Tìm kiếm đệ quy bằng BFS theo từng tầng để tránh 1 thư mục lớn nuốt trần `max_entries`.
+fn search_tree_bfs(
+    canon_root: &FsPath,
+    query_lower: &str,
+    max_entries: usize,
+) -> (Vec<ProjectTreeEntryDto>, bool) {
+    use std::collections::VecDeque;
+    let mut queue = VecDeque::new();
+    queue.push_back((canon_root.to_path_buf(), 0usize));
+    let mut entries = Vec::new();
+    let mut truncated = false;
+
+    while let Some((dir, depth)) = queue.pop_front() {
+        if depth > 10 {
+            continue;
+        }
+        let Ok(read_dir) = fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut children: Vec<(bool, String, PathBuf, u64)> = Vec::new();
+        for item in read_dir.flatten() {
+            let name = item.file_name().to_string_lossy().into_owned();
+            if HIDDEN_OS_ENTRIES.contains(&name.as_str())
+                || HEAVY_IGNORED_DIRS.contains(&name.as_str())
+            {
+                continue;
+            }
+            let path = item.path();
+            if is_path_denied(&path) {
+                continue;
+            }
+            let Ok(ft) = item.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            let is_dir = ft.is_dir();
+            let size_bytes = if is_dir {
+                0
+            } else {
+                item.metadata().map(|m| m.len()).unwrap_or(0)
+            };
+            children.push((is_dir, name, path, size_bytes));
+        }
+        children.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| a.1.to_ascii_lowercase().cmp(&b.1.to_ascii_lowercase()))
+        });
+        for (is_dir, name, path, size_bytes) in children {
+            let rel = to_relative_posix(canon_root, &path);
+            if !is_dir
+                && (rel.to_ascii_lowercase().contains(query_lower)
+                    || name.to_ascii_lowercase().contains(query_lower))
+            {
+                if entries.len() >= max_entries {
+                    truncated = true;
+                    return (entries, truncated);
+                }
+                entries.push(ProjectTreeEntryDto {
+                    path: rel,
+                    name,
+                    is_dir: false,
+                    depth: 0,
+                    size_bytes,
+                    has_children: false,
+                    muted: false,
+                });
+            }
+            if is_dir && depth < 10 {
+                queue.push_back((path, depth + 1));
+            }
+        }
+    }
+    (entries, truncated)
+}
+
 fn walk_tree_recursive(
     canon_root: &FsPath,
     dir: &FsPath,
     depth: usize,
-    query_lower: Option<&str>,
     max_entries: usize,
     entries: &mut Vec<ProjectTreeEntryDto>,
     truncated: &mut bool,
@@ -726,7 +896,8 @@ fn walk_tree_recursive(
     let mut children: Vec<(bool, String, PathBuf, u64)> = Vec::new();
     for item in read_dir.flatten() {
         let name = item.file_name().to_string_lossy().into_owned();
-        if IGNORED_TREE_DIRS.contains(&name.as_str()) {
+        if HIDDEN_OS_ENTRIES.contains(&name.as_str()) || HEAVY_IGNORED_DIRS.contains(&name.as_str())
+        {
             continue;
         }
         let path = item.path();
@@ -758,48 +929,25 @@ fn walk_tree_recursive(
             return;
         }
         let rel = to_relative_posix(canon_root, &path);
-        if let Some(ql) = query_lower {
-            if !is_dir
-                && (rel.to_ascii_lowercase().contains(ql) || name.to_ascii_lowercase().contains(ql))
-            {
-                entries.push(ProjectTreeEntryDto {
-                    path: rel,
-                    name,
-                    is_dir: false,
-                    depth: 0,
-                    size_bytes,
-                });
-            }
-            if is_dir {
-                walk_tree_recursive(
-                    canon_root,
-                    &path,
-                    depth + 1,
-                    query_lower,
-                    max_entries,
-                    entries,
-                    truncated,
-                );
-            }
-        } else {
-            entries.push(ProjectTreeEntryDto {
-                path: rel,
-                name,
-                is_dir,
-                depth,
-                size_bytes,
-            });
-            if is_dir {
-                walk_tree_recursive(
-                    canon_root,
-                    &path,
-                    depth + 1,
-                    None,
-                    max_entries,
-                    entries,
-                    truncated,
-                );
-            }
+        let has_children = is_dir && dir_has_visible_children(&path);
+        entries.push(ProjectTreeEntryDto {
+            path: rel,
+            name,
+            is_dir,
+            depth,
+            size_bytes,
+            has_children,
+            muted: false,
+        });
+        if is_dir {
+            walk_tree_recursive(
+                canon_root,
+                &path,
+                depth + 1,
+                max_entries,
+                entries,
+                truncated,
+            );
         }
     }
 }
@@ -807,7 +955,12 @@ fn walk_tree_recursive(
 #[utoipa::path(
     get,
     path = "/admin/projects/{id}/tree",
-    params(("id" = String, Path)),
+    params(
+        ("id" = String, Path),
+        ("q" = Option<String>, Query, description = "Tìm kiếm đệ quy BFS theo tên hoặc đường dẫn"),
+        ("dir" = Option<String>, Query, description = "Duyệt lazy 1 cấp thư mục thực tế ('.' cho root)"),
+        ("max_entries" = Option<usize>, Query, description = "Số mục tối đa trả về")
+    ),
     security(("BearerAuth" = [])),
     responses((status = 200, body = ProjectTreeResponse), (status = 400, body = OpenAiErrorEnvelope))
 )]
@@ -820,23 +973,49 @@ pub async fn admin_project_tree(
         Ok(pair) => pair,
         Err(err) => return err_resp(&err),
     };
-    let max_entries = q.max_entries.unwrap_or(500).clamp(50, 1500);
     let query_lower =
         q.q.as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(|s| s.to_ascii_lowercase());
-    let mut entries = Vec::new();
-    let mut truncated = false;
-    walk_tree_recursive(
-        &canon_root,
-        &canon_root,
-        0,
-        query_lower.as_deref(),
-        max_entries,
-        &mut entries,
-        &mut truncated,
-    );
+
+    let (entries, truncated) = if let Some(ql) = query_lower.as_deref() {
+        let max_entries = q.max_entries.unwrap_or(300).clamp(50, 1000);
+        search_tree_bfs(&canon_root, ql, max_entries)
+    } else if let Some(raw_dir) = q.dir.as_deref() {
+        let trimmed = raw_dir.trim();
+        let (target_dir, base_depth) = if trimmed.is_empty() || trimmed == "." {
+            (canon_root.clone(), 0usize)
+        } else {
+            let (dir_path, rel) = match resolve_safe_project_path(&canon_root, trimmed) {
+                Ok(pair) => pair,
+                Err(err) => return err_resp(&err),
+            };
+            if !dir_path.is_dir() {
+                return err_resp(&HubError::InvalidRequest(format!(
+                    "Đường dẫn không phải thư mục: '{rel}'."
+                )));
+            }
+            let d = rel.split('/').filter(|s| !s.is_empty()).count();
+            (dir_path, d)
+        };
+        let max_entries = q.max_entries.unwrap_or(2000).clamp(50, 5000);
+        list_single_dir_entries(&canon_root, &target_dir, base_depth, max_entries)
+    } else {
+        let max_entries = q.max_entries.unwrap_or(500).clamp(50, 1500);
+        let mut entries = Vec::new();
+        let mut truncated = false;
+        walk_tree_recursive(
+            &canon_root,
+            &canon_root,
+            0,
+            max_entries,
+            &mut entries,
+            &mut truncated,
+        );
+        (entries, truncated)
+    };
+
     Json(ProjectTreeResponse {
         project_id: proj.id,
         project_name: proj.name,
@@ -1800,5 +1979,74 @@ mod tests {
             guess_mime_type(FsPath::new("archive.zip")),
             "application/octet-stream"
         );
+    }
+
+    #[test]
+    fn lazy_single_dir_and_bfs_search_reflect_real_hierarchy() {
+        let root = std::env::temp_dir().join(format!("codex-hub-tree-{}", Uuid::new_v4()));
+        fs::create_dir_all(root.join("aaa")).expect("aaa");
+        for i in 0..600 {
+            fs::write(root.join("aaa").join(format!("f_{i:03}.txt")), "x").expect("f");
+        }
+        fs::create_dir_all(root.join("zzz")).expect("zzz");
+        fs::write(root.join("zzz").join("nested.txt"), "hello").expect("nested");
+        fs::create_dir_all(root.join("dist")).expect("dist");
+        fs::write(root.join("dist").join("app.js"), "console.log(1)").expect("app");
+        fs::create_dir_all(root.join("node_modules/pkg")).expect("nm");
+        fs::write(root.join("node_modules/pkg/index.js"), "").expect("idx");
+        fs::write(root.join("README.md"), "# Demo").expect("readme");
+        fs::create_dir_all(root.join(".git")).expect("git");
+        fs::write(root.join(".git/HEAD"), "ref: refs/heads/main").expect("head");
+        fs::create_dir_all(root.join(".ssh")).expect("ssh");
+        fs::write(root.join(".ssh/id_rsa"), "secret").expect("rsa");
+
+        let canon = fs::canonicalize(&root).expect("canon");
+
+        // 1. Lazy 1 cấp ở root: thấy đủ aaa, dist (muted), node_modules (muted), zzz (has_children), README.md; ẩn .git/.ssh
+        let (entries, truncated) = list_single_dir_entries(&canon, &canon, 0, 2000);
+        assert!(!truncated);
+        let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert!(names.contains(&"aaa"));
+        assert!(names.contains(&"dist"));
+        assert!(names.contains(&"node_modules"));
+        assert!(names.contains(&"zzz"));
+        assert!(names.contains(&"README.md"));
+        assert!(!names.contains(&".git"));
+        assert!(!names.contains(&".ssh"));
+        assert!(entries.iter().find(|e| e.name == "dist").unwrap().muted);
+        assert!(
+            entries
+                .iter()
+                .find(|e| e.name == "node_modules")
+                .unwrap()
+                .muted
+        );
+        assert!(
+            entries
+                .iter()
+                .find(|e| e.name == "aaa")
+                .unwrap()
+                .has_children
+        );
+        assert!(
+            entries
+                .iter()
+                .find(|e| e.name == "zzz")
+                .unwrap()
+                .has_children
+        );
+
+        // 2. Lazy 1 cấp ở zzz: trả nested.txt với depth == 1
+        let (sub, sub_trunc) = list_single_dir_entries(&canon, &canon.join("zzz"), 1, 2000);
+        assert!(!sub_trunc);
+        assert_eq!(sub.len(), 1);
+        assert_eq!(sub[0].path, "zzz/nested.txt");
+        assert_eq!(sub[0].depth, 1);
+
+        // 3. Search BFS vẫn tìm thấy README.md dù aaa/ có 600 file
+        let (found, _) = search_tree_bfs(&canon, "readme", 100);
+        assert!(found.iter().any(|e| e.path == "README.md"));
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

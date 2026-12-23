@@ -524,10 +524,22 @@ export const hubApi = {
     request<{ ok: boolean; message: string }>(`/admin/projects/${encodeURIComponent(projectId)}`, {
       method: "DELETE",
     }),
-  getProjectTree: (projectId: string, q?: string, maxEntries = 500) => {
+  getProjectTree: (
+    projectId: string,
+    opts?: string | { q?: string; dir?: string; maxEntries?: number },
+    maxEntries = 500,
+  ) => {
     const params = new URLSearchParams();
-    if (q && q.trim()) params.set("q", q.trim());
-    if (maxEntries) params.set("max_entries", String(maxEntries));
+    if (typeof opts === "string") {
+      if (opts.trim()) params.set("q", opts.trim());
+      if (maxEntries) params.set("max_entries", String(maxEntries));
+    } else if (opts) {
+      if (opts.q && opts.q.trim()) params.set("q", opts.q.trim());
+      if (opts.dir !== undefined) params.set("dir", opts.dir);
+      if (opts.maxEntries) params.set("max_entries", String(opts.maxEntries));
+    } else if (maxEntries) {
+      params.set("max_entries", String(maxEntries));
+    }
     const qs = params.toString();
     return request<ProjectTreeResponse>(
       `/admin/projects/${encodeURIComponent(projectId)}/tree${qs ? `?${qs}` : ""}`,
@@ -852,6 +864,8 @@ export interface ProjectTreeEntry {
   isDir: boolean;
   depth: number;
   sizeBytes: number;
+  hasChildren?: boolean;
+  muted?: boolean;
 }
 
 export interface ProjectTreeResponse {

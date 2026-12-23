@@ -337,21 +337,20 @@ export function WorkspaceSidePane({
   });
   const [activeTabId, setActiveTabId] = useState<string>(() => pendingTabSwitch?.kind ?? "new");
 
-  // File tree & quick search (mặc định thu gọn toàn bộ thư mục con, chỉ mở khi click).
-  const [treeEntries, setTreeEntries] = useState<ProjectTreeEntry[]>([]);
-  const [treeLoading, setTreeLoading] = useState(false);
+  // File tree & quick search (lazy-load đúng 1 cấp thực tế trên ổ đĩa khi mở từng thư mục).
+  const [dirChildren, setDirChildren] = useState<Record<string, ProjectTreeEntry[]>>({});
+  const [loadingDirs, setLoadingDirs] = useState<Record<string, boolean>>({});
+  const [dirTruncated, setDirTruncated] = useState<Record<string, boolean>>({});
   const [treeFilter, setTreeFilter] = useState("");
+  const [treeSearchResults, setTreeSearchResults] = useState<ProjectTreeEntry[]>([]);
+  const [treeSearchLoading, setTreeSearchLoading] = useState(false);
   const [expandedDirs, setExpandedDirs] = useState<Set<string>>(() => new Set());
-
-  const toggleDirExpanded = useCallback((dirPath: string) => {
-    setExpandedDirs((prev) => {
-      const next = new Set(prev);
-      if (next.has(dirPath)) next.delete(dirPath);
-      else next.add(dirPath);
-      return next;
-    });
-  }, []);
+  const dirChildrenRef = useRef<Record<string, ProjectTreeEntry[]>>({});
+  dirChildrenRef.current = dirChildren;
+  const expandedDirsRef = useRef<Set<string>>(expandedDirs);
+  expandedDirsRef.current = expandedDirs;
   const [homeQuery, setHomeQuery] = useState("");
+  const [homeSearchResults, setHomeSearchResults] = useState<ProjectTreeEntry[]>([]);
 
   // File viewer cache by relative path
   const [fileCache, setFileCache] = useState<Record<string, ProjectFileResponse>>({});
@@ -443,7 +442,11 @@ export function WorkspaceSidePane({
   useEffect(() => {
     if (prevProjectIdRef.current === project?.id) return;
     prevProjectIdRef.current = project?.id;
-    setTreeEntries([]);
+    setDirChildren({});
+    setLoadingDirs({});
+    setDirTruncated({});
+    setTreeSearchResults([]);
+    setHomeSearchResults([]);
     setFileCache({});
     setFileErrors({});
     for (const url of Object.values(fileBlobUrlsRef.current)) {
@@ -468,20 +471,111 @@ export function WorkspaceSidePane({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [project?.id]);
 
-  const loadTree = useCallback(
-    async (projectId: string, q?: string) => {
-      setTreeLoading(true);
+  const loadDir = useCallback(
+    async (projectId: string, dirPath = "") => {
+      const key = dirPath;
+      setLoadingDirs((prev) => ({ ...prev, [key]: true }));
       try {
-        const res = await hubApi.getProjectTree(projectId, q);
-        setTreeEntries(res.entries);
+        const res = await hubApi.getProjectTree(projectId, {
+          dir: key || ".",
+          maxEntries: 2000,
+        });
+        setDirChildren((prev) => ({ ...prev, [key]: res.entries }));
+        setDirTruncated((prev) => ({ ...prev, [key]: res.truncated }));
       } catch (e) {
         notify((e as Error).message);
       } finally {
-        setTreeLoading(false);
+        setLoadingDirs((prev) => {
+          const next = { ...prev };
+          delete next[key];
+          return next;
+        });
       }
     },
     [notify],
   );
+
+  const loadTree = useCallback(
+    async (projectId: string) => {
+      await loadDir(projectId, "");
+      const openDirs = Array.from(expandedDirsRef.current);
+      if (openDirs.length > 0) {
+        await Promise.all(openDirs.map((d) => loadDir(projectId, d)));
+      }
+    },
+    [loadDir],
+  );
+
+  const toggleDirExpanded = useCallback(
+    (dirPath: string) => {
+      const willExpand = !expandedDirsRef.current.has(dirPath);
+      setExpandedDirs((prev) => {
+        const next = new Set(prev);
+        if (next.has(dirPath)) next.delete(dirPath);
+        else next.add(dirPath);
+        return next;
+      });
+      if (willExpand && project && dirChildrenRef.current[dirPath] === undefined) {
+        void loadDir(project.id, dirPath);
+      }
+    },
+    [project, loadDir],
+  );
+
+  const treeLoading = Boolean(loadingDirs[""]);
+
+  // Debounce tìm kiếm BFS đệ quy cho ô filter tab Files.
+  useEffect(() => {
+    const q = treeFilter.trim();
+    if (!project || !q) {
+      setTreeSearchResults([]);
+      setTreeSearchLoading(false);
+      return;
+    }
+    let cancelled = false;
+    setTreeSearchLoading(true);
+    const timer = window.setTimeout(() => {
+      hubApi
+        .getProjectTree(project.id, { q, maxEntries: 300 })
+        .then((res) => {
+          if (!cancelled) setTreeSearchResults(res.entries);
+        })
+        .catch(() => {
+          if (!cancelled) setTreeSearchResults([]);
+        })
+        .finally(() => {
+          if (!cancelled) setTreeSearchLoading(false);
+        });
+    }, 220);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [project, treeFilter]);
+
+  // Debounce tìm kiếm BFS đệ quy cho ô search tab Home (New Tab).
+  useEffect(() => {
+    const q = homeQuery.trim();
+    if (!project || !q) {
+      setHomeSearchResults([]);
+      return;
+    }
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      hubApi
+        .getProjectTree(project.id, { q, maxEntries: 120 })
+        .then((res) => {
+          if (!cancelled) setHomeSearchResults(res.entries.slice(0, 12));
+        })
+        .catch(() => {
+          if (!cancelled) setHomeSearchResults([]);
+        });
+    }, 220);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [project, homeQuery]);
 
   const loadGitDiff = useCallback(
     async (projectId: string) => {
@@ -534,16 +628,16 @@ export function WorkspaceSidePane({
     [project?.rootPath],
   );
 
-  // Tự động tải git stats và tree khi chọn project.
+  // Tự động tải git stats và cấp root của tree khi chọn project.
   useEffect(() => {
     setExpandedDirs(new Set());
     if (!project) {
       onGitStatsChange?.({ isGitRepo: false, dirtyCount: 0, totalAdded: 0, totalDeleted: 0 });
       return;
     }
-    void loadTree(project.id);
+    void loadDir(project.id, "");
     void loadGitDiff(project.id);
-  }, [project, loadTree, loadGitDiff, onGitStatsChange]);
+  }, [project, loadDir, loadGitDiff, onGitStatsChange]);
 
   // Tự cập nhật git diff khi quay lại cửa sổ sau khi sửa code ở IDE ngoài (throttle 3s).
   useEffect(() => {
@@ -861,32 +955,39 @@ export function WorkspaceSidePane({
     return () => window.clearTimeout(id);
   }, [activeTab?.kind]);
 
-  const filteredTree = useMemo(() => {
-    const q = treeFilter.trim().toLowerCase();
-    if (q) {
-      return treeEntries.filter(
-        (e) => !e.isDir && (e.path.toLowerCase().includes(q) || e.name.toLowerCase().includes(q)),
-      );
-    }
-    return treeEntries.filter((entry) => {
-      if (entry.depth === 0) return true;
-      const parts = entry.path.split("/");
-      let prefix = "";
-      for (let i = 0; i < parts.length - 1; i += 1) {
-        prefix = i === 0 ? parts[0] : `${prefix}/${parts[i]}`;
-        if (!expandedDirs.has(prefix)) return false;
-      }
-      return true;
-    });
-  }, [treeEntries, treeFilter, expandedDirs]);
+  type VisibleTreeRow =
+    | { kind: "entry"; entry: ProjectTreeEntry }
+    | { kind: "empty"; key: string; depth: number }
+    | { kind: "truncated"; key: string; depth: number };
 
-  const homeMatches = useMemo(() => {
-    const q = homeQuery.trim().toLowerCase();
-    if (!q) return [];
-    return treeEntries
-      .filter((e) => !e.isDir && (e.path.toLowerCase().includes(q) || e.name.toLowerCase().includes(q)))
-      .slice(0, 12);
-  }, [treeEntries, homeQuery]);
+  const visibleTreeRows = useMemo((): VisibleTreeRow[] => {
+    const q = treeFilter.trim();
+    if (q) {
+      return treeSearchResults.map((entry) => ({ kind: "entry", entry }));
+    }
+    const rows: VisibleTreeRow[] = [];
+    const appendDir = (dirKey: string, depth: number) => {
+      const children = dirChildren[dirKey];
+      if (!children) return;
+      if (children.length === 0 && dirKey !== "") {
+        rows.push({ kind: "empty", key: `empty:${dirKey}`, depth });
+        return;
+      }
+      for (const entry of children) {
+        rows.push({ kind: "entry", entry });
+        if (entry.isDir && expandedDirs.has(entry.path)) {
+          appendDir(entry.path, entry.depth + 1);
+        }
+      }
+      if (dirTruncated[dirKey]) {
+        rows.push({ kind: "truncated", key: `trunc:${dirKey}`, depth });
+      }
+    };
+    appendDir("", 0);
+    return rows;
+  }, [treeFilter, treeSearchResults, dirChildren, expandedDirs, dirTruncated]);
+
+  const homeMatches = homeSearchResults;
 
   const handleOpenInIde = async (
     target: "vscode" | "cursor" | "finder",
@@ -1447,20 +1548,46 @@ export function WorkspaceSidePane({
             </div>
 
             <div className="ws-tree-list">
-              {treeLoading && treeEntries.length === 0 ? (
+              {(treeFilter.trim() ? treeSearchLoading : treeLoading && !dirChildren[""]) ? (
                 <div className="chat-empty-hint">{t("common.loading")}</div>
-              ) : filteredTree.length === 0 ? (
+              ) : visibleTreeRows.length === 0 ? (
                 <div className="chat-empty-hint">{t("ws.noFilesMatch")}</div>
               ) : (
-                filteredTree.map((entry) => {
+                visibleTreeRows.map((row) => {
+                  if (row.kind === "empty") {
+                    return (
+                      <div
+                        key={row.key}
+                        className="ws-tree-empty-row"
+                        style={{ paddingLeft: 16 + row.depth * 14 }}
+                      >
+                        {t("ws.emptyDir")}
+                      </div>
+                    );
+                  }
+                  if (row.kind === "truncated") {
+                    return (
+                      <div
+                        key={row.key}
+                        className="ws-tree-truncated"
+                        style={{ paddingLeft: 16 + row.depth * 14 }}
+                      >
+                        {t("ws.treeTruncated")}
+                      </div>
+                    );
+                  }
+                  const entry = row.entry;
                   const isExpanded = entry.isDir && expandedDirs.has(entry.path);
+                  const isDirLoading = entry.isDir && Boolean(loadingDirs[entry.path]);
+                  const isSearchMode = treeFilter.trim().length > 0;
                   return (
                     <button
                       key={entry.path}
                       type="button"
-                      className={`ws-tree-row ${entry.isDir ? "dir" : "file"}`}
-                      style={{ paddingLeft: 10 + entry.depth * 14 }}
+                      className={`ws-tree-row ${entry.isDir ? "dir" : "file"}${entry.muted ? " muted" : ""}`}
+                      style={{ paddingLeft: 10 + (isSearchMode ? 0 : entry.depth) * 14 }}
                       aria-expanded={entry.isDir ? isExpanded : undefined}
+                      title={entry.path}
                       onClick={() => {
                         if (entry.isDir) toggleDirExpanded(entry.path);
                         else openFileTab(entry.path);
@@ -1468,7 +1595,9 @@ export function WorkspaceSidePane({
                     >
                       {entry.isDir ? (
                         <>
-                          {isExpanded ? (
+                          {isDirLoading ? (
+                            <Loader2 size={12} className="ws-tree-chevron chat-spin" />
+                          ) : isExpanded ? (
                             <ChevronDown size={12} className="ws-tree-chevron" />
                           ) : (
                             <ChevronRight size={12} className="ws-tree-chevron" />
@@ -1483,6 +1612,9 @@ export function WorkspaceSidePane({
                         <FileTypeIcon name={entry.name} size={14} className="ws-tree-icon" />
                       )}
                       <span className="ws-tree-name">{entry.name}</span>
+                      {isSearchMode && entry.path !== entry.name && (
+                        <span className="ws-tree-search-path mono">{entry.path}</span>
+                      )}
                       {!entry.isDir && entry.sizeBytes > 0 && (
                         <span className="ws-tree-size mono">{formatSize(entry.sizeBytes)}</span>
                       )}

@@ -981,6 +981,32 @@
   flex-shrink: 0;
 }
 
+.ws-tree-row.muted {
+  opacity: 0.6;
+}
+
+.ws-tree-row.muted:hover {
+  opacity: 0.9;
+}
+
+.ws-tree-empty-row,
+.ws-tree-truncated {
+  font-size: 11px;
+  color: var(--text-tertiary);
+  font-style: italic;
+  padding: 3px 8px;
+}
+
+.ws-tree-search-path {
+  font-size: 10.5px;
+  color: var(--text-tertiary);
+  max-width: 48%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex-shrink: 1;
+}
+
 /* File Viewer */
 .ws-file-viewer {
   display: flex;
