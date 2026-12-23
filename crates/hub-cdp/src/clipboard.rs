@@ -269,14 +269,12 @@ pub async fn install_clipboard_salvage(
     Ok(())
 }
 
-/// Đọc chuỗi văn bản đã được cứu hộ từ `window.__codexHubClipboard` (hoặc fallback `navigator.clipboard.readText()`).
-pub async fn read_salvaged_clipboard(
-    session: &CdpPageSession,
-    timeout: Duration,
-) -> Result<Option<String>, HubError> {
-    let script = r#"(async () => {
+/// Dựng script đọc bộ cứu hộ clipboard; không fallback sang OS clipboard khi hook đang bật chế độ cô lập.
+pub fn build_read_salvaged_clipboard_script() -> &'static str {
+    r#"(async () => {
   const st = window.__codexHubClipboard;
   if (st && typeof st.lastText === 'string') return st.lastText;
+  if (st && st.installed && st.isolate) return null;
   if (navigator.clipboard && typeof navigator.clipboard.readText === 'function') {
     try {
       const txt = await navigator.clipboard.readText();
@@ -286,8 +284,17 @@ pub async fn read_salvaged_clipboard(
     }
   }
   return null;
-})()"#;
-    session.eval_json(script, timeout).await
+})()"#
+}
+
+/// Đọc chuỗi văn bản đã được cứu hộ từ `window.__codexHubClipboard` (hoặc fallback `navigator.clipboard.readText()` khi chưa cô lập).
+pub async fn read_salvaged_clipboard(
+    session: &CdpPageSession,
+    timeout: Duration,
+) -> Result<Option<String>, HubError> {
+    session
+        .eval_json(build_read_salvaged_clipboard_script(), timeout)
+        .await
 }
 
 /// Poll bộ cứu hộ clipboard mỗi `40ms` trong tối đa `max_wait` để trả về ngay khi có dữ liệu.
@@ -346,5 +353,17 @@ mod tests {
         assert!(script.contains("addEventListener"));
         assert!(script.contains("'copy'"));
         assert!(script.contains("state.isolate = true"));
+    }
+
+    #[test]
+    fn read_salvaged_clipboard_blocks_os_fallback_when_isolated() {
+        let script = build_read_salvaged_clipboard_script();
+        let isolate_guard = script
+            .find("if (st && st.installed && st.isolate) return null;")
+            .expect("missing isolate guard");
+        let os_fallback = script
+            .find("navigator.clipboard.readText()")
+            .expect("missing fallback");
+        assert!(isolate_guard < os_fallback);
     }
 }

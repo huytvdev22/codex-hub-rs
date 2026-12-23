@@ -59,6 +59,55 @@ pub fn parse_claude_conversation_id(url: &str) -> Option<String> {
     (!id.is_empty()).then(|| id.to_string())
 }
 
+/// Quyết định có cần điều hướng tab Claude để khớp chính xác hội thoại cũ/mới hay không.
+pub fn should_navigate_claude_url(
+    cur_url: &str,
+    base_url: &str,
+    existing_conversation_id: Option<&str>,
+    force_reload: bool,
+) -> bool {
+    if force_reload {
+        return true;
+    }
+    let base = base_url.trim_end_matches('/');
+    let cur_id = parse_claude_conversation_id(cur_url);
+    if let Some(expected) = existing_conversation_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        !cur_url.starts_with(base) || cur_id.as_deref() != Some(expected)
+    } else {
+        !cur_url.starts_with(base) || cur_id.is_some()
+    }
+}
+
+async fn wait_for_existing_conversation_hydrated(session: &CdpPageSession, timeout: Duration) {
+    let msg_sel_json =
+        serde_json::to_string(CLAUDE_ASSISTANT_MESSAGE).unwrap_or_else(|_| "\"\"".to_string());
+    let deadline = Instant::now() + timeout;
+    let mut prev_count = 0usize;
+    let mut stable_cycles = 0u8;
+    while Instant::now() < deadline {
+        let count: usize = session
+            .eval_json(
+                &format!("(() => document.querySelectorAll({msg_sel_json}).length)()"),
+                Duration::from_secs(2),
+            )
+            .await
+            .unwrap_or(0);
+        if count > 0 && count == prev_count {
+            stable_cycles = stable_cycles.saturating_add(1);
+            if stable_cycles >= 2 {
+                return;
+            }
+        } else {
+            prev_count = count;
+            stable_cycles = 0;
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+}
+
 pub fn normalize_claude_model_slug(label: &str) -> String {
     let mut out = String::new();
     let mut prev_dash = false;
@@ -662,13 +711,27 @@ impl WebTextTurnProvider for ClaudeAdapter {
                 message: "Phiên Claude chưa đăng nhập hoặc đã hết hạn.".to_string(),
             });
         }
-        if !cur_url.starts_with(self.base_url()) {
+        let did_navigate = should_navigate_claude_url(
+            &cur_url,
+            self.base_url(),
+            input.existing_conversation_id.as_deref(),
+            input.force_reload_conversation,
+        );
+        if did_navigate {
             session
                 .navigate(&target_url, Duration::from_secs(25))
                 .await?;
         }
         self.check_cloudflare(&session, &surface.profile_id).await?;
         wait_for_composer(&session, &surface.profile_id, Duration::from_secs(15)).await?;
+        if did_navigate
+            && input
+                .existing_conversation_id
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+        {
+            wait_for_existing_conversation_hydrated(&session, Duration::from_secs(3)).await;
+        }
 
         let _ = install_clipboard_salvage(
             &session,
@@ -1178,5 +1241,46 @@ mod tests {
         assert!(is_claude_submit_confirmed(120, false, true, 1, 1, 1, 1));
         assert!(is_claude_submit_confirmed(120, false, false, 2, 1, 1, 1));
         assert!(is_claude_submit_confirmed(120, false, false, 1, 1, 2, 1));
+    }
+
+    #[test]
+    fn decides_claude_navigation_for_new_and_existing_conversations() {
+        let base = "https://claude.ai";
+        assert!(should_navigate_claude_url(
+            "https://claude.ai/new",
+            base,
+            Some("778ff25b-b58a-3a4e-a036-a4ac20691526"),
+            false
+        ));
+        assert!(!should_navigate_claude_url(
+            "https://claude.ai/chat/778ff25b-b58a-3a4e-a036-a4ac20691526",
+            base,
+            Some("778ff25b-b58a-3a4e-a036-a4ac20691526"),
+            false
+        ));
+        assert!(should_navigate_claude_url(
+            "https://claude.ai/chat/other-id",
+            base,
+            Some("778ff25b-b58a-3a4e-a036-a4ac20691526"),
+            false
+        ));
+        assert!(should_navigate_claude_url(
+            "https://claude.ai/chat/old-id",
+            base,
+            None,
+            false
+        ));
+        assert!(!should_navigate_claude_url(
+            "https://claude.ai/new",
+            base,
+            None,
+            false
+        ));
+        assert!(should_navigate_claude_url(
+            "https://claude.ai/chat/778ff25b-b58a-3a4e-a036-a4ac20691526",
+            base,
+            Some("778ff25b-b58a-3a4e-a036-a4ac20691526"),
+            true
+        ));
     }
 }

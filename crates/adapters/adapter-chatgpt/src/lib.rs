@@ -11,9 +11,10 @@ use hub_cdp::{
     JS_SCROLL_ELEMENT_TO_BOTTOM,
 };
 use hub_core::{
-    AcquiredSurfaceDescriptor, DiscoveredModel, HubError, ModelDiscoveryProvider,
-    ProfileUsageSnapshot, ProviderId, TurnExecutionPhase, TurnPhaseSink, TurnTimingBreakdown,
-    UsageLimitProvider, WebTextTurnInput, WebTextTurnOutput, WebTextTurnProvider,
+    has_complete_resp_envelope, AcquiredSurfaceDescriptor, DiscoveredModel, HubError,
+    ModelDiscoveryProvider, ProfileUsageSnapshot, ProviderId, TurnExecutionPhase, TurnPhaseSink,
+    TurnTimingBreakdown, UsageLimitProvider, WebTextTurnInput, WebTextTurnOutput,
+    WebTextTurnProvider, CALL_OPEN, PATCH_OPEN,
 };
 use hub_protocol::html_to_clean_markdown;
 use selectors::*;
@@ -104,6 +105,107 @@ pub fn parse_chatgpt_conversation_id(url: &str) -> Option<String> {
     let rest = &url[idx + marker.len()..];
     let id = rest.split(['/', '?', '#']).next()?.trim();
     (!id.is_empty()).then(|| id.to_string())
+}
+
+/// Quyết định có cần điều hướng tab ChatGPT để khớp chính xác hội thoại cũ/mới hay không.
+pub fn should_navigate_chatgpt_url(
+    cur_url: &str,
+    base_url: &str,
+    existing_conversation_id: Option<&str>,
+    force_reload: bool,
+) -> bool {
+    if force_reload {
+        return true;
+    }
+    let base = base_url.trim_end_matches('/');
+    let cur_id = parse_chatgpt_conversation_id(cur_url);
+    if let Some(expected) = existing_conversation_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        !cur_url.starts_with(base) || cur_id.as_deref() != Some(expected)
+    } else {
+        !cur_url.starts_with(base) || cur_id.is_some()
+    }
+}
+
+fn extract_alnum_tokens(text: &str) -> HashSet<String> {
+    let mut out = HashSet::new();
+    let mut buf = String::new();
+    for ch in text.chars() {
+        if ch.is_alphanumeric() {
+            for lc in ch.to_lowercase() {
+                buf.push(lc);
+            }
+        } else {
+            if buf.chars().count() >= 3 {
+                out.insert(std::mem::take(&mut buf));
+            } else {
+                buf.clear();
+            }
+        }
+    }
+    if buf.chars().count() >= 3 {
+        out.insert(buf);
+    }
+    out
+}
+
+/// Chọn nguồn tốt nhất giữa clipboard salvage và DOM Markdown, chống stale clipboard từ lượt trước.
+pub fn select_preferred_chatgpt_response(
+    copied: Option<&str>,
+    dom_markdown: &str,
+) -> (String, &'static str) {
+    let clean_copied = copied.map(str::trim).unwrap_or("");
+    let clean_dom = dom_markdown.trim();
+    if clean_copied.is_empty() {
+        return (clean_dom.to_string(), "dom-markdown");
+    }
+    if has_complete_resp_envelope(clean_dom) && !has_complete_resp_envelope(clean_copied) {
+        return (clean_dom.to_string(), "dom-markdown");
+    }
+    if (clean_dom.contains(CALL_OPEN) && !clean_copied.contains(CALL_OPEN))
+        || (clean_dom.contains(PATCH_OPEN) && !clean_copied.contains(PATCH_OPEN))
+    {
+        return (clean_dom.to_string(), "dom-markdown");
+    }
+    let dom_tokens = extract_alnum_tokens(clean_dom);
+    let clip_tokens = extract_alnum_tokens(clean_copied);
+    if dom_tokens.len() >= 6 && clip_tokens.len() >= 6 {
+        let overlap = dom_tokens.intersection(&clip_tokens).count();
+        let min_len = dom_tokens.len().min(clip_tokens.len());
+        if (overlap as f64) / (min_len as f64) < 0.15 {
+            return (clean_dom.to_string(), "dom-markdown");
+        }
+    }
+    (clean_copied.to_string(), "clipboard-copy")
+}
+
+async fn wait_for_existing_conversation_hydrated(session: &CdpPageSession, timeout: Duration) {
+    let msg_sel_json =
+        serde_json::to_string(CHATGPT_ASSISTANT_MESSAGE).unwrap_or_else(|_| "\"\"".to_string());
+    let deadline = Instant::now() + timeout;
+    let mut prev_count = 0usize;
+    let mut stable_cycles = 0u8;
+    while Instant::now() < deadline {
+        let count: usize = session
+            .eval_json(
+                &format!("(() => document.querySelectorAll({msg_sel_json}).length)()"),
+                Duration::from_secs(2),
+            )
+            .await
+            .unwrap_or(0);
+        if count > 0 && count == prev_count {
+            stable_cycles = stable_cycles.saturating_add(1);
+            if stable_cycles >= 2 {
+                return;
+            }
+        } else {
+            prev_count = count;
+            stable_cycles = 0;
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
 }
 
 pub fn normalize_chatgpt_model_slug(label: &str) -> String {
@@ -434,13 +536,27 @@ impl WebTextTurnProvider for ChatGptAdapter {
                 message: "Phiên ChatGPT chưa đăng nhập hoặc đã hết hạn.".to_string(),
             });
         }
-        if !cur_url.starts_with(self.base_url()) {
+        let did_navigate = should_navigate_chatgpt_url(
+            &cur_url,
+            self.base_url(),
+            input.existing_conversation_id.as_deref(),
+            input.force_reload_conversation,
+        );
+        if did_navigate {
             session
                 .navigate(&target_url, Duration::from_secs(25))
                 .await?;
         }
         self.check_cloudflare(&session, &surface.profile_id).await?;
         wait_for_composer(&session, &surface.profile_id, Duration::from_secs(15)).await?;
+        if did_navigate
+            && input
+                .existing_conversation_id
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+        {
+            wait_for_existing_conversation_hydrated(&session, Duration::from_secs(3)).await;
+        }
 
         let _ = install_clipboard_salvage(
             &session,
@@ -611,12 +727,28 @@ impl WebTextTurnProvider for ChatGptAdapter {
         let copy_sel_json = serde_json::to_string(CHATGPT_COPY_ASSISTANT_BUTTON)
             .unwrap_or_else(|_| "\"\"".to_string());
         notify_phase(TurnExecutionPhase::Extracting);
+        let _ = install_clipboard_salvage(
+            &session,
+            Some(self.base_url()),
+            true,
+            Duration::from_secs(2),
+        )
+        .await;
         let _ = clear_salvaged_clipboard(&session, Duration::from_millis(500)).await;
         let clicked_copy: bool = session
             .eval_json(
                 &format!(
                     r#"(() => {{
-                        const btns = Array.from(document.querySelectorAll({copy_sel_json}));
+                        const isVis = (el) => {{
+                            if (!el || !el.isConnected) return false;
+                            const r = el.getBoundingClientRect();
+                            return r.width > 0 && r.height > 0;
+                        }};
+                        const primary = Array.from(document.querySelectorAll('button[data-testid="copy-turn-action-button"]'))
+                            .filter((el) => isVis(el) && !el.closest('[data-message-author-role="user"]'));
+                        const fallback = Array.from(document.querySelectorAll({copy_sel_json}))
+                            .filter((el) => isVis(el) && !el.closest('[data-message-author-role="user"], pre, code-block'));
+                        const btns = primary.length ? primary : fallback;
                         if (!btns.length) return false;
                         const btn = btns[btns.length - 1];
                         try {{ btn.scrollIntoView({{ block: 'center', behavior: 'instant' }}); }} catch {{}}
@@ -629,23 +761,15 @@ impl WebTextTurnProvider for ChatGptAdapter {
             .await
             .unwrap_or(false);
 
-        let (raw_response, extraction_source) = if clicked_copy {
-            if let Some(clip) =
-                poll_salvaged_clipboard(&session, Duration::from_millis(1_500)).await
-            {
-                (clip, "clipboard-copy".to_string())
-            } else {
-                (
-                    html_to_clean_markdown(&raw_html),
-                    "dom-markdown".to_string(),
-                )
-            }
+        let dom_markdown = html_to_clean_markdown(&raw_html);
+        let copied = if clicked_copy {
+            poll_salvaged_clipboard(&session, Duration::from_millis(1_500)).await
         } else {
-            (
-                html_to_clean_markdown(&raw_html),
-                "dom-markdown".to_string(),
-            )
+            None
         };
+        let (raw_response, extraction_source) =
+            select_preferred_chatgpt_response(copied.as_deref(), &dom_markdown);
+        let extraction_source = extraction_source.to_string();
 
         let final_url: String = session
             .eval_json("location.href", Duration::from_secs(2))
@@ -886,5 +1010,62 @@ mod tests {
             false
         )
         .is_none());
+    }
+
+    #[test]
+    fn decides_chatgpt_navigation_for_new_and_existing_conversations() {
+        let base = "https://chatgpt.com";
+        assert!(should_navigate_chatgpt_url(
+            "https://chatgpt.com/",
+            base,
+            Some("6b2c06ae-75c8-83ee-86d8-2736c713d734"),
+            false
+        ));
+        assert!(!should_navigate_chatgpt_url(
+            "https://chatgpt.com/c/6b2c06ae-75c8-83ee-86d8-2736c713d734",
+            base,
+            Some("6b2c06ae-75c8-83ee-86d8-2736c713d734"),
+            false
+        ));
+        assert!(should_navigate_chatgpt_url(
+            "https://chatgpt.com/c/other-id",
+            base,
+            Some("6b2c06ae-75c8-83ee-86d8-2736c713d734"),
+            false
+        ));
+        assert!(should_navigate_chatgpt_url(
+            "https://chatgpt.com/c/old-id",
+            base,
+            None,
+            false
+        ));
+        assert!(!should_navigate_chatgpt_url(
+            "https://chatgpt.com/",
+            base,
+            None,
+            false
+        ));
+        assert!(should_navigate_chatgpt_url(
+            "https://chatgpt.com/c/6b2c06ae-75c8-83ee-86d8-2736c713d734",
+            base,
+            Some("6b2c06ae-75c8-83ee-86d8-2736c713d734"),
+            true
+        ));
+    }
+
+    #[test]
+    fn rejects_stale_clipboard_when_dom_has_different_turn_or_tool_call() {
+        let stale_turn2 = "[[RESP]]\nÀ hiểu rồi Đại ca Đang test đường truyền giữa ChatGPT Web và Codex Assistant.\n[[/RESP]]";
+        let dom_turn3 = "[[CALL]]\n{\"name\":\"mcp__agent_desktop.desktop_screenshot\",\"arguments\":{}}\n[[/CALL]]\n[[RESP]]\nĐang yêu cầu chụp màn hình và gửi ảnh qua Telegram.\n[[/RESP]]";
+        let (picked, src) = select_preferred_chatgpt_response(Some(stale_turn2), dom_turn3);
+        assert_eq!(src, "dom-markdown");
+        assert!(picked.contains("[[CALL]]"));
+
+        let matching_clip = "```markdown\n[[RESP]]\nXin chào bạn, mình đã kiểm tra cấu hình dự án xong rồi.\n[[/RESP]]\n```";
+        let matching_dom =
+            "[[RESP]]\nXin chào bạn, mình đã kiểm tra cấu hình dự án xong rồi.\n[[/RESP]]";
+        let (picked2, src2) = select_preferred_chatgpt_response(Some(matching_clip), matching_dom);
+        assert_eq!(src2, "clipboard-copy");
+        assert_eq!(picked2, matching_clip);
     }
 }
