@@ -3,8 +3,8 @@
 
 use async_trait::async_trait;
 use hub_browser_host::{
-    default_login_url, ManagedBrowserController, ManagedChromeHost, ProfileAuthStatus,
-    ProfileRuntimeInfo, ProfileStore,
+    default_login_url, sanitize_portable_cookie, ManagedBrowserController, ManagedChromeHost,
+    PortableWebviewCookie, ProfileAuthStatus, ProfileRuntimeInfo, ProfileStore,
 };
 use hub_cdp::{
     build_promise_poll_script, parse_webview_eval_callback, register_webview_page,
@@ -20,6 +20,8 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
+use tauri::webview::cookie::time::OffsetDateTime;
+use tauri::webview::cookie::{Cookie, Expiration, SameSite};
 use tauri::webview::PageLoadEvent;
 use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 use tokio::sync::{oneshot, Mutex as AsyncMutex};
@@ -207,6 +209,51 @@ pub fn webview_profile_uuid_bytes(provider: ProviderId, profile_id: &str) -> [u8
     out[6] = (out[6] & 0x0f) | 0x40;
     out[8] = (out[8] & 0x3f) | 0x80;
     out
+}
+
+fn tauri_cookie_to_portable(cookie: &Cookie<'_>) -> Option<PortableWebviewCookie> {
+    let same_site = cookie.same_site().map(|s| match s {
+        SameSite::Lax => "lax".to_string(),
+        SameSite::Strict => "strict".to_string(),
+        SameSite::None => "none".to_string(),
+    });
+    let candidate = PortableWebviewCookie {
+        name: cookie.name().to_string(),
+        value: cookie.value().to_string(),
+        domain: cookie.domain().unwrap_or_default().to_string(),
+        path: cookie.path().unwrap_or("/").to_string(),
+        expires_unix: cookie.expires_datetime().map(|dt| dt.unix_timestamp()),
+        secure: cookie.secure().unwrap_or(false),
+        http_only: cookie.http_only().unwrap_or(false),
+        same_site,
+    };
+    sanitize_portable_cookie(&candidate)
+}
+
+fn portable_cookie_to_tauri(raw: &PortableWebviewCookie) -> Option<Cookie<'static>> {
+    let clean = sanitize_portable_cookie(raw)?;
+    let mut builder = Cookie::build((clean.name, clean.value))
+        .domain(clean.domain)
+        .path(clean.path)
+        .secure(clean.secure)
+        .http_only(clean.http_only);
+    if let Some(ts) = clean.expires_unix {
+        if let Ok(dt) = OffsetDateTime::from_unix_timestamp(ts) {
+            builder = builder.expires(Expiration::DateTime(dt));
+        }
+    }
+    if let Some(ss) = clean.same_site.as_deref() {
+        let same_site = match ss {
+            "lax" => Some(SameSite::Lax),
+            "strict" => Some(SameSite::Strict),
+            "none" => Some(SameSite::None),
+            _ => None,
+        };
+        if let Some(val) = same_site {
+            builder = builder.same_site(val);
+        }
+    }
+    Some(builder.build())
 }
 
 fn sanitize_label_segment(raw: &str) -> String {
@@ -849,6 +896,69 @@ impl TauriWebviewHost {
             .ok_or_else(|| HubError::Internal("TauriWebviewHost chưa được gắn AppHandle".into()))
     }
 
+    async fn with_profile_cookie_window<T, F>(
+        &self,
+        provider: ProviderId,
+        profile_id: &str,
+        flush_after: bool,
+        op: F,
+    ) -> Result<T, HubError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&tauri::WebviewWindow) -> Result<T, HubError> + Send + 'static,
+    {
+        let app = self.require_app_handle()?;
+        let key = ProfileKey::new(provider, profile_id);
+        let existing_label: Option<String> = {
+            let st = self.state.lock().await;
+            st.surfaces
+                .values()
+                .find(|e| e.key == key && !e.page.is_closed())
+                .map(|e| e.surface_id.clone())
+                .or_else(|| st.login_windows.get(&key).cloned())
+        };
+
+        if let Some(label) = existing_label {
+            if let Some(win) = app.get_webview_window(&label) {
+                return tokio::task::spawn_blocking(move || op(&win))
+                    .await
+                    .map_err(|e| HubError::Internal(format!("Lỗi task cookie WebView: {e}")))?;
+            }
+        }
+
+        let seq = self.seq.fetch_add(1, Ordering::Relaxed);
+        let temp_label = format!(
+            "wv-cookie-{}-{}-{seq}",
+            provider.as_slug(),
+            sanitize_label_segment(profile_id)
+        );
+        let parsed = tauri::Url::parse(DEFAULT_WEBVIEW_URL)
+            .map_err(|e| HubError::Internal(format!("URL tạm WebView không hợp lệ: {e}")))?;
+        let store_id = webview_profile_uuid_bytes(provider, profile_id);
+        let temp_win = WebviewWindowBuilder::new(&app, &temp_label, WebviewUrl::External(parsed))
+            .title("Codex Hub Cookie Sync")
+            .inner_size(320.0, 240.0)
+            .visible(false)
+            .focused(false)
+            .skip_taskbar(true)
+            .profile_identifier(store_id)
+            .build()
+            .map_err(|e| {
+                HubError::Upstream(format!("Không tạo được WebView tạm để đồng bộ cookie: {e}"))
+            })?;
+
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let op_win = temp_win.clone();
+        let res = tokio::task::spawn_blocking(move || op(&op_win))
+            .await
+            .map_err(|e| HubError::Internal(format!("Lỗi task cookie WebView: {e}")))?;
+        if flush_after {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        let _ = temp_win.destroy();
+        res
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn create_window(
         &self,
@@ -1437,6 +1547,51 @@ impl ManagedBrowserController for TauriWebviewHost {
         let _ = self.reap_idle_surfaces().await;
     }
 
+    async fn export_profile_webview_cookies(
+        &self,
+        provider: ProviderId,
+        profile_id: &str,
+    ) -> Result<Vec<PortableWebviewCookie>, HubError> {
+        self.with_profile_cookie_window(provider, profile_id, false, |win| {
+            let raw = win.cookies().map_err(|e| {
+                HubError::Upstream(format!("Không đọc được cookie từ Native WebView: {e}"))
+            })?;
+            Ok(raw.iter().filter_map(tauri_cookie_to_portable).collect())
+        })
+        .await
+    }
+
+    async fn import_profile_webview_cookies(
+        &self,
+        provider: ProviderId,
+        profile_id: &str,
+        cookies: &[PortableWebviewCookie],
+    ) -> Result<usize, HubError> {
+        if cookies.is_empty() {
+            return Ok(0);
+        }
+        let parsed: Vec<Cookie<'static>> = cookies
+            .iter()
+            .filter_map(portable_cookie_to_tauri)
+            .collect();
+        if parsed.is_empty() {
+            return Ok(0);
+        }
+        self.with_profile_cookie_window(provider, profile_id, true, move |win| {
+            let mut imported = 0usize;
+            for cookie in parsed {
+                match win.set_cookie(cookie) {
+                    Ok(()) => imported += 1,
+                    Err(e) => eprintln!(
+                        "[codex-hub-desktop] Bỏ qua 1 cookie WebView không hợp lệ khi import: {e}"
+                    ),
+                }
+            }
+            Ok(imported)
+        })
+        .await
+    }
+
     async fn shutdown(&self) {
         let (pages, logins) = {
             let mut st = self.state.lock().await;
@@ -1643,6 +1798,37 @@ impl ManagedBrowserController for HybridDesktopHost {
         self.webview.update_low_resource(cfg).await;
     }
 
+    async fn export_profile_webview_cookies(
+        &self,
+        provider: ProviderId,
+        profile_id: &str,
+    ) -> Result<Vec<PortableWebviewCookie>, HubError> {
+        if self.uses_webview(provider) {
+            self.webview
+                .export_profile_webview_cookies(provider, profile_id)
+                .await
+        } else {
+            Ok(Vec::new())
+        }
+    }
+
+    async fn import_profile_webview_cookies(
+        &self,
+        provider: ProviderId,
+        profile_id: &str,
+        cookies: &[PortableWebviewCookie],
+    ) -> Result<usize, HubError> {
+        if cookies.is_empty() {
+            return Ok(0);
+        }
+        if self.webview.require_app_handle().is_err() {
+            return Ok(0);
+        }
+        self.webview
+            .import_profile_webview_cookies(provider, profile_id, cookies)
+            .await
+    }
+
     async fn shutdown(&self) {
         self.webview.shutdown().await;
         self.chrome.shutdown().await;
@@ -1690,5 +1876,45 @@ mod tests {
         assert!(login_w >= 960.0);
         assert_eq!((login_w, login_h), (960.0, 760.0));
         assert_eq!((login_min_w, login_min_h), (640.0, 520.0));
+    }
+
+    #[test]
+    fn converts_portable_cookies_safely_for_macos_and_windows() {
+        let src = PortableWebviewCookie {
+            name: "SID".to_string(),
+            value: "synthetic-value".to_string(),
+            domain: ".google.com".to_string(),
+            path: "".to_string(),
+            expires_unix: Some(1_900_000_000),
+            secure: true,
+            http_only: true,
+            same_site: Some("lax".to_string()),
+        };
+        let tauri_cookie = portable_cookie_to_tauri(&src).expect("portable -> tauri");
+        assert_eq!(tauri_cookie.name(), "SID");
+        assert_eq!(tauri_cookie.domain(), Some("google.com"));
+        assert_eq!(tauri_cookie.path(), Some("/"));
+        assert_eq!(tauri_cookie.secure(), Some(true));
+        assert_eq!(tauri_cookie.http_only(), Some(true));
+        assert_eq!(tauri_cookie.same_site(), Some(SameSite::Lax));
+        assert_eq!(
+            tauri_cookie.expires_datetime().map(|d| d.unix_timestamp()),
+            Some(1_900_000_000)
+        );
+
+        let back = tauri_cookie_to_portable(&tauri_cookie).expect("tauri -> portable");
+        assert_eq!(back.name, "SID");
+        assert_eq!(back.domain, "google.com");
+        assert_eq!(back.path, "/");
+        assert!(back.secure);
+        assert!(back.http_only);
+        assert_eq!(back.same_site.as_deref(), Some("lax"));
+        assert_eq!(back.expires_unix, Some(1_900_000_000));
+
+        let missing_domain = PortableWebviewCookie {
+            domain: "".to_string(),
+            ..src
+        };
+        assert!(portable_cookie_to_tauri(&missing_domain).is_none());
     }
 }

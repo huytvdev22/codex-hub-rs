@@ -778,7 +778,11 @@ export function SetupPage({
                 a.download = res.filename;
                 a.click();
                 URL.revokeObjectURL(url);
-                notify(`Đã xuất ${res.profileCount} profile (${res.fileCount} tệp).`);
+                notify(
+                  (res.webviewCookieCount ?? 0) > 0
+                    ? `Đã xuất ${res.profileCount} profile (${res.fileCount} tệp, ${res.webviewCookieCount} cookie WebView).`
+                    : `Đã xuất ${res.profileCount} profile (${res.fileCount} tệp).`,
+                );
               } catch (e) {
                 notify(`Lỗi export: ${(e as Error).message}`);
               } finally {
@@ -811,7 +815,9 @@ export function SetupPage({
                   }
                   const res = await hubApi.importProfiles(bundlePass, btoa(bin), overwriteImport);
                   notify(
-                    `Đã nhập ${res.importedProfiles.length} profile (${res.skippedProfiles.length} bỏ qua).`,
+                    (res.webviewCookiesImported ?? 0) > 0
+                      ? `Đã nhập ${res.importedProfiles.length} profile (${res.skippedProfiles.length} bỏ qua, ${res.webviewCookiesImported} cookie WebView).`
+                      : `Đã nhập ${res.importedProfiles.length} profile (${res.skippedProfiles.length} bỏ qua).`,
                   );
                   await load();
                 } catch (err) {

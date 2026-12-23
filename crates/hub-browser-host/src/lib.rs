@@ -14,8 +14,10 @@ pub mod ram_guard;
 pub mod storage;
 
 pub use bundle::{
-    export_profiles_bundle, export_profiles_bundle_to_file, import_profiles_bundle,
+    export_profiles_bundle, export_profiles_bundle_to_file, export_profiles_bundle_with_cookies,
+    import_profiles_bundle, import_profiles_bundle_with_cookies, sanitize_portable_cookie,
     BundleExportResult, BundleImportSummary, BundleManifest, BundleManifestEntry,
+    ImportedWebviewCookieBatch, PortableWebviewCookie,
 };
 
 pub use downloader::{

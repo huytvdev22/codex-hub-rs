@@ -12,6 +12,7 @@ use rand::rngs::OsRng;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
+use std::collections::HashMap;
 use std::fs;
 use std::io::{Cursor, Read, Write};
 use std::path::Path;
@@ -37,6 +38,75 @@ const SKIPPED_NAMES: &[&str] = &[
     "LOCK",
 ];
 
+fn default_cookie_path() -> String {
+    "/".to_string()
+}
+
+/// Cookie WebView chuẩn hóa để nhúng mã hóa trong gói `.codexprofiles` (chuyển Mac ↔ Windows).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PortableWebviewCookie {
+    pub name: String,
+    pub value: String,
+    pub domain: String,
+    #[serde(default = "default_cookie_path")]
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_unix: Option<i64>,
+    #[serde(default)]
+    pub secure: bool,
+    #[serde(default)]
+    pub http_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub same_site: Option<String>,
+}
+
+/// Chuẩn hóa và lọc cookie hợp lệ, loại bỏ domain cục bộ và tránh panic `NSHTTPCookie` trên macOS.
+pub fn sanitize_portable_cookie(cookie: &PortableWebviewCookie) -> Option<PortableWebviewCookie> {
+    let name = cookie.name.trim();
+    let domain = cookie.domain.trim();
+    if name.is_empty() || domain.is_empty() {
+        return None;
+    }
+    let normalized_host = domain.trim_start_matches('.').to_ascii_lowercase();
+    if normalized_host.is_empty()
+        || matches!(
+            normalized_host.as_str(),
+            "localhost" | "127.0.0.1" | "::1" | "tauri.localhost"
+        )
+        || normalized_host.ends_with(".tauri.localhost")
+    {
+        return None;
+    }
+    let path_trimmed = cookie.path.trim();
+    let path = if path_trimmed.is_empty() {
+        "/".to_string()
+    } else {
+        path_trimmed.to_string()
+    };
+    let same_site = cookie
+        .same_site
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .and_then(|s| match s.as_str() {
+            "lax" | "strict" | "none" => Some(s),
+            _ => None,
+        });
+    Some(PortableWebviewCookie {
+        name: name.to_string(),
+        value: cookie.value.clone(),
+        domain: domain.to_string(),
+        path,
+        expires_unix: cookie.expires_unix,
+        secure: cookie.secure,
+        http_only: cookie.http_only,
+        same_site,
+    })
+}
+
+/// Danh sách batch cookie WebView giải mã trong RAM để nạp thẳng vào `WKWebView` / `WebView2`.
+pub type ImportedWebviewCookieBatch = Vec<(ProviderId, String, Vec<PortableWebviewCookie>)>;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BundleManifestEntry {
@@ -49,6 +119,8 @@ pub struct BundleManifestEntry {
 pub struct BundleManifest {
     pub version: u32,
     pub entries: Vec<BundleManifestEntry>,
+    #[serde(default)]
+    pub has_webview_cookies: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -56,6 +128,8 @@ pub struct BundleManifest {
 pub struct BundleExportResult {
     pub profile_count: usize,
     pub file_count: usize,
+    #[serde(default)]
+    pub webview_cookie_count: usize,
     pub encrypted_bytes: Vec<u8>,
 }
 
@@ -65,6 +139,8 @@ pub struct BundleImportSummary {
     pub imported_profiles: Vec<String>,
     pub skipped_profiles: Vec<String>,
     pub files_written: usize,
+    #[serde(default)]
+    pub webview_cookies_imported: usize,
 }
 
 fn derive_key(password: &str, salt: &[u8]) -> [u8; 32] {
@@ -128,12 +204,13 @@ fn add_dir_to_zip<W: Write + std::io::Seek>(
     Ok(())
 }
 
-/// Đóng gói và mã hóa các profile trong `hub_home` thành bytes `.codexprofiles`.
-pub fn export_profiles_bundle(
+/// Đóng gói và mã hóa các profile trong `hub_home` (tùy chọn kèm cookie Native WebView) thành bytes `.codexprofiles`.
+pub fn export_profiles_bundle_with_cookies(
     hub_home: &Path,
     filter_provider: Option<ProviderId>,
     filter_profile_id: Option<&str>,
     password: &str,
+    webview_cookies: &HashMap<(ProviderId, String), Vec<PortableWebviewCookie>>,
 ) -> Result<BundleExportResult, HubError> {
     if password.trim().len() < 4 {
         return Err(HubError::InvalidRequest(
@@ -151,9 +228,11 @@ pub fn export_profiles_bundle(
     let mut zip_buf = Cursor::new(Vec::<u8>::new());
     let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
     let mut file_count = 0usize;
+    let mut webview_cookie_count = 0usize;
     let mut manifest = BundleManifest {
         version: 1,
         entries: Vec::new(),
+        has_webview_cookies: false,
     };
 
     {
@@ -169,6 +248,27 @@ pub fn export_profiles_bundle(
             });
             let prefix = format!("profiles/{}/{}", p.provider.as_slug(), p.id);
             add_dir_to_zip(&mut zip, &p_dir, &p_dir, &prefix, opts, &mut file_count)?;
+
+            let raw_cookies = webview_cookies
+                .get(&(p.provider, p.id.clone()))
+                .or_else(|| webview_cookies.get(&(p.provider, p.id.to_ascii_lowercase())));
+            if let Some(list) = raw_cookies {
+                let clean: Vec<PortableWebviewCookie> =
+                    list.iter().filter_map(sanitize_portable_cookie).collect();
+                if !clean.is_empty() {
+                    let cookie_path =
+                        format!("webview-cookies/{}/{}.json", p.provider.as_slug(), p.id);
+                    let cookie_bytes = serde_json::to_vec(&clean).map_err(|e| {
+                        HubError::Internal(format!("Serialize cookie WebView lỗi: {e}"))
+                    })?;
+                    zip.start_file(&cookie_path, opts)
+                        .map_err(|e| HubError::Internal(format!("Lỗi ghi '{cookie_path}': {e}")))?;
+                    zip.write_all(&cookie_bytes)?;
+                    file_count += 1;
+                    webview_cookie_count += clean.len();
+                    manifest.has_webview_cookies = true;
+                }
+            }
         }
 
         let manifest_bytes = serde_json::to_vec_pretty(&manifest)
@@ -206,8 +306,25 @@ pub fn export_profiles_bundle(
     Ok(BundleExportResult {
         profile_count: manifest.entries.len(),
         file_count,
+        webview_cookie_count,
         encrypted_bytes: out,
     })
+}
+
+/// Đóng gói và mã hóa các profile trong `hub_home` thành bytes `.codexprofiles`.
+pub fn export_profiles_bundle(
+    hub_home: &Path,
+    filter_provider: Option<ProviderId>,
+    filter_profile_id: Option<&str>,
+    password: &str,
+) -> Result<BundleExportResult, HubError> {
+    export_profiles_bundle_with_cookies(
+        hub_home,
+        filter_provider,
+        filter_profile_id,
+        password,
+        &HashMap::new(),
+    )
 }
 
 /// Ghi gói `.codexprofiles` đã mã hóa xuống đĩa an toàn với quyền `0600`.
@@ -223,13 +340,13 @@ pub fn export_profiles_bundle_to_file(
     Ok((res.profile_count, res.file_count, res.encrypted_bytes.len()))
 }
 
-/// Giải mã và nhập gói `.codexprofiles` vào `hub_home` (chống Zip-Slip, quyền `0700`/`0600`).
-pub fn import_profiles_bundle(
+/// Giải mã và nhập gói `.codexprofiles` vào `hub_home`, tách riêng cookie WebView trong RAM (không ghi plaintext ra đĩa).
+pub fn import_profiles_bundle_with_cookies(
     hub_home: &Path,
     encrypted_bytes: &[u8],
     password: &str,
     overwrite: bool,
-) -> Result<BundleImportSummary, HubError> {
+) -> Result<(BundleImportSummary, ImportedWebviewCookieBatch), HubError> {
     let header_len = BUNDLE_MAGIC.len() + BUNDLE_SALT_LEN + BUNDLE_NONCE_LEN;
     if encrypted_bytes.len() < header_len || &encrypted_bytes[..BUNDLE_MAGIC.len()] != BUNDLE_MAGIC
     {
@@ -272,6 +389,7 @@ pub fn import_profiles_bundle(
 
     let store = ProfileStore::new(hub_home);
     let mut allowed_profiles = Vec::new();
+    let mut allowed_cookie_entries: HashMap<String, (ProviderId, String)> = HashMap::new();
     let mut imported_profiles = Vec::new();
     let mut skipped_profiles = Vec::new();
 
@@ -295,10 +413,19 @@ pub fn import_profiles_bundle(
             provider.as_slug(),
             entry.profile_id
         ));
+        allowed_cookie_entries.insert(
+            format!(
+                "webview-cookies/{}/{}.json",
+                provider.as_slug(),
+                entry.profile_id
+            ),
+            (provider, entry.profile_id.clone()),
+        );
         imported_profiles.push(key_str);
     }
 
     let mut files_written = 0usize;
+    let mut cookie_batches: ImportedWebviewCookieBatch = Vec::new();
     for i in 0..archive.len() {
         let mut file = archive
             .by_index(i)
@@ -319,6 +446,21 @@ pub fn import_profiles_bundle(
         if rel_posix == "manifest.json" {
             continue;
         }
+        if let Some((provider, profile_id)) = allowed_cookie_entries.get(&rel_posix) {
+            let mut raw = Vec::new();
+            file.read_to_end(&mut raw)?;
+            let parsed: Vec<PortableWebviewCookie> = serde_json::from_slice(&raw).map_err(|e| {
+                HubError::InvalidRequest(format!(
+                    "Dữ liệu cookie WebView '{rel_posix}' không hợp lệ: {e}"
+                ))
+            })?;
+            let clean: Vec<PortableWebviewCookie> =
+                parsed.iter().filter_map(sanitize_portable_cookie).collect();
+            if !clean.is_empty() {
+                cookie_batches.push((*provider, profile_id.clone(), clean));
+            }
+            continue;
+        }
         if !allowed_profiles
             .iter()
             .any(|prefix| rel_posix.starts_with(&format!("{prefix}/")))
@@ -335,11 +477,27 @@ pub fn import_profiles_bundle(
         files_written += 1;
     }
 
-    Ok(BundleImportSummary {
-        imported_profiles,
-        skipped_profiles,
-        files_written,
-    })
+    Ok((
+        BundleImportSummary {
+            imported_profiles,
+            skipped_profiles,
+            files_written,
+            webview_cookies_imported: 0,
+        },
+        cookie_batches,
+    ))
+}
+
+/// Giải mã và nhập gói `.codexprofiles` vào `hub_home` (chống Zip-Slip, quyền `0700`/`0600`).
+pub fn import_profiles_bundle(
+    hub_home: &Path,
+    encrypted_bytes: &[u8],
+    password: &str,
+    overwrite: bool,
+) -> Result<BundleImportSummary, HubError> {
+    let (summary, _batches) =
+        import_profiles_bundle_with_cookies(hub_home, encrypted_bytes, password, overwrite)?;
+    Ok(summary)
 }
 
 #[cfg(test)]
@@ -397,5 +555,117 @@ mod tests {
     fn rejects_corrupted_bundle_header() {
         let dst = std::env::temp_dir().join(format!("codex-hub-bundle-bad-{}", Uuid::new_v4()));
         assert!(import_profiles_bundle(&dst, b"NOT_A_BUNDLE", "secret123", false).is_err());
+    }
+
+    #[test]
+    fn round_trips_webview_cookies_without_writing_plaintext_to_disk() {
+        let src = std::env::temp_dir().join(format!("codex-hub-wv-src-{}", Uuid::new_v4()));
+        let dst = std::env::temp_dir().join(format!("codex-hub-wv-dst-{}", Uuid::new_v4()));
+        let store = ProfileStore::new(&src);
+        store
+            .create_profile(ProviderId::Gemini, "main", Some("Main"))
+            .expect("create");
+
+        let mut cookie_map = HashMap::new();
+        cookie_map.insert(
+            (ProviderId::Gemini, "main".to_string()),
+            vec![
+                PortableWebviewCookie {
+                    name: "SID".to_string(),
+                    value: "synthetic-token".to_string(),
+                    domain: ".google.com".to_string(),
+                    path: "/".to_string(),
+                    expires_unix: Some(1_900_000_000),
+                    secure: true,
+                    http_only: true,
+                    same_site: Some("lax".to_string()),
+                },
+                PortableWebviewCookie {
+                    name: "LOCAL".to_string(),
+                    value: "skip-me".to_string(),
+                    domain: "tauri.localhost".to_string(),
+                    path: "/".to_string(),
+                    expires_unix: None,
+                    secure: false,
+                    http_only: false,
+                    same_site: None,
+                },
+            ],
+        );
+
+        let exported =
+            export_profiles_bundle_with_cookies(&src, None, None, "secret123", &cookie_map)
+                .expect("export with cookies");
+        assert_eq!(exported.profile_count, 1);
+        assert_eq!(exported.webview_cookie_count, 1);
+
+        let (summary, batches) = import_profiles_bundle_with_cookies(
+            &dst,
+            &exported.encrypted_bytes,
+            "secret123",
+            false,
+        )
+        .expect("import with cookies");
+        assert_eq!(summary.imported_profiles, vec!["gemini/main"]);
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].0, ProviderId::Gemini);
+        assert_eq!(batches[0].1, "main");
+        assert_eq!(batches[0].2.len(), 1);
+        assert_eq!(batches[0].2[0].name, "SID");
+        assert!(batches[0].2[0].http_only);
+        assert!(batches[0].2[0].secure);
+        assert_eq!(batches[0].2[0].same_site.as_deref(), Some("lax"));
+        assert!(!dst.join("webview-cookies").exists());
+
+        // Khi profile đã tồn tại và overwrite = false thì bỏ qua cả cookie batch.
+        let (summary2, batches2) = import_profiles_bundle_with_cookies(
+            &dst,
+            &exported.encrypted_bytes,
+            "secret123",
+            false,
+        )
+        .expect("second import");
+        assert!(summary2.imported_profiles.is_empty());
+        assert_eq!(summary2.skipped_profiles, vec!["gemini/main"]);
+        assert!(batches2.is_empty());
+
+        let _ = fs::remove_dir_all(&src);
+        let _ = fs::remove_dir_all(&dst);
+    }
+
+    #[test]
+    fn sanitizes_invalid_and_localhost_cookies() {
+        let base = PortableWebviewCookie {
+            name: "SID".to_string(),
+            value: "v".to_string(),
+            domain: ".example.com".to_string(),
+            path: "".to_string(),
+            expires_unix: None,
+            secure: true,
+            http_only: true,
+            same_site: Some("STRICT".to_string()),
+        };
+        let cleaned = sanitize_portable_cookie(&base).expect("valid cookie");
+        assert_eq!(cleaned.path, "/");
+        assert_eq!(cleaned.same_site.as_deref(), Some("strict"));
+
+        for bad_domain in [
+            "",
+            "localhost",
+            "127.0.0.1",
+            "::1",
+            "tauri.localhost",
+            "app.tauri.localhost",
+        ] {
+            let mut c = base.clone();
+            c.domain = bad_domain.to_string();
+            assert!(
+                sanitize_portable_cookie(&c).is_none(),
+                "domain={bad_domain}"
+            );
+        }
+        let mut no_name = base;
+        no_name.name = "  ".to_string();
+        assert!(sanitize_portable_cookie(&no_name).is_none());
     }
 }

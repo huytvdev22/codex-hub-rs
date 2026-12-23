@@ -324,6 +324,7 @@ export const hubApi = {
       ok: boolean;
       profileCount: number;
       fileCount: number;
+      webviewCookieCount?: number;
       filename: string;
       b64Bundle: string;
     }>("/admin/profiles/export", {
@@ -336,6 +337,7 @@ export const hubApi = {
       importedProfiles: string[];
       skippedProfiles: string[];
       filesWritten: number;
+      webviewCookiesImported?: number;
     }>("/admin/profiles/import", {
       method: "POST",
       body: JSON.stringify({ password, b64Bundle, overwrite }),

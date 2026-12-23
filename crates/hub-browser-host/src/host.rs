@@ -1,6 +1,7 @@
 //! `ManagedChromeHost`: quản lý tiến trình Chrome/Edge/Brave/Chromium cô lập theo từng profile,
 //! hỗ trợ chuyển đổi nóng `HeadlessNew` ↔ `Headed`, `FreshSurfacePool` và `RamGuard`.
 
+use crate::bundle::PortableWebviewCookie;
 use crate::locator::select_best_browser;
 use crate::pool::{
     FreshSurfaceEntry, FreshSurfaceIdentity, FreshSurfacePool, DEFAULT_FRESH_POOL_TTL_MS,
@@ -145,6 +146,23 @@ pub trait ManagedBrowserController: BrowserSurfaceHost + Send + Sync {
     }
 
     async fn update_low_resource(&self, _cfg: hub_core::LowResourceConfig) {}
+
+    async fn export_profile_webview_cookies(
+        &self,
+        _provider: ProviderId,
+        _profile_id: &str,
+    ) -> Result<Vec<PortableWebviewCookie>, HubError> {
+        Ok(Vec::new())
+    }
+
+    async fn import_profile_webview_cookies(
+        &self,
+        _provider: ProviderId,
+        _profile_id: &str,
+        _cookies: &[PortableWebviewCookie],
+    ) -> Result<usize, HubError> {
+        Ok(0)
+    }
 
     async fn shutdown(&self);
 }

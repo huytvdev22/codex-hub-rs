@@ -16,10 +16,14 @@ use axum::Json;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine;
 use hub_assistant::AssistantConfig;
-use hub_browser_host::{export_profiles_bundle, import_profiles_bundle};
+use hub_browser_host::{
+    export_profiles_bundle_with_cookies, import_profiles_bundle_with_cookies,
+    PortableWebviewCookie, ProfileStore,
+};
 use hub_core::{HubError, ProviderId};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::HashMap;
 use utoipa::ToSchema;
 
 pub const ROUTE_ADMIN_PROFILES_EXPORT: &str = "/admin/profiles/export";
@@ -48,6 +52,8 @@ pub struct ExportProfilesResponse {
     pub ok: bool,
     pub profile_count: usize,
     pub file_count: usize,
+    #[serde(default)]
+    pub webview_cookie_count: usize,
     pub filename: String,
     pub b64_bundle: String,
 }
@@ -68,6 +74,8 @@ pub struct ImportProfilesResponse {
     pub imported_profiles: Vec<String>,
     pub skipped_profiles: Vec<String>,
     pub files_written: usize,
+    #[serde(default)]
+    pub webview_cookies_imported: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -139,16 +147,50 @@ pub async fn admin_export_profiles(
         },
         None => None,
     };
-    match export_profiles_bundle(
+    let mut webview_cookies: HashMap<(ProviderId, String), Vec<PortableWebviewCookie>> =
+        HashMap::new();
+    if let Some(ctrl) = state.chrome_host.as_ref() {
+        let store = ProfileStore::new(&state.hub_home);
+        if let Ok(mut profiles) = store.list_profiles(filter_provider) {
+            if let Some(pid) = req
+                .profile_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let want = pid.to_ascii_lowercase();
+                profiles.retain(|p| p.id.to_ascii_lowercase() == want);
+            }
+            for p in profiles {
+                match ctrl.export_profile_webview_cookies(p.provider, &p.id).await {
+                    Ok(cookies) if !cookies.is_empty() => {
+                        webview_cookies.insert((p.provider, p.id), cookies);
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        tracing::warn!(
+                            provider = p.provider.as_slug(),
+                            profile_id = %p.id,
+                            %err,
+                            "Bỏ qua cookie WebView khi export profile"
+                        );
+                    }
+                }
+            }
+        }
+    }
+    match export_profiles_bundle_with_cookies(
         &state.hub_home,
         filter_provider,
         req.profile_id.as_deref(),
         &req.password,
+        &webview_cookies,
     ) {
         Ok(res) => Json(ExportProfilesResponse {
             ok: true,
             profile_count: res.profile_count,
             file_count: res.file_count,
+            webview_cookie_count: res.webview_cookie_count,
             filename: "codex-hub-backup.codexprofiles".to_string(),
             b64_bundle: BASE64_STANDARD.encode(&res.encrypted_bytes),
         })
@@ -175,14 +217,37 @@ pub async fn admin_import_profiles(
             )))
         }
     };
-    match import_profiles_bundle(&state.hub_home, &bytes, &req.password, req.overwrite) {
-        Ok(s) => Json(ImportProfilesResponse {
-            ok: true,
-            imported_profiles: s.imported_profiles,
-            skipped_profiles: s.skipped_profiles,
-            files_written: s.files_written,
-        })
-        .into_response(),
+    match import_profiles_bundle_with_cookies(&state.hub_home, &bytes, &req.password, req.overwrite)
+    {
+        Ok((s, cookie_batches)) => {
+            let mut webview_cookies_imported = 0usize;
+            if let Some(ctrl) = state.chrome_host.as_ref() {
+                for (provider, profile_id, cookies) in cookie_batches {
+                    match ctrl
+                        .import_profile_webview_cookies(provider, &profile_id, &cookies)
+                        .await
+                    {
+                        Ok(n) => webview_cookies_imported += n,
+                        Err(err) => {
+                            tracing::warn!(
+                                provider = provider.as_slug(),
+                                profile_id = %profile_id,
+                                %err,
+                                "Không nạp được cookie WebView cho profile"
+                            );
+                        }
+                    }
+                }
+            }
+            Json(ImportProfilesResponse {
+                ok: true,
+                imported_profiles: s.imported_profiles,
+                skipped_profiles: s.skipped_profiles,
+                files_written: s.files_written,
+                webview_cookies_imported,
+            })
+            .into_response()
+        }
         Err(err) => err_resp(&err),
     }
 }
