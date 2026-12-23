@@ -1,4 +1,4 @@
-# codex-hub-rs (v1.7.7 — Giao Thức [[RESP]] 4-Backtick, Async Exec & Nâng Cấp Cron)
+# codex-hub-rs (v1.7.8 — Chặn Rò [[STEP]], Cứu Hộ JSON [[CALL]], Copy Diagnostics & Worker 860×740)
 
 Phiên bản **Rust thế hệ mới** của **Codex Hub** — cổng chuyển tiếp OpenAI Responses API cục bộ điều khiển **6 Web AI adapters**, **Image API**, **AI Studio Parallel TTS**, **Desktop Tauri v2 Control Center**, và **Assistant / Telegram in-process** thông qua **Rust CDP** và **Managed Chrome/Edge Multi-Profile**.
 
@@ -33,6 +33,7 @@ Phiên bản **Rust thế hệ mới** của **Codex Hub** — cổng chuyển t
 - [ARCHITECTURE.md](./ARCHITECTURE.md) — Kiến trúc tổng thể, sơ đồ Mermaid, HTTP API contract.
 - [DESIGN.md](./DESIGN.md) — Design Tokens, bố cục Desktop Tauri v2, CLI UX.
 - [docs/plans/ROADMAP.md](./docs/plans/ROADMAP.md) — Lộ trình 6 chặng (6/6 hoàn tất).
+- [docs/releases/v1.7.8.md](./docs/releases/v1.7.8.md) — Release Notes v1.7.8.
 - [docs/releases/v1.7.7.md](./docs/releases/v1.7.7.md) — Release Notes v1.7.7.
 - [docs/releases/v1.7.6.md](./docs/releases/v1.7.6.md) — Release Notes v1.7.6.
 - [docs/releases/v1.7.5.md](./docs/releases/v1.7.5.md) — Release Notes v1.7.5.
