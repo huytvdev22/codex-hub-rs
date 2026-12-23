@@ -70,6 +70,8 @@ import {
   SLASH_COMMANDS,
   SlashCommandDef,
 } from "./ChatCommandPalette";
+import { ChatMessageNavigator, ChatTurnAnchor } from "./ChatMessageNavigator";
+import { ChatQueueBar } from "./ChatQueueBar";
 import {
   extractMentionedSkills,
   filterSkillMentions,
@@ -312,6 +314,7 @@ function turnMayHaveModifiedWorkspace(tools: ToolExecutionEventItem[]): boolean 
 const MessageRow = memo(function MessageRow({
   m,
   isLastAssistant,
+  isHighlighted = false,
   sending,
   projectGitStats,
   projectGitFiles,
@@ -323,6 +326,7 @@ const MessageRow = memo(function MessageRow({
 }: {
   m: AssistantMessageItem;
   isLastAssistant: boolean;
+  isHighlighted?: boolean;
   sending: boolean;
   projectGitStats: {
     isGitRepo: boolean;
@@ -409,7 +413,10 @@ const MessageRow = memo(function MessageRow({
 
   if (isUser) {
     return (
-      <div className="chat-msg-row user">
+      <div
+        className={`chat-msg-row user${isHighlighted ? " is-highlighted" : ""}`}
+        data-msg-id={m.id}
+      >
         <div className="chat-user-bubble">
           <div
             className={`chat-user-text${isLongUserMsg && !userExpanded ? " collapsed" : ""}`}
@@ -482,7 +489,10 @@ const MessageRow = memo(function MessageRow({
   }
 
   return (
-    <div className="chat-msg-row assistant">
+    <div
+      className={`chat-msg-row assistant${isHighlighted ? " is-highlighted" : ""}`}
+      data-msg-id={m.id}
+    >
       <div className="chat-assistant-row">
         <div className="chat-assistant-head">
           <span className="chat-assistant-avatar" aria-hidden="true">
@@ -966,6 +976,7 @@ export function AssistantChatTab({
   const initialScrollSettleTimerRef = useRef<number | null>(null);
   const initialScrollDeadlineRef = useRef<number>(0);
   const isActiveThreadRunningRef = useRef(false);
+  const updateActiveTurnFromScrollRef = useRef<() => void>(() => {});
   const isNearBottomRef = useRef(true);
   const plusPopoverRef = useRef<HTMLDivElement | null>(null);
   const safetyPopoverRef = useRef<HTMLDivElement | null>(null);
@@ -1208,6 +1219,7 @@ export function AssistantChatTab({
     if (el.scrollTop < 120 && hasMoreHistory && !loadingOlder && !loadingMessages) {
       void loadOlderMessages();
     }
+    updateActiveTurnFromScrollRef.current();
   }, [hasMoreHistory, loadingOlder, loadingMessages, loadOlderMessages, messages.length]);
 
   useEffect(() => {
@@ -1253,6 +1265,144 @@ export function AssistantChatTab({
   const activeLiveTurn = activeLocalLive ?? activeRemoteLive;
   const isActiveThreadRunning = Boolean(activeLiveTurn);
   isActiveThreadRunningRef.current = isActiveThreadRunning;
+
+  // --- Card #19: Hàng đợi tin nhắn (Queue/Steer) & Thanh chỉ mục xem nhanh ---
+  type QueuedDraft = {
+    id: string;
+    text: string;
+    images: DesktopImageInput[];
+    skills: string[];
+    createdAtMs: number;
+  };
+  const [queuedByThread, setQueuedByThread] = useState<Record<string, QueuedDraft[]>>({});
+  const queuedByThreadRef = useRef<Record<string, QueuedDraft[]>>({});
+  queuedByThreadRef.current = queuedByThread;
+  const steerNextRef = useRef<Record<string, QueuedDraft | undefined>>({});
+  const manualStopThreadsRef = useRef<Set<string>>(new Set());
+  const prevActiveRunningRef = useRef<{ tid: string | null; running: boolean }>({
+    tid: null,
+    running: false,
+  });
+
+  const activeQueueItems = useMemo(
+    () => (activeThreadId ? queuedByThread[activeThreadId] ?? [] : []),
+    [activeThreadId, queuedByThread],
+  );
+
+  const [bookmarksByThread, setBookmarksByThread] = useState<Record<string, number[]>>(() => {
+    try {
+      const raw = window.localStorage.getItem("codex_hub_chat_bookmarks_v1");
+      if (raw) {
+        const parsed = JSON.parse(raw) as Record<string, number[]>;
+        if (parsed && typeof parsed === "object") return parsed;
+      }
+    } catch {
+      // Bỏ qua lỗi đọc localStorage.
+    }
+    return {};
+  });
+  const [activeTurnId, setActiveTurnId] = useState<number | null>(null);
+  const [highlightedMsgId, setHighlightedMsgId] = useState<number | null>(null);
+  const highlightTimerRef = useRef<number | null>(null);
+
+  const activeBookmarks = useMemo(
+    () => new Set<number>(activeThreadId ? bookmarksByThread[activeThreadId] ?? [] : []),
+    [activeThreadId, bookmarksByThread],
+  );
+
+  const toggleBookmark = useCallback(
+    (msgId: number) => {
+      if (!activeThreadId) return;
+      setBookmarksByThread((prev) => {
+        const list = prev[activeThreadId] ?? [];
+        const exists = list.includes(msgId);
+        const nextList = exists ? list.filter((x) => x !== msgId) : [...list, msgId];
+        const next = { ...prev, [activeThreadId]: nextList };
+        try {
+          window.localStorage.setItem("codex_hub_chat_bookmarks_v1", JSON.stringify(next));
+        } catch {
+          // Bỏ qua lỗi ghi localStorage.
+        }
+        return next;
+      });
+    },
+    [activeThreadId],
+  );
+
+  const chatTurnAnchors = useMemo<ChatTurnAnchor[]>(() => {
+    const out: ChatTurnAnchor[] = [];
+    for (let i = 0; i < messages.length; i += 1) {
+      const cur = messages[i];
+      if (cur.role !== "user") continue;
+      const userText = cur.content.trim().replace(/\s+/g, " ") || (isVi ? "(Tin nhắn)" : "(Message)");
+      let assistantText = "";
+      for (let j = i + 1; j < messages.length; j += 1) {
+        if (messages[j].role === "user") break;
+        if (messages[j].role === "assistant" && messages[j].content.trim()) {
+          assistantText = messages[j].content;
+          break;
+        }
+      }
+      const previewLines = assistantText
+        .replace(/```[\s\S]*?```/g, "")
+        .split("\n")
+        .map((line) => line.replace(/^#+\s*/, "").replace(/\*\*/g, "").trim())
+        .filter((line) => line.length > 0)
+        .slice(0, 3);
+      out.push({
+        userMsgId: cur.id,
+        userText: userText.length > 80 ? `${userText.slice(0, 80)}…` : userText,
+        assistantPreviewLines: previewLines,
+        createdAtMs: cur.createdAtMs,
+      });
+    }
+    return out;
+  }, [messages, isVi]);
+
+  const jumpToMessage = useCallback((msgId: number) => {
+    const el = messagesContainerRef.current?.querySelector(`[data-msg-id="${msgId}"]`);
+    if (el instanceof HTMLElement) {
+      releaseInitialScrollLock();
+      el.scrollIntoView({ behavior: "smooth", block: "start" });
+      setActiveTurnId(msgId);
+      setHighlightedMsgId(msgId);
+      if (highlightTimerRef.current !== null) window.clearTimeout(highlightTimerRef.current);
+      highlightTimerRef.current = window.setTimeout(() => {
+        setHighlightedMsgId(null);
+        highlightTimerRef.current = null;
+      }, 1250);
+    }
+  }, [releaseInitialScrollLock]);
+
+  useEffect(
+    () => () => {
+      if (highlightTimerRef.current !== null) window.clearTimeout(highlightTimerRef.current);
+    },
+    [],
+  );
+
+  // Theo dõi lượt tin nhắn user gần mép trên viewport để tô sáng vạch tương ứng trên minimap.
+  const updateActiveTurnFromScroll = useCallback(() => {
+    const container = messagesContainerRef.current;
+    if (!container || chatTurnAnchors.length < 2) return;
+    const cTop = container.getBoundingClientRect().top;
+    let current = chatTurnAnchors[0].userMsgId;
+    for (const anchor of chatTurnAnchors) {
+      const node = container.querySelector(`[data-msg-id="${anchor.userMsgId}"]`);
+      if (!(node instanceof HTMLElement)) continue;
+      const top = node.getBoundingClientRect().top - cTop;
+      if (top <= 140) current = anchor.userMsgId;
+      else break;
+    }
+    setActiveTurnId((prev) => (prev === current ? prev : current));
+  }, [chatTurnAnchors]);
+  updateActiveTurnFromScrollRef.current = updateActiveTurnFromScroll;
+
+  useEffect(() => {
+    if (chatTurnAnchors.length > 0 && activeTurnId === null) {
+      setActiveTurnId(chatTurnAnchors[chatTurnAnchors.length - 1].userMsgId);
+    }
+  }, [chatTurnAnchors, activeTurnId]);
 
   loadThreadsRef.current = loadThreads;
 
@@ -2003,9 +2153,14 @@ export function AssistantChatTab({
   };
 
   const handleStop = useCallback(
-    async (targetThreadIdOverride?: string) => {
+    async (targetThreadIdOverride?: string, opts?: { isSteer?: boolean }) => {
       const targetTid = targetThreadIdOverride ?? activeThreadIdRef.current;
       if (!targetTid) return;
+      if (!opts?.isSteer) {
+        manualStopThreadsRef.current.add(targetTid);
+      } else {
+        manualStopThreadsRef.current.delete(targetTid);
+      }
 
       const localTurn = localLiveByThreadRef.current[targetTid];
       if (localTurn) {
@@ -2364,27 +2519,58 @@ export function AssistantChatTab({
     [executeSlashCommand],
   );
 
-  const handleSend = async (overrideText?: string) => {
+  const handleSend = async (
+    overrideText?: string,
+    opts?: {
+      bypassQueue?: boolean;
+      imagesOverride?: DesktopImageInput[];
+      skillsOverride?: string[];
+      targetThreadOverride?: string;
+    },
+  ) => {
     const raw = (overrideText ?? composerText).trim();
-    if (!raw && pendingImages.length === 0) return;
+    const imagesDraft = opts?.imagesOverride ?? pendingImages;
+    if (!raw && imagesDraft.length === 0) return;
 
-    if (raw.startsWith("/")) {
+    if (!opts?.bypassQueue && raw.startsWith("/")) {
       const handled = await executeSlashCommand(raw);
       if (handled) return;
     }
 
-    let targetThreadId = activeThreadId;
+    let targetThreadId = opts?.targetThreadOverride ?? activeThreadId;
     if (!targetThreadId) {
       targetThreadId = await createNewThread();
       if (!targetThreadId) return;
     }
-    if (localLiveByThreadRef.current[targetThreadId] || remoteLiveByThread[targetThreadId]) {
+    const isBusy = Boolean(
+      localLiveByThreadRef.current[targetThreadId] || remoteLiveByThread[targetThreadId],
+    );
+    if (isBusy && !opts?.bypassQueue) {
+      const queuedItem: QueuedDraft = {
+        id: `q_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        text: raw,
+        images: [...imagesDraft],
+        skills: [...(opts?.skillsOverride ?? selectedSkills)],
+        createdAtMs: Date.now(),
+      };
+      manualStopThreadsRef.current.delete(targetThreadId);
+      setQueuedByThread((prev) => ({
+        ...prev,
+        [targetThreadId]: [...(prev[targetThreadId] ?? []), queuedItem],
+      }));
+      setComposerText("");
+      setSlashDismissed(false);
+      setPendingImages([]);
+      textareaRef.current?.focus();
       return;
     }
 
-    const imagesToSend = [...pendingImages];
+    manualStopThreadsRef.current.delete(targetThreadId);
+    const imagesToSend = [...imagesDraft];
     const mentionedSkills = extractMentionedSkills(raw, enabledSkills);
-    const skillsToSend = Array.from(new Set([...selectedSkills, ...mentionedSkills]));
+    const skillsToSend = Array.from(
+      new Set([...(opts?.skillsOverride ?? selectedSkills), ...mentionedSkills]),
+    );
     const optimisticId = -Date.now();
     const optimisticUser: AssistantMessageItem = {
       id: optimisticId,
@@ -2506,6 +2692,75 @@ export function AssistantChatTab({
       });
     }
   };
+
+  const handleSteerQueued = useCallback(
+    async (itemId: string) => {
+      if (!activeThreadId) return;
+      const list = queuedByThreadRef.current[activeThreadId] ?? [];
+      const found = list.find((x) => x.id === itemId);
+      if (!found) return;
+      setQueuedByThread((prev) => ({
+        ...prev,
+        [activeThreadId]: (prev[activeThreadId] ?? []).filter((x) => x.id !== itemId),
+      }));
+      steerNextRef.current[activeThreadId] = found;
+      manualStopThreadsRef.current.delete(activeThreadId);
+      if (localLiveByThreadRef.current[activeThreadId] || remoteLiveByThread[activeThreadId]) {
+        await handleStop(activeThreadId, { isSteer: true });
+      } else {
+        const next = steerNextRef.current[activeThreadId];
+        delete steerNextRef.current[activeThreadId];
+        if (next) {
+          void handleSend(next.text, {
+            bypassQueue: true,
+            imagesOverride: next.images,
+            skillsOverride: next.skills,
+            targetThreadOverride: activeThreadId,
+          });
+        }
+      }
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [activeThreadId, remoteLiveByThread, handleStop],
+  );
+
+  // Tự động xả hàng đợi (Steer ưu tiên trước, sau đó FIFO) ngay khi thread chuyển từ đang chạy -> rảnh.
+  useEffect(() => {
+    const prev = prevActiveRunningRef.current;
+    prevActiveRunningRef.current = { tid: activeThreadId, running: isActiveThreadRunning };
+    if (!activeThreadId || isActiveThreadRunning) return;
+    if (prev.tid !== activeThreadId || !prev.running) return;
+
+    const steered = steerNextRef.current[activeThreadId];
+    if (steered) {
+      delete steerNextRef.current[activeThreadId];
+      const timer = window.setTimeout(() => {
+        void handleSend(steered.text, {
+          bypassQueue: true,
+          imagesOverride: steered.images,
+          skillsOverride: steered.skills,
+          targetThreadOverride: activeThreadId,
+        });
+      }, 120);
+      return () => window.clearTimeout(timer);
+    }
+
+    if (manualStopThreadsRef.current.has(activeThreadId)) return;
+    const list = queuedByThreadRef.current[activeThreadId] ?? [];
+    if (list.length === 0) return;
+    const [head, ...rest] = list;
+    setQueuedByThread((p) => ({ ...p, [activeThreadId]: rest }));
+    const timer = window.setTimeout(() => {
+      void handleSend(head.text, {
+        bypassQueue: true,
+        imagesOverride: head.images,
+        skillsOverride: head.skills,
+        targetThreadOverride: activeThreadId,
+      });
+    }, 150);
+    return () => window.clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeThreadId, isActiveThreadRunning]);
 
   const handleKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
     if (activeSkillMention && slashSuggestions.length === 0) {
@@ -3110,6 +3365,14 @@ export function AssistantChatTab({
 
         {/* Vùng tin nhắn + Lazy Load */}
         <div className="chat-messages-stage">
+          <ChatMessageNavigator
+            turns={chatTurnAnchors}
+            activeTurnId={activeTurnId}
+            bookmarkedIds={activeBookmarks}
+            isVi={isVi}
+            onJumpTo={jumpToMessage}
+            onToggleBookmark={toggleBookmark}
+          />
           <div
             ref={messagesContainerRef}
             className="chat-messages"
@@ -3171,6 +3434,7 @@ export function AssistantChatTab({
                   key={m.id}
                   m={m}
                   isLastAssistant={m.id === lastAssistantMessageId}
+                  isHighlighted={m.id === highlightedMsgId}
                   sending={isActiveThreadRunning}
                   projectGitStats={activeProject ? gitStats : null}
                   projectGitFiles={activeProject ? projectGitFiles : []}
@@ -3350,7 +3614,53 @@ export function AssistantChatTab({
             />
           )}
 
-          <div className="chat-composer-card">
+          <div className="chat-composer-stack">
+            {activeThreadId && activeQueueItems.length > 0 && (
+              <ChatQueueBar
+                items={activeQueueItems.map((q) => ({
+                  id: q.id,
+                  text: q.text,
+                  imageCount: q.images.length,
+                  createdAtMs: q.createdAtMs,
+                }))}
+                isVi={isVi}
+                onSteer={(id) => void handleSteerQueued(id)}
+                onDelete={(id) =>
+                  setQueuedByThread((prev) => ({
+                    ...prev,
+                    [activeThreadId]: (prev[activeThreadId] ?? []).filter((x) => x.id !== id),
+                  }))
+                }
+                onEdit={(id) => {
+                  const found = (queuedByThreadRef.current[activeThreadId] ?? []).find(
+                    (x) => x.id === id,
+                  );
+                  if (!found) return;
+                  setQueuedByThread((prev) => ({
+                    ...prev,
+                    [activeThreadId]: (prev[activeThreadId] ?? []).filter((x) => x.id !== id),
+                  }));
+                  setComposerText(found.text);
+                  if (found.images.length > 0) setPendingImages(found.images);
+                  textareaRef.current?.focus();
+                }}
+                onMoveTop={(id) =>
+                  setQueuedByThread((prev) => {
+                    const list = prev[activeThreadId] ?? [];
+                    const found = list.find((x) => x.id === id);
+                    if (!found) return prev;
+                    return {
+                      ...prev,
+                      [activeThreadId]: [found, ...list.filter((x) => x.id !== id)],
+                    };
+                  })
+                }
+                onClearAll={() =>
+                  setQueuedByThread((prev) => ({ ...prev, [activeThreadId]: [] }))
+                }
+              />
+            )}
+            <div className={`chat-composer-card${activeQueueItems.length > 0 ? " has-queue" : ""}`}>
             {(selectedSkills.length > 0 || pendingImages.length > 0) && (
               <div className="chat-chips-row">
                 {selectedSkills.map((sk) => (
@@ -3606,15 +3916,28 @@ export function AssistantChatTab({
                 </div>
 
                 {isActiveThreadRunning ? (
-                  <button
-                    type="button"
-                    className="chat-send-circle stop"
-                    title={t("assistant.chat.stop")}
-                    aria-label={t("assistant.chat.stop")}
-                    onClick={() => void handleStop(activeThreadId ?? undefined)}
-                  >
-                    <Square size={11} />
-                  </button>
+                  <div className="row" style={{ gap: 6 }}>
+                    {(composerText.trim() || pendingImages.length > 0) && (
+                      <button
+                        type="button"
+                        className="chat-send-circle queue"
+                        title={isVi ? "Thêm vào hàng đợi (Queue)" : "Add to queue"}
+                        aria-label={isVi ? "Thêm vào hàng đợi" : "Add to queue"}
+                        onClick={() => void handleSend()}
+                      >
+                        <ArrowUp size={15} />
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="chat-send-circle stop"
+                      title={t("assistant.chat.stop")}
+                      aria-label={t("assistant.chat.stop")}
+                      onClick={() => void handleStop(activeThreadId ?? undefined)}
+                    >
+                      <Square size={11} />
+                    </button>
+                  </div>
                 ) : (
                   <button
                     type="button"
@@ -3629,6 +3952,7 @@ export function AssistantChatTab({
                 )}
               </div>
             </div>
+          </div>
           </div>
         </footer>
       </section>
