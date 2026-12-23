@@ -480,7 +480,7 @@ async fn wait_for_composer(session: &CdpPageSession, timeout: Duration) -> Resul
     loop {
         let found: bool = session
             .eval_read_state(&format!(
-                "(() => {{ const el = document.querySelector({sel_json}); if (!el) return false; const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; }})()"
+                "(() => {{ const els = Array.from(document.querySelectorAll({sel_json})); for (const el of els) {{ const r = el.getBoundingClientRect(); const st = getComputedStyle(el); if (r.width > 0 && r.height > 0 && st.display !== 'none' && st.visibility !== 'hidden') return true; }} return false; }})()"
             ))
             .await
             .unwrap_or(false);
@@ -1975,6 +1975,159 @@ mod tests {
             submitted_after_ready,
             "phải chờ loading xong và preview hiện mới submit"
         );
+
+        host.shutdown().await;
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn live_mock_gemini_prefers_visible_composer_and_narrow_header_mode_picker() {
+        let Some(_) = hub_browser_host::select_best_browser(&std::env::temp_dir()) else {
+            return;
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let base_url = format!("http://127.0.0.1:{port}");
+
+        let app_html = r#"<!doctype html><html><body>
+  <!-- Bản sao desktop bị ẩn (display: none) đứng TRƯỚC trong DOM -->
+  <div style="display:none">
+    <rich-textarea><div class="ql-editor" contenteditable="true" role="textbox"></div></rich-textarea>
+    <button data-test-id="bard-mode-menu-button" type="button">
+      <span data-test-id="logo-pill-label-container"><span class="picker-primary-text">Auto</span></span>
+    </button>
+  </div>
+
+  <!-- Header thu gọn khi cửa sổ hẹp -->
+  <header>
+    <button data-test-id="mobile-mode-menu-button" id="narrow-picker" type="button" aria-haspopup="menu" aria-label="Select model">
+      <span data-test-id="logo-pill-label-container"><span class="picker-primary-text" id="narrow-label">Auto</span></span>
+    </button>
+  </header>
+
+  <div id="messages"></div>
+  <rich-textarea><div class="ql-editor" id="visible-editor" contenteditable="true" role="textbox" style="min-height:40px;width:400px;border:1px solid #ccc;"></div></rich-textarea>
+  <button aria-label="Send message" class="send-button" type="button" id="send-btn">Send</button>
+  <script>
+    window.__selectedMode = 'auto';
+    document.getElementById('narrow-picker').addEventListener('click', () => {
+      if (document.querySelector('gem-menu[data-test-id="gem-mode-menu"]')) return;
+      const menu = document.createElement('gem-menu');
+      menu.setAttribute('data-test-id', 'gem-mode-menu');
+      menu.setAttribute('role', 'menu');
+      menu.setAttribute('data-visible', 'true');
+      menu.innerHTML = `
+        <gem-menu-item role="menuitemradio" data-mode-id="auto" aria-checked="true"><span class="label">Auto</span></gem-menu-item>
+        <gem-menu-item role="menuitemradio" data-mode-id="helium" aria-checked="false"><span class="label">Helium</span></gem-menu-item>
+      `;
+      menu.querySelector('[data-mode-id="helium"]').addEventListener('click', () => {
+        window.__selectedMode = 'helium';
+        document.getElementById('narrow-label').textContent = 'Helium';
+        menu.remove();
+      });
+      document.body.appendChild(menu);
+    });
+    document.getElementById('send-btn').addEventListener('click', () => {
+      const editor = document.getElementById('visible-editor');
+      const prompt = editor.innerText || editor.textContent || '';
+      editor.replaceChildren();
+      fetch('/_/BardChatUi/data/assistant.lamda.BardFrontendService/StreamGenerate', { method: 'POST', body: prompt });
+      const resp = document.createElement('model-response');
+      resp.innerHTML = '<message-content><div class="markdown-main-panel"><p>&lt;webResponse&gt;OK responsive&lt;/webResponse&gt;</p></div></message-content><copy-button><button aria-label="Copy response" type="button">Copy</button></copy-button>';
+      resp.querySelector('copy-button button').addEventListener('click', () => {
+        navigator.clipboard.writeText('<webResponse>OK responsive</webResponse>');
+      });
+      document.getElementById('messages').appendChild(resp);
+    });
+  </script>
+</body></html>"#;
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let app = app_html.to_string();
+                tokio::spawn(async move {
+                    let req_head = read_full_http_request(&mut sock).await;
+                    let line = req_head.lines().next().unwrap_or("");
+                    let (ctype, body) = if line.contains("StreamGenerate") {
+                        tokio::time::sleep(Duration::from_millis(80)).await;
+                        ("application/json", r#"{"ok":true}"#.to_string())
+                    } else {
+                        ("text/html; charset=utf-8", app)
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let tmp = std::env::temp_dir().join(format!("gemini_resp_test_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).expect("mkdir");
+        let cfg = hub_core::HubConfig::default();
+        let host = hub_browser_host::ManagedChromeHost::new(
+            hub_browser_host::ManagedChromeHostConfig::new(&tmp, cfg),
+        );
+        host.profiles()
+            .create_profile(ProviderId::Gemini, "resp", Some("Responsive"))
+            .expect("profile");
+        let surface = host
+            .acquire_surface(hub_core::SurfaceAcquireRequest {
+                provider: ProviderId::Gemini,
+                profile_id: "resp".into(),
+                conversation_key: Some("k-resp".into()),
+                existing_conversation_id: None,
+                mode: BrowserWindowMode::HeadlessNew,
+            })
+            .await
+            .expect("surface");
+
+        let adapter = GeminiAdapter::with_config(GeminiAdapterConfig {
+            idle_timeout_ms: 10_000,
+            hard_timeout_ms: 20_000,
+            interaction_profile: HumanInteractionProfileName::Instant,
+            use_temporary_chat_when_ephemeral: false,
+            custom_base_url: Some(base_url),
+        });
+
+        let out = adapter
+            .run_text_turn(
+                &surface,
+                WebTextTurnInput {
+                    prompt: "Test responsive narrow layout".into(),
+                    model_slug: "helium".into(),
+                    reasoning_effort: None,
+                    conversation_key: Some("k-resp".into()),
+                    existing_conversation_id: None,
+                    documents: vec![],
+                    fallback_prompt_without_documents: None,
+                    force_reload_conversation: false,
+                    assistant_mode: false,
+                },
+            )
+            .await
+            .expect("responsive turn");
+        assert!(out.raw_response.contains("OK responsive"));
+
+        let (session, _) = adapter
+            .get_or_connect_session_pub(&surface)
+            .await
+            .expect("session");
+        let selected: String = session
+            .eval_json(
+                "String(window.__selectedMode || '')",
+                Duration::from_secs(2),
+            )
+            .await
+            .expect("selected");
+        assert_eq!(selected, "helium");
 
         host.shutdown().await;
         srv.abort();

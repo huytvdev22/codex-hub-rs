@@ -39,8 +39,16 @@ pub const GEMINI_STOP_BUTTON: &str = concat!(
     "button[aria-label*=\"Ngừng\" i]"
 );
 
-/// Nút mở Mode / Model Picker nằm trong khu vực composer.
-pub const GEMINI_MODE_PICKER_TRIGGER: &str = "button[data-test-id=\"bard-mode-menu-button\"]";
+/// Nút mở Mode / Model Picker (desktop composer hoặc header thu gọn khi cửa sổ hẹp).
+pub const GEMINI_MODE_PICKER_TRIGGER: &str = concat!(
+    "button[data-test-id=\"bard-mode-menu-button\"], ",
+    "button[data-test-id=\"mobile-mode-menu-button\"], ",
+    "bard-mode-switcher button, ",
+    "button[aria-haspopup=\"menu\"][aria-label*=\"model\" i], ",
+    "button[aria-haspopup=\"menu\"][aria-label*=\"mô hình\" i], ",
+    "button[aria-haspopup=\"menu\"][aria-label*=\"mode\" i], ",
+    "button[aria-haspopup=\"menu\"][aria-label*=\"chế độ\" i]"
+);
 pub const GEMINI_MODE_PICKER_PRIMARY_TEXT: &str =
     "[data-test-id=\"logo-pill-label-container\"] .picker-primary-text";
 pub const GEMINI_MODE_PICKER_SECONDARY_TEXT: &str =

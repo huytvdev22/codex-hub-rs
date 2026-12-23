@@ -58,8 +58,8 @@ const MESSAGES = {
     "setup.addProfile": "Thêm profile",
     "setup.emptyProfiles": "Chưa có profile nào cho nhà cung cấp này. Hãy tạo profile ở trên rồi bấm Sign in.",
     "setup.loginBanner":
-      "Đang mở Chrome đăng nhập — đăng nhập xong hãy bấm Hoàn tất & Đóng Chrome bên dưới (hoặc đóng Chrome bằng Cmd+Q).",
-    "setup.finishCloseChrome": "Hoàn tất & Đóng Chrome",
+      "Cửa sổ đăng nhập đang mở — đăng nhập xong chỉ cần đóng cửa sổ đó (hoặc bấm Hoàn tất đăng nhập bên dưới).",
+    "setup.finishCloseChrome": "Hoàn tất đăng nhập",
     "setup.signIn": "Sign in",
     "setup.showBrowser": "Show Browser",
     "setup.hideBrowser": "Hide Browser",
@@ -772,8 +772,8 @@ const MESSAGES = {
     "setup.addProfile": "Add profile",
     "setup.emptyProfiles": "No profiles yet for this provider. Create one above and click Sign in.",
     "setup.loginBanner":
-      "Sign-in Chrome window is open — after signing in, click Finish & Close Chrome below (or quit Chrome with Cmd+Q).",
-    "setup.finishCloseChrome": "Finish & Close Chrome",
+      "Sign-in window is open — after signing in, simply close that window (or click Finish Sign-In below).",
+    "setup.finishCloseChrome": "Finish Sign-In",
     "setup.signIn": "Sign in",
     "setup.showBrowser": "Show Browser",
     "setup.hideBrowser": "Hide Browser",

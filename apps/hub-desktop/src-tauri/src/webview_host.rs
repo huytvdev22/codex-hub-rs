@@ -844,13 +844,22 @@ impl TauriWebviewHost {
         let store_id = webview_profile_uuid_bytes(provider, profile_id);
         let closed = Arc::new(AtomicBool::new(false));
         let loaded = Arc::new(AtomicBool::new(false));
-        let title = format!("Codex Hub — {}/{}", provider.as_slug(), profile_id.trim());
+        let title = if !hide_on_close {
+            format!(
+                "Đăng nhập {} ({}) — Đóng cửa sổ khi hoàn tất",
+                provider.as_slug(),
+                profile_id.trim()
+            )
+        } else {
+            format!("Codex Hub — {}/{}", provider.as_slug(), profile_id.trim())
+        };
 
         let loaded_cb = Arc::clone(&loaded);
         let closed_cb = Arc::clone(&closed);
         let label_owned = label.to_string();
         let app_cb = app.clone();
         let window_modes_cb = Arc::clone(&self.window_modes);
+        let state_cb = Arc::clone(&self.state);
         let profiles_cb = self.profiles.clone();
         let key_cb = ProfileKey::new(provider, profile_id);
         let profile_id_cb = profile_id.to_string();
@@ -891,6 +900,33 @@ impl TauriWebviewHost {
             WindowEvent::Destroyed => {
                 closed_cb.store(true, Ordering::Release);
                 unregister_webview_page(&label_owned);
+                if !hide_on_close {
+                    let state_done = Arc::clone(&state_cb);
+                    let profiles_done = profiles_cb.clone();
+                    let key_done = key_cb.clone();
+                    let label_done = label_owned.clone();
+                    let profile_id_done = profile_id_cb.clone();
+                    tauri::async_runtime::spawn(async move {
+                        let removed = {
+                            let mut st = state_done.lock().await;
+                            if st.login_windows.get(&key_done).map(String::as_str)
+                                == Some(label_done.as_str())
+                            {
+                                st.login_windows.remove(&key_done);
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        if removed {
+                            let _ = profiles_done.set_auth_status(
+                                provider,
+                                &profile_id_done,
+                                ProfileAuthStatus::SignedIn,
+                            );
+                        }
+                    });
+                }
             }
             _ => {}
         });

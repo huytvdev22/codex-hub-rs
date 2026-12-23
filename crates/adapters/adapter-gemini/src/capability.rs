@@ -234,9 +234,9 @@ impl GeminiCapabilityPicker {
             post_condition_timeout_ms: 2_000,
         };
 
-        // Mở Mode Picker menu với VerifiedCdpClick.
-        let _ = driver
-            .click_selector_verified(session, GEMINI_MODE_PICKER_TRIGGER, &policy, || async {
+        // Mở Mode Picker menu với VerifiedCdpClick (ưu tiên nút trigger đang hiển thị — tránh trúng nút desktop bị ẩn khi thu hẹp cửa sổ).
+        let trig_expr = visible_trigger_element_expr();
+        let _ = VerifiedCdpClick::click_element_expr(session, &trig_expr, None, &policy, || async {
                 let is_open: bool = session
                     .eval_read_state(&format!(
                         "(() => {{ const m = document.querySelector({menu_json}); if (!m) return false; const st = getComputedStyle(m); return st.display !== 'none' && st.visibility !== 'hidden'; }})()"
@@ -553,6 +553,13 @@ async fn try_select_thinking_level(
     .is_ok()
 }
 
+fn visible_trigger_element_expr() -> String {
+    let trig = serde_json::to_string(GEMINI_MODE_PICKER_TRIGGER).unwrap_or_default();
+    format!(
+        "(() => {{ const els = Array.from(document.querySelectorAll({trig})); for (const el of els) {{ const r = el.getBoundingClientRect(); const st = getComputedStyle(el); if (r.width > 0 && r.height > 0 && st.display !== 'none' && st.visibility !== 'hidden') return el; }} return els[0] || null; }})()"
+    )
+}
+
 async fn read_trigger_snapshot(session: &CdpPageSession) -> Result<TriggerSnapshot, HubError> {
     let trig = serde_json::to_string(GEMINI_MODE_PICKER_TRIGGER).unwrap_or_default();
     let pri = serde_json::to_string(GEMINI_MODE_PICKER_PRIMARY_TEXT).unwrap_or_default();
@@ -560,11 +567,20 @@ async fn read_trigger_snapshot(session: &CdpPageSession) -> Result<TriggerSnapsh
 
     let js = format!(
         r#"(() => {{
-  const el = document.querySelector({trig});
+  const els = Array.from(document.querySelectorAll({trig}));
+  let el = null;
+  let visible = false;
+  for (const cand of els) {{
+    const r = cand.getBoundingClientRect();
+    const st = getComputedStyle(cand);
+    if (r.width > 0 && r.height > 0 && st.display !== 'none' && st.visibility !== 'hidden') {{
+      el = cand;
+      visible = true;
+      break;
+    }}
+  }}
+  if (!el) el = els[0] || null;
   if (!el) return {{ visible: false, disabled: false, primaryText: '', secondaryText: '', ariaLabel: '', rawText: '' }};
-  const rect = el.getBoundingClientRect();
-  const st = getComputedStyle(el);
-  const visible = rect.width > 0 && rect.height > 0 && st.display !== 'none' && st.visibility !== 'hidden';
   const disabled = Boolean(el.disabled || el.getAttribute('aria-disabled') === 'true');
   const p = el.querySelector({pri}) || document.querySelector({pri});
   const s = el.querySelector({sec}) || document.querySelector({sec});

@@ -365,7 +365,7 @@ export function SetupPage({
                                   // Bỏ qua lỗi fetch model nhẹ để không làm hỏng bước lưu phiên.
                                 }
                               },
-                              `Đã đóng Chrome đăng nhập và cập nhật trạng thái sẵn sàng cho ${key}.`,
+                              `Đã đóng cửa sổ đăng nhập và cập nhật trạng thái sẵn sàng cho ${key}.`,
                             )
                           }
                         >
@@ -379,7 +379,7 @@ export function SetupPage({
                             void runAction(
                               `login:${key}`,
                               () => hubApi.loginProfile(p.provider, p.id),
-                              `Đã mở Chrome đăng nhập cho ${key}. Xong hãy bấm 'Hoàn tất & Đóng Chrome'.`,
+                              `Đã mở cửa sổ đăng nhập cho ${key}. Đăng nhập xong chỉ cần đóng cửa sổ (hoặc bấm 'Hoàn tất đăng nhập').`,
                             )
                           }
                         >
@@ -393,7 +393,7 @@ export function SetupPage({
                             void runAction(
                               `login:${key}`,
                               () => hubApi.loginProfile(p.provider, p.id),
-                              `Đã mở Chrome đăng nhập cho ${key}. Xong hãy bấm 'Hoàn tất & Đóng Chrome'.`,
+                              `Đã mở cửa sổ đăng nhập cho ${key}. Đăng nhập xong chỉ cần đóng cửa sổ (hoặc bấm 'Hoàn tất đăng nhập').`,
                             )
                           }
                         >
