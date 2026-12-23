@@ -2,16 +2,23 @@
 
 pub mod document;
 pub mod journal;
+pub mod mcp_oauth;
 pub mod mcp_toml;
 
+pub use mcp_oauth::{
+    complete_mcp_oauth_flow, get_mcp_oauth_status, logout_mcp_oauth, mcp_oauth_store_path,
+    refresh_mcp_oauth_token, resolve_http_mcp_headers, start_mcp_oauth_flow, McpOAuthState,
+    McpOAuthStatus, StartMcpOAuthOptions, StartMcpOAuthResult, MCP_OAUTH_FILE,
+};
 pub use mcp_toml::{
-    call_mcp_tool, call_mcp_tool_with_media_dir, delete_mcp_server, detect_external_mcp_sources,
-    import_external_mcp_json, import_from_external_source, is_sensitive_mcp_key, list_mcp_servers,
-    list_mcp_tools, list_mcp_tools_with_timeout, load_mcp_inspect_cache, mask_sensitive_map,
-    save_mcp_inspect_cache, set_mcp_policy, test_mcp_server, toggle_mcp_server, upsert_mcp_server,
-    validate_mcp_name, ExternalMcpServerPreview, ExternalMcpSource, McpCachedInspect,
-    McpInspectResult, McpServerConfig, McpToolDescriptor, McpToolPolicy, McpToolSummary,
-    McpTransport, MCP_SECRET_MASK,
+    call_mcp_tool, call_mcp_tool_with_media_dir, call_mcp_tool_with_options, delete_mcp_server,
+    detect_external_mcp_sources, import_external_mcp_json, import_from_external_source,
+    is_sensitive_mcp_key, list_mcp_servers, list_mcp_tools, list_mcp_tools_with_hub_home,
+    list_mcp_tools_with_timeout, load_mcp_inspect_cache, mask_sensitive_map,
+    save_mcp_inspect_cache, set_mcp_policy, test_mcp_server, test_mcp_server_with_hub_home,
+    toggle_mcp_server, upsert_mcp_server, validate_mcp_name, ExternalMcpServerPreview,
+    ExternalMcpSource, McpCachedInspect, McpInspectResult, McpServerConfig, McpToolDescriptor,
+    McpToolPolicy, McpToolSummary, McpTransport, MCP_SECRET_MASK,
 };
 
 use document::{

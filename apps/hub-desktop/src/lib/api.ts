@@ -434,6 +434,23 @@ export const hubApi = {
     }),
   testMcp: (name: string) =>
     request<McpInspectResult>(`/admin/mcp/${encodeURIComponent(name)}/test`, { method: "POST" }),
+  startMcpOAuth: (name: string, body?: McpOAuthStartRequest) =>
+    request<McpOAuthStartResponse>(`/admin/mcp/${encodeURIComponent(name)}/oauth/start`, {
+      method: "POST",
+      body: JSON.stringify(body ?? { openBrowser: true }),
+    }),
+  getMcpOAuthStatus: (name: string) =>
+    request<McpOAuthStatus>(`/admin/mcp/${encodeURIComponent(name)}/oauth/status`),
+  completeMcpOAuth: (name: string, body: McpOAuthCompleteRequest) =>
+    request<McpOAuthStatus>(`/admin/mcp/${encodeURIComponent(name)}/oauth/complete`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  logoutMcpOAuth: (name: string) =>
+    request<{ ok: boolean; message: string }>(
+      `/admin/mcp/${encodeURIComponent(name)}/oauth/logout`,
+      { method: "POST" },
+    ),
   importMcp: (rawJson: string) =>
     request<{ data: McpServer[] }>("/admin/mcp/import", {
       method: "POST",
@@ -762,6 +779,38 @@ export interface McpCachedInspect {
   checkedAtMs: number;
 }
 
+export interface McpOAuthStatus {
+  state: "none" | "not_logged_in" | "pending" | "connected" | "expired";
+  expiresAtMs?: number | null;
+  hasRefreshToken: boolean;
+  scope?: string | null;
+  authorizationServer?: string | null;
+  pendingAuthUrl?: string | null;
+  pendingRedirectUri?: string | null;
+  lastError?: string | null;
+}
+
+export interface McpOAuthStartRequest {
+  clientId?: string | null;
+  clientSecret?: string | null;
+  scopes?: string[] | null;
+  openBrowser?: boolean;
+}
+
+export interface McpOAuthStartResponse {
+  serverName: string;
+  status: McpOAuthStatus;
+  authUrl: string;
+  redirectUri: string;
+  browserOpened: boolean;
+}
+
+export interface McpOAuthCompleteRequest {
+  callbackUrl?: string | null;
+  code?: string | null;
+  state?: string | null;
+}
+
 export interface McpServer {
   name: string;
   enabled: boolean;
@@ -772,10 +821,12 @@ export interface McpServer {
   url: string | null;
   env: Record<string, string>;
   headers: Record<string, string>;
+  bearerTokenEnvVar?: string | null;
   policy: "ask" | "allow" | "deny";
   timeoutSec: number | null;
   managedByHub: boolean;
   lastInspect?: McpCachedInspect | null;
+  oauthStatus?: McpOAuthStatus | null;
 }
 
 export interface McpInspectResult {

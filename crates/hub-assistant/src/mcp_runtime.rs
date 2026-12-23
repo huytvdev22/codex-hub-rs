@@ -2,13 +2,13 @@
 
 use futures_util::future::join_all;
 use hub_codex_integration::{
-    call_mcp_tool_with_media_dir, list_mcp_servers, list_mcp_tools_with_timeout,
-    resolve_codex_config_path, McpServerConfig, McpToolPolicy,
+    call_mcp_tool_with_options, list_mcp_servers, list_mcp_tools_with_hub_home,
+    resolve_codex_config_path, McpServerConfig, McpToolPolicy, MCP_OAUTH_FILE,
 };
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 /// Giới hạn số tool tối đa bơm vào 1 turn Web AI để giữ prompt gọn.
@@ -29,10 +29,11 @@ pub struct FileStamp {
     pub mtime_nanos: u128,
 }
 
-/// Dấu vân tay cấu hình MCP (`mcp-meta.json` và `~/.codex/config.toml`) để tự hủy cache khi sửa file.
+/// Dấu vân tay cấu hình MCP (`mcp-meta.json`, `mcp-oauth.json` và `~/.codex/config.toml`) để tự hủy cache khi sửa file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct McpConfigFingerprint {
     pub mcp_meta: FileStamp,
+    pub mcp_oauth: FileStamp,
     pub codex_config: FileStamp,
 }
 
@@ -63,6 +64,7 @@ pub fn compute_mcp_config_fingerprint(hub_home: &Path) -> McpConfigFingerprint {
     let codex_cfg = resolve_codex_config_path(None);
     McpConfigFingerprint {
         mcp_meta: file_stamp(&hub_home.join("mcp-meta.json")),
+        mcp_oauth: file_stamp(&hub_home.join(MCP_OAUTH_FILE)),
         codex_config: file_stamp(&codex_cfg),
     }
 }
@@ -99,6 +101,8 @@ pub struct McpToolCatalog {
     pub deferred_servers: Vec<McpServerConfig>,
     /// Cache toàn bộ `(schema, binding)` của từng server deferred để `tool_search` mở khóa tức thì.
     pub deferred_server_tools: BTreeMap<String, Vec<(Value, McpToolBinding)>>,
+    /// Đường dẫn `hub_home` để HTTP MCP đọc/tự refresh token OAuth 2.0 khi gọi tool.
+    pub hub_home: Option<PathBuf>,
 }
 
 impl McpToolCatalog {
@@ -432,14 +436,17 @@ pub async fn discover_enabled_mcp_tools_with_codex_home(
     }
 
     let futs = candidates.into_iter().map(|srv| async move {
-        let tools = list_mcp_tools_with_timeout(&srv, MCP_DISCOVERY_TIMEOUT_SECS)
+        let tools = list_mcp_tools_with_hub_home(&srv, MCP_DISCOVERY_TIMEOUT_SECS, Some(hub_home))
             .await
             .unwrap_or_default();
         (srv, tools)
     });
     let results = join_all(futs).await;
 
-    let mut catalog = McpToolCatalog::default();
+    let mut catalog = McpToolCatalog {
+        hub_home: Some(hub_home.to_path_buf()),
+        ..Default::default()
+    };
     let mut seen_wire_names = std::collections::BTreeSet::new();
     for (srv, tools) in results {
         if tools.is_empty() {
@@ -528,14 +535,20 @@ pub async fn execute_mcp_tool_with_media_dir(
         }
         _ => {}
     }
-    call_mcp_tool_with_media_dir(&binding.server, &binding.tool_name, arguments, media_dir)
-        .await
-        .map_err(|err| {
-            format!(
-                "Lỗi gọi MCP `{}`.{}: {err}",
-                binding.server.name, binding.tool_name
-            )
-        })
+    call_mcp_tool_with_options(
+        &binding.server,
+        &binding.tool_name,
+        arguments,
+        media_dir,
+        catalog.hub_home.as_deref(),
+    )
+    .await
+    .map_err(|err| {
+        format!(
+            "Lỗi gọi MCP `{}`.{}: {err}",
+            binding.server.name, binding.tool_name
+        )
+    })
 }
 
 #[cfg(test)]
@@ -602,6 +615,7 @@ mod tests {
             url: Some(url),
             env: BTreeMap::new(),
             headers: BTreeMap::new(),
+            bearer_token_env_var: None,
             timeout_sec: Some(5),
             policy,
             managed_by_hub: false,
@@ -716,6 +730,7 @@ mod tests {
             url: None,
             env: BTreeMap::new(),
             headers: BTreeMap::new(),
+            bearer_token_env_var: None,
             timeout_sec: Some(5),
             policy: McpToolPolicy::Allow,
             managed_by_hub: false,
@@ -785,6 +800,7 @@ mod tests {
             url: None,
             env: BTreeMap::new(),
             headers: BTreeMap::new(),
+            bearer_token_env_var: None,
             timeout_sec: Some(5),
             policy: McpToolPolicy::Allow,
             managed_by_hub: false,

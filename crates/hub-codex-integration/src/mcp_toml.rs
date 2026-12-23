@@ -88,6 +88,8 @@ pub struct McpServerConfig {
     #[serde(default)]
     pub headers: BTreeMap<String, String>,
     #[serde(default)]
+    pub bearer_token_env_var: Option<String>,
+    #[serde(default)]
     pub policy: McpToolPolicy,
     pub timeout_sec: Option<u64>,
     #[serde(default)]
@@ -319,6 +321,10 @@ pub fn upsert_mcp_server(
         .cwd
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
+    cfg.bearer_token_env_var = cfg
+        .bearer_token_env_var
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     meta.policies.insert(cfg.name.clone(), cfg.policy);
 
     let config_path = resolve_codex_config_path(codex_home_override);
@@ -368,6 +374,7 @@ pub fn delete_mcp_server(
             atomic_write_private_file(&config_path, doc.render().as_bytes())?;
         }
     }
+    let _ = crate::mcp_oauth::logout_mcp_oauth(hub_home, &name);
     Ok(removed_meta || removed_toml)
 }
 
@@ -463,6 +470,13 @@ pub fn import_external_mcp_json(
             .unwrap_or_default();
         let env = extract_string_map(val.get("env"));
         let headers = extract_string_map(val.get("headers"));
+        let bearer_token_env_var = val
+            .get("bearer_token_env_var")
+            .or_else(|| val.get("bearerTokenEnvVar"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
         let saved = upsert_mcp_server(
             hub_home,
             codex_home_override,
@@ -481,6 +495,7 @@ pub fn import_external_mcp_json(
                 url,
                 env,
                 headers,
+                bearer_token_env_var,
                 policy: McpToolPolicy::Ask,
                 timeout_sec: val.get("timeout").and_then(Value::as_u64),
                 managed_by_hub: true,
@@ -745,6 +760,13 @@ fn import_from_external_source_in_home(
                 url,
                 env: extract_string_map(val.get("env")),
                 headers: extract_string_map(val.get("headers")),
+                bearer_token_env_var: val
+                    .get("bearer_token_env_var")
+                    .or_else(|| val.get("bearerTokenEnvVar"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned),
                 policy: McpToolPolicy::Ask,
                 timeout_sec: val.get("timeout").and_then(Value::as_u64),
                 managed_by_hub: true,
@@ -757,10 +779,18 @@ fn import_from_external_source_in_home(
 
 /// Kiểm tra kết nối thực tế tới 1 MCP server qua JSON-RPC 2.0 `initialize` + `tools/list` (timeout 5s).
 pub async fn test_mcp_server(cfg: &McpServerConfig) -> McpInspectResult {
+    test_mcp_server_with_hub_home(cfg, None).await
+}
+
+/// Kiểm tra kết nối thực tế tới 1 MCP server kèm `hub_home` để dùng/làm mới OAuth token nếu có.
+pub async fn test_mcp_server_with_hub_home(
+    cfg: &McpServerConfig,
+    hub_home: Option<&Path>,
+) -> McpInspectResult {
     let start = std::time::Instant::now();
     let res = match cfg.transport {
         McpTransport::Stdio => inspect_stdio_detailed(cfg).await,
-        McpTransport::Http => inspect_http_detailed(cfg).await,
+        McpTransport::Http => inspect_http_detailed(cfg, hub_home).await,
     };
     let latency_ms = start.elapsed().as_millis() as u64;
     match res {
@@ -803,9 +833,10 @@ async fn inspect_stdio_detailed(
 
 async fn inspect_http_detailed(
     cfg: &McpServerConfig,
+    hub_home: Option<&Path>,
 ) -> Result<(Option<String>, Vec<McpToolSummary>), String> {
     let (info, descriptors) =
-        list_tools_http_with_info(cfg, cfg.timeout_sec.unwrap_or(5).clamp(2, 30)).await?;
+        list_tools_http_with_info(cfg, cfg.timeout_sec.unwrap_or(5).clamp(2, 30), hub_home).await?;
     let details = descriptors
         .into_iter()
         .map(|d| McpToolSummary {
@@ -818,7 +849,7 @@ async fn inspect_http_detailed(
 
 /// Liệt kê đầy đủ schema tool (`name`, `description`, `inputSchema`) từ 1 MCP server.
 pub async fn list_mcp_tools(cfg: &McpServerConfig) -> Result<Vec<McpToolDescriptor>, String> {
-    list_mcp_tools_with_timeout(cfg, 8).await
+    list_mcp_tools_with_hub_home(cfg, 8, None).await
 }
 
 /// Liệt kê schema tool với timeout mặc định tùy chọn (khi `cfg.timeout_sec` chưa cấu hình).
@@ -826,10 +857,19 @@ pub async fn list_mcp_tools_with_timeout(
     cfg: &McpServerConfig,
     default_timeout_secs: u64,
 ) -> Result<Vec<McpToolDescriptor>, String> {
+    list_mcp_tools_with_hub_home(cfg, default_timeout_secs, None).await
+}
+
+/// Liệt kê schema tool kèm `hub_home` để tự gắn/làm mới OAuth token cho HTTP MCP.
+pub async fn list_mcp_tools_with_hub_home(
+    cfg: &McpServerConfig,
+    default_timeout_secs: u64,
+    hub_home: Option<&Path>,
+) -> Result<Vec<McpToolDescriptor>, String> {
     let effective_timeout = cfg.timeout_sec.unwrap_or(default_timeout_secs).clamp(2, 60);
     match cfg.transport {
         McpTransport::Stdio => list_tools_stdio(cfg, effective_timeout).await,
-        McpTransport::Http => list_tools_http(cfg, effective_timeout).await,
+        McpTransport::Http => list_tools_http(cfg, effective_timeout, hub_home).await,
     }
 }
 
@@ -839,7 +879,7 @@ pub async fn call_mcp_tool(
     tool_name: &str,
     arguments: Value,
 ) -> Result<String, String> {
-    call_mcp_tool_with_media_dir(cfg, tool_name, arguments, None).await
+    call_mcp_tool_with_options(cfg, tool_name, arguments, None, None).await
 }
 
 /// Gọi 1 tool MCP kèm tùy chọn lưu tự động dữ liệu nhị phân `image`/`audio` (base64)
@@ -850,9 +890,20 @@ pub async fn call_mcp_tool_with_media_dir(
     arguments: Value,
     media_dir: Option<&Path>,
 ) -> Result<String, String> {
+    call_mcp_tool_with_options(cfg, tool_name, arguments, media_dir, None).await
+}
+
+/// Gọi 1 tool MCP kèm `media_dir` và `hub_home` (để hỗ trợ OAuth token + auto-refresh trên 401).
+pub async fn call_mcp_tool_with_options(
+    cfg: &McpServerConfig,
+    tool_name: &str,
+    arguments: Value,
+    media_dir: Option<&Path>,
+    hub_home: Option<&Path>,
+) -> Result<String, String> {
     match cfg.transport {
         McpTransport::Stdio => call_tool_stdio(cfg, tool_name, arguments, media_dir).await,
-        McpTransport::Http => call_tool_http(cfg, tool_name, arguments, media_dir).await,
+        McpTransport::Http => call_tool_http(cfg, tool_name, arguments, media_dir, hub_home).await,
     }
 }
 
@@ -1314,11 +1365,28 @@ async fn call_tool_stdio(
     outcome.map_err(|_| format!("Timeout {timeout_secs}s chờ MCP stdio tools/call."))?
 }
 
+enum HttpMcpError {
+    Unauthorized,
+    Other(String),
+}
+
+impl HttpMcpError {
+    fn into_message(self) -> String {
+        match self {
+            Self::Unauthorized => {
+                "HTTP 401 Unauthorized — vui lòng đăng nhập OAuth 2.0 hoặc kiểm tra bearer_token_env_var / header Authorization."
+                    .to_string()
+            }
+            Self::Other(s) => s,
+        }
+    }
+}
+
 async fn init_http_mcp_session(
     client: &reqwest::Client,
     url: &str,
     headers: &BTreeMap<String, String>,
-) -> Result<(Option<String>, Option<String>), String> {
+) -> Result<(Option<String>, Option<String>), HttpMcpError> {
     let mut init_req = client
         .post(url)
         .header("Accept", MCP_HTTP_ACCEPT)
@@ -1335,7 +1403,10 @@ async fn init_http_mcp_session(
     for (k, v) in headers {
         init_req = init_req.header(k, v);
     }
-    let init_resp = init_req.send().await.map_err(|e| e.to_string())?;
+    let init_resp = init_req
+        .send()
+        .await
+        .map_err(|e| HttpMcpError::Other(e.to_string()))?;
     let session_id = init_resp
         .headers()
         .get("mcp-session-id")
@@ -1347,8 +1418,11 @@ async fn init_http_mcp_session(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_string();
+    if init_resp.status() == reqwest::StatusCode::UNAUTHORIZED {
+        return Err(HttpMcpError::Unauthorized);
+    }
     if !init_resp.status().is_success() {
-        return Err(format!("HTTP {}", init_resp.status()));
+        return Err(HttpMcpError::Other(format!("HTTP {}", init_resp.status())));
     }
     let init_body = init_resp.text().await.unwrap_or_default();
     let server_info = parse_jsonrpc_http_body(&content_type, &init_body, 1)
@@ -1378,14 +1452,63 @@ async fn init_http_mcp_session(
 async fn list_tools_http(
     cfg: &McpServerConfig,
     timeout_secs: u64,
+    hub_home: Option<&Path>,
 ) -> Result<Vec<McpToolDescriptor>, String> {
-    let (_, tools) = list_tools_http_with_info(cfg, timeout_secs).await?;
+    let (_, tools) = list_tools_http_with_info(cfg, timeout_secs, hub_home).await?;
     Ok(tools)
+}
+
+async fn list_tools_http_once(
+    client: &reqwest::Client,
+    url: &str,
+    server_name: &str,
+    headers: &BTreeMap<String, String>,
+) -> Result<(Option<String>, Vec<McpToolDescriptor>), HttpMcpError> {
+    let (session_id, server_info) = init_http_mcp_session(client, url, headers).await?;
+
+    let mut list_req = client
+        .post(url)
+        .header("Accept", MCP_HTTP_ACCEPT)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/list",
+            "params": {}
+        }));
+    for (k, v) in headers {
+        list_req = list_req.header(k, v);
+    }
+    if let Some(sid) = &session_id {
+        list_req = list_req.header("mcp-session-id", sid);
+    }
+    let resp = list_req
+        .send()
+        .await
+        .map_err(|e| HttpMcpError::Other(e.to_string()))?;
+    let content_type = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
+        return Err(HttpMcpError::Unauthorized);
+    }
+    if !resp.status().is_success() {
+        return Err(HttpMcpError::Other(format!("HTTP {}", resp.status())));
+    }
+    let body = resp
+        .text()
+        .await
+        .map_err(|e| HttpMcpError::Other(e.to_string()))?;
+    let val = parse_jsonrpc_http_body(&content_type, &body, 2).map_err(HttpMcpError::Other)?;
+    Ok((server_info, parse_tool_descriptors(server_name, &val)))
 }
 
 async fn list_tools_http_with_info(
     cfg: &McpServerConfig,
     timeout_secs: u64,
+    hub_home: Option<&Path>,
 ) -> Result<(Option<String>, Vec<McpToolDescriptor>), String> {
     let url = cfg
         .url
@@ -1397,56 +1520,35 @@ async fn list_tools_http_with_info(
         .build()
         .map_err(|e| e.to_string())?;
 
-    let (session_id, server_info) = init_http_mcp_session(&client, url, &cfg.headers).await?;
+    let effective_hub_home = hub_home
+        .map(PathBuf::from)
+        .unwrap_or_else(hub_core::resolve_hub_home);
+    let (mut headers, used_oauth) =
+        crate::mcp_oauth::resolve_http_mcp_headers(&effective_hub_home, cfg).await;
 
-    let mut list_req = client
-        .post(url)
-        .header("Accept", MCP_HTTP_ACCEPT)
-        .json(&json!({
-            "jsonrpc": "2.0",
-            "id": 2,
-            "method": "tools/list",
-            "params": {}
-        }));
-    for (k, v) in &cfg.headers {
-        list_req = list_req.header(k, v);
+    match list_tools_http_once(&client, url, &cfg.name, &headers).await {
+        Ok(res) => Ok(res),
+        Err(HttpMcpError::Unauthorized) if used_oauth => {
+            let new_token =
+                crate::mcp_oauth::refresh_mcp_oauth_token(&effective_hub_home, &cfg.name).await?;
+            headers.insert("Authorization".to_string(), format!("Bearer {new_token}"));
+            list_tools_http_once(&client, url, &cfg.name, &headers)
+                .await
+                .map_err(HttpMcpError::into_message)
+        }
+        Err(err) => Err(err.into_message()),
     }
-    if let Some(sid) = &session_id {
-        list_req = list_req.header("mcp-session-id", sid);
-    }
-    let resp = list_req.send().await.map_err(|e| e.to_string())?;
-    let content_type = resp
-        .headers()
-        .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_string();
-    if !resp.status().is_success() {
-        return Err(format!("HTTP {}", resp.status()));
-    }
-    let body = resp.text().await.map_err(|e| e.to_string())?;
-    let val = parse_jsonrpc_http_body(&content_type, &body, 2)?;
-    Ok((server_info, parse_tool_descriptors(&cfg.name, &val)))
 }
 
-async fn call_tool_http(
-    cfg: &McpServerConfig,
+async fn call_tool_http_once(
+    client: &reqwest::Client,
+    url: &str,
+    headers: &BTreeMap<String, String>,
     tool_name: &str,
     arguments: Value,
     media_dir: Option<&Path>,
-) -> Result<String, String> {
-    let url = cfg
-        .url
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .ok_or_else(|| "Thiếu trường url cho MCP HTTP.".to_string())?;
-    let timeout_secs = cfg.timeout_sec.unwrap_or(30).clamp(5, 120);
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(timeout_secs))
-        .build()
-        .map_err(|e| e.to_string())?;
-
-    let (session_id, _) = init_http_mcp_session(&client, url, &cfg.headers).await?;
+) -> Result<String, HttpMcpError> {
+    let (session_id, _) = init_http_mcp_session(client, url, headers).await?;
 
     let mut call_req = client
         .post(url)
@@ -1460,25 +1562,81 @@ async fn call_tool_http(
                 "arguments": arguments
             }
         }));
-    for (k, v) in &cfg.headers {
+    for (k, v) in headers {
         call_req = call_req.header(k, v);
     }
     if let Some(sid) = &session_id {
         call_req = call_req.header("mcp-session-id", sid);
     }
-    let resp = call_req.send().await.map_err(|e| e.to_string())?;
+    let resp = call_req
+        .send()
+        .await
+        .map_err(|e| HttpMcpError::Other(e.to_string()))?;
     let content_type = resp
         .headers()
         .get(reqwest::header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_string();
-    if !resp.status().is_success() {
-        return Err(format!("HTTP {}", resp.status()));
+    if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
+        return Err(HttpMcpError::Unauthorized);
     }
-    let body = resp.text().await.map_err(|e| e.to_string())?;
-    let val = parse_jsonrpc_http_body(&content_type, &body, 2)?;
-    format_tool_call_result_with_media_dir(&val, media_dir)
+    if !resp.status().is_success() {
+        return Err(HttpMcpError::Other(format!("HTTP {}", resp.status())));
+    }
+    let body = resp
+        .text()
+        .await
+        .map_err(|e| HttpMcpError::Other(e.to_string()))?;
+    let val = parse_jsonrpc_http_body(&content_type, &body, 2).map_err(HttpMcpError::Other)?;
+    format_tool_call_result_with_media_dir(&val, media_dir).map_err(HttpMcpError::Other)
+}
+
+async fn call_tool_http(
+    cfg: &McpServerConfig,
+    tool_name: &str,
+    arguments: Value,
+    media_dir: Option<&Path>,
+    hub_home: Option<&Path>,
+) -> Result<String, String> {
+    let url = cfg
+        .url
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| "Thiếu trường url cho MCP HTTP.".to_string())?;
+    let timeout_secs = cfg.timeout_sec.unwrap_or(30).clamp(5, 120);
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(timeout_secs))
+        .build()
+        .map_err(|e| e.to_string())?;
+
+    let effective_hub_home = hub_home
+        .map(PathBuf::from)
+        .unwrap_or_else(hub_core::resolve_hub_home);
+    let (mut headers, used_oauth) =
+        crate::mcp_oauth::resolve_http_mcp_headers(&effective_hub_home, cfg).await;
+
+    match call_tool_http_once(
+        &client,
+        url,
+        &headers,
+        tool_name,
+        arguments.clone(),
+        media_dir,
+    )
+    .await
+    {
+        Ok(res) => Ok(res),
+        Err(HttpMcpError::Unauthorized) if used_oauth => {
+            let new_token =
+                crate::mcp_oauth::refresh_mcp_oauth_token(&effective_hub_home, &cfg.name).await?;
+            headers.insert("Authorization".to_string(), format!("Bearer {new_token}"));
+            call_tool_http_once(&client, url, &headers, tool_name, arguments, media_dir)
+                .await
+                .map_err(HttpMcpError::into_message)
+        }
+        Err(err) => Err(err.into_message()),
+    }
 }
 
 fn parse_single_server(lines: &[String], name: &str) -> McpServerConfig {
@@ -1490,6 +1648,7 @@ fn parse_single_server(lines: &[String], name: &str) -> McpServerConfig {
     let mut args = Vec::new();
     let mut cwd = None;
     let mut url = None;
+    let mut bearer_token_env_var = None;
     let mut timeout_sec = None;
     let mut managed_by_hub = false;
 
@@ -1504,6 +1663,11 @@ fn parse_single_server(lines: &[String], name: &str) -> McpServerConfig {
                 cwd = Some(v);
             } else if let Some(v) = parse_assignment_value(line, "url") {
                 url = Some(v);
+            } else if let Some(v) = parse_assignment_value(line, "bearer_token_env_var") {
+                let trimmed = v.trim().to_string();
+                if !trimmed.is_empty() {
+                    bearer_token_env_var = Some(trimmed);
+                }
             } else if let Some(v) = parse_assignment_value(line, "startup_timeout_sec") {
                 timeout_sec = v.parse::<u64>().ok();
             } else if let Some(v) = parse_assignment_value(line, "args") {
@@ -1530,6 +1694,7 @@ fn parse_single_server(lines: &[String], name: &str) -> McpServerConfig {
         url,
         env,
         headers,
+        bearer_token_env_var,
         policy: McpToolPolicy::Ask,
         timeout_sec,
         managed_by_hub,
@@ -1657,6 +1822,17 @@ fn append_mcp_server_tables(lines: &mut Vec<String>, cfg: &McpServerConfig) {
                 lines.push(format!(
                     "url = {}",
                     serde_json::to_string(url).unwrap_or_else(|_| "\"\"".into())
+                ));
+            }
+            if let Some(env_var) = cfg
+                .bearer_token_env_var
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                lines.push(format!(
+                    "bearer_token_env_var = {}",
+                    serde_json::to_string(env_var).unwrap_or_else(|_| "\"\"".into())
                 ));
             }
         }
@@ -1929,6 +2105,7 @@ mod tests {
             url: Some(format!("http://{addr}/mcp")),
             env: BTreeMap::new(),
             headers: BTreeMap::new(),
+            bearer_token_env_var: None,
             policy: McpToolPolicy::Allow,
             timeout_sec: Some(5),
             managed_by_hub: true,
@@ -1983,6 +2160,7 @@ rl.on('line', (line) => {
             url: None,
             env: BTreeMap::new(),
             headers: BTreeMap::new(),
+            bearer_token_env_var: None,
             policy: McpToolPolicy::Allow,
             timeout_sec: Some(5),
             managed_by_hub: true,
@@ -2047,6 +2225,44 @@ rl.on('line', (line) => {
 
         let detected2 = detect_external_mcp_sources_in_home(&hub, Some(&codex), &fake_home);
         assert!(detected2[0].servers[0].already_installed);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn bearer_token_env_var_roundtrips_through_toml() {
+        let base =
+            std::env::temp_dir().join(format!("codex-hub-mcp-bearer-toml-{}", Uuid::new_v4()));
+        let hub = base.join("hub");
+        let codex = base.join("codex");
+        fs::create_dir_all(&codex).unwrap();
+
+        let cfg = McpServerConfig {
+            name: "trello".into(),
+            enabled: true,
+            transport: McpTransport::Http,
+            command: None,
+            args: Vec::new(),
+            cwd: None,
+            url: Some("https://mcp.trello.com/v1".into()),
+            env: BTreeMap::new(),
+            headers: BTreeMap::new(),
+            bearer_token_env_var: Some("TRELLO_MCP_TOKEN".into()),
+            policy: McpToolPolicy::Ask,
+            timeout_sec: Some(15),
+            managed_by_hub: true,
+        };
+        upsert_mcp_server(&hub, Some(&codex), cfg).expect("upsert trello");
+
+        let raw_toml = fs::read_to_string(codex.join("config.toml")).unwrap();
+        assert!(raw_toml.contains("bearer_token_env_var = \"TRELLO_MCP_TOKEN\""));
+
+        let listed = list_mcp_servers(&hub, Some(&codex)).expect("list");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(
+            listed[0].bearer_token_env_var.as_deref(),
+            Some("TRELLO_MCP_TOKEN")
+        );
 
         let _ = fs::remove_dir_all(&base);
     }

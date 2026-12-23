@@ -1039,6 +1039,7 @@ version = "1.7.9"
 dependencies = [
  "base64 0.22.1",
  "hub-core",
+ "rand 0.8.8",
  "reqwest",
  "serde",
  "serde_json",

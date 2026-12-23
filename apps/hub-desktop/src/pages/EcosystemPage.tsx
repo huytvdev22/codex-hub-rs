@@ -3,9 +3,13 @@ import { PaginationBar } from "../components/PaginationBar";
 import {
   ChevronDown,
   ChevronRight,
+  Copy,
   Download,
+  ExternalLink,
   FileCode2,
   FolderOpen,
+  KeyRound,
+  LogOut,
   Pencil,
   Play,
   Plus,
@@ -19,6 +23,7 @@ import {
   ExternalMcpSource,
   hubApi,
   McpInspectResult,
+  McpOAuthStatus,
   McpServer,
   McpToolSummary,
   PersonalizationConfig,
@@ -44,6 +49,7 @@ interface McpFormState {
   argsText: string;
   cwd: string;
   url: string;
+  bearerTokenEnvVar: string;
   policy: "ask" | "allow" | "deny";
   timeoutSec: string;
   envRows: KvRow[];
@@ -71,6 +77,7 @@ const emptyMcpForm = (): McpFormState => ({
   argsText: "",
   cwd: "",
   url: "",
+  bearerTokenEnvVar: "",
   policy: "ask",
   timeoutSec: "10",
   envRows: [],
@@ -86,6 +93,7 @@ const editMcpForm = (s: McpServer): McpFormState => ({
   argsText: (s.args ?? []).join("\n"),
   cwd: s.cwd ?? "",
   url: s.url ?? "",
+  bearerTokenEnvVar: s.bearerTokenEnvVar ?? "",
   policy: s.policy,
   timeoutSec: s.timeoutSec ? String(s.timeoutSec) : "",
   envRows: toKvRows(s.env),
@@ -125,6 +133,15 @@ export function EcosystemPage({
   const [expandedToolsName, setExpandedToolsName] = useState<string | null>(null);
   const [toolSearch, setToolSearch] = useState("");
   const [confirmDeleteName, setConfirmDeleteName] = useState<string | null>(null);
+  const [oauthStartingName, setOauthStartingName] = useState<string | null>(null);
+  const [oauthPanelName, setOauthPanelName] = useState<string | null>(null);
+  const [oauthLiveStatus, setOauthLiveStatus] = useState<Record<string, McpOAuthStatus>>({});
+  const [oauthManualInput, setOauthManualInput] = useState("");
+  const [oauthClientId, setOauthClientId] = useState("");
+  const [oauthClientSecret, setOauthClientSecret] = useState("");
+  const [oauthScopes, setOauthScopes] = useState("");
+  const [oauthShowAdvanced, setOauthShowAdvanced] = useState(false);
+  const [oauthBusy, setOauthBusy] = useState(false);
   const [mcpForm, setMcpForm] = useState<McpFormState | null>(null);
   const [savingMcp, setSavingMcp] = useState(false);
   const [showRawImport, setShowRawImport] = useState(false);
@@ -214,6 +231,7 @@ export function EcosystemPage({
               .filter(Boolean),
         cwd: isHttp ? null : mcpForm.cwd.trim() || null,
         url: isHttp ? mcpForm.url.trim() : null,
+        bearerTokenEnvVar: isHttp ? mcpForm.bearerTokenEnvVar.trim() || null : null,
         env: isHttp ? {} : rowsToRecord(mcpForm.envRows),
         headers: isHttp ? rowsToRecord(mcpForm.headerRows) : {},
         policy: mcpForm.policy,
@@ -229,6 +247,131 @@ export function EcosystemPage({
       setSavingMcp(false);
     }
   };
+
+  const startOAuth = async (name: string, useCustomClient = false) => {
+    setOauthStartingName(name);
+    setOauthPanelName(name);
+    try {
+      const scopesArr = oauthScopes
+        .split(/[\s,]+/)
+        .map((x) => x.trim())
+        .filter(Boolean);
+      const res = await hubApi.startMcpOAuth(name, {
+        openBrowser: true,
+        ...(useCustomClient && oauthClientId.trim()
+          ? {
+              clientId: oauthClientId.trim(),
+              clientSecret: oauthClientSecret.trim() || null,
+            }
+          : {}),
+        ...(useCustomClient && scopesArr.length > 0 ? { scopes: scopesArr } : {}),
+      });
+      setOauthLiveStatus((prev) => ({ ...prev, [name]: res.status }));
+      setOauthShowAdvanced(false);
+      notify(t("ecosystem.oauthStartedMsg").replace("{name}", name));
+      await load();
+    } catch (e) {
+      const msg = (e as Error).message;
+      setOauthLiveStatus((prev) => ({
+        ...prev,
+        [name]: {
+          ...(prev[name] ?? { state: "not_logged_in", hasRefreshToken: false }),
+          lastError: msg,
+        },
+      }));
+      if (msg.toLowerCase().includes("client id") || msg.toLowerCase().includes("dcr")) {
+        setOauthShowAdvanced(true);
+      }
+      notify(
+        t("ecosystem.oauthErrMsg")
+          .replace("{name}", name)
+          .replace("{e}", msg),
+      );
+    } finally {
+      setOauthStartingName(null);
+    }
+  };
+
+  const completeOAuthManually = async (name: string) => {
+    const raw = oauthManualInput.trim();
+    if (!raw) return;
+    setOauthBusy(true);
+    try {
+      const isUrlOrQuery = raw.includes("code=") || raw.includes("://") || raw.startsWith("?");
+      const st = await hubApi.completeMcpOAuth(
+        name,
+        isUrlOrQuery ? { callbackUrl: raw } : { code: raw },
+      );
+      setOauthLiveStatus((prev) => ({ ...prev, [name]: st }));
+      setOauthManualInput("");
+      if (st.state === "connected") {
+        setOauthPanelName(null);
+        notify(t("ecosystem.oauthConnectedMsg").replace("{name}", name));
+        await load();
+        const inspect = await hubApi.testMcp(name).catch(() => null);
+        if (inspect) {
+          setInspectMap((prev) => ({ ...prev, [name]: inspect }));
+          if (inspect.ok && (inspect.toolDetails?.length ?? inspect.tools.length) > 0) {
+            setExpandedToolsName(name);
+          }
+          await load();
+        }
+      }
+    } catch (e) {
+      notify(
+        t("ecosystem.oauthErrMsg")
+          .replace("{name}", name)
+          .replace("{e}", (e as Error).message),
+      );
+    } finally {
+      setOauthBusy(false);
+    }
+  };
+
+  const resolveOAuthStatus = (s: McpServer): McpOAuthStatus | null => {
+    if (s.transport !== "http") return null;
+    return oauthLiveStatus[s.name] ?? s.oauthStatus ?? null;
+  };
+
+  const pendingOAuthServerName = useMemo(() => {
+    for (const s of servers) {
+      if (s.transport !== "http") continue;
+      const st = oauthLiveStatus[s.name] ?? s.oauthStatus;
+      if (st?.state === "pending") return s.name;
+    }
+    return null;
+  }, [servers, oauthLiveStatus]);
+
+  useEffect(() => {
+    if (!pendingOAuthServerName) return;
+    const name = pendingOAuthServerName;
+    const timer = window.setInterval(async () => {
+      try {
+        const st = await hubApi.getMcpOAuthStatus(name);
+        setOauthLiveStatus((prev) => ({ ...prev, [name]: st }));
+        if (st.state === "connected") {
+          window.clearInterval(timer);
+          setOauthPanelName((cur) => (cur === name ? null : cur));
+          notify(t("ecosystem.oauthConnectedMsg").replace("{name}", name));
+          await load();
+          const inspect = await hubApi.testMcp(name).catch(() => null);
+          if (inspect) {
+            setInspectMap((prev) => ({ ...prev, [name]: inspect }));
+            if (inspect.ok && (inspect.toolDetails?.length ?? inspect.tools.length) > 0) {
+              setExpandedToolsName(name);
+            }
+            await load();
+          }
+        } else if (st.state !== "pending") {
+          window.clearInterval(timer);
+          await load();
+        }
+      } catch {
+        // Bỏ qua lỗi poll tạm thời.
+      }
+    }, 2000);
+    return () => window.clearInterval(timer);
+  }, [pendingOAuthServerName]);
 
   const resolveToolDetails = (s: McpServer): McpToolSummary[] => {
     const live = inspectMap[s.name];
@@ -555,6 +698,19 @@ export function EcosystemPage({
                       onChange={(e) => setMcpForm({ ...mcpForm, url: e.target.value })}
                     />
                   </label>
+                  <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                    <span style={{ fontSize: 11, color: "var(--color-text-secondary)" }}>
+                      {t("ecosystem.bearerEnvLabel")}
+                    </span>
+                    <input
+                      className="input mono"
+                      placeholder="TRELLO_MCP_TOKEN"
+                      value={mcpForm.bearerTokenEnvVar}
+                      onChange={(e) =>
+                        setMcpForm({ ...mcpForm, bearerTokenEnvVar: e.target.value })
+                      }
+                    />
+                  </label>
                   <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
                     <div className="between">
                       <span style={{ fontSize: 12, color: "var(--color-text-secondary)" }}>
@@ -650,6 +806,8 @@ export function EcosystemPage({
                 <tbody>
                   {pagedServers.map((s) => {
                     const badge = resolveInspectBadge(s);
+                    const oauth = resolveOAuthStatus(s);
+                    const isOAuthPanelOpen = oauthPanelName === s.name;
                     const details = resolveToolDetails(s);
                     const isExpanded = expandedToolsName === s.name;
                     const q = toolSearch.trim().toLowerCase();
@@ -688,6 +846,37 @@ export function EcosystemPage({
                                 {badge.ok
                                   ? `OK · ${badge.latencyMs}ms · ${badge.count} tools`
                                   : t("ecosystem.mcpErrShort").replace("{e}", badge.error ?? "")}
+                              </div>
+                            )}
+                            {s.transport === "http" && (s.bearerTokenEnvVar || oauth) && (
+                              <div className="row" style={{ gap: 6, flexWrap: "wrap", marginTop: 4 }}>
+                                {s.bearerTokenEnvVar && (
+                                  <span className="badge neutral mono" style={{ fontSize: 10 }}>
+                                    env: {s.bearerTokenEnvVar}
+                                  </span>
+                                )}
+                                {oauth && oauth.state !== "none" && (
+                                  <span
+                                    className={`badge ${
+                                      oauth.state === "connected"
+                                        ? "ok"
+                                        : oauth.state === "pending"
+                                          ? "warn"
+                                          : oauth.state === "expired"
+                                            ? "danger"
+                                            : "neutral"
+                                    }`}
+                                    style={{ fontSize: 10 }}
+                                  >
+                                    {oauth.state === "connected"
+                                      ? t("ecosystem.oauthConnected")
+                                      : oauth.state === "pending"
+                                        ? t("ecosystem.oauthPending")
+                                        : oauth.state === "expired"
+                                          ? t("ecosystem.oauthExpired")
+                                          : t("ecosystem.oauthNotLoggedIn")}
+                                  </span>
+                                )}
                               </div>
                             )}
                           </td>
@@ -736,6 +925,45 @@ export function EcosystemPage({
                                   {t("ecosystem.toolsBtn").replace("{n}", String(details.length))}
                                 </button>
                               )}
+                              {s.transport === "http" &&
+                                (oauth?.state === "connected" ? (
+                                  <button
+                                    className="btn"
+                                    onClick={async () => {
+                                      try {
+                                        await hubApi.logoutMcpOAuth(s.name);
+                                        setOauthLiveStatus((prev) => {
+                                          const next = { ...prev };
+                                          delete next[s.name];
+                                          return next;
+                                        });
+                                        notify(
+                                          t("ecosystem.oauthLogoutMsg").replace("{name}", s.name),
+                                        );
+                                        await load();
+                                      } catch (e) {
+                                        notify(
+                                          t("ecosystem.oauthErrMsg")
+                                            .replace("{name}", s.name)
+                                            .replace("{e}", (e as Error).message),
+                                        );
+                                      }
+                                    }}
+                                  >
+                                    <LogOut size={12} /> {t("ecosystem.oauthLogout")}
+                                  </button>
+                                ) : (
+                                  <button
+                                    className="btn"
+                                    disabled={oauthStartingName === s.name}
+                                    onClick={() => void startOAuth(s.name, false)}
+                                  >
+                                    <KeyRound size={12} />{" "}
+                                    {oauthStartingName === s.name
+                                      ? t("ecosystem.oauthStarting")
+                                      : t("ecosystem.oauthLogin")}
+                                  </button>
+                                ))}
                               <button
                                 className="btn"
                                 disabled={testingName === s.name}
@@ -801,6 +1029,138 @@ export function EcosystemPage({
                             </div>
                           </td>
                         </tr>
+                        {s.transport === "http" && isOAuthPanelOpen && (
+                          <tr>
+                            <td
+                              colSpan={6}
+                              style={{ background: "var(--color-bg-elevated)", padding: 12 }}
+                            >
+                              <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                                <div className="between" style={{ gap: 8 }}>
+                                  <strong style={{ fontSize: 12 }}>
+                                    OAuth 2.0 · <span className="mono">{s.name}</span>
+                                  </strong>
+                                  <button
+                                    className="btn"
+                                    onClick={() => setOauthPanelName(null)}
+                                  >
+                                    <X size={12} /> {t("ecosystem.close")}
+                                  </button>
+                                </div>
+                                {oauth?.lastError && (
+                                  <div style={{ fontSize: 12, color: "var(--color-danger)" }}>
+                                    {oauth.lastError}
+                                  </div>
+                                )}
+                                {oauth?.pendingAuthUrl && (
+                                  <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                                    <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
+                                      <input
+                                        className="input mono"
+                                        readOnly
+                                        value={oauth.pendingAuthUrl}
+                                        style={{ flex: 1, minWidth: 220, fontSize: 11 }}
+                                      />
+                                      <button
+                                        className="btn"
+                                        type="button"
+                                        onClick={() => {
+                                          void navigator.clipboard.writeText(
+                                            oauth.pendingAuthUrl ?? "",
+                                          );
+                                          notify(t("ecosystem.oauthCopiedUrl"));
+                                        }}
+                                      >
+                                        <Copy size={12} /> {t("ecosystem.oauthCopyUrl")}
+                                      </button>
+                                      <a
+                                        className="btn"
+                                        href={oauth.pendingAuthUrl}
+                                        target="_blank"
+                                        rel="noreferrer"
+                                      >
+                                        <ExternalLink size={12} />{" "}
+                                        {t("ecosystem.oauthOpenBrowser")}
+                                      </a>
+                                    </div>
+                                    <div style={{ fontSize: 11, color: "var(--color-text-secondary)" }}>
+                                      {t("ecosystem.oauthManualHint")}
+                                    </div>
+                                    <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
+                                      <input
+                                        className="input mono"
+                                        placeholder={t("ecosystem.oauthManualPlaceholder")}
+                                        value={oauthManualInput}
+                                        onChange={(e) => setOauthManualInput(e.target.value)}
+                                        style={{ flex: 1, minWidth: 220, fontSize: 11 }}
+                                      />
+                                      <button
+                                        className="btn primary"
+                                        type="button"
+                                        disabled={oauthBusy || !oauthManualInput.trim()}
+                                        onClick={() => void completeOAuthManually(s.name)}
+                                      >
+                                        {t("ecosystem.oauthManualSubmit")}
+                                      </button>
+                                    </div>
+                                  </div>
+                                )}
+                                <div>
+                                  <button
+                                    className="btn"
+                                    type="button"
+                                    style={{ fontSize: 11 }}
+                                    onClick={() => setOauthShowAdvanced((v) => !v)}
+                                  >
+                                    {oauthShowAdvanced ? (
+                                      <ChevronDown size={12} />
+                                    ) : (
+                                      <ChevronRight size={12} />
+                                    )}{" "}
+                                    {t("ecosystem.oauthAdvanced")}
+                                  </button>
+                                  {oauthShowAdvanced && (
+                                    <div
+                                      className="row"
+                                      style={{ gap: 6, flexWrap: "wrap", marginTop: 8 }}
+                                    >
+                                      <input
+                                        className="input mono"
+                                        placeholder="Client ID"
+                                        value={oauthClientId}
+                                        onChange={(e) => setOauthClientId(e.target.value)}
+                                        style={{ width: 180, fontSize: 11 }}
+                                      />
+                                      <input
+                                        className="input mono"
+                                        type="password"
+                                        placeholder="Client Secret (optional)"
+                                        value={oauthClientSecret}
+                                        onChange={(e) => setOauthClientSecret(e.target.value)}
+                                        style={{ width: 180, fontSize: 11 }}
+                                      />
+                                      <input
+                                        className="input mono"
+                                        placeholder="Scopes (space separated)"
+                                        value={oauthScopes}
+                                        onChange={(e) => setOauthScopes(e.target.value)}
+                                        style={{ flex: 1, minWidth: 160, fontSize: 11 }}
+                                      />
+                                      <button
+                                        className="btn primary"
+                                        type="button"
+                                        disabled={oauthStartingName === s.name}
+                                        onClick={() => void startOAuth(s.name, true)}
+                                      >
+                                        {t("ecosystem.oauthRetry")}
+                                      </button>
+                                    </div>
+                                  )}
+                                </div>
+                              </div>
+                            </td>
+                          </tr>
+                        )}
                         {isExpanded && (
                           <tr>
                             <td

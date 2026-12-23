@@ -2811,6 +2811,7 @@ mod tests {
                     url: Some(format!("http://{addr}/mcp")),
                     env: std::collections::BTreeMap::new(),
                     headers: std::collections::BTreeMap::new(),
+                    bearer_token_env_var: None,
                     policy: hub_codex_integration::McpToolPolicy::Allow,
                     timeout_sec: Some(5),
                     managed_by_hub: true,

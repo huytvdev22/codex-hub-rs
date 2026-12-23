@@ -57,11 +57,12 @@ pub use ecosystem_routes::{
     ROUTE_ADMIN_ASSISTANT_AUDIT, ROUTE_ADMIN_ASSISTANT_MEMORY, ROUTE_ADMIN_ASSISTANT_THREADS,
     ROUTE_ADMIN_ASSISTANT_THREAD_DELETE, ROUTE_ADMIN_CODEX_AUTO_COMPACT, ROUTE_ADMIN_DOCTOR,
     ROUTE_ADMIN_MCP, ROUTE_ADMIN_MCP_DELETE, ROUTE_ADMIN_MCP_EXTERNAL, ROUTE_ADMIN_MCP_IMPORT,
-    ROUTE_ADMIN_MCP_IMPORT_SOURCE, ROUTE_ADMIN_MCP_OPEN_CONFIG, ROUTE_ADMIN_MCP_POLICY,
-    ROUTE_ADMIN_MCP_TEST, ROUTE_ADMIN_MCP_TOGGLE, ROUTE_ADMIN_PERSONALIZATION, ROUTE_ADMIN_SKILLS,
-    ROUTE_ADMIN_SKILLS_DIRS, ROUTE_ADMIN_SKILLS_OPEN_DIR, ROUTE_ADMIN_SKILLS_SYNC,
-    ROUTE_ADMIN_SKILLS_TOGGLE, ROUTE_ADMIN_TG_PAIR_CANCEL, ROUTE_ADMIN_TG_PAIR_START,
-    ROUTE_ADMIN_TG_PAIR_STATUS,
+    ROUTE_ADMIN_MCP_IMPORT_SOURCE, ROUTE_ADMIN_MCP_OAUTH_COMPLETE, ROUTE_ADMIN_MCP_OAUTH_LOGOUT,
+    ROUTE_ADMIN_MCP_OAUTH_START, ROUTE_ADMIN_MCP_OAUTH_STATUS, ROUTE_ADMIN_MCP_OPEN_CONFIG,
+    ROUTE_ADMIN_MCP_POLICY, ROUTE_ADMIN_MCP_TEST, ROUTE_ADMIN_MCP_TOGGLE,
+    ROUTE_ADMIN_PERSONALIZATION, ROUTE_ADMIN_SKILLS, ROUTE_ADMIN_SKILLS_DIRS,
+    ROUTE_ADMIN_SKILLS_OPEN_DIR, ROUTE_ADMIN_SKILLS_SYNC, ROUTE_ADMIN_SKILLS_TOGGLE,
+    ROUTE_ADMIN_TG_PAIR_CANCEL, ROUTE_ADMIN_TG_PAIR_START, ROUTE_ADMIN_TG_PAIR_STATUS,
 };
 pub use media::{ROUTE_V1BETA_TTS, ROUTE_V1BETA_TTS_GENERATE, ROUTE_V1BETA_TTS_STREAM};
 pub use monitoring_routes::{
@@ -515,6 +516,22 @@ pub fn build_router(state: ApiAppState) -> Router {
             put(ecosystem_routes::admin_policy_mcp),
         )
         .route(ROUTE_ADMIN_MCP_TEST, post(ecosystem_routes::admin_test_mcp))
+        .route(
+            ROUTE_ADMIN_MCP_OAUTH_START,
+            post(ecosystem_routes::admin_mcp_oauth_start),
+        )
+        .route(
+            ROUTE_ADMIN_MCP_OAUTH_STATUS,
+            get(ecosystem_routes::admin_mcp_oauth_status),
+        )
+        .route(
+            ROUTE_ADMIN_MCP_OAUTH_COMPLETE,
+            post(ecosystem_routes::admin_mcp_oauth_complete),
+        )
+        .route(
+            ROUTE_ADMIN_MCP_OAUTH_LOGOUT,
+            post(ecosystem_routes::admin_mcp_oauth_logout),
+        )
         .route(
             ROUTE_ADMIN_PERSONALIZATION,
             get(ecosystem_routes::admin_get_personalization)
@@ -2819,6 +2836,85 @@ mod tests {
             .await
             .unwrap();
         assert_ne!(r_ok.status(), StatusCode::UNAUTHORIZED);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn mcp_oauth_routes_never_leak_tokens_or_secrets() {
+        let tmp =
+            std::env::temp_dir().join(format!("codex-hub-mcp-oauth-api-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&tmp).unwrap();
+        let oauth_path = hub_codex_integration::mcp_oauth_store_path(&tmp);
+        let synthetic_store = serde_json::json!({
+            "version": 1,
+            "servers": {
+                "trello-secret-test": {
+                    "serverName": "trello-secret-test",
+                    "serverUrl": "https://mcp.trello.com/v1",
+                    "authorizationServer": "https://auth.example.com",
+                    "authorizationEndpoint": "https://auth.example.com/authorize",
+                    "tokenEndpoint": "https://auth.example.com/token",
+                    "clientId": "cid-123",
+                    "clientSecret": "SUPER_SECRET_CLIENT_XYZ",
+                    "accessToken": "SUPER_SECRET_ACCESS_ABC",
+                    "refreshToken": "SUPER_SECRET_REFRESH_DEF",
+                    "tokenType": "Bearer",
+                    "scope": "boards:read",
+                    "expiresAtMs": 4_102_444_800_000u64,
+                    "updatedAtMs": 1_700_000_000_000u64
+                }
+            }
+        });
+        hub_core::atomic_write_private_file(
+            &oauth_path,
+            serde_json::to_vec(&synthetic_store).unwrap().as_slice(),
+        )
+        .unwrap();
+
+        let app = setup_router(&tmp);
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/admin/mcp/trello-secret-test/oauth/status")
+                    .header(header::AUTHORIZATION, "Bearer test-control-token-123456")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), 1024 * 64)
+            .await
+            .unwrap();
+        let text = String::from_utf8_lossy(&body);
+        assert!(text.contains("\"state\":\"connected\""));
+        assert!(text.contains("\"hasRefreshToken\":true"));
+        assert!(!text.contains("SUPER_SECRET_ACCESS_ABC"));
+        assert!(!text.contains("SUPER_SECRET_REFRESH_DEF"));
+        assert!(!text.contains("SUPER_SECRET_CLIENT_XYZ"));
+
+        let list_resp = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/admin/mcp")
+                    .header(header::AUTHORIZATION, "Bearer test-control-token-123456")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(list_resp.status(), StatusCode::OK);
+        let list_body = axum::body::to_bytes(list_resp.into_body(), 1024 * 256)
+            .await
+            .unwrap();
+        let list_text = String::from_utf8_lossy(&list_body);
+        assert!(!list_text.contains("SUPER_SECRET_ACCESS_ABC"));
+        assert!(!list_text.contains("SUPER_SECRET_REFRESH_DEF"));
+        assert!(!list_text.contains("SUPER_SECRET_CLIENT_XYZ"));
 
         let _ = fs::remove_dir_all(&tmp);
     }

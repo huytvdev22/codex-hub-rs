@@ -12,12 +12,13 @@ use hub_assistant::{
 };
 use hub_browser_host::{detect_available_browsers, ProfileStore};
 use hub_codex_integration::{
-    delete_mcp_server, detect_external_mcp_sources, import_external_mcp_json,
-    import_from_external_source, inspect_codex_integration, list_mcp_servers,
-    load_mcp_inspect_cache, mask_sensitive_map, resolve_codex_config_path, save_mcp_inspect_cache,
-    set_codex_auto_compact_disabled, set_mcp_policy, test_mcp_server, toggle_mcp_server,
-    upsert_mcp_server, ExternalMcpSource, McpCachedInspect, McpServerConfig, McpToolPolicy,
-    McpToolSummary, McpTransport,
+    complete_mcp_oauth_flow, delete_mcp_server, detect_external_mcp_sources, get_mcp_oauth_status,
+    import_external_mcp_json, import_from_external_source, inspect_codex_integration,
+    list_mcp_servers, load_mcp_inspect_cache, logout_mcp_oauth, mask_sensitive_map,
+    resolve_codex_config_path, save_mcp_inspect_cache, set_codex_auto_compact_disabled,
+    set_mcp_policy, start_mcp_oauth_flow, test_mcp_server_with_hub_home, toggle_mcp_server,
+    upsert_mcp_server, ExternalMcpSource, McpCachedInspect, McpOAuthState, McpOAuthStatus,
+    McpServerConfig, McpToolPolicy, McpToolSummary, McpTransport, StartMcpOAuthOptions,
 };
 use hub_core::{HubConfig, HubError};
 use serde::{Deserialize, Serialize};
@@ -33,6 +34,10 @@ pub const ROUTE_ADMIN_MCP_DELETE: &str = "/admin/mcp/{name}";
 pub const ROUTE_ADMIN_MCP_TOGGLE: &str = "/admin/mcp/{name}/toggle";
 pub const ROUTE_ADMIN_MCP_POLICY: &str = "/admin/mcp/{name}/policy";
 pub const ROUTE_ADMIN_MCP_TEST: &str = "/admin/mcp/{name}/test";
+pub const ROUTE_ADMIN_MCP_OAUTH_START: &str = "/admin/mcp/{name}/oauth/start";
+pub const ROUTE_ADMIN_MCP_OAUTH_STATUS: &str = "/admin/mcp/{name}/oauth/status";
+pub const ROUTE_ADMIN_MCP_OAUTH_COMPLETE: &str = "/admin/mcp/{name}/oauth/complete";
+pub const ROUTE_ADMIN_MCP_OAUTH_LOGOUT: &str = "/admin/mcp/{name}/oauth/logout";
 
 pub const ROUTE_ADMIN_PERSONALIZATION: &str = "/admin/personalization";
 
@@ -97,6 +102,77 @@ impl From<McpCachedInspect> for McpCachedInspectDto {
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
+pub struct McpOAuthStatusDto {
+    /// `none` | `not_logged_in` | `pending` | `connected` | `expired`.
+    pub state: String,
+    pub expires_at_ms: Option<u64>,
+    pub has_refresh_token: bool,
+    pub scope: Option<String>,
+    pub authorization_server: Option<String>,
+    pub pending_auth_url: Option<String>,
+    pub pending_redirect_uri: Option<String>,
+    pub last_error: Option<String>,
+}
+
+impl From<McpOAuthStatus> for McpOAuthStatusDto {
+    fn from(s: McpOAuthStatus) -> Self {
+        let state = match s.state {
+            McpOAuthState::None => "none",
+            McpOAuthState::NotLoggedIn => "not_logged_in",
+            McpOAuthState::Pending => "pending",
+            McpOAuthState::Connected => "connected",
+            McpOAuthState::Expired => "expired",
+        }
+        .to_string();
+        Self {
+            state,
+            expires_at_ms: s.expires_at_ms,
+            has_refresh_token: s.has_refresh_token,
+            scope: s.scope,
+            authorization_server: s.authorization_server,
+            pending_auth_url: s.pending_auth_url,
+            pending_redirect_uri: s.pending_redirect_uri,
+            last_error: s.last_error,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct McpOAuthStartRequest {
+    #[serde(default)]
+    pub client_id: Option<String>,
+    #[serde(default)]
+    pub client_secret: Option<String>,
+    #[serde(default)]
+    pub scopes: Option<Vec<String>>,
+    #[serde(default = "default_true")]
+    pub open_browser: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct McpOAuthStartResponse {
+    pub server_name: String,
+    pub status: McpOAuthStatusDto,
+    pub auth_url: String,
+    pub redirect_uri: String,
+    pub browser_opened: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct McpOAuthCompleteRequest {
+    #[serde(default)]
+    pub callback_url: Option<String>,
+    #[serde(default)]
+    pub code: Option<String>,
+    #[serde(default)]
+    pub state: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
 pub struct McpServerDto {
     pub name: String,
     #[serde(default = "default_true")]
@@ -112,6 +188,8 @@ pub struct McpServerDto {
     pub env: BTreeMap<String, String>,
     #[serde(default)]
     pub headers: BTreeMap<String, String>,
+    #[serde(default)]
+    pub bearer_token_env_var: Option<String>,
     #[serde(default = "default_policy")]
     pub policy: String,
     pub timeout_sec: Option<u64>,
@@ -119,6 +197,8 @@ pub struct McpServerDto {
     pub managed_by_hub: bool,
     #[serde(default)]
     pub last_inspect: Option<McpCachedInspectDto>,
+    #[serde(default)]
+    pub oauth_status: Option<McpOAuthStatusDto>,
 }
 
 fn default_true() -> bool {
@@ -130,7 +210,11 @@ fn default_policy() -> String {
 }
 
 impl McpServerDto {
-    fn from_config_masked(c: McpServerConfig, last_inspect: Option<McpCachedInspect>) -> Self {
+    fn from_config_masked(
+        c: McpServerConfig,
+        last_inspect: Option<McpCachedInspect>,
+        oauth_status: Option<McpOAuthStatus>,
+    ) -> Self {
         Self {
             name: c.name,
             enabled: c.enabled,
@@ -145,6 +229,7 @@ impl McpServerDto {
             url: c.url,
             env: mask_sensitive_map(&c.env),
             headers: mask_sensitive_map(&c.headers),
+            bearer_token_env_var: c.bearer_token_env_var,
             policy: match c.policy {
                 McpToolPolicy::Ask => "ask",
                 McpToolPolicy::Allow => "allow",
@@ -154,13 +239,14 @@ impl McpServerDto {
             timeout_sec: c.timeout_sec,
             managed_by_hub: c.managed_by_hub,
             last_inspect: last_inspect.map(Into::into),
+            oauth_status: oauth_status.map(Into::into),
         }
     }
 }
 
 impl From<McpServerConfig> for McpServerDto {
     fn from(c: McpServerConfig) -> Self {
-        Self::from_config_masked(c, None)
+        Self::from_config_masked(c, None, None)
     }
 }
 
@@ -486,7 +572,12 @@ pub async fn admin_list_mcp(State(state): State<ApiAppState>) -> Response {
                 .into_iter()
                 .map(|c| {
                     let cached = cache.get(&c.name).cloned();
-                    McpServerDto::from_config_masked(c, cached)
+                    let oauth = if c.transport == McpTransport::Http {
+                        Some(get_mcp_oauth_status(&state.hub_home, &c.name))
+                    } else {
+                        None
+                    };
+                    McpServerDto::from_config_masked(c, cached, oauth)
                 })
                 .collect(),
         })
@@ -516,6 +607,7 @@ pub async fn admin_upsert_mcp(
         url: dto.url,
         env: dto.env,
         headers: dto.headers,
+        bearer_token_env_var: dto.bearer_token_env_var,
         policy: parse_policy(&dto.policy),
         timeout_sec: dto.timeout_sec,
         managed_by_hub: true,
@@ -624,7 +716,7 @@ pub async fn admin_test_mcp(
             "Không tìm thấy MCP server '{name}'."
         )));
     };
-    let res = test_mcp_server(&target).await;
+    let res = test_mcp_server_with_hub_home(&target, Some(&state.hub_home)).await;
     let _ = save_mcp_inspect_cache(&state.hub_home, &res);
     Json(McpInspectResultDto {
         ok: res.ok,
@@ -641,6 +733,143 @@ pub async fn admin_test_mcp(
         latency_ms: res.latency_ms,
     })
     .into_response()
+}
+
+#[utoipa::path(
+    post,
+    path = "/admin/mcp/{name}/oauth/start",
+    security(("BearerAuth" = [])),
+    params(("name" = String, Path)),
+    request_body = McpOAuthStartRequest,
+    responses((status = 200, body = McpOAuthStartResponse), (status = 400, body = OpenAiErrorEnvelope))
+)]
+pub async fn admin_mcp_oauth_start(
+    State(state): State<ApiAppState>,
+    Path(name): Path<String>,
+    body: Option<Json<McpOAuthStartRequest>>,
+) -> Response {
+    let list = match list_mcp_servers(&state.hub_home, None) {
+        Ok(l) => l,
+        Err(err) => return err_resp(&err),
+    };
+    let Some(target) = list.into_iter().find(|s| s.name == name) else {
+        return err_resp(&HubError::InvalidRequest(format!(
+            "Không tìm thấy MCP server '{name}'."
+        )));
+    };
+    if target.transport != McpTransport::Http {
+        return err_resp(&HubError::InvalidRequest(format!(
+            "MCP server '{name}' không phải HTTP nên không hỗ trợ OAuth 2.0."
+        )));
+    }
+    let Some(server_url) = target.url.as_deref().filter(|s| !s.trim().is_empty()) else {
+        return err_resp(&HubError::InvalidRequest(format!(
+            "MCP server '{name}' thiếu URL."
+        )));
+    };
+    let req = body.map(|Json(v)| v).unwrap_or(McpOAuthStartRequest {
+        client_id: None,
+        client_secret: None,
+        scopes: None,
+        open_browser: true,
+    });
+    match start_mcp_oauth_flow(
+        &state.hub_home,
+        &target.name,
+        server_url,
+        StartMcpOAuthOptions {
+            client_id: req.client_id,
+            client_secret: req.client_secret,
+            scopes: req.scopes,
+            open_browser: req.open_browser,
+        },
+    )
+    .await
+    {
+        Ok(res) => Json(McpOAuthStartResponse {
+            server_name: res.server_name,
+            status: res.status.into(),
+            auth_url: res.auth_url,
+            redirect_uri: res.redirect_uri,
+            browser_opened: res.browser_opened,
+        })
+        .into_response(),
+        Err(err) => err_resp(&err),
+    }
+}
+
+#[utoipa::path(
+    get,
+    path = "/admin/mcp/{name}/oauth/status",
+    security(("BearerAuth" = [])),
+    params(("name" = String, Path)),
+    responses((status = 200, body = McpOAuthStatusDto))
+)]
+pub async fn admin_mcp_oauth_status(
+    State(state): State<ApiAppState>,
+    Path(name): Path<String>,
+) -> Response {
+    let status = get_mcp_oauth_status(&state.hub_home, &name);
+    Json(McpOAuthStatusDto::from(status)).into_response()
+}
+
+#[utoipa::path(
+    post,
+    path = "/admin/mcp/{name}/oauth/complete",
+    security(("BearerAuth" = [])),
+    params(("name" = String, Path)),
+    request_body = McpOAuthCompleteRequest,
+    responses((status = 200, body = McpOAuthStatusDto), (status = 400, body = OpenAiErrorEnvelope))
+)]
+pub async fn admin_mcp_oauth_complete(
+    State(state): State<ApiAppState>,
+    Path(name): Path<String>,
+    Json(req): Json<McpOAuthCompleteRequest>,
+) -> Response {
+    match complete_mcp_oauth_flow(
+        &state.hub_home,
+        &name,
+        req.callback_url.as_deref(),
+        req.code.as_deref(),
+        req.state.as_deref(),
+    )
+    .await
+    {
+        Ok(status) => {
+            state.assistant.invalidate_mcp_cache().await;
+            Json(McpOAuthStatusDto::from(status)).into_response()
+        }
+        Err(err) => err_resp(&err),
+    }
+}
+
+#[utoipa::path(
+    post,
+    path = "/admin/mcp/{name}/oauth/logout",
+    security(("BearerAuth" = [])),
+    params(("name" = String, Path)),
+    responses((status = 200, body = AdminActionResponse))
+)]
+pub async fn admin_mcp_oauth_logout(
+    State(state): State<ApiAppState>,
+    Path(name): Path<String>,
+) -> Response {
+    match logout_mcp_oauth(&state.hub_home, &name) {
+        Ok(removed) => {
+            state.assistant.invalidate_mcp_cache().await;
+            Json(AdminActionResponse {
+                ok: true,
+                message: if removed {
+                    format!("Đã đăng xuất OAuth cho MCP server '{name}'.")
+                } else {
+                    format!("Không có phiên OAuth nào đang lưu cho '{name}'.")
+                },
+                count: None,
+            })
+            .into_response()
+        }
+        Err(err) => err_resp(&err),
+    }
 }
 
 #[utoipa::path(
