@@ -288,6 +288,7 @@ export function WorkspaceSidePane({
   onAddProjectClick,
   pendingOpenFile,
   pendingTabSwitch,
+  sessionChangedFiles,
   onConsumePendingTab,
   fullView = false,
   onToggleFullView,
@@ -303,7 +304,13 @@ export function WorkspaceSidePane({
   onSelectProject: (projectId: string) => void;
   onAddProjectClick: () => void;
   pendingOpenFile: { path: string; startLine?: number; endLine?: number; seq: number } | null;
-  pendingTabSwitch: { kind: "new" | "files" | "changes" | "terminal"; seq: number } | null;
+  pendingTabSwitch: {
+    kind: "new" | "files" | "changes" | "terminal";
+    changesScope?: "session" | "git";
+    sessionFiles?: string[];
+    seq: number;
+  } | null;
+  sessionChangedFiles?: string[];
   onConsumePendingTab?: () => void;
   fullView?: boolean;
   onToggleFullView?: () => void;
@@ -316,6 +323,7 @@ export function WorkspaceSidePane({
     dirtyCount: number;
     totalAdded: number;
     totalDeleted: number;
+    files: GitDiffFileItem[];
   }) => void;
   notify: (msg: string) => void;
 }) {
@@ -373,6 +381,12 @@ export function WorkspaceSidePane({
   // Git Review Changes
   const [gitDiff, setGitDiff] = useState<GitDiffResponse | null>(null);
   const [gitLoading, setGitLoading] = useState(false);
+  const [changesScope, setChangesScope] = useState<"session" | "git">(
+    () => pendingTabSwitch?.changesScope ?? "git",
+  );
+  const [pinnedSessionFiles, setPinnedSessionFiles] = useState<string[] | null>(
+    () => pendingTabSwitch?.sessionFiles ?? null,
+  );
   const [commitMsg, setCommitMsg] = useState("");
   const [committing, setCommitting] = useState(false);
   const [expandedDiffs, setExpandedDiffs] = useState<Record<string, boolean>>({});
@@ -459,6 +473,8 @@ export function WorkspaceSidePane({
     setImageZoom100(false);
     setSvgShowCode(false);
     setGitDiff(null);
+    setPinnedSessionFiles(null);
+    setChangesScope("git");
     setExpandedDiffs({});
     setConfirmDiscardPath(null);
     setTermCwd(".");
@@ -588,6 +604,7 @@ export function WorkspaceSidePane({
           dirtyCount: res.files.length,
           totalAdded: res.totalAdded,
           totalDeleted: res.totalDeleted,
+          files: res.files,
         });
         setExpandedDiffs((prev) => {
           const defaultOpen =
@@ -632,7 +649,13 @@ export function WorkspaceSidePane({
   useEffect(() => {
     setExpandedDirs(new Set());
     if (!project) {
-      onGitStatsChange?.({ isGitRepo: false, dirtyCount: 0, totalAdded: 0, totalDeleted: 0 });
+      onGitStatsChange?.({
+        isGitRepo: false,
+        dirtyCount: 0,
+        totalAdded: 0,
+        totalDeleted: 0,
+        files: [],
+      });
       return;
     }
     void loadDir(project.id, "");
@@ -731,12 +754,22 @@ export function WorkspaceSidePane({
     openFileTab(pendingOpenFile.path, pendingOpenFile.startLine, pendingOpenFile.endLine);
   }, [pendingOpenFile, openFileTab]);
 
-  // Nhận yêu cầu chuyển tab nhanh (vd bấm "View changes" trong Chat).
+  // Nhận yêu cầu chuyển tab nhanh (vd bấm "View changes" hoặc "Xem thay đổi phiên" trong Chat).
   const lastTabSeqRef = useRef<number>(pendingTabSwitch?.seq ?? 0);
   useEffect(() => {
     if (!pendingTabSwitch) return;
     if (pendingTabSwitch.seq !== lastTabSeqRef.current) {
       lastTabSeqRef.current = pendingTabSwitch.seq;
+      if (pendingTabSwitch.kind === "changes") {
+        if (pendingTabSwitch.sessionFiles) {
+          setPinnedSessionFiles(pendingTabSwitch.sessionFiles);
+        } else {
+          setPinnedSessionFiles(null);
+        }
+        if (pendingTabSwitch.changesScope) {
+          setChangesScope(pendingTabSwitch.changesScope);
+        }
+      }
       openKindTab(pendingTabSwitch.kind);
     }
     onConsumePendingTab?.();
@@ -1004,6 +1037,35 @@ export function WorkspaceSidePane({
     }
   };
 
+  const activeSessionFiles = useMemo(() => {
+    const raw = pinnedSessionFiles ?? sessionChangedFiles ?? [];
+    return raw.map((p) => p.replace(/\\/g, "/"));
+  }, [pinnedSessionFiles, sessionChangedFiles]);
+
+  const activeSessionSet = useMemo(() => new Set(activeSessionFiles), [activeSessionFiles]);
+
+  const sessionDiffFiles = useMemo(
+    () => (gitDiff?.files ?? []).filter((f) => activeSessionSet.has(f.path.replace(/\\/g, "/"))),
+    [gitDiff, activeSessionSet],
+  );
+
+  const effectiveChangesScope: "session" | "git" =
+    changesScope === "session" && activeSessionFiles.length > 0 ? "session" : "git";
+
+  const visibleDiffFiles = useMemo(
+    () => (effectiveChangesScope === "session" ? sessionDiffFiles : gitDiff?.files ?? []),
+    [effectiveChangesScope, sessionDiffFiles, gitDiff],
+  );
+
+  const visibleTotalAdded = useMemo(
+    () => visibleDiffFiles.reduce((acc, f) => acc + f.added, 0),
+    [visibleDiffFiles],
+  );
+  const visibleTotalDeleted = useMemo(
+    () => visibleDiffFiles.reduce((acc, f) => acc + f.deleted, 0),
+    [visibleDiffFiles],
+  );
+
   const handleCommit = async () => {
     if (!project || committing) return;
     const msg = commitMsg.trim();
@@ -1013,7 +1075,11 @@ export function WorkspaceSidePane({
     }
     setCommitting(true);
     try {
-      const res = await hubApi.commitProjectChanges(project.id, msg);
+      const targetPaths =
+        effectiveChangesScope === "session" && visibleDiffFiles.length > 0
+          ? visibleDiffFiles.map((f) => f.path)
+          : undefined;
+      const res = await hubApi.commitProjectChanges(project.id, msg, targetPaths);
       notify(res.message);
       setCommitMsg("");
       await loadGitDiff(project.id);
@@ -1231,9 +1297,8 @@ export function WorkspaceSidePane({
   const hasNewTab = tabs.some((x) => x.kind === "new");
   const dirtyCount = gitDiff?.files.length ?? project?.dirtyCount ?? 0;
   const allDiffsExpanded = Boolean(
-    gitDiff &&
-      gitDiff.files.length > 0 &&
-      gitDiff.files.every((f) => expandedDiffs[f.path] === true),
+    visibleDiffFiles.length > 0 &&
+      visibleDiffFiles.every((f) => expandedDiffs[f.path] === true),
   );
   const termCwdDisplay = !project ? (termCwd === "." ? "~" : `~/${termCwd}`) : termCwd;
   const termPromptCwd = !project
@@ -1874,20 +1939,19 @@ export function WorkspaceSidePane({
             <div className="ws-changes-head">
               <div className="row" style={{ gap: 8, flexWrap: "nowrap" }}>
                 <span className="ws-changes-label">
-                  {t("ws.uncommitted")}
-                  {gitDiff?.isGitRepo && gitDiff.files.length > 0
-                    ? ` (${gitDiff.files.length})`
-                    : ""}
+                  {effectiveChangesScope === "session"
+                    ? `${t("ws.scopeSession")}${visibleDiffFiles.length > 0 ? ` (${visibleDiffFiles.length})` : ""}`
+                    : `${t("ws.uncommitted")}${gitDiff?.isGitRepo && gitDiff.files.length > 0 ? ` (${gitDiff.files.length})` : ""}`}
                 </span>
                 {gitDiff?.isGitRepo && (
                   <span className="ws-diff-stats mono">
-                    <span className="add">+{gitDiff.totalAdded}</span>
-                    <span className="del">-{gitDiff.totalDeleted}</span>
+                    <span className="add">+{visibleTotalAdded}</span>
+                    <span className="del">-{visibleTotalDeleted}</span>
                   </span>
                 )}
               </div>
               <div className="ws-changes-head-actions">
-                {gitDiff?.isGitRepo && gitDiff.files.length > 0 && (
+                {gitDiff?.isGitRepo && visibleDiffFiles.length > 0 && (
                   <button
                     type="button"
                     className="chat-icon-btn"
@@ -1895,11 +1959,13 @@ export function WorkspaceSidePane({
                     aria-label={allDiffsExpanded ? t("ws.collapseAll") : t("ws.expandAll")}
                     onClick={() => {
                       const target = !allDiffsExpanded;
-                      const next: Record<string, boolean> = {};
-                      for (const f of gitDiff.files) {
-                        next[f.path] = target;
-                      }
-                      setExpandedDiffs(next);
+                      setExpandedDiffs((prev) => {
+                        const next = { ...prev };
+                        for (const f of visibleDiffFiles) {
+                          next[f.path] = target;
+                        }
+                        return next;
+                      });
                     }}
                   >
                     {allDiffsExpanded ? (
@@ -1920,7 +1986,32 @@ export function WorkspaceSidePane({
               </div>
             </div>
 
-            {gitDiff?.isGitRepo && gitDiff.files.length > 0 && (
+            {gitDiff?.isGitRepo && activeSessionFiles.length > 0 && (
+              <div className="ws-changes-scope-tabs" role="tablist">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={effectiveChangesScope === "session"}
+                  className={`ws-scope-pill${effectiveChangesScope === "session" ? " active" : ""}`}
+                  onClick={() => setChangesScope("session")}
+                >
+                  <span>{t("ws.scopeSession")}</span>
+                  <span className="mono">{sessionDiffFiles.length}</span>
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={effectiveChangesScope === "git"}
+                  className={`ws-scope-pill${effectiveChangesScope === "git" ? " active" : ""}`}
+                  onClick={() => setChangesScope("git")}
+                >
+                  <span>{t("ws.scopeGit")}</span>
+                  <span className="mono">{gitDiff.files.length}</span>
+                </button>
+              </div>
+            )}
+
+            {gitDiff?.isGitRepo && visibleDiffFiles.length > 0 && (
               <div className="ws-commit-bar">
                 <input
                   className="input ws-commit-input"
@@ -1941,7 +2032,11 @@ export function WorkspaceSidePane({
                   onClick={() => void handleCommit()}
                 >
                   {committing ? <Loader2 size={13} className="chat-spin" /> : null}
-                  <span>{t("ws.commitBtn")}</span>
+                  <span>
+                    {effectiveChangesScope === "session"
+                      ? t("ws.commitSessionBtn").replace("{n}", String(visibleDiffFiles.length))
+                      : t("ws.commitBtn")}
+                  </span>
                 </button>
               </div>
             )}
@@ -1951,12 +2046,19 @@ export function WorkspaceSidePane({
                 <div className="chat-empty-hint">{t("common.loading")}</div>
               ) : gitDiff && !gitDiff.isGitRepo ? (
                 <div className="chat-empty-hint">{t("ws.notGitRepo")}</div>
-              ) : !gitDiff || gitDiff.files.length === 0 ? (
-                <div className="chat-empty-hint">{t("ws.noChanges")}</div>
+              ) : !gitDiff || visibleDiffFiles.length === 0 ? (
+                <div className="chat-empty-hint">
+                  {effectiveChangesScope === "session"
+                    ? t("ws.noSessionChanges")
+                    : t("ws.noChanges")}
+                </div>
               ) : (
-                gitDiff.files.map((f) => {
+                visibleDiffFiles.map((f) => {
                   const isOpen = expandedDiffs[f.path] === true;
                   const confirming = confirmDiscardPath === f.path;
+                  const isFromSession =
+                    effectiveChangesScope === "git" &&
+                    activeSessionSet.has(f.path.replace(/\\/g, "/"));
                   return (
                     <div
                       key={f.path}
@@ -1977,6 +2079,9 @@ export function WorkspaceSidePane({
                           <span className="ws-diff-file-path mono" title={f.path}>
                             {f.path}
                           </span>
+                          {isFromSession && (
+                            <span className="ws-session-badge">{t("ws.sessionBadge")}</span>
+                          )}
                         </div>
                         <div className="ws-diff-card-actions" onClick={(e) => e.stopPropagation()}>
                           <span className="ws-diff-stats mono">

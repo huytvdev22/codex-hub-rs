@@ -78,6 +78,130 @@ fn local_os_label() -> &'static str {
     }
 }
 
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
+fn parse_git_porcelain_path(raw_line: &str) -> Option<(String, String)> {
+    if raw_line.len() < 4 {
+        return None;
+    }
+    let code = raw_line[..2].to_string();
+    let mut path_part = raw_line[3..].trim().to_string();
+    if let Some((_, rhs)) = path_part.split_once(" -> ") {
+        path_part = rhs.trim().to_string();
+    }
+    if path_part.starts_with('"') && path_part.ends_with('"') && path_part.len() >= 2 {
+        path_part = path_part[1..path_part.len() - 1].to_string();
+    }
+    let posix = path_part.replace('\\', "/");
+    if posix.is_empty() {
+        None
+    } else {
+        Some((code, posix))
+    }
+}
+
+fn fingerprint_workspace_file(workspace: &Path, status_code: &str, rel_posix: &str) -> String {
+    use std::io::Read;
+    let full = workspace.join(rel_posix);
+    let Ok(meta) = fs::metadata(&full) else {
+        return format!("{status_code}|missing");
+    };
+    let len = meta.len();
+    let mtime_nanos = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    if meta.is_file() && len <= 1024 * 1024 {
+        if let Ok(file) = fs::File::open(&full) {
+            let mut buf = Vec::with_capacity((len as usize).min(512 * 1024));
+            if file.take(512 * 1024).read_to_end(&mut buf).is_ok() {
+                return format!("{status_code}|{len}|{mtime_nanos}|{:016x}", fnv1a_64(&buf));
+            }
+        }
+    }
+    format!("{status_code}|{len}|{mtime_nanos}")
+}
+
+/// Chụp nhanh trạng thái dirty/untracked của git repo (kèm fingerprint) trước/sau 1 lượt Assistant.
+pub fn capture_workspace_git_snapshot(workspace: &Path) -> Option<HashMap<String, String>> {
+    let out = hub_core::silent_command("git")
+        .arg("-C")
+        .arg(workspace)
+        .args([
+            "-c",
+            "core.quotepath=false",
+            "status",
+            "--porcelain=v1",
+            "-uall",
+        ])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut map = HashMap::new();
+    for line in text.lines() {
+        if let Some((code, rel)) = parse_git_porcelain_path(line) {
+            let fp = fingerprint_workspace_file(workspace, &code, &rel);
+            map.insert(rel, fp);
+        }
+    }
+    Some(map)
+}
+
+/// Trả về danh sách đường dẫn (POSIX `/`) thực sự thay đổi trong lượt chat vừa xong.
+pub fn diff_workspace_git_snapshots(
+    before: &HashMap<String, String>,
+    after: &HashMap<String, String>,
+) -> Vec<String> {
+    let mut changed: Vec<String> = after
+        .iter()
+        .filter(|(path, fp)| before.get(*path) != Some(*fp))
+        .map(|(path, _)| path.clone())
+        .collect();
+    changed.sort();
+    changed
+}
+
+fn build_tool_summary_json(
+    steps: &[StepChecklistItem],
+    tools: &[ToolExecutionRecord],
+    changed_files: Option<&[String]>,
+) -> Option<String> {
+    if steps.is_empty() && tools.is_empty() && changed_files.is_none() {
+        return None;
+    }
+    if let Some(files) = changed_files {
+        return serde_json::to_string(&json!({
+            "version": 2,
+            "steps": steps,
+            "tools": tools,
+            "changedFiles": files,
+        }))
+        .ok();
+    }
+    if steps.is_empty() {
+        serde_json::to_string(tools).ok()
+    } else {
+        serde_json::to_string(&json!({
+            "version": 2,
+            "steps": steps,
+            "tools": tools,
+        }))
+        .ok()
+    }
+}
+
 /// Lấy nhanh nhánh Git và tóm tắt số tệp thay đổi (nếu `workspace` là một git repo).
 pub fn collect_git_context_summary(workspace: &Path) -> Option<(String, String)> {
     let branch_out = hub_core::silent_command("git")
@@ -1700,6 +1824,11 @@ impl AssistantService {
         let mut tool_events: Vec<ToolExecutionRecord> = Vec::new();
         let mut active_steps: Vec<StepChecklistItem> = Vec::new();
         let mut collected_assistant_atts: Vec<ChatAttachment> = Vec::new();
+        let git_snap_before = if is_project_workspace {
+            capture_workspace_git_snapshot(&workspace)
+        } else {
+            None
+        };
 
         for step in 0..max_mcp_steps {
             // Giữ nguyên `turn_id` xuyên suốt vòng lặp để Telegram /stop, nút ⏹ Dừng và live progress hoạt động liền mạch.
@@ -1744,16 +1873,19 @@ impl AssistantService {
                             || err_lower.contains("đã hủy")
                             || err_lower.contains("bị hủy")
                             || err_lower.contains("đã dừng");
-                        let summary_json = if active_steps.is_empty() {
-                            serde_json::to_string(&tool_events).ok()
+                        let partial_changed_files = if !tool_events.is_empty() {
+                            git_snap_before.as_ref().and_then(|before| {
+                                capture_workspace_git_snapshot(&workspace)
+                                    .map(|after| diff_workspace_git_snapshots(before, &after))
+                            })
                         } else {
-                            serde_json::to_string(&json!({
-                                "version": 2,
-                                "steps": active_steps,
-                                "tools": tool_events,
-                            }))
-                            .ok()
+                            None
                         };
+                        let summary_json = build_tool_summary_json(
+                            &active_steps,
+                            &tool_events,
+                            partial_changed_files.as_deref(),
+                        );
                         let partial_text = if is_cancel {
                             format!(
                                 "Đã dừng giữa chừng (đã chạy {} lệnh/công cụ). Nhắn \"check tiếp\" hoặc \"tiếp tục\" để AI làm tiếp từ tiến độ này.",
@@ -2220,18 +2352,19 @@ impl AssistantService {
         let extraction_source = last_extraction;
         let worked_ms = started.elapsed().as_millis() as u64;
         let used_effort = effort_opt.unwrap_or_else(|| "default".to_string());
-        let tool_summary_json = if active_steps.is_empty() && tool_events.is_empty() {
-            None
-        } else if active_steps.is_empty() {
-            serde_json::to_string(&tool_events).ok()
+        let session_changed_files = if !tool_events.is_empty() {
+            git_snap_before.as_ref().and_then(|before| {
+                capture_workspace_git_snapshot(&workspace)
+                    .map(|after| diff_workspace_git_snapshots(before, &after))
+            })
         } else {
-            serde_json::to_string(&json!({
-                "version": 2,
-                "steps": active_steps,
-                "tools": tool_events,
-            }))
-            .ok()
+            None
         };
+        let tool_summary_json = build_tool_summary_json(
+            &active_steps,
+            &tool_events,
+            session_changed_files.as_deref(),
+        );
         let assistant_message_record = self.store.as_ref().and_then(|s| {
             s.append_message(NewAssistantMessage {
                 thread_id: &scoped_thread_id,
@@ -3657,5 +3790,47 @@ mod tests {
             && m.content.contains("Đã đọc xong log")));
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn workspace_git_snapshot_distinguishes_session_changes_from_preexisting_dirty() {
+        let repo = std::env::temp_dir().join(format!("codex-hub-gitsnap-{}", Uuid::new_v4()));
+        fs::create_dir_all(&repo).expect("mkdir");
+        let run_git = |args: &[&str]| {
+            let st = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .status()
+                .expect("git");
+            assert!(st.success(), "git {args:?} failed");
+        };
+        run_git(&["init", "-b", "main"]);
+        run_git(&["config", "user.email", "qa@example.com"]);
+        run_git(&["config", "user.name", "QA"]);
+        fs::write(repo.join("preexisting.txt"), "base1\n").expect("w");
+        fs::write(repo.join("preexisting_edited.txt"), "base2\n").expect("w");
+        run_git(&["add", "-A"]);
+        run_git(&["commit", "-m", "init"]);
+
+        // Cả 2 file đều dirty sẵn trước khi lượt chat bắt đầu.
+        fs::write(repo.join("preexisting.txt"), "user-dirty-1\n").expect("w");
+        fs::write(repo.join("preexisting_edited.txt"), "user-dirty-2\n").expect("w");
+        let before = capture_workspace_git_snapshot(&repo).expect("snap before");
+
+        // Trong lượt chat: AI tạo `ai_touched.txt` và sửa tiếp `preexisting_edited.txt` (cùng độ dài bytes!).
+        fs::write(repo.join("ai_touched.txt"), "ai-created\n").expect("w");
+        fs::write(repo.join("preexisting_edited.txt"), "ai-edited-02\n").expect("w");
+        let after = capture_workspace_git_snapshot(&repo).expect("snap after");
+
+        let changed = diff_workspace_git_snapshots(&before, &after);
+        assert_eq!(
+            changed,
+            vec![
+                "ai_touched.txt".to_string(),
+                "preexisting_edited.txt".to_string()
+            ]
+        );
+        let _ = fs::remove_dir_all(&repo);
     }
 }

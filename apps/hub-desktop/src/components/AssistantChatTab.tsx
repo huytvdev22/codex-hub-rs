@@ -53,6 +53,7 @@ import {
   ChatAttachmentItem,
   DesktopImageInput,
   fetchAssistantMediaBlobUrl,
+  GitDiffFileItem,
   hubApi,
   ModelItem,
   pickProjectFolder,
@@ -156,8 +157,9 @@ function sourceBadgeClass(src?: string): string {
 function parseToolSummary(raw?: string | null): {
   tools: ToolExecutionEventItem[];
   steps: StepChecklistItem[];
+  changedFiles: string[] | null;
 } {
-  if (!raw) return { tools: [], steps: [] };
+  if (!raw) return { tools: [], steps: [], changedFiles: null };
   try {
     const parsed = JSON.parse(raw);
     if (Array.isArray(parsed)) {
@@ -167,10 +169,11 @@ function parseToolSummary(raw?: string | null): {
             typeof x === "object" && x !== null && typeof x.toolName === "string",
         ),
         steps: [],
+        changedFiles: null,
       };
     }
     if (parsed && typeof parsed === "object") {
-      const rec = parsed as { tools?: unknown; steps?: unknown };
+      const rec = parsed as { tools?: unknown; steps?: unknown; changedFiles?: unknown };
       const tools = Array.isArray(rec.tools)
         ? rec.tools.filter(
             (x): x is ToolExecutionEventItem =>
@@ -186,12 +189,17 @@ function parseToolSummary(raw?: string | null): {
               typeof (x as StepChecklistItem).status === "string",
           )
         : [];
-      return { tools, steps };
+      const changedFiles = Array.isArray(rec.changedFiles)
+        ? rec.changedFiles
+            .filter((x): x is string => typeof x === "string" && x.trim().length > 0)
+            .map((x) => x.replace(/\\/g, "/"))
+        : null;
+      return { tools, steps, changedFiles };
     }
   } catch {
     // Có thể là tóm tắt chuỗi cũ không phải JSON.
   }
-  return { tools: [], steps: [] };
+  return { tools: [], steps: [], changedFiles: null };
 }
 
 function mergeMessagesById(
@@ -306,6 +314,7 @@ const MessageRow = memo(function MessageRow({
   isLastAssistant,
   sending,
   projectGitStats,
+  projectGitFiles,
   onPreview,
   onRegenerate,
   onReusePrompt,
@@ -321,11 +330,12 @@ const MessageRow = memo(function MessageRow({
     totalAdded: number;
     totalDeleted: number;
   } | null;
+  projectGitFiles: GitDiffFileItem[];
   onPreview: (url: string, name: string) => void;
   onRegenerate: (messageId: number) => void;
   onReusePrompt: (text: string) => void;
   onOpenFileLink: (target: FileLinkTarget) => void;
-  onViewChanges: () => void;
+  onViewChanges: (opts?: { scope?: "session" | "git"; files?: string[] }) => void;
 }) {
   const { lang, t } = useI18n();
   const isVi = lang === "vi";
@@ -334,16 +344,32 @@ const MessageRow = memo(function MessageRow({
   const isUser = m.role === "user";
   const userLineCount = useMemo(() => (isUser ? m.content.split("\n").length : 0), [isUser, m.content]);
   const isLongUserMsg = isUser && (m.content.length > 420 || userLineCount > 8);
-  const { tools, steps } = useMemo(
-    () => (isUser ? { tools: [], steps: [] } : parseToolSummary(m.toolSummary)),
+  const { tools, steps, changedFiles } = useMemo(
+    () => (isUser ? { tools: [], steps: [], changedFiles: null } : parseToolSummary(m.toolSummary)),
     [isUser, m.toolSummary],
   );
-  const showChangesBar = Boolean(
-    isLastAssistant &&
+  const sessionMatchedFiles = useMemo(() => {
+    if (!changedFiles || changedFiles.length === 0) return [];
+    const set = new Set(changedFiles);
+    return projectGitFiles.filter((f) => set.has(f.path.replace(/\\/g, "/")));
+  }, [changedFiles, projectGitFiles]);
+  const sessionAdded = useMemo(
+    () => sessionMatchedFiles.reduce((acc, f) => acc + f.added, 0),
+    [sessionMatchedFiles],
+  );
+  const sessionDeleted = useMemo(
+    () => sessionMatchedFiles.reduce((acc, f) => acc + f.deleted, 0),
+    [sessionMatchedFiles],
+  );
+  const hasExplicitSessionChanges = changedFiles !== null && changedFiles.length > 0;
+  const showLegacyGitBar = Boolean(
+    changedFiles === null &&
+      isLastAssistant &&
       projectGitStats?.isGitRepo &&
       projectGitStats.dirtyCount > 0 &&
       turnMayHaveModifiedWorkspace(tools),
   );
+  const showChangesBar = Boolean(projectGitStats?.isGitRepo && (hasExplicitSessionChanges || showLegacyGitBar));
   const workedLabel =
     typeof m.workedMs === "number" && m.workedMs > 0
       ? `Worked ${(m.workedMs / 1000).toFixed(1)}s`
@@ -509,38 +535,70 @@ const MessageRow = memo(function MessageRow({
 
           {showChangesBar && projectGitStats && (
             <div
-              className="chat-view-changes-bar"
+              className={`chat-view-changes-bar${hasExplicitSessionChanges ? " is-session" : ""}`}
               role="button"
               tabIndex={0}
-              onClick={onViewChanges}
+              onClick={() =>
+                onViewChanges(
+                  hasExplicitSessionChanges && changedFiles
+                    ? { scope: "session", files: changedFiles }
+                    : { scope: "git" },
+                )
+              }
               onKeyDown={(e) => {
                 if (e.key === "Enter" || e.key === " ") {
                   e.preventDefault();
-                  onViewChanges();
+                  onViewChanges(
+                    hasExplicitSessionChanges && changedFiles
+                      ? { scope: "session", files: changedFiles }
+                      : { scope: "git" },
+                  );
                 }
               }}
             >
               <span className="chat-view-changes-left">
                 <FileDiff size={13} />
-                <span>
-                  {isVi
-                    ? `${projectGitStats.dirtyCount} tệp thay đổi`
-                    : `${projectGitStats.dirtyCount} ${projectGitStats.dirtyCount === 1 ? "file" : "files"} changed`}
-                </span>
-                <span className="ws-diff-stats mono">
-                  <span className="add">+{projectGitStats.totalAdded}</span>
-                  <span className="del">-{projectGitStats.totalDeleted}</span>
-                </span>
+                {hasExplicitSessionChanges && changedFiles ? (
+                  sessionMatchedFiles.length > 0 ? (
+                    <>
+                      <span>
+                        {t("ws.sessionChangesLabel").replace("{n}", String(changedFiles.length))}
+                      </span>
+                      <span className="ws-diff-stats mono">
+                        <span className="add">+{sessionAdded}</span>
+                        <span className="del">-{sessionDeleted}</span>
+                      </span>
+                    </>
+                  ) : (
+                    <span>
+                      {t("ws.sessionChangesCommitted").replace("{n}", String(changedFiles.length))}
+                    </span>
+                  )
+                ) : (
+                  <>
+                    <span>
+                      {t("ws.gitChangesLabel").replace("{n}", String(projectGitStats.dirtyCount))}
+                    </span>
+                    <span className="ws-diff-stats mono">
+                      <span className="add">+{projectGitStats.totalAdded}</span>
+                      <span className="del">-{projectGitStats.totalDeleted}</span>
+                    </span>
+                  </>
+                )}
               </span>
               <button
                 type="button"
                 className="btn ws-mini-btn"
                 onClick={(e) => {
                   e.stopPropagation();
-                  onViewChanges();
+                  onViewChanges(
+                    hasExplicitSessionChanges && changedFiles
+                      ? { scope: "session", files: changedFiles }
+                      : { scope: "git" },
+                  );
                 }}
               >
-                {t("ws.viewChanges")}
+                {hasExplicitSessionChanges ? t("ws.viewSessionChanges") : t("ws.viewChanges")}
               </button>
             </div>
           )}
@@ -652,6 +710,8 @@ export function AssistantChatTab({
   } | null>(null);
   const [pendingTabSwitch, setPendingTabSwitch] = useState<{
     kind: "new" | "files" | "changes" | "terminal";
+    changesScope?: "session" | "git";
+    sessionFiles?: string[];
     seq: number;
   } | null>(null);
   const [gitStats, setGitStats] = useState<{
@@ -660,16 +720,32 @@ export function AssistantChatTab({
     totalAdded: number;
     totalDeleted: number;
   }>({ isGitRepo: false, dirtyCount: 0, totalAdded: 0, totalDeleted: 0 });
+  const [projectGitFiles, setProjectGitFiles] = useState<GitDiffFileItem[]>([]);
   const activeProjectIdRef = useRef<string | null>(null);
   const wsSeqRef = useRef(1);
 
   const syncActiveProjectGitStats = useCallback(
     (
       projectId: string | null,
-      stats: { isGitRepo: boolean; dirtyCount: number; totalAdded: number; totalDeleted: number },
+      stats: {
+        isGitRepo: boolean;
+        dirtyCount: number;
+        totalAdded: number;
+        totalDeleted: number;
+        files?: GitDiffFileItem[];
+      },
     ) => {
-      setGitStats(stats);
-      if (!projectId) return;
+      setGitStats({
+        isGitRepo: stats.isGitRepo,
+        dirtyCount: stats.dirtyCount,
+        totalAdded: stats.totalAdded,
+        totalDeleted: stats.totalDeleted,
+      });
+      if (stats.files) setProjectGitFiles(stats.files);
+      if (!projectId) {
+        setProjectGitFiles([]);
+        return;
+      }
       setProjects((prev) => {
         let changed = false;
         const next = prev.map((p) => {
@@ -686,7 +762,13 @@ export function AssistantChatTab({
   );
 
   const handleSidePaneGitStatsChange = useCallback(
-    (stats: { isGitRepo: boolean; dirtyCount: number; totalAdded: number; totalDeleted: number }) => {
+    (stats: {
+      isGitRepo: boolean;
+      dirtyCount: number;
+      totalAdded: number;
+      totalDeleted: number;
+      files: GitDiffFileItem[];
+    }) => {
       syncActiveProjectGitStats(activeProjectIdRef.current, stats);
     },
     [syncActiveProjectGitStats],
@@ -697,6 +779,7 @@ export function AssistantChatTab({
       const pid = projectId ?? activeProjectIdRef.current;
       if (!pid) {
         setGitStats({ isGitRepo: false, dirtyCount: 0, totalAdded: 0, totalDeleted: 0 });
+        setProjectGitFiles([]);
         return;
       }
       try {
@@ -707,6 +790,7 @@ export function AssistantChatTab({
           dirtyCount: res.files.length,
           totalAdded: res.totalAdded,
           totalDeleted: res.totalDeleted,
+          files: res.files,
         });
       } catch {
         // Giữ nguyên state hiện tại nếu request lỗi tạm thời.
@@ -1570,15 +1654,33 @@ export function AssistantChatTab({
     [activeProject, projects],
   );
 
-  const handleViewChanges = useCallback(() => {
-    setSidePaneOpen(true);
-    try {
-      window.localStorage.setItem("codex_hub_ws_pane_open_v1", "1");
-    } catch {
-      // Bỏ qua.
+  const latestSessionChangedFiles = useMemo(() => {
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+      const m = messages[i];
+      if (m.role !== "assistant") continue;
+      const { changedFiles } = parseToolSummary(m.toolSummary);
+      if (changedFiles && changedFiles.length > 0) return changedFiles;
     }
-    setPendingTabSwitch({ kind: "changes", seq: wsSeqRef.current++ });
-  }, []);
+    return [];
+  }, [messages]);
+
+  const handleViewChanges = useCallback(
+    (opts?: { scope?: "session" | "git"; files?: string[] }) => {
+      setSidePaneOpen(true);
+      try {
+        window.localStorage.setItem("codex_hub_ws_pane_open_v1", "1");
+      } catch {
+        // Bỏ qua.
+      }
+      setPendingTabSwitch({
+        kind: "changes",
+        changesScope: opts?.scope ?? "git",
+        sessionFiles: opts?.files,
+        seq: wsSeqRef.current++,
+      });
+    },
+    [],
+  );
 
   const handlePickProjectFolder = useCallback(async () => {
     if (pickingFolder) return;
@@ -3071,6 +3173,7 @@ export function AssistantChatTab({
                   isLastAssistant={m.id === lastAssistantMessageId}
                   sending={isActiveThreadRunning}
                   projectGitStats={activeProject ? gitStats : null}
+                  projectGitFiles={activeProject ? projectGitFiles : []}
                   onPreview={handlePreview}
                   onRegenerate={handleRegenerate}
                   onReusePrompt={handleReusePrompt}
@@ -3556,6 +3659,7 @@ export function AssistantChatTab({
               onAddProjectClick={() => setAddProjectModalOpen(true)}
               pendingOpenFile={pendingOpenFile}
               pendingTabSwitch={pendingTabSwitch}
+              sessionChangedFiles={latestSessionChangedFiles}
               onConsumePendingTab={() => setPendingTabSwitch(null)}
               fullView={sidePaneFullView}
               onToggleFullView={() => setSidePaneFullView((prev) => !prev)}
