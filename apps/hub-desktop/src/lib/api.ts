@@ -1777,6 +1777,21 @@ export async function pickProjectFolder(): Promise<string | null> {
 /**
  * Chạy lệnh terminal nhẹ trong thư mục project qua SSE `POST /admin/projects/{id}/terminal/run`.
  */
+export async function buildProjectTerminalWsUrl(
+  projectId: string,
+  opts?: { cols?: number; rows?: number; cwd?: string },
+): Promise<string> {
+  const { baseUrl, controlToken } = await ensureGatewayInfo();
+  const wsBase = baseUrl.replace(/^https:\/\//i, "wss://").replace(/^http:\/\//i, "ws://");
+  const params = new URLSearchParams();
+  if (controlToken) params.set("token", controlToken);
+  if (opts?.cols) params.set("cols", String(opts.cols));
+  if (opts?.rows) params.set("rows", String(opts.rows));
+  if (opts?.cwd && opts.cwd !== ".") params.set("cwd", opts.cwd);
+  const qs = params.toString();
+  return `${wsBase}/admin/projects/${encodeURIComponent(projectId)}/terminal/ws${qs ? `?${qs}` : ""}`;
+}
+
 export async function streamProjectTerminal(
   projectId: string,
   command: string,

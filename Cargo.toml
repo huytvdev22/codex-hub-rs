@@ -34,7 +34,7 @@ strip = true
 aes-gcm = "0.10"
 anyhow = "1"
 async-trait = "0.1"
-axum = { version = "0.8", features = ["multipart"] }
+axum = { version = "0.8", features = ["multipart", "ws"] }
 base64 = "0.22"
 clap = { version = "4", features = ["derive"] }
 dirs = "7"
@@ -42,6 +42,7 @@ futures-util = "0.3"
 hmac = "0.12"
 htmd = "0.8"
 pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
+portable-pty = "0.9"
 rand = "0.8"
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream", "multipart"] }

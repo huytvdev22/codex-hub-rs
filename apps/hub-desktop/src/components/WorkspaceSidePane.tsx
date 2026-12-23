@@ -1,5 +1,4 @@
 import {
-  KeyboardEvent,
   useCallback,
   useEffect,
   useMemo,
@@ -35,7 +34,6 @@ import {
   Search,
   Sparkles,
   Terminal as TerminalIcon,
-  Trash2,
   X,
   ZoomIn,
   ZoomOut,
@@ -48,11 +46,11 @@ import {
   hubApi,
   ProjectFileResponse,
   ProjectTreeEntry,
-  streamProjectTerminal,
 } from "../lib/api";
 import { useI18n } from "../lib/i18n";
 import { renderHighlightedLine, tokenizeCodeLines } from "../lib/codeHighlight";
 import { FileTypeIcon } from "./FileTypeIcon";
+import { PtyTerminalView } from "./PtyTerminalView";
 
 export type WorkspaceTabKind = "new" | "files" | "changes" | "terminal" | "file";
 
@@ -65,15 +63,8 @@ export interface WorkspaceTabItem {
   endLine?: number;
 }
 
-interface TerminalLine {
-  id: number;
-  kind: "cmd" | "stdout" | "stderr" | "meta" | "exit";
-  text: string;
-  code?: number | null;
-}
-
 interface SelectionAskState {
-  source: "terminal" | "file";
+  source: "file";
   text: string;
   top: number;
   left: number;
@@ -158,27 +149,6 @@ function fileExtBadge(filePath?: string): string {
   const dot = lower.lastIndexOf(".");
   if (dot < 0) return "FILE";
   return lower.slice(dot + 1).toUpperCase();
-}
-
-const TERM_HISTORY_KEY = "codex_hub_term_history_v1";
-
-function loadTerminalHistory(): string[] {
-  try {
-    const raw = window.localStorage.getItem(TERM_HISTORY_KEY);
-    if (!raw) return [];
-    const arr = JSON.parse(raw);
-    return Array.isArray(arr) ? arr.filter((x): x is string => typeof x === "string").slice(0, 50) : [];
-  } catch {
-    return [];
-  }
-}
-
-function saveTerminalHistory(items: string[]): void {
-  try {
-    window.localStorage.setItem(TERM_HISTORY_KEY, JSON.stringify(items.slice(0, 50)));
-  } catch {
-    // Bỏ qua lỗi quota.
-  }
 }
 
 function fileBasename(p: string): string {
@@ -392,28 +362,10 @@ export function WorkspaceSidePane({
   const [expandedDiffs, setExpandedDiffs] = useState<Record<string, boolean>>({});
   const [confirmDiscardPath, setConfirmDiscardPath] = useState<string | null>(null);
 
-  // Terminal state
-  const [termLines, setTermLines] = useState<TerminalLine[]>([]);
-  const [termInput, setTermInput] = useState("");
-  const [termCwd, setTermCwd] = useState<string>(".");
-  const [termRunning, setTermRunning] = useState(false);
-  const [termSlowRunning, setTermSlowRunning] = useState(false);
-  const [termRunId, setTermRunId] = useState<string | null>(null);
-  const [termHistory, setTermHistory] = useState<string[]>(loadTerminalHistory);
-  const [historyIdx, setHistoryIdx] = useState<number>(-1);
   const [selectionAsk, setSelectionAsk] = useState<SelectionAskState | null>(null);
-  const termAbortRef = useRef<AbortController | null>(null);
-  const slowTimerRef = useRef<number | null>(null);
-  const termScrollRef = useRef<HTMLDivElement | null>(null);
-  const termInputRef = useRef<HTMLInputElement | null>(null);
-  const termLineSeqRef = useRef(1);
 
   useEffect(() => {
     return () => {
-      if (slowTimerRef.current !== null) {
-        window.clearTimeout(slowTimerRef.current);
-        slowTimerRef.current = null;
-      }
       for (const url of Object.values(fileBlobUrlsRef.current)) {
         URL.revokeObjectURL(url);
       }
@@ -477,8 +429,6 @@ export function WorkspaceSidePane({
     setChangesScope("git");
     setExpandedDiffs({});
     setConfirmDiscardPath(null);
-    setTermCwd(".");
-    setTermLines([]);
     setTabs((prev) => {
       const kept = prev.filter((x) => x.kind !== "file");
       return kept.length > 0 ? kept : [{ id: "new", kind: "new", title: t("ws.newTab") }];
@@ -888,15 +838,10 @@ export function WorkspaceSidePane({
   }, [selectionAsk]);
 
   const syncSelectionAsk = useCallback(
-    (source: "terminal" | "file") => {
+    (_source: "file") => {
       window.requestAnimationFrame(() => {
-        const containerEl = source === "terminal" ? termScrollRef.current : codeScrollRef.current;
+        const containerEl = codeScrollRef.current;
         if (!containerEl) {
-          setSelectionAsk(null);
-          return;
-        }
-        const activeEl = document.activeElement;
-        if (source === "terminal" && activeEl && activeEl === termInputRef.current) {
           setSelectionAsk(null);
           return;
         }
@@ -920,14 +865,6 @@ export function WorkspaceSidePane({
           return;
         }
         const range = sel.getRangeAt(0);
-        if (
-          source === "terminal" &&
-          range.commonAncestorContainer instanceof HTMLElement &&
-          range.commonAncestorContainer.closest(".ws-term-inline-prompt")
-        ) {
-          setSelectionAsk(null);
-          return;
-        }
         const rect = range.getBoundingClientRect();
         if (rect.width === 0 && rect.height === 0) {
           setSelectionAsk(null);
@@ -945,24 +882,21 @@ export function WorkspaceSidePane({
           cRect.right - padX,
         );
 
+        const filePath = activeTab?.kind === "file" ? activeTab.filePath : undefined;
+        const aLine = findLineNoFromNode(range.startContainer);
+        const bLine = findLineNoFromNode(range.endContainer);
         let startLine: number | undefined;
         let endLine: number | undefined;
-        let filePath: string | undefined;
-        if (source === "file") {
-          filePath = activeTab?.kind === "file" ? activeTab.filePath : undefined;
-          const aLine = findLineNoFromNode(range.startContainer);
-          const bLine = findLineNoFromNode(range.endContainer);
-          if (aLine !== undefined && bLine !== undefined) {
-            startLine = Math.min(aLine, bLine);
-            endLine = Math.max(aLine, bLine);
-          } else {
-            startLine = aLine ?? bLine;
-            endLine = startLine;
-          }
+        if (aLine !== undefined && bLine !== undefined) {
+          startLine = Math.min(aLine, bLine);
+          endLine = Math.max(aLine, bLine);
+        } else {
+          startLine = aLine ?? bLine;
+          endLine = startLine;
         }
 
         setSelectionAsk({
-          source,
+          source: "file",
           text,
           top,
           left,
@@ -974,19 +908,6 @@ export function WorkspaceSidePane({
     },
     [activeTab?.kind, activeTab?.filePath],
   );
-
-  // Auto-scroll terminal log xuống cuối; chỉ auto-focus khi vừa mở tab terminal.
-  useEffect(() => {
-    if (activeTab?.kind !== "terminal") return;
-    const el = termScrollRef.current;
-    if (el) el.scrollTop = el.scrollHeight;
-  }, [termLines, activeTab?.kind]);
-
-  useEffect(() => {
-    if (activeTab?.kind !== "terminal") return;
-    const id = window.setTimeout(() => termInputRef.current?.focus(), 10);
-    return () => window.clearTimeout(id);
-  }, [activeTab?.kind]);
 
   type VisibleTreeRow =
     | { kind: "entry"; entry: ProjectTreeEntry }
@@ -1105,175 +1026,24 @@ export function WorkspaceSidePane({
     }
   };
 
-  const pushTermLine = useCallback((kind: TerminalLine["kind"], text: string, code?: number | null) => {
-    const id = termLineSeqRef.current++;
-    setTermLines((prev) => {
-      const next = [...prev, { id, kind, text, code }];
-      return next.length > 600 ? next.slice(next.length - 600) : next;
-    });
-  }, []);
-
-  const handleRunTerminal = async () => {
-    if (termRunning) return;
-    const cmd = termInput.trim();
-    if (!cmd) return;
-    const targetProjectId = project?.id ?? "default";
-    setTermInput("");
-    setHistoryIdx(-1);
-    if (cmd === "clear" || cmd === "cls") {
-      setTermLines([]);
-      return;
-    }
-    const nextHist = [cmd, ...termHistory.filter((x) => x !== cmd)].slice(0, 50);
-    setTermHistory(nextHist);
-    saveTerminalHistory(nextHist);
-
-    pushTermLine("cmd", `${termCwd === "." ? "" : `${termCwd} `}$ ${cmd}`);
-    setTermRunning(true);
-    if (slowTimerRef.current !== null) {
-      window.clearTimeout(slowTimerRef.current);
-    }
-    slowTimerRef.current = window.setTimeout(() => {
-      setTermSlowRunning(true);
-      slowTimerRef.current = null;
-    }, 350);
-    const controller = new AbortController();
-    termAbortRef.current = controller;
-
-    try {
-      await streamProjectTerminal(
-        targetProjectId,
-        cmd,
-        termCwd,
-        {
-          onMeta: (m) => {
-            setTermRunId(m.runId);
-            if (m.cwd) setTermCwd(m.cwd);
-          },
-          onStdout: (line) => pushTermLine("stdout", line),
-          onStderr: (line) => pushTermLine("stderr", line),
-          onError: (msg) => pushTermLine("stderr", msg),
-          onExit: (ev) => {
-            if (ev.cwd) setTermCwd(ev.cwd);
-            if (ev.cancelled) {
-              pushTermLine("exit", isVi ? "[Đã hủy lệnh]" : "[Command cancelled]", ev.code);
-            } else if (ev.timedOut) {
-              pushTermLine("exit", isVi ? "[Hết thời gian 120s]" : "[Timed out after 120s]", ev.code);
-            } else {
-              pushTermLine("exit", `exit ${ev.code ?? 0}`, ev.code);
-            }
-          },
-        },
-        controller.signal,
-      );
-      if (project) void loadGitDiff(project.id);
-    } catch (e) {
-      if ((e as Error).name !== "AbortError") {
-        pushTermLine("stderr", (e as Error).message);
-      }
-    } finally {
-      if (slowTimerRef.current !== null) {
-        window.clearTimeout(slowTimerRef.current);
-        slowTimerRef.current = null;
-      }
-      setTermSlowRunning(false);
-      termAbortRef.current = null;
-      setTermRunId(null);
-      setTermRunning(false);
-    }
-  };
-
-  const handleStopTerminal = async () => {
-    if (termRunId) {
-      await hubApi.stopProjectTerminal(project?.id ?? "default", termRunId).catch(() => undefined);
-    }
-    termAbortRef.current?.abort();
-  };
-
-  const handleTermKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
-    if (e.ctrlKey && e.key.toLowerCase() === "c") {
-      e.preventDefault();
-      if (termRunning) {
-        void handleStopTerminal();
-        return;
-      }
-      if (termInput) {
-        pushTermLine("cmd", `${termCwd === "." ? "" : `${termCwd} `}$ ${termInput}^C`);
-        setTermInput("");
-      }
-      return;
-    }
-    if (e.key === "Enter") {
-      e.preventDefault();
-      if (termRunning) return;
-      void handleRunTerminal();
-      return;
-    }
-    if (e.key === "ArrowUp") {
-      e.preventDefault();
-      if (termHistory.length === 0) return;
-      const next = Math.min(termHistory.length - 1, historyIdx + 1);
-      setHistoryIdx(next);
-      setTermInput(termHistory[next]);
-      return;
-    }
-    if (e.key === "ArrowDown") {
-      e.preventDefault();
-      if (historyIdx <= 0) {
-        setHistoryIdx(-1);
-        setTermInput("");
-        return;
-      }
-      const next = historyIdx - 1;
-      setHistoryIdx(next);
-      setTermInput(termHistory[next]);
-    }
-  };
-
   const handleAskAiSelection = (sel: SelectionAskState) => {
     const raw = sel.text.trim();
     if (!raw) return;
     const clipped = raw.length > 4000 ? `${raw.slice(0, 4000)}\n... [truncated]` : raw;
-    let prompt: string;
-    if (sel.source === "terminal") {
-      const cwdLabel = termCwd && termCwd !== "." ? ` (${termCwd})` : "";
-      const scopeLabel = project?.name ? `project \`${project.name}\`` : "`~`";
-      prompt = isVi
-        ? `Mình vừa chọn đoạn output sau trong terminal (${scopeLabel})${cwdLabel}, giải thích hoặc giúp mình xử lý nhé:\n\`\`\`text\n${clipped}\n\`\`\``
-        : `I selected this output from the terminal (${scopeLabel})${cwdLabel}. Please explain or help handle it:\n\`\`\`text\n${clipped}\n\`\`\``;
-    } else {
-      const lang = codeFenceLangForPath(sel.filePath);
-      const lineRange =
-        sel.startLine !== undefined
-          ? sel.endLine !== undefined && sel.endLine !== sel.startLine
-            ? ` (L${sel.startLine}–L${sel.endLine})`
-            : ` (L${sel.startLine})`
-          : "";
-      const pathLabel = sel.filePath ?? "file";
-      prompt = isVi
-        ? `Giúp mình xem và giải thích đoạn code sau trong \`${pathLabel}\`${lineRange}:\n\`\`\`${lang}\n${clipped}\n\`\`\``
-        : `Please review and explain this code snippet from \`${pathLabel}\`${lineRange}:\n\`\`\`${lang}\n${clipped}\n\`\`\``;
-    }
+    const lang = codeFenceLangForPath(sel.filePath);
+    const lineRange =
+      sel.startLine !== undefined
+        ? sel.endLine !== undefined && sel.endLine !== sel.startLine
+          ? ` (L${sel.startLine}–L${sel.endLine})`
+          : ` (L${sel.startLine})`
+        : "";
+    const pathLabel = sel.filePath ?? "file";
+    const prompt = isVi
+      ? `Giúp mình xem và giải thích đoạn code sau trong \`${pathLabel}\`${lineRange}:\n\`\`\`${lang}\n${clipped}\n\`\`\``
+      : `Please review and explain this code snippet from \`${pathLabel}\`${lineRange}:\n\`\`\`${lang}\n${clipped}\n\`\`\``;
     onAskAi(prompt);
     setSelectionAsk(null);
     window.getSelection()?.removeAllRanges();
-  };
-
-  const handleAskAiAboutError = () => {
-    if (selectionAsk?.source === "terminal") {
-      handleAskAiSelection(selectionAsk);
-      return;
-    }
-    const tail = termLines
-      .slice(-30)
-      .map((l) => l.text)
-      .join("\n");
-    if (!tail.trim()) return;
-    const scopeLabel = project?.name ? `project \`${project.name}\`` : "`~`";
-    const prompt = isVi
-      ? `Mình vừa chạy lệnh trong ${scopeLabel} và gặp kết quả sau, giúp mình kiểm tra và sửa lỗi nhé:\n\`\`\`text\n${tail}\n\`\`\``
-      : `I ran a command in ${scopeLabel} and got this output. Please inspect and help fix it:\n\`\`\`text\n${tail}\n\`\`\``;
-    onAskAi(prompt);
   };
 
   const renderTabIcon = (tab: WorkspaceTabItem) => {
@@ -1295,15 +1065,12 @@ export function WorkspaceSidePane({
   };
 
   const hasNewTab = tabs.some((x) => x.kind === "new");
+  const hasTerminalTab = tabs.some((x) => x.kind === "terminal");
   const dirtyCount = gitDiff?.files.length ?? project?.dirtyCount ?? 0;
   const allDiffsExpanded = Boolean(
     visibleDiffFiles.length > 0 &&
       visibleDiffFiles.every((f) => expandedDiffs[f.path] === true),
   );
-  const termCwdDisplay = !project ? (termCwd === "." ? "~" : `~/${termCwd}`) : termCwd;
-  const termPromptCwd = !project
-    ? `~${termCwd !== "." ? `/${termCwd}` : ""}`
-    : `${project.name}${termCwd !== "." ? `/${termCwd}` : ""}`;
 
   return (
     <aside
@@ -2125,90 +1892,20 @@ export function WorkspaceSidePane({
               )}
             </div>
           </div>
-        ) : (
-          <div className="ws-terminal-view">
-            <div className="ws-term-toolbar">
-              <div className="ws-term-cwd mono" title={project?.rootPath ?? "~"}>
-                <TerminalIcon size={12} />
-                <span>{termCwdDisplay}</span>
-                {termSlowRunning && <span className="ws-term-live-dot" />}
-              </div>
-              <div className="ws-term-actions">
-                <button
-                  type="button"
-                  className="btn ws-mini-btn"
-                  disabled={termLines.length === 0}
-                  onClick={handleAskAiAboutError}
-                >
-                  <Sparkles size={11} />
-                  <span>{t("ws.askAiError")}</span>
-                </button>
-                <button
-                  type="button"
-                  className="chat-icon-btn"
-                  title={t("ws.termClear")}
-                  onClick={() => setTermLines([])}
-                >
-                  <Trash2 size={12} />
-                </button>
-              </div>
-            </div>
+        ) : null}
 
-            <div
-              ref={termScrollRef}
-              className="ws-term-output mono"
-              tabIndex={-1}
-              onMouseUp={() => syncSelectionAsk("terminal")}
-              onKeyUp={() => syncSelectionAsk("terminal")}
-              onScroll={() => setSelectionAsk(null)}
-              onClick={() => {
-                if (!window.getSelection()?.toString()) {
-                  termInputRef.current?.focus();
-                }
-              }}
-              onKeyDown={(e) => {
-                if (termRunning && e.ctrlKey && e.key.toLowerCase() === "c") {
-                  e.preventDefault();
-                  void handleStopTerminal();
-                }
-              }}
-            >
-              {termLines.map((l) => (
-                <div
-                  key={l.id}
-                  className={`ws-term-line ${l.kind} ${
-                    l.kind === "exit" && (l.code ?? 0) !== 0 ? "fail" : ""
-                  }`}
-                >
-                  {l.text || " "}
-                </div>
-              ))}
-
-              <div className="ws-term-inline-prompt">
-                <span className="ws-term-prompt-cwd">{termPromptCwd}</span>
-                <span className="ws-term-prompt">$</span>
-                <input
-                  ref={termInputRef}
-                  className="ws-term-input mono"
-                  placeholder={
-                    termSlowRunning
-                      ? isVi
-                        ? "Đang chạy... (Ctrl+C để hủy)"
-                        : "Running... (Ctrl+C to cancel)"
-                      : termLines.length === 0
-                        ? t("ws.termPlaceholder")
-                        : ""
-                  }
-                  value={termInput}
-                  onChange={(e) => setTermInput(e.target.value)}
-                  onKeyDown={handleTermKeyDown}
-                  autoComplete="off"
-                  autoCorrect="off"
-                  autoCapitalize="off"
-                  spellCheck={false}
-                />
-              </div>
-            </div>
+        {hasTerminalTab && (
+          <div
+            className="ws-terminal-host"
+            style={{ display: activeTab?.kind === "terminal" ? "flex" : "none" }}
+          >
+            <PtyTerminalView
+              projectId={project?.id ?? "default"}
+              projectName={project?.name}
+              rootPath={project?.rootPath}
+              active={activeTab?.kind === "terminal"}
+              onAskAi={onAskAi}
+            />
           </div>
         )}
       </div>

@@ -70,7 +70,7 @@ fn active_terminals() -> &'static Mutex<HashMap<String, oneshot::Sender<()>>> {
     ACTIVE_TERMINALS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn err_resp(err: &HubError) -> Response {
+pub(crate) fn err_resp(err: &HubError) -> Response {
     let (status, env) = hub_error_to_http(err);
     (status, Json(env)).into_response()
 }
@@ -145,7 +145,10 @@ fn resolve_project_root(
     Ok((proj, canon))
 }
 
-fn resolve_terminal_root(state: &ApiAppState, project_id: &str) -> Result<PathBuf, HubError> {
+pub(crate) fn resolve_terminal_root(
+    state: &ApiAppState,
+    project_id: &str,
+) -> Result<PathBuf, HubError> {
     if project_id == "default" {
         let raw_home = std::env::var_os("HOME")
             .or_else(|| std::env::var_os("USERPROFILE"))
@@ -159,7 +162,7 @@ fn resolve_terminal_root(state: &ApiAppState, project_id: &str) -> Result<PathBu
     resolve_project_root(state, project_id).map(|(_, root)| root)
 }
 
-fn resolve_safe_project_path(
+pub(crate) fn resolve_safe_project_path(
     canon_root: &FsPath,
     raw_rel_or_abs: &str,
 ) -> Result<(PathBuf, String), HubError> {

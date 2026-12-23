@@ -12,6 +12,7 @@ pub mod polish_routes;
 pub mod routes;
 pub mod schema;
 pub mod sse;
+pub mod terminal_pty;
 pub mod workspace_routes;
 
 pub use assistant_chat_routes::{
@@ -94,6 +95,7 @@ pub use schema::{
     hub_error_to_http, AdminActionResponse, CancelTurnRequest, HealthzResponse, LimitsListResponse,
     ModelObject, ModelsListResponse, OpenAiErrorBody, OpenAiErrorEnvelope, ResponseObject,
 };
+pub use terminal_pty::ROUTE_ADMIN_PROJECT_TERMINAL_WS;
 pub use workspace_routes::{
     ROUTE_ADMIN_PROJECTS, ROUTE_ADMIN_PROJECT_FILE, ROUTE_ADMIN_PROJECT_FILE_RAW,
     ROUTE_ADMIN_PROJECT_GIT_COMMIT, ROUTE_ADMIN_PROJECT_GIT_DIFF, ROUTE_ADMIN_PROJECT_GIT_DISCARD,
@@ -162,6 +164,39 @@ pub struct ApiAppState {
     pub started_at: std::time::Instant,
 }
 
+fn extract_query_token(query: Option<&str>) -> Option<String> {
+    let q = query?;
+    for pair in q.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == "token" && !v.is_empty() {
+                let mut out = Vec::with_capacity(v.len());
+                let bytes = v.as_bytes();
+                let mut i = 0;
+                while i < bytes.len() {
+                    if bytes[i] == b'%' && i + 2 < bytes.len() {
+                        if let (Some(a), Some(b)) = (
+                            (bytes[i + 1] as char).to_digit(16),
+                            (bytes[i + 2] as char).to_digit(16),
+                        ) {
+                            out.push(((a << 4) | b) as u8);
+                            i += 3;
+                            continue;
+                        }
+                    } else if bytes[i] == b'+' {
+                        out.push(b' ');
+                        i += 1;
+                        continue;
+                    }
+                    out.push(bytes[i]);
+                    i += 1;
+                }
+                return Some(String::from_utf8_lossy(&out).into_owned());
+            }
+        }
+    }
+    None
+}
+
 async fn require_admin_bearer(
     State(state): State<ApiAppState>,
     req: Request,
@@ -175,11 +210,28 @@ async fn require_admin_bearer(
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
-    let supplied = auth_header
+    let bearer = auth_header
         .strip_prefix("Bearer ")
         .or_else(|| auth_header.strip_prefix("bearer "))
         .map(str::trim)
         .unwrap_or("");
+
+    let is_ws_upgrade = req
+        .headers()
+        .get(header::UPGRADE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
+
+    let query_token = if bearer.is_empty() && is_ws_upgrade {
+        extract_query_token(req.uri().query())
+    } else {
+        None
+    };
+    let supplied = if !bearer.is_empty() {
+        bearer
+    } else {
+        query_token.as_deref().unwrap_or("")
+    };
 
     if supplied.is_empty() || !constant_time_eq(supplied.as_bytes(), state.control_token.as_bytes())
     {
@@ -636,6 +688,10 @@ pub fn build_router(state: ApiAppState) -> Router {
         .route(
             ROUTE_ADMIN_PROJECT_GIT_DISCARD,
             post(workspace_routes::admin_project_git_discard),
+        )
+        .route(
+            ROUTE_ADMIN_PROJECT_TERMINAL_WS,
+            get(terminal_pty::admin_project_terminal_ws),
         )
         .route(
             ROUTE_ADMIN_PROJECT_TERMINAL_RUN,
@@ -2709,6 +2765,60 @@ mod tests {
         assert!(text.contains("event: snapshot"), "first frame: {text}");
         assert!(text.contains("activeTurns"), "first frame: {text}");
         assert!(text.contains("asyncJobs"), "first frame: {text}");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn ws_query_token_only_accepted_for_websocket_upgrade() {
+        let tmp = std::env::temp_dir().join(format!("codex-hub-ws-auth-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&tmp).unwrap();
+        let app = setup_router(&tmp);
+
+        // Thiếu Upgrade: websocket -> ?token= bị từ chối 401
+        let r_http = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/admin/assistant/events?token=test-control-token-123456")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_http.status(), StatusCode::UNAUTHORIZED);
+
+        // Có Upgrade: websocket nhưng token sai -> 401
+        let r_bad = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/admin/projects/default/terminal/ws?token=wrong-token")
+                    .header(header::UPGRADE, "websocket")
+                    .header(header::CONNECTION, "upgrade")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_bad.status(), StatusCode::UNAUTHORIZED);
+
+        // Có Upgrade: websocket và token đúng -> vượt qua auth middleware (trả 400 vì thiếu Sec-WebSocket-Key)
+        let r_ok = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/admin/projects/default/terminal/ws?token=test-control-token-123456")
+                    .header(header::UPGRADE, "websocket")
+                    .header(header::CONNECTION, "upgrade")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_ne!(r_ok.status(), StatusCode::UNAUTHORIZED);
 
         let _ = fs::remove_dir_all(&tmp);
     }

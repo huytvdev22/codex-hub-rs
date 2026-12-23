@@ -82,6 +82,7 @@ use crate::sse::{
     build_response_object, collect_custom_tool_names, emit_error_sse_events,
     emit_outcome_sse_events, make_heartbeat_event, make_sse_event, unix_now_sec,
 };
+use crate::terminal_pty::{self, ROUTE_ADMIN_PROJECT_TERMINAL_WS};
 use crate::workspace_routes::{
     self, CreateProjectRequest, GitActionResponse, GitCommitRequest, GitDiffFileDto,
     GitDiffResponse, GitDiscardRequest, OpenIdeRequest, ProjectFileResponse, ProjectItemDto,
@@ -279,6 +280,7 @@ pub const REGISTERED_API_ROUTES: &[(&str, &str)] = &[
     ("post", ROUTE_ADMIN_PROJECT_GIT_DISCARD),
     ("post", ROUTE_ADMIN_PROJECT_TERMINAL_RUN),
     ("post", ROUTE_ADMIN_PROJECT_TERMINAL_STOP),
+    ("get", ROUTE_ADMIN_PROJECT_TERMINAL_WS),
 ];
 
 /// Khai báo security scheme `BearerAuth` chuẩn OpenAPI 3.0.3 cho nhóm `/admin/*`.
@@ -478,6 +480,7 @@ impl utoipa::Modify for BearerAuthAddon {
         workspace_routes::admin_project_git_discard,
         workspace_routes::admin_project_terminal_run,
         workspace_routes::admin_project_terminal_stop,
+        terminal_pty::admin_project_terminal_ws,
     ),
     components(schemas(
         OpenAiErrorBody,
