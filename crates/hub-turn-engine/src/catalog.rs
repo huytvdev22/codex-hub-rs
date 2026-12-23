@@ -29,7 +29,7 @@ pub struct ModelCatalogEntry {
     pub reasoning_override: Option<String>,
 }
 
-/// Danh sách mức độ reasoning mặc định theo từng provider (chỉ Claude hỗ trợ `xhigh`).
+/// Danh sách mức độ reasoning mặc định theo từng provider (Claude có `xhigh`, M365 Copilot có `low`/`high`).
 pub fn default_reasoning_levels_for(provider: ProviderId, supports_reasoning: bool) -> Vec<String> {
     if !supports_reasoning {
         return Vec::new();
@@ -39,6 +39,7 @@ pub fn default_reasoning_levels_for(provider: ProviderId, supports_reasoning: bo
             .into_iter()
             .map(String::from)
             .collect(),
+        ProviderId::M365Copilot => vec!["low", "high"].into_iter().map(String::from).collect(),
         _ => vec!["low", "medium", "high"]
             .into_iter()
             .map(String::from)
@@ -523,5 +524,8 @@ mod tests {
             claude.effective_reasoning_levels(),
             vec!["low", "medium", "high", "xhigh"]
         );
+
+        let m365 = default_auto_entry(ProviderId::M365Copilot, "M365 Copilot - Auto");
+        assert_eq!(m365.effective_reasoning_levels(), vec!["low", "high"]);
     }
 }

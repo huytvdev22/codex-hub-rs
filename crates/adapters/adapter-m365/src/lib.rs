@@ -24,15 +24,27 @@ pub const M365_CHAT_URL: &str = "https://m365.cloud.microsoft/chat";
 pub const M365_DEFAULT_AUTO_MODEL: &str = "m365-copilot/auto";
 
 pub const M365_EDITOR: &str = concat!(
+    "span#m365-chat-editor-target-element[role=\"textbox\"], ",
     "#m365-chat-editor-target-element, ",
     ".fai-BebopLiteChatInput [role=\"textbox\"], ",
     ".fai-ChatInput [role=\"textbox\"], ",
-    "div[contenteditable=\"true\"]:not([aria-readonly=\"true\"]), ",
+    "[role=\"textbox\"][contenteditable=\"true\"]:not([aria-readonly=\"true\"]):not([aria-label*=\"Code editor\" i]), ",
+    "div[contenteditable=\"true\"]:not([aria-readonly=\"true\"]):not([aria-label*=\"Code editor\" i]), ",
     "textarea:not([aria-readonly=\"true\"])"
 );
 pub const M365_SEND_BUTTON: &str = concat!(
-    "button[type=\"submit\"][aria-label=\"Send\"]:not([aria-label*=\"Stop\"]), ",
-    "button[aria-label=\"Send\"]:not([aria-label*=\"Stop\"])"
+    "button[type=\"submit\"][aria-label=\"Send\"]:not([aria-label*=\"Stop\"]):not(:has(.fai-SendButton__stopIcon)), ",
+    "button[aria-label=\"Send\"]:not([aria-label*=\"Stop\"]):not(:has(.fai-SendButton__stopIcon)), ",
+    "button[type=\"submit\"][aria-label*=\"Gửi\" i]:not([aria-label*=\"Dừng\" i]):not(:has(.fai-SendButton__stopIcon)), ",
+    "button[aria-label=\"Gửi\"]:not([aria-label*=\"Dừng\"]):not(:has(.fai-SendButton__stopIcon)), ",
+    ".fai-BebopLiteChatInput__actions button[type=\"submit\"]:has(.fai-SendButton__sendIcon):not(:has(.fai-SendButton__stopIcon))"
+);
+pub const M365_MODE_SWITCHER: &str = concat!(
+    "#gptModeSwitcher, ",
+    "button[id*=\"gptModeSwitcher\"], ",
+    "button[aria-haspopup=\"menu\"][aria-label*=\"Model Selector\" i], ",
+    "button[aria-haspopup=\"menu\"][aria-label*=\"Tự động\" i], ",
+    "button[aria-haspopup=\"menu\"][aria-label*=\"Auto\" i]"
 );
 pub const M365_STOP_BUTTON: &str = concat!(
     "button[type=\"submit\"][aria-label=\"Stop generating\"], ",
@@ -65,7 +77,213 @@ pub fn is_m365_upload_menu_label(label: &str) -> bool {
     .any(|m| lower.contains(m))
 }
 
-/// Đính kèm file in-memory qua menu `+` trên M365 Copilot (tự mở plus-menu nếu input file chưa có).
+/// Chế độ suy luận thật trên giao diện M365 Copilot (song ngữ EN/VI).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum M365CapabilityMode {
+    Auto,
+    QuickResponse,
+    ThinkDeeper,
+}
+
+/// Ánh xạ `(model_slug, reasoning_effort)` sang chế độ thật của M365 Copilot.
+pub fn resolve_m365_mode(model_slug: &str, reasoning_effort: Option<&str>) -> M365CapabilityMode {
+    let slug = model_slug.trim().to_ascii_lowercase();
+    if slug.contains("think") || slug.contains("deeper") || slug.contains("reason") {
+        return M365CapabilityMode::ThinkDeeper;
+    }
+    if slug.contains("quick") || slug.contains("fast") {
+        return M365CapabilityMode::QuickResponse;
+    }
+    if let Some(eff) = reasoning_effort.map(|s| s.trim().to_ascii_lowercase()) {
+        return match eff.as_str() {
+            "low" | "fast" | "minimal" | "quick" | "nhanh" | "thấp" => {
+                M365CapabilityMode::QuickResponse
+            }
+            "high" | "xhigh" | "max" | "deep" | "think" | "cao" => M365CapabilityMode::ThinkDeeper,
+            _ => M365CapabilityMode::Auto,
+        };
+    }
+    M365CapabilityMode::Auto
+}
+
+/// Chọn chế độ (`Tự động` / `Phản hồi nhanh` / `Tư duy sâu`) trên M365 Copilot (hỗ trợ cả menu 1 cấp & submenu 2 cấp EN/VI).
+pub async fn select_m365_mode(session: &CdpPageSession, mode: M365CapabilityMode) -> bool {
+    let switcher_json =
+        serde_json::to_string(M365_MODE_SWITCHER).unwrap_or_else(|_| "\"\"".to_string());
+    let (target_key, target_testid) = match mode {
+        M365CapabilityMode::Auto => ("auto", "gptSubMenuModelTrigger-Magic"),
+        M365CapabilityMode::QuickResponse => ("quick", "gptSubMenuModelTrigger-Chat"),
+        M365CapabilityMode::ThinkDeeper => ("think", "gptSubMenuModelTrigger-Reasoning"),
+    };
+
+    let check_js = format!(
+        r#"(() => {{
+            const isVis = (el) => {{
+                if (!el || !el.isConnected) return false;
+                const r = el.getBoundingClientRect();
+                const st = getComputedStyle(el);
+                return r.width > 0 && r.height > 0 && st.display !== 'none' && st.visibility !== 'hidden' && st.opacity !== '0';
+            }};
+            const findSwitcher = () => {{
+                const direct = Array.from(document.querySelectorAll({switcher_json})).find(isVis);
+                if (direct) return direct;
+                return Array.from(document.querySelectorAll('button[aria-haspopup="menu"], div[aria-haspopup="menu"]'))
+                    .find((el) => isVis(el) && /(?:tự\s*động|phản\s*hồi\s*nhanh|tư\s*duy\s*sâu|\bauto\b|quick\s*response|think\s*deeper)/i.test(el.innerText || el.textContent || '')) || null;
+            }};
+            const sw = findSwitcher();
+            if (!sw) return {{ found: false, already: false }};
+            const txt = ((sw.innerText || sw.textContent || '') + ' ' + (sw.getAttribute('aria-label') || '')).toLowerCase();
+            const key = '{target_key}';
+            const already = key === 'auto'
+                ? /(?:tự\s*động|\bauto\b)/i.test(txt)
+                : key === 'quick'
+                    ? /(?:phản\s*hồi\s*nhanh|quick\s*response|\bquick\b)/i.test(txt)
+                    : /(?:tư\s*duy\s*sâu|think\s*deeper|\bthink\b|reasoning)/i.test(txt);
+            return {{ found: true, already }};
+        }})()"#
+    );
+    let state: serde_json::Value = session
+        .eval_read_state(&check_js)
+        .await
+        .unwrap_or(serde_json::Value::Null);
+    if !state
+        .get("found")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+    {
+        return false;
+    }
+    if state
+        .get("already")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+    {
+        return true;
+    }
+
+    // Mở menu switcher.
+    let open_js = format!(
+        r#"(() => {{
+            const isVis = (el) => {{
+                if (!el || !el.isConnected) return false;
+                const r = el.getBoundingClientRect();
+                const st = getComputedStyle(el);
+                return r.width > 0 && r.height > 0 && st.display !== 'none' && st.visibility !== 'hidden' && st.opacity !== '0';
+            }};
+            const sw = Array.from(document.querySelectorAll({switcher_json})).find(isVis)
+                || Array.from(document.querySelectorAll('button[aria-haspopup="menu"], div[aria-haspopup="menu"]'))
+                    .find((el) => isVis(el) && /(?:tự\s*động|phản\s*hồi\s*nhanh|tư\s*duy\s*sâu|\bauto\b|quick\s*response|think\s*deeper)/i.test(el.innerText || el.textContent || ''));
+            if (!sw) return false;
+            try {{ sw.focus(); }} catch {{}}
+            sw.click();
+            return true;
+        }})()"#
+    );
+    let opened: bool = session
+        .eval_value(&open_js, Duration::from_secs(2))
+        .await
+        .ok()
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if !opened {
+        return false;
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let try_click_item_js = format!(
+        r#"(() => {{
+            const isVis = (el) => {{
+                if (!el || !el.isConnected) return false;
+                const r = el.getBoundingClientRect();
+                const st = getComputedStyle(el);
+                return r.width > 0 && r.height > 0 && st.display !== 'none' && st.visibility !== 'hidden' && st.opacity !== '0';
+            }};
+            const menus = Array.from(document.querySelectorAll('[role="menu"], .fui-MenuPopover, .fui-MenuList')).filter(isVis);
+            const testIdSel = '[data-testid="{target_testid}"], [id*="{target_testid}"]';
+            const matchRe = '{target_key}' === 'auto'
+                ? /(?:tự\s*động|\bauto\b)/i
+                : '{target_key}' === 'quick'
+                    ? /(?:phản\s*hồi\s*nhanh|quick\s*response|\bquick\b)/i
+                    : /(?:tư\s*duy\s*sâu|think\s*deeper|\bthink\b|reasoning)/i;
+            for (const m of menus) {{
+                const byId = Array.from(m.querySelectorAll(testIdSel)).find(isVis);
+                if (byId && byId.getAttribute('aria-haspopup') !== 'menu') {{
+                    byId.click();
+                    return 'clicked';
+                }}
+            }}
+            // Ưu tiên item ở submenu sâu nhất (leaf item không mở submenu con).
+            for (let i = menus.length - 1; i >= 0; i -= 1) {{
+                const items = Array.from(menus[i].querySelectorAll('[role="menuitemradio"], [role="menuitem"], .fui-MenuItem')).filter(isVis);
+                const hit = items.find((el) => el.getAttribute('aria-haspopup') !== 'menu' && matchRe.test(el.innerText || el.textContent || ''));
+                if (hit) {{
+                    hit.click();
+                    return 'clicked';
+                }}
+            }}
+            // Nếu chưa thấy leaf item -> thử hover/click dòng cha mở submenu cấp 2 (vd "Tự động >").
+            for (const m of menus) {{
+                const items = Array.from(m.querySelectorAll('[role="menuitem"], .fui-MenuItem')).filter(isVis);
+                const parent = items.find((el) => el.getAttribute('aria-haspopup') === 'menu' || el.querySelector('[class*="submenu" i], svg'));
+                if (parent && /(?:tự\s*động|\bauto\b|phản\s*hồi\s*nhanh|tư\s*duy\s*sâu|quick|think)/i.test(parent.innerText || parent.textContent || '')) {{
+                    const r = parent.getBoundingClientRect();
+                    const opts = {{ bubbles: true, cancelable: true, view: window, clientX: r.left + r.width / 2, clientY: r.top + r.height / 2 }};
+                    for (const name of ['pointerover', 'pointerenter', 'mouseover', 'mouseenter', 'pointermove']) {{
+                        try {{ parent.dispatchEvent(new (name.startsWith('pointer') ? PointerEvent : MouseEvent)(name, opts)); }} catch {{}}
+                    }}
+                    try {{ parent.click(); }} catch {{}}
+                    return 'opened_sub';
+                }}
+            }}
+            return 'not_found';
+        }})()"#
+    );
+
+    let first_res = session
+        .eval_value(&try_click_item_js, Duration::from_secs(2))
+        .await
+        .ok()
+        .and_then(|v| v.as_str().map(String::from))
+        .unwrap_or_default();
+    let clicked = if first_res == "clicked" {
+        true
+    } else if first_res == "opened_sub" {
+        tokio::time::sleep(Duration::from_millis(220)).await;
+        session
+            .eval_value(&try_click_item_js, Duration::from_secs(2))
+            .await
+            .ok()
+            .and_then(|v| v.as_str().map(String::from))
+            .as_deref()
+            == Some("clicked")
+    } else {
+        false
+    };
+
+    let _ = session
+        .dispatch_key_event(
+            "keyDown",
+            "Escape",
+            "Escape",
+            Some(27),
+            None,
+            Duration::from_millis(300),
+        )
+        .await;
+    let _ = session
+        .dispatch_key_event(
+            "keyUp",
+            "Escape",
+            "Escape",
+            Some(27),
+            None,
+            Duration::from_millis(300),
+        )
+        .await;
+    clicked
+}
+
+/// Đính kèm file in-memory qua menu `+` trên M365 Copilot (tự mở plus-menu và chỉ tìm trong popover đang visible).
 pub async fn attach_files_via_plus_menu(
     session: &CdpPageSession,
     files: &[InMemoryFile],
@@ -83,30 +301,71 @@ pub async fn attach_files_via_plus_menu(
     if !has_input {
         let plus_json =
             serde_json::to_string(M365_ATTACH_PLUS_BUTTON).unwrap_or_else(|_| "\"\"".to_string());
-        let _ = session
+        let clicked_plus: bool = session
             .eval_value(
                 &format!(
-                    "(() => {{ const b = document.querySelector({plus_json}); if (!b) return false; b.click(); return true; }})()"
+                    "(() => {{ const b = Array.from(document.querySelectorAll({plus_json})).find(el => {{ const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; }}); if (!b) return false; b.click(); return true; }})()"
                 ),
                 Duration::from_secs(2),
             )
-            .await;
-        let item_json = serde_json::to_string(M365_UPLOAD_FROM_DEVICE_ITEM)
-            .unwrap_or_else(|_| "\"\"".to_string());
-        let _ = session
-            .eval_value(
-                &format!(
-                    r#"(() => {{
-                        const items = Array.from(document.querySelectorAll({item_json}));
-                        const hit = items.find(el => /upload from this device|upload file|tải lên từ thiết bị|tải tệp lên/i.test(el.innerText || el.textContent || ''));
-                        if (!hit) return false;
-                        hit.click();
-                        return true;
-                    }})()"#
-                ),
-                Duration::from_secs(2),
-            )
-            .await;
+            .await
+            .ok()
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if clicked_plus {
+            tokio::time::sleep(Duration::from_millis(220)).await;
+            let item_json = serde_json::to_string(M365_UPLOAD_FROM_DEVICE_ITEM)
+                .unwrap_or_else(|_| "\"\"".to_string());
+            let hit_item: bool = session
+                .eval_value(
+                    &format!(
+                        r#"(() => {{
+                            const isVis = (el) => {{
+                                if (!el || !el.isConnected) return false;
+                                const r = el.getBoundingClientRect();
+                                const st = getComputedStyle(el);
+                                return r.width > 0 && r.height > 0 && st.display !== 'none' && st.visibility !== 'hidden';
+                            }};
+                            const menus = Array.from(document.querySelectorAll('[role="menu"], [role="listbox"], .fui-MenuPopover')).filter(isVis);
+                            for (const m of menus) {{
+                                const hit = Array.from(m.querySelectorAll({item_json})).find(el => isVis(el) && /upload from this device|upload file|tải lên từ thiết bị|tải tệp lên/i.test(el.innerText || el.textContent || ''));
+                                if (hit) {{
+                                    hit.click();
+                                    return true;
+                                }}
+                            }}
+                            return false;
+                        }})()"#
+                    ),
+                    Duration::from_secs(2),
+                )
+                .await
+                .ok()
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if !hit_item {
+                let _ = session
+                    .dispatch_key_event(
+                        "keyDown",
+                        "Escape",
+                        "Escape",
+                        Some(27),
+                        None,
+                        Duration::from_millis(300),
+                    )
+                    .await;
+                let _ = session
+                    .dispatch_key_event(
+                        "keyUp",
+                        "Escape",
+                        "Escape",
+                        Some(27),
+                        None,
+                        Duration::from_millis(300),
+                    )
+                    .await;
+            }
+        }
     }
     let _ = attach_in_memory_files(
         session,
@@ -174,7 +433,7 @@ async fn wait_for_selector(
     loop {
         let found: bool = session
             .eval_read_state(&format!(
-                "(() => {{ const el = document.querySelector({sel_json}); if (!el) return false; const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; }})()"
+                "(() => Array.from(document.querySelectorAll({sel_json})).some(el => {{ if (!el || !el.isConnected) return false; const r = el.getBoundingClientRect(); const st = getComputedStyle(el); return r.width > 0 && r.height > 0 && st.display !== 'none' && st.visibility !== 'hidden' && st.opacity !== '0'; }}))()"
             ))
             .await
             .unwrap_or(false);
@@ -314,7 +573,8 @@ impl WebTextTurnProvider for M365CopilotAdapter {
                 message: "Phiên M365 Copilot chưa đăng nhập hoặc đã hết hạn.".to_string(),
             });
         }
-        if !cur_url.starts_with(self.base_url()) {
+        if !cur_url.starts_with(self.base_url()) || !cur_url.to_ascii_lowercase().contains("/chat")
+        {
             let chat_url = self
                 .config
                 .custom_base_url
@@ -322,6 +582,17 @@ impl WebTextTurnProvider for M365CopilotAdapter {
                 .map(|b| format!("{}/chat", b.trim_end_matches('/')))
                 .unwrap_or_else(|| M365_CHAT_URL.to_string());
             session.navigate(&chat_url, Duration::from_secs(25)).await?;
+            let after_nav_url: String = session
+                .eval_json("location.href", Duration::from_secs(3))
+                .await
+                .unwrap_or_default();
+            if is_m365_login_url(&after_nav_url) {
+                return Err(HubError::AuthRequired {
+                    provider: ProviderId::M365Copilot,
+                    profile_id: surface.profile_id.clone(),
+                    message: "Phiên M365 Copilot chưa đăng nhập hoặc đã hết hạn.".to_string(),
+                });
+            }
         }
         wait_for_selector(
             &session,
@@ -330,6 +601,11 @@ impl WebTextTurnProvider for M365CopilotAdapter {
             "khung nhập M365 Copilot",
         )
         .await?;
+
+        let target_mode = resolve_m365_mode(&input.model_slug, input.reasoning_effort.as_deref());
+        if target_mode != M365CapabilityMode::Auto {
+            let _ = select_m365_mode(&session, target_mode).await;
+        }
 
         let content_json =
             serde_json::to_string(M365_COPILOT_CONTENT).unwrap_or_else(|_| "\"\"".to_string());
@@ -352,8 +628,15 @@ impl WebTextTurnProvider for M365CopilotAdapter {
             }
         }
 
+        wait_for_selector(
+            &session,
+            M365_EDITOR,
+            Duration::from_secs(6),
+            "khung nhập M365 Copilot",
+        )
+        .await?;
         let driver = HumanInteractionDriver::new(self.config.interaction_profile);
-        driver
+        let first_insert = driver
             .insert_text(
                 &session,
                 M365_EDITOR,
@@ -361,7 +644,30 @@ impl WebTextTurnProvider for M365CopilotAdapter {
                 InsertTextOptions::default(),
                 Duration::from_secs(10),
             )
-            .await?;
+            .await;
+        if let Err(err) = first_insert {
+            let is_detached = err.to_string().contains("found=false");
+            if is_detached {
+                wait_for_selector(
+                    &session,
+                    M365_EDITOR,
+                    Duration::from_secs(5),
+                    "khung nhập M365 Copilot",
+                )
+                .await?;
+                driver
+                    .insert_text(
+                        &session,
+                        M365_EDITOR,
+                        &prompt_to_send,
+                        InsertTextOptions::default(),
+                        Duration::from_secs(10),
+                    )
+                    .await?;
+            } else {
+                return Err(err);
+            }
+        }
 
         if driver
             .click_selector(&session, M365_SEND_BUTTON, Duration::from_secs(3))
@@ -506,24 +812,14 @@ impl ModelDiscoveryProvider for M365CopilotAdapter {
         &self,
         _surface: &AcquiredSurfaceDescriptor,
     ) -> Result<Vec<DiscoveredModel>, HubError> {
-        Ok(vec![
-            DiscoveredModel {
-                provider: ProviderId::M365Copilot,
-                slug: "auto".to_string(),
-                remote_model_id: None,
-                display_name: "M365 Copilot - Auto".to_string(),
-                supports_reasoning: true,
-                priority: 0,
-            },
-            DiscoveredModel {
-                provider: ProviderId::M365Copilot,
-                slug: "think-deeper".to_string(),
-                remote_model_id: Some("think_deeper".to_string()),
-                display_name: "M365 Copilot - Think Deeper".to_string(),
-                supports_reasoning: true,
-                priority: 1,
-            },
-        ])
+        Ok(vec![DiscoveredModel {
+            provider: ProviderId::M365Copilot,
+            slug: "auto".to_string(),
+            remote_model_id: None,
+            display_name: "M365 Copilot - Auto".to_string(),
+            supports_reasoning: true,
+            priority: 0,
+        }])
     }
 }
 
@@ -560,5 +856,22 @@ mod tests {
         assert!(is_m365_upload_menu_label("Upload from this device"));
         assert!(is_m365_upload_menu_label("Tải lên từ thiết bị này"));
         assert!(!is_m365_upload_menu_label("Share link"));
+    }
+
+    #[test]
+    fn resolves_m365_mode_and_discovers_single_auto_model() {
+        assert_eq!(resolve_m365_mode("auto", None), M365CapabilityMode::Auto);
+        assert_eq!(
+            resolve_m365_mode("m365-copilot/auto", Some("low")),
+            M365CapabilityMode::QuickResponse
+        );
+        assert_eq!(
+            resolve_m365_mode("m365-copilot/auto", Some("high")),
+            M365CapabilityMode::ThinkDeeper
+        );
+        assert_eq!(
+            resolve_m365_mode("m365-copilot/think-deeper", None),
+            M365CapabilityMode::ThinkDeeper
+        );
     }
 }

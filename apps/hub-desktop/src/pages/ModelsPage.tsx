@@ -333,7 +333,9 @@ export function ModelsPage({
                       ? m.supported_reasoning_levels
                       : prov.toLowerCase().includes("claude")
                         ? ["low", "medium", "high", "xhigh"]
-                        : ["low", "medium", "high"]
+                        : prov.toLowerCase().includes("m365")
+                          ? ["low", "high"]
+                          : ["low", "medium", "high"]
                     )).map((lvl) => (
                       <option key={lvl} value={lvl}>
                         {lvl === "low"

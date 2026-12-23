@@ -84,14 +84,44 @@ function providerKeyOfModel(m: ModelItem): ProviderKey {
 
 function thinkingOptionsForModel(m: ModelItem): ThinkingOption[] {
   if (!m.supports_reasoning) return [];
+  const pKey = providerKeyOfModel(m);
   const rawLevels =
     Array.isArray(m.supported_reasoning_levels) && m.supported_reasoning_levels.length > 0
       ? m.supported_reasoning_levels
-      : providerKeyOfModel(m) === "claude"
+      : pKey === "claude"
         ? ["low", "medium", "high", "xhigh"]
-        : ["low", "medium", "high"];
+        : pKey === "m365"
+          ? ["low", "high"]
+          : ["low", "medium", "high"];
   const allowed = new Set(rawLevels.map((lvl) => lvl.trim().toLowerCase()));
-  return THINKING_OPTIONS.filter((opt) => opt.value === "" || allowed.has(opt.value));
+  const filtered = THINKING_OPTIONS.filter((opt) => opt.value === "" || allowed.has(opt.value));
+  if (pKey === "m365") {
+    return filtered.map((opt) => {
+      if (opt.value === "") {
+        return {
+          ...opt,
+          descVi: "Tự động — Quyết định thời gian suy nghĩ",
+          descEn: "Auto — Decides how long to think",
+        };
+      }
+      if (opt.value === "low") {
+        return {
+          ...opt,
+          descVi: "Phản hồi nhanh — Trả lời ngay lập tức",
+          descEn: "Quick response — Answers right away",
+        };
+      }
+      if (opt.value === "high") {
+        return {
+          ...opt,
+          descVi: "Tư duy sâu — Suy nghĩ lâu hơn cho câu trả lời tốt hơn",
+          descEn: "Think deeper — Thinks longer for better answers",
+        };
+      }
+      return opt;
+    });
+  }
+  return filtered;
 }
 
 function formatProviderTitle(key: ProviderKey, fallbackRaw: string): string {
