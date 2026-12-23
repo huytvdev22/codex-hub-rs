@@ -33,18 +33,28 @@ pub const M365_EDITOR: &str = concat!(
     "textarea:not([aria-readonly=\"true\"])"
 );
 pub const M365_SEND_BUTTON: &str = concat!(
-    "button[type=\"submit\"][aria-label=\"Send\"]:not([aria-label*=\"Stop\"]):not(:has(.fai-SendButton__stopIcon)), ",
-    "button[aria-label=\"Send\"]:not([aria-label*=\"Stop\"]):not(:has(.fai-SendButton__stopIcon)), ",
+    "button[type=\"submit\"][aria-label*=\"Send\" i]:not([aria-label*=\"Stop\" i]):not(:has(.fai-SendButton__stopIcon)), ",
+    "button[aria-label*=\"Send\" i]:not([aria-label*=\"Stop\" i]):not(:has(.fai-SendButton__stopIcon)), ",
+    "button[type=\"submit\"][aria-label*=\"Submit\" i]:not([aria-label*=\"Stop\" i]):not(:has(.fai-SendButton__stopIcon)), ",
+    "button[aria-label*=\"Submit\" i]:not([aria-label*=\"Stop\" i]):not(:has(.fai-SendButton__stopIcon)), ",
     "button[type=\"submit\"][aria-label*=\"Gửi\" i]:not([aria-label*=\"Dừng\" i]):not(:has(.fai-SendButton__stopIcon)), ",
-    "button[aria-label=\"Gửi\"]:not([aria-label*=\"Dừng\"]):not(:has(.fai-SendButton__stopIcon)), ",
-    ".fai-BebopLiteChatInput__actions button[type=\"submit\"]:has(.fai-SendButton__sendIcon):not(:has(.fai-SendButton__stopIcon))"
+    "button[aria-label*=\"Gửi\" i]:not([aria-label*=\"Dừng\" i]):not(:has(.fai-SendButton__stopIcon)), ",
+    "button[data-testid*=\"send\" i]:not([aria-label*=\"Stop\" i]):not(:has(.fai-SendButton__stopIcon)), ",
+    "button[data-testid*=\"submit\" i]:not([aria-label*=\"Stop\" i]):not(:has(.fai-SendButton__stopIcon)), ",
+    ".fai-BebopLiteChatInput__actions button[type=\"submit\"]:not([aria-label*=\"Stop\" i]):not(:has(.fai-SendButton__stopIcon))"
 );
 pub const M365_MODE_SWITCHER: &str = concat!(
     "#gptModeSwitcher, ",
     "button[id*=\"gptModeSwitcher\"], ",
     "button[aria-haspopup=\"menu\"][aria-label*=\"Model Selector\" i], ",
+    "[aria-label*=\"Model Selector\" i], ",
+    "[data-testid*=\"capability-picker\" i], ",
     "button[aria-haspopup=\"menu\"][aria-label*=\"Tự động\" i], ",
-    "button[aria-haspopup=\"menu\"][aria-label*=\"Auto\" i]"
+    "button[aria-haspopup=\"menu\"][aria-label*=\"Auto\" i], ",
+    "button[aria-haspopup=\"menu\"][aria-label*=\"Quick\" i], ",
+    "button[aria-haspopup=\"menu\"][aria-label*=\"Think\" i], ",
+    "button[aria-haspopup=\"menu\"][aria-label*=\"Phản hồi\" i], ",
+    "button[aria-haspopup=\"menu\"][aria-label*=\"Tư duy\" i]"
 );
 pub const M365_STOP_BUTTON: &str = concat!(
     "button[type=\"submit\"][aria-label=\"Stop generating\"], ",
@@ -53,7 +63,8 @@ pub const M365_STOP_BUTTON: &str = concat!(
     ".fai-SendButton__stopIcon, ",
     "[data-testid=\"stop-button\"]"
 );
-pub const M365_COPILOT_CONTENT: &str = ".fai-CopilotMessage__content";
+pub const M365_COPILOT_CONTENT: &str =
+    ".fai-CopilotMessage__content, [data-testid=\"markdown-reply\"], [data-content=\"ai-message\"]";
 pub const M365_ATTACH_PLUS_BUTTON: &str = concat!(
     "button[aria-label*=\"Add content\" i], ",
     "button[aria-label*=\"Attach\" i], ",
@@ -106,14 +117,276 @@ pub fn resolve_m365_mode(model_slug: &str, reasoning_effort: Option<&str>) -> M3
     M365CapabilityMode::Auto
 }
 
-/// Chọn chế độ (`Tự động` / `Phản hồi nhanh` / `Tư duy sâu`) trên M365 Copilot (hỗ trợ cả menu 1 cấp & submenu 2 cấp EN/VI).
+/// Kiểm tra đã xác nhận gửi prompt trên M365 Copilot hay chưa (sau ít nhất 1 lần bấm gửi).
+pub fn is_m365_submit_confirmed(
+    click_attempted: bool,
+    editor_len: usize,
+    stop_visible: bool,
+    msg_count: usize,
+    baseline_count: usize,
+) -> bool {
+    click_attempted && (editor_len == 0 || stop_visible || msg_count > baseline_count)
+}
+
+#[derive(Debug, Default)]
+struct M365SubmitState {
+    editor_len: usize,
+    stop_visible: bool,
+    msg_count: usize,
+    send_found: bool,
+    debug_buttons: String,
+}
+
+async fn read_m365_submit_state(session: &CdpPageSession) -> M365SubmitState {
+    let editor_json = serde_json::to_string(M365_EDITOR).unwrap_or_else(|_| "\"\"".to_string());
+    let stop_json = serde_json::to_string(M365_STOP_BUTTON).unwrap_or_else(|_| "\"\"".to_string());
+    let send_json = serde_json::to_string(M365_SEND_BUTTON).unwrap_or_else(|_| "\"\"".to_string());
+    let content_json =
+        serde_json::to_string(M365_COPILOT_CONTENT).unwrap_or_else(|_| "\"\"".to_string());
+    let js = format!(
+        r#"(() => {{
+            const isVis = (el) => {{
+                if (!el || !el.isConnected) return false;
+                const r = el.getBoundingClientRect();
+                const st = getComputedStyle(el);
+                return r.width > 0 && r.height > 0 && st.display !== 'none' && st.visibility !== 'hidden' && st.opacity !== '0';
+            }};
+            const editor = Array.from(document.querySelectorAll({editor_json})).find(isVis) || null;
+            const editorText = editor ? (editor.value !== undefined ? editor.value : (editor.innerText || editor.textContent || '')) : '';
+            const editorLen = String(editorText || '').trim().length;
+            const stopVisible = Array.from(document.querySelectorAll({stop_json})).some(isVis);
+            const msgCount = document.querySelectorAll({content_json}).length;
+            const sendBtn = Array.from(document.querySelectorAll({send_json})).find((el) => isVis(el) && !el.disabled && el.getAttribute('aria-disabled') !== 'true') || null;
+            let debugBtns = [];
+            if (editor) {{
+                let cur = editor.parentElement;
+                let box = null;
+                for (let d = 0; d < 6 && cur; d += 1) {{
+                    const r = cur.getBoundingClientRect();
+                    if (r.height >= 40 && r.height <= 420 && cur.querySelectorAll('button').length >= 1) {{
+                        box = cur;
+                    }}
+                    cur = cur.parentElement;
+                }}
+                if (box) {{
+                    debugBtns = Array.from(box.querySelectorAll('button')).filter(isVis).slice(0, 8).map((b) => {{
+                        const lbl = (b.getAttribute('aria-label') || b.getAttribute('title') || b.textContent || '').trim().replace(/\s+/g, ' ').slice(0, 30);
+                        const typ = b.getAttribute('type') || '';
+                        const dis = b.disabled || b.getAttribute('aria-disabled') === 'true';
+                        return `${{lbl || '?'}}(t=${{typ}},d=${{dis ? 1 : 0}})`;
+                    }});
+                }}
+            }}
+            return {{ editorLen, stopVisible, msgCount, sendFound: Boolean(sendBtn), debugButtons: debugBtns.join(' | ') }};
+        }})()"#
+    );
+    let val = session
+        .eval_value(&js, Duration::from_secs(2))
+        .await
+        .unwrap_or(serde_json::Value::Null);
+    M365SubmitState {
+        editor_len: val.get("editorLen").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
+        stop_visible: val
+            .get("stopVisible")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+        msg_count: val.get("msgCount").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
+        send_found: val
+            .get("sendFound")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+        debug_buttons: val
+            .get("debugButtons")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
+    }
+}
+
+fn click_m365_send_button_js() -> String {
+    let editor_json = serde_json::to_string(M365_EDITOR).unwrap_or_else(|_| "\"\"".to_string());
+    let send_json = serde_json::to_string(M365_SEND_BUTTON).unwrap_or_else(|_| "\"\"".to_string());
+    format!(
+        r#"(() => {{
+            const isVis = (el) => {{
+                if (!el || !el.isConnected) return false;
+                const r = el.getBoundingClientRect();
+                const st = getComputedStyle(el);
+                return r.width > 0 && r.height > 0 && st.display !== 'none' && st.visibility !== 'hidden' && st.opacity !== '0';
+            }};
+            const isEnabled = (el) => !el.disabled && el.getAttribute('aria-disabled') !== 'true';
+            const fireClick = (el) => {{
+                try {{ el.scrollIntoView({{ block: 'nearest', inline: 'nearest', behavior: 'instant' }}); }} catch {{}}
+                try {{ el.focus(); }} catch {{}}
+                const r = el.getBoundingClientRect();
+                const opts = {{ bubbles: true, cancelable: true, view: window, button: 0, clientX: r.left + r.width / 2, clientY: r.top + r.height / 2 }};
+                try {{ el.dispatchEvent(new PointerEvent('pointerdown', opts)); }} catch {{}}
+                el.dispatchEvent(new MouseEvent('mousedown', opts));
+                try {{ el.dispatchEvent(new PointerEvent('pointerup', opts)); }} catch {{}}
+                el.dispatchEvent(new MouseEvent('mouseup', opts));
+                if (typeof el.click === 'function') el.click();
+                else el.dispatchEvent(new MouseEvent('click', opts));
+            }};
+            const direct = Array.from(document.querySelectorAll({send_json})).find((el) => isVis(el) && isEnabled(el));
+            if (direct) {{
+                fireClick(direct);
+                return 'direct';
+            }}
+            const editor = Array.from(document.querySelectorAll({editor_json})).find(isVis) || null;
+            if (editor) {{
+                const excludeRe = /\b(add|attach|upload|plus|dictat|mic|voice|micro|stop|mode|auto|quick|think)\b|thêm|đính\s*kèm|giọng\s*nói|dừng/i;
+                let cur = editor.parentElement;
+                let bestBtn = null;
+                let bestScore = -1;
+                for (let d = 0; d < 6 && cur; d += 1) {{
+                    const cr = cur.getBoundingClientRect();
+                    if (cr.height >= 40 && cr.height <= 420) {{
+                        const btns = Array.from(cur.querySelectorAll('button')).filter((el) => isVis(el) && isEnabled(el));
+                        for (const b of btns) {{
+                            const meta = `${{b.getAttribute('aria-label') || ''}} ${{b.getAttribute('title') || ''}} ${{b.textContent || ''}}`.trim();
+                            if (excludeRe.test(meta)) continue;
+                            const br = b.getBoundingClientRect();
+                            const submitBonus = b.getAttribute('type') === 'submit' ? 10000 : 0;
+                            const score = submitBonus + br.right;
+                            if (score > bestScore) {{
+                                bestScore = score;
+                                bestBtn = b;
+                            }}
+                        }}
+                    }}
+                    cur = cur.parentElement;
+                }}
+                if (bestBtn) {{
+                    fireClick(bestBtn);
+                    return 'heuristic';
+                }}
+            }}
+            return 'not_found';
+        }})()"#
+    )
+}
+
+async fn submit_m365_prompt_verified(
+    session: &CdpPageSession,
+    driver: &HumanInteractionDriver,
+    baseline_count: usize,
+) -> Result<(), HubError> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let editor_json = serde_json::to_string(M365_EDITOR).unwrap_or_else(|_| "\"\"".to_string());
+    let send_click_js = click_m365_send_button_js();
+    let mut click_attempted = false;
+    let mut attempt = 0u32;
+    let mut last_state = M365SubmitState::default();
+
+    while Instant::now() < deadline {
+        if session.is_closed() {
+            return Err(HubError::Upstream(
+                "Cửa sổ/phiên trình duyệt M365 Copilot đã bị đóng khi gửi tin nhắn.".to_string(),
+            ));
+        }
+        let state = read_m365_submit_state(session).await;
+        if is_m365_submit_confirmed(
+            click_attempted,
+            state.editor_len,
+            state.stop_visible,
+            state.msg_count,
+            baseline_count,
+        ) {
+            return Ok(());
+        }
+        last_state = state;
+
+        if !click_attempted && last_state.stop_visible {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            continue;
+        }
+
+        if attempt == 0 {
+            if last_state.send_found {
+                if driver
+                    .click_selector(session, M365_SEND_BUTTON, Duration::from_secs(2))
+                    .await
+                    .is_err()
+                {
+                    let _ = session
+                        .eval_value(&send_click_js, Duration::from_secs(2))
+                        .await;
+                }
+            } else {
+                let _ = session
+                    .eval_value(&send_click_js, Duration::from_secs(2))
+                    .await;
+            }
+            click_attempted = true;
+        } else if attempt % 2 == 1 {
+            let _ = session
+                .eval_value(&send_click_js, Duration::from_secs(2))
+                .await;
+            click_attempted = true;
+        } else {
+            let focus_js = format!(
+                r#"(() => {{
+                    const isVis = (el) => {{
+                        if (!el || !el.isConnected) return false;
+                        const r = el.getBoundingClientRect();
+                        return r.width > 0 && r.height > 0;
+                    }};
+                    const ed = Array.from(document.querySelectorAll({editor_json})).find(isVis);
+                    if (ed && typeof ed.focus === 'function') ed.focus();
+                    return Boolean(ed);
+                }})()"#
+            );
+            let _ = session.eval_value(&focus_js, Duration::from_secs(1)).await;
+            let _ = session
+                .dispatch_key_event(
+                    "keyDown",
+                    "Enter",
+                    "Enter",
+                    Some(13),
+                    Some("\r"),
+                    Duration::from_secs(1),
+                )
+                .await;
+            let _ = session
+                .dispatch_key_event(
+                    "keyUp",
+                    "Enter",
+                    "Enter",
+                    Some(13),
+                    None,
+                    Duration::from_secs(1),
+                )
+                .await;
+            click_attempted = true;
+        }
+
+        attempt = attempt.saturating_add(1);
+        tokio::time::sleep(Duration::from_millis(280)).await;
+    }
+
+    Err(HubError::Upstream(format!(
+        "Không thể xác nhận đã gửi prompt trên M365 Copilot sau 10s (editorLen={}, stopVisible={}, sendFound={}, buttons=[{}])",
+        last_state.editor_len,
+        last_state.stop_visible,
+        last_state.send_found,
+        last_state.debug_buttons
+    )))
+}
+
+/// Chọn chế độ (`Tự động` / `Phản hồi nhanh` / `Tư duy sâu`) trên M365 Copilot (chuẩn Fluent UI v9, hỗ trợ menu 1 cấp & submenu 2 cấp EN/VI).
 pub async fn select_m365_mode(session: &CdpPageSession, mode: M365CapabilityMode) -> bool {
     let switcher_json =
         serde_json::to_string(M365_MODE_SWITCHER).unwrap_or_else(|_| "\"\"".to_string());
-    let (target_key, target_testid) = match mode {
-        M365CapabilityMode::Auto => ("auto", "gptSubMenuModelTrigger-Magic"),
-        M365CapabilityMode::QuickResponse => ("quick", "gptSubMenuModelTrigger-Chat"),
-        M365CapabilityMode::ThinkDeeper => ("think", "gptSubMenuModelTrigger-Reasoning"),
+    let (target_key, target_testid, target_icon_testid) = match mode {
+        M365CapabilityMode::Auto => ("auto", "gptSubMenuModelTrigger-Magic", "checkmark-Magic"),
+        M365CapabilityMode::QuickResponse => {
+            ("quick", "gptSubMenuModelTrigger-Chat", "checkmark-Chat")
+        }
+        M365CapabilityMode::ThinkDeeper => (
+            "think",
+            "gptSubMenuModelTrigger-Reasoning",
+            "checkmark-Reasoning",
+        ),
     };
 
     let check_js = format!(
@@ -161,7 +434,7 @@ pub async fn select_m365_mode(session: &CdpPageSession, mode: M365CapabilityMode
         return true;
     }
 
-    // Mở menu switcher.
+    // Mở menu switcher bằng chuỗi sự kiện Fluent UI v9.
     let open_js = format!(
         r#"(() => {{
             const isVis = (el) => {{
@@ -175,10 +448,27 @@ pub async fn select_m365_mode(session: &CdpPageSession, mode: M365CapabilityMode
                     .find((el) => isVis(el) && /(?:tự\s*động|phản\s*hồi\s*nhanh|tư\s*duy\s*sâu|\bauto\b|quick\s*response|think\s*deeper)/i.test(el.innerText || el.textContent || ''));
             if (!sw) return false;
             try {{ sw.focus(); }} catch {{}}
-            sw.click();
+            const r = sw.getBoundingClientRect();
+            const opts = {{ bubbles: true, cancelable: true, view: window, button: 0, clientX: r.left + r.width / 2, clientY: r.top + r.height / 2 }};
+            try {{ sw.dispatchEvent(new PointerEvent('pointerdown', opts)); }} catch {{}}
+            sw.dispatchEvent(new MouseEvent('mousedown', opts));
+            try {{ sw.dispatchEvent(new PointerEvent('pointerup', opts)); }} catch {{}}
+            sw.dispatchEvent(new MouseEvent('mouseup', opts));
+            if (typeof sw.click === 'function') sw.click();
+            else sw.dispatchEvent(new MouseEvent('click', opts));
             return true;
         }})()"#
     );
+    let menu_visible_js = r#"(() => {
+        const isVis = (el) => {
+            if (!el || !el.isConnected) return false;
+            const r = el.getBoundingClientRect();
+            const st = getComputedStyle(el);
+            return r.width > 0 && r.height > 0 && st.display !== 'none' && st.visibility !== 'hidden' && st.opacity !== '0';
+        };
+        return Array.from(document.querySelectorAll('[role="menu"], .fui-MenuPopover, .fui-MenuList')).some(isVis);
+    })()"#;
+
     let opened: bool = session
         .eval_value(&open_js, Duration::from_secs(2))
         .await
@@ -188,7 +478,33 @@ pub async fn select_m365_mode(session: &CdpPageSession, mode: M365CapabilityMode
     if !opened {
         return false;
     }
-    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let menu_deadline = Instant::now() + Duration::from_millis(2_000);
+    let mut retried_open = false;
+    let mut menu_open = false;
+    let driver = HumanInteractionDriver::new(HumanInteractionProfileName::Balanced);
+    let open_start = Instant::now();
+    while Instant::now() < menu_deadline {
+        menu_open = session
+            .eval_value(menu_visible_js, Duration::from_secs(1))
+            .await
+            .ok()
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if menu_open {
+            break;
+        }
+        if !retried_open && open_start.elapsed() >= Duration::from_millis(500) {
+            retried_open = true;
+            let _ = driver
+                .click_selector(session, M365_MODE_SWITCHER, Duration::from_secs(1))
+                .await;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    if !menu_open {
+        return false;
+    }
 
     let try_click_item_js = format!(
         r#"(() => {{
@@ -198,40 +514,62 @@ pub async fn select_m365_mode(session: &CdpPageSession, mode: M365CapabilityMode
                 const st = getComputedStyle(el);
                 return r.width > 0 && r.height > 0 && st.display !== 'none' && st.visibility !== 'hidden' && st.opacity !== '0';
             }};
+            const triggerClick = (el) => {{
+                try {{ el.focus(); }} catch {{}}
+                const r = el.getBoundingClientRect();
+                const opts = {{ bubbles: true, cancelable: true, view: window, button: 0, clientX: r.left + r.width / 2, clientY: r.top + r.height / 2 }};
+                try {{ el.dispatchEvent(new PointerEvent('pointerdown', opts)); }} catch {{}}
+                el.dispatchEvent(new MouseEvent('mousedown', opts));
+                try {{ el.dispatchEvent(new PointerEvent('pointerup', opts)); }} catch {{}}
+                el.dispatchEvent(new MouseEvent('mouseup', opts));
+                if (typeof el.click === 'function') el.click();
+                else el.dispatchEvent(new MouseEvent('click', opts));
+            }};
             const menus = Array.from(document.querySelectorAll('[role="menu"], .fui-MenuPopover, .fui-MenuList')).filter(isVis);
             const testIdSel = '[data-testid="{target_testid}"], [id*="{target_testid}"]';
+            const iconSel = 'svg[data-testid="{target_icon_testid}"]';
             const matchRe = '{target_key}' === 'auto'
                 ? /(?:tự\s*động|\bauto\b)/i
                 : '{target_key}' === 'quick'
                     ? /(?:phản\s*hồi\s*nhanh|quick\s*response|\bquick\b)/i
                     : /(?:tư\s*duy\s*sâu|think\s*deeper|\bthink\b|reasoning)/i;
-            for (const m of menus) {{
-                const byId = Array.from(m.querySelectorAll(testIdSel)).find(isVis);
-                if (byId && byId.getAttribute('aria-haspopup') !== 'menu') {{
-                    byId.click();
-                    return 'clicked';
-                }}
-            }}
-            // Ưu tiên item ở submenu sâu nhất (leaf item không mở submenu con).
+            const selectLeaf = (el) => {{
+                if (el.getAttribute('aria-checked') === 'true') return 'already';
+                triggerClick(el);
+                return 'clicked';
+            }};
+            // Quét từ popover sâu nhất -> ngoài cùng theo 3 tầng: data-testid, svg icon testid, text EN/VI.
             for (let i = menus.length - 1; i >= 0; i -= 1) {{
-                const items = Array.from(menus[i].querySelectorAll('[role="menuitemradio"], [role="menuitem"], .fui-MenuItem')).filter(isVis);
-                const hit = items.find((el) => el.getAttribute('aria-haspopup') !== 'menu' && matchRe.test(el.innerText || el.textContent || ''));
-                if (hit) {{
-                    hit.click();
-                    return 'clicked';
+                const m = menus[i];
+                const byId = Array.from(m.querySelectorAll(testIdSel)).find((el) => isVis(el) && el.getAttribute('aria-haspopup') !== 'menu');
+                if (byId) return selectLeaf(byId);
+                const icon = Array.from(m.querySelectorAll(iconSel)).find(isVis);
+                if (icon) {{
+                    const owner = icon.closest('.fui-MenuItem, [role="menuitem"], [role="menuitemradio"]');
+                    if (owner && isVis(owner) && owner.getAttribute('aria-haspopup') !== 'menu') {{
+                        return selectLeaf(owner);
+                    }}
                 }}
+                const items = Array.from(m.querySelectorAll('[role="menuitemradio"], [role="menuitem"], .fui-MenuItem')).filter(isVis);
+                const hit = items.find((el) => el.getAttribute('aria-haspopup') !== 'menu' && matchRe.test(el.innerText || el.textContent || ''));
+                if (hit) return selectLeaf(hit);
             }}
-            // Nếu chưa thấy leaf item -> thử hover/click dòng cha mở submenu cấp 2 (vd "Tự động >").
+            // Chưa thấy leaf item -> thử mở submenu cấp 2 (dòng cha có aria-haspopup="menu" hoặc icon mũi tên).
             for (const m of menus) {{
                 const items = Array.from(m.querySelectorAll('[role="menuitem"], .fui-MenuItem')).filter(isVis);
-                const parent = items.find((el) => el.getAttribute('aria-haspopup') === 'menu' || el.querySelector('[class*="submenu" i], svg'));
-                if (parent && /(?:tự\s*động|\bauto\b|phản\s*hồi\s*nhanh|tư\s*duy\s*sâu|quick|think)/i.test(parent.innerText || parent.textContent || '')) {{
+                const parent = items.find((el) => {{
+                    const isSub = el.getAttribute('aria-haspopup') === 'menu' || Boolean(el.querySelector('[class*="submenu" i], svg'));
+                    return isSub && /(?:tự\s*động|\bauto\b|phản\s*hồi\s*nhanh|tư\s*duy\s*sâu|quick|think)/i.test(el.innerText || el.textContent || '');
+                }});
+                if (parent) {{
+                    try {{ parent.focus(); }} catch {{}}
                     const r = parent.getBoundingClientRect();
                     const opts = {{ bubbles: true, cancelable: true, view: window, clientX: r.left + r.width / 2, clientY: r.top + r.height / 2 }};
                     for (const name of ['pointerover', 'pointerenter', 'mouseover', 'mouseenter', 'pointermove']) {{
                         try {{ parent.dispatchEvent(new (name.startsWith('pointer') ? PointerEvent : MouseEvent)(name, opts)); }} catch {{}}
                     }}
-                    try {{ parent.click(); }} catch {{}}
+                    triggerClick(parent);
+                    try {{ parent.dispatchEvent(new KeyboardEvent('keydown', {{ key: 'ArrowRight', code: 'ArrowRight', bubbles: true, cancelable: true }})); }} catch {{}}
                     return 'opened_sub';
                 }}
             }}
@@ -245,41 +583,84 @@ pub async fn select_m365_mode(session: &CdpPageSession, mode: M365CapabilityMode
         .ok()
         .and_then(|v| v.as_str().map(String::from))
         .unwrap_or_default();
-    let clicked = if first_res == "clicked" {
-        true
-    } else if first_res == "opened_sub" {
-        tokio::time::sleep(Duration::from_millis(220)).await;
-        session
-            .eval_value(&try_click_item_js, Duration::from_secs(2))
-            .await
-            .ok()
-            .and_then(|v| v.as_str().map(String::from))
-            .as_deref()
-            == Some("clicked")
-    } else {
-        false
+    let clicked = match first_res.as_str() {
+        "clicked" | "already" => true,
+        "opened_sub" => {
+            let sub_deadline = Instant::now() + Duration::from_millis(1_200);
+            let mut found = false;
+            while Instant::now() < sub_deadline {
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                let res = session
+                    .eval_value(&try_click_item_js, Duration::from_secs(2))
+                    .await
+                    .ok()
+                    .and_then(|v| v.as_str().map(String::from))
+                    .unwrap_or_default();
+                if matches!(res.as_str(), "clicked" | "already") {
+                    found = true;
+                    break;
+                }
+            }
+            found
+        }
+        _ => false,
     };
 
-    let _ = session
-        .dispatch_key_event(
-            "keyDown",
-            "Escape",
-            "Escape",
-            Some(27),
-            None,
-            Duration::from_millis(300),
-        )
-        .await;
-    let _ = session
-        .dispatch_key_event(
-            "keyUp",
-            "Escape",
-            "Escape",
-            Some(27),
-            None,
-            Duration::from_millis(300),
-        )
-        .await;
+    if clicked {
+        let verify_deadline = Instant::now() + Duration::from_millis(1_200);
+        while Instant::now() < verify_deadline {
+            let cur_state: serde_json::Value = session
+                .eval_read_state(&check_js)
+                .await
+                .unwrap_or(serde_json::Value::Null);
+            if cur_state
+                .get("already")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            {
+                break;
+            }
+            let still_open = session
+                .eval_value(menu_visible_js, Duration::from_secs(1))
+                .await
+                .ok()
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if !still_open {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    let still_open = session
+        .eval_value(menu_visible_js, Duration::from_secs(1))
+        .await
+        .ok()
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if still_open {
+        let _ = session
+            .dispatch_key_event(
+                "keyDown",
+                "Escape",
+                "Escape",
+                Some(27),
+                None,
+                Duration::from_millis(300),
+            )
+            .await;
+        let _ = session
+            .dispatch_key_event(
+                "keyUp",
+                "Escape",
+                "Escape",
+                Some(27),
+                None,
+                Duration::from_millis(300),
+            )
+            .await;
+    }
     clicked
 }
 
@@ -603,9 +984,7 @@ impl WebTextTurnProvider for M365CopilotAdapter {
         .await?;
 
         let target_mode = resolve_m365_mode(&input.model_slug, input.reasoning_effort.as_deref());
-        if target_mode != M365CapabilityMode::Auto {
-            let _ = select_m365_mode(&session, target_mode).await;
-        }
+        let _ = select_m365_mode(&session, target_mode).await;
 
         let content_json =
             serde_json::to_string(M365_COPILOT_CONTENT).unwrap_or_else(|_| "\"\"".to_string());
@@ -669,32 +1048,7 @@ impl WebTextTurnProvider for M365CopilotAdapter {
             }
         }
 
-        if driver
-            .click_selector(&session, M365_SEND_BUTTON, Duration::from_secs(3))
-            .await
-            .is_err()
-        {
-            let _ = session
-                .dispatch_key_event(
-                    "keyDown",
-                    "Enter",
-                    "Enter",
-                    Some(13),
-                    Some("\r"),
-                    Duration::from_secs(1),
-                )
-                .await;
-            let _ = session
-                .dispatch_key_event(
-                    "keyUp",
-                    "Enter",
-                    "Enter",
-                    Some(13),
-                    None,
-                    Duration::from_secs(1),
-                )
-                .await;
-        }
+        submit_m365_prompt_verified(&session, &driver, baseline_count).await?;
         let time_to_submit_ms = turn_start.elapsed().as_millis() as u64;
         notify_phase(TurnExecutionPhase::Generating);
 
@@ -873,5 +1227,25 @@ mod tests {
             resolve_m365_mode("m365-copilot/think-deeper", None),
             M365CapabilityMode::ThinkDeeper
         );
+    }
+
+    #[test]
+    fn confirms_m365_submit_only_after_attempt_and_signal() {
+        assert!(!is_m365_submit_confirmed(false, 0, true, 2, 1));
+        assert!(!is_m365_submit_confirmed(true, 10, false, 1, 1));
+        assert!(is_m365_submit_confirmed(true, 0, false, 1, 1));
+        assert!(is_m365_submit_confirmed(true, 10, true, 1, 1));
+        assert!(is_m365_submit_confirmed(true, 10, false, 2, 1));
+    }
+
+    #[test]
+    fn m365_send_and_mode_selectors_cover_en_vi_and_new_ui() {
+        assert!(M365_SEND_BUTTON.contains("Send"));
+        assert!(M365_SEND_BUTTON.contains("Submit"));
+        assert!(M365_SEND_BUTTON.contains("Gửi"));
+        assert!(M365_SEND_BUTTON.contains(":not([aria-label*=\"Stop\" i])"));
+        assert!(M365_SEND_BUTTON.contains(":not([aria-label*=\"Dừng\" i])"));
+        assert!(M365_COPILOT_CONTENT.contains(".fai-CopilotMessage__content"));
+        assert!(M365_COPILOT_CONTENT.contains("[data-testid=\"markdown-reply\"]"));
     }
 }
