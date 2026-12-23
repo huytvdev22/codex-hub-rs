@@ -30,6 +30,28 @@ const DEFAULT_MAX_TOTAL_WEBVIEW_TABS: usize = 4;
 const DEFAULT_MAX_IDLE_WEBVIEW_TABS: usize = 2;
 const DEFAULT_WEBVIEW_IDLE_TTL: Duration = Duration::from_secs(8 * 60);
 const LOW_RESOURCE_WEBVIEW_IDLE_TTL: Duration = Duration::from_secs(4 * 60);
+const WORKER_WINDOW_WIDTH: f64 = 560.0;
+const WORKER_WINDOW_HEIGHT: f64 = 740.0;
+const WORKER_MIN_WIDTH: f64 = 460.0;
+const WORKER_MIN_HEIGHT: f64 = 520.0;
+const LOGIN_WINDOW_WIDTH: f64 = 960.0;
+const LOGIN_WINDOW_HEIGHT: f64 = 760.0;
+const LOGIN_MIN_WIDTH: f64 = 640.0;
+const LOGIN_MIN_HEIGHT: f64 = 520.0;
+
+fn resolve_window_dimensions(hide_on_close: bool) -> ((f64, f64), (f64, f64)) {
+    if hide_on_close {
+        (
+            (WORKER_WINDOW_WIDTH, WORKER_WINDOW_HEIGHT),
+            (WORKER_MIN_WIDTH, WORKER_MIN_HEIGHT),
+        )
+    } else {
+        (
+            (LOGIN_WINDOW_WIDTH, LOGIN_WINDOW_HEIGHT),
+            (LOGIN_MIN_WIDTH, LOGIN_MIN_HEIGHT),
+        )
+    }
+}
 
 /// Script giữ `document.visibilityState` = `'visible'` và duy trì `requestAnimationFrame`
 /// qua `setTimeout` khi cửa sổ worker WebView bị ẩn trên macOS/Windows để tránh đóng băng streaming UI.
@@ -864,10 +886,11 @@ impl TauriWebviewHost {
         let key_cb = ProfileKey::new(provider, profile_id);
         let profile_id_cb = profile_id.to_string();
 
+        let ((win_w, win_h), (min_w, min_h)) = resolve_window_dimensions(hide_on_close);
         let mut builder = WebviewWindowBuilder::new(app, label, WebviewUrl::External(parsed))
             .title(title)
-            .inner_size(1200.0, 820.0)
-            .min_inner_size(800.0, 560.0)
+            .inner_size(win_w, win_h)
+            .min_inner_size(min_w, min_h)
             .visible(visible)
             .focused(focused)
             .skip_taskbar(!visible)
@@ -1654,5 +1677,18 @@ mod tests {
         assert!(WEBVIEW_BG_KEEPALIVE_INIT_SCRIPT.contains("visibilityState"));
         assert!(WEBVIEW_BG_KEEPALIVE_INIT_SCRIPT.contains("requestAnimationFrame"));
         assert!(WEBVIEW_BG_KEEPALIVE_INIT_SCRIPT.contains("cancelAnimationFrame"));
+    }
+
+    #[test]
+    fn resolves_compact_worker_window_and_spacious_login_window() {
+        let ((worker_w, worker_h), (worker_min_w, worker_min_h)) = resolve_window_dimensions(true);
+        assert!(worker_w < 768.0);
+        assert_eq!((worker_w, worker_h), (560.0, 740.0));
+        assert_eq!((worker_min_w, worker_min_h), (460.0, 520.0));
+
+        let ((login_w, login_h), (login_min_w, login_min_h)) = resolve_window_dimensions(false);
+        assert!(login_w >= 960.0);
+        assert_eq!((login_w, login_h), (960.0, 760.0));
+        assert_eq!((login_min_w, login_min_h), (640.0, 520.0));
     }
 }

@@ -39,11 +39,22 @@ textarea,
 .ws-diff-body *,
 .ws-term-output,
 .ws-term-output *,
-.page-content pre,
-.page-content code,
-.page-content td {
+.page-container pre,
+.page-container code,
+.page-container td,
+.monitor-embedded-body pre,
+.monitor-embedded-body code,
+.monitor-embedded-body td,
+.diag-detail,
+.diag-detail * {
   user-select: text;
   -webkit-user-select: text;
+}
+
+.diag-detail button,
+.diag-detail button * {
+  user-select: none;
+  -webkit-user-select: none;
 }
 
 /* Scrollbar mảnh kiểu macOS cho cả Light & Dark */

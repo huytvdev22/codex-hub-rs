@@ -19,7 +19,9 @@ use std::convert::Infallible;
 use std::fs;
 use std::io::Read;
 use std::path::{Component, Path as FsPath, PathBuf};
-use std::process::{Command as StdCommand, Stdio};
+#[cfg(not(target_os = "windows"))]
+use std::process::Command as StdCommand;
+use std::process::Stdio;
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, BufReader};

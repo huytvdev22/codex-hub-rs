@@ -13,7 +13,7 @@
 use crate::canned_refusal::is_web_canned_refusal;
 use hub_core::{
     unescape_protocol_brackets, CollaborationMode, WebProtocolErrorCode, CALL_CLOSE, CALL_OPEN,
-    PATCH_CLOSE, PATCH_OPEN, RESP_CLOSE, RESP_OPEN,
+    PATCH_CLOSE, PATCH_OPEN, RESP_CLOSE, RESP_OPEN, STEP_CLOSE, STEP_OPEN,
 };
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -1092,49 +1092,156 @@ pub fn parse_step_note_content(raw: &str) -> Option<ParsedStepNote> {
     None
 }
 
-fn strip_step_notes_raw(body: &str) -> (String, Option<String>) {
-    static RE: OnceLock<Option<Regex>> = OnceLock::new();
-    let Some(re) = RE
-        .get_or_init(|| Regex::new(r"(?is)\[\[STEP\]\](.*?)\[\[/STEP\]\]").ok())
-        .as_ref()
-    else {
-        return (body.to_string(), None);
-    };
+fn find_ascii_ci(haystack: &str, needle: &str) -> Option<usize> {
+    let hb = haystack.as_bytes();
+    let nb = needle.as_bytes();
+    if nb.is_empty() {
+        return Some(0);
+    }
+    if nb.len() > hb.len() {
+        return None;
+    }
+    (0..=hb.len() - nb.len()).find(|&idx| hb[idx..idx + nb.len()].eq_ignore_ascii_case(nb))
+}
 
-    let mut raw_notes = Vec::new();
-    for cap in re.captures_iter(body) {
-        if let Some(m) = cap.get(1) {
-            let trimmed = m.as_str().trim();
-            if !trimmed.is_empty() {
-                raw_notes.push(trimmed.to_string());
+fn is_call_or_patch_open_line(trimmed: &str) -> bool {
+    let bytes = trimmed.as_bytes();
+    let is_call = bytes.len() >= CALL_OPEN.len()
+        && bytes[..CALL_OPEN.len()].eq_ignore_ascii_case(CALL_OPEN.as_bytes());
+    let is_patch = bytes.len() >= PATCH_OPEN.len()
+        && bytes[..PATCH_OPEN.len()].eq_ignore_ascii_case(PATCH_OPEN.as_bytes());
+    is_call || is_patch
+}
+
+fn strip_step_notes_raw(body: &str) -> (String, Option<String>) {
+    let lines: Vec<&str> = body.lines().collect();
+    let mut out_lines: Vec<String> = Vec::with_capacity(lines.len());
+    let mut raw_notes: Vec<String> = Vec::new();
+    let mut active_fence: Option<(char, usize)> = None;
+    let mut i = 0usize;
+
+    while i < lines.len() {
+        let line = lines[i];
+        let trimmed = line.trim();
+
+        if let Some(fence) = active_fence {
+            if is_closing_fence(trimmed, fence.0, fence.1) {
+                active_fence = None;
             }
+            out_lines.push(line.to_string());
+            i += 1;
+            continue;
+        }
+        if let Some(opened) = detect_opening_fence(trimmed) {
+            active_fence = Some(opened);
+            out_lines.push(line.to_string());
+            i += 1;
+            continue;
+        }
+
+        let Some(open_pos) = find_ascii_ci(line, STEP_OPEN) else {
+            out_lines.push(line.to_string());
+            i += 1;
+            continue;
+        };
+
+        let before = &line[..open_pos];
+        let after_open = &line[open_pos + STEP_OPEN.len()..];
+
+        // Case 1a: `[[STEP]]...[[/STEP]]` trên cùng dòng (hỗ trợ nhiều cặp trên 1 dòng).
+        if find_ascii_ci(after_open, STEP_CLOSE).is_some() {
+            let mut remainder = String::from(before);
+            let mut cursor = after_open;
+            let mut matched_closed = false;
+            loop {
+                let Some(close_pos) = find_ascii_ci(cursor, STEP_CLOSE) else {
+                    if matched_closed {
+                        remainder.push_str(cursor);
+                    }
+                    break;
+                };
+                matched_closed = true;
+                let inner = cursor[..close_pos].trim();
+                if !inner.is_empty() {
+                    raw_notes.push(inner.to_string());
+                }
+                let tail = &cursor[close_pos + STEP_CLOSE.len()..];
+                if let Some(next_open) = find_ascii_ci(tail, STEP_OPEN) {
+                    remainder.push_str(&tail[..next_open]);
+                    cursor = &tail[next_open + STEP_OPEN.len()..];
+                } else {
+                    remainder.push_str(tail);
+                    break;
+                }
+            }
+            if !remainder.trim().is_empty() {
+                out_lines.push(remainder);
+            }
+            i += 1;
+            continue;
+        }
+
+        // Case 1b & Case 2: `[[STEP]]` mở nhiều dòng — tìm `[[/STEP]]` hoặc tự đóng ngay trước `[[CALL]]`/`[[PATCH]]`.
+        let mut buf: Vec<&str> = Vec::new();
+        if !after_open.is_empty() {
+            buf.push(after_open);
+        }
+        let mut j = i + 1;
+        let mut closed_explicitly = false;
+        let mut auto_closed_at_tool = false;
+        let mut close_tail: Option<&str> = None;
+
+        while j < lines.len() {
+            let cur = lines[j];
+            let cur_trimmed = cur.trim();
+            if let Some(close_pos) = find_ascii_ci(cur, STEP_CLOSE) {
+                let part = &cur[..close_pos];
+                if !part.is_empty() {
+                    buf.push(part);
+                }
+                let tail = &cur[close_pos + STEP_CLOSE.len()..];
+                if !tail.trim().is_empty() {
+                    close_tail = Some(tail);
+                }
+                closed_explicitly = true;
+                break;
+            }
+            if is_call_or_patch_open_line(cur_trimmed) {
+                auto_closed_at_tool = true;
+                break;
+            }
+            buf.push(cur);
+            j += 1;
+        }
+
+        if closed_explicitly || auto_closed_at_tool {
+            let inner = buf.join("\n").trim().to_string();
+            if !inner.is_empty() {
+                raw_notes.push(inner);
+            }
+            if !before.trim().is_empty() {
+                out_lines.push(before.to_string());
+            }
+            if let Some(tail) = close_tail {
+                out_lines.push(tail.to_string());
+            }
+            i = if closed_explicitly { j + 1 } else { j };
+        } else {
+            // Case 3: thiếu `[[/STEP]]` và không có `[[CALL]]`/`[[PATCH]]` phía sau -> giữ nguyên để không nuốt final answer.
+            out_lines.push(line.to_string());
+            i += 1;
         }
     }
-    let cleaned = re.replace_all(body, "").into_owned();
+
+    let cleaned = out_lines.join("\n");
     let joined = (!raw_notes.is_empty()).then(|| raw_notes.join("\n"));
     (cleaned, joined)
 }
 
 fn strip_step_notes(body: &str) -> (String, Option<String>) {
-    static RE: OnceLock<Option<Regex>> = OnceLock::new();
-    let Some(re) = RE
-        .get_or_init(|| Regex::new(r"(?is)\[\[STEP\]\](.*?)\[\[/STEP\]\]").ok())
-        .as_ref()
-    else {
-        return (body.to_string(), None);
-    };
-
-    let mut notes = Vec::new();
-    for cap in re.captures_iter(body) {
-        if let Some(m) = cap.get(1) {
-            if let Some(step) = extract_current_step_line(m.as_str()) {
-                notes.push(step);
-            }
-        }
-    }
-    let cleaned = re.replace_all(body, "").into_owned();
-    let joined = (!notes.is_empty()).then(|| notes.join("\n"));
-    (cleaned, joined)
+    let (cleaned, raw_note) = strip_step_notes_raw(body);
+    let note = raw_note.and_then(|raw| extract_current_step_line(&raw));
+    (cleaned, note)
 }
 
 fn strip_standalone_proposed_plan_tags(content: &str) -> String {
@@ -1207,30 +1314,92 @@ fn strip_single_inner_fence(raw: &str) -> &str {
     middle.trim_matches(|c| c == '\r' || c == '\n')
 }
 
-/// Khử escape Markdown không hợp lệ trong JSON (`\_`, `\*`, `\[`, `\]`, `\~`) do `htmd` tạo ra.
-/// Giữ nguyên các cặp `\\` thật của JSON.
-fn unescape_markdown_in_json(raw: &str) -> String {
+/// Sửa an toàn các lỗi JSON hay gặp khi Web AI chèn mã dài vào `[[CALL]]`:
+/// - Control character trần (`\n`, `\r`, `\t`, `0x00..=0x1F`) bên trong string JSON.
+/// - Backslash escape thừa do `htmd`/Markdown/Gemini (`\_`, `\*`, `\[`, `\]`, `\~`, `\%`).
+/// - Escape không hợp lệ khác trong string JSON (vd regex `\s`, `\d`, `\.`, `\'`) -> double-escape.
+fn repair_tool_call_json(raw: &str) -> String {
     let bytes = raw.as_bytes();
-    let mut out = String::with_capacity(raw.len());
+    let mut out = String::with_capacity(raw.len() + 16);
+    let mut in_string = false;
     let mut i = 0usize;
+
     while i < bytes.len() {
-        if bytes[i] == b'\\' && i + 1 < bytes.len() {
-            if bytes[i + 1] == b'\\' {
-                out.push_str("\\\\");
-                i += 2;
+        let b = bytes[i];
+        if !in_string {
+            if b == b'"' {
+                in_string = true;
+                out.push('"');
+                i += 1;
                 continue;
             }
-            if matches!(bytes[i + 1], b'_' | b'*' | b'[' | b']' | b'~') {
-                out.push(bytes[i + 1] as char);
-                i += 2;
-                continue;
+            let Some(ch) = raw[i..].chars().next() else {
+                break;
+            };
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+
+        match b {
+            b'"' => {
+                in_string = false;
+                out.push('"');
+                i += 1;
+            }
+            b'\\' => {
+                if i + 1 >= bytes.len() {
+                    out.push_str(r"\\");
+                    i += 1;
+                    continue;
+                }
+                let next = bytes[i + 1];
+                if matches!(next, b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't') {
+                    out.push('\\');
+                    out.push(next as char);
+                    i += 2;
+                } else if next == b'u'
+                    && i + 6 <= bytes.len()
+                    && bytes[i + 2..i + 6].iter().all(|c| c.is_ascii_hexdigit())
+                {
+                    out.push_str(&raw[i..i + 6]);
+                    i += 6;
+                } else if matches!(next, b'_' | b'*' | b'[' | b']' | b'~' | b'%') {
+                    out.push(next as char);
+                    i += 2;
+                } else if let Some(ch) = raw[i + 1..].chars().next() {
+                    out.push_str(r"\\");
+                    out.push(ch);
+                    i += 1 + ch.len_utf8();
+                } else {
+                    out.push_str(r"\\");
+                    i += 1;
+                }
+            }
+            b'\n' => {
+                out.push_str(r"\n");
+                i += 1;
+            }
+            b'\r' => {
+                out.push_str(r"\r");
+                i += 1;
+            }
+            b'\t' => {
+                out.push_str(r"\t");
+                i += 1;
+            }
+            0x00..=0x1F => {
+                out.push_str(&format!("\\u{b:04x}"));
+                i += 1;
+            }
+            _ => {
+                let Some(ch) = raw[i..].chars().next() else {
+                    break;
+                };
+                out.push(ch);
+                i += ch.len_utf8();
             }
         }
-        let Some(ch) = raw[i..].chars().next() else {
-            break;
-        };
-        out.push(ch);
-        i += ch.len_utf8();
     }
     out
 }
@@ -1361,13 +1530,8 @@ fn parse_tool_call_json(
     let val: Value = match serde_json::from_str(raw_json) {
         Ok(v) => v,
         Err(first_err) => {
-            let has_md_escape = raw_json.contains(r"\_")
-                || raw_json.contains(r"\*")
-                || raw_json.contains(r"\[")
-                || raw_json.contains(r"\]")
-                || raw_json.contains(r"\~");
-            if has_md_escape {
-                let recovered = unescape_markdown_in_json(raw_json);
+            let recovered = repair_tool_call_json(raw_json);
+            if recovered != raw_json {
                 serde_json::from_str(&recovered).map_err(|_| {
                     (
                         WebProtocolErrorCode::InvalidToolJson,
@@ -1953,5 +2117,98 @@ mod tests {
             }
             other => panic!("Kỳ vọng Checklist từ step_note escaped, nhận: {other:?}"),
         }
+    }
+
+    #[test]
+    fn strips_unclosed_step_note_before_call_and_patch_without_leaking_commentary() {
+        let with_call = "[[RESP]]\n[[STEP]]\n- Mục tiêu: Tạo trang HTML demo\n- Tiến độ: Khảo sát thư mục\n- Bước trước: Không có\n- Bước này: Liệt kê tệp\n[[CALL]]{\"name\":\"exec_command\",\"arguments\":{\"cmd\":\"ls -la\"}}[[/CALL]]\n[[/RESP]]";
+        match StrictResponseParser::parse(with_call) {
+            StrictWebResponseResult::ToolCalls {
+                calls,
+                commentary,
+                step_note,
+                ..
+            } => {
+                assert_eq!(calls.len(), 1);
+                assert_eq!(calls[0].name, "exec_command");
+                assert!(commentary.is_none());
+                assert!(step_note
+                    .as_deref()
+                    .is_some_and(|n| n.contains("Mục tiêu: Tạo trang HTML demo")));
+            }
+            other => panic!("Kỳ vọng ToolCalls không rò commentary, nhận: {other:?}"),
+        }
+
+        let with_patch = "[[RESP]]\n[[STEP]]\n- Mục tiêu: Tạo file mới\n- Bước này: Ghi demo-page.html\n[[PATCH]]\n*** Begin Patch\n*** Add File: demo-page.html\n+<!DOCTYPE html>\n*** End Patch\n[[/PATCH]]\n[[/RESP]]";
+        match StrictResponseParser::parse(with_patch) {
+            StrictWebResponseResult::ToolCalls {
+                calls,
+                commentary,
+                step_note,
+                ..
+            } => {
+                assert_eq!(calls.len(), 1);
+                assert_eq!(calls[0].name, "apply_patch");
+                assert!(commentary.is_none());
+                assert!(step_note
+                    .as_deref()
+                    .is_some_and(|n| n.contains("Ghi demo-page.html")));
+            }
+            other => panic!("Kỳ vọng ToolCalls apply_patch không rò commentary, nhận: {other:?}"),
+        }
+
+        let unclosed_final =
+            "[[RESP]]\n[[STEP]]\nDòng này không có thẻ đóng hay tool call.\n[[/RESP]]";
+        match StrictResponseParser::parse(unclosed_final) {
+            StrictWebResponseResult::FinalAnswer { content, .. } => {
+                assert!(content.contains("Dòng này không có thẻ đóng hay tool call."));
+            }
+            other => panic!("Kỳ vọng giữ nguyên FinalAnswer, nhận: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn repairs_raw_newline_and_percent_and_regex_escapes_in_call_json() {
+        let with_newline = "[[RESP]]\n[[CALL]]{\"name\":\"exec_command\",\"arguments\":{\"cmd\":\"echo <h3>\n<button>Hi</button>\"}}[[/CALL]]\n[[/RESP]]";
+        match StrictResponseParser::parse(with_newline) {
+            StrictWebResponseResult::ToolCalls { calls, .. } => {
+                assert_eq!(calls.len(), 1);
+                assert_eq!(calls[0].arguments["cmd"], "echo <h3>\n<button>Hi</button>");
+            }
+            other => panic!("Kỳ vọng sửa thành công newline trần trong JSON, nhận: {other:?}"),
+        }
+
+        let with_percent = r#"[[RESP]]
+[[CALL]]{"name":"exec_command","arguments":{"cmd":"tabs[(i + 1) \% tabs.length]"}}[[/CALL]]
+[[/RESP]]"#;
+        match StrictResponseParser::parse(with_percent) {
+            StrictWebResponseResult::ToolCalls { calls, .. } => {
+                assert_eq!(calls.len(), 1);
+                assert_eq!(calls[0].arguments["cmd"], "tabs[(i + 1) % tabs.length]");
+            }
+            other => panic!("Kỳ vọng sửa thành công \\% trong JSON, nhận: {other:?}"),
+        }
+
+        let with_regex = r#"[[RESP]]
+[[CALL]]{"name":"exec_command","arguments":{"cmd":"const re = /^\s+\d+\.js$/;"}}[[/CALL]]
+[[/RESP]]"#;
+        match StrictResponseParser::parse(with_regex) {
+            StrictWebResponseResult::ToolCalls { calls, .. } => {
+                assert_eq!(calls.len(), 1);
+                assert_eq!(calls[0].arguments["cmd"], r"const re = /^\s+\d+\.js$/;");
+            }
+            other => panic!("Kỳ vọng sửa thành công regex escape trong JSON, nhận: {other:?}"),
+        }
+
+        let structurally_broken = r#"[[RESP]]
+[[CALL]]{"name":"exec_command","arguments":{"cmd":"ls"[[/CALL]]
+[[/RESP]]"#;
+        assert!(matches!(
+            StrictResponseParser::parse(structurally_broken),
+            StrictWebResponseResult::ProtocolError {
+                code: WebProtocolErrorCode::InvalidToolJson,
+                ..
+            }
+        ));
     }
 }

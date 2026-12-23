@@ -111,7 +111,7 @@ pub fn build_assistant_protocol_for_tools(
         );
     }
     let apply_patch_block = if has_apply_patch {
-        "\n   - Tạo/sửa file bằng `[[PATCH]]` (công cụ `apply_patch`, mỗi lượt 1 file, giữ đúng 100% thụt lề, file mới dùng `*** Add File:` kèm `+` mỗi dòng):\n\
+        "\n   - Tạo/sửa file bằng `[[PATCH]]` (công cụ `apply_patch`, mỗi lượt 1 file, giữ đúng 100% thụt lề, file mới dùng `*** Add File:` kèm `+` mỗi dòng). Luôn ưu tiên `[[PATCH]]` khi tạo/sửa file code dài — KHÔNG nhồi cả file vào `exec_command` (`cat <<'EOF'`) để tránh lỗi escape JSON:\n\
      ````markdown\n\
      [[RESP]]\n\
      [[PATCH]]\n\

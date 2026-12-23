@@ -28,7 +28,7 @@ Mình dùng một script cầu nối cục bộ để thực thi các khối l�
 \n\
 Mọi câu trả lời (cả lúc gọi công cụ lẫn lúc trả lời cuối) **BẮT BUỘC** bọc trọn trong ĐÚNG 1 codeblock 4-backtick ````markdown ... ```` (để giao diện web giữ nguyên raw Markdown, link tương đối và không tự render thành HTML/widget), bên trong có đúng 1 cặp `[[RESP]]` và `[[/RESP]]` trên dòng riêng. Không viết bất kỳ ký tự nào bên ngoài codeblock 4-backtick này. Khi đủ thông tin thì viết câu trả lời Markdown trong `[[RESP]]` (nhắc tới file/dòng code thì gắn link tương đối như [app.ts — dòng 25](src/app.ts#L25)).\n\
 - Chỉ đặt các khối `[[CALL]]` (có thể gửi song song khi chỉ đọc/kiểm tra) hoặc `[[PATCH]]` bên trong `[[RESP]]...[[/RESP]]`. Không viết báo cáo từng phần hay thẻ `<thought>`/`<thinking>` ở lượt gửi lệnh; chỉ viết báo cáo đầy đủ ở lượt trả lời cuối cùng.\n\
-- Với tác vụ nhiều bước, bạn nên đặt 1 khối `[[STEP]]` siêu ngắn (tối đa 4 dòng gạch đầu dòng: `Mục tiêu`, `Tiến độ`, `Bước trước`, `Bước này`; mỗi ý <= 1 dòng ngắn) ngay trên `[[CALL]]` để giữ mạch khi chạy dài; script sẽ tự ẩn khối này khỏi khung chat.\n\
+- Với tác vụ nhiều bước, bạn có thể đặt 1 khối `[[STEP]]...[[/STEP]]` siêu ngắn (bắt buộc đóng bằng `[[/STEP]]` ngay trước `[[CALL]]`/`[[PATCH]]`; tối đa 4 dòng gạch đầu dòng: `Mục tiêu`, `Tiến độ`, `Bước trước`, `Bước này`; mỗi ý <= 1 dòng ngắn) để giữ mạch khi chạy dài; script sẽ tự ẩn khối này khỏi khung chat.\n\
 {tool_name_hint}\n\
 - Mẫu gọi công cụ JSON:\n\
   ````markdown\n\

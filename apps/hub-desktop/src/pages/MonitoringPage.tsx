@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { ExternalLink, Play, RefreshCw, Search, Square, Trash2 } from "lucide-react";
+import { Copy, ExternalLink, Play, RefreshCw, Search, Square, Trash2 } from "lucide-react";
 import {
   PhaseBreakdownBar,
   RecentLatencyChart,
@@ -635,7 +635,7 @@ export function MonitoringPage({
 
           {selectedDiag && (
             <div
-              className="card"
+              className="card diag-detail"
               style={{
                 background: "var(--color-bg-elevated)",
                 display: "flex",
@@ -647,6 +647,20 @@ export function MonitoringPage({
                 <div className="row" style={{ gap: 8 }}>
                   <strong className="mono">{selectedDiag.id}</strong>
                   <span className="badge neutral">{selectedDiag.category ?? "response"}</span>
+                  <button
+                    className="btn"
+                    title="Copy ID"
+                    onClick={async () => {
+                      try {
+                        await navigator.clipboard.writeText(selectedDiag.id);
+                        notify(`Đã sao chép ID: ${selectedDiag.id}`);
+                      } catch (e) {
+                        notify(`Không sao chép được ID: ${(e as Error).message}`);
+                      }
+                    }}
+                  >
+                    <Copy size={13} /> Copy ID
+                  </button>
                 </div>
                 <div className="row" style={{ gap: 8 }}>
                   {selectedDiag.traceFilePath && (
@@ -676,7 +690,24 @@ export function MonitoringPage({
               )}
               <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
                 <div>
-                  <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 4 }}>Raw Response</div>
+                  <div className="between" style={{ marginBottom: 4 }}>
+                    <div style={{ fontSize: 12, fontWeight: 600 }}>Raw Response</div>
+                    <button
+                      className="btn"
+                      title="Copy Raw Response"
+                      onClick={async () => {
+                        const raw = selectedDiag.rawResponse ?? selectedDiag.rawResponsePreview ?? "";
+                        try {
+                          await navigator.clipboard.writeText(raw);
+                          notify(`Đã sao chép Raw Response (${raw.length} ký tự).`);
+                        } catch (e) {
+                          notify(`Không sao chép được Raw Response: ${(e as Error).message}`);
+                        }
+                      }}
+                    >
+                      <Copy size={12} /> Copy Raw
+                    </button>
+                  </div>
                   <pre
                     className="mono"
                     style={{
