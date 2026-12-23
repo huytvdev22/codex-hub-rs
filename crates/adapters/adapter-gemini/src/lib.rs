@@ -311,15 +311,26 @@ impl GeminiAdapter {
             model_slug: input.model_slug.clone(),
             reasoning_effort: GeminiThinkingEffort::parse(input.reasoning_effort.as_deref()),
         };
+        let is_auto_model = input.model_slug.is_empty()
+            || input.model_slug.eq_ignore_ascii_case("auto")
+            || input.model_slug.eq_ignore_ascii_case("gemini/auto");
+        let skip_picker_on_retained_auto =
+            !should_nav && input.existing_conversation_id.is_some() && is_auto_model;
         let model_select_start = Instant::now();
-        let _ = GeminiCapabilityPicker::ensure_capability(
-            session,
-            &driver,
-            &target_cap,
-            &surface.profile_id,
-        )
-        .await?;
-        let model_select_ms = model_select_start.elapsed().as_millis() as u64;
+        if !skip_picker_on_retained_auto {
+            let _ = GeminiCapabilityPicker::ensure_capability(
+                session,
+                &driver,
+                &target_cap,
+                &surface.profile_id,
+            )
+            .await?;
+        }
+        let model_select_ms = if skip_picker_on_retained_auto {
+            0
+        } else {
+            model_select_start.elapsed().as_millis() as u64
+        };
         if let Some(sink) = phase_sink {
             sink.on_model_selected(model_select_ms);
             sink.on_phase(TurnExecutionPhase::Submitting);

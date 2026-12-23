@@ -264,11 +264,11 @@ impl GeminiCapabilityPicker {
                 .await
                 .unwrap_or(false);
             if !is_open_after_fallback {
-                if is_auto_target && target.reasoning_effort.is_none() {
+                if is_auto_target {
                     return Ok(GeminiCapabilityResult {
                         fast_path_hit: false,
                         model_selected: true,
-                        thinking_selected: true,
+                        thinking_selected: target.reasoning_effort.is_none(),
                     });
                 }
                 return Err(HubError::Upstream(format!(
@@ -366,10 +366,12 @@ impl GeminiCapabilityPicker {
                         .unwrap_or(false);
                     if !matched_after_fallback && !menu_closed_after_fallback {
                         close_menu_escape(session).await;
-                        return Err(HubError::Upstream(format!(
-                            "Không bấm được mục model '{}' trong Mode Picker: {click_err}",
-                            target.model_slug
-                        )));
+                        if !is_auto_target {
+                            return Err(HubError::Upstream(format!(
+                                "Không bấm được mục model '{}' trong Mode Picker: {click_err}",
+                                target.model_slug
+                            )));
+                        }
                     }
                 }
                 model_selected = true;
