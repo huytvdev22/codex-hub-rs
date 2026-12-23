@@ -183,7 +183,7 @@ pub(crate) fn build_copy_click_js_for_baseline(baseline: &GeminiResponseBaseline
   const latestResp = found.resp;
   if (!latestResp) return {{ clicked: false, usedCodeCopy: false, singleCodeBlock: false }};
 
-  __codexScrollToBottom(latestResp);
+  __codexScrollToBottom(latestResp, true);
   const panel = __getAnswerPanel(latestResp) || latestResp;
 
   const outerCodeBlocks = Array.from(panel.querySelectorAll({code_block_sel}))

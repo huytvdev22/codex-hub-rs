@@ -17,12 +17,14 @@ interface ChatMessageNavigatorProps {
   onToggleBookmark: (userMsgId: number) => void;
 }
 
-function tickWidth(isActive: boolean, isHovered: boolean, index: number, total: number): number {
-  if (isActive || isHovered) return 24;
-  if (total <= 1) return 14;
-  // Tạo nhịp độ dài tinh tế giống minimap mẫu của ChatGPT/Codex.
-  const pattern = [10, 14, 18, 13, 16];
-  return pattern[index % pattern.length];
+function computeTickWidth(idx: number, hoveredIdx: number): number {
+  if (hoveredIdx < 0) return 6;
+  const dist = Math.abs(idx - hoveredIdx);
+  if (dist === 0) return 26;
+  if (dist === 1) return 19;
+  if (dist === 2) return 13;
+  if (dist === 3) return 9;
+  return 6;
 }
 
 export function ChatMessageNavigator({
@@ -57,8 +59,10 @@ export function ChatMessageNavigator({
 
   // Giới hạn tối đa 28 vạch mới nhất để không tràn chiều cao màn hình.
   const visibleTurns = turns.length > 28 ? turns.slice(turns.length - 28) : turns;
-  const hoveredTurn =
-    hoveredId !== null ? visibleTurns.find((x) => x.userMsgId === hoveredId) ?? null : null;
+  const hoveredIdx =
+    hoveredId !== null ? visibleTurns.findIndex((x) => x.userMsgId === hoveredId) : -1;
+  const hoveredTurn = hoveredIdx >= 0 ? visibleTurns[hoveredIdx] : null;
+  const previewParagraphs = hoveredTurn ? hoveredTurn.assistantPreviewLines.slice(0, 2) : [];
 
   return (
     <nav
@@ -72,12 +76,14 @@ export function ChatMessageNavigator({
           const isActive = turn.userMsgId === activeTurnId;
           const isHovered = turn.userMsgId === hoveredId;
           const isBookmarked = bookmarkedIds.has(turn.userMsgId);
-          const w = tickWidth(isActive, isHovered, idx, visibleTurns.length);
+          const dist = hoveredIdx >= 0 ? Math.abs(idx - hoveredIdx) : -1;
+          const isNear = dist > 0 && dist <= 2;
+          const w = computeTickWidth(idx, hoveredIdx);
           return (
             <button
               key={turn.userMsgId}
               type="button"
-              className={`chat-msg-nav-tick${isActive ? " is-active" : ""}${isHovered ? " is-hovered" : ""}${isBookmarked ? " is-bookmarked" : ""}`}
+              className={`chat-msg-nav-tick${isActive ? " is-active" : ""}${isHovered ? " is-hovered" : ""}${isNear ? " is-near" : ""}${isBookmarked ? " is-bookmarked" : ""}`}
               aria-label={turn.userText}
               onMouseEnter={() => {
                 clearCloseTimer();
@@ -138,7 +144,7 @@ export function ChatMessageNavigator({
               />
             </button>
           </div>
-          {hoveredTurn.assistantPreviewLines.length > 0 && (
+          {previewParagraphs.length > 0 && (
             <button
               type="button"
               className="chat-nav-preview-body"
@@ -147,7 +153,7 @@ export function ChatMessageNavigator({
                 setHoveredId(null);
               }}
             >
-              {hoveredTurn.assistantPreviewLines.map((line, i) => (
+              {previewParagraphs.map((line, i) => (
                 <div key={i} className="chat-nav-preview-line">
                   {line}
                 </div>

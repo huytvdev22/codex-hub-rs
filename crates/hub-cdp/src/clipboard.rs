@@ -6,34 +6,53 @@ use hub_core::HubError;
 use serde_json::json;
 use std::time::{Duration, Instant};
 
-/// Đoạn JS helper dùng chung cho mọi provider: ép nhẹ layout reflow và cuộn toàn bộ
-/// container cuộn cha + chính phần tử phản hồi xuống đáy (bắt buộc để `WKWebView` / Chrome
-/// hiển thị action footer & nút Copy của các phản hồi rất dài như tệp `.srt`).
-pub const JS_SCROLL_ELEMENT_TO_BOTTOM: &str = r#"const __codexScrollToBottom = (el) => {
+/// Đoạn JS helper dùng chung cho mọi provider: ép nhẹ layout reflow và chỉ cuộn xuống đơn điệu
+/// khi đáy phần tử phản hồi thực sự tràn khỏi vùng nhìn thấy (kèm đệm 72px để `WKWebView` / Chrome
+/// layout action footer & nút Copy của phản hồi dài như tệp `.srt`), tuyệt đối không dùng
+/// `scrollIntoView` hay gán cứng `scrollTop = scrollHeight` gây giật lên/xuống khi poll.
+pub const JS_SCROLL_ELEMENT_TO_BOTTOM: &str = r#"const __codexScrollToBottom = (el, force = false) => {
   if (!el) return;
   try {
-    void el.offsetHeight;
-    let cur = el;
-    let scrolledAny = false;
+    const elHeight = el.offsetHeight;
+    let scroller = null;
+    let cur = el.parentElement;
     while (cur && cur !== document.body && cur !== document.documentElement) {
       try {
         const st = getComputedStyle(cur);
         const oy = st.overflowY;
         if ((oy === 'auto' || oy === 'scroll' || oy === 'overlay') && cur.scrollHeight > cur.clientHeight + 8) {
-          cur.scrollTop = cur.scrollHeight;
-          scrolledAny = true;
+          const r = cur.getBoundingClientRect();
+          if (r.height > 0) {
+            scroller = cur;
+            break;
+          }
         }
       } catch {}
       cur = cur.parentElement;
     }
-    if (!scrolledAny) {
-      const se = document.scrollingElement || document.documentElement;
-      if (se && se.scrollHeight > se.clientHeight + 8) {
-        se.scrollTop = se.scrollHeight;
-      }
+    const targetScroller = scroller || document.scrollingElement || document.documentElement;
+    if (!targetScroller || targetScroller.scrollHeight <= targetScroller.clientHeight + 8) return;
+    const sig = elHeight + ':' + targetScroller.scrollHeight;
+    if (!force && el.__codexLastScrollSig === sig) return;
+    el.__codexLastScrollSig = sig;
+    const elRect = el.getBoundingClientRect();
+    if (elRect.width <= 0 && elRect.height <= 0) return;
+    const winH = window.innerHeight || 0;
+    let viewBottom = 0;
+    if (scroller) {
+      const scRect = scroller.getBoundingClientRect();
+      viewBottom = winH > 0 ? Math.min(scRect.bottom, winH) : scRect.bottom;
+    } else {
+      viewBottom = winH || targetScroller.clientHeight || 0;
     }
-    if (typeof el.scrollIntoView === 'function') {
-      el.scrollIntoView({ block: 'end', behavior: 'instant' });
+    if (viewBottom <= 0) return;
+    const overflow = (elRect.bottom + 72) - viewBottom;
+    if (overflow > 8) {
+      const maxTop = Math.max(0, targetScroller.scrollHeight - targetScroller.clientHeight);
+      const nextTop = Math.min(maxTop, targetScroller.scrollTop + Math.ceil(overflow));
+      if (nextTop > targetScroller.scrollTop + 2) {
+        targetScroller.scrollTop = nextTop;
+      }
     }
   } catch {}
 };"#;
@@ -309,11 +328,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn scroll_helper_handles_containers_and_scroll_into_view() {
+    fn scroll_helper_scrolls_monotonically_without_scroll_into_view() {
         assert!(JS_SCROLL_ELEMENT_TO_BOTTOM.contains("__codexScrollToBottom"));
+        assert!(JS_SCROLL_ELEMENT_TO_BOTTOM.contains("getBoundingClientRect"));
         assert!(JS_SCROLL_ELEMENT_TO_BOTTOM.contains("scrollHeight"));
-        assert!(JS_SCROLL_ELEMENT_TO_BOTTOM.contains("scrollIntoView"));
         assert!(JS_SCROLL_ELEMENT_TO_BOTTOM.contains("offsetHeight"));
+        assert!(JS_SCROLL_ELEMENT_TO_BOTTOM.contains("__codexLastScrollSig"));
+        assert!(!JS_SCROLL_ELEMENT_TO_BOTTOM.contains("scrollIntoView"));
     }
 
     #[test]

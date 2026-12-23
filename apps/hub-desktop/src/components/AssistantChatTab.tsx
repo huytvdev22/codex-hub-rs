@@ -1346,9 +1346,25 @@ export function AssistantChatTab({
       const previewLines = assistantText
         .replace(/```[\s\S]*?```/g, "")
         .split("\n")
-        .map((line) => line.replace(/^#+\s*/, "").replace(/\*\*/g, "").trim())
+        .filter((line) => !/^\s*\|?(?:\s*:?-+:?\s*\|)+\s*:?-*:?\s*$/.test(line))
+        .map((line) =>
+          line
+            .replace(/^\s*#{1,6}\s+/, "")
+            .replace(/^\s*>\s?/, "")
+            .replace(/^\s*(?:[-*•+]|\d+[.)])\s+/, "")
+            .replace(/\[([^\]]+)\]\(([^)]+)\)/g, "$1")
+            .replace(/`([^`]*)`/g, "$1")
+            .replace(/`/g, "")
+            .replace(/\*\*|__|~~/g, "")
+            .replace(/^\s*\|/, "")
+            .replace(/\|\s*$/, "")
+            .replace(/\s*\|\s*/g, " · ")
+            .replace(/\s+/g, " ")
+            .trim(),
+        )
         .filter((line) => line.length > 0)
-        .slice(0, 3);
+        .slice(0, 2)
+        .map((line) => (line.length > 140 ? `${line.slice(0, 140)}…` : line));
       out.push({
         userMsgId: cur.id,
         userText: userText.length > 80 ? `${userText.slice(0, 80)}…` : userText,
@@ -3365,14 +3381,16 @@ export function AssistantChatTab({
 
         {/* Vùng tin nhắn + Lazy Load */}
         <div className="chat-messages-stage">
-          <ChatMessageNavigator
-            turns={chatTurnAnchors}
-            activeTurnId={activeTurnId}
-            bookmarkedIds={activeBookmarks}
-            isVi={isVi}
-            onJumpTo={jumpToMessage}
-            onToggleBookmark={toggleBookmark}
-          />
+          {!sidePaneOpen && (
+            <ChatMessageNavigator
+              turns={chatTurnAnchors}
+              activeTurnId={activeTurnId}
+              bookmarkedIds={activeBookmarks}
+              isVi={isVi}
+              onJumpTo={jumpToMessage}
+              onToggleBookmark={toggleBookmark}
+            />
+          )}
           <div
             ref={messagesContainerRef}
             className="chat-messages"
