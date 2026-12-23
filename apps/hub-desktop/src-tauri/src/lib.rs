@@ -145,8 +145,19 @@ async fn pick_project_folder() -> Result<Option<String>, String> {
     .map_err(|e| format!("Lỗi tác vụ chọn thư mục: {e}"))?
 }
 
+fn configure_main_window_chrome(win: &tauri::WebviewWindow) {
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = win.set_decorations(false);
+        let _ = win.set_shadow(true);
+    }
+    #[cfg(target_os = "macos")]
+    let _ = win;
+}
+
 fn open_or_recreate_main_window(app_handle: &tauri::AppHandle) {
     if let Some(win) = app_handle.get_webview_window("main") {
+        configure_main_window_chrome(&win);
         let _ = win.show();
         let _ = win.set_focus();
         return;
@@ -163,10 +174,13 @@ fn open_or_recreate_main_window(app_handle: &tauri::AppHandle) {
             let builder = builder
                 .title_bar_style(tauri::TitleBarStyle::Overlay)
                 .hidden_title(true);
+            #[cfg(not(target_os = "macos"))]
+            let builder = builder.decorations(false).shadow(true);
             builder.build()
         }
     };
     if let Ok(win) = built {
+        configure_main_window_chrome(&win);
         let _ = win.show();
         let _ = win.set_focus();
     }
@@ -320,6 +334,9 @@ pub fn run() {
             {
                 // Gắn AppHandle vào TauriWebviewHost trước khi mở HTTP listener để mọi request dùng được ngay.
                 server_wv.attach_app_handle(app.handle().clone());
+                if let Some(main_win) = app.get_webview_window("main") {
+                    configure_main_window_chrome(&main_win);
+                }
 
                 let handle_for_exit = app.handle().clone();
                 let quit_for_exit = server_quit.clone();

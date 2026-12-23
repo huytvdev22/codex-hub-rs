@@ -152,6 +152,11 @@ export function applyThemeMode(mode: ThemeMode): ResolvedTheme {
   root.dataset.themeSwitching = "1";
   root.dataset.theme = resolved;
   root.style.colorScheme = resolved;
+  if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
+    void import("@tauri-apps/api/window")
+      .then(({ getCurrentWindow }) => getCurrentWindow().setTheme(resolved))
+      .catch(() => undefined);
+  }
   if (typeof window !== "undefined") {
     window.requestAnimationFrame(() => {
       window.requestAnimationFrame(() => {

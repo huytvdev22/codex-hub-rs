@@ -11,6 +11,7 @@ import {
   X,
 } from "lucide-react";
 import { OnboardingModal } from "./components/OnboardingModal";
+import { WindowControls } from "./components/WindowControls";
 import { getApiBaseUrl, getGatewayInfo, HealthzResponse, hubApi, UiState } from "./lib/api";
 import { I18nProvider, Lang, useI18n } from "./lib/i18n";
 import { cycleThemeMode, useThemeMode } from "./lib/theme";
@@ -242,7 +243,7 @@ function AppShell() {
 
   return (
     <div className={`app-shell ${isMac ? "is-macos" : ""}`}>
-      {/* Thanh tiêu đề duy nhất 38px (macOS Overlay Titlebar, đồng bộ Light/Dark) */}
+      {/* Thanh tiêu đề duy nhất 38px (macOS Overlay / Windows Custom Controls, đồng bộ Light/Dark) */}
       <header className="window-topbar" data-tauri-drag-region>
         <div className="topbar-left" data-tauri-drag-region>
           <span className="topbar-brand-dot" aria-hidden="true">
@@ -285,6 +286,7 @@ function AppShell() {
               <span className="mono topbar-version">v{health?.version ?? "1.7.2"}</span>
             </>
           )}
+          {!isMac && <WindowControls lang={lang} />}
         </div>
       </header>
 
