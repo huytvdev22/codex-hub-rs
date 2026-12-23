@@ -1,28 +1,26 @@
-//! Bộ phân tích phản hồi `<webResponse>` nghiêm ngặt (`O(n)`, không dùng backreference regex).
+//! Bộ phân tích phản hồi `[[RESP]]` nghiêm ngặt (`O(n)`, không dùng backreference regex).
 //!
 //! Xử lý đầy đủ các tình huống thực chiến trên Gemini Web và các web AI khác:
-//! - Bọc ```` ````markdown ````, ```` ```webResponse ```` (#167), ```` ```xml ```` (#145), inline backtick (#148).
-//! - Lồng codeblock 3-backtick con chứa ví dụ `</webResponse>` hoặc `<tool_call>` (#132, #228).
-//! - Đuôi nhiễu ngắn dính sau fence đóng trên Gemini (`</webResponse>\n```` Grok`) (#190).
+//! - Thẻ `[[RESP]]...[[/RESP]]` trực tiếp (không cần outer fence) hoặc bọc ```` ````markdown ```` / ```` ```resp ```` (#167).
+//! - Khử backslash escape do `htmd` chèn (`\[\[RESP\]\]`, `\[\[CALL]]`).
+//! - Lồng codeblock 3-backtick con chứa ví dụ `[[/RESP]]` hoặc `[[CALL]]` (#132, #228).
+//! - Đuôi nhiễu ngắn dính sau fence đóng trên Gemini (`[[/RESP]]\n```` Grok`) (#190).
 //! - Câu từ chối mẫu (`CannedRefusal`, #191).
 //! - Lời dẫn `commentary` trước tool call (#131/#136), chặn văn bản báo cáo sau tool call (#140).
 //! - Hậu kiểm grammar `apply_patch` và phát hiện dòng gộp do `$...$` (#196).
 //! - Bóc fence JSON và kiểm tra hợp lệ ở chế độ `StructuredJsonOutput` (#134).
 
 use crate::canned_refusal::is_web_canned_refusal;
-use hub_core::{CollaborationMode, WebProtocolErrorCode};
+use hub_core::{
+    unescape_protocol_brackets, CollaborationMode, WebProtocolErrorCode, CALL_CLOSE, CALL_OPEN,
+    PATCH_CLOSE, PATCH_OPEN, RESP_CLOSE, RESP_OPEN,
+};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::OnceLock;
 
-const ROOT_OPEN: &str = "<webResponse>";
-const ROOT_CLOSE: &str = "</webResponse>";
-const TOOL_OPEN: &str = "<tool_call>";
-const TOOL_CLOSE: &str = "</tool_call>";
-const PATCH_CLOSE: &str = "</custom_tool_call>";
-
-/// Trạng thái từng mục trong checklist tiến độ `<step_note>`.
+/// Trạng thái từng mục trong checklist tiến độ `[[STEP]]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StepChecklistStatus {
@@ -40,7 +38,7 @@ pub struct StepChecklistItem {
     pub status: StepChecklistStatus,
 }
 
-/// Kết quả phân tích nội dung bên trong thẻ `<step_note>...</step_note>`.
+/// Kết quả phân tích nội dung bên trong thẻ `[[STEP]]...[[/STEP]]`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ParsedStepNote {
@@ -52,7 +50,7 @@ pub enum ParsedStepNote {
     Focus { text: String },
 }
 
-/// Một lời gọi công cụ hợp lệ đã bóc ra từ `<webResponse>`.
+/// Một lời gọi công cụ hợp lệ đã bóc ra từ `[[RESP]]`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StrictWebToolCall {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -85,7 +83,7 @@ pub enum StrictWebResponseResult {
     },
 }
 
-/// Bộ phân tích phản hồi `<webResponse>`.
+/// Bộ phân tích phản hồi `[[RESP]]`.
 pub struct StrictResponseParser;
 
 impl StrictResponseParser {
@@ -135,7 +133,7 @@ impl StrictResponseParser {
             );
         }
 
-        // 2. Bóc transport fence ngoài cùng (hỗ trợ ````markdown, ```webResponse, ```xml, inline, trailing noise).
+        // 2. Bóc transport fence ngoài cùng (đồng thời khử escape `\[\[RESP\]\]` từ `htmd`).
         let has_transport_fence = has_complete_transport_fence(trimmed);
         let unwrapped = unwrap_transport_fence(trimmed);
 
@@ -144,14 +142,14 @@ impl StrictResponseParser {
             return parse_structured_json(raw_response, &unwrapped, expected_schema, strict);
         }
 
-        // 4. Tìm các khối `<webResponse>...</webResponse>` ở ngoài cùng (bỏ qua codeblock con & apply_patch).
+        // 4. Tìm các khối `[[RESP]]...[[/RESP]]` ở ngoài cùng (bỏ qua codeblock con & apply_patch).
         let envelopes = match extract_top_level_envelopes(&unwrapped) {
             Ok(list) => list,
             Err((code, msg)) => {
-                // Cứu hộ an toàn cho trường hợp final answer chứa nested codeblock bị nuốt `</webResponse>`.
+                // Cứu hộ an toàn cho trường hợp final answer chứa nested codeblock bị nuốt `[[/RESP]]`.
                 if code == WebProtocolErrorCode::MissingResponseEnvelope {
                     let markers = detect_reserved_control_markers(&unwrapped);
-                    if markers.len() == 1 && markers[0] == "<webResponse>" {
+                    if markers.len() == 1 && markers[0] == RESP_OPEN {
                         if let Some(salvaged) =
                             salvage_swallowed_closing_envelope_for_final_answer(trimmed, &unwrapped)
                         {
@@ -176,7 +174,7 @@ impl StrictResponseParser {
                 raw_response,
                 WebProtocolErrorCode::MultipleResponseEnvelopes,
                 format!(
-                    "Phát hiện {} khối <webResponse> độc lập; chỉ được phép đúng 1 khối.",
+                    "Phát hiện {} khối {RESP_OPEN} độc lập; chỉ được phép đúng 1 khối.",
                     envelopes.len()
                 ),
             );
@@ -188,10 +186,10 @@ impl StrictResponseParser {
             // Strict Actions, Tolerant Answers (theo chuẩn `strict-response-parser.ts`):
             // - Không cho phép reserved control marker trần lọt xuống final answer.
             // - Chặn câu từ chối mẫu (`CannedRefusal`) sau khi bóc fence.
-            // - Final answer được phép bỏ `<webResponse>`, nhưng BẮT BUỘC phải có 4-backtick transport fence.
+            // - Final answer được phép bỏ `[[RESP]]`, nhưng BẮT BUỘC phải có 4-backtick transport fence.
             let markers = detect_reserved_control_markers(&unwrapped);
             if !markers.is_empty() {
-                if markers.len() == 1 && markers[0] == "<webResponse>" {
+                if markers.len() == 1 && markers[0] == RESP_OPEN {
                     if let Some(salvaged) =
                         salvage_swallowed_closing_envelope_for_final_answer(trimmed, &unwrapped)
                     {
@@ -220,7 +218,7 @@ impl StrictResponseParser {
                     raw_response,
                     WebProtocolErrorCode::MissingResponseEnvelope,
                     format!(
-                        "Phản hồi chứa reserved control marker ({}) nhưng thiếu cặp <webResponse>...</webResponse> hoàn chỉnh.",
+                        "Phản hồi chứa reserved control marker ({}) nhưng thiếu cặp {RESP_OPEN}...{RESP_CLOSE} hoàn chỉnh.",
                         markers.join(", ")
                     ),
                 );
@@ -236,7 +234,7 @@ impl StrictResponseParser {
                 return protocol_error(
                     raw_response,
                     WebProtocolErrorCode::MissingTransportFence,
-                    "Final answer không được bọc trọn trong đúng một khối ````markdown ... ````. Hãy bọc toàn bộ phản hồi trong transport wrapper 4-backtick.",
+                    format!("Final answer thiếu cặp {RESP_OPEN}...{RESP_CLOSE} (hoặc transport wrapper 4-backtick). Hãy đặt toàn bộ phản hồi giữa {RESP_OPEN} và {RESP_CLOSE} trên dòng riêng."),
                 );
             }
             return StrictWebResponseResult::FinalAnswer {
@@ -250,11 +248,11 @@ impl StrictResponseParser {
             return protocol_error(
                 raw_response,
                 WebProtocolErrorCode::EmptyResponse,
-                "Khối <webResponse> rỗng.",
+                format!("Khối {RESP_OPEN} rỗng."),
             );
         }
 
-        // 5. Loại bỏ `<step_note>...</step_note>` khỏi nội dung trả lời nhưng giữ nguyên raw note cho luồng Assistant.
+        // 5. Loại bỏ `[[STEP]]...[[/STEP]]` khỏi nội dung trả lời nhưng giữ nguyên raw note cho luồng Assistant.
         let (body_without_notes, raw_step_note) = strip_step_notes_raw(&body);
 
         // 6. Chặn thẻ `<thought>` / `<thinking>` nằm ngoài codeblock.
@@ -263,15 +261,37 @@ impl StrictResponseParser {
             return protocol_error(
                 raw_response,
                 WebProtocolErrorCode::ForbiddenThoughtBlock,
-                "Không được xuất thẻ <thought>/<thinking> bên trong <webResponse>.",
+                format!("Không được xuất thẻ <thought>/<thinking> bên trong {RESP_OPEN}."),
             );
         }
 
         // 7. Quét tool calls thực thi (bỏ qua mọi thẻ chỉ là ví dụ nằm trong codeblock Markdown #132).
-        let extraction = match extract_tool_calls_outside_code(&body_without_notes) {
+        let mut extraction = match extract_tool_calls_outside_code(&body_without_notes) {
             Ok(res) => res,
             Err((code, msg)) => return protocol_error(raw_response, code, msg),
         };
+
+        // Cứu hộ khi model bọc DUY NHẤT 1 khối `[[CALL]]`/`[[PATCH]]` trong 1 code fence trần bên trong `[[RESP]]`
+        // (không có văn bản dẫn trước/sau — tránh lọt `[[CALL]]` thành FinalAnswer).
+        if extraction.calls.is_empty() {
+            let body_trimmed = body_without_notes.trim();
+            if let Some(inner) = try_unwrap_outer_fence(body_trimmed) {
+                let inner_trimmed = inner.trim();
+                if inner_trimmed.starts_with(CALL_OPEN)
+                    || inner_trimmed
+                        .get(..PATCH_OPEN.len())
+                        .is_some_and(|p| p.eq_ignore_ascii_case(PATCH_OPEN))
+                {
+                    match extract_tool_calls_outside_code(inner_trimmed) {
+                        Ok(rescued) if !rescued.calls.is_empty() => {
+                            extraction = rescued;
+                        }
+                        Err((code, msg)) => return protocol_error(raw_response, code, msg),
+                        _ => {}
+                    }
+                }
+            }
+        }
 
         if !extraction.calls.is_empty() {
             // Cho phép preamble ngắn trước tool call đầu tiên đưa vào `commentary`,
@@ -280,7 +300,7 @@ impl StrictResponseParser {
                 return protocol_error(
                     raw_response,
                     WebProtocolErrorCode::MixedToolAndTextContent,
-                    "Không được viết nội dung báo cáo sau khối <tool_call> trong cùng lượt gọi lệnh.",
+                    format!("Không được viết nội dung báo cáo sau khối {CALL_OPEN}/{PATCH_OPEN} trong cùng lượt gọi lệnh."),
                 );
             }
 
@@ -362,10 +382,10 @@ fn has_complete_transport_fence(raw_response: &str) -> bool {
 fn detect_reserved_control_markers(content: &str) -> Vec<&'static str> {
     let lower = content.to_ascii_lowercase();
     let checks: &[(&str, &str)] = &[
-        ("<tool_call", "<tool_call>"),
-        ("</tool_call>", "</tool_call>"),
-        ("<custom_tool_call", "<custom_tool_call>"),
-        ("</custom_tool_call>", "</custom_tool_call>"),
+        ("[[call]]", CALL_OPEN),
+        ("[[/call]]", CALL_CLOSE),
+        ("[[patch]]", PATCH_OPEN),
+        ("[[/patch]]", PATCH_CLOSE),
         ("<thought", "<thought>"),
         ("</thought>", "</thought>"),
         ("<thinking", "<thinking>"),
@@ -375,8 +395,8 @@ fn detect_reserved_control_markers(content: &str) -> Vec<&'static str> {
         ("*** add file:", "*** Add File:"),
         ("*** update file:", "*** Update File:"),
         ("*** delete file:", "*** Delete File:"),
-        ("<webresponse>", "<webResponse>"),
-        ("</webresponse>", "</webResponse>"),
+        ("[[resp]]", RESP_OPEN),
+        ("[[/resp]]", RESP_CLOSE),
     ];
     let mut found = Vec::new();
     for (needle, label) in checks {
@@ -387,13 +407,14 @@ fn detect_reserved_control_markers(content: &str) -> Vec<&'static str> {
     found
 }
 
-/// Cứu hộ an toàn cho final answer mở fence 3-4 backticks + `<webResponse>` có chứa nested codeblock
-/// khiến Gemini Web đóng sớm fence ngoài và nuốt thẻ `</webResponse>`.
+/// Cứu hộ an toàn cho final answer mở fence 3-4 backticks + `[[RESP]]` có chứa nested codeblock
+/// khiến Gemini Web đóng sớm fence ngoài và nuốt thẻ `[[/RESP]]`.
 fn salvage_swallowed_closing_envelope_for_final_answer(
     raw_response: &str,
     framed: &str,
 ) -> Option<String> {
-    let raw_trimmed = raw_response.trim();
+    let raw_unescaped = unescape_protocol_brackets(raw_response.trim());
+    let raw_trimmed = raw_unescaped.trim();
     let first_nl = raw_trimmed.find('\n')?;
     let first_line = raw_trimmed[..first_nl].trim();
     let open_ticks = first_line.bytes().take_while(|&b| b == b'`').count();
@@ -408,7 +429,7 @@ fn salvage_swallowed_closing_envelope_for_final_answer(
         return None;
     }
     let rest_raw = raw_trimmed[first_nl + 1..].trim_start_matches([' ', '\t']);
-    if !rest_raw.starts_with(ROOT_OPEN) {
+    if !rest_raw.starts_with(RESP_OPEN) {
         return None;
     }
     let last_non_empty = raw_trimmed.lines().rev().find(|l| !l.trim().is_empty())?;
@@ -421,10 +442,10 @@ fn salvage_swallowed_closing_envelope_for_final_answer(
         return None;
     }
 
-    if !framed.starts_with(ROOT_OPEN) || framed.contains(ROOT_CLOSE) {
+    if !framed.starts_with(RESP_OPEN) || framed.contains(RESP_CLOSE) {
         return None;
     }
-    let body = framed[ROOT_OPEN.len()..].trim();
+    let body = framed[RESP_OPEN.len()..].trim();
     if body.is_empty() {
         return None;
     }
@@ -480,11 +501,11 @@ fn salvage_swallowed_closing_envelope_for_final_answer(
 
 /// Bóc transport fence ngoài cùng bằng string scanner (không dùng backreference regex).
 fn unwrap_transport_fence(raw: &str) -> String {
-    let mut trimmed = raw.trim().to_string();
+    let mut trimmed = unescape_protocol_brackets(raw.trim());
 
-    // 1. Dạng inline 1 dòng: `<webResponse>...</webResponse>` (#148)
+    // 1. Dạng inline 1 dòng: `[[RESP]]...[[/RESP]]` (#148)
     if let Some(inner) = strip_matching_inline_backticks(&trimmed) {
-        if inner.contains(ROOT_OPEN) && inner.contains(ROOT_CLOSE) {
+        if inner.contains(RESP_OPEN) && inner.contains(RESP_CLOSE) {
             return inner.trim().to_string();
         }
     }
@@ -494,12 +515,12 @@ fn unwrap_transport_fence(raw: &str) -> String {
         trimmed = unwrapped;
     }
 
-    // 3. Làm sạch trailing backtick/noise còn sót lại ngay sau `</webResponse>` (#190).
+    // 3. Làm sạch trailing backtick/noise còn sót lại ngay sau `[[/RESP]]` (#190).
     if let Some(clean_tail) = strip_trailing_fence_noise_after_root_close(&trimmed) {
         trimmed = clean_tail;
     }
 
-    // 4. Làm sạch câu dẫn/fence mở dính trước `<webResponse>` (#145, #160).
+    // 4. Làm sạch câu dẫn/fence mở dính trước `[[RESP]]` (#145, #160).
     if let Some(clean_head) = strip_leading_fence_before_root_open(&trimmed) {
         trimmed = clean_head;
     }
@@ -576,17 +597,17 @@ fn try_unwrap_outer_fence(s: &str) -> Option<String> {
     // Nếu là fence 3-backtick, kiểm tra xem bên trong có dòng đóng 3-backtick con mồ côi hay không (#167/#228).
     if fence_len == 3 {
         let lang_lower = lang.to_ascii_lowercase();
-        let is_web_response_lang = lang_lower == "webresponse";
+        let is_resp_lang = lang_lower == "resp";
         let has_nested_close = has_unbalanced_three_tick_close(inner_lines);
-        if has_nested_close && !is_web_response_lang {
+        if has_nested_close && !is_resp_lang {
             return None;
         }
-        if is_web_response_lang
-            && !inner_trimmed.starts_with(ROOT_OPEN)
-            && !inner_trimmed.contains(ROOT_OPEN)
-            && !inner_trimmed.contains(ROOT_CLOSE)
+        if is_resp_lang
+            && !inner_trimmed.starts_with(RESP_OPEN)
+            && !inner_trimmed.contains(RESP_OPEN)
+            && !inner_trimmed.contains(RESP_CLOSE)
         {
-            return Some(format!("{ROOT_OPEN}\n{inner_trimmed}\n{ROOT_CLOSE}"));
+            return Some(format!("{RESP_OPEN}\n{inner_trimmed}\n{RESP_CLOSE}"));
         }
         return Some(inner_trimmed.to_string());
     }
@@ -622,8 +643,8 @@ fn is_short_gemini_fence_noise(s: &str) -> bool {
 }
 
 fn strip_trailing_fence_noise_after_root_close(s: &str) -> Option<String> {
-    let close_pos = s.rfind(ROOT_CLOSE)?;
-    let end = close_pos + ROOT_CLOSE.len();
+    let close_pos = s.rfind(RESP_CLOSE)?;
+    let end = close_pos + RESP_CLOSE.len();
     let tail = s[end..].trim();
     if tail.is_empty() {
         return None;
@@ -650,7 +671,7 @@ fn strip_trailing_fence_noise_after_root_close(s: &str) -> Option<String> {
 }
 
 fn strip_leading_fence_before_root_open(s: &str) -> Option<String> {
-    let open_pos = s.find(ROOT_OPEN)?;
+    let open_pos = s.find(RESP_OPEN)?;
     if open_pos == 0 {
         return None;
     }
@@ -658,7 +679,7 @@ fn strip_leading_fence_before_root_open(s: &str) -> Option<String> {
     if prefix.is_empty() {
         return Some(s[open_pos..].to_string());
     }
-    // Bỏ fence mở ```` ```xml ```` hoặc inline backtick dính liền trước `<webResponse>` (#145, #148, #160).
+    // Bỏ fence mở hoặc inline backtick dính liền trước `[[RESP]]` (#145, #148, #160).
     let last_line = prefix.lines().last().unwrap_or(prefix).trim();
     if last_line.starts_with('`') {
         let ticks = last_line.bytes().take_while(|&b| b == b'`').count();
@@ -683,7 +704,7 @@ fn strip_leading_fence_before_root_open(s: &str) -> Option<String> {
     None
 }
 
-/// Quét cặp `<webResponse>...</webResponse>` ở ngoài cùng, bỏ qua thẻ nằm trong codeblock con hoặc `apply_patch` (#228).
+/// Quét cặp `[[RESP]]...[[/RESP]]` ở ngoài cùng, bỏ qua thẻ nằm trong codeblock con hoặc `apply_patch` (#228).
 fn extract_top_level_envelopes(s: &str) -> Result<Vec<String>, (WebProtocolErrorCode, String)> {
     let mut envelopes = Vec::new();
     let lines = s.lines();
@@ -695,7 +716,7 @@ fn extract_top_level_envelopes(s: &str) -> Result<Vec<String>, (WebProtocolError
     for line in lines {
         let trimmed = line.trim();
 
-        // Đang trong `<webResponse>`
+        // Đang trong `[[RESP]]`
         if in_root {
             if let Some(fence) = active_fence {
                 if is_closing_fence(trimmed, fence.0, fence.1) {
@@ -718,15 +739,15 @@ fn extract_top_level_envelopes(s: &str) -> Result<Vec<String>, (WebProtocolError
                     }
                     continue;
                 }
-                if trimmed == ROOT_CLOSE {
+                if trimmed == RESP_CLOSE {
                     envelopes.push(current_root.join("\n"));
                     current_root.clear();
                     in_root = false;
                     continue;
                 }
-                // Hỗ trợ trường hợp `<webResponse>...nội dung...</webResponse>` trên cùng 1 dòng.
-                if let Some(before_close) = line.strip_suffix(ROOT_CLOSE) {
-                    if !before_close.contains(ROOT_OPEN) {
+                // Hỗ trợ trường hợp `[[RESP]]...nội dung...[[/RESP]]` trên cùng 1 dòng.
+                if let Some(before_close) = line.strip_suffix(RESP_CLOSE) {
+                    if !before_close.contains(RESP_OPEN) {
                         current_root.push(before_close.to_string());
                         envelopes.push(current_root.join("\n"));
                         current_root.clear();
@@ -741,7 +762,7 @@ fn extract_top_level_envelopes(s: &str) -> Result<Vec<String>, (WebProtocolError
             continue;
         }
 
-        // Ngoài `<webResponse>`: bỏ qua codeblock Markdown
+        // Ngoài `[[RESP]]`: bỏ qua codeblock Markdown
         if let Some(fence) = active_fence {
             if is_closing_fence(trimmed, fence.0, fence.1) {
                 active_fence = None;
@@ -753,9 +774,9 @@ fn extract_top_level_envelopes(s: &str) -> Result<Vec<String>, (WebProtocolError
             continue;
         }
 
-        // Kiểm tra `<webResponse>...</webResponse>` gọn trên cùng 1 dòng
-        if let Some(after_open) = trimmed.strip_prefix(ROOT_OPEN) {
-            if let Some(inner) = after_open.strip_suffix(ROOT_CLOSE) {
+        // Kiểm tra `[[RESP]]...[[/RESP]]` gọn trên cùng 1 dòng
+        if let Some(after_open) = trimmed.strip_prefix(RESP_OPEN) {
+            if let Some(inner) = after_open.strip_suffix(RESP_CLOSE) {
                 envelopes.push(inner.trim().to_string());
                 continue;
             }
@@ -769,7 +790,7 @@ fn extract_top_level_envelopes(s: &str) -> Result<Vec<String>, (WebProtocolError
     if in_root {
         return Err((
             WebProtocolErrorCode::MissingResponseEnvelope,
-            "Tìm thấy thẻ mở <webResponse> nhưng thiếu thẻ đóng </webResponse>.".to_string(),
+            format!("Tìm thấy thẻ mở {RESP_OPEN} nhưng thiếu thẻ đóng {RESP_CLOSE}."),
         ));
     }
 
@@ -797,16 +818,10 @@ fn is_closing_fence(trimmed_line: &str, ch: char, min_len: usize) -> bool {
     len >= min_len && trimmed_line[len..].trim().is_empty()
 }
 
-fn patch_open_regex() -> Option<&'static Regex> {
-    static RE: OnceLock<Option<Regex>> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r#"(?i)^<custom_tool_call\s+name=(?:"apply_patch"|'apply_patch')\s*>"#).ok()
-    })
-    .as_ref()
-}
-
 fn is_apply_patch_open(trimmed_line: &str) -> bool {
-    patch_open_regex().is_some_and(|re| re.is_match(trimmed_line))
+    trimmed_line
+        .get(..PATCH_OPEN.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(PATCH_OPEN))
 }
 
 fn strip_markdown_code_blocks(content: &str) -> String {
@@ -982,9 +997,40 @@ fn parse_advance_step_command(raw: &str) -> Option<usize> {
     (1..=12).contains(&n).then_some(n)
 }
 
-/// Phân tích nội dung thô của `<step_note>` thành Checklist GFM, chỉ lệnh `step: N`, hoặc dòng Focus.
+/// Khử escape Markdown (`\[`, `\]`, `\_`) do `htmd` chèn bên trong `[[STEP]]`.
+fn unescape_markdown_in_step_note(raw: &str) -> String {
+    if !raw.contains('\\') {
+        return raw.to_string();
+    }
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            if bytes[i + 1] == b'\\' {
+                out.push_str("\\\\");
+                i += 2;
+                continue;
+            }
+            if matches!(bytes[i + 1], b'[' | b']' | b'_') {
+                out.push(bytes[i + 1] as char);
+                i += 2;
+                continue;
+            }
+        }
+        let Some(ch) = raw[i..].chars().next() else {
+            break;
+        };
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Phân tích nội dung thô của `[[STEP]]` thành Checklist GFM, chỉ lệnh `step: N`, hoặc dòng Focus.
 pub fn parse_step_note_content(raw: &str) -> Option<ParsedStepNote> {
-    let trimmed = raw.trim();
+    let unescaped = unescape_markdown_in_step_note(raw);
+    let trimmed = unescaped.trim();
     if trimmed.is_empty() {
         return None;
     }
@@ -1049,7 +1095,7 @@ pub fn parse_step_note_content(raw: &str) -> Option<ParsedStepNote> {
 fn strip_step_notes_raw(body: &str) -> (String, Option<String>) {
     static RE: OnceLock<Option<Regex>> = OnceLock::new();
     let Some(re) = RE
-        .get_or_init(|| Regex::new(r"(?is)<step_note>(.*?)</step_note>").ok())
+        .get_or_init(|| Regex::new(r"(?is)\[\[STEP\]\](.*?)\[\[/STEP\]\]").ok())
         .as_ref()
     else {
         return (body.to_string(), None);
@@ -1072,7 +1118,7 @@ fn strip_step_notes_raw(body: &str) -> (String, Option<String>) {
 fn strip_step_notes(body: &str) -> (String, Option<String>) {
     static RE: OnceLock<Option<Regex>> = OnceLock::new();
     let Some(re) = RE
-        .get_or_init(|| Regex::new(r"(?is)<step_note>(.*?)</step_note>").ok())
+        .get_or_init(|| Regex::new(r"(?is)\[\[STEP\]\](.*?)\[\[/STEP\]\]").ok())
         .as_ref()
     else {
         return (body.to_string(), None);
@@ -1130,6 +1176,65 @@ struct ToolExtraction {
     trailing_prose: String,
 }
 
+/// Bóc đúng 1 cặp code fence bọc trọn payload bên trong `[[CALL]]` hoặc `[[PATCH]]`.
+/// Giữ nguyên thụt lề từng dòng bên trong để không làm lệch context line của `apply_patch`.
+fn strip_single_inner_fence(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    let Some(first_nl) = trimmed.find('\n') else {
+        return trimmed;
+    };
+    let Some(last_nl) = trimmed.rfind('\n') else {
+        return trimmed;
+    };
+    if first_nl >= last_nl {
+        return trimmed;
+    }
+    let first_line = trimmed[..first_nl].trim();
+    let last_line = trimmed[last_nl + 1..].trim();
+    let Some((fence_ch, fence_len)) = detect_opening_fence(first_line) else {
+        return trimmed;
+    };
+    if !is_closing_fence(last_line, fence_ch, fence_len) {
+        return trimmed;
+    }
+    let middle = &trimmed[first_nl + 1..last_nl];
+    if middle
+        .lines()
+        .any(|line| is_closing_fence(line.trim(), fence_ch, fence_len))
+    {
+        return trimmed;
+    }
+    middle.trim_matches(|c| c == '\r' || c == '\n')
+}
+
+/// Khử escape Markdown không hợp lệ trong JSON (`\_`, `\*`, `\[`, `\]`, `\~`) do `htmd` tạo ra.
+/// Giữ nguyên các cặp `\\` thật của JSON.
+fn unescape_markdown_in_json(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            if bytes[i + 1] == b'\\' {
+                out.push_str("\\\\");
+                i += 2;
+                continue;
+            }
+            if matches!(bytes[i + 1], b'_' | b'*' | b'[' | b']' | b'~') {
+                out.push(bytes[i + 1] as char);
+                i += 2;
+                continue;
+            }
+        }
+        let Some(ch) = raw[i..].chars().next() else {
+            break;
+        };
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
 fn extract_tool_calls_outside_code(
     body: &str,
 ) -> Result<ToolExtraction, (WebProtocolErrorCode, String)> {
@@ -1157,11 +1262,11 @@ fn extract_tool_calls_outside_code(
             continue;
         }
 
-        // 1. Khối `<tool_call>...</tool_call>`
-        if let Some(first_rest) = trimmed.strip_prefix(TOOL_OPEN) {
+        // 1. Khối `[[CALL]]...[[/CALL]]`
+        if let Some(first_rest) = trimmed.strip_prefix(CALL_OPEN) {
             let mut buf = String::new();
             let mut closed = false;
-            if let Some(pos) = first_rest.find(TOOL_CLOSE) {
+            if let Some(pos) = first_rest.find(CALL_CLOSE) {
                 buf.push_str(&first_rest[..pos]);
                 closed = true;
             } else {
@@ -1169,7 +1274,7 @@ fn extract_tool_calls_outside_code(
                 i += 1;
                 while i < lines.len() {
                     let cur = lines[i];
-                    if let Some(pos) = cur.find(TOOL_CLOSE) {
+                    if let Some(pos) = cur.find(CALL_CLOSE) {
                         buf.push('\n');
                         buf.push_str(&cur[..pos]);
                         closed = true;
@@ -1183,18 +1288,18 @@ fn extract_tool_calls_outside_code(
             if !closed {
                 return Err((
                     WebProtocolErrorCode::IncompleteToolCall,
-                    "Tìm thấy <tool_call> nhưng thiếu thẻ đóng </tool_call>.".to_string(),
+                    format!("Tìm thấy {CALL_OPEN} nhưng thiếu thẻ đóng {CALL_CLOSE}."),
                 ));
             }
-            calls.push(parse_tool_call_json(buf.trim())?);
+            let payload = strip_single_inner_fence(buf.trim()).trim();
+            calls.push(parse_tool_call_json(payload)?);
             i += 1;
             continue;
         }
 
-        // 2. Khối `<custom_tool_call name="apply_patch">...</custom_tool_call>`
+        // 2. Khối `[[PATCH]]...[[/PATCH]]`
         if is_apply_patch_open(trimmed) {
-            let open_end = trimmed.find('>').map(|p| p + 1).unwrap_or(trimmed.len());
-            let first_rest = &trimmed[open_end..];
+            let first_rest = &trimmed[PATCH_OPEN.len()..];
             let mut buf = String::new();
             let mut closed = false;
             if let Some(pos) = first_rest.find(PATCH_CLOSE) {
@@ -1219,10 +1324,10 @@ fn extract_tool_calls_outside_code(
             if !closed {
                 return Err((
                     WebProtocolErrorCode::IncompletePatchCall,
-                    "Tìm thấy <custom_tool_call name=\"apply_patch\"> nhưng thiếu thẻ đóng </custom_tool_call>.".to_string(),
+                    format!("Tìm thấy {PATCH_OPEN} nhưng thiếu thẻ đóng {PATCH_CLOSE}."),
                 ));
             }
-            let patch = buf.trim();
+            let patch = strip_single_inner_fence(buf.trim());
             validate_patch_envelope_and_grammar(patch)?;
             calls.push(StrictWebToolCall {
                 id: None,
@@ -1253,16 +1358,34 @@ fn extract_tool_calls_outside_code(
 fn parse_tool_call_json(
     raw_json: &str,
 ) -> Result<StrictWebToolCall, (WebProtocolErrorCode, String)> {
-    let val: Value = serde_json::from_str(raw_json).map_err(|e| {
-        (
-            WebProtocolErrorCode::InvalidToolJson,
-            format!("JSON trong <tool_call> không hợp lệ: {e}"),
-        )
-    })?;
+    let val: Value = match serde_json::from_str(raw_json) {
+        Ok(v) => v,
+        Err(first_err) => {
+            let has_md_escape = raw_json.contains(r"\_")
+                || raw_json.contains(r"\*")
+                || raw_json.contains(r"\[")
+                || raw_json.contains(r"\]")
+                || raw_json.contains(r"\~");
+            if has_md_escape {
+                let recovered = unescape_markdown_in_json(raw_json);
+                serde_json::from_str(&recovered).map_err(|_| {
+                    (
+                        WebProtocolErrorCode::InvalidToolJson,
+                        format!("JSON trong {CALL_OPEN} không hợp lệ: {first_err}"),
+                    )
+                })?
+            } else {
+                return Err((
+                    WebProtocolErrorCode::InvalidToolJson,
+                    format!("JSON trong {CALL_OPEN} không hợp lệ: {first_err}"),
+                ));
+            }
+        }
+    };
     let obj = val.as_object().ok_or_else(|| {
         (
             WebProtocolErrorCode::InvalidToolShape,
-            "Nội dung <tool_call> phải là JSON object.".to_string(),
+            format!("Nội dung {CALL_OPEN} phải là JSON object."),
         )
     })?;
     let name = obj
@@ -1272,7 +1395,7 @@ fn parse_tool_call_json(
         .ok_or_else(|| {
             (
                 WebProtocolErrorCode::InvalidToolShape,
-                "<tool_call> thiếu trường `name` hợp lệ.".to_string(),
+                format!("{CALL_OPEN} thiếu trường `name` hợp lệ."),
             )
         })?
         .trim()
@@ -1402,7 +1525,7 @@ fn parse_structured_json(
     strict: bool,
 ) -> StrictWebResponseResult {
     let mut candidate = unwrapped.trim().to_string();
-    // Nếu còn bọc `<webResponse>...</webResponse>` thì bóc ra trước.
+    // Nếu còn bọc `[[RESP]]...[[/RESP]]` thì bóc ra trước.
     if let Ok(envelopes) = extract_top_level_envelopes(&candidate) {
         if let Some(inner) = envelopes.into_iter().next() {
             candidate = inner.trim().to_string();
@@ -1433,7 +1556,7 @@ fn parse_structured_json(
             StrictWebResponseResult::FinalAnswer {
                 content: serde_json::to_string(&val).unwrap_or(cleaned),
                 raw_response: raw_response.to_string(),
-                has_envelope: raw_response.contains(ROOT_OPEN),
+                has_envelope: unescape_protocol_brackets(raw_response).contains(RESP_OPEN),
             }
         }
         Err(e) => protocol_error(
@@ -1537,29 +1660,29 @@ mod tests {
 
     #[test]
     fn strip_step_notes_keeps_only_current_step_content_without_label() {
-        let body = r#"<step_note>
+        let body = r#"[[STEP]]
 - Mục tiêu: Kiểm tra lại các điều kiện cần để build app iOS.
 - Tiến độ: Đang kiểm tra trạng thái Xcode.
 - Bước trước: Đã kiểm tra phần cứng.
 - Bước này: Chạy lệnh kiểm tra Xcode và iOS runtime.
-</step_note>
-<tool_call>{"name":"exec_command","arguments":{"cmd":"xcode-select -p"}}</tool_call>"#;
+[[/STEP]]
+[[CALL]]{"name":"exec_command","arguments":{"cmd":"xcode-select -p"}}[[/CALL]]"#;
         let (cleaned, note) = strip_step_notes(body);
-        assert!(!cleaned.contains("<step_note>"));
+        assert!(!cleaned.contains("[[STEP]]"));
         assert_eq!(
             note.as_deref(),
             Some("Chạy lệnh kiểm tra Xcode và iOS runtime.")
         );
 
-        let bold_en = "<step_note>\n* **This step:** Inspect Cargo.toml\n</step_note>";
+        let bold_en = "[[STEP]]\n* **This step:** Inspect Cargo.toml\n[[/STEP]]";
         let (_, note_en) = strip_step_notes(bold_en);
         assert_eq!(note_en.as_deref(), Some("Inspect Cargo.toml"));
 
-        let no_current = "<step_note>\n- Mục tiêu: Demo\n- Bước trước: Xong\n</step_note>";
+        let no_current = "[[STEP]]\n- Mục tiêu: Demo\n- Bước trước: Xong\n[[/STEP]]";
         let (_, note_none) = strip_step_notes(no_current);
         assert_eq!(note_none, None);
 
-        let wrapped = format!("<webResponse>\n{body}\n</webResponse>");
+        let wrapped = format!("[[RESP]]\n{body}\n[[/RESP]]");
         match StrictResponseParser::parse(&wrapped) {
             StrictWebResponseResult::ToolCalls {
                 commentary,
@@ -1688,7 +1811,7 @@ mod tests {
 
     #[test]
     fn trello_sq_uv_onxz_gemini_markdown_fence_with_nested_blocks() {
-        let single_outer = "```markdown\n<webResponse>\nĐã hoàn tất thử nghiệm **Giai đoạn 1 — Hotfix Apache Tomcat `10.1.59`** trên repo `backend/gpp-uiux-shortenlink` (chưa commit/push)[cite: 1].\n\n### 3. Kết quả kiểm chứng `tomcat-embed-core`\n- **Sau khi sửa** (`:UIUX-ShortenLink:dependencies --configuration runtimeClasspath --no-daemon`):\n  ```text\n  |    |    +--- org.apache.tomcat.embed:tomcat-embed-core:10.1.42 -> 10.1.59\n  |    |         \\--- org.apache.tomcat.embed:tomcat-embed-core:10.1.59\n  ```\n [cite: 1]\n\n### 5. `git --no-pager diff`\n```diff\ndiff --git a/build.gradle b/build.gradle\n+    ext['tomcat.version'] = '10.1.59'\n```\n[cite: 1]\n\nBạn review xong muốn mình commit/push nhánh `fix/attt-tomcat-10.1.59` luôn?\n</webResponse>\n```";
+        let single_outer = "```markdown\n[[RESP]]\nĐã hoàn tất thử nghiệm **Giai đoạn 1 — Hotfix Apache Tomcat `10.1.59`** trên repo `backend/gpp-uiux-shortenlink` (chưa commit/push)[cite: 1].\n\n### 3. Kết quả kiểm chứng `tomcat-embed-core`\n- **Sau khi sửa** (`:UIUX-ShortenLink:dependencies --configuration runtimeClasspath --no-daemon`):\n  ```text\n  |    |    +--- org.apache.tomcat.embed:tomcat-embed-core:10.1.42 -> 10.1.59\n  |    |         \\--- org.apache.tomcat.embed:tomcat-embed-core:10.1.59\n  ```\n [cite: 1]\n\n### 5. `git --no-pager diff`\n```diff\ndiff --git a/build.gradle b/build.gradle\n+    ext['tomcat.version'] = '10.1.59'\n```\n[cite: 1]\n\nBạn review xong muốn mình commit/push nhánh `fix/attt-tomcat-10.1.59` luôn?\n[[/RESP]]\n```";
         let res1 = StrictResponseParser::parse(single_outer);
         assert!(
             matches!(
@@ -1726,5 +1849,109 @@ mod tests {
             ),
             "nested outer 3-tick fence failed: {res3:?}"
         );
+    }
+
+    #[test]
+    fn parses_bare_resp_with_nested_diff_and_html_div() {
+        let raw = "[[RESP]]\nKết quả kiểm tra:\n```diff\n-old()\n+new()\n```\n<div>Giữ nguyên HTML bên trong</div>\n[[/RESP]]";
+        match StrictResponseParser::parse(raw) {
+            StrictWebResponseResult::FinalAnswer {
+                content,
+                has_envelope,
+                ..
+            } => {
+                assert!(has_envelope);
+                assert!(content.contains("```diff"));
+                assert!(content.contains("<div>Giữ nguyên HTML bên trong</div>"));
+            }
+            other => panic!("Kỳ vọng FinalAnswer, nhận: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_htmd_escaped_resp_and_call_tags() {
+        let raw = r#"\[\[RESP\]\]
+\[\[CALL]]{"name":"read_file","arguments":{"path":"Cargo.toml"}}[[/CALL\]\]
+\[\[/RESP\]\]"#;
+        match StrictResponseParser::parse(raw) {
+            StrictWebResponseResult::ToolCalls { calls, .. } => {
+                assert_eq!(calls.len(), 1);
+                assert_eq!(calls[0].name, "read_file");
+            }
+            other => panic!("Kỳ vọng ToolCalls, nhận: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_call_with_inner_json_code_fence() {
+        let raw = "[[RESP]]\n[[CALL]]\n```json\n{\"name\":\"mcp__agent_desktop__desktop_screenshot\",\"arguments\":{}}\n```\n[[/CALL]]\n[[/RESP]]";
+        match StrictResponseParser::parse(raw) {
+            StrictWebResponseResult::ToolCalls { calls, .. } => {
+                assert_eq!(calls.len(), 1);
+                assert_eq!(calls[0].name, "mcp__agent_desktop__desktop_screenshot");
+            }
+            other => panic!("Kỳ vọng ToolCalls, nhận: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_patch_with_inner_patch_code_fence_preserving_indentation() {
+        let raw = "[[RESP]]\n[[PATCH]]\n```patch\n*** Begin Patch\n*** Update File: a.rs\n@@ fn main @@\n     let x = 1;\n-    old_fn();\n+    new_fn();\n*** End Patch\n```\n[[/PATCH]]\n[[/RESP]]";
+        match StrictResponseParser::parse(raw) {
+            StrictWebResponseResult::ToolCalls { calls, .. } => {
+                assert_eq!(calls.len(), 1);
+                assert_eq!(calls[0].name, "apply_patch");
+                let patch = calls[0].arguments.as_str().expect("patch string");
+                assert!(patch.contains("\n     let x = 1;\n"));
+                assert!(!patch.contains("```"));
+            }
+            other => panic!("Kỳ vọng ToolCalls, nhận: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn recovers_htmd_escaped_underscores_in_bare_call_json() {
+        let raw = r#"[[RESP]] [[CALL]]{"name":"exec\_command","arguments":{"cmd":"head -n 1 Cargo.toml"}}[[/CALL]] [[/RESP]]"#;
+        match StrictResponseParser::parse(raw) {
+            StrictWebResponseResult::ToolCalls { calls, .. } => {
+                assert_eq!(calls.len(), 1);
+                assert_eq!(calls[0].name, "exec_command");
+                assert_eq!(calls[0].arguments["cmd"], "head -n 1 Cargo.toml");
+            }
+            other => panic!("Kỳ vọng ToolCalls, nhận: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn extracts_sole_fenced_call_block_inside_resp_without_leaking() {
+        let sole = "[[RESP]]\n\n```\n[[CALL]]{\"name\":\"exec_command\",\"arguments\":{\"cmd\":\"head -n 1 Cargo.toml\"}}[[/CALL]]\n```\n\n[[/RESP]]";
+        match StrictResponseParser::parse(sole) {
+            StrictWebResponseResult::ToolCalls { calls, .. } => {
+                assert_eq!(calls.len(), 1);
+                assert_eq!(calls[0].name, "exec_command");
+            }
+            other => panic!("Kỳ vọng ToolCalls từ sole fenced call, nhận: {other:?}"),
+        }
+
+        let example = "[[RESP]]\nĐây là tài liệu ví dụ:\n```text\n[[CALL]]\n{\"name\":\"exec_command\",\"arguments\":{\"cmd\":\"ls\"}}\n[[/CALL]]\n```\n[[/RESP]]";
+        assert!(matches!(
+            StrictResponseParser::parse(example),
+            StrictWebResponseResult::FinalAnswer { .. }
+        ));
+    }
+
+    #[test]
+    fn parses_htmd_escaped_checklist_inside_step_note() {
+        let raw = r"- \[x\] Bước 1\n- \[ \] Bước 2".replace(r"\n", "\n");
+        match parse_step_note_content(&raw) {
+            Some(ParsedStepNote::Checklist { items }) => {
+                assert_eq!(items.len(), 2);
+                assert_eq!(items[0].status, StepChecklistStatus::Done);
+                assert_eq!(items[1].status, StepChecklistStatus::InProgress);
+                assert_eq!(items[0].title, "Bước 1");
+                assert_eq!(items[1].title, "Bước 2");
+            }
+            other => panic!("Kỳ vọng Checklist từ step_note escaped, nhận: {other:?}"),
+        }
     }
 }

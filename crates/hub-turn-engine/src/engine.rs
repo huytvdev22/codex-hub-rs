@@ -2385,7 +2385,7 @@ mod tests {
                 });
             }
             Ok(WebTextTurnOutput {
-                raw_response: "<webResponse>Thành công trên profile dự phòng!</webResponse>".into(),
+                raw_response: "[[RESP]]Thành công trên profile dự phòng![[/RESP]]".into(),
                 conversation_id: Some("conv123456".into()),
                 extraction_source: "clipboard-copy".into(),
                 elapsed_ms: 12,
@@ -2412,9 +2412,9 @@ mod tests {
         ) -> Result<WebTextTurnOutput, HubError> {
             let n = self.calls.fetch_add(1, Ordering::SeqCst);
             let raw = if n == 0 {
-                "<tool_call>{bad json</tool_call>"
+                "[[CALL]]{bad json[[/CALL]]"
             } else {
-                "<webResponse><tool_call>{\"name\":\"shell_command\",\"arguments\":{\"command\":\"ls\"}}</tool_call></webResponse>"
+                "[[RESP]][[CALL]]{\"name\":\"shell_command\",\"arguments\":{\"command\":\"ls\"}}[[/CALL]][[/RESP]]"
             };
             Ok(WebTextTurnOutput {
                 raw_response: raw.into(),
@@ -2714,7 +2714,7 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(self.delay_ms)).await;
                 self.active.fetch_sub(1, Ordering::SeqCst);
                 Ok(WebTextTurnOutput {
-                    raw_response: "<webResponse>OK</webResponse>".into(),
+                    raw_response: "[[RESP]]OK[[/RESP]]".into(),
                     conversation_id: None,
                     extraction_source: "mock".into(),
                     elapsed_ms: self.delay_ms,
@@ -2789,7 +2789,7 @@ mod tests {
             ) -> Result<WebTextTurnOutput, HubError> {
                 tokio::time::sleep(Duration::from_secs(10)).await;
                 Ok(WebTextTurnOutput {
-                    raw_response: "<webResponse>late</webResponse>".into(),
+                    raw_response: "[[RESP]]late[[/RESP]]".into(),
                     conversation_id: None,
                     extraction_source: "mock".into(),
                     elapsed_ms: 0,
@@ -2896,7 +2896,7 @@ mod tests {
                     g.push(input);
                 }
                 Ok(WebTextTurnOutput {
-                    raw_response: "<webResponse>OK</webResponse>".into(),
+                    raw_response: "[[RESP]]OK[[/RESP]]".into(),
                     conversation_id: Some("conv-ctx-1".into()),
                     extraction_source: "mock".into(),
                     elapsed_ms: 1,
@@ -3102,9 +3102,7 @@ mod tests {
                 .lock()
                 .ok()
                 .and_then(|mut q| q.pop_front())
-                .unwrap_or_else(|| {
-                    Ok("````markdown\n<webResponse>\nDone\n</webResponse>\n````".into())
-                });
+                .unwrap_or_else(|| Ok("[[RESP]]\nDone\n[[/RESP]]".into()));
             let raw = next?;
             Ok(WebTextTurnOutput {
                 raw_response: raw,
@@ -3154,7 +3152,7 @@ mod tests {
             provider: ProviderId::Gemini,
             responses: Mutex::new(std::collections::VecDeque::from([
                 Ok("Tôi là một mô hình ngôn ngữ nên không thể thực hiện yêu cầu này.".into()),
-                Ok("````markdown\n<webResponse>\nOK sau khi reload!\n</webResponse>\n````".into()),
+                Ok("[[RESP]]\nOK sau khi reload!\n[[/RESP]]".into()),
             ])),
             captured: Arc::clone(&captured),
         });
@@ -3207,8 +3205,8 @@ mod tests {
         let adapter = Arc::new(ScriptedAssistantAdapter {
             provider: ProviderId::Gemini,
             responses: Mutex::new(std::collections::VecDeque::from([
-                Ok("````markdown\n<webResponse>\n<tool_call>{\"name\":\"tools.describe\",\"arguments\":{\"names\":[\"exec_command\"]}}</tool_call>\n<tool_call>{\"name\":\"skills.describe\",\"arguments\":{\"names\":[\"demo-skill\"]}}</tool_call>\n</webResponse>\n````".into()),
-                Ok("````markdown\n<webResponse>\nĐã tra cứu xong cả tool và skill!\n</webResponse>\n````".into()),
+                Ok("[[RESP]]\n[[CALL]]{\"name\":\"tools.describe\",\"arguments\":{\"names\":[\"exec_command\"]}}[[/CALL]]\n[[CALL]]{\"name\":\"skills.describe\",\"arguments\":{\"names\":[\"demo-skill\"]}}[[/CALL]]\n[[/RESP]]".into()),
+                Ok("[[RESP]]\nĐã tra cứu xong cả tool và skill!\n[[/RESP]]".into()),
             ])),
             captured: Arc::clone(&captured),
         });
@@ -3269,13 +3267,13 @@ mod tests {
             provider: ProviderId::Gemini,
             responses: Mutex::new(std::collections::VecDeque::from([
                 // Lần 1: thiếu tham số bắt buộc `cmd` -> phải retry kèm [TOOL SCHEMA FIX]
-                Ok("````markdown\n<webResponse>\n<tool_call>{\"name\":\"exec_command\",\"arguments\":{}}</tool_call>\n</webResponse>\n````".into()),
+                Ok("[[RESP]]\n[[CALL]]{\"name\":\"exec_command\",\"arguments\":{}}[[/CALL]]\n[[/RESP]]".into()),
                 // Lần 2: hợp lệ -> trả ToolCalls và lưu signature
-                Ok("````markdown\n<webResponse>\n<tool_call>{\"name\":\"exec_command\",\"arguments\":{\"cmd\":\"ls /nope\"}}</tool_call>\n</webResponse>\n````".into()),
+                Ok("[[RESP]]\n[[CALL]]{\"name\":\"exec_command\",\"arguments\":{\"cmd\":\"ls /nope\"}}[[/CALL]]\n[[/RESP]]".into()),
                 // Turn 2 (sau khi lỗi): lặp y hệt `ls /nope` -> phải bị nudge 1 lần
-                Ok("````markdown\n<webResponse>\n<tool_call>{\"name\":\"exec_command\",\"arguments\":{\"cmd\":\"ls /nope\"}}</tool_call>\n</webResponse>\n````".into()),
+                Ok("[[RESP]]\n[[CALL]]{\"name\":\"exec_command\",\"arguments\":{\"cmd\":\"ls /nope\"}}[[/CALL]]\n[[/RESP]]".into()),
                 // Sau nudge: đổi lệnh
-                Ok("````markdown\n<webResponse>\n<tool_call>{\"name\":\"exec_command\",\"arguments\":{\"cmd\":\"ls /tmp\"}}</tool_call>\n</webResponse>\n````".into()),
+                Ok("[[RESP]]\n[[CALL]]{\"name\":\"exec_command\",\"arguments\":{\"cmd\":\"ls /tmp\"}}[[/CALL]]\n[[/RESP]]".into()),
             ])),
             captured: Arc::clone(&captured),
         });

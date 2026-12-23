@@ -782,7 +782,7 @@ fn describe_tool_focus(bare_name: &str, args: &Value) -> String {
     }
 }
 
-/// Áp dụng `<step_note>` đã phân tích vào danh sách checklist hiện tại của lượt chat.
+/// Áp dụng `[[STEP]]` đã phân tích vào danh sách checklist hiện tại của lượt chat.
 /// Trả về `(checklist_changed, focus_text)`.
 pub fn apply_parsed_step_note(
     active_steps: &mut Vec<StepChecklistItem>,
@@ -2254,7 +2254,7 @@ mod tests {
             _: WebTextTurnInput,
         ) -> Result<WebTextTurnOutput, HubError> {
             Ok(WebTextTurnOutput {
-                raw_response: "<webResponse>Xin chào từ Assistant in-process!</webResponse>".into(),
+                raw_response: "[[RESP]]Xin chào từ Assistant in-process![[/RESP]]".into(),
                 conversation_id: Some("asst-conv-1".into()),
                 extraction_source: "dom-markdown".into(),
                 elapsed_ms: 2,
@@ -2475,13 +2475,13 @@ mod tests {
                 let n = self.step.fetch_add(1, Ordering::SeqCst);
                 let raw = match n {
                     0 => {
-                        r#"<webResponse><tool_call>{"name":"mcp__demo__echo","arguments":{"msg":"hello"}}</tool_call></webResponse>"#
+                        r#"[[RESP]][[CALL]]{"name":"mcp__demo__echo","arguments":{"msg":"hello"}}[[/CALL]][[/RESP]]"#
                     }
-                    1 => "<webResponse>Đã nhận kết quả TOOL_RESULT:hello!</webResponse>",
+                    1 => "[[RESP]]Đã nhận kết quả TOOL_RESULT:hello![[/RESP]]",
                     2 => {
-                        r#"<webResponse><tool_call>{"name":"exec_command","arguments":{"cmd":"ls"}}</tool_call></webResponse>"#
+                        r#"[[RESP]][[CALL]]{"name":"exec_command","arguments":{"cmd":"ls"}}[[/CALL]][[/RESP]]"#
                     }
-                    _ => "<webResponse>Mình chỉ chat văn bản thôi nhé.</webResponse>",
+                    _ => "[[RESP]]Mình chỉ chat văn bản thôi nhé.[[/RESP]]",
                 };
                 Ok(WebTextTurnOutput {
                     raw_response: raw.to_string(),
@@ -2660,7 +2660,7 @@ mod tests {
                     g.push(input);
                 }
                 Ok(WebTextTurnOutput {
-                    raw_response: "<webResponse>Đã xem ảnh!</webResponse>".into(),
+                    raw_response: "[[RESP]]Đã xem ảnh![[/RESP]]".into(),
                     conversation_id: Some("conv-img".into()),
                     extraction_source: "mock".into(),
                     elapsed_ms: 1,
@@ -2739,9 +2739,9 @@ mod tests {
             self.prompts.lock().unwrap().push(input.prompt);
             let n = self.step.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let raw_response = if n == 0 {
-                r#"<webResponse><tool_call>{"id":"tc_1","name":"mcp__assistant_telegram__telegram_send_photo","arguments":{"filePath":"/tmp/a.png"}}</tool_call></webResponse>"#.into()
+                r#"[[RESP]][[CALL]]{"id":"tc_1","name":"mcp__assistant_telegram__telegram_send_photo","arguments":{"filePath":"/tmp/a.png"}}[[/CALL]][[/RESP]]"#.into()
             } else {
-                "<webResponse>Đã gửi ảnh về đúng bot!</webResponse>".into()
+                "[[RESP]]Đã gửi ảnh về đúng bot![[/RESP]]".into()
             };
             Ok(WebTextTurnOutput {
                 raw_response,
@@ -2970,9 +2970,9 @@ mod tests {
             ) -> Result<hub_core::WebTextTurnOutput, HubError> {
                 self.prompts.lock().unwrap().push(input.prompt);
                 let raw = match self.step.fetch_add(1, Ordering::SeqCst) {
-                    0 => "````markdown\n<webResponse>\n<tool_call>{\"name\":\"tool_search\",\"arguments\":{\"query\":\"desktop screenshot\"}}</tool_call>\n</webResponse>\n````",
-                    1 => "````markdown\n<webResponse>\n<tool_call>{\"name\":\"mcp__agent-desktop__desktop_screenshot\",\"arguments\":{}}</tool_call>\n</webResponse>\n````",
-                    _ => "````markdown\n<webResponse>\nĐã chụp và lưu tệp cục bộ xong!\n</webResponse>\n````",
+                    0 => "[[RESP]]\n[[CALL]]{\"name\":\"tool_search\",\"arguments\":{\"query\":\"desktop screenshot\"}}[[/CALL]]\n[[/RESP]]",
+                    1 => "[[RESP]]\n[[CALL]]{\"name\":\"mcp__agent-desktop__desktop_screenshot\",\"arguments\":{}}[[/CALL]]\n[[/RESP]]",
+                    _ => "[[RESP]]\nĐã chụp và lưu tệp cục bộ xong!\n[[/RESP]]",
                 };
                 Ok(hub_core::WebTextTurnOutput {
                     raw_response: raw.into(),
@@ -3068,12 +3068,12 @@ mod tests {
             ) -> Result<hub_core::WebTextTurnOutput, HubError> {
                 self.prompts.lock().unwrap().push(input.prompt);
                 let raw = match self.step.fetch_add(1, Ordering::SeqCst) {
-                    0 => "````markdown\n<webResponse>\n<tool_call>{\"name\":\"memory_manage\",\"arguments\":{\"action\":\"add\",\"target\":\"notes\",\"tag\":\"work\",\"content\":\"Ưu tiên Rust native và chạy node thay Python\"}}</tool_call>\n</webResponse>\n````",
-                    1 => "````markdown\n<webResponse>\n<tool_call>{\"name\":\"skill_manage\",\"arguments\":{\"action\":\"create\",\"name\":\"deploy-checklist\",\"description\":\"Checklist deploy nhanh\",\"content\":\"# Checklist\\n1. Chạy cargo test\"}}</tool_call>\n</webResponse>\n````",
-                    2 => "````markdown\n<webResponse>\n<tool_call>{\"name\":\"session_search\",\"arguments\":{\"query\":\"rust\"}}</tool_call>\n</webResponse>\n````",
-                    3 => "````markdown\n<webResponse>\n<tool_call>{\"name\":\"session_search\",\"arguments\":{\"query\":\"rust\"}}</tool_call>\n</webResponse>\n````",
-                    4 => "````markdown\n<webResponse>\n<tool_call>{\"name\":\"session_search\",\"arguments\":{\"query\":\"rust\"}}</tool_call>\n</webResponse>\n````",
-                    _ => "````markdown\n<webResponse>\nĐã hoàn tất tự học!\n</webResponse>\n````",
+                    0 => "[[RESP]]\n[[CALL]]{\"name\":\"memory_manage\",\"arguments\":{\"action\":\"add\",\"target\":\"notes\",\"tag\":\"work\",\"content\":\"Ưu tiên Rust native và chạy node thay Python\"}}[[/CALL]]\n[[/RESP]]",
+                    1 => "[[RESP]]\n[[CALL]]{\"name\":\"skill_manage\",\"arguments\":{\"action\":\"create\",\"name\":\"deploy-checklist\",\"description\":\"Checklist deploy nhanh\",\"content\":\"# Checklist\\n1. Chạy cargo test\"}}[[/CALL]]\n[[/RESP]]",
+                    2 => "[[RESP]]\n[[CALL]]{\"name\":\"session_search\",\"arguments\":{\"query\":\"rust\"}}[[/CALL]]\n[[/RESP]]",
+                    3 => "[[RESP]]\n[[CALL]]{\"name\":\"session_search\",\"arguments\":{\"query\":\"rust\"}}[[/CALL]]\n[[/RESP]]",
+                    4 => "[[RESP]]\n[[CALL]]{\"name\":\"session_search\",\"arguments\":{\"query\":\"rust\"}}[[/CALL]]\n[[/RESP]]",
+                    _ => "[[RESP]]\nĐã hoàn tất tự học!\n[[/RESP]]",
                 };
                 Ok(hub_core::WebTextTurnOutput {
                     raw_response: raw.into(),
@@ -3192,6 +3192,45 @@ mod tests {
         assert_eq!(steps[1].status, StepChecklistStatus::Done);
         assert_eq!(steps[2].status, StepChecklistStatus::InProgress);
         assert_eq!(focus.as_deref(), Some("Hoàn thiện UI"));
+    }
+
+    #[test]
+    fn parses_bare_resp_assistant_tool_loop_with_step_and_nested_html() {
+        use hub_protocol::{StrictResponseParser, StrictWebResponseResult};
+
+        let turn1 = "[[RESP]]\n[[STEP]]\n- [x] Đọc yêu cầu\n- [ ] Kiểm tra cấu trúc\n[[/STEP]]\n[[CALL]]{\"name\":\"read_file\",\"arguments\":{\"path\":\"Cargo.toml\"}}[[/CALL]]\n[[/RESP]]";
+        match StrictResponseParser::parse(turn1) {
+            StrictWebResponseResult::ToolCalls {
+                calls, step_note, ..
+            } => {
+                assert_eq!(calls.len(), 1);
+                assert_eq!(calls[0].name, "read_file");
+                let mut steps = Vec::new();
+                let parsed = step_note
+                    .as_deref()
+                    .and_then(parse_step_note_content)
+                    .expect("parsed step");
+                let (changed, focus) = apply_parsed_step_note(&mut steps, parsed);
+                assert!(changed);
+                assert_eq!(steps.len(), 2);
+                assert_eq!(focus.as_deref(), Some("Kiểm tra cấu trúc"));
+            }
+            other => panic!("Kỳ vọng ToolCalls, nhận: {other:?}"),
+        }
+
+        let turn2 = "[[RESP]]\nVí dụ diff:\n```diff\n-<div>Cũ</div>\n+<div>Mới</div>\n```\nThẻ HTML ngoài codeblock: <div>OK</div>\n[[/RESP]]";
+        match StrictResponseParser::parse(turn2) {
+            StrictWebResponseResult::FinalAnswer {
+                content,
+                has_envelope,
+                ..
+            } => {
+                assert!(has_envelope);
+                assert!(content.contains("```diff"));
+                assert!(content.contains("<div>OK</div>"));
+            }
+            other => panic!("Kỳ vọng FinalAnswer, nhận: {other:?}"),
+        }
     }
 
     #[test]

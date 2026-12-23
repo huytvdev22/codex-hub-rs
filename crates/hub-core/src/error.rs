@@ -1,4 +1,4 @@
-//! Hệ thống phân loại lỗi thống nhất (`HubError`) và mã lỗi giao thức `<webResponse>`.
+//! Hệ thống phân loại lỗi thống nhất (`HubError`) và mã lỗi giao thức `[[RESP]]`.
 
 use crate::provider::ProviderId;
 use serde::{Deserialize, Serialize};

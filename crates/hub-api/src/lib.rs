@@ -744,11 +744,11 @@ mod tests {
             input: WebTextTurnInput,
         ) -> Result<WebTextTurnOutput, HubError> {
             let raw = if input.prompt.contains("PATCH_TEST") {
-                "<webResponse><custom_tool_call name=\"apply_patch\">*** Begin Patch\n*** End Patch</custom_tool_call></webResponse>"
+                "[[RESP]][[PATCH]]*** Begin Patch\n*** End Patch[[/PATCH]][[/RESP]]"
             } else if input.prompt.contains("FUNC_TEST") {
-                "<webResponse><tool_call>{\"name\":\"shell_command\",\"arguments\":{\"command\":\"pwd\"}}</tool_call></webResponse>"
+                "[[RESP]][[CALL]]{\"name\":\"shell_command\",\"arguments\":{\"command\":\"pwd\"}}[[/CALL]][[/RESP]]"
             } else {
-                "<webResponse>Xin chào từ hub-api!</webResponse>"
+                "[[RESP]]Xin chào từ hub-api![[/RESP]]"
             };
             Ok(WebTextTurnOutput {
                 raw_response: raw.into(),
@@ -1705,7 +1705,7 @@ mod tests {
             ) -> Result<WebTextTurnOutput, HubError> {
                 tokio::time::sleep(std::time::Duration::from_secs(30)).await;
                 Ok(WebTextTurnOutput {
-                    raw_response: "<webResponse>never</webResponse>".into(),
+                    raw_response: "[[RESP]]never[[/RESP]]".into(),
                     conversation_id: None,
                     extraction_source: "mock".into(),
                     elapsed_ms: 0,

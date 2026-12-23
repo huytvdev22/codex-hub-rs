@@ -257,7 +257,7 @@ fn default_ai_studio_models() -> Vec<DiscoveredModel> {
 }
 
 /// Chuẩn hóa nội dung trích xuất từ Google AI Studio:
-/// ưu tiên mã nguồn trong `<ms-code-block>` đơn (giữ nguyên wrapper 4-backtick khi chứa `<webResponse>`),
+/// ưu tiên mã nguồn trong `<ms-code-block>` đơn (giữ nguyên nội dung khi chứa `[[RESP]]`),
 /// ngược lại chuyển HTML đã lọc nhiễu sang Markdown sạch.
 pub fn format_ai_studio_extracted_response(raw_html: &str, single_code_text: &str) -> String {
     let trimmed_code = single_code_text.trim();
@@ -265,8 +265,8 @@ pub fn format_ai_studio_extracted_response(raw_html: &str, single_code_text: &st
         if trimmed_code.starts_with("```") {
             return trimmed_code.to_string();
         }
-        if trimmed_code.to_ascii_lowercase().contains("<webresponse") {
-            return format!("````markdown\n{trimmed_code}\n````");
+        if hub_core::has_protocol_envelope_marker(trimmed_code) {
+            return hub_core::unescape_protocol_brackets(trimmed_code);
         }
         return trimmed_code.to_string();
     }
@@ -812,8 +812,9 @@ impl WebTextTurnProvider for AiStudioAdapter {
             } else {
                 cur_html
             };
-            let has_unclosed_envelope =
-                probe.contains("<webResponse>") && !probe.contains("</webResponse>");
+            let probe_unescaped = hub_core::unescape_protocol_brackets(probe);
+            let has_unclosed_envelope = probe_unescaped.contains(hub_core::RESP_OPEN)
+                && !probe_unescaped.contains(hub_core::RESP_CLOSE);
             if generating || len != last_len || thought_len != last_thought_len {
                 last_activity = Instant::now();
                 last_len = len;
@@ -1062,24 +1063,16 @@ mod tests {
     }
 
     #[test]
-    fn formats_single_code_block_with_four_backtick_envelope() {
-        let wrapped = format_ai_studio_extracted_response(
-            "<p>ignored</p>",
-            "<webResponse>\nXin chào\n</webResponse>",
-        );
-        assert_eq!(
-            wrapped,
-            "````markdown\n<webResponse>\nXin chào\n</webResponse>\n````"
-        );
+    fn formats_single_code_block_with_resp_envelope() {
+        let wrapped =
+            format_ai_studio_extracted_response("<p>ignored</p>", "[[RESP]]\nXin chào\n[[/RESP]]");
+        assert_eq!(wrapped, "[[RESP]]\nXin chào\n[[/RESP]]");
 
         let already_fenced = format_ai_studio_extracted_response(
             "<p>ignored</p>",
-            "````markdown\n<webResponse>OK</webResponse>\n````",
+            "````markdown\n[[RESP]]OK[[/RESP]]\n````",
         );
-        assert_eq!(
-            already_fenced,
-            "````markdown\n<webResponse>OK</webResponse>\n````"
-        );
+        assert_eq!(already_fenced, "````markdown\n[[RESP]]OK[[/RESP]]\n````");
 
         let fallback = format_ai_studio_extracted_response("<p>Hello world</p>", "");
         assert!(fallback.contains("Hello world"));

@@ -49,7 +49,7 @@ pub fn format_gemini_plan_name(badge: Option<&str>) -> Option<String> {
     Some(name)
 }
 
-/// Nhận diện thông báo hết hạn mức EN/VI trong text ngắn ngoài vùng codeblock / `<webResponse>`.
+/// Nhận diện thông báo hết hạn mức EN/VI trong text ngắn ngoài vùng codeblock / `[[RESP]]`.
 pub fn detect_gemini_limit_reached_error(raw_text: &str) -> Option<String> {
     static LIMIT_RE: OnceLock<Regex> = OnceLock::new();
     static SUFFIX_RE: OnceLock<Regex> = OnceLock::new();
@@ -69,8 +69,7 @@ pub fn detect_gemini_limit_reached_error(raw_text: &str) -> Option<String> {
     let cleaned = suffix_re.replace(&collapsed, "").trim().to_string();
     if cleaned.is_empty()
         || cleaned.chars().count() > 400
-        || cleaned.contains("<webResponse")
-        || cleaned.contains("<tool_call")
+        || hub_core::has_protocol_envelope_marker(&cleaned)
         || cleaned.contains("```")
     {
         return None;
@@ -298,7 +297,7 @@ mod tests {
                 .is_some()
         );
         assert!(detect_gemini_limit_reached_error(
-            "<webResponse>Limit reached is handled gracefully</webResponse>"
+            "[[RESP]]Limit reached is handled gracefully[[/RESP]]"
         )
         .is_none());
     }

@@ -862,7 +862,7 @@ impl TelemetryStore {
                                 .raw_response
                                 .as_deref()
                                 .or(Some(rec.raw_response_preview.as_str()))
-                                .is_some_and(|s| s.contains("<webResponse"))
+                                .is_some_and(hub_core::has_protocol_envelope_marker)
                     });
                     recent.push(DashboardRecentEvent {
                         timestamp_ms: rec.timestamp_ms,
@@ -1104,7 +1104,7 @@ mod tests {
             status: Some("ok".into()),
             has_envelope: Some(true),
             prompt_preview: Some("Prompt mẫu".into()),
-            raw_web_response: Some("<webResponse>Xin chào</webResponse>".into()),
+            raw_web_response: Some("[[RESP]]Xin chào[[/RESP]]".into()),
             extracted_response: Some("Xin chào".into()),
             attempts: vec![TurnTraceAttempt {
                 attempt: 1,
@@ -1144,7 +1144,7 @@ mod tests {
                 raw_response_chars: 7,
                 category: Some("ok".into()),
                 trace_id: Some("tr_1".into()),
-                raw_response: Some("<webResponse>Xin chào</webResponse>".into()),
+                raw_response: Some("[[RESP]]Xin chào[[/RESP]]".into()),
                 extracted_preview: Some("Xin chào".into()),
                 extracted_response: Some("Xin chào".into()),
                 conversation_id: Some("conv-tr-1".into()),
@@ -1170,10 +1170,7 @@ mod tests {
         .expect("parse trace");
         assert_eq!(trace_json["promptPreview"], "Prompt mẫu");
         assert_eq!(trace_json["attempts"].as_array().map(|a| a.len()), Some(1));
-        assert_eq!(
-            trace_json["rawWebResponse"],
-            "<webResponse>Xin chào</webResponse>"
-        );
+        assert_eq!(trace_json["rawWebResponse"], "[[RESP]]Xin chào[[/RESP]]");
         store.clear_diagnostics().expect("clear diag");
         assert!(store.list_diagnostics(None, None, 10).is_empty());
 

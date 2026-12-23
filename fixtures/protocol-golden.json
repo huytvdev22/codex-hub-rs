@@ -4,99 +4,118 @@
   "parserCases": [
     {
       "id": "final_answer_standard_4_tick",
-      "raw": "````markdown\n<webResponse>\nXin chào từ **Gemini Web**!\n</webResponse>\n````",
+      "raw": "````markdown\n[[RESP]]\nXin chào từ **Gemini Web**!\n[[/RESP]]\n````",
       "expectedKind": "final_answer",
       "expectedContentContains": "Xin chào từ **Gemini Web**!",
       "expectedHasEnvelope": true
     },
     {
-      "id": "final_answer_webresponse_lang_fence_167",
-      "raw": "```webResponse\nNội dung bọc bằng nhãn ngôn ngữ webResponse.\n```",
+      "id": "final_answer_resp_lang_fence_167",
+      "raw": "```resp\nNội dung bọc bằng nhãn ngôn ngữ resp.\n```",
       "expectedKind": "final_answer",
-      "expectedContentContains": "Nội dung bọc bằng nhãn ngôn ngữ webResponse.",
+      "expectedContentContains": "Nội dung bọc bằng nhãn ngôn ngữ resp.",
+      "expectedHasEnvelope": true
+    },
+    {
+      "id": "final_answer_bare_resp_with_nested_markdown",
+      "raw": "[[RESP]]\nGiải thích ngắn:\n```diff\n-old()\n+new()\n```\n<div>Giữ nguyên HTML bên trong</div>\n[[/RESP]]",
+      "expectedKind": "final_answer",
+      "expectedContentContains": "<div>Giữ nguyên HTML bên trong</div>",
       "expectedHasEnvelope": true
     },
     {
       "id": "final_answer_xml_fence_145",
-      "raw": "```xml\n<webResponse>\nBọc bằng xml fence.\n</webResponse>\n```",
+      "raw": "```xml\n[[RESP]]\nBọc bằng xml fence.\n[[/RESP]]\n```",
       "expectedKind": "final_answer",
       "expectedContentContains": "Bọc bằng xml fence.",
       "expectedHasEnvelope": true
     },
     {
       "id": "final_answer_nested_3_tick_with_example_close_228",
-      "raw": "````markdown\n<webResponse>\nVí dụ cấu trúc:\n```xml\n<webResponse>\nMinh họa\n</webResponse>\n```\nKết thúc thật ở dòng dưới.\n</webResponse>\n````",
+      "raw": "````markdown\n[[RESP]]\nVí dụ cấu trúc:\n```text\n[[RESP]]\nMinh họa\n[[/RESP]]\n```\nKết thúc thật ở dòng dưới.\n[[/RESP]]\n````",
       "expectedKind": "final_answer",
       "expectedContentContains": "Kết thúc thật ở dòng dưới.",
       "expectedHasEnvelope": true
     },
     {
       "id": "final_answer_gemini_trailing_noise_190",
-      "raw": "````markdown\n<webResponse>\nĐã xử lý xong.\n</webResponse>\n```` Grok\n\n```",
+      "raw": "````markdown\n[[RESP]]\nĐã xử lý xong.\n[[/RESP]]\n```` Grok\n\n```",
       "expectedKind": "final_answer",
       "expectedContentContains": "Đã xử lý xong.",
       "expectedHasEnvelope": true
     },
     {
       "id": "final_answer_inline_backtick_148",
-      "raw": "`<webResponse>Trả lời gọn 1 dòng</webResponse>`",
+      "raw": "`[[RESP]]Trả lời gọn 1 dòng[[/RESP]]`",
       "expectedKind": "final_answer",
       "expectedContentContains": "Trả lời gọn 1 dòng",
       "expectedHasEnvelope": true
     },
     {
       "id": "final_answer_fenced_tool_call_example_132",
-      "raw": "````markdown\n<webResponse>\nĐây là tài liệu ví dụ:\n```xml\n<tool_call>\n{\"name\":\"exec_command\",\"arguments\":{\"cmd\":\"ls\"}}\n</tool_call>\n```\n</webResponse>\n````",
+      "raw": "````markdown\n[[RESP]]\nĐây là tài liệu ví dụ:\n```text\n[[CALL]]\n{\"name\":\"exec_command\",\"arguments\":{\"cmd\":\"ls\"}}\n[[/CALL]]\n```\n[[/RESP]]\n````",
       "expectedKind": "final_answer",
       "expectedContentContains": "Đây là tài liệu ví dụ:",
       "expectedHasEnvelope": true
     },
     {
       "id": "tool_call_single_with_step_note_and_preamble_131",
-      "raw": "````markdown\n<webResponse>\n<step_note>\n- Mục tiêu: Đọc Cargo.toml\n- Bước này: Đang mở file Cargo.toml\n</step_note>\nMình kiểm tra file cấu hình trước nhé.\n<tool_call>\n{\"name\":\"read_file\",\"arguments\":{\"path\":\"Cargo.toml\"}}\n</tool_call>\n</webResponse>\n````",
+      "raw": "````markdown\n[[RESP]]\n[[STEP]]\n- Mục tiêu: Đọc Cargo.toml\n- Bước này: Đang mở file Cargo.toml\n[[/STEP]]\nMình kiểm tra file cấu hình trước nhé.\n[[CALL]]\n{\"name\":\"read_file\",\"arguments\":{\"path\":\"Cargo.toml\"}}\n[[/CALL]]\n[[/RESP]]\n````",
       "expectedKind": "tool_calls",
       "expectedToolNames": ["read_file"],
       "expectedCommentaryContains": "Mình kiểm tra file cấu hình trước nhé."
     },
     {
       "id": "tool_call_parallel_batch",
-      "raw": "````markdown\n<webResponse>\n<tool_call>\n{\"name\":\"read_file\",\"arguments\":{\"path\":\"README.md\"}}\n</tool_call>\n<tool_call>\n{\"name\":\"exec_command\",\"arguments\":{\"cmd\":\"git status\"}}\n</tool_call>\n</webResponse>\n````",
+      "raw": "````markdown\n[[RESP]]\n[[CALL]]\n{\"name\":\"read_file\",\"arguments\":{\"path\":\"README.md\"}}\n[[/CALL]]\n[[CALL]]\n{\"name\":\"exec_command\",\"arguments\":{\"cmd\":\"git status\"}}\n[[/CALL]]\n[[/RESP]]\n````",
       "expectedKind": "tool_calls",
       "expectedToolNames": ["read_file", "exec_command"]
     },
     {
+      "id": "tool_call_with_inner_json_fence",
+      "raw": "[[RESP]]\n[[CALL]]\n```json\n{\"name\":\"exec_command\",\"arguments\":{\"cmd\":\"head -n 1 Cargo.toml\"}}\n```\n[[/CALL]]\n[[/RESP]]",
+      "expectedKind": "tool_calls",
+      "expectedToolNames": ["exec_command"]
+    },
+    {
+      "id": "apply_patch_with_inner_patch_fence",
+      "raw": "[[RESP]]\n[[PATCH]]\n```patch\n*** Begin Patch\n*** Update File: src/lib.rs\n@@ fn main @@\n     let a = 1;\n-    old();\n+    new();\n*** End Patch\n```\n[[/PATCH]]\n[[/RESP]]",
+      "expectedKind": "tool_calls",
+      "expectedToolNames": ["apply_patch"]
+    },
+    {
       "id": "tool_call_trailing_prose_blocked_140",
-      "raw": "````markdown\n<webResponse>\n<tool_call>\n{\"name\":\"exec_command\",\"arguments\":{\"cmd\":\"ls\"}}\n</tool_call>\nMình sẽ báo cáo kết quả sơ bộ ngay tại đây.\n</webResponse>\n````",
+      "raw": "````markdown\n[[RESP]]\n[[CALL]]\n{\"name\":\"exec_command\",\"arguments\":{\"cmd\":\"ls\"}}\n[[/CALL]]\nMình sẽ báo cáo kết quả sơ bộ ngay tại đây.\n[[/RESP]]\n````",
       "expectedKind": "protocol_error",
       "expectedErrorCode": "MIXED_TOOL_AND_TEXT_CONTENT"
     },
     {
       "id": "apply_patch_valid_add_update_delete",
-      "raw": "````markdown\n<webResponse>\n<custom_tool_call name=\"apply_patch\">\n*** Begin Patch\n*** Add File: src/hello.rs\n+pub fn hi() {}\n*** Update File: src/lib.rs\n@@ fn main @@\n-old();\n+new();\n*** Delete File: src/obsolete.rs\n*** End Patch\n</custom_tool_call>\n</webResponse>\n````",
+      "raw": "````markdown\n[[RESP]]\n[[PATCH]]\n*** Begin Patch\n*** Add File: src/hello.rs\n+pub fn hi() {}\n*** Update File: src/lib.rs\n@@ fn main @@\n-old();\n+new();\n*** Delete File: src/obsolete.rs\n*** End Patch\n[[/PATCH]]\n[[/RESP]]\n````",
       "expectedKind": "tool_calls",
       "expectedToolNames": ["apply_patch"]
     },
     {
       "id": "apply_patch_missing_plus_in_add_file",
-      "raw": "````markdown\n<webResponse>\n<custom_tool_call name=\"apply_patch\">\n*** Begin Patch\n*** Add File: src/hello.rs\npub fn hi() {}\n*** End Patch\n</custom_tool_call>\n</webResponse>\n````",
+      "raw": "````markdown\n[[RESP]]\n[[PATCH]]\n*** Begin Patch\n*** Add File: src/hello.rs\npub fn hi() {}\n*** End Patch\n[[/PATCH]]\n[[/RESP]]\n````",
       "expectedKind": "protocol_error",
       "expectedErrorCode": "INVALID_PATCH_GRAMMAR"
     },
     {
       "id": "apply_patch_collapsed_dollar_lines_196",
-      "raw": "````markdown\n<webResponse>\n<custom_tool_call name=\"apply_patch\">\n*** Begin Patch\n*** Update File: src/template.ts\n@@ build @@\n+const msg = `hello ${userName} from ${workspaceName} with extra padding to exceed 100 chars`;  -  const oldMsg = 'bye';\n*** End Patch\n</custom_tool_call>\n</webResponse>\n````",
+      "raw": "````markdown\n[[RESP]]\n[[PATCH]]\n*** Begin Patch\n*** Update File: src/template.ts\n@@ build @@\n+const msg = `hello ${userName} from ${workspaceName} with extra padding to exceed 100 chars`;  -  const oldMsg = 'bye';\n*** End Patch\n[[/PATCH]]\n[[/RESP]]\n````",
       "expectedKind": "protocol_error",
       "expectedErrorCode": "INVALID_PATCH_GRAMMAR"
     },
     {
       "id": "multiple_response_envelopes_136",
-      "raw": "<webResponse>\nKhối 1\n</webResponse>\n<webResponse>\nKhối 2\n</webResponse>",
+      "raw": "[[RESP]]\nKhối 1\n[[/RESP]]\n[[RESP]]\nKhối 2\n[[/RESP]]",
       "expectedKind": "protocol_error",
       "expectedErrorCode": "MULTIPLE_RESPONSE_ENVELOPES"
     },
     {
       "id": "forbidden_thought_block",
-      "raw": "````markdown\n<webResponse>\n<thought>đang suy nghĩ</thought>\nXong.\n</webResponse>\n````",
+      "raw": "````markdown\n[[RESP]]\n<thought>đang suy nghĩ</thought>\nXong.\n[[/RESP]]\n````",
       "expectedKind": "protocol_error",
       "expectedErrorCode": "FORBIDDEN_THOUGHT_BLOCK"
     },
@@ -128,7 +147,7 @@
     },
     {
       "id": "missing_envelope_on_raw_tool_call",
-      "raw": "<tool_call>\n{\"name\":\"exec_command\",\"arguments\":{\"cmd\":\"pwd\"}}\n</tool_call>",
+      "raw": "[[CALL]]\n{\"name\":\"exec_command\",\"arguments\":{\"cmd\":\"pwd\"}}\n[[/CALL]]",
       "expectedKind": "protocol_error",
       "expectedErrorCode": "MISSING_RESPONSE_ENVELOPE"
     },
@@ -159,7 +178,7 @@
     },
     {
       "id": "salvage_swallowed_close_envelope_final_answer",
-      "raw": "```markdown\n<webResponse>\nGiải thích:\n```ts\nconst x = 1;\n```\n```",
+      "raw": "```markdown\n[[RESP]]\nGiải thích:\n```ts\nconst x = 1;\n```\n```",
       "expectedKind": "final_answer",
       "expectedContentContains": "const x = 1;",
       "expectedHasEnvelope": true

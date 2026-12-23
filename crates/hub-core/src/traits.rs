@@ -67,7 +67,7 @@ pub struct TurnTimingBreakdown {
     pub time_to_submit_ms: u64,
 }
 
-/// Kết quả thô từ lượt chạy Web AI trước khi parse `<webResponse>`.
+/// Kết quả thô từ lượt chạy Web AI trước khi parse `[[RESP]]`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WebTextTurnOutput {

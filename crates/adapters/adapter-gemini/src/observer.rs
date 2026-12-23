@@ -12,53 +12,45 @@ use hub_cdp::{
     clear_salvaged_clipboard, poll_salvaged_clipboard, CdpPageSession, GenerationNetworkTracker,
     JS_SCROLL_ELEMENT_TO_BOTTOM,
 };
-use hub_core::{HubError, ProviderId};
+use hub_core::{
+    has_complete_resp_envelope, unescape_protocol_brackets, HubError, ProviderId, RESP_CLOSE,
+    RESP_OPEN,
+};
 use hub_protocol::html_to_clean_markdown;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-/// Chuẩn hóa văn bản lấy được từ nút Copy của Gemini (bỏ escape dư và đảm bảo fence đúng chuẩn).
+/// Chuẩn hóa văn bản lấy được từ nút Copy của Gemini (bỏ escape dư do `htmd`/Markdown, không bọc lại fence 4-backtick).
 pub fn normalize_copied_gemini_snippet(raw: &str) -> String {
     static ESCAPED_WRAP: OnceLock<Regex> = OnceLock::new();
-    static ESCAPED_TAG: OnceLock<Regex> = OnceLock::new();
     let esc_wrap = ESCAPED_WRAP.get_or_init(|| Regex::new(r"(?i)\\`").expect("static regex"));
-    let esc_tag =
-        ESCAPED_TAG.get_or_init(|| Regex::new(r"(?i)\\(</?webResponse>)").expect("static regex"));
 
     let mut trimmed = raw.trim().to_string();
     if trimmed.is_empty() {
         return String::new();
     }
-    if trimmed.starts_with("\\````markdown")
-        || trimmed.contains("\\<webResponse>")
-        || trimmed.contains("\\</webResponse>")
-    {
+    if trimmed.starts_with("\\````markdown") {
         trimmed = esc_wrap.replace_all(&trimmed, "`").to_string();
-        trimmed = esc_tag.replace_all(&trimmed, "$1").to_string();
     }
+    trimmed = unescape_protocol_brackets(&trimmed);
 
     if let Some(rest) = trimmed.strip_prefix("markdown\n") {
-        if rest.trim_start().starts_with("<webResponse") {
-            let inner = rest.trim();
-            return format!("````markdown\n{inner}\n````");
+        if rest.trim_start().starts_with(RESP_OPEN) {
+            return rest.trim().to_string();
         }
     }
     if let Some(rest) = trimmed.strip_prefix("markdown\r\n") {
-        if rest.trim_start().starts_with("<webResponse") {
-            let inner = rest.trim();
-            return format!("````markdown\n{inner}\n````");
+        if rest.trim_start().starts_with(RESP_OPEN) {
+            return rest.trim().to_string();
         }
-    }
-    if trimmed.starts_with("<webResponse") {
-        return format!("````markdown\n{trimmed}\n````");
     }
     trimmed
 }
 
 /// Chọn nguồn tốt nhất giữa kết quả clipboard salvage và Markdown bóc từ DOM
-/// (theo chuẩn `gemini-clipboard-salvage.ts`: nếu `dom_markdown` chứa đủ `<webResponse>...</webResponse>`
+/// (theo chuẩn `gemini-clipboard-salvage.ts`: nếu `dom_markdown` chứa đủ `[[RESP]]...[[/RESP]]`
 /// mà `clipboard` bị mất/cụt thì ưu tiên `dom-markdown`).
 pub fn select_preferred_gemini_response(
     copied_markdown: Option<&str>,
@@ -72,10 +64,8 @@ pub fn select_preferred_gemini_response(
         return (clean_dom, "dom-markdown");
     }
 
-    let dom_has_envelope =
-        clean_dom.contains("<webResponse>") && clean_dom.contains("</webResponse>");
-    let copied_has_envelope =
-        clean_copied.contains("<webResponse>") && clean_copied.contains("</webResponse>");
+    let dom_has_envelope = has_complete_resp_envelope(&clean_dom);
+    let copied_has_envelope = has_complete_resp_envelope(&clean_copied);
 
     if dom_has_envelope && !copied_has_envelope {
         return (clean_dom, "dom-markdown");
@@ -325,8 +315,8 @@ fn is_response_completed(
     if !has_valid_new || effective_generating || candidate_text.trim().is_empty() {
         return false;
     }
-    let has_unclosed_envelope =
-        candidate_text.contains("<webResponse>") && !candidate_text.contains("</webResponse>");
+    let unescaped = unescape_protocol_brackets(candidate_text);
+    let has_unclosed_envelope = unescaped.contains(RESP_OPEN) && !unescaped.contains(RESP_CLOSE);
     if has_unclosed_envelope {
         return false;
     }
@@ -338,7 +328,7 @@ fn is_response_completed(
 
 /// Chống kẹt trạng thái trên `WKWebView` chạy ẩn đối với phản hồi rất dài (vd `.srt` 19KB+):
 /// chỉ cho phép chốt khi đã có nút Copy ở footer, không còn request `StreamGenerate` đang bay,
-/// không có `<webResponse>` mở dở và nội dung đã đứng im liên tục >= `threshold`.
+/// không có `[[RESP]]` mở dở và nội dung đã đứng im liên tục >= `threshold`.
 fn is_stale_generating_with_copy_settled(
     has_valid_new: bool,
     has_copy_control: bool,
@@ -350,8 +340,8 @@ fn is_stale_generating_with_copy_settled(
     if !has_valid_new || !has_copy_control || net_in_flight || candidate_text.trim().is_empty() {
         return false;
     }
-    let has_unclosed_envelope =
-        candidate_text.contains("<webResponse>") && !candidate_text.contains("</webResponse>");
+    let unescaped = unescape_protocol_brackets(candidate_text);
+    let has_unclosed_envelope = unescaped.contains(RESP_OPEN) && !unescaped.contains(RESP_CLOSE);
     if has_unclosed_envelope {
         return false;
     }
@@ -359,8 +349,8 @@ fn is_stale_generating_with_copy_settled(
 }
 
 /// Khi Gemini đã thực sự ngừng sinh (`!effective_generating`), có nút Copy, không còn request mạng
-/// đang bay và nội dung đứng im >= `threshold` nhưng DOM bị nuốt mất `</webResponse>` (ví dụ do
-/// nested 3-backtick đóng sớm khối ngoài khiến trình duyệt coi `</webResponse>` là thẻ HTML rỗng),
+/// đang bay và nội dung đứng im >= `threshold` nhưng DOM bị thiếu `[[/RESP]]` (ví dụ do
+/// nested 3-backtick đóng sớm khối ngoài khiến Markdown bị cắt),
 /// vẫn phải cho phép bấm Copy để lấy trọn bản Markdown gốc từ clipboard.
 fn is_swallowed_close_ready_to_copy(
     has_valid_new: bool,
@@ -379,8 +369,8 @@ fn is_swallowed_close_ready_to_copy(
     {
         return false;
     }
-    let missing_close =
-        candidate_text.contains("<webResponse>") && !candidate_text.contains("</webResponse>");
+    let unescaped = unescape_protocol_brackets(candidate_text);
+    let missing_close = unescaped.contains(RESP_OPEN) && !unescaped.contains(RESP_CLOSE);
     missing_close && quiet_elapsed >= threshold
 }
 
@@ -567,15 +557,14 @@ pub async fn observe_gemini_response(
             let (selected, source) =
                 select_preferred_gemini_response(copied.as_deref(), &candidate_text);
 
-            let has_envelope =
-                selected.contains("<webResponse>") && selected.contains("</webResponse>");
+            let has_envelope = has_complete_resp_envelope(&selected);
             if !has_envelope && snap.raw_html.len() > 200 {
                 tracing::warn!(
                     raw_html_len = snap.raw_html.len(),
                     copied_len = copied.as_ref().map(|s| s.len()).unwrap_or(0),
                     dom_md_len = candidate_text.len(),
                     selected_source = source,
-                    "Gemini response dài nhưng thiếu <webResponse>...</webResponse> ở cả clipboard lẫn dom-markdown"
+                    "Gemini response dài nhưng thiếu [[RESP]]...[[/RESP]] ở cả clipboard lẫn dom-markdown"
                 );
             }
 
@@ -798,18 +787,16 @@ mod tests {
     #[test]
     fn normalizes_copied_gemini_snippets() {
         assert_eq!(
-            normalize_copied_gemini_snippet("<webResponse>\n<final>ok</final>\n</webResponse>"),
-            "````markdown\n<webResponse>\n<final>ok</final>\n</webResponse>\n````"
+            normalize_copied_gemini_snippet("[[RESP]]\nXin chào\n[[/RESP]]"),
+            "[[RESP]]\nXin chào\n[[/RESP]]"
         );
         assert_eq!(
-            normalize_copied_gemini_snippet("markdown\n<webResponse>hi</webResponse>"),
-            "````markdown\n<webResponse>hi</webResponse>\n````"
+            normalize_copied_gemini_snippet("markdown\n[[RESP]]hi[[/RESP]]"),
+            "[[RESP]]hi[[/RESP]]"
         );
         assert_eq!(
-            normalize_copied_gemini_snippet(
-                r"\````markdown\n\<webResponse>ok\</webResponse>\n\````"
-            ),
-            r"````markdown\n<webResponse>ok</webResponse>\n````"
+            normalize_copied_gemini_snippet(r"\````markdown\n\[\[RESP\]\]ok\[\[/RESP\]\]\n\````"),
+            r"````markdown\n[[RESP]]ok[[/RESP]]\n````"
         );
     }
 
@@ -817,19 +804,19 @@ mod tests {
     fn prefers_dom_markdown_when_clipboard_lacks_envelope() {
         let svg_clip =
             "```svg\n<svg viewBox=\"0 0 32 32\"><circle cx=\"16\" cy=\"16\" r=\"14\"/></svg>\n```";
-        let dom_full = "````markdown\n<webResponse>\n<custom_tool_call name=\"apply_patch\">\n*** Begin Patch\n*** End Patch\n</custom_tool_call>\n</webResponse>\n````";
+        let dom_full = "[[RESP]]\n[[PATCH]]\n*** Begin Patch\n*** End Patch\n[[/PATCH]]\n[[/RESP]]";
         let (chosen, source) = select_preferred_gemini_response(Some(svg_clip), dom_full);
         assert_eq!(source, "dom-markdown");
-        assert!(chosen.contains("<webResponse>") && chosen.contains("</webResponse>"));
+        assert!(chosen.contains("[[RESP]]") && chosen.contains("[[/RESP]]"));
 
         let (chosen_clip, source_clip) =
             select_preferred_gemini_response(Some(dom_full), "plain text");
         assert_eq!(source_clip, "clipboard-copy");
-        assert!(chosen_clip.contains("<webResponse>"));
+        assert!(chosen_clip.contains("[[RESP]]"));
 
         let (chosen_empty, source_empty) = select_preferred_gemini_response(Some(""), dom_full);
         assert_eq!(source_empty, "dom-markdown");
-        assert!(chosen_empty.contains("<webResponse>"));
+        assert!(chosen_empty.contains("[[RESP]]"));
     }
 
     #[test]
@@ -882,7 +869,7 @@ mod tests {
             true,
             false,
             true,
-            "<webResponse>hi</webResponse>",
+            "[[RESP]]hi[[/RESP]]",
             0,
             false
         ));
@@ -890,7 +877,7 @@ mod tests {
             true,
             false,
             true,
-            "<webResponse>hi</webResponse>",
+            "[[RESP]]hi[[/RESP]]",
             1,
             false
         ));
@@ -898,7 +885,7 @@ mod tests {
             true,
             false,
             true,
-            "<webResponse>streaming...",
+            "[[RESP]]streaming...",
             5,
             true
         ));
@@ -928,7 +915,7 @@ mod tests {
             true,
             true,
             false,
-            "<webResponse>open",
+            "[[RESP]]open",
             six_sec,
             six_sec
         ));
@@ -947,7 +934,7 @@ mod tests {
 
     #[test]
     fn swallowed_close_triggers_copy_only_when_idle_with_copy_and_not_generating() {
-        let incomplete = "```markdown\n<webResponse>\nNoi dung bi nuot the dong";
+        let incomplete = "```markdown\n[[RESP]]\nNoi dung bi nuot the dong";
         assert!(!is_swallowed_close_ready_to_copy(
             true,
             true, // vẫn đang generating

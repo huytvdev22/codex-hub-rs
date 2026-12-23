@@ -31,7 +31,7 @@ function StepIcon({ status }: { status: StepChecklistItem["status"] }) {
 }
 
 /**
- * Thẻ checklist tiến độ kiểu Antigravity (tận dụng `<step_note>` của luồng Assistant).
+ * Thẻ checklist tiến độ kiểu Antigravity (tận dụng `[[STEP]]` của luồng Assistant).
  * - Khi đang chạy (`live = true`) và chưa có checklist: chỉ hiện 1 dòng Focus + 4 chấm động.
  * - Khi đã có checklist: hiện card bo tròn mảnh (bước xong mờ, bước đang làm sáng đậm + 4 chấm động).
  * - Khi đã hoàn tất (`live = false`): giữ card gọn gàng trên đầu câu trả lời; nếu > 6 bước cho phép thu/mở.

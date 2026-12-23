@@ -28,9 +28,9 @@ pub const DUCK_AI_COMPOSER_SAFE_MAX_CHARS: usize = 15_800;
 /// Preset `Customize Responses` riêng cho Duck.ai khi chạy ở chế độ Assistant (<500 ký tự).
 pub const DUCK_AI_ASSISTANT_CUSTOM_INSTRUCTIONS: &str = "\
 Mình dùng ứng dụng Trợ lý cục bộ (Telegram) làm cầu nối.\n\
-1. Mọi phản hồi (gọi tool hoặc trả lời cuối) đặt trong 1 code block ```markdown chứa đúng 1 cặp <webResponse>...</webResponse>.\n\
-2. Cần thao tác máy/file/MCP thì xuất <tool_call> hoặc <custom_tool_call name=\"apply_patch\"> bên trong <webResponse>, đừng bảo tự chạy tay.\n\
-3. Trả lời Markdown gọn cho màn hình điện thoại bên trong <webResponse>.";
+1. Mọi phản hồi (gọi tool hoặc trả lời cuối) đặt thẳng trong đúng 1 cặp [[RESP]]...[[/RESP]] trên dòng riêng.\n\
+2. Cần thao tác máy/file/MCP thì xuất [[CALL]] hoặc [[PATCH]]...[[/PATCH]] bên trong [[RESP]], đừng bảo tự chạy tay.\n\
+3. Trả lời Markdown gọn cho màn hình điện thoại bên trong [[RESP]].";
 
 /// Duck.ai giới hạn cứng 16.000 ký tự mỗi tin nhắn trong composer.
 /// Giữ lại 30% phần đầu và 70% phần đuôi (chứa yêu cầu/tool_result và nhắc format) nếu vượt ngưỡng.
@@ -540,7 +540,7 @@ impl WebTextTurnProvider for DuckAiAdapter {
                     for (const el of document.querySelectorAll({limit_json} + ', ' + {err_json})) {{
                         if (!isVisible(el)) continue;
                         const t = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
-                        if (t && t.length <= 320 && !/<webResponse|<tool_call|```/.test(t) &&
+                        if (t && t.length <= 320 && !/\[\[RESP\]\]|\[\[CALL\]\]|\[\[PATCH\]\]|```/i.test(t) &&
                             /daily\s+(?:usage\s+)?limit|rate\s+limit|too\s+many\s+requests|please\s+try\s+a\s+shorter\s+message/i.test(t)) {{
                             limitText = t;
                             break;

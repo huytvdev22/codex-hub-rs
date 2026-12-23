@@ -126,10 +126,13 @@ pub fn is_m365_login_url(url: &str) -> bool {
         || lower.contains("/oauth2/")
 }
 
-/// Phát hiện thông báo hết hạn mức ngày/giới hạn hội thoại M365 Copilot (bỏ qua nếu > 400 ký tự hoặc chứa `<webResponse`).
+/// Phát hiện thông báo hết hạn mức ngày/giới hạn hội thoại M365 Copilot (bỏ qua nếu > 400 ký tự hoặc chứa thẻ giao thức).
 pub fn detect_m365_message_quota_error(raw_text: &str) -> Option<String> {
     let normalized = raw_text.split_whitespace().collect::<Vec<_>>().join(" ");
-    if normalized.is_empty() || normalized.len() > 400 || normalized.contains("<webResponse") {
+    if normalized.is_empty()
+        || normalized.len() > 400
+        || hub_core::has_protocol_envelope_marker(&normalized)
+    {
         return None;
     }
     let lower = normalized.to_ascii_lowercase();
@@ -535,10 +538,9 @@ mod tests {
             detect_m365_message_quota_error("Bạn đã dùng hết giới hạn trò chuyện hôm nay.")
                 .is_some()
         );
-        assert!(detect_m365_message_quota_error(
-            "<webResponse>daily chat limit docs</webResponse>"
-        )
-        .is_none());
+        assert!(
+            detect_m365_message_quota_error("[[RESP]]daily chat limit docs[[/RESP]]").is_none()
+        );
         assert!(is_m365_login_url(
             "https://login.microsoftonline.com/common"
         ));

@@ -45,14 +45,11 @@ pub fn is_web_canned_refusal(raw_response: &str) -> bool {
         return false;
     }
 
-    if trimmed.contains("<webResponse")
-        || trimmed.contains("<tool_call")
-        || trimmed.contains("<custom_tool_call")
-        || trimmed.contains("```")
-    {
+    let unescaped = hub_core::unescape_protocol_brackets(trimmed);
+    if hub_core::has_protocol_envelope_marker(&unescaped) || unescaped.contains("```") {
         return false;
     }
 
-    let normalized = trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
+    let normalized = unescaped.split_whitespace().collect::<Vec<_>>().join(" ");
     refusal_patterns().iter().any(|re| re.is_match(&normalized))
 }

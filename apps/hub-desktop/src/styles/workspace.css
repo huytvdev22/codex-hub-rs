@@ -1805,7 +1805,7 @@
   color: var(--text-primary);
 }
 
-/* Live Checklist Card kiểu Antigravity (tận dụng <step_note>) */
+/* Live Checklist Card kiểu Antigravity (tận dụng [[STEP]]) */
 @keyframes stepsDotPulse {
   0%, 100% {
     opacity: 0.25;

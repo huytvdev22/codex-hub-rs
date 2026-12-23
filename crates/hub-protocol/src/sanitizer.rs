@@ -155,10 +155,10 @@ pub fn extract_deferred_tool_namespaces(text: &str) -> Vec<String> {
     results
 }
 
-/// Trung hòa các thẻ XML giao thức cũ trong lịch sử hội thoại (`<tool_call>` -> `[tool_call]`)
-/// để Web AI không nhầm đó là envelope/lệnh đang chờ thực thi ở cuộc trò chuyện mới.
+/// Trung hòa các thẻ giao thức (`[[RESP]]` / `[[CALL]]` / `[[PATCH]]` / `[[STEP]]` và thẻ XML cũ)
+/// trong lịch sử hội thoại để Web AI không nhầm đó là envelope/lệnh đang chờ thực thi ở cuộc trò chuyện mới.
 pub fn sanitize_transcript_protocol_tags(text: &str) -> String {
-    if !text.contains('<') {
+    if !text.contains('<') && !text.contains("[[") {
         return text.to_string();
     }
     let bytes = text.as_bytes();
@@ -171,6 +171,12 @@ pub fn sanitize_transcript_protocol_tags(text: &str) -> String {
                 i += consumed;
                 continue;
             }
+        } else if bytes[i] == b'[' && bytes.get(i + 1) == Some(&b'[') {
+            if let Some((consumed, replaced)) = try_match_bracket_protocol_tag(&text[i..]) {
+                out.push_str(&replaced);
+                i += consumed;
+                continue;
+            }
         }
         let Some(ch) = text[i..].chars().next() else {
             break;
@@ -179,6 +185,18 @@ pub fn sanitize_transcript_protocol_tags(text: &str) -> String {
         i += ch.len_utf8();
     }
     out
+}
+
+fn try_match_bracket_protocol_tag(slice: &str) -> Option<(usize, String)> {
+    for tag in hub_core::ALL_PROTOCOL_TAGS {
+        if let Some(prefix) = slice.get(..tag.len()) {
+            if prefix.eq_ignore_ascii_case(tag) {
+                let inner = &prefix[1..prefix.len() - 1];
+                return Some((tag.len(), inner.to_string()));
+            }
+        }
+    }
+    None
 }
 
 fn try_match_protocol_tag(slice: &str) -> Option<(usize, String)> {
@@ -845,11 +863,17 @@ Known mode names are Default and Plan.
 
     #[test]
     fn neutralizes_protocol_tags_in_transcript_history() {
-        let raw = "<webResponse><tool_call>{\"name\":\"exec_command\"}</tool_call></webResponse>";
-        let out = sanitize_transcript_protocol_tags(raw);
+        let legacy =
+            "<webResponse><tool_call>{\"name\":\"exec_command\"}</tool_call></webResponse>";
         assert_eq!(
-            out,
+            sanitize_transcript_protocol_tags(legacy),
             "[webResponse][tool_call]{\"name\":\"exec_command\"}[/tool_call][/webResponse]"
+        );
+
+        let modern = "[[RESP]][[STEP]]Tiến độ[[/STEP]][[CALL]]{\"name\":\"exec_command\"}[[/CALL]][[PATCH]]*** Begin Patch\n*** End Patch[[/PATCH]][[/RESP]]";
+        assert_eq!(
+            sanitize_transcript_protocol_tags(modern),
+            "[RESP][STEP]Tiến độ[/STEP][CALL]{\"name\":\"exec_command\"}[/CALL][PATCH]*** Begin Patch\n*** End Patch[/PATCH][/RESP]"
         );
     }
 

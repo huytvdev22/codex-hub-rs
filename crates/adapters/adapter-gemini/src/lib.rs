@@ -968,7 +968,7 @@ mod tests {
         </message-content>
         <copy-button><button aria-label="Copy response" type="button">Copy</button></copy-button>`;
       resp.querySelector('copy-button button').addEventListener('click', () => {
-        navigator.clipboard.writeText('<webResponse>Xin chào từ Mock Gemini!</webResponse>');
+        navigator.clipboard.writeText('[[RESP]]Xin chào từ Mock Gemini![[/RESP]]');
       });
       msgBox.appendChild(resp);
       history.replaceState({}, '', '/app/mockconv123456');
@@ -1357,7 +1357,7 @@ mod tests {
     <copy-button><button data-testid="response-copy-button" aria-label="Copy response">Copy all</button></copy-button>
   </model-response>
   <script>
-    const fullEnvelope = "````markdown\n<webResponse>\nĐã kiểm tra xong 2 biểu tượng SVG.\n</webResponse>\n````";
+    const fullEnvelope = "[[RESP]]\nĐã kiểm tra xong 2 biểu tượng SVG.\n[[/RESP]]";
     document.querySelectorAll('[data-testid="gem-copy-button"]').forEach((b) => {
       b.addEventListener('click', () => {
         navigator.clipboard.writeText("```svg\n<svg viewBox=\"0 0 32 32\"></svg>\n```");
@@ -1421,7 +1421,7 @@ mod tests {
             .await
             .expect("should salvage footer copy after 150ms delay");
         assert!(
-            copied.contains("<webResponse>") && copied.contains("</webResponse>"),
+            copied.contains("[[RESP]]") && copied.contains("[[/RESP]]"),
             "phải chọn footerCopyBtn thay vì mảnh SVG cụt, nhận được: {copied}"
         );
         assert!(!copied.trim_start().starts_with("```svg"));
@@ -1669,12 +1669,12 @@ mod tests {
           resp.innerHTML = `
             <message-content id="resp-2">
               <div class="markdown-main-panel" id="panel-2">
-                <p>&lt;webResponse&gt;Tra loi luot 2&lt;/webResponse&gt;</p>
+                <p>[[RESP]]Tra loi luot 2[[/RESP]]</p>
               </div>
             </message-content>
             <copy-button><button aria-label="Copy response" type="button">Copy</button></copy-button>`;
           resp.querySelector('copy-button button').addEventListener('click', () => {
-            navigator.clipboard.writeText('<webResponse>Tra loi luot 2</webResponse>');
+            navigator.clipboard.writeText('[[RESP]]Tra loi luot 2[[/RESP]]');
           });
           msgBox.appendChild(resp);
         }, 300);
@@ -1687,12 +1687,12 @@ mod tests {
       resp.innerHTML = `
         <message-content>
           <div class="markdown-main-panel" id="panel-1">
-            <p>&lt;webResponse&gt;Tra loi luot 1&lt;/webResponse&gt;</p>
+            <p>[[RESP]]Tra loi luot 1[[/RESP]]</p>
           </div>
         </message-content>
         <copy-button><button aria-label="Copy response" type="button">Copy</button></copy-button>`;
       resp.querySelector('copy-button button').addEventListener('click', () => {
-        navigator.clipboard.writeText('<webResponse>Tra loi luot 1</webResponse>');
+        navigator.clipboard.writeText('[[RESP]]Tra loi luot 1[[/RESP]]');
       });
       msgBox.appendChild(resp);
       history.replaceState({}, '', '/u/0/app/conv999888?hl=vi');
@@ -1869,9 +1869,9 @@ mod tests {
       editor.replaceChildren();
       fetch('/_/BardChatUi/data/assistant.lamda.BardFrontendService/StreamGenerate', { method: 'POST', body: prompt });
       const resp = document.createElement('model-response');
-      resp.innerHTML = '<message-content><div class="markdown-main-panel"><p>&lt;webResponse&gt;Da nhan anh thanh cong&lt;/webResponse&gt;</p></div></message-content><copy-button><button aria-label="Copy response" type="button">Copy</button></copy-button>';
+      resp.innerHTML = '<message-content><div class="markdown-main-panel"><p>[[RESP]]Da nhan anh thanh cong[[/RESP]]</p></div></message-content><copy-button><button aria-label="Copy response" type="button">Copy</button></copy-button>';
       resp.querySelector('copy-button button').addEventListener('click', () => {
-        navigator.clipboard.writeText('<webResponse>Da nhan anh thanh cong</webResponse>');
+        navigator.clipboard.writeText('[[RESP]]Da nhan anh thanh cong[[/RESP]]');
       });
       document.getElementById('messages').appendChild(resp);
     });
@@ -2036,9 +2036,9 @@ mod tests {
       editor.replaceChildren();
       fetch('/_/BardChatUi/data/assistant.lamda.BardFrontendService/StreamGenerate', { method: 'POST', body: prompt });
       const resp = document.createElement('model-response');
-      resp.innerHTML = '<message-content><div class="markdown-main-panel"><p>&lt;webResponse&gt;OK responsive&lt;/webResponse&gt;</p></div></message-content><copy-button><button aria-label="Copy response" type="button">Copy</button></copy-button>';
+      resp.innerHTML = '<message-content><div class="markdown-main-panel"><p>[[RESP]]OK responsive[[/RESP]]</p></div></message-content><copy-button><button aria-label="Copy response" type="button">Copy</button></copy-button>';
       resp.querySelector('copy-button button').addEventListener('click', () => {
-        navigator.clipboard.writeText('<webResponse>OK responsive</webResponse>');
+        navigator.clipboard.writeText('[[RESP]]OK responsive[[/RESP]]');
       });
       document.getElementById('messages').appendChild(resp);
     });

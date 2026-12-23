@@ -426,7 +426,7 @@ pub fn render_assistant_tool_delta(
     }
     if !added_deferred.is_empty() {
         lines.push(format!(
-            "+ Deferred mới (gọi <tool_call>{{\"name\":\"tool_search\",\"arguments\":{{\"query\":\"<tên_server>\"}}}}</tool_call> trong <webResponse> để mở khóa): {}",
+            "+ Deferred mới (gọi [[CALL]]{{\"name\":\"tool_search\",\"arguments\":{{\"query\":\"<tên_server>\"}}}}[[/CALL]] trong [[RESP]] để mở khóa): {}",
             added_deferred.join("; ")
         ));
     }

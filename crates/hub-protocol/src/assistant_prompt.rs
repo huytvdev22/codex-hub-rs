@@ -1023,7 +1023,7 @@ mod tests {
             None,
             true,
         );
-        assert!(retry0.contains("<tool_call>"));
+        assert!(retry0.contains("[[CALL]]"));
         let retry1 = build_assistant_format_retry_prompt(
             WebProtocolErrorCode::CannedRefusal,
             "refused",

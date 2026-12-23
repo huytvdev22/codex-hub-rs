@@ -1,5 +1,5 @@
 //! Giao thức Web AI: chuẩn hóa request Codex, biên dịch prompt "mình – bạn",
-//! parse `<webResponse>` nghiêm ngặt, đếm token (`tiktoken-rs`) và chuyển HTML sang Markdown (`htmd`).
+//! parse `[[RESP]]` nghiêm ngặt, đếm token (`tiktoken-rs`) và chuyển HTML sang Markdown (`htmd`).
 
 pub mod assistant_catalog;
 pub mod assistant_prompt;

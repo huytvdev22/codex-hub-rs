@@ -1769,7 +1769,7 @@ mod tests {
         json_req.structured_json_schema_properties = vec!["title".into()];
         let json_out = WebPromptCompiler::compile(&PromptCompileInput::new(&json_req, true));
         assert!(json_out.final_prompt.contains("ThreadTitle"));
-        assert!(!json_out.final_prompt.contains("<tool_call>"));
+        assert!(!json_out.final_prompt.contains("[[CALL]]"));
 
         // 2. Plan Kickoff.
         let mut kickoff_req = base_req();
@@ -1831,7 +1831,7 @@ mod tests {
         let turn1 = WebPromptCompiler::compile(&input);
         assert!(turn1.final_prompt.contains("[NGỮ CẢNH TRỢ LÝ]"));
         assert!(turn1.final_prompt.contains("OS: macOS"));
-        assert!(!turn1.final_prompt.contains("<tool_call>"));
+        assert!(!turn1.final_prompt.contains("[[CALL]]"));
         assert!(!turn1.final_prompt.contains("exec_command"));
         assert!(!turn1.final_prompt.contains("apply_patch"));
 
@@ -1839,13 +1839,13 @@ mod tests {
         input_refresh.has_tool_executor = false;
         input_refresh.include_bridge_refresh = true;
         let turn_refresh = WebPromptCompiler::compile(&input_refresh);
-        assert!(turn_refresh.final_prompt.contains("<webResponse>"));
-        assert!(!turn_refresh.final_prompt.contains("<tool_call>"));
+        assert!(turn_refresh.final_prompt.contains("[[RESP]]"));
+        assert!(!turn_refresh.final_prompt.contains("[[CALL]]"));
         assert!(!turn_refresh.final_prompt.contains("exec_command"));
 
         let input_with_exec = PromptCompileInput::new(&req, true);
         let compiled_with_exec = WebPromptCompiler::compile(&input_with_exec);
-        assert!(compiled_with_exec.final_prompt.contains("<tool_call>"));
+        assert!(compiled_with_exec.final_prompt.contains("[[CALL]]"));
         assert!(compiled_with_exec.final_prompt.contains("exec_command"));
     }
 

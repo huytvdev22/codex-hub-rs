@@ -3512,7 +3512,7 @@ mod tests {
             _: WebTextTurnInput,
         ) -> Result<WebTextTurnOutput, HubError> {
             Ok(WebTextTurnOutput {
-                raw_response: "<webResponse>Phản hồi **Telegram giả lập OK**!</webResponse>".into(),
+                raw_response: "[[RESP]]Phản hồi **Telegram giả lập OK**![[/RESP]]".into(),
                 conversation_id: Some("tg-conv-1".into()),
                 extraction_source: "dom-markdown".into(),
                 elapsed_ms: 1,

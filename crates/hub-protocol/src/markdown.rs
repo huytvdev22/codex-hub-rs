@@ -29,7 +29,7 @@ pub fn html_to_clean_markdown(html: &str) -> String {
             out.push(line);
         }
     }
-    out.join("\n").trim().to_string()
+    hub_core::unescape_protocol_brackets(out.join("\n").trim())
 }
 
 #[cfg(test)]
@@ -47,5 +47,11 @@ mod tests {
     fn preserves_srt_line_breaks_from_br_tags() {
         let md = html_to_clean_markdown("<p>1<br>00:00:06,433 --&gt; 00:00:10,057<br>Hello</p>");
         assert_eq!(md, "1\n00:00:06,433 --> 00:00:10,057\nHello");
+    }
+
+    #[test]
+    fn unescapes_protocol_brackets_from_htmd_output() {
+        let md = html_to_clean_markdown("<p>[[RESP]]</p><p>Nội dung</p><p>[[/RESP]]</p>");
+        assert_eq!(md, "[[RESP]]\n\nNội dung\n\n[[/RESP]]");
     }
 }
