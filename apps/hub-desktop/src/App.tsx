@@ -12,7 +12,14 @@ import {
 } from "lucide-react";
 import { OnboardingModal } from "./components/OnboardingModal";
 import { WindowControls } from "./components/WindowControls";
-import { getApiBaseUrl, getGatewayInfo, HealthzResponse, hubApi, UiState } from "./lib/api";
+import {
+  getApiBaseUrl,
+  getGatewayInfo,
+  HealthzResponse,
+  hubApi,
+  openExternalUrl,
+  UiState,
+} from "./lib/api";
 import { I18nProvider, Lang, useI18n } from "./lib/i18n";
 import { cycleThemeMode, useThemeMode } from "./lib/theme";
 import { AssistantPage } from "./pages/AssistantPage";
@@ -184,6 +191,29 @@ function AppShell() {
     }, 4000);
     return () => window.clearInterval(id);
   }, [setLang]);
+
+  // Bắt mọi click vào thẻ <a href="http(s)://|mailto:"> để mở bằng trình duyệt mặc định ngoài Tauri WebView.
+  useEffect(() => {
+    const onDocumentClick = (e: MouseEvent) => {
+      if (e.defaultPrevented || e.button !== 0) return;
+      const target = e.target as HTMLElement | null;
+      const anchor = target?.closest?.("a[href]") as HTMLAnchorElement | null;
+      if (!anchor) return;
+      const rawHref = anchor.getAttribute("href")?.trim() ?? "";
+      if (!rawHref) return;
+      const lower = rawHref.toLowerCase();
+      if (
+        lower.startsWith("https://") ||
+        lower.startsWith("http://") ||
+        lower.startsWith("mailto:")
+      ) {
+        e.preventDefault();
+        void openExternalUrl(rawHref);
+      }
+    };
+    document.addEventListener("click", onDocumentClick);
+    return () => document.removeEventListener("click", onDocumentClick);
+  }, []);
 
   // Phím tắt ⌘B / Ctrl+B bật/tắt Secondary Sidebar (ví dụ danh sách hội thoại trong Chat).
   useEffect(() => {

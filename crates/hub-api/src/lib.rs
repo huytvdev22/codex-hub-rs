@@ -79,8 +79,9 @@ pub use parity_routes::{
     ROUTE_ASSISTANT_RESPONSES, ROUTE_ASSISTANT_RESPONSES_COMPACT,
 };
 pub use polish_routes::{
-    ROUTE_ADMIN_DIAG_OPEN_TRACE, ROUTE_ADMIN_PROFILE_REFRESH_REMINDER, ROUTE_ADMIN_UI_STATE,
-    ROUTE_ADMIN_UPDATER_CHECK, ROUTE_ADMIN_UPDATER_IGNORE, ROUTE_ADMIN_UPDATER_SETTINGS,
+    ROUTE_ADMIN_DIAG_OPEN_TRACE, ROUTE_ADMIN_OPEN_URL, ROUTE_ADMIN_PROFILE_REFRESH_REMINDER,
+    ROUTE_ADMIN_UI_STATE, ROUTE_ADMIN_UPDATER_CHECK, ROUTE_ADMIN_UPDATER_IGNORE,
+    ROUTE_ADMIN_UPDATER_SETTINGS,
 };
 pub use routes::{
     build_openapi_3_0_3_json, ApiDoc, REGISTERED_API_ROUTES, ROUTE_ADMIN_CANCEL_TURN,
@@ -668,6 +669,10 @@ pub fn build_router(state: ApiAppState) -> Router {
         .route(
             ROUTE_ADMIN_UPDATER_IGNORE,
             post(polish_routes::admin_ignore_update),
+        )
+        .route(
+            ROUTE_ADMIN_OPEN_URL,
+            post(polish_routes::admin_open_external_url),
         )
         .route(
             ROUTE_ADMIN_PROJECTS,

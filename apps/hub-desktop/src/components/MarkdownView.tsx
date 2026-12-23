@@ -1,5 +1,6 @@
 import { Fragment, memo, ReactNode, useMemo, useState } from "react";
 import { Check, Copy } from "lucide-react";
+import { openExternalUrl } from "../lib/api";
 import { HighlightedCodeBlock, langToSampleFilename } from "../lib/codeHighlight";
 import { FileTypeIcon } from "./FileTypeIcon";
 
@@ -151,6 +152,10 @@ function renderInline(
                 target="_blank"
                 rel="noreferrer"
                 className="md-link"
+                onClick={(e) => {
+                  e.preventDefault();
+                  void openExternalUrl(href);
+                }}
               >
                 {label}
               </a>,
@@ -255,6 +260,10 @@ function renderInline(
             target="_blank"
             rel="noreferrer"
             className="md-link"
+            onClick={(e) => {
+              e.preventDefault();
+              void openExternalUrl(rawUrl);
+            }}
           >
             {rawUrl}
           </a>,

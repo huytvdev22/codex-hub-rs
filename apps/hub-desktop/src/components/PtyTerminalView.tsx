@@ -4,7 +4,7 @@ import { FitAddon } from "@xterm/addon-fit";
 import { WebLinksAddon } from "@xterm/addon-web-links";
 import "@xterm/xterm/css/xterm.css";
 import { RotateCcw, Sparkles, Terminal as TerminalIcon, Trash2 } from "lucide-react";
-import { buildProjectTerminalWsUrl } from "../lib/api";
+import { buildProjectTerminalWsUrl, openExternalUrl } from "../lib/api";
 import { useI18n } from "../lib/i18n";
 
 type PtyStatus = "connecting" | "connected" | "exited" | "error";
@@ -125,7 +125,11 @@ export function PtyTerminalView({
     });
     const fit = new FitAddon();
     term.loadAddon(fit);
-    term.loadAddon(new WebLinksAddon());
+    term.loadAddon(
+      new WebLinksAddon((_ev, uri) => {
+        void openExternalUrl(uri);
+      }),
+    );
     term.open(host);
 
     termRef.current = term;

@@ -66,9 +66,10 @@ use crate::parity_routes::{
     ROUTE_ASSISTANT_RESPONSES_COMPACT,
 };
 use crate::polish_routes::{
-    self, IgnoreUpdateRequest, UiStateDto, UpdateCheckResultDto, UpdaterSettingsDto,
-    ROUTE_ADMIN_DIAG_OPEN_TRACE, ROUTE_ADMIN_PROFILE_REFRESH_REMINDER, ROUTE_ADMIN_UI_STATE,
-    ROUTE_ADMIN_UPDATER_CHECK, ROUTE_ADMIN_UPDATER_IGNORE, ROUTE_ADMIN_UPDATER_SETTINGS,
+    self, IgnoreUpdateRequest, OpenExternalUrlRequest, UiStateDto, UpdateCheckResultDto,
+    UpdaterSettingsDto, ROUTE_ADMIN_DIAG_OPEN_TRACE, ROUTE_ADMIN_OPEN_URL,
+    ROUTE_ADMIN_PROFILE_REFRESH_REMINDER, ROUTE_ADMIN_UI_STATE, ROUTE_ADMIN_UPDATER_CHECK,
+    ROUTE_ADMIN_UPDATER_IGNORE, ROUTE_ADMIN_UPDATER_SETTINGS,
 };
 use crate::schema::{
     hub_error_to_http, AdminActionResponse, BrowsersListResponse, CancelTurnRequest,
@@ -271,6 +272,7 @@ pub const REGISTERED_API_ROUTES: &[(&str, &str)] = &[
     ("put", ROUTE_ADMIN_UPDATER_SETTINGS),
     ("post", ROUTE_ADMIN_UPDATER_CHECK),
     ("post", ROUTE_ADMIN_UPDATER_IGNORE),
+    ("post", ROUTE_ADMIN_OPEN_URL),
     ("get", ROUTE_ADMIN_DASHBOARD_SNAPSHOT),
     ("get", ROUTE_ADMIN_DASHBOARD_EVENTS),
     ("get", ROUTE_ADMIN_PROJECTS),
@@ -475,6 +477,7 @@ impl utoipa::Modify for BearerAuthAddon {
         polish_routes::admin_update_updater_settings,
         polish_routes::admin_check_updates,
         polish_routes::admin_ignore_update,
+        polish_routes::admin_open_external_url,
         dashboard_routes::admin_dashboard_snapshot,
         dashboard_routes::admin_dashboard_events,
         workspace_routes::admin_list_projects,
@@ -608,6 +611,7 @@ impl utoipa::Modify for BearerAuthAddon {
         UpdaterSettingsDto,
         UpdateCheckResultDto,
         IgnoreUpdateRequest,
+        OpenExternalUrlRequest,
         DashboardGatewayDto,
         DashboardAlertDto,
         DashboardLiveTurnDto,

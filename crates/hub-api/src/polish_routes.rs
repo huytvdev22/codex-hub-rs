@@ -24,6 +24,13 @@ pub const ROUTE_ADMIN_UI_STATE: &str = "/admin/ui-state";
 pub const ROUTE_ADMIN_UPDATER_SETTINGS: &str = "/admin/updater/settings";
 pub const ROUTE_ADMIN_UPDATER_CHECK: &str = "/admin/updater/check";
 pub const ROUTE_ADMIN_UPDATER_IGNORE: &str = "/admin/updater/ignore";
+pub const ROUTE_ADMIN_OPEN_URL: &str = "/admin/open-url";
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenExternalUrlRequest {
+    pub url: String,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
@@ -456,5 +463,103 @@ pub async fn admin_ignore_update(
     match cfg.save(&state.hub_home) {
         Ok(_) => Json(UpdaterSettingsDto::from(updater_settings_from_cfg(&cfg))).into_response(),
         Err(err) => err_resp(&err),
+    }
+}
+
+/// Kiểm tra URL an toàn để mở bằng trình duyệt/ứng dụng mặc định của hệ điều hành.
+/// Chỉ cho phép `http://`, `https://`, `mailto:` và chặn ký tự điều khiển.
+pub fn validate_external_url(raw: &str) -> Result<String, HubError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(HubError::InvalidRequest("URL không được để trống.".into()));
+    }
+    if trimmed.len() > 4096 {
+        return Err(HubError::InvalidRequest(
+            "URL vượt quá độ dài tối đa cho phép (4096 ký tự).".into(),
+        ));
+    }
+    if trimmed.chars().any(|ch| ch.is_control()) {
+        return Err(HubError::InvalidRequest(
+            "URL chứa ký tự điều khiển không hợp lệ.".into(),
+        ));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let allowed = lower.starts_with("https://")
+        || lower.starts_with("http://")
+        || lower.starts_with("mailto:");
+    if !allowed {
+        return Err(HubError::InvalidRequest(
+            "Chỉ cho phép mở URL với scheme http://, https:// hoặc mailto:.".into(),
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+#[utoipa::path(
+    post,
+    path = "/admin/open-url",
+    security(("BearerAuth" = [])),
+    request_body = OpenExternalUrlRequest,
+    responses((status = 200, body = AdminActionResponse), (status = 400, body = OpenAiErrorEnvelope))
+)]
+pub async fn admin_open_external_url(Json(req): Json<OpenExternalUrlRequest>) -> Response {
+    let url = match validate_external_url(&req.url) {
+        Ok(u) => u,
+        Err(err) => return err_resp(&err),
+    };
+
+    let spawn_res = {
+        #[cfg(target_os = "macos")]
+        {
+            Command::new("open").arg(&url).spawn()
+        }
+        #[cfg(target_os = "windows")]
+        {
+            hub_core::silent_command("rundll32")
+                .args(["url.dll,FileProtocolHandler", &url])
+                .spawn()
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            Command::new("xdg-open").arg(&url).spawn()
+        }
+    };
+
+    match spawn_res {
+        Ok(_) => Json(AdminActionResponse {
+            ok: true,
+            message: format!("Đã mở liên kết ngoài: {url}"),
+            count: None,
+        })
+        .into_response(),
+        Err(err) => err_resp(&HubError::Internal(format!(
+            "Không thể mở trình duyệt ngoài: {err}"
+        ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_external_url_accepts_safe_schemes_and_rejects_dangerous() {
+        assert_eq!(
+            validate_external_url(" https://example.com/a?b=1 ").unwrap(),
+            "https://example.com/a?b=1"
+        );
+        assert!(validate_external_url("http://localhost:3000").is_ok());
+        assert!(validate_external_url("mailto:test@example.com").is_ok());
+        assert!(validate_external_url("HTTPS://EXAMPLE.COM").is_ok());
+
+        assert!(validate_external_url("").is_err());
+        assert!(validate_external_url("   ").is_err());
+        assert!(validate_external_url("javascript:alert(1)").is_err());
+        assert!(validate_external_url("file:///etc/passwd").is_err());
+        assert!(validate_external_url("data:text/html,hi").is_err());
+        assert!(validate_external_url("https://example.com\nfoo").is_err());
+        assert!(
+            validate_external_url(&format!("https://example.com/{}", "a".repeat(4100))).is_err()
+        );
     }
 }

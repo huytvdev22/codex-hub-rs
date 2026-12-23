@@ -465,6 +465,11 @@ export const hubApi = {
     }),
   openMcpConfig: () =>
     request<{ ok: boolean; message: string }>("/admin/mcp/open-config", { method: "POST" }),
+  openExternalUrl: (url: string) =>
+    request<{ ok: boolean; message: string }>("/admin/open-url", {
+      method: "POST",
+      body: JSON.stringify({ url }),
+    }),
   getPersonalization: () => request<PersonalizationConfig>("/admin/personalization"),
   savePersonalization: (cfg: PersonalizationConfig) =>
     request<PersonalizationConfig>("/admin/personalization", {
@@ -1828,6 +1833,16 @@ export async function pickProjectFolder(): Promise<string | null> {
 /**
  * Chạy lệnh terminal nhẹ trong thư mục project qua SSE `POST /admin/projects/{id}/terminal/run`.
  */
+export async function openExternalUrl(url: string): Promise<void> {
+  const trimmed = url.trim();
+  if (!trimmed) return;
+  try {
+    await hubApi.openExternalUrl(trimmed);
+  } catch {
+    window.open(trimmed, "_blank", "noopener,noreferrer");
+  }
+}
+
 export async function buildProjectTerminalWsUrl(
   projectId: string,
   opts?: { cols?: number; rows?: number; cwd?: string },
