@@ -267,6 +267,31 @@ const MediaAttachment = memo(function MediaAttachment({
   );
 });
 
+const READ_ONLY_WORKSPACE_TOOLS = new Set([
+  "read_file",
+  "list_dir",
+  "search_files",
+  "grep_code",
+  "session_search",
+  "memory_manage",
+  "tool_search",
+  "tools.describe",
+  "skills.describe",
+  "view_image",
+  "request_user_input",
+  "assistant_send_photo",
+  "assistant_send_file",
+]);
+
+function turnMayHaveModifiedWorkspace(tools: ToolExecutionEventItem[]): boolean {
+  if (tools.length === 0) return false;
+  return tools.some((t) => {
+    const raw = (t.toolName || "").trim().toLowerCase();
+    const bare = raw.startsWith("functions.") ? raw.slice("functions.".length) : raw;
+    return !READ_ONLY_WORKSPACE_TOOLS.has(bare);
+  });
+}
+
 const MessageRow = memo(function MessageRow({
   m,
   isLastAssistant,
@@ -305,7 +330,10 @@ const MessageRow = memo(function MessageRow({
     [isUser, m.toolSummary],
   );
   const showChangesBar = Boolean(
-    isLastAssistant && projectGitStats?.isGitRepo && projectGitStats.dirtyCount > 0,
+    isLastAssistant &&
+      projectGitStats?.isGitRepo &&
+      projectGitStats.dirtyCount > 0 &&
+      turnMayHaveModifiedWorkspace(tools),
   );
   const workedLabel =
     typeof m.workedMs === "number" && m.workedMs > 0

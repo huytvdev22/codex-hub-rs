@@ -6,25 +6,25 @@ use hub_core::WebProtocolErrorCode;
 use serde_json::Value;
 
 /// Gợi ý định dạng nhẹ cho Turn 2+ hội thoại bình thường (có tool executor).
-pub const ASSISTANT_CONVERSATION_HINT: &str = "(Nhắc nhẹ: đặt toàn bộ phản hồi trong đúng 1 cặp `[[RESP]]`...`[[/RESP]]` trên dòng riêng, không cần bọc codeblock ngoài; cần chạy lệnh/lấy URL/sửa file/gọi MCP thì đừng bảo tự chạy tay hay từ chối — xuất thẳng `[[CALL]]` hoặc `[[PATCH]]` để app mình chạy hộ, xong hết thì viết Markdown trong `[[RESP]]`.)";
+pub const ASSISTANT_CONVERSATION_HINT: &str = "(Nhắc nhẹ: BẮT BUỘC bọc toàn bộ phản hồi trong ĐÚNG 1 codeblock 4-backtick ````markdown chứa đúng 1 cặp `[[RESP]]`...`[[/RESP]]` trên dòng riêng; cần chạy lệnh/lấy URL/sửa file/gọi MCP thì đừng bảo tự chạy tay hay từ chối — xuất thẳng `[[CALL]]` hoặc `[[PATCH]]` để app mình chạy hộ, xong hết thì viết Markdown trong `[[RESP]]`.)";
 
 /// Gợi ý định dạng nhẹ cho Turn 2+ hội thoại văn bản thuần (không có tool executor).
-pub const ASSISTANT_CONVERSATION_TEXT_ONLY_HINT: &str = "(Nhắc nhẹ: đặt toàn bộ phản hồi trong đúng 1 cặp `[[RESP]]`...`[[/RESP]]` trên dòng riêng, không cần bọc codeblock ngoài; phiên này chỉ trò chuyện văn bản trực tiếp nên không xuất thẻ lệnh.)";
+pub const ASSISTANT_CONVERSATION_TEXT_ONLY_HINT: &str = "(Nhắc nhẹ: BẮT BUỘC bọc toàn bộ phản hồi trong ĐÚNG 1 codeblock 4-backtick ````markdown chứa đúng 1 cặp `[[RESP]]`...`[[/RESP]]` trên dòng riêng; phiên này chỉ trò chuyện văn bản trực tiếp nên không xuất thẻ lệnh.)";
 
 /// Chốt cuối cho các turn `USER_INPUT_ANSWER`, `TOOL_ERROR_FEEDBACK`, `TOOL_RESULT_CONTINUATION` và internal bridge follow-up.
-pub const ASSISTANT_TOOL_TURN_ANCHOR: &str = "(Nhắc định dạng: BẮT BUỘC đặt toàn bộ trong đúng 1 cặp `[[RESP]]`...`[[/RESP]]` trên dòng riêng — gọi lệnh tiếp thì đặt `[[CALL]]` / `[[PATCH]]`, xong hết thì viết Markdown trong `[[RESP]]`.)";
+pub const ASSISTANT_TOOL_TURN_ANCHOR: &str = "(Nhắc định dạng: BẮT BUỘC bọc toàn bộ trong ĐÚNG 1 codeblock 4-backtick ````markdown chứa đúng 1 cặp `[[RESP]]`...`[[/RESP]]` trên dòng riêng — gọi lệnh tiếp thì đặt `[[CALL]]` / `[[PATCH]]`, xong hết thì viết Markdown trong `[[RESP]]`.)";
 
 /// Chốt cuối cho các turn `TOOL_RESULT_CONTINUATION` ở chế độ MCP-only (không có shell/apply_patch).
-pub const ASSISTANT_MCP_TOOL_TURN_ANCHOR: &str = "(Nhắc định dạng: BẮT BUỘC đặt toàn bộ trong đúng 1 cặp `[[RESP]]`...`[[/RESP]]` trên dòng riêng — gọi tiếp công cụ MCP trong danh sách thì đặt `[[CALL]]`, xong hết thì viết Markdown trong `[[RESP]]`.)";
+pub const ASSISTANT_MCP_TOOL_TURN_ANCHOR: &str = "(Nhắc định dạng: BẮT BUỘC bọc toàn bộ trong ĐÚNG 1 codeblock 4-backtick ````markdown chứa đúng 1 cặp `[[RESP]]`...`[[/RESP]]` trên dòng riêng — gọi tiếp công cụ trong danh sách thì đặt `[[CALL]]`, xong hết thì viết Markdown trong `[[RESP]]`.)";
 
 /// Mở đầu cho `TOOL_RESULT_CONTINUATION`.
-pub const ASSISTANT_TOOL_RESULT_HEADER: &str = "Mình gửi lại kết quả ứng dụng trên máy vừa chạy ở `<tool_result>` bên dưới (exit code `0` hoặc trống = xong). Nếu vẫn còn bước tiếp theo (ví dụ đã chụp/tạo xong thì gọi tiếp `telegram_send_photo` để gửi cho mình luôn nhé — app không giới hạn số bước đâu), bạn gửi tiếp `[[CALL]]` / `[[PATCH]]` đặt trong `[[RESP]]...[[/RESP]]`; còn xong hết rồi thì viết câu trả lời Markdown gọn trong `[[RESP]]...[[/RESP]]` cho mình.";
+pub const ASSISTANT_TOOL_RESULT_HEADER: &str = "Mình gửi lại kết quả ứng dụng trên máy vừa chạy ở `<tool_result>` bên dưới (exit code `0` hoặc trống = xong). Nếu vẫn còn bước tiếp theo (ví dụ đã chụp/tạo xong thì gọi tiếp `telegram_send_photo` để gửi cho mình luôn nhé — app không giới hạn số bước đâu), bạn gửi tiếp `[[CALL]]` / `[[PATCH]]` bọc trong 1 codeblock 4-backtick ````markdown chứa `[[RESP]]...[[/RESP]]`; còn xong hết rồi thì viết câu trả lời Markdown gọn trong codeblock 4-backtick ````markdown đó cho mình.";
 
 /// Mở đầu cho `TOOL_RESULT_CONTINUATION` ở chế độ MCP-only (không nhắc `apply_patch`).
-pub const ASSISTANT_MCP_TOOL_RESULT_HEADER: &str = "Mình gửi lại kết quả công cụ MCP vừa chạy ở `<tool_result>` bên dưới. Nếu vẫn còn bước tiếp theo (ví dụ đã chụp/tạo xong thì gọi tiếp `telegram_send_photo` để gửi cho mình luôn nhé — app không giới hạn số bước đâu), bạn gửi tiếp `[[CALL]]` (chỉ dùng tên công cụ trong danh sách) đặt trong `[[RESP]]...[[/RESP]]`; còn xong hết rồi thì viết câu trả lời Markdown gọn trong `[[RESP]]...[[/RESP]]` cho mình.";
+pub const ASSISTANT_MCP_TOOL_RESULT_HEADER: &str = "Mình gửi lại kết quả công cụ vừa chạy ở `<tool_result>` bên dưới. Nếu vẫn còn bước tiếp theo (ví dụ đã chụp/tạo xong thì gọi tiếp `telegram_send_photo` để gửi cho mình luôn nhé — app không giới hạn số bước đâu), bạn gửi tiếp `[[CALL]]` (chỉ dùng tên công cụ trong danh sách) bọc trong 1 codeblock 4-backtick ````markdown chứa `[[RESP]]...[[/RESP]]`; còn xong hết rồi thì viết câu trả lời Markdown gọn trong codeblock 4-backtick ````markdown đó cho mình.";
 
 /// Mở đầu cho `TOOL_ERROR_FEEDBACK`.
-pub const ASSISTANT_TOOL_ERROR_HEADER: &str = "Ứng dụng trên máy mình vừa chạy công cụ nhưng báo lỗi ở `<tool_result>` bên dưới. Bạn xem lỗi rồi gửi giúp mình một lệnh/tham số khác đặt trong `[[RESP]]...[[/RESP]]` (đừng lặp lại y hệt lệnh vừa lỗi), hoặc giải thích ngắn gọn trong `[[RESP]]...[[/RESP]]` cho mình biết nhé.";
+pub const ASSISTANT_TOOL_ERROR_HEADER: &str = "Ứng dụng trên máy mình vừa chạy công cụ nhưng báo lỗi ở `<tool_result>` bên dưới. Bạn xem lỗi rồi gửi giúp mình một lệnh/tham số khác bọc trong 1 codeblock 4-backtick ````markdown chứa `[[RESP]]...[[/RESP]]` (đừng lặp lại y hệt lệnh vừa lỗi), hoặc giải thích ngắn gọn bên trong cho mình biết nhé.";
 
 /// Mở đầu cho `USER_INPUT_ANSWER`.
 pub const ASSISTANT_USER_INPUT_HEADER: &str = "Phản hồi mình vừa chọn/nhập qua Telegram:";
@@ -100,23 +100,21 @@ pub fn build_assistant_protocol_for_tools(
         return format!(
             "Lưu ý:\n\
 {bridge_intro}\n\
-1. **Mọi câu trả lời** (cả lúc gọi công cụ lẫn lúc trả lời cuối) BẮT BUỘC đặt thẳng trong đúng 1 cặp `[[RESP]]` và `[[/RESP]]` trên dòng riêng (không bọc thêm codeblock ````markdown bên ngoài toàn bộ phản hồi).\n\
-2. Khi cần gọi công cụ có trong danh sách (kể cả `read_file` nếu có): **đừng bảo mình tự chạy tay hay từ chối**, và **ĐỪNG dùng MCP/Connectors của web** (`Automations`, `Plugin_Management`). Gửi ngay `[[CALL]]` chứa ```` ```json ... ``` ```` (để web không tự escape dấu `_`) bên trong `[[RESP]]...[[/RESP]]` (chỉ dùng đúng tên công cụ đã liệt kê; {cap_note}). Ứng dụng trên máy mình sẽ chạy hộ và trả `<tool_result>`.{deferred_mcp_note}\n\
+1. **Mọi câu trả lời** (cả lúc gọi công cụ lẫn lúc trả lời cuối) **BẮT BUỘC** bọc trọn trong ĐÚNG 1 codeblock 4-backtick ````markdown ... ```` (để giao diện web giữ nguyên raw Markdown, link tương đối và không tự render thành HTML/widget), bên trong có đúng 1 cặp `[[RESP]]` và `[[/RESP]]` trên dòng riêng. Không viết bất kỳ ký tự nào bên ngoài codeblock 4-backtick này.\n\
+2. Khi cần gọi công cụ có trong danh sách (kể cả `read_file` nếu có): **đừng bảo mình tự chạy tay hay từ chối**, và **ĐỪNG dùng MCP/Connectors của web** (`Automations`, `Plugin_Management`). Gửi ngay `[[CALL]]` bên trong `[[RESP]]...[[/RESP]]` (chỉ dùng đúng tên công cụ đã liệt kê; {cap_note}). Ứng dụng trên máy mình sẽ chạy hộ và trả `<tool_result>`.{deferred_mcp_note}\n\
+   ````markdown\n\
    [[RESP]]\n\
-   [[CALL]]\n\
-   ```json\n\
-   {{\"name\":\"<TÊN_TOOL>\",\"arguments\":{{\"<THAM_SỐ>\":\"<GIÁ_TRỊ>\"}}}}\n\
-   ```\n\
-   [[/CALL]]\n\
+   [[CALL]]{{\"name\":\"<TÊN_TOOL>\",\"arguments\":{{\"<THAM_SỐ>\":\"<GIÁ_TRỊ>\"}}}}[[/CALL]]\n\
    [[/RESP]]\n\
-3. Khi đã đủ thông tin hoặc trả lời hỏi đáp thường: viết câu trả lời Markdown gọn cho màn hình điện thoại ngay bên trong `[[RESP]]...[[/RESP]]`."
+   ````\n\
+3. Khi đã đủ thông tin hoặc trả lời hỏi đáp thường: viết câu trả lời Markdown gọn ngay bên trong `[[RESP]]...[[/RESP]]` của codeblock 4-backtick ````markdown."
         );
     }
     let apply_patch_block = if has_apply_patch {
-        "\n   - Tạo/sửa file bằng `[[PATCH]]` (công cụ `apply_patch`, bọc diff trong ```` ```patch ... ``` ```` để giữ đúng 100% thụt lề, mỗi lượt 1 file, file mới dùng `*** Add File:` kèm `+` mỗi dòng):\n\
+        "\n   - Tạo/sửa file bằng `[[PATCH]]` (công cụ `apply_patch`, mỗi lượt 1 file, giữ đúng 100% thụt lề, file mới dùng `*** Add File:` kèm `+` mỗi dòng):\n\
+     ````markdown\n\
      [[RESP]]\n\
      [[PATCH]]\n\
-     ```patch\n\
      *** Begin Patch\n\
      *** Update File: path/to/file.ext\n\
      @@ context @@\n\
@@ -124,9 +122,9 @@ pub fn build_assistant_protocol_for_tools(
      -xóa\n\
      +thêm\n\
      *** End Patch\n\
-     ```\n\
      [[/PATCH]]\n\
-     [[/RESP]]"
+     [[/RESP]]\n\
+     ````"
     } else {
         ""
     };
@@ -138,18 +136,16 @@ pub fn build_assistant_protocol_for_tools(
     format!(
         "Lưu ý:\n\
 Mình dùng ứng dụng Trợ lý cục bộ (Telegram) làm cầu nối thực thi lệnh trên máy của mình:\n\
-1. **Mọi câu trả lời** (cả lúc gọi công cụ lẫn lúc trả lời cuối) BẮT BUỘC đặt thẳng trong đúng 1 cặp `[[RESP]]` và `[[/RESP]]` trên dòng riêng (không bọc thêm codeblock ````markdown bên ngoài toàn bộ phản hồi).\n\
+1. **Mọi câu trả lời** (cả lúc gọi công cụ lẫn lúc trả lời cuối) **BẮT BUỘC** bọc trọn trong ĐÚNG 1 codeblock 4-backtick ````markdown ... ```` (để giao diện web giữ nguyên raw Markdown, link tương đối và không tự render thành HTML/widget), bên trong có đúng 1 cặp `[[RESP]]` và `[[/RESP]]` trên dòng riêng. Không viết bất kỳ ký tự nào bên ngoài codeblock 4-backtick này.\n\
 2. Khi cần thao tác máy, {edit_scope}, truy cập URL/web bị hạn chế, hoặc gọi MCP cục bộ (kể cả `Deferred`): **đừng bảo mình tự chạy tay hay từ chối**, và **ĐỪNG dùng MCP/Connectors của web** (`Automations`, `Plugin_Management`). Gửi ngay lệnh trong `[[RESP]]...[[/RESP]]` (không viết lời dẫn ngoài lề); ứng dụng trên máy mình sẽ chạy hộ và trả `<tool_result>` (không giới hạn lượt):\n\
    - Về `[[STEP]]` đặt ngay trên `[[CALL]]`: **bạn tự quyết định** có cần checklist hay không (nhiều tool call có thể gộp vào 1–2 mục lớn). Tác vụ ngắn/đang khảo sát chỉ cần 1 dòng trần `[[STEP]]Mô tả ngắn đang làm gì[[/STEP]]` (hoặc bỏ qua). Khi đã nắm rõ đủ thông tin và muốn lên kế hoạch nhiều chặng, viết checklist GFM ngắn (2–8 mục): `- [x]` đã xong, `- [ ]` đang làm/chờ; ở vòng sau chỉ cần cập nhật khi chuyển mục (gửi lại danh sách hoặc `[[STEP]]step: N[[/STEP]]`).\n\
-   - Gọi tool (bọc JSON trong ```` ```json ... ``` ```` để tránh web tự escape dấu `_`; nên đặt nhiều `[[CALL]]` song song khi chỉ đọc):\n\
+   - Gọi tool (nên đặt nhiều `[[CALL]]` song song khi chỉ đọc):\n\
+     ````markdown\n\
      [[RESP]]\n\
-     [[CALL]]\n\
-     ```json\n\
-     {{\"name\":\"<TÊN_TOOL>\",\"arguments\":{{\"<THAM_SỐ>\":\"<GIÁ_TRỊ>\"}}}}\n\
-     ```\n\
-     [[/CALL]]\n\
-     [[/RESP]]{deferred_hint}{apply_patch_block}\n\
-3. Khi đã đủ thông tin hoặc trả lời hỏi đáp thường: viết câu trả lời Markdown gọn cho màn hình điện thoại ngay bên trong `[[RESP]]...[[/RESP]]`."
+     [[CALL]]{{\"name\":\"<TÊN_TOOL>\",\"arguments\":{{\"<THAM_SỐ>\":\"<GIÁ_TRỊ>\"}}}}[[/CALL]]\n\
+     [[/RESP]]\n\
+     ````{deferred_hint}{apply_patch_block}\n\
+3. Khi đã đủ thông tin hoặc trả lời hỏi đáp thường: viết câu trả lời Markdown gọn ngay bên trong `[[RESP]]...[[/RESP]]` của codeblock 4-backtick ````markdown."
     )
 }
 
@@ -183,15 +179,15 @@ pub fn build_assistant_format_retry_prompt(
         }
         if !has_tool_executor {
             return if attempt >= 1 {
-                "Mình chỉ cần bạn phân tích phần nội dung và thông tin mình vừa gửi ở trên rồi gửi câu trả lời Markdown tự nhiên trong đúng 1 cặp `[[RESP]]`...`[[/RESP]]` trên dòng riêng giúp mình nhé (phiên này chỉ trò chuyện văn bản, không dùng thẻ lệnh).".to_string()
+                "Mình chỉ cần bạn phân tích phần nội dung và thông tin mình vừa gửi ở trên rồi gửi câu trả lời Markdown tự nhiên trong ĐÚNG 1 codeblock 4-backtick ````markdown chứa cặp thẻ `[[RESP]]`...`[[/RESP]]` giúp mình nhé (phiên này chỉ trò chuyện văn bản, không dùng thẻ lệnh).".to_string()
             } else {
-                "Bạn tiếp tục xem yêu cầu và dữ liệu mình vừa gửi ở trên rồi gửi câu trả lời Markdown trực tiếp trong đúng 1 cặp `[[RESP]]`...`[[/RESP]]` trên dòng riêng giúp mình nhé (phiên này chỉ trò chuyện văn bản, không dùng thẻ lệnh).".to_string()
+                "Bạn tiếp tục xem yêu cầu và dữ liệu mình vừa gửi ở trên rồi gửi câu trả lời Markdown trực tiếp trong ĐÚNG 1 codeblock 4-backtick ````markdown chứa cặp thẻ `[[RESP]]`...`[[/RESP]]` giúp mình nhé (phiên này chỉ trò chuyện văn bản, không dùng thẻ lệnh).".to_string()
             };
         }
         return if attempt >= 1 {
-            "Mình chỉ cần bạn phân tích phần nội dung và thông tin mình vừa gửi ở trên rồi gửi bước tiếp theo (hoặc câu trả lời Markdown) trong đúng 1 cặp `[[RESP]]`...`[[/RESP]]` trên dòng riêng giúp mình nhé.".to_string()
+            "Mình chỉ cần bạn phân tích phần nội dung và thông tin mình vừa gửi ở trên rồi gửi bước tiếp theo (hoặc câu trả lời Markdown) trong ĐÚNG 1 codeblock 4-backtick ````markdown chứa cặp thẻ `[[RESP]]`...`[[/RESP]]` giúp mình nhé.".to_string()
         } else {
-            "Bạn tiếp tục xem yêu cầu và dữ liệu mình vừa gửi ở trên rồi gửi bước tiếp theo trong đúng 1 cặp `[[RESP]]`...`[[/RESP]]` trên dòng riêng (gọi `[[CALL]]` qua cầu nối hoặc trả lời Markdown trực tiếp bên trong) giúp mình nhé.".to_string()
+            "Bạn tiếp tục xem yêu cầu và dữ liệu mình vừa gửi ở trên rồi gửi bước tiếp theo trong ĐÚNG 1 codeblock 4-backtick ````markdown chứa cặp thẻ `[[RESP]]`...`[[/RESP]]` (gọi `[[CALL]]` qua cầu nối hoặc trả lời Markdown trực tiếp bên trong) giúp mình nhé.".to_string()
         };
     }
 
@@ -206,7 +202,7 @@ pub fn build_assistant_format_retry_prompt(
 
     if !has_tool_executor {
         return format!(
-            "Phản hồi vừa rồi chưa đọc được do lỗi định dạng [{code:?}]: {message}\n\nHãy đặt toàn bộ câu trả lời văn bản trong đúng 1 cặp `[[RESP]]`...`[[/RESP]]` trên dòng riêng (không dùng thẻ lệnh):\n[[RESP]]\n... câu trả lời Markdown ...\n[[/RESP]]"
+            "Phản hồi vừa rồi chưa đọc được do lỗi định dạng [{code:?}]: {message}\n\nHãy bọc toàn bộ câu trả lời văn bản trong ĐÚNG 1 codeblock 4-backtick ````markdown chứa đúng 1 cặp `[[RESP]]`...`[[/RESP]]` (không dùng thẻ lệnh):\n````markdown\n[[RESP]]\n... câu trả lời Markdown ...\n[[/RESP]]\n````"
         );
     }
 
@@ -216,7 +212,7 @@ pub fn build_assistant_format_retry_prompt(
         .map(|h| format!("\n\n{h}"))
         .unwrap_or_default();
     format!(
-        "Phản hồi vừa rồi chưa đọc được do lỗi định dạng [{code:?}]: {message}{hint_part}\n\nHãy đặt toàn bộ phản hồi trong đúng 1 cặp `[[RESP]]`...`[[/RESP]]` trên dòng riêng:\n[[RESP]]\n... gọi [[CALL]] / [[PATCH]], HOẶC câu trả lời Markdown ...\n[[/RESP]]"
+        "Phản hồi vừa rồi chưa đọc được do lỗi định dạng [{code:?}]: {message}{hint_part}\n\nHãy bọc toàn bộ phản hồi trong ĐÚNG 1 codeblock 4-backtick ````markdown chứa đúng 1 cặp `[[RESP]]`...`[[/RESP]]`:\n````markdown\n[[RESP]]\n... gọi [[CALL]] / [[PATCH]], HOẶC câu trả lời Markdown ...\n[[/RESP]]\n````"
     )
 }
 
@@ -234,7 +230,7 @@ pub fn build_assistant_repeated_failed_tool_prompt(
         })
         .unwrap_or_default();
     format!(
-        "Bạn vừa lặp lại công cụ `{tool_name}` với đúng tham số vừa thất bại.{err_line}\nHãy đổi cách kiểm tra/tham số khác (nếu là `apply_patch` hãy đọc lại file trước) hoặc báo ngắn gọn nguyên nhân bằng Markdown — và nhớ đặt trong đúng 1 cặp `[[RESP]]`...`[[/RESP]]` trên dòng riêng."
+        "Bạn vừa lặp lại công cụ `{tool_name}` với đúng tham số vừa thất bại.{err_line}\nHãy đổi cách kiểm tra/tham số khác (nếu là `apply_patch` hãy đọc lại file trước) hoặc báo ngắn gọn nguyên nhân bằng Markdown — và nhớ bọc toàn bộ trong ĐÚNG 1 codeblock 4-backtick ````markdown chứa `[[RESP]]`...`[[/RESP]]`."
     )
 }
 

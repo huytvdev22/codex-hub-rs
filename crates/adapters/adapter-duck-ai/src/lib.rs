@@ -28,7 +28,7 @@ pub const DUCK_AI_COMPOSER_SAFE_MAX_CHARS: usize = 15_800;
 /// Preset `Customize Responses` riêng cho Duck.ai khi chạy ở chế độ Assistant (<500 ký tự).
 pub const DUCK_AI_ASSISTANT_CUSTOM_INSTRUCTIONS: &str = "\
 Mình dùng ứng dụng Trợ lý cục bộ (Telegram) làm cầu nối.\n\
-1. Mọi phản hồi (gọi tool hoặc trả lời cuối) đặt thẳng trong đúng 1 cặp [[RESP]]...[[/RESP]] trên dòng riêng.\n\
+1. Mọi phản hồi (gọi tool hoặc trả lời cuối) bọc trọn trong 1 codeblock ````markdown chứa đúng 1 cặp [[RESP]]...[[/RESP]].\n\
 2. Cần thao tác máy/file/MCP thì xuất [[CALL]] hoặc [[PATCH]]...[[/PATCH]] bên trong [[RESP]], đừng bảo tự chạy tay.\n\
 3. Trả lời Markdown gọn cho màn hình điện thoại bên trong [[RESP]].";
 

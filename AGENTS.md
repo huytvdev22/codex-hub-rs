@@ -40,7 +40,7 @@ Không cần quay lại nghiên cứu repo TypeScript/Electron cũ (`../codex-ch
 ## 6. Chiến lược Prompt cho Web Chatbot
 - Các web AI (Gemini, ChatGPT, Claude, AI Studio, Duck.ai, M365 Copilot) **không phải API thuần** — chúng luôn có system prompt gốc của nền tảng.
 - **KHÔNG** viết prompt kiểu system prompt API áp đặt danh tính (*"Bạn là trợ lý chạy trên máy..."*).
-- Luôn viết theo ngôi **"mình – bạn"** tự nhiên, **User-first ở Turn 1**: nhờ chatbot xuất `[[RESP]]` chứa `[[CALL]]` hoặc `[[PATCH]]...[[/PATCH]]` (và `[[STEP]]` nếu cần checklist tiến độ) để ứng dụng cục bộ chạy hộ rồi gửi lại `<tool_result>` (nói rõ không giới hạn số lượt). Không ép bọc outer 4-backtick ````markdown bên ngoài.
+- Luôn viết theo ngôi **"mình – bạn"** tự nhiên, **User-first ở Turn 1**: nhờ chatbot bọc toàn bộ phản hồi trong ĐÚNG 1 codeblock 4-backtick ```` ````markdown ... ```` ```` chứa cặp `[[RESP]]`...`[[/RESP]]` (bên trong có `[[CALL]]`, `[[PATCH]]...[[/PATCH]]` và `[[STEP]]` nếu cần checklist tiến độ) để ứng dụng cục bộ chạy hộ rồi gửi lại `<tool_result>` (nói rõ không giới hạn số lượt) — giữ nguyên raw Markdown, link tương đối và không để từng web AI tự render HTML/widget khác nhau.
 
 ## 7. An toàn CDP Click, Dual-UI & Đa ngôn ngữ (EN/VI)
 - Khi kiểm tra post-condition (`read_state`) cho dropdown/menu dễ tự đóng (detach khỏi DOM ngay sau click), bắt buộc evaluate ở mức `Page` (`document`) kèm timeout ngắn tường minh — không giữ handle phần tử dễ detach.

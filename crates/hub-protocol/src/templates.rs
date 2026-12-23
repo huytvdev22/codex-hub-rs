@@ -19,29 +19,27 @@ pub fn build_unified_tool_protocol_with_catalog(
     let tool_name_hint = if has_tool_catalog {
         "- Chỉ được gọi đúng tên công cụ có trong mục `[CÔNG CỤ KHẢ DỤNG]` (tuyệt đối không tự đoán tên khác như `shell_command` nếu không có trong danh sách) và truyền đúng tên tham số đã liệt kê."
     } else {
-        "- Khi cần chạy lệnh shell cục bộ, gửi `[[CALL]]` bọc JSON trong codeblock ```` ```json ```` (dùng đúng tên `exec_command` và tham số `cmd`, KHÔNG dùng `shell_command`)."
+        "- Khi cần chạy lệnh shell cục bộ, gửi `[[CALL]]{\"name\":\"exec_command\",\"arguments\":{\"cmd\":\"...\"}}[[/CALL]]` (dùng đúng tên `exec_command` và tham số `cmd`, KHÔNG dùng `shell_command`)."
     };
 
     format!(
         "Lưu ý:\n\
 Mình dùng một script cầu nối cục bộ để thực thi các khối lệnh bạn gửi. Khi cần đọc, kiểm tra mã nguồn, chạy lệnh hoặc sửa file, hãy gửi ngay khối `[[CALL]]` hoặc `[[PATCH]]` đúng định dạng bên dưới để script chạy và gửi lại kết quả cho bạn (không giới hạn số lượt). Đừng yêu cầu mình tải file lên hoặc tự chạy lệnh, và đừng nói rằng bạn không truy cập được máy: hãy dùng cầu nối theo giao thức này.\n\
 \n\
-Mọi câu trả lời chỉ cần đặt trong đúng 1 cặp `[[RESP]]` và `[[/RESP]]` viết thẳng trên dòng riêng (không bọc codeblock ````markdown bên ngoài toàn bộ phản hồi để khỏi xung đột với codeblock con). Riêng nội dung JSON bên trong `[[CALL]]` nên đặt trong ```` ```json ... ``` ```` và nội dung diff bên trong `[[PATCH]]` nên đặt trong ```` ```patch ... ``` ```` để giao diện web không tự escape ký tự `_`, `*` hay mất thụt lề. Sau khi nhận kết quả lệnh, tiếp tục gọi lệnh nếu cần; khi đủ thông tin thì viết câu trả lời Markdown trực tiếp trong `[[RESP]]` (nhắc tới file/dòng code thì gắn link tương đối như [app.ts — dòng 25](src/app.ts#L25)).\n\
+Mọi câu trả lời (cả lúc gọi công cụ lẫn lúc trả lời cuối) **BẮT BUỘC** bọc trọn trong ĐÚNG 1 codeblock 4-backtick ````markdown ... ```` (để giao diện web giữ nguyên raw Markdown, link tương đối và không tự render thành HTML/widget), bên trong có đúng 1 cặp `[[RESP]]` và `[[/RESP]]` trên dòng riêng. Không viết bất kỳ ký tự nào bên ngoài codeblock 4-backtick này. Khi đủ thông tin thì viết câu trả lời Markdown trong `[[RESP]]` (nhắc tới file/dòng code thì gắn link tương đối như [app.ts — dòng 25](src/app.ts#L25)).\n\
 - Chỉ đặt các khối `[[CALL]]` (có thể gửi song song khi chỉ đọc/kiểm tra) hoặc `[[PATCH]]` bên trong `[[RESP]]...[[/RESP]]`. Không viết báo cáo từng phần hay thẻ `<thought>`/`<thinking>` ở lượt gửi lệnh; chỉ viết báo cáo đầy đủ ở lượt trả lời cuối cùng.\n\
 - Với tác vụ nhiều bước, bạn nên đặt 1 khối `[[STEP]]` siêu ngắn (tối đa 4 dòng gạch đầu dòng: `Mục tiêu`, `Tiến độ`, `Bước trước`, `Bước này`; mỗi ý <= 1 dòng ngắn) ngay trên `[[CALL]]` để giữ mạch khi chạy dài; script sẽ tự ẩn khối này khỏi khung chat.\n\
 {tool_name_hint}\n\
 - Mẫu gọi công cụ JSON:\n\
+  ````markdown\n\
   [[RESP]]\n\
-  [[CALL]]\n\
-  ```json\n\
-  {{\"name\":\"exec_command\",\"arguments\":{{\"cmd\":\"...\"}}}}\n\
-  ```\n\
-  [[/CALL]]\n\
+  [[CALL]]{{\"name\":\"exec_command\",\"arguments\":{{\"cmd\":\"...\"}}}}[[/CALL]]\n\
   [[/RESP]]\n\
+  ````\n\
 - Khi tạo/sửa file: luôn dùng `[[PATCH]]...[[/PATCH]]` (tương ứng công cụ `apply_patch`, mỗi lượt ĐÚNG 1 file, không dùng shell `cat`/`echo`/heredoc để ghi file; gộp chỗ sửa gần nhau vào 1 hunk `@@` khớp 100% thụt lề gốc; file mới dùng `*** Add File:` kèm dấu `+` ở từng dòng):\n\
+  ````markdown\n\
   [[RESP]]\n\
   [[PATCH]]\n\
-  ```patch\n\
   *** Begin Patch\n\
   *** Update File: path/to/file.ext\n\
   @@ context_anchor @@\n\
@@ -49,38 +47,36 @@ Mọi câu trả lời chỉ cần đặt trong đúng 1 cặp `[[RESP]]` và `[
   -dòng xóa\n\
   +dòng thêm\n\
   *** End Patch\n\
-  ```\n\
   [[/PATCH]]\n\
   [[/RESP]]\n\
+  ````\n\
 - Khi khảo sát mã nguồn: bỏ qua thư mục nặng (`node_modules`, `.git`, `dist`, `build`, `target`).{windows_hint}"
     )
 }
 
 /// Chỉ dẫn ngắn gọn nhắc lại cầu nối khi hội thoại dài (Adaptive Re-Anchor #223).
 pub fn build_bridge_refresh_card() -> &'static str {
-    "Nhắc nhẹ: Cầu nối cục bộ vẫn đang bật sẵn (không giới hạn số lượt). Bạn cứ đặt phản hồi trong đúng 1 cặp `[[RESP]]`...`[[/RESP]]` trên dòng riêng và gửi `[[CALL]]` / `[[PATCH]]` nếu cần thao tác thêm."
+    "Nhắc nhẹ: Cầu nối cục bộ vẫn đang bật sẵn (không giới hạn số lượt). Bạn cứ bọc toàn bộ phản hồi trong ĐÚNG 1 codeblock 4-backtick ````markdown chứa đúng 1 cặp `[[RESP]]`...`[[/RESP]]` trên dòng riêng và gửi `[[CALL]]` / `[[PATCH]]` nếu cần thao tác thêm."
 }
 
 /// Bootstrap giao thức chỉ dành cho MCP/function tool (không có `apply_patch` hay shell cục bộ).
 pub fn build_mcp_only_tool_protocol() -> String {
     "Lưu ý:\n\
-Mình dùng một cầu nối cục bộ để chạy giúp các công cụ MCP đã liệt kê trong mục `[CÔNG CỤ KHẢ DỤNG]`. Khi cần dùng công cụ, bạn hãy gửi `[[CALL]]` bọc JSON trong ```` ```json ... ``` ```` đúng tên và tham số đã khai báo (để giao diện web không tự escape dấu `_`) để mình chạy rồi gửi lại kết quả cho bạn.\n\
+Mình dùng một cầu nối cục bộ để chạy giúp các công cụ MCP đã liệt kê trong mục `[CÔNG CỤ KHẢ DỤNG]`. Khi cần dùng công cụ, bạn hãy gửi `[[CALL]]{\"name\":\"<tên-tool-đúng-trong-danh-sách>\",\"arguments\":{...}}[[/CALL]]` đúng tên và tham số đã khai báo để mình chạy rồi gửi lại kết quả cho bạn.\n\
 \n\
-Phiên này không có công cụ chạy shell hay sửa file cục bộ — chỉ gọi đúng các công cụ MCP trong danh sách (nếu người dùng yêu cầu thao tác ngoài phạm vi MCP thì trả lời thẳng bằng tiếng Việt tự nhiên và gợi ý ngắn gọn). Mọi câu trả lời đặt thẳng trong đúng 1 cặp `[[RESP]]` và `[[/RESP]]` trên dòng riêng (không bọc codeblock ````markdown bên ngoài toàn bộ phản hồi):\n\
+Phiên này không có công cụ chạy shell hay sửa file cục bộ — chỉ gọi đúng các công cụ MCP trong danh sách (nếu người dùng yêu cầu thao tác ngoài phạm vi MCP thì trả lời thẳng bằng tiếng Việt tự nhiên và gợi ý ngắn gọn). Mọi câu trả lời **BẮT BUỘC** bọc trọn trong ĐÚNG 1 codeblock 4-backtick ````markdown chứa đúng 1 cặp `[[RESP]]` và `[[/RESP]]` trên dòng riêng:\n\
+````markdown\n\
 [[RESP]]\n\
-[[CALL]]\n\
-```json\n\
-{\"name\":\"<tên-tool-đúng-trong-danh-sách>\",\"arguments\":{}}\n\
-```\n\
-[[/CALL]]\n\
+Nội dung trả lời Markdown hoặc các khối [[CALL]]{\"name\":\"...\",\"arguments\":{...}}[[/CALL]].\n\
 [[/RESP]]\n\
-(Hoặc viết trực tiếp câu trả lời Markdown giữa `[[RESP]]` và `[[/RESP]]`.) Không viết thêm ký tự nào bên ngoài cặp thẻ `[[RESP]]...[[/RESP]]`."
+````\n\
+Không viết thêm ký tự nào bên ngoài codeblock bọc này."
         .to_string()
 }
 
 /// Thẻ nhắc ngắn khi hội thoại chỉ có MCP tool kéo dài (Adaptive Re-Anchor).
 pub fn build_mcp_bridge_refresh_card() -> &'static str {
-    "Nhắc nhẹ: Cầu nối MCP vẫn đang bật sẵn. Bạn cứ đặt phản hồi trong đúng 1 cặp `[[RESP]]`...`[[/RESP]]` trên dòng riêng và chỉ gọi đúng tên công cụ MCP trong danh sách nếu cần thêm dữ liệu."
+    "Nhắc nhẹ: Cầu nối MCP vẫn đang bật sẵn. Bạn cứ bọc toàn bộ phản hồi trong ĐÚNG 1 codeblock 4-backtick ````markdown chứa đúng 1 cặp `[[RESP]]`...`[[/RESP]]` trên dòng riêng và chỉ gọi đúng tên công cụ MCP trong danh sách nếu cần thêm dữ liệu."
 }
 
 /// Nhắc ngắn sau khi gửi `<tool_result>` cho luồng chỉ có MCP tool.
@@ -92,17 +88,19 @@ pub fn build_text_only_chat_protocol() -> String {
     "Lưu ý:\n\
 Phiên trò chuyện này chỉ hỗ trợ trả lời văn bản trực tiếp (hiện chưa gắn công cụ thực thi lệnh cục bộ trên máy). Bạn cứ trả lời tự nhiên bằng tiếng Việt theo đúng thông tin môi trường được cung cấp (nếu có), đừng xuất thẻ lệnh hay cố chạy shell. Nếu mình nhờ thao tác trực tiếp trên máy (ví dụ chụp ảnh màn hình, chạy lệnh, đọc file), bạn cứ nói thẳng là phiên chat này chưa thực thi được và gợi ý cách tự làm ngắn gọn phù hợp hệ điều hành của mình nếu hữu ích.\n\
 \n\
-Mọi câu trả lời đặt thẳng trong đúng 1 cặp `[[RESP]]` và `[[/RESP]]` trên dòng riêng (không cần bọc codeblock ````markdown bên ngoài):\n\
+Mọi câu trả lời **BẮT BUỘC** bọc trọn trong ĐÚNG 1 codeblock 4-backtick ````markdown chứa đúng 1 cặp `[[RESP]]` và `[[/RESP]]` trên dòng riêng:\n\
+````markdown\n\
 [[RESP]]\n\
 Nội dung trả lời Markdown tự nhiên của bạn ở đây.\n\
 [[/RESP]]\n\
-Không viết thêm ký tự nào bên ngoài cặp thẻ `[[RESP]]...[[/RESP]]`."
+````\n\
+Không viết thêm ký tự nào bên ngoài codeblock bọc này."
         .to_string()
 }
 
 /// Thẻ nhắc định dạng nhẹ khi hội thoại văn bản thuần kéo dài.
 pub fn build_text_only_bridge_refresh_card() -> &'static str {
-    "Nhắc nhẹ: Phiên này chỉ trò chuyện văn bản trực tiếp (chưa có công cụ chạy lệnh cục bộ). Bạn cứ đặt toàn bộ câu trả lời trong đúng 1 cặp `[[RESP]]`...`[[/RESP]]` trên dòng riêng nhé."
+    "Nhắc nhẹ: Phiên này chỉ trò chuyện văn bản trực tiếp (chưa có công cụ chạy lệnh cục bộ). Bạn cứ bọc toàn bộ câu trả lời trong ĐÚNG 1 codeblock 4-backtick ````markdown chứa đúng 1 cặp `[[RESP]]`...`[[/RESP]]` trên dòng riêng nhé."
 }
 
 /// Nhắc ngắn sau khi gửi `<tool_result>`.
@@ -110,11 +108,11 @@ pub const TOOL_REMINDER_PROMPT: &str = "Kết quả chạy lệnh lượt trư�
 
 /// Neo ngắn giữ định dạng đầu ra.
 pub const SHORT_OUTPUT_FORMAT_ANCHOR: &str =
-    "Trả lời trong đúng 1 cặp `[[RESP]]`...`[[/RESP]]` trên dòng riêng (không cần bọc codeblock ngoài).";
+    "Trả lời trong ĐÚNG 1 codeblock 4-backtick ````markdown chứa đúng 1 cặp `[[RESP]]`...`[[/RESP]]` trên dòng riêng (không viết gì ngoài codeblock).";
 
 /// Neo ngắn giữ định dạng đầu ra cho chế độ trò chuyện văn bản thuần.
 pub const TEXT_ONLY_OUTPUT_FORMAT_ANCHOR: &str =
-    "Trả lời tự nhiên trong đúng 1 cặp `[[RESP]]`...`[[/RESP]]` trên dòng riêng (phiên chat văn bản, không dùng thẻ lệnh).";
+    "Trả lời tự nhiên trong ĐÚNG 1 codeblock 4-backtick ````markdown chứa đúng 1 cặp `[[RESP]]`...`[[/RESP]]` trên dòng riêng (phiên chat văn bản, không dùng thẻ lệnh).";
 
 /// Chỉ dẫn chế độ Plan Mode.
 pub const PLAN_MODE_PROMPT: &str = "[MÌNH ĐANG BẬT CHẾ ĐỘ LẬP KẾ HOẠCH - PLAN MODE]\n\
@@ -147,7 +145,7 @@ pub const USER_INPUT_ANSWER_PROMPT: &str = "CÂU TRẢ LỜI CỦA MÌNH CHO CÂ
 Mình gửi bạn các câu trả lời / phương án mình đã chọn:";
 
 /// Lời nhắc định dạng chốt cho Plan Mode.
-pub const SHORT_OUTPUT_FORMAT_PLAN_ANCHOR: &str = "Format Plan Mode: đặt toàn bộ trong đúng 1 cặp `[[RESP]]`...`[[/RESP]]` trên dòng riêng (khảo sát thì đặt `[[CALL]]`, chốt kế hoạch thì đặt `<proposed_plan>...</proposed_plan>`, chưa sửa file).";
+pub const SHORT_OUTPUT_FORMAT_PLAN_ANCHOR: &str = "Format Plan Mode: bọc toàn bộ trong ĐÚNG 1 codeblock 4-backtick ````markdown chứa đúng 1 cặp `[[RESP]]`...`[[/RESP]]` trên dòng riêng (khảo sát thì đặt `[[CALL]]`, chốt kế hoạch thì đặt `<proposed_plan>...</proposed_plan>`, chưa sửa file).";
 
 /// Lời nhắc khi có hình ảnh đính kèm trong lượt hội thoại.
 pub const WEB_IMAGE_ATTACHMENT_HINT: &str = "[HÌNH ẢNH ĐÍNH KÈM]\n\
@@ -252,21 +250,23 @@ pub fn build_format_retry_prompt_with_mode(
                 if structured_json_output {
                     "Dựa trên dữ liệu mình vừa gửi ở lượt trước, bạn giúp mình xuất đúng 1 đối tượng JSON hợp lệ trong khối ```json ... ``` nhé.".to_string()
                 } else {
-                    "Bạn tiếp tục trả lời yêu cầu mình vừa gửi ở trên bằng tiếng Việt tự nhiên trong đúng 1 cặp `[[RESP]]`...`[[/RESP]]` trên dòng riêng nhé (phiên này chỉ trò chuyện văn bản, không dùng thẻ lệnh).".to_string()
+                    "Bạn tiếp tục trả lời yêu cầu mình vừa gửi ở trên bằng tiếng Việt tự nhiên trong ĐÚNG 1 codeblock 4-backtick ````markdown chứa cặp thẻ `[[RESP]]`...`[[/RESP]]` nhé (phiên này chỉ trò chuyện văn bản, không dùng thẻ lệnh).".to_string()
                 }
             }
             C::MissingTransportFence => format!(
-                "Phản hồi vừa rồi bị lỗi định dạng `{code:?}` ({message}). Bạn vui lòng gửi lại trọn vẹn câu trả lời văn bản vừa rồi đặt thẳng trong ĐÚNG 1 cặp thẻ trên dòng riêng:\n\
+                "Phản hồi vừa rồi bị lỗi định dạng `{code:?}` ({message}). Bạn vui lòng gửi lại trọn vẹn câu trả lời văn bản vừa rồi bọc trong ĐÚNG 1 codeblock 4-backtick:\n\
+````markdown\n\
 [[RESP]]\n\
 ... nội dung trả lời Markdown tự nhiên (không dùng thẻ lệnh) ...\n\
 [[/RESP]]\n\
-Không viết bất kỳ ký tự nào bên ngoài cặp thẻ này."
+````\n\
+Không viết bất kỳ ký tự nào bên ngoài codeblock bọc này."
             ),
             C::MissingResponseEnvelope => format!(
-                "Phản hồi vừa rồi bị lỗi `{code:?}` ({message}). Bạn vui lòng phát lại toàn bộ câu trả lời văn bản trong đúng 1 cặp `[[RESP]]`...`[[/RESP]]` trên dòng riêng (không đặt lời dẫn bên ngoài và không dùng thẻ lệnh)."
+                "Phản hồi vừa rồi bị lỗi `{code:?}` ({message}). Bạn vui lòng phát lại toàn bộ câu trả lời văn bản trong ĐÚNG 1 codeblock 4-backtick ````markdown chứa đúng 1 cặp `[[RESP]]`...`[[/RESP]]` (không đặt lời dẫn bên ngoài và không dùng thẻ lệnh)."
             ),
             _ => format!(
-                "Phản hồi vừa rồi bị lỗi định dạng `{code:?}` ({message}). Bạn vui lòng gửi lại câu trả lời văn bản trong đúng 1 cặp `[[RESP]]`...`[[/RESP]]` trên dòng riêng (không kèm lời dẫn ngoài envelope, không dùng thẻ lệnh)."
+                "Phản hồi vừa rồi bị lỗi định dạng `{code:?}` ({message}). Bạn vui lòng gửi lại câu trả lời văn bản trong ĐÚNG 1 codeblock 4-backtick ````markdown chứa đúng 1 cặp `[[RESP]]`...`[[/RESP]]` (không kèm lời dẫn ngoài codeblock, không dùng thẻ lệnh)."
             ),
         };
     }
@@ -276,27 +276,29 @@ Không viết bất kỳ ký tự nào bên ngoài cặp thẻ này."
             if structured_json_output {
                 "Dựa trên dữ liệu mình vừa gửi ở lượt trước, bạn giúp mình xuất đúng 1 đối tượng JSON hợp lệ trong khối ```json ... ``` nhé.".to_string()
             } else {
-                "Bạn tiếp tục xem phần dữ liệu mã nguồn mình vừa gửi ở trên rồi gửi bước tiếp theo trong đúng 1 cặp `[[RESP]]`...`[[/RESP]]` trên dòng riêng nhé.".to_string()
+                "Bạn tiếp tục xem phần dữ liệu mã nguồn mình vừa gửi ở trên rồi gửi bước tiếp theo trong ĐÚNG 1 codeblock 4-backtick ````markdown chứa cặp thẻ `[[RESP]]`...`[[/RESP]]` nhé.".to_string()
             }
         }
         C::MissingTransportFence => format!(
-            "Phản hồi vừa rồi bị lỗi định dạng `{code:?}` ({message}). Bạn vui lòng gửi lại trọn vẹn nội dung vừa rồi đặt thẳng trong ĐÚNG 1 cặp thẻ trên dòng riêng:\n\
+            "Phản hồi vừa rồi bị lỗi định dạng `{code:?}` ({message}). Bạn vui lòng gửi lại trọn vẹn nội dung vừa rồi bọc trong ĐÚNG 1 codeblock 4-backtick:\n\
+````markdown\n\
 [[RESP]]\n\
 ... đặt [[CALL]] / [[PATCH]] hoặc toàn bộ final answer Markdown ...\n\
 [[/RESP]]\n\
-Không viết bất kỳ ký tự nào bên ngoài cặp thẻ này."
+````\n\
+Không viết bất kỳ ký tự nào bên ngoài codeblock bọc này."
         ),
         C::InvalidJsonSchemaOutput => format!(
             "Phản hồi vừa rồi chưa đúng định dạng JSON hợp lệ ({message}). Bạn vui lòng gửi lại DUY NHẤT 1 codeblock ```json ... ``` chứa JSON hợp lệ, không kèm lời giải thích hay thẻ XML."
         ),
         C::InvalidPatchGrammar if message.contains("gộp nhiều dòng diff") => format!(
-            "Phần patch vừa gửi bị giao diện web gộp mất xuống dòng ở đoạn chứa `$` ({message}). Bạn giúp mình chia nhỏ `apply_patch` thành các hunk ngắn hơn rồi gửi lại trong `[[RESP]]` chứa `[[PATCH]]...[[/PATCH]]` nhé."
+            "Phần patch vừa gửi bị giao diện web gộp mất xuống dòng ở đoạn chứa `$` ({message}). Bạn giúp mình chia nhỏ `apply_patch` thành các hunk ngắn hơn rồi gửi lại trong ĐÚNG 1 codeblock 4-backtick ````markdown chứa `[[RESP]]` và `[[PATCH]]...[[/PATCH]]` nhé."
         ),
         C::MissingResponseEnvelope => format!(
-            "Phản hồi vừa rồi bị lỗi `{code:?}` ({message}). Bạn vui lòng phát lại toàn bộ nội dung trong đúng 1 cặp `[[RESP]]`...`[[/RESP]]` trên dòng riêng (không đặt lời dẫn hay `[[CALL]]` / `[[PATCH]]` trần bên ngoài envelope)."
+            "Phản hồi vừa rồi bị lỗi `{code:?}` ({message}). Bạn vui lòng phát lại toàn bộ nội dung trong ĐÚNG 1 codeblock 4-backtick ````markdown chứa đúng 1 cặp `[[RESP]]`...`[[/RESP]]` (không đặt lời dẫn hay `[[CALL]]` / `[[PATCH]]` trần bên ngoài envelope)."
         ),
         _ => format!(
-            "Phản hồi vừa rồi bị lỗi định dạng `{code:?}` ({message}). Bạn vui lòng gửi lại đúng 1 cặp `[[RESP]]`...`[[/RESP]]` trên dòng riêng (không kèm lời dẫn ngoài envelope, không trộn `[[CALL]]` và câu trả lời cuối)."
+            "Phản hồi vừa rồi bị lỗi định dạng `{code:?}` ({message}). Bạn vui lòng gửi lại trong ĐÚNG 1 codeblock 4-backtick ````markdown chứa đúng 1 cặp `[[RESP]]`...`[[/RESP]]` (không kèm lời dẫn ngoài envelope, không trộn `[[CALL]]` và câu trả lời cuối)."
         ),
     }
 }
