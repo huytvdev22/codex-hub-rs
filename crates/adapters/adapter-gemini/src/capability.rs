@@ -251,6 +251,7 @@ impl GeminiCapabilityPicker {
             })
             .await
         {
+            close_menu_escape(session).await;
             let dom_click_js = format!(
                 "(() => {{ const el = ({trig_expr}); if (!el) return false; try {{ el.click(); return true; }} catch {{ return false; }} }})()"
             );
@@ -263,6 +264,13 @@ impl GeminiCapabilityPicker {
                 .await
                 .unwrap_or(false);
             if !is_open_after_fallback {
+                if is_auto_target && target.reasoning_effort.is_none() {
+                    return Ok(GeminiCapabilityResult {
+                        fast_path_hit: false,
+                        model_selected: true,
+                        thinking_selected: true,
+                    });
+                }
                 return Err(HubError::Upstream(format!(
                     "Không mở được Mode Picker Gemini: {click_err}"
                 )));

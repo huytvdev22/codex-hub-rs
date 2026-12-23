@@ -30,7 +30,7 @@ const DEFAULT_MAX_TOTAL_WEBVIEW_TABS: usize = 4;
 const DEFAULT_MAX_IDLE_WEBVIEW_TABS: usize = 2;
 const DEFAULT_WEBVIEW_IDLE_TTL: Duration = Duration::from_secs(8 * 60);
 const LOW_RESOURCE_WEBVIEW_IDLE_TTL: Duration = Duration::from_secs(4 * 60);
-const WORKER_WINDOW_WIDTH: f64 = 740.0;
+const WORKER_WINDOW_WIDTH: f64 = 860.0;
 const WORKER_WINDOW_HEIGHT: f64 = 740.0;
 const WORKER_MIN_WIDTH: f64 = 480.0;
 const WORKER_MIN_HEIGHT: f64 = 520.0;
@@ -1682,8 +1682,8 @@ mod tests {
     #[test]
     fn resolves_compact_worker_window_and_spacious_login_window() {
         let ((worker_w, worker_h), (worker_min_w, worker_min_h)) = resolve_window_dimensions(true);
-        assert!(worker_w < 768.0);
-        assert_eq!((worker_w, worker_h), (740.0, 740.0));
+        assert!((768.0..960.0).contains(&worker_w));
+        assert_eq!((worker_w, worker_h), (860.0, 740.0));
         assert_eq!((worker_min_w, worker_min_h), (480.0, 520.0));
 
         let ((login_w, login_h), (login_min_w, login_min_h)) = resolve_window_dimensions(false);
