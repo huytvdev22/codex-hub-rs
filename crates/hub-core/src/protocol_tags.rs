@@ -1,4 +1,4 @@
-//! Hằng số và tiện ích dùng chung cho giao thức thẻ `[[RESP]]` / `[[CALL]]` / `[[PATCH]]` / `[[STEP]]`.
+//! Hằng số và tiện ích dùng chung cho giao thức thẻ `[[RESP]]` / `[[CALL]]` / `[[PATCH]]` / `[[STEP]]` / `[[RESULT]]`.
 
 /// Thẻ mở khung phản hồi chính từ Web AI.
 pub const RESP_OPEN: &str = "[[RESP]]";
@@ -20,8 +20,15 @@ pub const STEP_OPEN: &str = "[[STEP]]";
 /// Thẻ đóng ghi chú bước hiển thị trong Assistant mode.
 pub const STEP_CLOSE: &str = "[[/STEP]]";
 
+/// Thẻ mở khối kết quả thực thi công cụ gửi ngược lại cho Web AI.
+pub const RESULT_OPEN: &str = "[[RESULT]]";
+/// Tiền tố thẻ mở kết quả công cụ có thuộc tính (`[[RESULT id="..." name="..."]]`).
+pub const RESULT_OPEN_PREFIX: &str = "[[RESULT";
+/// Thẻ đóng khối kết quả thực thi công cụ.
+pub const RESULT_CLOSE: &str = "[[/RESULT]]";
+
 /// Toàn bộ thẻ giao thức hợp lệ cần giữ nguyên khi khử escape Markdown (`htmd`).
-pub const ALL_PROTOCOL_TAGS: [&str; 8] = [
+pub const ALL_PROTOCOL_TAGS: [&str; 10] = [
     RESP_OPEN,
     RESP_CLOSE,
     CALL_OPEN,
@@ -30,6 +37,8 @@ pub const ALL_PROTOCOL_TAGS: [&str; 8] = [
     PATCH_CLOSE,
     STEP_OPEN,
     STEP_CLOSE,
+    RESULT_OPEN,
+    RESULT_CLOSE,
 ];
 
 /// Kiểm tra nhanh văn bản có chứa dấu hiệu thẻ giao thức (`[[RESP]]`, `[[CALL]]`, `[[PATCH]]`) hay không.

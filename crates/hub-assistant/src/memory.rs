@@ -376,6 +376,8 @@ pub fn validate_memory_content(text: &str) -> Result<(), String> {
         "[[/call]]",
         "[[patch]]",
         "[[/patch]]",
+        "[[result",
+        "[[/result]]",
         "<webresponse>",
         "</webresponse>",
         "<tool_call>",

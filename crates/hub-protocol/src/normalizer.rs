@@ -969,10 +969,10 @@ mod tests {
             .iter()
             .any(|t| t.identity().qualified_name == "mcp__codex_telegram.send_message"));
 
-        // Xác nhận prompt compiler xuất đầy đủ 3 khối `<tool_result>`.
+        // Xác nhận prompt compiler xuất đầy đủ 3 khối `[[RESULT]]`.
         let compiled =
             crate::WebPromptCompiler::compile(&crate::PromptCompileInput::new(&norm, false));
-        assert_eq!(compiled.final_prompt.matches("<tool_result ").count(), 3);
+        assert_eq!(compiled.final_prompt.matches("[[RESULT ").count(), 3);
         assert!(compiled
             .final_prompt
             .contains("id=\"call_s1\" name=\"tool_search\""));

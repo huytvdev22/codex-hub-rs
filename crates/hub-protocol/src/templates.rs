@@ -79,7 +79,7 @@ pub fn build_mcp_bridge_refresh_card() -> &'static str {
     "Nhắc nhẹ: Cầu nối MCP vẫn đang bật sẵn. Bạn cứ bọc toàn bộ phản hồi trong ĐÚNG 1 codeblock 4-backtick ````markdown chứa đúng 1 cặp `[[RESP]]`...`[[/RESP]]` trên dòng riêng và chỉ gọi đúng tên công cụ MCP trong danh sách nếu cần thêm dữ liệu."
 }
 
-/// Nhắc ngắn sau khi gửi `<tool_result>` cho luồng chỉ có MCP tool.
+/// Nhắc ngắn sau khi gửi `[[RESULT]]` cho luồng chỉ có MCP tool.
 pub const MCP_TOOL_REMINDER_PROMPT: &str = "Kết quả chạy công cụ MCP lượt trước. Tiếp tục gọi công cụ MCP (chỉ dùng tên trong danh sách) hoặc tổng kết câu trả lời Markdown tự nhiên bằng tiếng Việt nếu đã đủ thông tin.";
 
 /// Bootstrap giao thức trò chuyện văn bản thuần (KHÔNG có tool executor — dùng cho Assistant/Telegram).
@@ -103,7 +103,7 @@ pub fn build_text_only_bridge_refresh_card() -> &'static str {
     "Nhắc nhẹ: Phiên này chỉ trò chuyện văn bản trực tiếp (chưa có công cụ chạy lệnh cục bộ). Bạn cứ bọc toàn bộ câu trả lời trong ĐÚNG 1 codeblock 4-backtick ````markdown chứa đúng 1 cặp `[[RESP]]`...`[[/RESP]]` trên dòng riêng nhé."
 }
 
-/// Nhắc ngắn sau khi gửi `<tool_result>`.
+/// Nhắc ngắn sau khi gửi `[[RESULT]]`.
 pub const TOOL_REMINDER_PROMPT: &str = "Kết quả chạy lệnh lượt trước (mã thoát `0` hoặc output trống = thành công). Tiếp tục gọi lệnh (sửa file mỗi lượt 1 file) hoặc tổng kết Markdown (kèm link [tên_file](đường_dẫn)) nếu đã xong.";
 
 /// Neo ngắn giữ định dạng đầu ra.

@@ -155,7 +155,7 @@ pub fn extract_deferred_tool_namespaces(text: &str) -> Vec<String> {
     results
 }
 
-/// Trung hòa các thẻ giao thức (`[[RESP]]` / `[[CALL]]` / `[[PATCH]]` / `[[STEP]]` và thẻ XML cũ)
+/// Trung hòa các thẻ giao thức (`[[RESP]]` / `[[CALL]]` / `[[PATCH]]` / `[[STEP]]` / `[[RESULT]]` và thẻ XML cũ)
 /// trong lịch sử hội thoại để Web AI không nhầm đó là envelope/lệnh đang chờ thực thi ở cuộc trò chuyện mới.
 pub fn sanitize_transcript_protocol_tags(text: &str) -> String {
     if !text.contains('<') && !text.contains("[[") {
@@ -193,6 +193,26 @@ fn try_match_bracket_protocol_tag(slice: &str) -> Option<(usize, String)> {
             if prefix.eq_ignore_ascii_case(tag) {
                 let inner = &prefix[1..prefix.len() - 1];
                 return Some((tag.len(), inner.to_string()));
+            }
+        }
+    }
+    let result_prefix = hub_core::RESULT_OPEN_PREFIX;
+    if let Some(head) = slice.get(..result_prefix.len()) {
+        if head.eq_ignore_ascii_case(result_prefix) {
+            let after = &slice[result_prefix.len()..];
+            let valid_boundary = after
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_whitespace() || c == ']');
+            if valid_boundary {
+                if let Some(close_rel) = after.find("]]") {
+                    let attrs = &after[..close_rel];
+                    if !attrs.contains('\n') && !attrs.contains('\r') {
+                        let total = result_prefix.len() + close_rel + 2;
+                        let inner = &slice[1..total - 1];
+                        return Some((total, inner.to_string()));
+                    }
+                }
             }
         }
     }
@@ -924,5 +944,15 @@ Known mode names are Default and Plan.
         assert_eq!(sel.name, "daily-podcast-operator");
         assert!(sel.body.contains("Run MCP"));
         assert!(!sel.body.contains("<name>"));
+    }
+
+    #[test]
+    fn neutralizes_bracket_result_tag_with_attributes_in_transcript() {
+        let raw = "[[RESULT id=\"c1\" name=\"exec_command\"]]ok[[/RESULT]]";
+        let sanitized = sanitize_transcript_protocol_tags(raw);
+        assert_eq!(
+            sanitized,
+            "[RESULT id=\"c1\" name=\"exec_command\"]ok[/RESULT]"
+        );
     }
 }

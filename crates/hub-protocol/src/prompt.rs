@@ -839,7 +839,7 @@ pub(crate) fn format_trailing_tool_results(results: &[NormalizedToolResult]) -> 
             ""
         };
         lines.push(format!(
-            "<tool_result id=\"{}\" name=\"{tool_label}\"{summary_attr}>\n{output}{no_match_note}\n</tool_result>",
+            "[[RESULT id=\"{}\" name=\"{tool_label}\"{summary_attr}]]\n{output}{no_match_note}\n[[/RESULT]]",
             res.call_id
         ));
     }

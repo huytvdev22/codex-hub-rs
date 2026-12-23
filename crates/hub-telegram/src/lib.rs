@@ -2945,7 +2945,7 @@ fn build_telegram_channel_context(hub_home: &Path, chat_id: i64, topic_id: Optio
             .to_string(),
     );
     lines.push(
-        "- Khi được nhờ chụp ảnh màn hình hoặc thao tác cửa sổ ứng dụng: ưu tiên gọi `tool_search` với `\"agent-desktop\"` hoặc `\"desktop screenshot\"` để mở khóa `desktop_screenshot` (nếu nằm trong `Deferred`), truyền `output_path` lưu vào thư mục inbox/workspace rồi gửi ảnh qua `mcp__assistant_telegram__telegram_send_photo`. Nếu một tool MCP khác (như `cua-driver`) trả về ảnh nhị phân, cầu nối sẽ tự lưu tệp cục bộ và trả đường dẫn ngay trong `<tool_result>` để bạn gọi tiếp `telegram_send_photo`."
+        "- Khi được nhờ chụp ảnh màn hình hoặc thao tác cửa sổ ứng dụng: ưu tiên gọi `tool_search` với `\"agent-desktop\"` hoặc `\"desktop screenshot\"` để mở khóa `desktop_screenshot` (nếu nằm trong `Deferred`), truyền `output_path` lưu vào thư mục inbox/workspace rồi gửi ảnh qua `mcp__assistant_telegram__telegram_send_photo`. Nếu một tool MCP khác (như `cua-driver`) trả về ảnh nhị phân, cầu nối sẽ tự lưu tệp cục bộ và trả đường dẫn ngay trong `[[RESULT]]` để bạn gọi tiếp `telegram_send_photo`."
             .to_string(),
     );
     lines.join("\n")

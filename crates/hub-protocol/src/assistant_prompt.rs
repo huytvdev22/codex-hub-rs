@@ -911,7 +911,7 @@ mod tests {
             .final_prompt
             .contains("Phản hồi mình vừa chọn/nhập qua Telegram:"));
         assert!(u_out.final_prompt.contains("Phương án A"));
-        assert!(!u_out.final_prompt.contains("<tool_result"));
+        assert!(!u_out.final_prompt.contains("[[RESULT"));
 
         // 5. TOOL_RESULT_CONTINUATION (exit code 1 output rỗng KHÔNG bị coi là lỗi)
         let mut r_req = base_req();
@@ -930,7 +930,7 @@ mod tests {
             AssistantPromptScenario::ToolResultContinuation
         );
         assert!(!r_out.has_tool_errors);
-        assert!(r_out.final_prompt.contains("<tool_result id=\"c1\""));
+        assert!(r_out.final_prompt.contains("[[RESULT id=\"c1\""));
 
         // 6. TOOL_ERROR_FEEDBACK (kèm permission hint)
         let mut e_req = base_req();

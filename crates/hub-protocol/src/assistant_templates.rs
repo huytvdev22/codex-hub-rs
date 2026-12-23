@@ -18,13 +18,13 @@ pub const ASSISTANT_TOOL_TURN_ANCHOR: &str = "(Nhắc định dạng: BẮT BU�
 pub const ASSISTANT_MCP_TOOL_TURN_ANCHOR: &str = "(Nhắc định dạng: BẮT BUỘC bọc toàn bộ trong ĐÚNG 1 codeblock 4-backtick ````markdown chứa đúng 1 cặp `[[RESP]]`...`[[/RESP]]` trên dòng riêng — gọi tiếp công cụ trong danh sách thì đặt `[[CALL]]`, xong hết thì viết Markdown trong `[[RESP]]`.)";
 
 /// Mở đầu cho `TOOL_RESULT_CONTINUATION`.
-pub const ASSISTANT_TOOL_RESULT_HEADER: &str = "Mình gửi lại kết quả ứng dụng trên máy vừa chạy ở `<tool_result>` bên dưới (exit code `0` hoặc trống = xong). Nếu vẫn còn bước tiếp theo (ví dụ đã chụp/tạo xong thì gọi tiếp `telegram_send_photo` để gửi cho mình luôn nhé — app không giới hạn số bước đâu), bạn gửi tiếp `[[CALL]]` / `[[PATCH]]` bọc trong 1 codeblock 4-backtick ````markdown chứa `[[RESP]]...[[/RESP]]`; còn xong hết rồi thì viết câu trả lời Markdown gọn trong codeblock 4-backtick ````markdown đó cho mình.";
+pub const ASSISTANT_TOOL_RESULT_HEADER: &str = "Mình gửi lại kết quả ứng dụng trên máy vừa chạy ở `[[RESULT]]` bên dưới (exit code `0` hoặc trống = xong). Nếu vẫn còn bước tiếp theo (ví dụ đã chụp/tạo xong thì gọi tiếp `telegram_send_photo` để gửi cho mình luôn nhé — app không giới hạn số bước đâu), bạn gửi tiếp `[[CALL]]` / `[[PATCH]]` bọc trong 1 codeblock 4-backtick ````markdown chứa `[[RESP]]...[[/RESP]]`; còn xong hết rồi thì viết câu trả lời Markdown gọn trong codeblock 4-backtick ````markdown đó cho mình.";
 
 /// Mở đầu cho `TOOL_RESULT_CONTINUATION` ở chế độ MCP-only (không nhắc `apply_patch`).
-pub const ASSISTANT_MCP_TOOL_RESULT_HEADER: &str = "Mình gửi lại kết quả công cụ vừa chạy ở `<tool_result>` bên dưới. Nếu vẫn còn bước tiếp theo (ví dụ đã chụp/tạo xong thì gọi tiếp `telegram_send_photo` để gửi cho mình luôn nhé — app không giới hạn số bước đâu), bạn gửi tiếp `[[CALL]]` (chỉ dùng tên công cụ trong danh sách) bọc trong 1 codeblock 4-backtick ````markdown chứa `[[RESP]]...[[/RESP]]`; còn xong hết rồi thì viết câu trả lời Markdown gọn trong codeblock 4-backtick ````markdown đó cho mình.";
+pub const ASSISTANT_MCP_TOOL_RESULT_HEADER: &str = "Mình gửi lại kết quả công cụ vừa chạy ở `[[RESULT]]` bên dưới. Nếu vẫn còn bước tiếp theo (ví dụ đã chụp/tạo xong thì gọi tiếp `telegram_send_photo` để gửi cho mình luôn nhé — app không giới hạn số bước đâu), bạn gửi tiếp `[[CALL]]` (chỉ dùng tên công cụ trong danh sách) bọc trong 1 codeblock 4-backtick ````markdown chứa `[[RESP]]...[[/RESP]]`; còn xong hết rồi thì viết câu trả lời Markdown gọn trong codeblock 4-backtick ````markdown đó cho mình.";
 
 /// Mở đầu cho `TOOL_ERROR_FEEDBACK`.
-pub const ASSISTANT_TOOL_ERROR_HEADER: &str = "Ứng dụng trên máy mình vừa chạy công cụ nhưng báo lỗi ở `<tool_result>` bên dưới. Bạn xem lỗi rồi gửi giúp mình một lệnh/tham số khác bọc trong 1 codeblock 4-backtick ````markdown chứa `[[RESP]]...[[/RESP]]` (đừng lặp lại y hệt lệnh vừa lỗi), hoặc giải thích ngắn gọn bên trong cho mình biết nhé.";
+pub const ASSISTANT_TOOL_ERROR_HEADER: &str = "Ứng dụng trên máy mình vừa chạy công cụ nhưng báo lỗi ở `[[RESULT]]` bên dưới. Bạn xem lỗi rồi gửi giúp mình một lệnh/tham số khác bọc trong 1 codeblock 4-backtick ````markdown chứa `[[RESP]]...[[/RESP]]` (đừng lặp lại y hệt lệnh vừa lỗi), hoặc giải thích ngắn gọn bên trong cho mình biết nhé.";
 
 /// Mở đầu cho `USER_INPUT_ANSWER`.
 pub const ASSISTANT_USER_INPUT_HEADER: &str = "Phản hồi mình vừa chọn/nhập qua Telegram:";
@@ -101,7 +101,7 @@ pub fn build_assistant_protocol_for_tools(
             "Lưu ý:\n\
 {bridge_intro}\n\
 1. **Mọi câu trả lời** (cả lúc gọi công cụ lẫn lúc trả lời cuối) **BẮT BUỘC** bọc trọn trong ĐÚNG 1 codeblock 4-backtick ````markdown ... ```` (để giao diện web giữ nguyên raw Markdown, link tương đối và không tự render thành HTML/widget), bên trong có đúng 1 cặp `[[RESP]]` và `[[/RESP]]` trên dòng riêng. Không viết bất kỳ ký tự nào bên ngoài codeblock 4-backtick này.\n\
-2. Khi cần gọi công cụ có trong danh sách (kể cả `read_file` nếu có): **đừng bảo mình tự chạy tay hay từ chối**, và **ĐỪNG dùng MCP/Connectors của web** (`Automations`, `Plugin_Management`). Gửi ngay `[[CALL]]` bên trong `[[RESP]]...[[/RESP]]` (chỉ dùng đúng tên công cụ đã liệt kê; {cap_note}). Ứng dụng trên máy mình sẽ chạy hộ và trả `<tool_result>`.{deferred_mcp_note}\n\
+2. Khi cần gọi công cụ có trong danh sách (kể cả `read_file` nếu có): **đừng bảo mình tự chạy tay hay từ chối**, và **ĐỪNG dùng MCP/Connectors của web** (`Automations`, `Plugin_Management`). Gửi ngay `[[CALL]]` bên trong `[[RESP]]...[[/RESP]]` (chỉ dùng đúng tên công cụ đã liệt kê; {cap_note}). Ứng dụng trên máy mình sẽ chạy hộ và trả `[[RESULT]]`.{deferred_mcp_note}\n\
    ````markdown\n\
    [[RESP]]\n\
    [[CALL]]{{\"name\":\"<TÊN_TOOL>\",\"arguments\":{{\"<THAM_SỐ>\":\"<GIÁ_TRỊ>\"}}}}[[/CALL]]\n\
@@ -137,7 +137,7 @@ pub fn build_assistant_protocol_for_tools(
         "Lưu ý:\n\
 Mình dùng ứng dụng Trợ lý cục bộ (Telegram) làm cầu nối thực thi lệnh trên máy của mình:\n\
 1. **Mọi câu trả lời** (cả lúc gọi công cụ lẫn lúc trả lời cuối) **BẮT BUỘC** bọc trọn trong ĐÚNG 1 codeblock 4-backtick ````markdown ... ```` (để giao diện web giữ nguyên raw Markdown, link tương đối và không tự render thành HTML/widget), bên trong có đúng 1 cặp `[[RESP]]` và `[[/RESP]]` trên dòng riêng. Không viết bất kỳ ký tự nào bên ngoài codeblock 4-backtick này.\n\
-2. Khi cần thao tác máy, {edit_scope}, truy cập URL/web bị hạn chế, hoặc gọi MCP cục bộ (kể cả `Deferred`): **đừng bảo mình tự chạy tay hay từ chối**, và **ĐỪNG dùng MCP/Connectors của web** (`Automations`, `Plugin_Management`). Gửi ngay lệnh trong `[[RESP]]...[[/RESP]]` (không viết lời dẫn ngoài lề); ứng dụng trên máy mình sẽ chạy hộ và trả `<tool_result>` (không giới hạn lượt):\n\
+2. Khi cần thao tác máy, {edit_scope}, truy cập URL/web bị hạn chế, hoặc gọi MCP cục bộ (kể cả `Deferred`): **đừng bảo mình tự chạy tay hay từ chối**, và **ĐỪNG dùng MCP/Connectors của web** (`Automations`, `Plugin_Management`). Gửi ngay lệnh trong `[[RESP]]...[[/RESP]]` (không viết lời dẫn ngoài lề); ứng dụng trên máy mình sẽ chạy hộ và trả `[[RESULT]]` (không giới hạn lượt):\n\
    - Về `[[STEP]]` đặt ngay trên `[[CALL]]`: **bạn tự quyết định** có cần checklist hay không (nhiều tool call có thể gộp vào 1–2 mục lớn). Tác vụ ngắn/đang khảo sát chỉ cần 1 dòng trần `[[STEP]]Mô tả ngắn đang làm gì[[/STEP]]` (hoặc bỏ qua). Khi đã nắm rõ đủ thông tin và muốn lên kế hoạch nhiều chặng, viết checklist GFM ngắn (2–8 mục): `- [x]` đã xong, `- [ ]` đang làm/chờ; ở vòng sau chỉ cần cập nhật khi chuyển mục (gửi lại danh sách hoặc `[[STEP]]step: N[[/STEP]]`).\n\
    - Gọi tool (nên đặt nhiều `[[CALL]]` song song khi chỉ đọc):\n\
      ````markdown\n\
