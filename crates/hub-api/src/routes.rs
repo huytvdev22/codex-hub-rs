@@ -332,7 +332,7 @@ impl utoipa::Modify for BearerAuthAddon {
     modifiers(&BearerAuthAddon),
     info(
         title = "Codex Hub API (Rust)",
-        version = "1.7.4",
+        version = "1.7.5",
         description = "Cổng chuyển tiếp OpenAI Responses API cục bộ điều khiển 6 Web AI adapters, Image API, AI Studio TTS song song, Assistant & Telegram in-process."
     ),
     paths(
