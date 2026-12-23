@@ -857,8 +857,13 @@ export function AssistantChatTab({
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const messagesContainerRef = useRef<HTMLDivElement | null>(null);
+  const messagesContentRef = useRef<HTMLDivElement | null>(null);
   const pendingScrollRestoreRef = useRef<{ scrollHeight: number; scrollTop: number } | null>(null);
   const scrollToBottomOnNextRenderRef = useRef(false);
+  const initialScrollLockRef = useRef(false);
+  const initialScrollSettleTimerRef = useRef<number | null>(null);
+  const initialScrollDeadlineRef = useRef<number>(0);
+  const isActiveThreadRunningRef = useRef(false);
   const isNearBottomRef = useRef(true);
   const plusPopoverRef = useRef<HTMLDivElement | null>(null);
   const safetyPopoverRef = useRef<HTMLDivElement | null>(null);
@@ -939,6 +944,43 @@ export function AssistantChatTab({
     }
   }, [sourceFilter, debouncedQuery]);
 
+  const releaseInitialScrollLock = useCallback(() => {
+    initialScrollLockRef.current = false;
+    if (initialScrollSettleTimerRef.current !== null) {
+      window.clearTimeout(initialScrollSettleTimerRef.current);
+      initialScrollSettleTimerRef.current = null;
+    }
+  }, []);
+
+  const armInitialScrollSettle = useCallback(
+    (ms = 750) => {
+      if (initialScrollSettleTimerRef.current !== null) {
+        window.clearTimeout(initialScrollSettleTimerRef.current);
+        initialScrollSettleTimerRef.current = null;
+      }
+      const remaining = initialScrollDeadlineRef.current - Date.now();
+      if (remaining <= 0) {
+        initialScrollLockRef.current = false;
+        return;
+      }
+      const delay = Math.min(ms, remaining);
+      initialScrollSettleTimerRef.current = window.setTimeout(() => {
+        initialScrollSettleTimerRef.current = null;
+        initialScrollLockRef.current = false;
+      }, delay);
+    },
+    [],
+  );
+
+  useEffect(() => {
+    return () => {
+      if (initialScrollSettleTimerRef.current !== null) {
+        window.clearTimeout(initialScrollSettleTimerRef.current);
+        initialScrollSettleTimerRef.current = null;
+      }
+    };
+  }, []);
+
   const scrollToBottom = useCallback((smooth = false) => {
     const el = messagesContainerRef.current;
     if (!el) return;
@@ -956,6 +998,8 @@ export function AssistantChatTab({
       setLoadingMessages(true);
       setHasMoreHistory(false);
       pendingScrollRestoreRef.current = null;
+      initialScrollLockRef.current = true;
+      initialScrollDeadlineRef.current = Date.now() + 2500;
       scrollToBottomOnNextRenderRef.current = true;
       isNearBottomRef.current = true;
       setShowScrollBottom(false);
@@ -964,19 +1008,17 @@ export function AssistantChatTab({
         if (activeThreadIdRef.current !== threadId) return;
         setMessages(res.data);
         setHasMoreHistory(res.data.length >= PAGE_SIZE);
+        initialScrollLockRef.current = true;
+        initialScrollDeadlineRef.current = Date.now() + 2200;
         scrollToBottomOnNextRenderRef.current = true;
-        // Cuộn lại sau 1–2 frame để bù chiều cao khi Markdown/code block/ảnh render xong.
+        armInitialScrollSettle(750);
         window.requestAnimationFrame(() => {
-          if (activeThreadIdRef.current !== threadId) return;
+          if (activeThreadIdRef.current !== threadId || !initialScrollLockRef.current) return;
           const el = messagesContainerRef.current;
-          if (el && isNearBottomRef.current) el.scrollTop = el.scrollHeight;
-          window.requestAnimationFrame(() => {
-            if (activeThreadIdRef.current !== threadId) return;
-            const el2 = messagesContainerRef.current;
-            if (el2 && isNearBottomRef.current) el2.scrollTop = el2.scrollHeight;
-          });
+          if (el) el.scrollTop = el.scrollHeight;
         });
       } catch (e) {
+        releaseInitialScrollLock();
         scrollToBottomOnNextRenderRef.current = false;
         notify(t("assistant.chat.loadMsgErr").replace("{e}", (e as Error).message));
       } finally {
@@ -985,7 +1027,7 @@ export function AssistantChatTab({
         }
       }
     },
-    [notify, t],
+    [armInitialScrollSettle, notify, releaseInitialScrollLock, t],
   );
 
   const loadOlderMessages = useCallback(async () => {
@@ -1022,7 +1064,7 @@ export function AssistantChatTab({
       pendingScrollRestoreRef.current = null;
       return;
     }
-    if (scrollToBottomOnNextRenderRef.current) {
+    if (!loadingMessages && (scrollToBottomOnNextRenderRef.current || initialScrollLockRef.current)) {
       el.scrollTop = el.scrollHeight;
       scrollToBottomOnNextRenderRef.current = false;
       isNearBottomRef.current = true;
@@ -1030,10 +1072,33 @@ export function AssistantChatTab({
     }
   }, [activeThreadId, messages, loadingMessages]);
 
+  // Bám đáy khi nội dung tin nhắn dài, ảnh, codeblock hoặc thanh View changes nở ra bất đồng bộ.
+  useEffect(() => {
+    const contentEl = messagesContentRef.current;
+    if (!contentEl || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(() => {
+      if (pendingScrollRestoreRef.current !== null || loadingMessages) return;
+      const el = messagesContainerRef.current;
+      if (!el) return;
+      if (initialScrollLockRef.current) {
+        el.scrollTop = el.scrollHeight;
+        isNearBottomRef.current = true;
+        setShowScrollBottom(false);
+        armInitialScrollSettle(450);
+      } else if (isActiveThreadRunningRef.current && isNearBottomRef.current) {
+        el.scrollTop = el.scrollHeight;
+      }
+    });
+    ro.observe(contentEl);
+    return () => ro.disconnect();
+  }, [armInitialScrollSettle, loadingMessages]);
+
   const handleMessagesScroll = useCallback(() => {
+    if (loadingMessages || scrollToBottomOnNextRenderRef.current || initialScrollLockRef.current) {
+      return;
+    }
     const el = messagesContainerRef.current;
     if (!el) return;
-    if (scrollToBottomOnNextRenderRef.current) return;
     const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
     const nearBottom = distFromBottom < 220;
     isNearBottomRef.current = nearBottom;
@@ -1061,6 +1126,7 @@ export function AssistantChatTab({
     activeThreadId && !activeLocalLive ? remoteLiveByThread[activeThreadId] ?? null : null;
   const activeLiveTurn = activeLocalLive ?? activeRemoteLive;
   const isActiveThreadRunning = Boolean(activeLiveTurn);
+  isActiveThreadRunningRef.current = isActiveThreadRunning;
 
   loadThreadsRef.current = loadThreads;
 
@@ -2819,7 +2885,26 @@ export function AssistantChatTab({
             ref={messagesContainerRef}
             className="chat-messages"
             onScroll={handleMessagesScroll}
+            onWheel={(e) => {
+              if (e.deltaY < 0 && initialScrollLockRef.current) {
+                releaseInitialScrollLock();
+              }
+            }}
+            onTouchStart={() => {
+              if (initialScrollLockRef.current) {
+                releaseInitialScrollLock();
+              }
+            }}
+            onPointerDown={(e) => {
+              if (initialScrollLockRef.current) {
+                const el = messagesContainerRef.current;
+                if (el && e.clientX >= el.getBoundingClientRect().right - 20) {
+                  releaseInitialScrollLock();
+                }
+              }
+            }}
           >
+            <div ref={messagesContentRef} className="chat-messages-inner">
             {activeThreadId && hasMoreHistory && (
               <div className="chat-history-bar">
                 <button
@@ -2962,6 +3047,7 @@ export function AssistantChatTab({
                 </div>
               </div>
             )}
+            </div>
           </div>
 
           {showScrollBottom && (

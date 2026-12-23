@@ -343,11 +343,17 @@
 
 .chat-messages {
   flex: 1;
+  min-height: 0;
   overflow-y: auto;
+  overflow-anchor: none;
   padding: 18px 22px 14px;
+}
+
+.chat-messages-inner {
   display: flex;
   flex-direction: column;
   gap: 18px;
+  min-height: 100%;
 }
 
 .chat-history-bar {
