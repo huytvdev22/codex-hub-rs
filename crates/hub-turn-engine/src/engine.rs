@@ -346,6 +346,18 @@ pub struct WebTurnEngine {
     speech_providers: Mutex<HashMap<ProviderId, Arc<dyn SpeechSynthesisProvider>>>,
 }
 
+fn is_captcha_or_verification_challenge(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("captcha")
+        || lower.contains("unusual traffic")
+        || lower.contains("not a robot")
+        || lower.contains("turnstile")
+        || lower.contains("cloudflare")
+        || lower.contains("verify you are human")
+        || lower.contains("xác minh")
+        || hub_browser_host::is_unusual_traffic_summary(&lower)
+}
+
 /// Thời gian cache mặc định cho lượt quét `/usage` (15 phút) tránh chạm cảnh báo *unusual traffic*.
 pub const DEFAULT_LIMITS_REFRESH_COOLDOWN_MS: u64 = 15 * 60 * 1_000;
 /// Thời gian backoff dài hơn (30 phút) nếu lần quét trước gặp cảnh báo *unusual traffic* / *not a robot*.
@@ -1479,6 +1491,31 @@ impl WebTurnEngine {
                             }
                             failover_next = Some(next_id);
                             break;
+                        }
+                        self.record_failure(
+                            &req.turn_id,
+                            provider,
+                            &profile_id,
+                            &model_slug,
+                            turn_start.elapsed().as_millis() as u64,
+                            &err,
+                        );
+                        return Err(err);
+                    }
+                    Err(err @ HubError::SafeguardBlocked { .. }) => {
+                        surface_guard.disarm();
+                        let _ = self.host.release_surface(&surface.surface_id, false).await;
+                        let msg = err.to_string();
+                        if is_captcha_or_verification_challenge(&msg) {
+                            tracing::info!(
+                                provider = %provider,
+                                profile_id = %profile_id,
+                                "Tự động mở cửa sổ trình duyệt để người dùng xác minh CAPTCHA/unusual traffic"
+                            );
+                            let _ = self
+                                .host
+                                .set_window_mode(provider, &profile_id, BrowserWindowMode::Headed)
+                                .await;
                         }
                         self.record_failure(
                             &req.turn_id,
