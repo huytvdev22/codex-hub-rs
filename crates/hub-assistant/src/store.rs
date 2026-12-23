@@ -336,6 +336,7 @@ impl AssistantStore {
             [],
         )
         .map_err(map_sqlite_err)?;
+        let _ = backfill_default_thread_titles(&conn);
         set_private_file_perm(&db_path);
 
         let store = Self {
@@ -520,12 +521,8 @@ impl AssistantStore {
         reasoning_effort: Option<&str>,
     ) -> Result<AssistantThreadSummary, HubError> {
         let now = unix_now_ms() as i64;
-        let clean_title: String = title.trim().chars().take(80).collect();
-        let effective_title = if clean_title.is_empty() {
-            "Cuộc trò chuyện mới".to_string()
-        } else {
-            clean_title
-        };
+        let effective_title = derive_thread_title_from_text(title, 80)
+            .unwrap_or_else(|| "Cuộc trò chuyện mới".to_string());
         let conn = self
             .conn
             .lock()
@@ -540,6 +537,25 @@ impl AssistantStore {
             params![thread_id, effective_title, source, model, reasoning_effort, now],
         )
         .map_err(map_sqlite_err)?;
+        if !is_default_thread_title(&effective_title) {
+            if let Some(current_title) = conn
+                .query_row(
+                    "SELECT title FROM threads WHERE thread_id = ?1",
+                    params![thread_id],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()
+                .map_err(map_sqlite_err)?
+            {
+                if is_default_thread_title(&current_title) {
+                    conn.execute(
+                        "UPDATE threads SET title = ?1 WHERE thread_id = ?2",
+                        params![effective_title, thread_id],
+                    )
+                    .map_err(map_sqlite_err)?;
+                }
+            }
+        }
         row_to_thread(&conn, thread_id)
     }
 
@@ -922,16 +938,12 @@ impl AssistantStore {
             .map_err(|_| HubError::Internal("Khóa assistant.db bị poison.".into()))?;
         let tx = conn.transaction().map_err(map_sqlite_err)?;
 
-        let title_fallback: String = if msg.role == "user" {
-            let trimmed = msg.content.trim();
-            if trimmed.is_empty() {
-                "Cuộc trò chuyện mới".to_string()
-            } else {
-                trimmed.chars().take(60).collect()
-            }
+        let auto_title = if msg.role == "user" {
+            derive_thread_title_from_text(msg.content, 60)
         } else {
-            "Cuộc trò chuyện mới".to_string()
+            None
         };
+        let title_fallback = auto_title.as_deref().unwrap_or("Cuộc trò chuyện mới");
         tx.execute(
             "INSERT INTO threads (thread_id, title, source, last_model, reasoning_effort, pinned, message_count, unlocked_tools_json, created_at_ms, updated_at_ms)
              VALUES (?1, ?2, ?3, ?4, ?5, 0, 0, '[]', ?6, ?6)
@@ -946,6 +958,25 @@ impl AssistantStore {
             ],
         )
         .map_err(map_sqlite_err)?;
+        if let Some(new_title) = auto_title.as_deref() {
+            if let Some(current_title) = tx
+                .query_row(
+                    "SELECT title FROM threads WHERE thread_id = ?1",
+                    params![msg.thread_id],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()
+                .map_err(map_sqlite_err)?
+            {
+                if is_default_thread_title(&current_title) {
+                    tx.execute(
+                        "UPDATE threads SET title = ?1 WHERE thread_id = ?2",
+                        params![new_title, msg.thread_id],
+                    )
+                    .map_err(map_sqlite_err)?;
+                }
+            }
+        }
 
         tx.execute(
             "INSERT INTO messages (thread_id, role, source, content_raw, content_folded, tool_summary, attachments_json, model, reasoning_effort, worked_ms, created_at_ms)
@@ -1367,6 +1398,68 @@ impl MemorySearchBackend for SqliteFts5Backend {
     }
 }
 
+/// Kiểm tra tiêu đề có phải placeholder mặc định chưa được đặt tên hay không.
+pub fn is_default_thread_title(title: &str) -> bool {
+    let lower = title.trim().to_lowercase();
+    lower.is_empty()
+        || matches!(
+            lower.as_str(),
+            "cuộc trò chuyện mới" | "new conversation" | "new chat"
+        )
+}
+
+/// Sinh tiêu đề 1 dòng gọn gàng từ nội dung tin nhắn đầu tiên (cắt theo ký tự Unicode, nối `…`).
+pub fn derive_thread_title_from_text(raw: &str, max_chars: usize) -> Option<String> {
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return None;
+    }
+    let total_chars = collapsed.chars().count();
+    if total_chars <= max_chars {
+        return Some(collapsed);
+    }
+    let head: String = collapsed.chars().take(max_chars).collect();
+    Some(format!("{}…", head.trim_end()))
+}
+
+/// Idempotent: điền lại tiêu đề từ tin nhắn user đầu tiên cho các thread cũ còn giữ placeholder mặc định.
+fn backfill_default_thread_titles(conn: &Connection) -> Result<(), HubError> {
+    let mut stmt = conn
+        .prepare("SELECT thread_id, title FROM threads")
+        .map_err(map_sqlite_err)?;
+    let candidates: Vec<String> = stmt
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+        .map_err(map_sqlite_err)?
+        .filter_map(|res| res.ok())
+        .filter(|(_, title)| is_default_thread_title(title))
+        .map(|(tid, _)| tid)
+        .collect();
+    drop(stmt);
+
+    for tid in candidates {
+        let first_user_msg: Option<String> = conn
+            .query_row(
+                "SELECT content_raw FROM messages
+                 WHERE thread_id = ?1 AND role = 'user' AND TRIM(content_raw) != ''
+                 ORDER BY id ASC LIMIT 1",
+                params![tid],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(map_sqlite_err)?;
+        if let Some(content) = first_user_msg {
+            if let Some(derived) = derive_thread_title_from_text(&content, 60) {
+                conn.execute(
+                    "UPDATE threads SET title = ?1 WHERE thread_id = ?2",
+                    params![derived, tid],
+                )
+                .map_err(map_sqlite_err)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1548,6 +1641,140 @@ mod tests {
             .expect("get after")
             .expect("thread preserved");
         assert_eq!(after.project_id, None);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn auto_titles_threads_from_turn1_and_backfills_legacy_placeholders() {
+        let tmp = std::env::temp_dir().join(format!("codex-hub-store-title-{}", Uuid::new_v4()));
+        fs::create_dir_all(&tmp).expect("mkdir");
+
+        {
+            let store = AssistantStore::open(&tmp).expect("open store");
+            // 1. Tạo thread placeholder rồi gửi tin nhắn Turn 1 nhiều dòng dài hơn 60 ký tự.
+            store
+                .upsert_thread(
+                    "assistant:t1",
+                    "Cuộc trò chuyện mới",
+                    "desktop",
+                    "gemini/auto",
+                    None,
+                )
+                .expect("create placeholder");
+            store
+                .append_message(NewAssistantMessage {
+                    thread_id: "assistant:t1",
+                    role: "user",
+                    source: "desktop",
+                    content: "Kiểm tra\n  lỗi giao diện   của thanh chỉ mục tin nhắn bên trái khi mở trên màn hình nhỏ nhé bạn",
+                    tool_summary: None,
+                    attachments: &[],
+                    model: Some("gemini/auto"),
+                    reasoning_effort: None,
+                    worked_ms: None,
+                })
+                .expect("append turn 1");
+            let t1 = store
+                .get_thread("assistant:t1")
+                .expect("get t1")
+                .expect("exists");
+            assert_eq!(
+                t1.title,
+                "Kiểm tra lỗi giao diện của thanh chỉ mục tin nhắn bên trái k…"
+            );
+
+            // 2. Turn 2 không được ghi đè tiêu đề Turn 1.
+            store
+                .append_message(NewAssistantMessage {
+                    thread_id: "assistant:t1",
+                    role: "user",
+                    source: "desktop",
+                    content: "Tin nhắn thứ hai hoàn toàn khác",
+                    tool_summary: None,
+                    attachments: &[],
+                    model: Some("gemini/auto"),
+                    reasoning_effort: None,
+                    worked_ms: None,
+                })
+                .expect("append turn 2");
+            let t1_after = store
+                .get_thread("assistant:t1")
+                .expect("get t1")
+                .expect("exists");
+            assert_eq!(t1_after.title, t1.title);
+
+            // 3. Tiêu đề đặt riêng không bị ghi đè.
+            store
+                .upsert_thread(
+                    "assistant:t2",
+                    "Lịch: Báo cáo sáng",
+                    "cron",
+                    "gemini/auto",
+                    None,
+                )
+                .expect("create custom");
+            store
+                .append_message(NewAssistantMessage {
+                    thread_id: "assistant:t2",
+                    role: "user",
+                    source: "cron",
+                    content: "Chạy tổng hợp hôm nay",
+                    tool_summary: None,
+                    attachments: &[],
+                    model: Some("gemini/auto"),
+                    reasoning_effort: None,
+                    worked_ms: None,
+                })
+                .expect("append cron msg");
+            let t2 = store
+                .get_thread("assistant:t2")
+                .expect("get t2")
+                .expect("exists");
+            assert_eq!(t2.title, "Lịch: Báo cáo sáng");
+
+            // 4. Thread rỗng chưa có tin nhắn user giữ nguyên placeholder mặc định.
+            store
+                .upsert_thread(
+                    "assistant:t3",
+                    "Cuộc trò chuyện mới",
+                    "desktop",
+                    "gemini/auto",
+                    None,
+                )
+                .expect("create empty");
+            // Giả lập bản ghi cũ còn placeholder dù đã có tin nhắn user (set trực tiếp qua SQL).
+            store
+                .update_thread_meta(
+                    "assistant:t1",
+                    Some("Cuộc trò chuyện mới"),
+                    None,
+                    None,
+                    None,
+                )
+                .expect("reset placeholder");
+        }
+
+        // Mở lại DB để kiểm chứng backfill idempotent.
+        let reopened = AssistantStore::open(&tmp).expect("reopen store");
+        let t1_backfilled = reopened
+            .get_thread("assistant:t1")
+            .expect("get t1")
+            .expect("exists");
+        assert_eq!(
+            t1_backfilled.title,
+            "Kiểm tra lỗi giao diện của thanh chỉ mục tin nhắn bên trái k…"
+        );
+        let t2_kept = reopened
+            .get_thread("assistant:t2")
+            .expect("get t2")
+            .expect("exists");
+        assert_eq!(t2_kept.title, "Lịch: Báo cáo sáng");
+        let t3_empty = reopened
+            .get_thread("assistant:t3")
+            .expect("get t3")
+            .expect("exists");
+        assert_eq!(t3_empty.title, "Cuộc trò chuyện mới");
 
         let _ = fs::remove_dir_all(&tmp);
     }

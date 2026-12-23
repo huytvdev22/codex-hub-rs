@@ -39,6 +39,7 @@ export interface ModelItem {
   display_name: string;
   priority: number;
   supports_reasoning: boolean;
+  supported_reasoning_levels?: string[];
   enabled: boolean;
   reasoning_override?: string | null;
 }

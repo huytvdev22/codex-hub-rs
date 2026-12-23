@@ -82,6 +82,18 @@ function providerKeyOfModel(m: ModelItem): ProviderKey {
   return resolveProviderKey(m.id);
 }
 
+function thinkingOptionsForModel(m: ModelItem): ThinkingOption[] {
+  if (!m.supports_reasoning) return [];
+  const rawLevels =
+    Array.isArray(m.supported_reasoning_levels) && m.supported_reasoning_levels.length > 0
+      ? m.supported_reasoning_levels
+      : providerKeyOfModel(m) === "claude"
+        ? ["low", "medium", "high", "xhigh"]
+        : ["low", "medium", "high"];
+  const allowed = new Set(rawLevels.map((lvl) => lvl.trim().toLowerCase()));
+  return THINKING_OPTIONS.filter((opt) => opt.value === "" || allowed.has(opt.value));
+}
+
 function formatProviderTitle(key: ProviderKey, fallbackRaw: string): string {
   switch (key) {
     case "gemini":
@@ -540,6 +552,17 @@ export function ModelThinkingPicker({
                             onSelectModel(m.id);
                             if (!m.supports_reasoning) {
                               onSelectEffort("");
+                            } else if (selectedEffort) {
+                              const allowedOpts = thinkingOptionsForModel(m);
+                              const stillValid = allowedOpts.some(
+                                (o) => o.value === selectedEffort,
+                              );
+                              if (!stillValid) {
+                                const canFallbackHigh =
+                                  selectedEffort === "xhigh" &&
+                                  allowedOpts.some((o) => o.value === "high");
+                                onSelectEffort(canFallbackHigh ? "high" : "");
+                              }
                             }
                             onOpenChange(null);
                           }}
@@ -574,7 +597,7 @@ export function ModelThinkingPicker({
                 onMouseLeave={handlePopoverLeave}
               >
                 <div className="picker-thinking-submenu-title">Thinking</div>
-                {THINKING_OPTIONS.map((opt) => {
+                {thinkingOptionsForModel(hoveredModel).map((opt) => {
                   const isTargetActive = hoveredModel.id === selectedModel;
                   const optActive = isTargetActive && opt.value === selectedEffort;
                   return (
@@ -612,7 +635,7 @@ export function ModelThinkingPicker({
                   </span>
                 </div>
                 <div className="picker-thinking-inline-opts">
-                  {THINKING_OPTIONS.map((opt) => {
+                  {thinkingOptionsForModel(hoveredModel).map((opt) => {
                     const isTargetActive = hoveredModel.id === selectedModel;
                     const optActive = isTargetActive && opt.value === selectedEffort;
                     return (

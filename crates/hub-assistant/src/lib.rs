@@ -1761,7 +1761,7 @@ impl AssistantService {
             .thread_title_override
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .unwrap_or(prompt);
+            .unwrap_or(if opts.silent_user_prompt { "" } else { prompt });
         self.record_thread_with_source(
             &scoped_thread_id,
             thread_title,

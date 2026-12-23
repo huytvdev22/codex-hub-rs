@@ -22,9 +22,40 @@ pub struct ModelCatalogEntry {
     pub display_name: String,
     pub remote_model_id: Option<String>,
     pub supports_reasoning: bool,
+    #[serde(default)]
+    pub supported_reasoning_levels: Vec<String>,
     pub priority: u32,
     pub enabled: bool,
     pub reasoning_override: Option<String>,
+}
+
+/// Danh sách mức độ reasoning mặc định theo từng provider (chỉ Claude hỗ trợ `xhigh`).
+pub fn default_reasoning_levels_for(provider: ProviderId, supports_reasoning: bool) -> Vec<String> {
+    if !supports_reasoning {
+        return Vec::new();
+    }
+    match provider {
+        ProviderId::Claude => vec!["low", "medium", "high", "xhigh"]
+            .into_iter()
+            .map(String::from)
+            .collect(),
+        _ => vec!["low", "medium", "high"]
+            .into_iter()
+            .map(String::from)
+            .collect(),
+    }
+}
+
+impl ModelCatalogEntry {
+    pub fn effective_reasoning_levels(&self) -> Vec<String> {
+        if !self.supports_reasoning {
+            return Vec::new();
+        }
+        if !self.supported_reasoning_levels.is_empty() {
+            return self.supported_reasoning_levels.clone();
+        }
+        default_reasoning_levels_for(self.provider, self.supports_reasoning)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -66,6 +97,7 @@ pub fn default_auto_entry(provider: ProviderId, display_name: &str) -> ModelCata
         display_name: display_name.to_string(),
         remote_model_id: None,
         supports_reasoning: true,
+        supported_reasoning_levels: default_reasoning_levels_for(provider, true),
         priority: 0,
         enabled: true,
         reasoning_override: None,
@@ -80,6 +112,7 @@ pub fn default_gemini_auto_entry() -> ModelCatalogEntry {
         display_name: "Gemini Web - Auto".to_string(),
         remote_model_id: None,
         supports_reasoning: false,
+        supported_reasoning_levels: Vec::new(),
         priority: 0,
         enabled: true,
         reasoning_override: None,
@@ -210,6 +243,10 @@ impl ModelCatalogStore {
                 display_name: d.display_name.clone(),
                 remote_model_id: d.remote_model_id.clone(),
                 supports_reasoning: d.supports_reasoning,
+                supported_reasoning_levels: default_reasoning_levels_for(
+                    provider,
+                    d.supports_reasoning,
+                ),
                 priority: if d.slug == "auto" {
                     0
                 } else {
@@ -312,12 +349,22 @@ fn entry_to_codex_catalog_json(m: &ModelCatalogEntry) -> serde_json::Value {
         }
         .to_string()
     });
-    let supported_levels = if m.supports_reasoning {
-        serde_json::json!([
-            { "effort": "low", "description": "Quick" },
-            { "effort": "medium", "description": "Balanced" },
-            { "effort": "high", "description": "Deeper" }
-        ])
+    let effective_levels = m.effective_reasoning_levels();
+    let supported_levels = if !effective_levels.is_empty() {
+        let items: Vec<serde_json::Value> = effective_levels
+            .iter()
+            .map(|lvl| {
+                let desc = match lvl.as_str() {
+                    "low" => "Quick",
+                    "medium" => "Balanced",
+                    "high" => "Deeper",
+                    "xhigh" => "Maximum",
+                    _ => "Custom",
+                };
+                serde_json::json!({ "effort": lvl, "description": desc })
+            })
+            .collect();
+        serde_json::Value::Array(items)
     } else {
         serde_json::json!([
             { "effort": "low", "description": "Quick" },
@@ -447,5 +494,34 @@ mod tests {
         assert!(slugs.contains(&"gemini/auto"));
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn exposes_accurate_reasoning_levels_per_provider() {
+        let gem_auto = default_gemini_auto_entry();
+        assert!(gem_auto.effective_reasoning_levels().is_empty());
+
+        let gem_helium = ModelCatalogEntry {
+            id: "gemini/helium".to_string(),
+            provider: ProviderId::Gemini,
+            slug: "helium".to_string(),
+            display_name: "Gemini Web - Helium".to_string(),
+            remote_model_id: None,
+            supports_reasoning: true,
+            supported_reasoning_levels: Vec::new(),
+            priority: 1,
+            enabled: true,
+            reasoning_override: None,
+        };
+        assert_eq!(
+            gem_helium.effective_reasoning_levels(),
+            vec!["low", "medium", "high"]
+        );
+
+        let claude = default_auto_entry(ProviderId::Claude, "Claude Web - Auto");
+        assert_eq!(
+            claude.effective_reasoning_levels(),
+            vec!["low", "medium", "high", "xhigh"]
+        );
     }
 }

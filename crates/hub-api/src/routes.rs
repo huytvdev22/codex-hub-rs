@@ -75,11 +75,12 @@ use crate::schema::{
     hub_error_to_http, AdminActionResponse, BrowsersListResponse, CancelTurnRequest,
     CreateProfileRequest, DetectedBrowserDto, DiagnosticEntryDto, DiagnosticsListResponse,
     GeminiTtsRequest, GeminiTtsResponse, GeneratedImageDto, HealthzResponse, HubSettingsDto,
-    ImageEditInputItem, ImagesEditRequest, ImagesGenerateRequest, ImagesResponse, LimitItemDto,
-    LimitsListResponse, LowResourceDto, ModelObject, ModelOverrideRequest, ModelsListResponse,
-    OpenAiErrorBody, OpenAiErrorEnvelope, PerformanceEntryDto, PerformanceListResponse,
-    ProfileItemDto, ProfilesListResponse, ProviderToggleRequest, RefreshTargetRequest,
-    ResponseObject, ResponseUsage, ResponsesCreateRequest, V2ResponsesRequest, WindowModeRequest,
+    ImageEditEntry, ImageEditInputItem, ImagesEditRequest, ImagesGenerateRequest, ImagesResponse,
+    LimitItemDto, LimitsListResponse, LowResourceDto, ModelObject, ModelOverrideRequest,
+    ModelsListResponse, OpenAiErrorBody, OpenAiErrorEnvelope, PerformanceEntryDto,
+    PerformanceListResponse, ProfileItemDto, ProfilesListResponse, ProviderToggleRequest,
+    RefreshTargetRequest, ResponseObject, ResponseUsage, ResponsesCreateRequest,
+    V2ResponsesRequest, WindowModeRequest,
 };
 use crate::sse::{
     build_response_object, collect_custom_tool_names, emit_error_sse_events,
@@ -534,6 +535,7 @@ impl utoipa::Modify for BearerAuthAddon {
         DetectedBrowserDto,
         BrowsersListResponse,
         ImagesGenerateRequest,
+        ImageEditEntry,
         ImageEditInputItem,
         ImagesEditRequest,
         GeneratedImageDto,
@@ -664,6 +666,36 @@ pub fn build_openapi_3_0_3_json() -> Value {
 
 pub async fn openapi_json() -> Json<Value> {
     Json(build_openapi_3_0_3_json())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::extract_reasoning_effort;
+    use serde_json::json;
+
+    #[test]
+    fn extracts_reasoning_effort_from_string_object_and_aliases() {
+        assert_eq!(
+            extract_reasoning_effort(&json!({ "reasoning": "high" })).as_deref(),
+            Some("high")
+        );
+        assert_eq!(
+            extract_reasoning_effort(&json!({ "reasoning": { "effort": "medium" } })).as_deref(),
+            Some("medium")
+        );
+        assert_eq!(
+            extract_reasoning_effort(&json!({ "reasoning_effort": "low" })).as_deref(),
+            Some("low")
+        );
+        assert_eq!(
+            extract_reasoning_effort(&json!({ "reasoningEffort": "high" })).as_deref(),
+            Some("high")
+        );
+        assert_eq!(
+            extract_reasoning_effort(&json!({ "reasoning": "   " })),
+            None
+        );
+    }
 }
 
 pub async fn swagger_ui_html() -> Html<&'static str> {
@@ -839,15 +871,59 @@ pub async fn create_v2_response(
                 .map(ToOwned::to_owned)
         })
         .unwrap_or_default();
-    let payload = json!({
+    let thread_id = raw
+        .get("conversation_key")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            raw.get("conversation_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        });
+    let mut payload = json!({
         "model": model,
         "stream": false,
         "input": prompt_text,
         "metadata": {
-            "thread_id": raw.get("conversation_id").and_then(Value::as_str)
+            "thread_id": thread_id
         }
     });
+    if let Some(eff) = extract_reasoning_effort(&raw) {
+        payload["reasoning"] = json!({ "effort": eff });
+    }
+    if let Some(pid) = raw
+        .get("profile_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        payload["profile_id"] = json!(pid);
+    }
     execute_responses_flow(state, payload, false, true, TurnClientType::Api).await
+}
+
+fn extract_reasoning_effort(raw: &Value) -> Option<String> {
+    if let Some(r) = raw.get("reasoning") {
+        if let Some(s) = r.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            return Some(s.to_string());
+        }
+        if let Some(s) = r
+            .get("effort")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(s.to_string());
+        }
+    }
+    raw.get("reasoning_effort")
+        .or_else(|| raw.get("reasoningEffort"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
 }
 
 #[utoipa::path(
@@ -1230,11 +1306,7 @@ pub(crate) async fn execute_responses_flow(
             }
         }
     }
-    let reasoning_effort = raw
-        .get("reasoning")
-        .and_then(|r| r.get("effort"))
-        .and_then(Value::as_str)
-        .map(ToOwned::to_owned);
+    let reasoning_effort = extract_reasoning_effort(&raw);
     let explicit_profile_id = raw
         .get("profile_id")
         .and_then(Value::as_str)

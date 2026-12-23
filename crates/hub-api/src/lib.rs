@@ -971,6 +971,97 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn v2_responses_forwards_reasoning_effort_and_conversation_key() {
+        #[derive(Default)]
+        struct CaptureGemini(std::sync::Mutex<Vec<WebTextTurnInput>>);
+        #[async_trait::async_trait]
+        impl WebTextTurnProvider for CaptureGemini {
+            fn provider_id(&self) -> ProviderId {
+                ProviderId::Gemini
+            }
+            fn origin_url(&self) -> &'static str {
+                "https://gemini.google.com"
+            }
+            async fn run_text_turn(
+                &self,
+                _surface: &AcquiredSurfaceDescriptor,
+                input: WebTextTurnInput,
+            ) -> Result<WebTextTurnOutput, HubError> {
+                self.0.lock().unwrap().push(input);
+                Ok(WebTextTurnOutput {
+                    raw_response: "ok".into(),
+                    conversation_id: Some("conv-v2-1".into()),
+                    extraction_source: "dom-markdown".into(),
+                    elapsed_ms: 1,
+                    timing: Default::default(),
+                })
+            }
+        }
+
+        let tmp = std::env::temp_dir().join(format!("codex-hub-api-v2-{}", Uuid::new_v4()));
+        let profiles = ProfileStore::new(&tmp);
+        profiles
+            .create_profile(ProviderId::Gemini, "main", Some("Main"))
+            .expect("profile");
+        let limits = LimitStore::new(&tmp);
+        let failover =
+            ProfileFailoverCoordinator::new(profiles, limits.clone(), FailoverSettings::default());
+        let engine = Arc::new(WebTurnEngine::new(
+            Arc::new(FakeHost),
+            failover,
+            limits,
+            ModelCatalogStore::new(&tmp),
+            TelemetryStore::new(&tmp),
+            TurnEngineConfig::default(),
+        ));
+        let capture = Arc::new(CaptureGemini::default());
+        engine.register_text_provider(capture.clone());
+        let (tx, _rx) = watch::channel(false);
+        let assistant = Arc::new(AssistantService::new(&tmp, engine.clone()));
+        let telegram = Arc::new(TelegramBridge::new(&tmp, assistant.clone()));
+        let app = build_router(ApiAppState {
+            hub_home: tmp.clone(),
+            engine,
+            assistant,
+            telegram,
+            chrome_host: None,
+            shutdown_tx: Some(tx),
+            control_token: "test-control-token-123456".to_string(),
+            http_turns: Arc::new(HttpTurnCounter::default()),
+            started_at: std::time::Instant::now(),
+        });
+
+        let r = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v2/responses")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "model": "gemini/helium",
+                            "prompt": "Xin chào",
+                            "reasoning": "high",
+                            "conversation_key": "ck_1"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let calls = capture.0.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].reasoning_effort.as_deref(), Some("high"));
+        assert_eq!(calls[0].conversation_key.as_deref(), Some("ck_1"));
+        assert_eq!(calls[0].model_slug, "helium");
+        drop(calls);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
     async fn serves_models_responses_sse_tools_compact_and_admin_flow() {
         let tmp = std::env::temp_dir().join(format!("codex-hub-api-e2e-{}", Uuid::new_v4()));
         let app = setup_router(&tmp);
@@ -1316,6 +1407,105 @@ mod tests {
             .decode(body["data"][0]["b64_json"].as_str().unwrap())
             .unwrap();
         assert_eq!(String::from_utf8(decoded).unwrap(), "img:doi nen:refs=1");
+
+        // POST /v1/images/edits (JSON - tương thích payload image_url của Podcast Studio / OpenAI)
+        let ref_data_url = format!("data:image/png;base64,{ref_b64}");
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/images/edits")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "model": "gemini/auto",
+                            "prompt": "doi nen podcast",
+                            "output_format": "png",
+                            "size": "1536x1024",
+                            "images": [{ "image_url": ref_data_url }]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let body: Value = serde_json::from_str(&read_body_string(r).await).unwrap();
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(body["data"][0]["b64_json"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(decoded).unwrap(),
+            "img:doi nen podcast:refs=1"
+        );
+
+        // POST /v1/images/edits (JSON - hỗ trợ mảng chuỗi data URL + trường đơn `image` kèm newline base64)
+        let wrapped_b64 = format!("{}\n{}", &ref_b64[..4], &ref_b64[4..]);
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/images/edits")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "prompt": "ghep hai anh",
+                            "image": { "b64_json": wrapped_b64 },
+                            "images": [format!("data:image/jpeg;base64,{ref_b64}")]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let body: Value = serde_json::from_str(&read_body_string(r).await).unwrap();
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(body["data"][0]["b64_json"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(decoded).unwrap(),
+            "img:ghep hai anh:refs=2"
+        );
+
+        // POST /v1/images/edits (JSON - báo 400 rõ ràng khi thiếu ảnh nguồn hoặc thiếu field dữ liệu ảnh)
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/images/edits")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({ "prompt": "khong co anh" }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+        let err_body = read_body_string(r).await;
+        assert!(err_body.contains("ít nhất 1 ảnh nguồn"));
+
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/images/edits")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({ "prompt": "thieu du lieu", "images": [{}] }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+        let err_body = read_body_string(r).await;
+        assert!(err_body.contains("image_url") && err_body.contains("b64_json"));
 
         // POST /v1/images/edits (multipart/form-data)
         let boundary = "----CodexHubBoundary";

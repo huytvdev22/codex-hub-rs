@@ -27,6 +27,7 @@ import {
   FolderPlus,
   ImagePlus,
   Loader2,
+  Monitor,
   PanelLeftClose,
   PanelLeftOpen,
   PanelRightOpen,
@@ -938,8 +939,9 @@ export function AssistantChatTab({
   const [skillsSnap, setSkillsSnap] = useState<SkillsSnapshot | null>(null);
   const [selectedSkills, setSelectedSkills] = useState<string[]>([]);
   const [activePopover, setActivePopover] = useState<
-    "model" | "thinking" | "plus" | "safety" | null
+    "model" | "thinking" | "plus" | "safety" | "project" | null
   >(null);
+  const [projectPickerQuery, setProjectPickerQuery] = useState("");
   const [savingSafety, setSavingSafety] = useState(false);
 
   const [composerText, setComposerText] = useState("");
@@ -980,6 +982,8 @@ export function AssistantChatTab({
   const isNearBottomRef = useRef(true);
   const plusPopoverRef = useRef<HTMLDivElement | null>(null);
   const safetyPopoverRef = useRef<HTMLDivElement | null>(null);
+  const projectPopoverRef = useRef<HTMLDivElement | null>(null);
+  const skipNextInitialLoadThreadRef = useRef<string | null>(null);
   const activeThreadIdRef = useRef<string | null>(null);
   activeThreadIdRef.current = activeThreadId;
 
@@ -1013,19 +1017,29 @@ export function AssistantChatTab({
     return () => window.removeEventListener("keydown", onKey);
   }, [lightbox]);
 
-  // Đóng popover + hoặc Safety khi click ra ngoài hoặc Escape.
+  // Đóng popover +, Safety hoặc Project khi click ra ngoài hoặc Escape.
   useEffect(() => {
-    if (activePopover !== "plus" && activePopover !== "safety") return;
+    if (activePopover !== "plus" && activePopover !== "safety" && activePopover !== "project") {
+      return;
+    }
     const onClick = (e: MouseEvent) => {
       const target = e.target as Node;
       const refEl =
-        activePopover === "plus" ? plusPopoverRef.current : safetyPopoverRef.current;
+        activePopover === "plus"
+          ? plusPopoverRef.current
+          : activePopover === "safety"
+            ? safetyPopoverRef.current
+            : projectPopoverRef.current;
       if (refEl && !refEl.contains(target)) {
         setActivePopover(null);
+        if (activePopover === "project") setProjectPickerQuery("");
       }
     };
     const onKey = (e: globalThis.KeyboardEvent) => {
-      if (e.key === "Escape") setActivePopover(null);
+      if (e.key === "Escape") {
+        setActivePopover(null);
+        if (activePopover === "project") setProjectPickerQuery("");
+      }
     };
     document.addEventListener("mousedown", onClick);
     window.addEventListener("keydown", onKey);
@@ -1684,6 +1698,10 @@ export function AssistantChatTab({
       setHasMoreHistory(false);
       return;
     }
+    if (skipNextInitialLoadThreadRef.current === activeThreadId) {
+      skipNextInitialLoadThreadRef.current = null;
+      return;
+    }
     void loadInitialMessages(activeThreadId);
     const found = threads.find((th) => th.threadId === activeThreadId);
     if (found) {
@@ -1724,14 +1742,16 @@ export function AssistantChatTab({
   );
 
   const activeProject = useMemo(() => {
-    if (activeThread?.projectId) {
-      return projects.find((p) => p.id === activeThread.projectId) ?? null;
+    if (activeThread) {
+      return activeThread.projectId
+        ? projects.find((p) => p.id === activeThread.projectId) ?? null
+        : null;
     }
     if (selectedProjectId) {
       return projects.find((p) => p.id === selectedProjectId) ?? null;
     }
     return null;
-  }, [activeThread?.projectId, selectedProjectId, projects]);
+  }, [activeThread, selectedProjectId, projects]);
 
   useEffect(() => {
     const pid = activeProject?.id ?? null;
@@ -2081,20 +2101,71 @@ export function AssistantChatTab({
     [activeThreadId, loadThreads],
   );
 
+  const startDraftChat = useCallback(
+    (projectId: string | null) => {
+      setActivePopover(null);
+      setProjectPickerQuery("");
+      setSelectedProjectId(projectId);
+      if (projectId) {
+        setExpandedProjects((prev) => ({ ...prev, [projectId]: true }));
+      }
+      if (activeThreadId === null && messages.length === 0) {
+        textareaRef.current?.focus();
+        return;
+      }
+      setActiveThreadId(null);
+      setMessages([]);
+      setLocalCards([]);
+      setHasMoreHistory(false);
+      setShowScrollBottom(false);
+      setSidePaneFullView(false);
+      window.requestAnimationFrame(() => textareaRef.current?.focus());
+    },
+    [activeThreadId, messages.length],
+  );
+
+  const handleSelectComposerProject = useCallback(
+    async (pid: string | null) => {
+      setActivePopover(null);
+      setProjectPickerQuery("");
+      setSelectedProjectId(pid);
+      if (pid) {
+        setExpandedProjects((prev) => ({ ...prev, [pid]: true }));
+      }
+      if (activeThreadId) {
+        try {
+          await hubApi.updateAssistantThread(activeThreadId, { projectId: pid });
+          await loadThreads();
+        } catch (e) {
+          notify(t("assistant.chat.sendErr").replace("{e}", (e as Error).message));
+        }
+      }
+      textareaRef.current?.focus();
+    },
+    [activeThreadId, loadThreads, notify, t],
+  );
+
   const createNewThread = useCallback(
-    async (projectIdOverride?: string | null): Promise<string | null> => {
+    async (
+      projectIdOverride?: string | null,
+      initialTitle?: string,
+    ): Promise<string | null> => {
       try {
         const targetPid =
-          projectIdOverride !== undefined ? projectIdOverride : activeProject?.id ?? null;
+          projectIdOverride !== undefined ? projectIdOverride : selectedProjectId ?? null;
         const created = await hubApi.createAssistantThread({
+          title: initialTitle,
           model: selectedModel || defaultModel || "gemini/auto",
           reasoningEffort: selectedEffort || null,
           projectId: targetPid,
         });
-        if (targetPid) setSelectedProjectId(targetPid);
+        skipNextInitialLoadThreadRef.current = created.threadId;
+        setSelectedProjectId(targetPid);
+        if (targetPid) {
+          setExpandedProjects((prev) => ({ ...prev, [targetPid]: true }));
+        }
         setLocalCards([]);
         setHasMoreHistory(false);
-        setMessages([]);
         setActiveThreadId(created.threadId);
         setSidePaneFullView(false);
         await loadThreads();
@@ -2106,7 +2177,7 @@ export function AssistantChatTab({
         return null;
       }
     },
-    [activeProject?.id, selectedModel, defaultModel, selectedEffort, loadThreads, loadProjects, notify, t],
+    [selectedProjectId, selectedModel, defaultModel, selectedEffort, loadThreads, loadProjects, notify, t],
   );
 
   const addImageFiles = useCallback(
@@ -2267,7 +2338,7 @@ export function AssistantChatTab({
 
       switch (cmd) {
         case "new":
-          await createNewThread();
+          startDraftChat(activeProject?.id ?? null);
           return true;
         case "stop":
           if (isActiveThreadRunning) {
@@ -2555,7 +2626,13 @@ export function AssistantChatTab({
 
     let targetThreadId = opts?.targetThreadOverride ?? activeThreadId;
     if (!targetThreadId) {
-      targetThreadId = await createNewThread();
+      const normalized = raw.replace(/\s+/g, " ").trim();
+      const autoTitle = normalized
+        ? normalized.length > 60
+          ? `${normalized.slice(0, 60).trimEnd()}…`
+          : normalized
+        : undefined;
+      targetThreadId = await createNewThread(selectedProjectId, autoTitle);
       if (!targetThreadId) return;
     }
     const isBusy = Boolean(
@@ -2610,6 +2687,23 @@ export function AssistantChatTab({
 
     scrollToBottomOnNextRenderRef.current = true;
     setMessages((prev) => [...prev, optimisticUser]);
+    if (raw) {
+      const normalized = raw.replace(/\s+/g, " ").trim();
+      const autoTitle =
+        normalized.length > 60 ? `${normalized.slice(0, 60).trimEnd()}…` : normalized;
+      setThreads((prev) =>
+        prev.map((th) => {
+          if (th.threadId !== targetThreadId) return th;
+          const lower = th.title.trim().toLowerCase();
+          const isPlaceholder =
+            !lower ||
+            lower === "cuộc trò chuyện mới" ||
+            lower === "new conversation" ||
+            lower === "new chat";
+          return isPlaceholder ? { ...th, title: autoTitle } : th;
+        }),
+      );
+    }
     setComposerText("");
     setSlashDismissed(false);
     setPendingImages([]);
@@ -2922,7 +3016,7 @@ export function AssistantChatTab({
           if (!isEditing) {
             setActiveThreadId(th.threadId);
             setSidePaneFullView(false);
-            if (th.projectId) setSelectedProjectId(th.projectId);
+            setSelectedProjectId(th.projectId ?? null);
           }
         }}
       >
@@ -3097,7 +3191,7 @@ export function AssistantChatTab({
             className="chat-new-icon-btn"
             title={t("assistant.chat.newThread")}
             aria-label={t("assistant.chat.newThread")}
-            onClick={() => void createNewThread()}
+            onClick={() => startDraftChat(null)}
           >
             <Plus size={16} />
           </button>
@@ -3208,7 +3302,16 @@ export function AssistantChatTab({
                             </span>
                           )}
                         {p.dirtyCount > 0 && (
-                          <span className="chat-project-dirty">{p.dirtyCount}</span>
+                          <span
+                            className="chat-project-dirty"
+                            title={
+                              isVi
+                                ? `${p.dirtyCount} tệp thay đổi Git chưa commit`
+                                : `${p.dirtyCount} uncommitted Git changes`
+                            }
+                          >
+                            {p.dirtyCount}
+                          </span>
                         )}
                       </div>
                       <div className="chat-project-actions" onClick={(e) => e.stopPropagation()}>
@@ -3216,7 +3319,7 @@ export function AssistantChatTab({
                           type="button"
                           className="chat-icon-btn"
                           title={t("ws.newChatInProject")}
-                          onClick={() => void createNewThread(p.id)}
+                          onClick={() => startDraftChat(p.id)}
                         >
                           <Plus size={12} />
                         </button>
@@ -3341,7 +3444,7 @@ export function AssistantChatTab({
                   setActiveThreadId(target.threadId);
                   setSidePaneFullView(false);
                   const found = threads.find((th) => th.threadId === target.threadId);
-                  if (found?.projectId) setSelectedProjectId(found.projectId);
+                  setSelectedProjectId(found?.projectId ?? null);
                 }}
               >
                 <Loader2 size={12} className="chat-spin" />
@@ -3678,7 +3781,137 @@ export function AssistantChatTab({
                 }
               />
             )}
-            <div className={`chat-composer-card${activeQueueItems.length > 0 ? " has-queue" : ""}`}>
+            {(() => {
+              const showProjectContextBar =
+                activeQueueItems.length === 0 &&
+                (!activeThreadId || (messages.length === 0 && !isActiveThreadRunning));
+              const filteredProjects = projects.filter((p) => {
+                const q = projectPickerQuery.trim().toLowerCase();
+                if (!q) return true;
+                return (
+                  p.name.toLowerCase().includes(q) ||
+                  p.rootPath.toLowerCase().includes(q)
+                );
+              });
+              return (
+                <>
+                  {showProjectContextBar && (
+                    <div className="chat-project-context-bar">
+                      <span className="chat-ctx-host-pill">
+                        <Monitor size={13} />
+                        <span>{isVi ? "Máy tính này" : "This computer"}</span>
+                      </span>
+                      <div ref={projectPopoverRef} className="chat-project-picker-anchor">
+                        <button
+                          type="button"
+                          className={`chat-project-picker-btn${activeProject ? " has-project" : ""}${activePopover === "project" ? " is-open" : ""}`}
+                          aria-haspopup="listbox"
+                          aria-expanded={activePopover === "project"}
+                          onClick={() => {
+                            setActivePopover((prev) => {
+                              const next = prev === "project" ? null : "project";
+                              if (next !== "project") setProjectPickerQuery("");
+                              return next;
+                            });
+                          }}
+                        >
+                          <Folder size={13} />
+                          <span className="chat-project-picker-label">
+                            {activeProject
+                              ? activeProject.name
+                              : isVi
+                                ? "Chọn dự án"
+                                : "Choose project"}
+                          </span>
+                        </button>
+
+                        {activePopover === "project" && (
+                          <div
+                            className="chat-project-picker-popover"
+                            role="dialog"
+                            aria-label={isVi ? "Chọn dự án" : "Choose project"}
+                          >
+                            <div className="chat-project-picker-search">
+                              <Search size={13} />
+                              <input
+                                type="text"
+                                autoFocus
+                                placeholder={isVi ? "Tìm dự án..." : "Search projects"}
+                                value={projectPickerQuery}
+                                onChange={(e) => setProjectPickerQuery(e.target.value)}
+                              />
+                            </div>
+                            <div className="chat-project-picker-list" role="listbox">
+                              {filteredProjects.length === 0 ? (
+                                <div className="chat-project-picker-empty">
+                                  {isVi ? "Không tìm thấy dự án" : "No projects found"}
+                                </div>
+                              ) : (
+                                filteredProjects.map((p) => {
+                                  const parts = p.rootPath.split(/[\\/]/).filter(Boolean);
+                                  const folderName = parts[parts.length - 1] ?? "";
+                                  const showFolderHint =
+                                    Boolean(folderName) &&
+                                    folderName.toLowerCase() !== p.name.toLowerCase();
+                                  const isSelected = activeProject?.id === p.id;
+                                  return (
+                                    <button
+                                      key={p.id}
+                                      type="button"
+                                      role="option"
+                                      aria-selected={isSelected}
+                                      className={`chat-project-picker-item${isSelected ? " is-selected" : ""}`}
+                                      onClick={() => void handleSelectComposerProject(p.id)}
+                                    >
+                                      <Folder size={14} className="chat-project-picker-icon" />
+                                      <span className="chat-project-picker-item-text">
+                                        <span className="chat-project-picker-name">{p.name}</span>
+                                        {showFolderHint && (
+                                          <span className="chat-project-picker-sub">
+                                            {folderName}
+                                          </span>
+                                        )}
+                                      </span>
+                                      {isSelected && <Check size={14} />}
+                                    </button>
+                                  );
+                                })
+                              )}
+                            </div>
+                            <div className="chat-project-picker-sep" />
+                            <button
+                              type="button"
+                              className="chat-project-picker-item"
+                              onClick={() => {
+                                setActivePopover(null);
+                                setProjectPickerQuery("");
+                                setAddProjectModalOpen(true);
+                              }}
+                            >
+                              <Plus size={14} className="chat-project-picker-icon" />
+                              <span className="chat-project-picker-name">
+                                {isVi ? "Dự án mới" : "New project"}
+                              </span>
+                            </button>
+                            <button
+                              type="button"
+                              className={`chat-project-picker-item${!activeProject ? " is-selected" : ""}`}
+                              onClick={() => void handleSelectComposerProject(null)}
+                            >
+                              <X size={14} className="chat-project-picker-icon" />
+                              <span className="chat-project-picker-name">
+                                {isVi ? "Không thuộc dự án nào" : "Don't work in a project"}
+                              </span>
+                              {!activeProject && <Check size={14} />}
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  )}
+                  <div
+                    className={`chat-composer-card${activeQueueItems.length > 0 ? " has-queue" : ""}${showProjectContextBar ? " has-top-bar" : ""}`}
+                  >
             {(selectedSkills.length > 0 || pendingImages.length > 0) && (
               <div className="chat-chips-row">
                 {selectedSkills.map((sk) => (
@@ -3971,6 +4204,9 @@ export function AssistantChatTab({
               </div>
             </div>
           </div>
+                </>
+              );
+            })()}
           </div>
         </footer>
       </section>

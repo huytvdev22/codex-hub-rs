@@ -118,9 +118,10 @@ export function PtyTerminalView({
       macOptionIsMeta: false,
       allowProposedApi: true,
       fontFamily:
-        '"SF Mono", "JetBrains Mono", Menlo, "Cascadia Code", Consolas, var(--font-mono, monospace)',
-      fontSize: 13,
-      lineHeight: 1.38,
+        'Menlo, Monaco, "SFMono-Regular", Consolas, "Liberation Mono", "Courier New", monospace',
+      fontSize: 12,
+      lineHeight: 1.24,
+      letterSpacing: 0,
       scrollback: 5000,
       convertEol: false,
       theme: readTerminalTheme(),
@@ -135,8 +136,8 @@ export function PtyTerminalView({
     term.open(host);
 
     // Tắt tự sửa từ / viết hoa trên helper textarea để không phá bộ gõ Telex/VNI/OpenKey/UniKey.
-    const helperTextarea = host.querySelector("textarea.xterm-helper-textarea");
-    if (helperTextarea instanceof HTMLTextAreaElement) {
+    const helperTextarea = host.querySelector<HTMLTextAreaElement>("textarea.xterm-helper-textarea");
+    if (helperTextarea) {
       helperTextarea.setAttribute("autocorrect", "off");
       helperTextarea.setAttribute("autocapitalize", "off");
       helperTextarea.setAttribute("autocomplete", "off");
@@ -178,13 +179,187 @@ export function PtyTerminalView({
       setHasSelection(term.hasSelection());
     });
 
-    const dataDispose = term.onData((data) => {
+    const sendToPty = (raw: string) => {
       const ws = wsRef.current;
-      if (ws && ws.readyState === WebSocket.OPEN) {
-        // Chuẩn hóa NFC tránh macOS NFD tách dấu khiến zsh/bash hiển thị lệch dấu tiếng Việt.
-        const normalized = typeof data.normalize === "function" ? data.normalize("NFC") : data;
-        ws.send(normalized);
+      if (!ws || ws.readyState !== WebSocket.OPEN || !raw) return;
+      // Chuẩn hóa NFC tránh macOS NFD tách dấu khiến zsh/bash hiển thị lệch dấu tiếng Việt.
+      const normalized = typeof raw.normalize === "function" ? raw.normalize("NFC") : raw;
+      ws.send(normalized);
+    };
+
+    const dataDispose = term.onData((data) => {
+      sendToPty(data);
+    });
+
+    // Cầu nối IME tiếng Việt (VI Telex/VNI trên WKWebView) ở capture-phase chạy trước CompositionHelper bị lỗi của xterm.js.
+    const compositionView = host.querySelector(".composition-view") as HTMLElement | null;
+    let imeActive = false;
+    let imeText = "";
+    let lastKey229At = 0;
+    let lastCompEndAt = 0;
+    let lastSentViaBridge = "";
+    let lastSentAt = 0;
+    let pendingEnterFromIme = false;
+
+    const renderImePreview = (text: string) => {
+      if (!compositionView) return;
+      if (!imeActive || !text) {
+        compositionView.textContent = "";
+        compositionView.classList.remove("active");
+        return;
       }
+      const screenEl = host.querySelector(".xterm-screen") as HTMLElement | null;
+      const cols = Math.max(term.cols || 80, 1);
+      const rows = Math.max(term.rows || 24, 1);
+      const cellW = screenEl ? screenEl.clientWidth / cols : 7.2;
+      const cellH = screenEl ? screenEl.clientHeight / rows : 15;
+      const cx = Math.min(Math.max(term.buffer.active.cursorX, 0), cols - 1);
+      const cy = Math.min(Math.max(term.buffer.active.cursorY, 0), rows - 1);
+      compositionView.textContent = text;
+      compositionView.style.left = `${cx * cellW}px`;
+      compositionView.style.top = `${cy * cellH}px`;
+      compositionView.style.height = `${cellH}px`;
+      compositionView.style.lineHeight = `${cellH}px`;
+      compositionView.style.fontFamily =
+        'Menlo, Monaco, "SFMono-Regular", Consolas, "Liberation Mono", "Courier New", monospace';
+      compositionView.style.fontSize = "12px";
+      compositionView.classList.add("active");
+    };
+
+    const keySeqForCode = (code: string, key: string): string | null => {
+      if (code === "Enter" || code === "NumpadEnter" || key === "Enter") return "\r";
+      if (code === "Backspace" || key === "Backspace") return "\x7f";
+      if (code === "Tab" || key === "Tab") return "\t";
+      if (code === "Escape" || key === "Escape") return "\x1b";
+      if (code === "ArrowUp" || key === "ArrowUp") return "\x1b[A";
+      if (code === "ArrowDown" || key === "ArrowDown") return "\x1b[B";
+      if (code === "ArrowRight" || key === "ArrowRight") return "\x1b[C";
+      if (code === "ArrowLeft" || key === "ArrowLeft") return "\x1b[D";
+      return null;
+    };
+
+    const onCaptureKeydown = (ev: KeyboardEvent) => {
+      if (!helperTextarea || ev.target !== helperTextarea) return;
+      const isMac =
+        typeof navigator !== "undefined" &&
+        /Mac/i.test(navigator.platform || navigator.userAgent);
+      const lowKey = ev.key.toLowerCase();
+      if (
+        !imeActive &&
+        ((term.hasSelection() &&
+          ((isMac && ev.metaKey && lowKey === "c") ||
+            (!isMac && ev.ctrlKey && ev.shiftKey && lowKey === "c"))) ||
+          (isMac && ev.metaKey && lowKey === "k"))
+      ) {
+        return;
+      }
+      if (ev.isComposing || ev.keyCode === 229 || ev.key === "Process") {
+        lastKey229At = performance.now();
+        if (imeActive) {
+          if (ev.code === "Enter" || ev.code === "NumpadEnter") {
+            pendingEnterFromIme = true;
+          }
+          ev.stopPropagation();
+          return;
+        }
+        const seq = keySeqForCode(ev.code, ev.key);
+        if (seq) {
+          sendToPty(seq);
+          ev.preventDefault();
+          ev.stopPropagation();
+          return;
+        }
+        if (!ev.ctrlKey && !ev.metaKey && !ev.altKey) {
+          ev.stopPropagation();
+        }
+      }
+    };
+
+    const onCaptureCompositionStart = (ev: Event) => {
+      if (!helperTextarea || ev.target !== helperTextarea) return;
+      imeActive = true;
+      imeText = "";
+      pendingEnterFromIme = false;
+      renderImePreview("");
+      ev.stopPropagation();
+    };
+
+    const onCaptureCompositionUpdate = (ev: Event) => {
+      if (!helperTextarea || ev.target !== helperTextarea) return;
+      const ce = ev as CompositionEvent;
+      imeActive = true;
+      imeText = ce.data ?? "";
+      renderImePreview(imeText);
+      ev.stopPropagation();
+    };
+
+    const onCaptureCompositionEnd = (ev: Event) => {
+      if (!helperTextarea || ev.target !== helperTextarea) return;
+      const ce = ev as CompositionEvent;
+      const committed = ce.data || imeText || helperTextarea.value || "";
+      imeActive = false;
+      imeText = "";
+      renderImePreview("");
+      lastCompEndAt = performance.now();
+      helperTextarea.value = "";
+      ev.stopPropagation();
+      if (committed) {
+        lastSentViaBridge = committed;
+        lastSentAt = performance.now();
+        sendToPty(committed);
+      }
+      if (pendingEnterFromIme) {
+        pendingEnterFromIme = false;
+        if (!committed.endsWith("\r") && !committed.endsWith("\n")) {
+          sendToPty("\r");
+        }
+      }
+    };
+
+    const onCaptureInput = (ev: Event) => {
+      if (!helperTextarea || ev.target !== helperTextarea) return;
+      const ie = ev as InputEvent;
+      if (imeActive || ie.inputType === "insertCompositionText") {
+        ev.stopPropagation();
+        return;
+      }
+      if (ie.inputType === "insertFromComposition") {
+        helperTextarea.value = "";
+        ev.stopPropagation();
+        return;
+      }
+      const now = performance.now();
+      if (ie.inputType === "insertText" && ie.data) {
+        if (now - lastKey229At < 120 || now - lastCompEndAt < 60) {
+          if (ie.data === lastSentViaBridge && now - lastSentAt < 40) {
+            helperTextarea.value = "";
+            ev.stopPropagation();
+            return;
+          }
+          lastSentViaBridge = ie.data;
+          lastSentAt = now;
+          sendToPty(ie.data);
+          helperTextarea.value = "";
+          ev.stopPropagation();
+        }
+        return;
+      }
+      if (ie.inputType === "insertLineBreak" && now - lastKey229At < 120) {
+        sendToPty("\r");
+        helperTextarea.value = "";
+        ev.stopPropagation();
+      }
+    };
+
+    host.addEventListener("keydown", onCaptureKeydown, { capture: true });
+    host.addEventListener("compositionstart", onCaptureCompositionStart, { capture: true });
+    host.addEventListener("compositionupdate", onCaptureCompositionUpdate, { capture: true });
+    host.addEventListener("compositionend", onCaptureCompositionEnd, { capture: true });
+    host.addEventListener("input", onCaptureInput, { capture: true });
+
+    // Tính lại metrics sau khi font sẵn sàng trên WebKit.
+    document.fonts?.ready.then(() => {
+      if (!disposed) sendResize();
     });
 
     // Fit ban đầu nếu đang hiển thị.
@@ -290,6 +465,11 @@ export function PtyTerminalView({
     return () => {
       disposed = true;
       if (resizeTimer !== null) window.clearTimeout(resizeTimer);
+      host.removeEventListener("keydown", onCaptureKeydown, { capture: true });
+      host.removeEventListener("compositionstart", onCaptureCompositionStart, { capture: true });
+      host.removeEventListener("compositionupdate", onCaptureCompositionUpdate, { capture: true });
+      host.removeEventListener("compositionend", onCaptureCompositionEnd, { capture: true });
+      host.removeEventListener("input", onCaptureInput, { capture: true });
       ro.disconnect();
       themeObs.disconnect();
       selDispose.dispose();
@@ -347,53 +527,53 @@ export function PtyTerminalView({
           ? t("ws.termExited").replace("{code}", String(exitCode ?? 0))
           : "Error";
 
-  const forceShowActions = hasSelection || status === "exited" || status === "error";
-
   return (
     <div
-      className={`ws-terminal-view ws-terminal-clean${forceShowActions ? " show-actions" : ""}`}
+      className="ws-terminal-view ws-terminal-clean"
       title={rootPath ? `${projectName ?? "~"} · ${rootPath}${shellLabel ? ` · ${shellLabel}` : ""}` : undefined}
     >
-      <div className="ws-term-floating-actions">
-        {(status === "exited" || status === "error" || status === "connecting") && (
-          <span className="ws-term-float-status" title={statusText}>
-            <span className={`ws-pty-status-dot ${status}`} />
-            <span>{shellLabel || statusText}</span>
-          </span>
-        )}
-        <button
-          type="button"
-          className="btn ws-mini-btn ws-term-float-btn"
-          onClick={handleAskAi}
-        >
-          <Sparkles size={11} />
-          <span>{hasSelection ? t("ws.askAiSelection") : t("ws.askAiError")}</span>
-        </button>
-        <button
-          type="button"
-          className="chat-icon-btn ws-term-float-icon"
-          title={t("ws.termClear")}
-          aria-label={t("ws.termClear")}
-          onClick={() => termRef.current?.clear()}
-        >
-          <Trash2 size={12} />
-        </button>
-        <button
-          type="button"
-          className="chat-icon-btn ws-term-float-icon"
-          title={t("ws.termRestart")}
-          aria-label={t("ws.termRestart")}
-          onClick={() => setSessionSeq((n) => n + 1)}
-        >
-          <RotateCcw size={12} />
-        </button>
-      </div>
-
       <div
         ref={hostRef}
         className="ws-pty-stage"
         onClick={() => termRef.current?.focus()}
       />
+
+      <div className="ws-term-footer">
+        <div className="ws-term-footer-left">
+          <span className={`ws-pty-status-dot ${status}`} />
+          <span className="ws-term-float-status" title={statusText}>
+            {shellLabel || statusText}
+          </span>
+        </div>
+        <div className="ws-term-footer-actions">
+          <button
+            type="button"
+            className="btn ws-mini-btn ws-term-float-btn"
+            onClick={handleAskAi}
+          >
+            <Sparkles size={11} />
+            <span>{hasSelection ? t("ws.askAiSelection") : t("ws.askAiError")}</span>
+          </button>
+          <button
+            type="button"
+            className="chat-icon-btn ws-term-float-icon"
+            title={t("ws.termClear")}
+            aria-label={t("ws.termClear")}
+            onClick={() => termRef.current?.clear()}
+          >
+            <Trash2 size={12} />
+          </button>
+          <button
+            type="button"
+            className="chat-icon-btn ws-term-float-icon"
+            title={t("ws.termRestart")}
+            aria-label={t("ws.termRestart")}
+            onClick={() => setSessionSeq((n) => n + 1)}
+          >
+            <RotateCcw size={12} />
+          </button>
+        </div>
+      </div>
     </div>
   );
 }

@@ -1,8 +1,8 @@
 //! Route xử lý Image Generation / Edit (OpenAI Images API) và Gemini TTS (`/v1beta/models/...`).
 
 use crate::schema::{
-    hub_error_to_http, GeminiTtsRequest, GeminiTtsResponse, GeneratedImageDto, ImagesEditRequest,
-    ImagesGenerateRequest, ImagesResponse, OpenAiErrorEnvelope,
+    hub_error_to_http, GeminiTtsRequest, GeminiTtsResponse, GeneratedImageDto, ImageEditEntry,
+    ImagesEditRequest, ImagesGenerateRequest, ImagesResponse, OpenAiErrorEnvelope,
 };
 use crate::sse::unix_now_sec;
 use crate::ApiAppState;
@@ -84,54 +84,63 @@ pub async fn create_image_edit(
         .unwrap_or("");
     let content_type_lower = content_type_raw.to_ascii_lowercase();
 
-    let (prompt, model, size, aspect_ratio, profile_id, reference_images) =
-        if content_type_lower.contains("multipart/form-data") {
-            match parse_multipart_edit(content_type_raw, &body) {
-                Ok(v) => v,
-                Err(err) => return err_resp(&err),
+    let (prompt, model, size, aspect_ratio, profile_id, reference_images) = if content_type_lower
+        .contains("multipart/form-data")
+    {
+        match parse_multipart_edit(content_type_raw, &body) {
+            Ok(v) => v,
+            Err(err) => return err_resp(&err),
+        }
+    } else {
+        let req: ImagesEditRequest = match serde_json::from_slice(&body) {
+            Ok(r) => r,
+            Err(e) => {
+                return err_resp(&HubError::InvalidRequest(format!(
+                    "JSON /v1/images/edits không hợp lệ: {e}"
+                )))
             }
-        } else {
-            let req: ImagesEditRequest = match serde_json::from_slice(&body) {
-                Ok(r) => r,
-                Err(e) => {
-                    return err_resp(&HubError::InvalidRequest(format!(
-                        "JSON /v1/images/edits không hợp lệ: {e}"
-                    )))
-                }
-            };
-            let mut refs = Vec::new();
-            if let Some(single) = req.image_base64.as_deref().filter(|s| !s.trim().is_empty()) {
-                match decode_b64_payload(single) {
-                    Ok((mime, bytes)) => refs.push(ImageReferenceInput {
-                        filename: "reference.png".to_string(),
+        };
+        let mut refs = Vec::new();
+        if let Some(single) = req.image_base64.as_deref().filter(|s| !s.trim().is_empty()) {
+            match decode_b64_payload(single) {
+                Ok((mime, bytes)) => {
+                    let ext = mime_to_ext(&mime);
+                    refs.push(ImageReferenceInput {
+                        filename: format!("reference.{ext}"),
                         mime_type: mime,
                         bytes,
-                    }),
-                    Err(err) => return err_resp(&err),
+                    });
                 }
+                Err(err) => return err_resp(&err),
             }
-            for (idx, item) in req.images.iter().enumerate() {
-                match decode_b64_payload(&item.b64_json) {
-                    Ok((mime, bytes)) => refs.push(ImageReferenceInput {
-                        filename: item
-                            .filename
-                            .clone()
-                            .unwrap_or_else(|| format!("reference-{idx}.png")),
-                        mime_type: item.mime_type.clone().unwrap_or(mime),
-                        bytes,
-                    }),
-                    Err(err) => return err_resp(&err),
-                }
+        }
+        if let Some(single_entry) = req.image.as_ref() {
+            match resolve_image_edit_entry(single_entry, refs.len()) {
+                Ok(item) => refs.push(item),
+                Err(err) => return err_resp(&err),
             }
-            (
-                req.prompt,
-                req.model,
-                req.size,
-                req.aspect_ratio,
-                req.profile_id,
-                refs,
-            )
-        };
+        }
+        for (idx, entry) in req.images.iter().enumerate() {
+            match resolve_image_edit_entry(entry, idx) {
+                Ok(item) => refs.push(item),
+                Err(err) => return err_resp(&err),
+            }
+        }
+        if refs.is_empty() {
+            return err_resp(&HubError::InvalidRequest(
+                    "/v1/images/edits cần ít nhất 1 ảnh nguồn trong 'images', 'image' hoặc 'image_base64'."
+                        .to_string(),
+                ));
+        }
+        (
+            req.prompt,
+            req.model,
+            req.size,
+            req.aspect_ratio,
+            req.profile_id,
+            refs,
+        )
+    };
 
     let provider = resolve_image_provider(model.as_deref());
     let input = ImageTurnInput {
@@ -250,8 +259,94 @@ fn resolve_image_provider(model: Option<&str>) -> ProviderId {
     ProviderId::Gemini
 }
 
+fn mime_to_ext(mime: &str) -> &'static str {
+    let lower = mime.trim().to_ascii_lowercase();
+    if lower.contains("jpeg") || lower.contains("jpg") {
+        "jpg"
+    } else if lower.contains("webp") {
+        "webp"
+    } else if lower.contains("gif") {
+        "gif"
+    } else {
+        "png"
+    }
+}
+
+fn resolve_image_edit_entry(
+    entry: &ImageEditEntry,
+    idx: usize,
+) -> Result<ImageReferenceInput, HubError> {
+    match entry {
+        ImageEditEntry::Raw(raw) => {
+            let (mime, bytes) = decode_b64_payload(raw)?;
+            let ext = mime_to_ext(&mime);
+            Ok(ImageReferenceInput {
+                filename: format!("reference-{idx}.{ext}"),
+                mime_type: mime,
+                bytes,
+            })
+        }
+        ImageEditEntry::Object(item) => {
+            let source = item
+                .b64_json
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    item.image_url
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                });
+            let Some(raw) = source else {
+                if item
+                    .file_id
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|s| !s.is_empty())
+                {
+                    return Err(HubError::InvalidRequest(format!(
+                        "images[{idx}].file_id chưa được hỗ trợ; hãy truyền data:image/*;base64,... qua 'image_url' hoặc 'b64_json'."
+                    )));
+                }
+                return Err(HubError::InvalidRequest(format!(
+                    "images[{idx}] thiếu dữ liệu ảnh ('image_url' hoặc 'b64_json')."
+                )));
+            };
+            let (detected_mime, bytes) = decode_b64_payload(raw)?;
+            let mime_type = item
+                .mime_type
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .unwrap_or(detected_mime);
+            let ext = mime_to_ext(&mime_type);
+            let filename = item
+                .filename
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| format!("reference-{idx}.{ext}"));
+            Ok(ImageReferenceInput {
+                filename,
+                mime_type,
+                bytes,
+            })
+        }
+    }
+}
+
 fn decode_b64_payload(raw: &str) -> Result<(String, Vec<u8>), HubError> {
     let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        return Err(HubError::InvalidRequest(
+            "Chưa hỗ trợ tải ảnh trực tiếp từ URL ngoài; hãy truyền data:image/*;base64,... hoặc chuỗi base64."
+                .to_string(),
+        ));
+    }
     if let Some(rest) = trimmed.strip_prefix("data:") {
         let (header, data) = rest
             .split_once(',')
@@ -261,9 +356,15 @@ fn decode_b64_payload(raw: &str) -> Result<(String, Vec<u8>), HubError> {
             .unwrap_or(header)
             .trim()
             .to_string();
+        let cleaned: String = data.chars().filter(|c| !c.is_ascii_whitespace()).collect();
         let bytes = BASE64_STANDARD
-            .decode(data.trim())
+            .decode(cleaned)
             .map_err(|e| HubError::InvalidRequest(format!("Base64 ảnh lỗi: {e}")))?;
+        if bytes.is_empty() {
+            return Err(HubError::InvalidRequest(
+                "Dữ liệu ảnh base64 rỗng".to_string(),
+            ));
+        }
         return Ok((
             if mime.is_empty() {
                 "image/png".to_string()
@@ -273,9 +374,18 @@ fn decode_b64_payload(raw: &str) -> Result<(String, Vec<u8>), HubError> {
             bytes,
         ));
     }
+    let cleaned: String = trimmed
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace())
+        .collect();
     let bytes = BASE64_STANDARD
-        .decode(trimmed)
+        .decode(cleaned)
         .map_err(|e| HubError::InvalidRequest(format!("Base64 ảnh lỗi: {e}")))?;
+    if bytes.is_empty() {
+        return Err(HubError::InvalidRequest(
+            "Dữ liệu ảnh base64 rỗng".to_string(),
+        ));
+    }
     Ok(("image/png".to_string(), bytes))
 }
 

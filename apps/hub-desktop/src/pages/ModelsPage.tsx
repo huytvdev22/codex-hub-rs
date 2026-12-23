@@ -329,9 +329,24 @@ export function ModelsPage({
                     onChange={(e) => void handleOverride(m.id, m.enabled, e.target.value)}
                   >
                     <option value="">{t("models.effortDefault")}</option>
-                    <option value="low">{t("models.effortLow")}</option>
-                    <option value="medium">{t("models.effortMedium")}</option>
-                    <option value="high">{t("models.effortHigh")}</option>
+                    {((m.supported_reasoning_levels && m.supported_reasoning_levels.length > 0
+                      ? m.supported_reasoning_levels
+                      : prov.toLowerCase().includes("claude")
+                        ? ["low", "medium", "high", "xhigh"]
+                        : ["low", "medium", "high"]
+                    )).map((lvl) => (
+                      <option key={lvl} value={lvl}>
+                        {lvl === "low"
+                          ? t("models.effortLow")
+                          : lvl === "medium"
+                            ? t("models.effortMedium")
+                            : lvl === "high"
+                              ? t("models.effortHigh")
+                              : lvl === "xhigh"
+                                ? "XHigh"
+                                : lvl}
+                      </option>
+                    ))}
                   </select>
                   <button
                     type="button"

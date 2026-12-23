@@ -74,6 +74,8 @@ pub struct ModelObject {
     pub display_name: String,
     pub priority: u32,
     pub supports_reasoning: bool,
+    #[serde(default)]
+    pub supported_reasoning_levels: Vec<String>,
     pub enabled: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning_override: Option<String>,
@@ -81,6 +83,7 @@ pub struct ModelObject {
 
 impl From<ModelCatalogEntry> for ModelObject {
     fn from(entry: ModelCatalogEntry) -> Self {
+        let supported_reasoning_levels = entry.effective_reasoning_levels();
         Self {
             id: entry.id,
             object: "model".to_string(),
@@ -88,6 +91,7 @@ impl From<ModelCatalogEntry> for ModelObject {
             display_name: entry.display_name,
             priority: entry.priority,
             supports_reasoning: entry.supports_reasoning,
+            supported_reasoning_levels,
             enabled: entry.enabled,
             reasoning_override: entry.reasoning_override,
         }
@@ -201,6 +205,9 @@ pub struct V2ResponsesRequest {
     pub model: Option<String>,
     pub prompt: Option<String>,
     pub input: Option<Value>,
+    pub reasoning: Option<Value>,
+    pub reasoning_effort: Option<String>,
+    pub conversation_key: Option<String>,
     pub conversation_id: Option<String>,
     pub profile_id: Option<String>,
 }
@@ -374,13 +381,41 @@ pub struct ImagesGenerateRequest {
     pub size: Option<String>,
     pub aspect_ratio: Option<String>,
     pub profile_id: Option<String>,
+    #[serde(default)]
+    pub output_format: Option<String>,
+    #[serde(default)]
+    pub conversation_id: Option<String>,
+    #[serde(default)]
+    pub conversation_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct ImageEditInputItem {
+    #[serde(default)]
     pub filename: Option<String>,
+    #[serde(default, alias = "mimeType")]
     pub mime_type: Option<String>,
-    pub b64_json: String,
+    #[serde(default, alias = "base64")]
+    pub b64_json: Option<String>,
+    #[serde(
+        default,
+        alias = "imageUrl",
+        alias = "data_url",
+        alias = "dataUrl",
+        alias = "url"
+    )]
+    pub image_url: Option<String>,
+    #[serde(default)]
+    pub file_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(untagged)]
+pub enum ImageEditEntry {
+    /// Chuỗi `data:image/*;base64,...` hoặc chuỗi base64 thuần.
+    Raw(String),
+    /// Object ảnh hỗ trợ cả `image_url` (chuẩn OpenAI / Podcast Studio) lẫn `b64_json`.
+    Object(ImageEditInputItem),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -390,9 +425,17 @@ pub struct ImagesEditRequest {
     pub size: Option<String>,
     pub aspect_ratio: Option<String>,
     pub profile_id: Option<String>,
+    #[serde(default)]
+    pub output_format: Option<String>,
+    #[serde(default)]
+    pub conversation_id: Option<String>,
+    #[serde(default)]
+    pub conversation_url: Option<String>,
     pub image_base64: Option<String>,
     #[serde(default)]
-    pub images: Vec<ImageEditInputItem>,
+    pub image: Option<ImageEditEntry>,
+    #[serde(default)]
+    pub images: Vec<ImageEditEntry>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]

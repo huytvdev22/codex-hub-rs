@@ -238,43 +238,18 @@ impl GeminiCapabilityPicker {
         let visible_menu_expr = js_find_visible_mode_menu(&menu_json);
         let menu_open_js = format!("Boolean({visible_menu_expr})");
         if let Err(click_err) =
-            VerifiedCdpClick::click_element_expr(session, &trig_expr, None, &policy, || async {
-                let is_open: bool = session
-                    .eval_read_state(&menu_open_js)
-                    .await
-                    .unwrap_or(false);
-                Ok(if is_open {
-                    VerifiedClickState::Satisfied
-                } else {
-                    VerifiedClickState::Ready
-                })
-            })
-            .await
+            ensure_mode_menu_open(session, &trig_expr, &menu_open_js, &policy).await
         {
-            close_menu_escape(session).await;
-            let dom_click_js = format!(
-                "(() => {{ const el = ({trig_expr}); if (!el) return false; try {{ el.click(); return true; }} catch {{ return false; }} }})()"
-            );
-            let _: Result<bool, _> = session
-                .eval_json(&dom_click_js, Duration::from_secs(2))
-                .await;
-            tokio::time::sleep(Duration::from_millis(250)).await;
-            let is_open_after_fallback: bool = session
-                .eval_read_state(&menu_open_js)
-                .await
-                .unwrap_or(false);
-            if !is_open_after_fallback {
-                if is_auto_target {
-                    return Ok(GeminiCapabilityResult {
-                        fast_path_hit: false,
-                        model_selected: true,
-                        thinking_selected: target.reasoning_effort.is_none(),
-                    });
-                }
-                return Err(HubError::Upstream(format!(
-                    "Không mở được Mode Picker Gemini: {click_err}"
-                )));
+            if is_auto_target {
+                return Ok(GeminiCapabilityResult {
+                    fast_path_hit: false,
+                    model_selected: true,
+                    thinking_selected: target.reasoning_effort.is_none(),
+                });
             }
+            return Err(HubError::Upstream(format!(
+                "Không mở được Mode Picker Gemini: {click_err}"
+            )));
         }
 
         // Tìm radio item khớp model mục tiêu (chờ render menu ngắn nếu radio items hydrate chậm).
@@ -394,7 +369,16 @@ impl GeminiCapabilityPicker {
         let mut thinking_selected = effort_already_matches;
         if let Some(effort) = target.reasoning_effort {
             if !thinking_selected {
-                thinking_selected = try_select_thinking_level(session, driver, effort).await;
+                thinking_selected = try_select_thinking_level(
+                    session,
+                    driver,
+                    effort,
+                    &trig_expr,
+                    &visible_menu_expr,
+                    &menu_open_js,
+                    &policy,
+                )
+                .await;
             }
         }
 
@@ -552,42 +536,168 @@ async fn find_model_item_state(
     })
 }
 
+async fn ensure_mode_menu_open(
+    session: &CdpPageSession,
+    trig_expr: &str,
+    menu_open_js: &str,
+    policy: &VerifiedClickPolicy,
+) -> Result<(), String> {
+    let already_open: bool = session.eval_read_state(menu_open_js).await.unwrap_or(false);
+    if already_open {
+        return Ok(());
+    }
+    if let Err(click_err) =
+        VerifiedCdpClick::click_element_expr(session, trig_expr, None, policy, || async {
+            let is_open: bool = session.eval_read_state(menu_open_js).await.unwrap_or(false);
+            Ok(if is_open {
+                VerifiedClickState::Satisfied
+            } else {
+                VerifiedClickState::Ready
+            })
+        })
+        .await
+    {
+        close_menu_escape(session).await;
+        let dom_click_js = format!(
+            "(() => {{ const el = ({trig_expr}); if (!el) return false; try {{ el.click(); return true; }} catch {{ return false; }} }})()"
+        );
+        let _: Result<bool, _> = session
+            .eval_json(&dom_click_js, Duration::from_secs(2))
+            .await;
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let is_open_after_fallback: bool =
+            session.eval_read_state(menu_open_js).await.unwrap_or(false);
+        if !is_open_after_fallback {
+            return Err(click_err.to_string());
+        }
+    }
+    Ok(())
+}
+
+/// Dựng biểu thức JS tìm dòng trigger `Thinking level` bên trong `visible_menu` đang mở (EN/VI).
+fn js_find_thinking_trigger_expr(visible_menu_expr: &str) -> String {
+    let trigger_json = serde_json::to_string(GEMINI_THINKING_LEVEL_TRIGGER).unwrap_or_default();
+    format!(
+        r#"(() => {{
+  const menu = ({visible_menu_expr});
+  if (!menu) return null;
+  const isVis = (el) => {{
+    if (!el) return false;
+    const r = el.getBoundingClientRect();
+    const st = getComputedStyle(el);
+    return r.width > 0 && r.height > 0 && st.display !== 'none' && st.visibility !== 'hidden';
+  }};
+  const preferred = Array.from(menu.querySelectorAll({trigger_json})).filter((el) => isVis(el) && !el.closest('.submenu-container, [data-nested]'));
+  if (preferred.length > 0) {{
+    const byText = preferred.find((el) => /thinking\s*level|mức\s*độ\s*suy\s*(?:luận|nghĩ)/i.test(el.innerText || el.textContent || ''));
+    return byText || preferred[0];
+  }}
+  const candidates = Array.from(menu.querySelectorAll('[role="menuitem"], gem-menu-item, button')).filter((el) => isVis(el) && !el.closest('.submenu-container, [data-nested]'));
+  return candidates.find((el) => /thinking\s*level|mức\s*độ\s*suy\s*(?:luận|nghĩ)/i.test(el.innerText || el.textContent || '')) || null;
+}})()"#
+    )
+}
+
+/// Dựng biểu thức JS tìm submenu Thinking level (hỗ trợ `[data-nested]`, menu thứ 2 đang mở và menu mobile thay thế tại chỗ).
+fn js_find_thinking_submenu_expr(visible_menu_expr: &str) -> String {
+    let submenu_json = serde_json::to_string(GEMINI_SUBMENU_FALLBACK).unwrap_or_default();
+    format!(
+        r#"(() => {{
+  const mainMenu = ({visible_menu_expr});
+  const isVis = (el) => {{
+    if (!el) return false;
+    const r = el.getBoundingClientRect();
+    const st = getComputedStyle(el);
+    return r.width > 0 && r.height > 0 && st.display !== 'none' && st.visibility !== 'hidden';
+  }};
+  const effortRe = /^(?:low|fast|medium|thinking|high|pro|thấp|nhanh|trung\s*bình|cao)\b/i;
+  const hasEffortItems = (container) => Array.from(container.querySelectorAll('[role="menuitemradio"], [role="menuitem"], gem-menu-item'))
+    .some((it) => effortRe.test((it.innerText || it.textContent || '').trim()));
+
+  // 1. Ưu tiên selector submenu chuẩn đang visible
+  const direct = Array.from(document.querySelectorAll({submenu_json} + ', [role="menu"][data-nested]')).filter(isVis);
+  const directMatch = direct.find(hasEffortItems) || direct[0];
+  if (directMatch) return directMatch;
+
+  // 2. Fallback tìm mọi menu thứ 2 đang visible khác mainMenu và chứa mục Low/Medium/High
+  const allMenus = Array.from(document.querySelectorAll('[role="menu"], gem-menu')).filter((m) => m !== mainMenu && isVis(m));
+  const secondMenu = allMenus.find(hasEffortItems);
+  if (secondMenu) return secondMenu;
+
+  // 3. Fallback giao diện mobile thay thế nội dung tại chỗ bên trong mainMenu
+  if (mainMenu && isVis(mainMenu)) {{
+    const radios = Array.from(mainMenu.querySelectorAll('[role="menuitemradio"]')).filter(isVis);
+    const matchingRadios = radios.filter((it) => effortRe.test((it.innerText || it.textContent || '').trim()));
+    if (matchingRadios.length >= 2) return mainMenu;
+  }}
+  return null;
+}})()"#
+    )
+}
+
 async fn try_select_thinking_level(
     session: &CdpPageSession,
     driver: &HumanInteractionDriver,
     effort: GeminiThinkingEffort,
+    trig_expr: &str,
+    visible_menu_expr: &str,
+    menu_open_js: &str,
+    policy: &VerifiedClickPolicy,
 ) -> bool {
-    let trigger_json = serde_json::to_string(GEMINI_THINKING_LEVEL_TRIGGER).unwrap_or_default();
-    let submenu_json = serde_json::to_string(GEMINI_SUBMENU_FALLBACK).unwrap_or_default();
+    // 2a. Sau khi chọn model (vd Helium), Gemini tự đóng Mode Picker -> mở lại nếu cần.
+    let menu_open: bool = session.eval_read_state(menu_open_js).await.unwrap_or(false);
+    if !menu_open {
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        if let Err(err) = ensure_mode_menu_open(session, trig_expr, menu_open_js, policy).await {
+            tracing::warn!(%err, ?effort, "Không mở lại được Mode Picker để chọn Thinking level");
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(120)).await;
+    }
 
-    let has_trigger: bool = session
-        .eval_read_state(&format!("Boolean(document.querySelector({trigger_json}))"))
-        .await
-        .unwrap_or(false);
-    if !has_trigger {
+    // 2b. Tìm dòng trigger `Thinking level` bên trong visible_menu đang mở.
+    let thinking_trig_expr = js_find_thinking_trigger_expr(visible_menu_expr);
+    let probe_trig_js = format!(
+        r#"(() => {{
+  const el = ({thinking_trig_expr});
+  if (!el) return {{ found: false, text: '' }};
+  return {{ found: true, text: (el.innerText || el.textContent || '').trim() }};
+}})()"#
+    );
+    #[derive(Deserialize)]
+    struct ThinkingTrigProbe {
+        found: bool,
+        text: String,
+    }
+    let trig_probe: ThinkingTrigProbe =
+        session
+            .eval_read_state(&probe_trig_js)
+            .await
+            .unwrap_or(ThinkingTrigProbe {
+                found: false,
+                text: String::new(),
+            });
+    if !trig_probe.found {
+        tracing::debug!(?effort, "Mode Picker không có mục Thinking level (bỏ qua)");
         return false;
     }
 
-    // Hover trigger với timeout ngắn 450ms để mở submenu Thinking level.
-    let _ = driver
-        .hover_selector(
-            session,
-            GEMINI_THINKING_LEVEL_TRIGGER,
-            Duration::from_millis(450),
-        )
-        .await;
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    // 2c. Fast-path bên trong menu: nếu mức hiện tại đã khớp thì trả true luôn (0 click thừa).
+    if parse_effort_from_ui_text(&trig_probe.text) == Some(effort) {
+        return true;
+    }
 
+    let submenu_expr = js_find_thinking_submenu_expr(visible_menu_expr);
     let eff_key = match effort {
         GeminiThinkingEffort::Low => "low",
         GeminiThinkingEffort::Medium => "medium",
         GeminiThinkingEffort::High => "high",
     };
 
-    let idx_js = format!(
+    let probe_item_js = format!(
         r#"(() => {{
-  const sub = document.querySelector({submenu_json});
-  if (!sub) return -1;
+  const sub = ({submenu_expr});
+  if (!sub) return {{ subOpen: false, idx: -1, checked: false }};
   const items = Array.from(sub.querySelectorAll('[role="menuitemradio"], [role="menuitem"], gem-menu-item'));
   const patterns = {{
     low: /^(?:low|fast|thấp|nhanh)\b/i,
@@ -596,26 +706,151 @@ async fn try_select_thinking_level(
   }};
   const re = patterns['{eff_key}'];
   for (let i = 0; i < items.length; i += 1) {{
-    const txt = (items[i].innerText || items[i].textContent || '').trim();
-    if (re.test(txt)) return i;
+    const el = items[i];
+    const txt = (el.innerText || el.textContent || '').trim();
+    if (re.test(txt)) {{
+      const checked = el.getAttribute('aria-checked') === 'true'
+        || el.hasAttribute('data-checked')
+        || el.getAttribute('data-state') === 'checked';
+      return {{ subOpen: true, idx: i, checked }};
+    }}
   }}
-  return -1;
+  return {{ subOpen: true, idx: -1, checked: false }};
 }})()"#
     );
 
-    let idx: i64 = session.eval_read_state(&idx_js).await.unwrap_or(-1);
-    if idx < 0 {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct SubmenuProbe {
+        sub_open: bool,
+        idx: i64,
+        checked: bool,
+    }
+
+    // 2d. Mở submenu đa tầng: Thử 1 = DOM hover + CDP hover_selector
+    let dom_hover_js = format!(
+        r#"(() => {{
+  const el = ({thinking_trig_expr});
+  if (!el) return false;
+  const r = el.getBoundingClientRect();
+  const opts = {{ bubbles: true, cancelable: true, view: window, clientX: r.left + r.width / 2, clientY: r.top + r.height / 2 }};
+  for (const name of ['pointerover', 'pointerenter', 'mouseover', 'mouseenter', 'pointermove']) {{
+    try {{ el.dispatchEvent(new (name.startsWith('pointer') ? PointerEvent : MouseEvent)(name, opts)); }} catch {{}}
+  }}
+  return true;
+}})()"#
+    );
+    let _: Result<bool, _> = session
+        .eval_json(&dom_hover_js, Duration::from_secs(1))
+        .await;
+    let _ = driver
+        .hover_selector(
+            session,
+            GEMINI_THINKING_LEVEL_TRIGGER,
+            Duration::from_millis(450),
+        )
+        .await;
+
+    let mut sub_probe = SubmenuProbe {
+        sub_open: false,
+        idx: -1,
+        checked: false,
+    };
+    let hover_deadline = std::time::Instant::now() + Duration::from_millis(320);
+    loop {
+        if let Ok(p) = session
+            .eval_read_state::<SubmenuProbe>(&probe_item_js)
+            .await
+        {
+            sub_probe = p;
+            if sub_probe.sub_open {
+                break;
+            }
+        }
+        if std::time::Instant::now() >= hover_deadline {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+
+    // Thử 2 (quan trọng cho Native WebView & Base UI React ở cửa sổ hẹp): click trực tiếp + ArrowRight.
+    if !sub_probe.sub_open {
+        let sub_policy = VerifiedClickPolicy {
+            max_attempts: 1,
+            post_condition_timeout_ms: 800,
+        };
+        let click_open = VerifiedCdpClick::click_element_expr(
+            session,
+            &thinking_trig_expr,
+            None,
+            &sub_policy,
+            || async {
+                let open = session
+                    .eval_read_state::<SubmenuProbe>(&probe_item_js)
+                    .await
+                    .map(|p| p.sub_open)
+                    .unwrap_or(false);
+                Ok(if open {
+                    VerifiedClickState::Satisfied
+                } else {
+                    VerifiedClickState::Ready
+                })
+            },
+        )
+        .await;
+        if click_open.is_err() {
+            let dom_click_open_js = format!(
+                r#"(() => {{
+  const el = ({thinking_trig_expr});
+  if (!el) return false;
+  try {{ el.focus(); }} catch {{}}
+  try {{ el.click(); }} catch {{}}
+  try {{ el.dispatchEvent(new KeyboardEvent('keydown', {{ key: 'ArrowRight', code: 'ArrowRight', bubbles: true }})); }} catch {{}}
+  return true;
+}})()"#
+            );
+            let _: Result<bool, _> = session
+                .eval_json(&dom_click_open_js, Duration::from_secs(1))
+                .await;
+        }
+        let click_deadline = std::time::Instant::now() + Duration::from_millis(600);
+        loop {
+            if let Ok(p) = session
+                .eval_read_state::<SubmenuProbe>(&probe_item_js)
+                .await
+            {
+                sub_probe = p;
+                if sub_probe.sub_open {
+                    break;
+                }
+            }
+            if std::time::Instant::now() >= click_deadline {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    if !sub_probe.sub_open || sub_probe.idx < 0 {
+        tracing::warn!(
+            ?effort,
+            sub_open = sub_probe.sub_open,
+            idx = sub_probe.idx,
+            "Không mở được hoặc không tìm thấy mục trong submenu Thinking level"
+        );
         return false;
     }
 
-    let expr = format!(
-        "Array.from((document.querySelector({submenu_json}) || document).querySelectorAll('[role=\"menuitemradio\"], [role=\"menuitem\"], gem-menu-item'))[{idx}]"
+    if sub_probe.checked {
+        return true;
+    }
+
+    // 2f. Click chọn effort + post-condition tương thích cửa sổ hẹp (không chỉ đòi chữ trên header).
+    let item_expr = format!(
+        "Array.from((({submenu_expr}) || document).querySelectorAll('[role=\"menuitemradio\"], [role=\"menuitem\"], gem-menu-item'))[{}]",
+        sub_probe.idx
     );
-    let policy = VerifiedClickPolicy {
-        max_attempts: 1,
-        post_condition_timeout_ms: 1_200,
-    };
-    VerifiedCdpClick::click_element_expr(session, &expr, None, &policy, || async {
+    let verify_effort_applied = || async {
         let s = read_trigger_snapshot(session)
             .await
             .unwrap_or(TriggerSnapshot {
@@ -626,15 +861,67 @@ async fn try_select_thinking_level(
                 aria_label: String::new(),
                 raw_text: String::new(),
             });
-        let combined = format!("{} {} {}", s.primary_text, s.secondary_text, s.aria_label);
-        Ok(if parse_effort_from_ui_text(&combined) == Some(effort) {
-            VerifiedClickState::Satisfied
+        let combined = format!(
+            "{} {} {} {}",
+            s.primary_text, s.secondary_text, s.aria_label, s.raw_text
+        );
+        if parse_effort_from_ui_text(&combined) == Some(effort) {
+            return true;
+        }
+        if let Ok(p) = session
+            .eval_read_state::<SubmenuProbe>(&probe_item_js)
+            .await
+        {
+            if !p.sub_open || p.checked {
+                return true;
+            }
         } else {
-            VerifiedClickState::Ready
+            return true;
+        }
+        let main_open: bool = session.eval_read_state(menu_open_js).await.unwrap_or(false);
+        if !main_open {
+            return true;
+        }
+        if let Ok(t) = session
+            .eval_read_state::<ThinkingTrigProbe>(&probe_trig_js)
+            .await
+        {
+            if t.found && parse_effort_from_ui_text(&t.text) == Some(effort) {
+                return true;
+            }
+        }
+        false
+    };
+
+    let click_policy = VerifiedClickPolicy {
+        max_attempts: 1,
+        post_condition_timeout_ms: 1_200,
+    };
+    let clicked =
+        VerifiedCdpClick::click_element_expr(session, &item_expr, None, &click_policy, || async {
+            Ok(if verify_effort_applied().await {
+                VerifiedClickState::Satisfied
+            } else {
+                VerifiedClickState::Ready
+            })
         })
-    })
-    .await
-    .is_ok()
+        .await;
+    if clicked.is_ok() {
+        return true;
+    }
+
+    let fallback_click_js = format!(
+        "(() => {{ const el = ({item_expr}); if (!el) return false; try {{ el.click(); return true; }} catch {{ return false; }} }})()"
+    );
+    let _: Result<bool, _> = session
+        .eval_json(&fallback_click_js, Duration::from_secs(2))
+        .await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let ok = verify_effort_applied().await;
+    if !ok {
+        tracing::warn!(?effort, "Không xác nhận được Thinking level sau khi click");
+    }
+    ok
 }
 
 /// Đoạn JS chọn nút Mode Picker theo đúng thứ tự ưu tiên (tránh fallback `aria-label` bắt nhầm nút khác
@@ -797,5 +1084,18 @@ mod tests {
         assert!(js.contains("getBoundingClientRect"));
         assert!(js.contains("display !== 'none'"));
         assert!(js.contains("visibility !== 'hidden'"));
+    }
+
+    #[test]
+    fn thinking_trigger_and_submenu_finders_handle_dual_ui_and_narrow_webview() {
+        let trig_js = js_find_thinking_trigger_expr("document.body");
+        assert!(trig_js.contains("thinking\\s*level"));
+        assert!(trig_js.contains("mức\\s*độ\\s*suy"));
+        assert!(trig_js.contains("visible") || trig_js.contains("isVis"));
+
+        let sub_js = js_find_thinking_submenu_expr("document.body");
+        assert!(sub_js.contains("[role=\"menu\"][data-nested]"));
+        assert!(sub_js.contains("m !== mainMenu"));
+        assert!(sub_js.contains("matchingRadios.length >= 2"));
     }
 }
