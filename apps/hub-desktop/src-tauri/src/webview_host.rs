@@ -861,6 +861,7 @@ impl TauriWebviewHost {
             .min_inner_size(800.0, 560.0)
             .visible(visible)
             .focused(focused)
+            .skip_taskbar(!visible)
             .profile_identifier(store_id)
             .background_throttling(tauri::utils::config::BackgroundThrottlingPolicy::Disabled)
             .on_page_load(move |_w, payload| {
@@ -879,6 +880,7 @@ impl TauriWebviewHost {
             WindowEvent::CloseRequested { api, .. } if hide_on_close => {
                 api.prevent_close();
                 if let Some(w) = app_cb.get_webview_window(&label_owned) {
+                    let _ = w.set_skip_taskbar(true);
                     let _ = w.hide();
                 }
                 if let Ok(mut guard) = window_modes_cb.lock() {
@@ -1159,11 +1161,13 @@ impl BrowserSurfaceHost for TauriWebviewHost {
                 if let Some(win) = app.get_webview_window(&label) {
                     match mode {
                         BrowserWindowMode::Headed => {
+                            let _ = win.set_skip_taskbar(false);
                             let _ = win.unminimize();
                             let _ = win.show();
                             let _ = win.set_focus();
                         }
                         BrowserWindowMode::HeadlessNew => {
+                            let _ = win.set_skip_taskbar(true);
                             let _ = win.hide();
                         }
                     }
