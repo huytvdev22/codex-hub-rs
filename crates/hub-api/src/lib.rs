@@ -99,7 +99,8 @@ pub use schema::{
 };
 pub use terminal_pty::ROUTE_ADMIN_PROJECT_TERMINAL_WS;
 pub use workspace_routes::{
-    ROUTE_ADMIN_PROJECTS, ROUTE_ADMIN_PROJECT_FILE, ROUTE_ADMIN_PROJECT_FILE_RAW,
+    ROUTE_ADMIN_PROJECTS, ROUTE_ADMIN_PROJECT_FILE, ROUTE_ADMIN_PROJECT_FILE_CREATE,
+    ROUTE_ADMIN_PROJECT_FILE_DELETE, ROUTE_ADMIN_PROJECT_FILE_RAW, ROUTE_ADMIN_PROJECT_FILE_RENAME,
     ROUTE_ADMIN_PROJECT_GIT_COMMIT, ROUTE_ADMIN_PROJECT_GIT_DIFF, ROUTE_ADMIN_PROJECT_GIT_DISCARD,
     ROUTE_ADMIN_PROJECT_ITEM, ROUTE_ADMIN_PROJECT_OPEN_IDE, ROUTE_ADMIN_PROJECT_TERMINAL_RUN,
     ROUTE_ADMIN_PROJECT_TERMINAL_STOP, ROUTE_ADMIN_PROJECT_TREE,
@@ -698,6 +699,18 @@ pub fn build_router(state: ApiAppState) -> Router {
         .route(
             ROUTE_ADMIN_PROJECT_OPEN_IDE,
             post(workspace_routes::admin_project_open_ide),
+        )
+        .route(
+            ROUTE_ADMIN_PROJECT_FILE_DELETE,
+            post(workspace_routes::admin_project_file_delete),
+        )
+        .route(
+            ROUTE_ADMIN_PROJECT_FILE_RENAME,
+            post(workspace_routes::admin_project_file_rename),
+        )
+        .route(
+            ROUTE_ADMIN_PROJECT_FILE_CREATE,
+            post(workspace_routes::admin_project_file_create),
         )
         .route(
             ROUTE_ADMIN_PROJECT_GIT_DIFF,

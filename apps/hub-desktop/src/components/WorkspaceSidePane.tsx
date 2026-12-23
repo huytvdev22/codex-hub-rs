@@ -49,6 +49,7 @@ import {
 } from "../lib/api";
 import { useI18n } from "../lib/i18n";
 import { renderHighlightedLine, tokenizeCodeLines } from "../lib/codeHighlight";
+import { FileContextMenu, FileContextTarget } from "./FileContextMenu";
 import { FileTypeIcon } from "./FileTypeIcon";
 import { PtyTerminalView } from "./PtyTerminalView";
 
@@ -329,6 +330,30 @@ export function WorkspaceSidePane({
   expandedDirsRef.current = expandedDirs;
   const [homeQuery, setHomeQuery] = useState("");
   const [homeSearchResults, setHomeSearchResults] = useState<ProjectTreeEntry[]>([]);
+  const [fileCtxMenu, setFileCtxMenu] = useState<{
+    target: FileContextTarget;
+    x: number;
+    y: number;
+  } | null>(null);
+  const [treePrompt, setTreePrompt] = useState<{
+    mode: "new-file" | "new-folder" | "rename";
+    parentDir: string;
+    targetPath?: string;
+    value: string;
+  } | null>(null);
+  const [treePromptBusy, setTreePromptBusy] = useState(false);
+  const treePromptInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (treePrompt) {
+      const id = window.requestAnimationFrame(() => {
+        treePromptInputRef.current?.focus();
+        treePromptInputRef.current?.select();
+      });
+      return () => window.cancelAnimationFrame(id);
+    }
+    return undefined;
+  }, [treePrompt]);
 
   // File viewer cache by relative path
   const [fileCache, setFileCache] = useState<Record<string, ProjectFileResponse>>({});
@@ -1026,6 +1051,130 @@ export function WorkspaceSidePane({
     }
   };
 
+  const handleTreePromptSubmit = async () => {
+    if (!project || !treePrompt || treePromptBusy) return;
+    const rawName = treePrompt.value.trim();
+    if (!rawName) return;
+    setTreePromptBusy(true);
+    try {
+      if (treePrompt.mode === "rename" && treePrompt.targetPath) {
+        const oldPath = treePrompt.targetPath;
+        const res = await hubApi.renameProjectFile(project.id, oldPath, rawName);
+        const newPath = res.path;
+        setTabs((prev) =>
+          prev.map((tab) => {
+            if (tab.kind !== "file" || !tab.filePath) return tab;
+            if (tab.filePath === oldPath) {
+              return { ...tab, id: `file:${newPath}`, filePath: newPath, title: fileBasename(newPath) };
+            }
+            if (tab.filePath.startsWith(`${oldPath}/`)) {
+              const updated = `${newPath}${tab.filePath.slice(oldPath.length)}`;
+              return { ...tab, id: `file:${updated}`, filePath: updated, title: fileBasename(updated) };
+            }
+            return tab;
+          }),
+        );
+        setActiveTabId((cur) => {
+          if (cur === `file:${oldPath}`) return `file:${newPath}`;
+          if (cur.startsWith(`file:${oldPath}/`)) {
+            return `file:${newPath}${cur.slice(`file:${oldPath}`.length)}`;
+          }
+          return cur;
+        });
+        notify(res.message);
+        await loadTree(project.id);
+        await loadGitDiff(project.id);
+      } else {
+        const isDir = treePrompt.mode === "new-folder";
+        const parentDir = treePrompt.parentDir;
+        const res = await hubApi.createProjectFile(project.id, parentDir || null, rawName, isDir);
+        if (parentDir) {
+          setExpandedDirs((prev) => {
+            const next = new Set(prev);
+            next.add(parentDir);
+            return next;
+          });
+        }
+        await loadDir(project.id, parentDir);
+        await loadGitDiff(project.id);
+        notify(res.message);
+        if (!isDir) {
+          openFileTab(res.path);
+        }
+      }
+      setTreePrompt(null);
+    } catch (e) {
+      notify((e as Error).message);
+    } finally {
+      setTreePromptBusy(false);
+    }
+  };
+
+  const handleDeleteTreeEntry = async (target: FileContextTarget) => {
+    if (!project || target.isRoot) return;
+    try {
+      const res = await hubApi.deleteProjectFile(project.id, target.path);
+      const removed = target.path;
+      setTabs((prev) => {
+        const next = prev.filter((tab) => {
+          if (tab.kind !== "file" || !tab.filePath) return true;
+          return tab.filePath !== removed && !tab.filePath.startsWith(`${removed}/`);
+        });
+        if (next.length === 0) {
+          const fallback: WorkspaceTabItem = { id: "new", kind: "new", title: t("ws.newTab") };
+          setActiveTabId(fallback.id);
+          return [fallback];
+        }
+        setActiveTabId((cur) => {
+          if (cur === `file:${removed}` || cur.startsWith(`file:${removed}/`)) {
+            return next[next.length - 1].id;
+          }
+          return cur;
+        });
+        return next;
+      });
+      setFileCache((prev) => {
+        const next = { ...prev };
+        for (const k of Object.keys(next)) {
+          if (k === removed || k.startsWith(`${removed}/`)) delete next[k];
+        }
+        return next;
+      });
+      setExpandedDirs((prev) => {
+        const next = new Set(prev);
+        for (const k of Array.from(next)) {
+          if (k === removed || k.startsWith(`${removed}/`)) next.delete(k);
+        }
+        return next;
+      });
+      setDirChildren((prev) => {
+        const next = { ...prev };
+        for (const k of Object.keys(next)) {
+          if (k === removed || k.startsWith(`${removed}/`)) delete next[k];
+        }
+        return next;
+      });
+      notify(res.message);
+      await loadTree(project.id);
+      await loadGitDiff(project.id);
+    } catch (e) {
+      notify((e as Error).message);
+    }
+  };
+
+  const handleCopyEntryPath = (targetPath: string, absolute: boolean) => {
+    if (!project) return;
+    let text = targetPath;
+    if (absolute) {
+      const root = project.rootPath.replace(/\\/g, "/").replace(/\/+$/, "");
+      text = targetPath && targetPath !== "." ? `${root}/${targetPath}` : root;
+    }
+    void navigator.clipboard.writeText(text).then(
+      () => notify(isVi ? `Đã sao chép: ${text}` : `Copied: ${text}`),
+      () => notify(isVi ? "Không thể sao chép đường dẫn." : "Failed to copy path."),
+    );
+  };
+
   const handleAskAiSelection = (sel: SelectionAskState) => {
     const raw = sel.text.trim();
     if (!raw) return;
@@ -1374,10 +1523,74 @@ export function WorkspaceSidePane({
               </button>
             </div>
 
-            <div className="ws-files-root-label">
+            <div
+              className="ws-files-root-label"
+              onContextMenu={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                setFileCtxMenu({
+                  target: { path: "", name: project.name, isDir: true, isRoot: true, expanded: true },
+                  x: e.clientX,
+                  y: e.clientY,
+                });
+              }}
+            >
               <Folder size={12} />
               <span>{project.name}</span>
             </div>
+
+            {treePrompt && (
+              <form
+                className="ws-tree-inline-prompt"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  void handleTreePromptSubmit();
+                }}
+              >
+                <span className="ws-tree-inline-prompt-label">
+                  {treePrompt.mode === "rename"
+                    ? isVi
+                      ? "Đổi tên:"
+                      : "Rename:"
+                    : treePrompt.mode === "new-folder"
+                      ? isVi
+                        ? "Thư mục mới:"
+                        : "New folder:"
+                      : isVi
+                        ? "Tệp mới:"
+                        : "New file:"}
+                </span>
+                <input
+                  ref={treePromptInputRef}
+                  className="input mono ws-tree-inline-prompt-input"
+                  value={treePrompt.value}
+                  disabled={treePromptBusy}
+                  placeholder={treePrompt.mode === "new-folder" ? "folder-name" : "file.ts"}
+                  onChange={(e) => setTreePrompt({ ...treePrompt, value: e.target.value })}
+                  onKeyDown={(e) => {
+                    if (e.key === "Escape") {
+                      e.preventDefault();
+                      setTreePrompt(null);
+                    }
+                  }}
+                />
+                <button
+                  type="submit"
+                  className="btn primary ws-tree-inline-prompt-btn"
+                  disabled={treePromptBusy || !treePrompt.value.trim()}
+                >
+                  {isVi ? "Lưu" : "Save"}
+                </button>
+                <button
+                  type="button"
+                  className="btn ws-tree-inline-prompt-btn"
+                  disabled={treePromptBusy}
+                  onClick={() => setTreePrompt(null)}
+                >
+                  {t("common.cancel")}
+                </button>
+              </form>
+            )}
 
             <div className="ws-tree-list">
               {(treeFilter.trim() ? treeSearchLoading : treeLoading && !dirChildren[""]) ? (
@@ -1423,6 +1636,20 @@ export function WorkspaceSidePane({
                       onClick={() => {
                         if (entry.isDir) toggleDirExpanded(entry.path);
                         else openFileTab(entry.path);
+                      }}
+                      onContextMenu={(e) => {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        setFileCtxMenu({
+                          target: {
+                            path: entry.path,
+                            name: entry.name,
+                            isDir: entry.isDir,
+                            expanded: isExpanded,
+                          },
+                          x: e.clientX,
+                          y: e.clientY,
+                        });
                       }}
                     >
                       {entry.isDir ? (
@@ -1929,6 +2156,49 @@ export function WorkspaceSidePane({
             </span>
           )}
         </button>
+      )}
+
+      {fileCtxMenu && project && (
+        <FileContextMenu
+          target={fileCtxMenu.target}
+          x={fileCtxMenu.x}
+          y={fileCtxMenu.y}
+          isVi={isVi}
+          onClose={() => setFileCtxMenu(null)}
+          onOpen={(tgt) => {
+            if (tgt.isDir) toggleDirExpanded(tgt.path);
+            else openFileTab(tgt.path);
+          }}
+          onNewFile={(parentDir) =>
+            setTreePrompt({ mode: "new-file", parentDir, value: "" })
+          }
+          onNewFolder={(parentDir) =>
+            setTreePrompt({ mode: "new-folder", parentDir, value: "" })
+          }
+          onOpenIde={(ide, targetPath) => {
+            void hubApi
+              .openProjectInIde(project.id, ide, targetPath || undefined)
+              .then((res) => notify(res.message))
+              .catch((e) => notify((e as Error).message));
+          }}
+          onCopyPath={handleCopyEntryPath}
+          onAskAi={(tgt) => {
+            const label = tgt.isRoot ? project.name : tgt.path;
+            const prompt = isVi
+              ? `Giúp mình xem và giải thích ${tgt.isDir ? "thư mục" : "tệp"} \`${label}\` nhé.`
+              : `Please inspect and explain the ${tgt.isDir ? "folder" : "file"} \`${label}\`.`;
+            onAskAi(prompt);
+          }}
+          onRename={(tgt) =>
+            setTreePrompt({
+              mode: "rename",
+              parentDir: "",
+              targetPath: tgt.path,
+              value: tgt.name,
+            })
+          }
+          onDelete={(tgt) => void handleDeleteTreeEntry(tgt)}
+        />
       )}
     </aside>
   );

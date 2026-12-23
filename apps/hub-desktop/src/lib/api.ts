@@ -584,6 +584,30 @@ export const hubApi = {
         body: JSON.stringify({ target, path: filePath ?? null, line: line ?? null }),
       },
     ),
+  deleteProjectFile: (projectId: string, filePath: string) =>
+    request<{ ok: boolean; message: string; path: string }>(
+      `/admin/projects/${encodeURIComponent(projectId)}/file-delete`,
+      {
+        method: "POST",
+        body: JSON.stringify({ path: filePath }),
+      },
+    ),
+  renameProjectFile: (projectId: string, filePath: string, newName: string) =>
+    request<{ ok: boolean; message: string; path: string }>(
+      `/admin/projects/${encodeURIComponent(projectId)}/file-rename`,
+      {
+        method: "POST",
+        body: JSON.stringify({ path: filePath, newName }),
+      },
+    ),
+  createProjectFile: (projectId: string, parentDir: string | null, name: string, isDir: boolean) =>
+    request<{ ok: boolean; message: string; path: string }>(
+      `/admin/projects/${encodeURIComponent(projectId)}/file-create`,
+      {
+        method: "POST",
+        body: JSON.stringify({ parentDir: parentDir || null, name, isDir }),
+      },
+    ),
   getProjectGitDiff: (projectId: string) =>
     request<GitDiffResponse>(`/admin/projects/${encodeURIComponent(projectId)}/git-diff`),
   commitProjectChanges: (projectId: string, message: string, paths?: string[]) =>

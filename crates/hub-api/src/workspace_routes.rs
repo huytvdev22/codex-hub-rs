@@ -36,6 +36,9 @@ pub const ROUTE_ADMIN_PROJECT_TREE: &str = "/admin/projects/{id}/tree";
 pub const ROUTE_ADMIN_PROJECT_FILE: &str = "/admin/projects/{id}/file";
 pub const ROUTE_ADMIN_PROJECT_FILE_RAW: &str = "/admin/projects/{id}/file-raw";
 pub const ROUTE_ADMIN_PROJECT_OPEN_IDE: &str = "/admin/projects/{id}/open-ide";
+pub const ROUTE_ADMIN_PROJECT_FILE_DELETE: &str = "/admin/projects/{id}/file-delete";
+pub const ROUTE_ADMIN_PROJECT_FILE_RENAME: &str = "/admin/projects/{id}/file-rename";
+pub const ROUTE_ADMIN_PROJECT_FILE_CREATE: &str = "/admin/projects/{id}/file-create";
 pub const ROUTE_ADMIN_PROJECT_GIT_DIFF: &str = "/admin/projects/{id}/git-diff";
 pub const ROUTE_ADMIN_PROJECT_GIT_COMMIT: &str = "/admin/projects/{id}/git-commit";
 pub const ROUTE_ADMIN_PROJECT_GIT_DISCARD: &str = "/admin/projects/{id}/git-discard";
@@ -460,6 +463,232 @@ pub struct OpenIdeRequest {
     pub path: Option<String>,
     #[serde(default)]
     pub line: Option<u32>,
+}
+
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectFileDeleteRequest {
+    pub path: String,
+}
+
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectFileRenameRequest {
+    pub path: String,
+    pub new_name: String,
+}
+
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectFileCreateRequest {
+    #[serde(default)]
+    pub parent_dir: Option<String>,
+    pub name: String,
+    #[serde(default)]
+    pub is_dir: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectFileActionResponse {
+    pub ok: bool,
+    pub message: String,
+    pub path: String,
+}
+
+fn validate_single_entry_name(name: &str) -> Result<String, HubError> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err(HubError::InvalidRequest("Tên không được để trống.".into()));
+    }
+    if trimmed == "." || trimmed == ".." {
+        return Err(HubError::InvalidRequest(
+            "Tên tệp/thư mục không hợp lệ.".into(),
+        ));
+    }
+    if trimmed.eq_ignore_ascii_case(".git") {
+        return Err(HubError::InvalidRequest(
+            "Không cho phép tạo hoặc đổi tên thành .git.".into(),
+        ));
+    }
+    if trimmed.contains('/') || trimmed.contains('\\') || trimmed.chars().any(|ch| ch.is_control())
+    {
+        return Err(HubError::InvalidRequest(
+            "Tên không được chứa dấu '/', '\\' hoặc ký tự điều khiển.".into(),
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn is_protected_git_path(rel: &str) -> bool {
+    let norm = rel.trim().replace('\\', "/");
+    norm == ".git" || norm.starts_with(".git/")
+}
+
+fn delete_project_entry_inner(canon_root: &FsPath, raw_path: &str) -> Result<String, HubError> {
+    let rel_norm = raw_path.trim().replace('\\', "/");
+    if rel_norm.is_empty() || rel_norm == "." {
+        return Err(HubError::InvalidRequest(
+            "Không cho phép xóa thư mục gốc của project.".into(),
+        ));
+    }
+    if is_protected_git_path(&rel_norm) {
+        return Err(HubError::InvalidRequest(
+            "Không cho phép xóa thư mục .git hoặc tệp bên trong .git.".into(),
+        ));
+    }
+    let candidate = if FsPath::new(&rel_norm).is_absolute() {
+        PathBuf::from(&rel_norm)
+    } else {
+        canon_root.join(rel_norm.strip_prefix("./").unwrap_or(&rel_norm))
+    };
+    let meta = fs::symlink_metadata(&candidate).map_err(|_| {
+        HubError::InvalidRequest(format!("Không tìm thấy tệp hoặc thư mục: '{rel_norm}'."))
+    })?;
+    let is_symlink = meta.file_type().is_symlink();
+    let (target_to_remove, rel) = if is_symlink {
+        let parent = candidate
+            .parent()
+            .ok_or_else(|| HubError::InvalidRequest("Đường dẫn symlink không hợp lệ.".into()))?;
+        let canon_parent = fs::canonicalize(parent)
+            .map_err(|_| HubError::InvalidRequest("Không thể xác thực thư mục cha.".into()))?;
+        if !canon_parent.starts_with(canon_root) {
+            return Err(HubError::InvalidRequest(
+                "Đường dẫn vượt ra ngoài thư mục project (bị chặn để bảo mật).".into(),
+            ));
+        }
+        let name = candidate
+            .file_name()
+            .ok_or_else(|| HubError::InvalidRequest("Tên symlink không hợp lệ.".into()))?;
+        let safe_target = canon_parent.join(name);
+        let rel = to_relative_posix(canon_root, &safe_target);
+        (safe_target, rel)
+    } else {
+        let (canon_target, rel) = resolve_safe_project_path(canon_root, &rel_norm)?;
+        if canon_target == canon_root {
+            return Err(HubError::InvalidRequest(
+                "Không cho phép xóa thư mục gốc của project.".into(),
+            ));
+        }
+        if is_protected_git_path(&rel) {
+            return Err(HubError::InvalidRequest(
+                "Không cho phép xóa thư mục .git hoặc tệp bên trong .git.".into(),
+            ));
+        }
+        (canon_target, rel)
+    };
+
+    if is_symlink || meta.is_file() {
+        fs::remove_file(&target_to_remove)
+            .map_err(|e| HubError::Internal(format!("Không thể xóa tệp '{rel}': {e}")))?;
+    } else if meta.is_dir() {
+        fs::remove_dir_all(&target_to_remove)
+            .map_err(|e| HubError::Internal(format!("Không thể xóa thư mục '{rel}': {e}")))?;
+    } else {
+        return Err(HubError::InvalidRequest(format!(
+            "Không hỗ trợ xóa loại mục này: '{rel}'."
+        )));
+    }
+    Ok(rel)
+}
+
+fn rename_project_entry_inner(
+    canon_root: &FsPath,
+    raw_path: &str,
+    new_name: &str,
+) -> Result<String, HubError> {
+    let clean_name = validate_single_entry_name(new_name)?;
+    let (canon_src, old_rel) = resolve_safe_project_path(canon_root, raw_path)?;
+    if canon_src == canon_root {
+        return Err(HubError::InvalidRequest(
+            "Không cho phép đổi tên thư mục gốc của project.".into(),
+        ));
+    }
+    if is_protected_git_path(&old_rel) {
+        return Err(HubError::InvalidRequest(
+            "Không cho phép đổi tên mục bên trong .git.".into(),
+        ));
+    }
+    let parent = canon_src
+        .parent()
+        .ok_or_else(|| HubError::InvalidRequest("Không xác định được thư mục cha.".into()))?;
+    if !parent.starts_with(canon_root) {
+        return Err(HubError::InvalidRequest(
+            "Đường dẫn vượt ra ngoài thư mục project.".into(),
+        ));
+    }
+    let dest = parent.join(&clean_name);
+    if dest == canon_src {
+        return Ok(old_rel);
+    }
+    if dest.exists() || fs::symlink_metadata(&dest).is_ok() {
+        return Err(HubError::InvalidRequest(format!(
+            "Đã tồn tại tệp hoặc thư mục tên '{clean_name}'."
+        )));
+    }
+    if is_path_denied(&dest) {
+        return Err(HubError::InvalidRequest(
+            "Tên đích nằm trong vùng bảo mật bị chặn.".into(),
+        ));
+    }
+    fs::rename(&canon_src, &dest)
+        .map_err(|e| HubError::Internal(format!("Không thể đổi tên '{old_rel}': {e}")))?;
+    Ok(to_relative_posix(canon_root, &dest))
+}
+
+fn create_project_entry_inner(
+    canon_root: &FsPath,
+    parent_dir: Option<&str>,
+    name: &str,
+    is_dir: bool,
+) -> Result<String, HubError> {
+    let clean_name = validate_single_entry_name(name)?;
+    let base_dir = match parent_dir
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != ".")
+    {
+        Some(rel) => {
+            if is_protected_git_path(rel) {
+                return Err(HubError::InvalidRequest(
+                    "Không cho phép tạo mục bên trong .git.".into(),
+                ));
+            }
+            let (canon_parent, p_rel) = resolve_safe_project_path(canon_root, rel)?;
+            if is_protected_git_path(&p_rel) {
+                return Err(HubError::InvalidRequest(
+                    "Không cho phép tạo mục bên trong .git.".into(),
+                ));
+            }
+            if !canon_parent.is_dir() {
+                return Err(HubError::InvalidRequest(format!(
+                    "Thư mục cha không hợp lệ: '{p_rel}'."
+                )));
+            }
+            canon_parent
+        }
+        None => canon_root.to_path_buf(),
+    };
+
+    let dest = base_dir.join(&clean_name);
+    if !dest.starts_with(canon_root) || is_path_denied(&dest) {
+        return Err(HubError::InvalidRequest(
+            "Đường dẫn đích vượt root project hoặc bị chặn bảo mật.".into(),
+        ));
+    }
+    if dest.exists() || fs::symlink_metadata(&dest).is_ok() {
+        return Err(HubError::InvalidRequest(format!(
+            "Đã tồn tại tệp hoặc thư mục tên '{clean_name}'."
+        )));
+    }
+    if is_dir {
+        fs::create_dir(&dest).map_err(|e| {
+            HubError::Internal(format!("Không thể tạo thư mục '{clean_name}': {e}"))
+        })?;
+    } else {
+        fs::File::create(&dest)
+            .map_err(|e| HubError::Internal(format!("Không thể tạo tệp '{clean_name}': {e}")))?;
+    }
+    Ok(to_relative_posix(canon_root, &dest))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -1303,6 +1532,99 @@ pub async fn admin_project_open_ide(
     }
 }
 
+#[utoipa::path(
+    post,
+    path = "/admin/projects/{id}/file-delete",
+    params(("id" = String, Path)),
+    security(("BearerAuth" = [])),
+    request_body = ProjectFileDeleteRequest,
+    responses((status = 200, body = ProjectFileActionResponse), (status = 400, body = OpenAiErrorEnvelope))
+)]
+pub async fn admin_project_file_delete(
+    State(state): State<ApiAppState>,
+    Path(id): Path<String>,
+    Json(req): Json<ProjectFileDeleteRequest>,
+) -> Response {
+    let (_, canon_root) = match resolve_project_root(&state, &id) {
+        Ok(pair) => pair,
+        Err(err) => return err_resp(&err),
+    };
+    match delete_project_entry_inner(&canon_root, &req.path) {
+        Ok(rel) => Json(ProjectFileActionResponse {
+            ok: true,
+            message: format!("Đã xóa '{rel}'."),
+            path: rel,
+        })
+        .into_response(),
+        Err(err) => err_resp(&err),
+    }
+}
+
+#[utoipa::path(
+    post,
+    path = "/admin/projects/{id}/file-rename",
+    params(("id" = String, Path)),
+    security(("BearerAuth" = [])),
+    request_body = ProjectFileRenameRequest,
+    responses((status = 200, body = ProjectFileActionResponse), (status = 400, body = OpenAiErrorEnvelope))
+)]
+pub async fn admin_project_file_rename(
+    State(state): State<ApiAppState>,
+    Path(id): Path<String>,
+    Json(req): Json<ProjectFileRenameRequest>,
+) -> Response {
+    let (_, canon_root) = match resolve_project_root(&state, &id) {
+        Ok(pair) => pair,
+        Err(err) => return err_resp(&err),
+    };
+    match rename_project_entry_inner(&canon_root, &req.path, &req.new_name) {
+        Ok(rel) => Json(ProjectFileActionResponse {
+            ok: true,
+            message: format!("Đã đổi tên thành '{rel}'."),
+            path: rel,
+        })
+        .into_response(),
+        Err(err) => err_resp(&err),
+    }
+}
+
+#[utoipa::path(
+    post,
+    path = "/admin/projects/{id}/file-create",
+    params(("id" = String, Path)),
+    security(("BearerAuth" = [])),
+    request_body = ProjectFileCreateRequest,
+    responses((status = 200, body = ProjectFileActionResponse), (status = 400, body = OpenAiErrorEnvelope))
+)]
+pub async fn admin_project_file_create(
+    State(state): State<ApiAppState>,
+    Path(id): Path<String>,
+    Json(req): Json<ProjectFileCreateRequest>,
+) -> Response {
+    let (_, canon_root) = match resolve_project_root(&state, &id) {
+        Ok(pair) => pair,
+        Err(err) => return err_resp(&err),
+    };
+    match create_project_entry_inner(
+        &canon_root,
+        req.parent_dir.as_deref(),
+        &req.name,
+        req.is_dir,
+    ) {
+        Ok(rel) => Json(ProjectFileActionResponse {
+            ok: true,
+            message: if req.is_dir {
+                format!("Đã tạo thư mục '{rel}'.")
+            } else {
+                format!("Đã tạo tệp '{rel}'.")
+            },
+            path: rel,
+        })
+        .into_response(),
+        Err(err) => err_resp(&err),
+    }
+}
+
 fn count_diff_lines(diff: &str) -> (usize, usize) {
     let mut added = 0usize;
     let mut deleted = 0usize;
@@ -2049,6 +2371,54 @@ mod tests {
         // 3. Search BFS vẫn tìm thấy README.md dù aaa/ có 600 file
         let (found, _) = search_tree_bfs(&canon, "readme", 100);
         assert!(found.iter().any(|e| e.path == "README.md"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn file_create_rename_delete_enforce_safety_guards() {
+        let root = std::env::temp_dir().join(format!("codex-hub-fileops-{}", Uuid::new_v4()));
+        fs::create_dir_all(root.join(".git")).expect("git");
+        fs::write(root.join(".git/HEAD"), "ref: refs/heads/main").expect("head");
+        let canon = fs::canonicalize(&root).expect("canon");
+
+        // Tạo thư mục & tệp hợp lệ
+        let dir_rel = create_project_entry_inner(&canon, None, "notes", true).expect("mkdir");
+        assert_eq!(dir_rel, "notes");
+        let file_rel =
+            create_project_entry_inner(&canon, Some("notes"), "hello.md", false).expect("touch");
+        assert_eq!(file_rel, "notes/hello.md");
+
+        // Không cho tạo trùng / tạo tên nguy hiểm / tạo trong .git
+        assert!(create_project_entry_inner(&canon, Some("notes"), "hello.md", false).is_err());
+        assert!(create_project_entry_inner(&canon, None, "../escape.txt", false).is_err());
+        assert!(create_project_entry_inner(&canon, None, "a/b.txt", false).is_err());
+        assert!(create_project_entry_inner(&canon, None, ".git", true).is_err());
+        assert!(create_project_entry_inner(&canon, Some(".git"), "evil", false).is_err());
+
+        // Đổi tên hợp lệ & chặn ghi đè
+        let renamed =
+            rename_project_entry_inner(&canon, "notes/hello.md", "world.md").expect("rename");
+        assert_eq!(renamed, "notes/world.md");
+        create_project_entry_inner(&canon, Some("notes"), "dup.md", false).expect("dup");
+        assert!(rename_project_entry_inner(&canon, "notes/world.md", "dup.md").is_err());
+        assert!(rename_project_entry_inner(&canon, ".", "other").is_err());
+        assert!(rename_project_entry_inner(&canon, ".git/HEAD", "OTHER").is_err());
+
+        // Xóa tệp & thư mục, chặn xóa root / .git / traversal
+        assert!(delete_project_entry_inner(&canon, ".").is_err());
+        assert!(delete_project_entry_inner(&canon, ".git").is_err());
+        assert!(delete_project_entry_inner(&canon, ".git/HEAD").is_err());
+        assert!(delete_project_entry_inner(&canon, "../outside").is_err());
+        assert_eq!(
+            delete_project_entry_inner(&canon, "notes/world.md").expect("rm file"),
+            "notes/world.md"
+        );
+        assert_eq!(
+            delete_project_entry_inner(&canon, "notes").expect("rm dir"),
+            "notes"
+        );
+        assert!(!canon.join("notes").exists());
 
         let _ = fs::remove_dir_all(&root);
     }
