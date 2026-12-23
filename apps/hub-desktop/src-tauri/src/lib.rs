@@ -95,7 +95,7 @@ async fn pick_project_folder() -> Result<Option<String>, String> {
                 "$d.Description = 'Chọn thư mục Project'; ",
                 "if ($d.ShowDialog() -eq 'OK') { Write-Output $d.SelectedPath }"
             );
-            let output = std::process::Command::new("powershell")
+            let output = hub_core::silent_command("powershell")
                 .args(["-NoProfile", "-STA", "-Command", script])
                 .output()
                 .map_err(|e| format!("Không thể mở hộp thoại chọn thư mục: {e}"))?;

@@ -1432,7 +1432,11 @@ export function WorkspaceSidePane({
                         type="button"
                         onClick={() => void handleOpenInIde("finder", activeTab.filePath)}
                       >
-                        Finder
+                        {typeof navigator !== "undefined" && /Win/i.test(navigator.platform || navigator.userAgent)
+                          ? "Explorer"
+                          : typeof navigator !== "undefined" && /Mac/i.test(navigator.platform || navigator.userAgent)
+                            ? "Finder"
+                            : "Files"}
                       </button>
                     </div>
                   )}
@@ -1559,7 +1563,11 @@ export function WorkspaceSidePane({
                   onClick={() => void handleOpenInIde("finder", activeTab.filePath)}
                 >
                   <ExternalLink size={12} />
-                  <span>{t("ws.openInFinder")}</span>
+                  <span>
+                    {typeof navigator !== "undefined" && /Win/i.test(navigator.platform || navigator.userAgent)
+                      ? t("ws.openInFinder").replace(/Finder/g, "Explorer")
+                      : t("ws.openInFinder")}
+                  </span>
                 </button>
               </div>
             ) : activeFileData ? (

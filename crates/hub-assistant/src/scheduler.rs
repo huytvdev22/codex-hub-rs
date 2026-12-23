@@ -426,6 +426,8 @@ pub async fn run_pre_script(hub_home: &Path, script_rel: &str) -> Result<String,
     let node_script = to_node_path(&canonical_script);
     let node_root = to_node_path(&canonical_root);
     let mut cmd = Command::new("node");
+    #[cfg(target_os = "windows")]
+    cmd.creation_flags(hub_core::CREATE_NO_WINDOW);
     cmd.arg(&node_script)
         .current_dir(&node_root)
         .kill_on_drop(true)

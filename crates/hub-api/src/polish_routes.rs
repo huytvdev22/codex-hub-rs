@@ -138,7 +138,7 @@ pub(crate) fn open_path_with_os(path: &std::path::Path) -> Result<(), HubError> 
     };
     #[cfg(target_os = "windows")]
     let mut cmd = {
-        let mut c = Command::new("cmd");
+        let mut c = hub_core::silent_command("cmd");
         c.args(["/C", "start", ""]).arg(path);
         c
     };

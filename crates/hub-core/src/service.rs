@@ -269,7 +269,7 @@ pub fn service_status(opts: &ServiceOptions) -> ServiceStatusReport {
                 }
             }
             ServicePlatform::WindowsSchtasks => {
-                if let Ok(out) = Command::new("schtasks")
+                if let Ok(out) = crate::silent_command("schtasks")
                     .args(["/Query", "/TN", WINDOWS_TASK_NAME])
                     .output()
                 {
@@ -343,7 +343,7 @@ pub fn service_install(opts: &ServiceOptions) -> Result<ServiceActionResult, Hub
             }
             ServicePlatform::WindowsSchtasks => {
                 let args = render_windows_schtasks_args(opts);
-                let _ = Command::new("schtasks").args(&args).output();
+                let _ = crate::silent_command("schtasks").args(&args).output();
             }
         }
     }
@@ -395,7 +395,7 @@ pub fn service_uninstall(opts: &ServiceOptions) -> Result<ServiceActionResult, H
                     .output();
             }
             ServicePlatform::WindowsSchtasks => {
-                let _ = Command::new("schtasks")
+                let _ = crate::silent_command("schtasks")
                     .args(["/Delete", "/F", "/TN", WINDOWS_TASK_NAME])
                     .output();
             }
@@ -486,19 +486,19 @@ fn control_service(opts: &ServiceOptions, action: &str) -> Result<ServiceActionR
             .output()
             .is_ok_and(|o| o.status.success()),
         ServicePlatform::WindowsSchtasks => match action {
-            "start" => Command::new("schtasks")
+            "start" => crate::silent_command("schtasks")
                 .args(["/Run", "/TN", WINDOWS_TASK_NAME])
                 .output()
                 .is_ok_and(|o| o.status.success()),
-            "stop" => Command::new("schtasks")
+            "stop" => crate::silent_command("schtasks")
                 .args(["/End", "/TN", WINDOWS_TASK_NAME])
                 .output()
                 .is_ok_and(|o| o.status.success()),
             _ => {
-                let _ = Command::new("schtasks")
+                let _ = crate::silent_command("schtasks")
                     .args(["/End", "/TN", WINDOWS_TASK_NAME])
                     .output();
-                Command::new("schtasks")
+                crate::silent_command("schtasks")
                     .args(["/Run", "/TN", WINDOWS_TASK_NAME])
                     .output()
                     .is_ok_and(|o| o.status.success())

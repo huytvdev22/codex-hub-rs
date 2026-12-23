@@ -250,7 +250,7 @@ fn quick_git_stats(root: &FsPath) -> (Option<String>, usize) {
     if !root.is_dir() {
         return (None, 0);
     }
-    let branch = StdCommand::new("git")
+    let branch = hub_core::silent_command("git")
         .arg("-C")
         .arg(root)
         .args(["rev-parse", "--abbrev-ref", "HEAD"])
@@ -262,7 +262,7 @@ fn quick_git_stats(root: &FsPath) -> (Option<String>, usize) {
     if branch.is_none() {
         return (None, 0);
     }
-    let dirty = StdCommand::new("git")
+    let dirty = hub_core::silent_command("git")
         .arg("-C")
         .arg(root)
         .args(["status", "--porcelain=v1", "-uall"])
@@ -1047,7 +1047,7 @@ pub async fn admin_project_open_ide(
 
     let spawn_ok = match kind.as_str() {
         "vscode" => {
-            let mut cmd = StdCommand::new("code");
+            let mut cmd = hub_core::silent_command("code");
             if let Some(line) = req.line.filter(|l| *l > 0) {
                 cmd.arg("-g").arg(format!("{target_str}:{line}"));
             } else {
@@ -1056,7 +1056,7 @@ pub async fn admin_project_open_ide(
             cmd.spawn().is_ok() || open_macos_app("Visual Studio Code", &target_str)
         }
         "cursor" => {
-            let mut cmd = StdCommand::new("cursor");
+            let mut cmd = hub_core::silent_command("cursor");
             if let Some(line) = req.line.filter(|l| *l > 0) {
                 cmd.arg("-g").arg(format!("{target_str}:{line}"));
             } else {
@@ -1076,7 +1076,24 @@ pub async fn admin_project_open_ide(
                     StdCommand::new("open").arg(&target_str).spawn().is_ok()
                 }
             }
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(target_os = "windows")]
+            {
+                use std::os::windows::process::CommandExt;
+                // Windows canonicalize() trả về tiền tố verbatim `\\?\` khiến explorer.exe báo lỗi.
+                let clean = target_str
+                    .strip_prefix(r"\\?\UNC\")
+                    .map(|rest| format!(r"\\{rest}"))
+                    .or_else(|| target_str.strip_prefix(r"\\?\").map(str::to_string))
+                    .unwrap_or_else(|| target_str.clone());
+                let mut cmd = hub_core::silent_command("explorer.exe");
+                if target_path.is_file() {
+                    cmd.raw_arg(format!("/select,\"{clean}\""));
+                } else {
+                    cmd.arg(&clean);
+                }
+                cmd.spawn().is_ok()
+            }
+            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
             {
                 StdCommand::new("xdg-open").arg(&target_str).spawn().is_ok()
             }
@@ -1162,7 +1179,7 @@ pub async fn admin_project_git_diff(
         Ok(pair) => pair,
         Err(err) => return err_resp(&err),
     };
-    let is_repo = StdCommand::new("git")
+    let is_repo = hub_core::silent_command("git")
         .arg("-C")
         .arg(&canon_root)
         .args(["rev-parse", "--is-inside-work-tree"])
@@ -1181,7 +1198,7 @@ pub async fn admin_project_git_diff(
         .into_response();
     }
 
-    let branch = StdCommand::new("git")
+    let branch = hub_core::silent_command("git")
         .arg("-C")
         .arg(&canon_root)
         .args(["rev-parse", "--abbrev-ref", "HEAD"])
@@ -1191,7 +1208,7 @@ pub async fn admin_project_git_diff(
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
         .filter(|s| !s.is_empty());
 
-    let status_out = match StdCommand::new("git")
+    let status_out = match hub_core::silent_command("git")
         .arg("-C")
         .arg(&canon_root)
         .args([
@@ -1254,7 +1271,7 @@ pub async fn admin_project_git_diff(
         let diff = if code == "??" {
             build_untracked_pseudo_diff(&canon_root, &path_part)
         } else {
-            let mut out = StdCommand::new("git")
+            let mut out = hub_core::silent_command("git")
                 .arg("-C")
                 .arg(&canon_root)
                 .args(["diff", "HEAD", "--unified=3", "--", &path_part])
@@ -1264,7 +1281,7 @@ pub async fn admin_project_git_diff(
                 .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
                 .unwrap_or_default();
             if out.trim().is_empty() && staged {
-                out = StdCommand::new("git")
+                out = hub_core::silent_command("git")
                     .arg("-C")
                     .arg(&canon_root)
                     .args(["diff", "--cached", "--unified=3", "--", &path_part])
@@ -1275,7 +1292,7 @@ pub async fn admin_project_git_diff(
                     .unwrap_or_default();
             }
             if out.trim().is_empty() {
-                out = StdCommand::new("git")
+                out = hub_core::silent_command("git")
                     .arg("-C")
                     .arg(&canon_root)
                     .args(["diff", "--unified=3", "--", &path_part])
@@ -1340,7 +1357,7 @@ pub async fn admin_project_git_commit(
         ));
     }
 
-    let mut add_cmd = StdCommand::new("git");
+    let mut add_cmd = hub_core::silent_command("git");
     add_cmd.arg("-C").arg(&canon_root).arg("add");
     if req.paths.is_empty() {
         add_cmd.arg("-A");
@@ -1365,7 +1382,7 @@ pub async fn admin_project_git_commit(
         _ => {}
     }
 
-    match StdCommand::new("git")
+    match hub_core::silent_command("git")
         .arg("-C")
         .arg(&canon_root)
         .args(["commit", "-m", msg])
@@ -1419,7 +1436,7 @@ pub async fn admin_project_git_discard(
         Ok(pair) => pair,
         Err(err) => return err_resp(&err),
     };
-    let is_tracked = StdCommand::new("git")
+    let is_tracked = hub_core::silent_command("git")
         .arg("-C")
         .arg(&canon_root)
         .args(["ls-files", "--error-unmatch", "--", &rel])
@@ -1430,14 +1447,14 @@ pub async fn admin_project_git_discard(
 
     if is_tracked {
         // Thử git restore --staged --worktree trước (hỗ trợ cả staged + unstaged).
-        let restore_out = StdCommand::new("git")
+        let restore_out = hub_core::silent_command("git")
             .arg("-C")
             .arg(&canon_root)
             .args(["restore", "--staged", "--worktree", "--", &rel])
             .output();
         let ok = match restore_out {
             Ok(ref o) if o.status.success() => true,
-            _ => StdCommand::new("git")
+            _ => hub_core::silent_command("git")
                 .arg("-C")
                 .arg(&canon_root)
                 .args(["checkout", "--", &rel])
@@ -1559,6 +1576,8 @@ pub async fn admin_project_terminal_run(
         let mut cmd = if cfg!(windows) {
             let mut c = TokioCommand::new("powershell");
             c.args(["-NoProfile", "-Command", &command_text]);
+            #[cfg(target_os = "windows")]
+            c.creation_flags(hub_core::CREATE_NO_WINDOW);
             c
         } else {
             let shell = if std::path::Path::new("/bin/zsh").is_file() {

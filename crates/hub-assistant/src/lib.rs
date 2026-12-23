@@ -77,7 +77,7 @@ fn local_os_label() -> &'static str {
 
 /// Lấy nhanh nhánh Git và tóm tắt số tệp thay đổi (nếu `workspace` là một git repo).
 pub fn collect_git_context_summary(workspace: &Path) -> Option<(String, String)> {
-    let branch_out = std::process::Command::new("git")
+    let branch_out = hub_core::silent_command("git")
         .arg("-C")
         .arg(workspace)
         .args(["rev-parse", "--abbrev-ref", "HEAD"])
@@ -92,7 +92,7 @@ pub fn collect_git_context_summary(workspace: &Path) -> Option<(String, String)>
     if branch.is_empty() {
         return None;
     }
-    let status_out = std::process::Command::new("git")
+    let status_out = hub_core::silent_command("git")
         .arg("-C")
         .arg(workspace)
         .args(["status", "--porcelain=v1", "-uall"])

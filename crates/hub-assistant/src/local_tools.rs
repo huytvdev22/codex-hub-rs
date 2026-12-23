@@ -352,6 +352,8 @@ pub async fn execute_exec_command(args: &Value, default_cwd: &Path) -> Result<St
     let mut command = if cfg!(windows) {
         let mut c = Command::new("powershell");
         c.args(["-NoProfile", "-Command", cmd_str]);
+        #[cfg(target_os = "windows")]
+        c.creation_flags(hub_core::CREATE_NO_WINDOW);
         c
     } else {
         let shell = if Path::new("/bin/zsh").is_file() {

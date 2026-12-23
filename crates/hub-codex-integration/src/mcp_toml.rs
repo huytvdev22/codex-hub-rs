@@ -1175,6 +1175,8 @@ async fn list_tools_stdio(
         .filter(|s| !s.trim().is_empty())
         .ok_or_else(|| "Thiếu trường command cho MCP stdio.".to_string())?;
     let mut cmd = Command::new(command);
+    #[cfg(target_os = "windows")]
+    cmd.creation_flags(hub_core::CREATE_NO_WINDOW);
     cmd.args(&cfg.args)
         .envs(&cfg.env)
         .kill_on_drop(true)
@@ -1245,6 +1247,8 @@ async fn call_tool_stdio(
         .ok_or_else(|| "Thiếu trường command cho MCP stdio.".to_string())?;
     let timeout_secs = cfg.timeout_sec.unwrap_or(30).clamp(5, 120);
     let mut cmd = Command::new(command);
+    #[cfg(target_os = "windows")]
+    cmd.creation_flags(hub_core::CREATE_NO_WINDOW);
     cmd.args(&cfg.args)
         .envs(&cfg.env)
         .kill_on_drop(true)
