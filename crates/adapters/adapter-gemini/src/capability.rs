@@ -233,13 +233,15 @@ impl GeminiCapabilityPicker {
             post_condition_timeout_ms: 2_000,
         };
 
-        // Mở Mode Picker menu với VerifiedCdpClick (ưu tiên nút trigger đang hiển thị — tránh trúng nút desktop bị ẩn khi thu hẹp cửa sổ).
+        // Mở Mode Picker menu với VerifiedCdpClick (ưu tiên nút trigger đang hit-testable — tránh trúng nút bị ẩn/inert khi thu hẹp cửa sổ).
         let trig_expr = visible_trigger_element_expr();
-        let _ = VerifiedCdpClick::click_element_expr(session, &trig_expr, None, &policy, || async {
+        let menu_open_js = format!(
+            "(() => {{ const m = document.querySelector({menu_json}); if (!m) return false; const st = getComputedStyle(m); return st.display !== 'none' && st.visibility !== 'hidden'; }})()"
+        );
+        if let Err(click_err) =
+            VerifiedCdpClick::click_element_expr(session, &trig_expr, None, &policy, || async {
                 let is_open: bool = session
-                    .eval_read_state(&format!(
-                        "(() => {{ const m = document.querySelector({menu_json}); if (!m) return false; const st = getComputedStyle(m); return st.display !== 'none' && st.visibility !== 'hidden'; }})()"
-                    ))
+                    .eval_read_state(&menu_open_js)
                     .await
                     .unwrap_or(false);
                 Ok(if is_open {
@@ -248,7 +250,23 @@ impl GeminiCapabilityPicker {
                     VerifiedClickState::Ready
                 })
             })
-            .await?;
+            .await
+        {
+            let dom_click_js = format!(
+                "(() => {{ const el = ({trig_expr}); if (!el) return false; try {{ el.click(); return true; }} catch {{ return false; }} }})()"
+            );
+            let _: Result<bool, _> = session
+                .eval_json(&dom_click_js, Duration::from_secs(2))
+                .await;
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            let is_open_after_fallback: bool = session
+                .eval_read_state(&menu_open_js)
+                .await
+                .unwrap_or(false);
+            if !is_open_after_fallback {
+                return Err(click_err);
+            }
+        }
 
         // Tìm radio item khớp model mục tiêu (chờ render menu ngắn nếu radio items hydrate chậm).
         let mut model_selected = model_already_matches;
@@ -567,16 +585,39 @@ fn js_find_preferred_mode_trigger() -> &'static str {
       const st = getComputedStyle(el);
       return r.width > 0 && r.height > 0 && st.display !== 'none' && st.visibility !== 'hidden' && st.opacity !== '0';
     };
+    const isInertOrDisabled = (el) => Boolean(
+      el.disabled
+      || el.getAttribute('aria-disabled') === 'true'
+      || el.closest(':disabled, [aria-disabled="true"], [inert]')
+    );
+    const isHitTestable = (el) => {
+      if (!isVis(el) || isInertOrDisabled(el)) return false;
+      const st = getComputedStyle(el);
+      if (st.pointerEvents === 'none') return false;
+      const r = el.getBoundingClientRect();
+      const x = r.left + r.width / 2;
+      const y = r.top + r.height / 2;
+      if (!Number.isFinite(x) || !Number.isFinite(y) || x < 0 || y < 0 || x >= window.innerWidth || y >= window.innerHeight) {
+        return false;
+      }
+      const hit = document.elementFromPoint(x, y);
+      return Boolean(hit && (hit === el || el.contains(hit)));
+    };
     let firstMatch = null;
+    let firstVisible = null;
     for (const sel of groups) {
       const els = Array.from(document.querySelectorAll(sel));
       if (!firstMatch && els.length > 0) firstMatch = els[0];
       for (const el of els) {
-        if (isVis(el) && !el.disabled && el.getAttribute('aria-disabled') !== 'true') {
+        if (isHitTestable(el)) {
           return { el, visible: true };
+        }
+        if (!firstVisible && isVis(el) && !isInertOrDisabled(el)) {
+          firstVisible = el;
         }
       }
     }
+    if (firstVisible) return { el: firstVisible, visible: true };
     return { el: firstMatch, visible: false };
   })()"#
 }
@@ -671,5 +712,14 @@ mod tests {
         assert!(is_auto_mode_label("Auto"));
         assert!(is_auto_mode_label("Tự động — Thích ứng với nhu cầu"));
         assert!(!is_auto_mode_label("Pro 2.5"));
+    }
+
+    #[test]
+    fn mode_trigger_finder_checks_inert_and_element_from_point() {
+        let js = js_find_preferred_mode_trigger();
+        assert!(js.contains("[inert]"));
+        assert!(js.contains("document.elementFromPoint(x, y)"));
+        assert!(js.contains("isHitTestable"));
+        assert!(js.contains("pointerEvents"));
     }
 }
