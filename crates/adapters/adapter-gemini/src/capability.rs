@@ -2,9 +2,8 @@
 
 use crate::selectors::{
     strip_gemini_ui_icon_tokens, GEMINI_MODE_MENU, GEMINI_MODE_PICKER_PRIMARY_TEXT,
-    GEMINI_MODE_PICKER_SECONDARY_TEXT, GEMINI_MODE_PICKER_TRIGGER, GEMINI_MODE_RADIO_ITEM,
-    GEMINI_SUBMENU_FALLBACK, GEMINI_TEMP_CHAT_OFF, GEMINI_TEMP_CHAT_ON,
-    GEMINI_THINKING_LEVEL_TRIGGER,
+    GEMINI_MODE_PICKER_SECONDARY_TEXT, GEMINI_MODE_RADIO_ITEM, GEMINI_SUBMENU_FALLBACK,
+    GEMINI_TEMP_CHAT_OFF, GEMINI_TEMP_CHAT_ON, GEMINI_THINKING_LEVEL_TRIGGER,
 };
 use hub_cdp::{
     CdpPageSession, HumanInteractionDriver, VerifiedCdpClick, VerifiedClickPolicy,
@@ -553,33 +552,52 @@ async fn try_select_thinking_level(
     .is_ok()
 }
 
+/// Đoạn JS chọn nút Mode Picker theo đúng thứ tự ưu tiên (tránh fallback `aria-label` bắt nhầm nút khác
+/// đứng trước trong DOM khi Gemini đổi layout responsive / WKWebView).
+fn js_find_preferred_mode_trigger() -> &'static str {
+    r#"(() => {
+    const groups = [
+      'button[data-test-id="bard-mode-menu-button"]',
+      'button[data-test-id="mobile-mode-menu-button"]',
+      'bard-mode-switcher button',
+      'button[aria-haspopup="menu"][aria-label*="model" i], button[aria-haspopup="menu"][aria-label*="mô hình" i], button[aria-haspopup="menu"][aria-label*="mode" i], button[aria-haspopup="menu"][aria-label*="chế độ" i]',
+    ];
+    const isVis = (el) => {
+      const r = el.getBoundingClientRect();
+      const st = getComputedStyle(el);
+      return r.width > 0 && r.height > 0 && st.display !== 'none' && st.visibility !== 'hidden' && st.opacity !== '0';
+    };
+    let firstMatch = null;
+    for (const sel of groups) {
+      const els = Array.from(document.querySelectorAll(sel));
+      if (!firstMatch && els.length > 0) firstMatch = els[0];
+      for (const el of els) {
+        if (isVis(el) && !el.disabled && el.getAttribute('aria-disabled') !== 'true') {
+          return { el, visible: true };
+        }
+      }
+    }
+    return { el: firstMatch, visible: false };
+  })()"#
+}
+
 fn visible_trigger_element_expr() -> String {
-    let trig = serde_json::to_string(GEMINI_MODE_PICKER_TRIGGER).unwrap_or_default();
+    let finder = js_find_preferred_mode_trigger();
     format!(
-        "(() => {{ const els = Array.from(document.querySelectorAll({trig})); for (const el of els) {{ const r = el.getBoundingClientRect(); const st = getComputedStyle(el); if (r.width > 0 && r.height > 0 && st.display !== 'none' && st.visibility !== 'hidden') return el; }} return els[0] || null; }})()"
+        "(() => {{ const found = {finder}; const el = found && found.el; if (el && typeof el.scrollIntoView === 'function') {{ try {{ el.scrollIntoView({{ block: 'center', inline: 'center', behavior: 'instant' }}); }} catch {{}} }} return el || null; }})()"
     )
 }
 
 async fn read_trigger_snapshot(session: &CdpPageSession) -> Result<TriggerSnapshot, HubError> {
-    let trig = serde_json::to_string(GEMINI_MODE_PICKER_TRIGGER).unwrap_or_default();
+    let finder = js_find_preferred_mode_trigger();
     let pri = serde_json::to_string(GEMINI_MODE_PICKER_PRIMARY_TEXT).unwrap_or_default();
     let sec = serde_json::to_string(GEMINI_MODE_PICKER_SECONDARY_TEXT).unwrap_or_default();
 
     let js = format!(
         r#"(() => {{
-  const els = Array.from(document.querySelectorAll({trig}));
-  let el = null;
-  let visible = false;
-  for (const cand of els) {{
-    const r = cand.getBoundingClientRect();
-    const st = getComputedStyle(cand);
-    if (r.width > 0 && r.height > 0 && st.display !== 'none' && st.visibility !== 'hidden') {{
-      el = cand;
-      visible = true;
-      break;
-    }}
-  }}
-  if (!el) el = els[0] || null;
+  const found = {finder};
+  const el = found && found.el;
+  const visible = Boolean(found && found.visible);
   if (!el) return {{ visible: false, disabled: false, primaryText: '', secondaryText: '', ariaLabel: '', rawText: '' }};
   const disabled = Boolean(el.disabled || el.getAttribute('aria-disabled') === 'true');
   const p = el.querySelector({pri}) || document.querySelector({pri});
