@@ -648,25 +648,57 @@ export function AssistantChatTab({
   const activeProjectIdRef = useRef<string | null>(null);
   const wsSeqRef = useRef(1);
 
-  const refreshActiveProjectGitStats = useCallback(async (projectId?: string | null) => {
-    const pid = projectId ?? activeProjectIdRef.current;
-    if (!pid) {
-      setGitStats({ isGitRepo: false, dirtyCount: 0, totalAdded: 0, totalDeleted: 0 });
-      return;
-    }
-    try {
-      const res = await hubApi.getProjectGitDiff(pid);
-      if (activeProjectIdRef.current !== pid) return;
-      setGitStats({
-        isGitRepo: res.isGitRepo,
-        dirtyCount: res.files.length,
-        totalAdded: res.totalAdded,
-        totalDeleted: res.totalDeleted,
+  const syncActiveProjectGitStats = useCallback(
+    (
+      projectId: string | null,
+      stats: { isGitRepo: boolean; dirtyCount: number; totalAdded: number; totalDeleted: number },
+    ) => {
+      setGitStats(stats);
+      if (!projectId) return;
+      setProjects((prev) => {
+        let changed = false;
+        const next = prev.map((p) => {
+          if (p.id === projectId && p.dirtyCount !== stats.dirtyCount) {
+            changed = true;
+            return { ...p, dirtyCount: stats.dirtyCount };
+          }
+          return p;
+        });
+        return changed ? next : prev;
       });
-    } catch {
-      // Giữ nguyên state hiện tại nếu request lỗi tạm thời.
-    }
-  }, []);
+    },
+    [],
+  );
+
+  const handleSidePaneGitStatsChange = useCallback(
+    (stats: { isGitRepo: boolean; dirtyCount: number; totalAdded: number; totalDeleted: number }) => {
+      syncActiveProjectGitStats(activeProjectIdRef.current, stats);
+    },
+    [syncActiveProjectGitStats],
+  );
+
+  const refreshActiveProjectGitStats = useCallback(
+    async (projectId?: string | null) => {
+      const pid = projectId ?? activeProjectIdRef.current;
+      if (!pid) {
+        setGitStats({ isGitRepo: false, dirtyCount: 0, totalAdded: 0, totalDeleted: 0 });
+        return;
+      }
+      try {
+        const res = await hubApi.getProjectGitDiff(pid);
+        if (activeProjectIdRef.current !== pid) return;
+        syncActiveProjectGitStats(pid, {
+          isGitRepo: res.isGitRepo,
+          dirtyCount: res.files.length,
+          totalAdded: res.totalAdded,
+          totalDeleted: res.totalDeleted,
+        });
+      } catch {
+        // Giữ nguyên state hiện tại nếu request lỗi tạm thời.
+      }
+    },
+    [syncActiveProjectGitStats],
+  );
 
   const toggleSidePane = useCallback(() => {
     setSidePaneOpen((prev) => {
@@ -1309,7 +1341,7 @@ export function AssistantChatTab({
       .getProjectGitDiff(pid)
       .then((res) => {
         if (cancelled || activeProjectIdRef.current !== pid) return;
-        setGitStats({
+        syncActiveProjectGitStats(pid, {
           isGitRepo: res.isGitRepo,
           dirtyCount: res.files.length,
           totalAdded: res.totalAdded,
@@ -1320,7 +1352,7 @@ export function AssistantChatTab({
     return () => {
       cancelled = true;
     };
-  }, [activeProject?.id]);
+  }, [activeProject?.id, syncActiveProjectGitStats]);
 
   // Tự đồng bộ gitStats khi quay lại cửa sổ Codex Hub (throttle 3s).
   useEffect(() => {
@@ -3297,7 +3329,7 @@ export function AssistantChatTab({
                   el.setSelectionRange(len, len);
                 }, 0);
               }}
-              onGitStatsChange={setGitStats}
+              onGitStatsChange={handleSidePaneGitStatsChange}
               notify={notify}
             />
           </div>

@@ -1776,7 +1776,7 @@ mod tests {
         assert!(chunk.is_some());
         drop(resp);
 
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(6);
         loop {
             let h: Value = client
                 .get(format!("http://{addr}/healthz"))

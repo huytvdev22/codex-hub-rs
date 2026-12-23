@@ -11,6 +11,8 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  ChevronsDownUp,
+  ChevronsUpDown,
   Code2,
   Copy,
   ExternalLink,
@@ -213,22 +215,69 @@ function normalizeRelativeFilePath(raw: string, rootPath?: string): string {
   return clean.replace(/^\.\//, "");
 }
 
-function DiffBlock({ file }: { file: GitDiffFileItem }) {
+const DIFF_PREVIEW_LINE_LIMIT = 400;
+
+function DiffBlock({
+  file,
+  onOpenFile,
+}: {
+  file: GitDiffFileItem;
+  onOpenFile: () => void;
+}) {
+  const { t } = useI18n();
+  const [showAll, setShowAll] = useState(false);
+  useEffect(() => {
+    setShowAll(false);
+  }, [file.path, file.diff]);
+
   const lines = useMemo(() => file.diff.replace(/\r\n/g, "\n").split("\n"), [file.diff]);
+  const truncated = !showAll && lines.length > DIFF_PREVIEW_LINE_LIMIT;
+  const visibleLines = truncated ? lines.slice(0, DIFF_PREVIEW_LINE_LIMIT) : lines;
+
   return (
-    <div className="ws-diff-body mono">
-      {lines.map((line, idx) => {
-        let cls = "ws-diff-line ctx";
-        if (line.startsWith("@@")) cls = "ws-diff-line hunk";
-        else if (line.startsWith("+") && !line.startsWith("+++")) cls = "ws-diff-line add";
-        else if (line.startsWith("-") && !line.startsWith("---")) cls = "ws-diff-line del";
-        return (
-          <div key={idx} className={cls}>
-            <span className="ws-diff-text">{line || " "}</span>
+    <>
+      <div className="ws-diff-body mono">
+        <div className="ws-diff-lines">
+          {visibleLines.map((line, idx) => {
+            let cls = "ws-diff-line ctx";
+            if (line.startsWith("@@")) cls = "ws-diff-line hunk";
+            else if (line.startsWith("+") && !line.startsWith("+++")) cls = "ws-diff-line add";
+            else if (line.startsWith("-") && !line.startsWith("---")) cls = "ws-diff-line del";
+            return (
+              <div key={idx} className={cls}>
+                <span className="ws-diff-text">{line || " "}</span>
+              </div>
+            );
+          })}
+        </div>
+      </div>
+      {truncated && (
+        <div className="ws-diff-more-bar">
+          <span>
+            {t("ws.diffShowingLines")
+              .replace("{shown}", String(DIFF_PREVIEW_LINE_LIMIT))
+              .replace("{total}", String(lines.length))}
+          </span>
+          <div className="ws-diff-card-actions">
+            <button
+              type="button"
+              className="btn ws-mini-btn"
+              onClick={() => setShowAll(true)}
+            >
+              {t("ws.diffShowAll")}
+            </button>
+            <button
+              type="button"
+              className="btn ws-mini-btn"
+              onClick={onOpenFile}
+            >
+              <FileCode2 size={12} />
+              <span>{t("ws.openFile")}</span>
+            </button>
           </div>
-        );
-      })}
-    </div>
+        </div>
+      )}
+    </>
   );
 }
 
@@ -320,6 +369,7 @@ export function WorkspaceSidePane({
   const [copiedPath, setCopiedPath] = useState(false);
   const codeScrollRef = useRef<HTMLDivElement | null>(null);
   const openMenuRef = useRef<HTMLDivElement | null>(null);
+  const tabbarScrollRef = useRef<HTMLDivElement | null>(null);
 
   // Git Review Changes
   const [gitDiff, setGitDiff] = useState<GitDiffResponse | null>(null);
@@ -361,6 +411,20 @@ export function WorkspaceSidePane({
     () => tabs.find((x) => x.id === activeTabId) ?? tabs[0],
     [tabs, activeTabId],
   );
+
+  // Tự cuộn tab đang active vào tầm nhìn trên thanh tab bar ngang.
+  useEffect(() => {
+    const container = tabbarScrollRef.current;
+    const targetId = activeTab?.id;
+    if (!container || !targetId) return;
+    for (let i = 0; i < container.children.length; i += 1) {
+      const child = container.children[i] as HTMLElement;
+      if (child.getAttribute("data-ws-tab-id") === targetId) {
+        child.scrollIntoView({ inline: "nearest", block: "nearest", behavior: "smooth" });
+        break;
+      }
+    }
+  }, [activeTab?.id, tabs.length]);
 
   // Đóng dropdown Open in IDE khi click ngoài.
   useEffect(() => {
@@ -432,9 +496,11 @@ export function WorkspaceSidePane({
           totalDeleted: res.totalDeleted,
         });
         setExpandedDiffs((prev) => {
-          const next = { ...prev };
+          const defaultOpen =
+            res.files.length <= 2 && res.totalAdded + res.totalDeleted <= 250;
+          const next: Record<string, boolean> = {};
           for (const f of res.files) {
-            if (next[f.path] === undefined) next[f.path] = true;
+            next[f.path] = prev[f.path] !== undefined ? prev[f.path] : defaultOpen;
           }
           return next;
         });
@@ -1063,6 +1129,11 @@ export function WorkspaceSidePane({
 
   const hasNewTab = tabs.some((x) => x.kind === "new");
   const dirtyCount = gitDiff?.files.length ?? project?.dirtyCount ?? 0;
+  const allDiffsExpanded = Boolean(
+    gitDiff &&
+      gitDiff.files.length > 0 &&
+      gitDiff.files.every((f) => expandedDiffs[f.path] === true),
+  );
   const termCwdDisplay = !project ? (termCwd === "." ? "~" : `~/${termCwd}`) : termCwd;
   const termPromptCwd = !project
     ? `~${termCwd !== "." ? `/${termCwd}` : ""}`
@@ -1101,12 +1172,23 @@ export function WorkspaceSidePane({
           </div>
         )}
 
-        <div className="ws-tabbar-scroll">
+        <div
+          ref={tabbarScrollRef}
+          className="ws-tabbar-scroll"
+          onWheel={(e) => {
+            const el = tabbarScrollRef.current;
+            if (!el || el.scrollWidth <= el.clientWidth) return;
+            if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
+              el.scrollLeft += e.deltaY;
+            }
+          }}
+        >
           {tabs.map((tab) => {
             const isActive = tab.id === activeTab?.id;
             return (
               <div
                 key={tab.id}
+                data-ws-tab-id={tab.id}
                 className={`ws-tab ${isActive ? "active" : ""}`}
               >
                 <button
@@ -1659,7 +1741,12 @@ export function WorkspaceSidePane({
           <div className="ws-changes-view">
             <div className="ws-changes-head">
               <div className="row" style={{ gap: 8, flexWrap: "nowrap" }}>
-                <span className="ws-changes-label">{t("ws.uncommitted")}</span>
+                <span className="ws-changes-label">
+                  {t("ws.uncommitted")}
+                  {gitDiff?.isGitRepo && gitDiff.files.length > 0
+                    ? ` (${gitDiff.files.length})`
+                    : ""}
+                </span>
                 {gitDiff?.isGitRepo && (
                   <span className="ws-diff-stats mono">
                     <span className="add">+{gitDiff.totalAdded}</span>
@@ -1667,14 +1754,38 @@ export function WorkspaceSidePane({
                   </span>
                 )}
               </div>
-              <button
-                type="button"
-                className="chat-icon-btn"
-                title={t("ws.refresh")}
-                onClick={() => void loadGitDiff(project.id)}
-              >
-                <RefreshCw size={13} className={gitLoading ? "chat-spin" : ""} />
-              </button>
+              <div className="ws-changes-head-actions">
+                {gitDiff?.isGitRepo && gitDiff.files.length > 0 && (
+                  <button
+                    type="button"
+                    className="chat-icon-btn"
+                    title={allDiffsExpanded ? t("ws.collapseAll") : t("ws.expandAll")}
+                    aria-label={allDiffsExpanded ? t("ws.collapseAll") : t("ws.expandAll")}
+                    onClick={() => {
+                      const target = !allDiffsExpanded;
+                      const next: Record<string, boolean> = {};
+                      for (const f of gitDiff.files) {
+                        next[f.path] = target;
+                      }
+                      setExpandedDiffs(next);
+                    }}
+                  >
+                    {allDiffsExpanded ? (
+                      <ChevronsDownUp size={13} />
+                    ) : (
+                      <ChevronsUpDown size={13} />
+                    )}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="chat-icon-btn"
+                  title={t("ws.refresh")}
+                  onClick={() => void loadGitDiff(project.id)}
+                >
+                  <RefreshCw size={13} className={gitLoading ? "chat-spin" : ""} />
+                </button>
+              </div>
             </div>
 
             {gitDiff?.isGitRepo && gitDiff.files.length > 0 && (
@@ -1712,10 +1823,13 @@ export function WorkspaceSidePane({
                 <div className="chat-empty-hint">{t("ws.noChanges")}</div>
               ) : (
                 gitDiff.files.map((f) => {
-                  const isOpen = expandedDiffs[f.path] !== false;
+                  const isOpen = expandedDiffs[f.path] === true;
                   const confirming = confirmDiscardPath === f.path;
                   return (
-                    <div key={f.path} className="ws-diff-card">
+                    <div
+                      key={f.path}
+                      className={`ws-diff-card ${isOpen ? "" : "collapsed"}`}
+                    >
                       <div
                         className="ws-diff-card-head"
                         onClick={() =>
@@ -1765,7 +1879,9 @@ export function WorkspaceSidePane({
                           )}
                         </div>
                       </div>
-                      {isOpen && <DiffBlock file={f} />}
+                      {isOpen && (
+                        <DiffBlock file={f} onOpenFile={() => openFileTab(f.path)} />
+                      )}
                     </div>
                   );
                 })

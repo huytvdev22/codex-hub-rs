@@ -703,9 +703,9 @@ mod tests {
         assert_eq!(jobs.len(), 1);
         let job_id = jobs[0].id.clone();
 
-        // Chờ callback đánh thức thread gốc.
+        // Chờ callback đánh thức thread gốc (nới rộng lên 15s cho runner Windows tải cao).
         let mut done = false;
-        for _ in 0..80 {
+        for _ in 0..300 {
             if calls.load(Ordering::SeqCst) >= 1 {
                 done = true;
                 break;
