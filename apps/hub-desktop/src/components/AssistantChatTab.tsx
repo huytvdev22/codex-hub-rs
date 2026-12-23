@@ -75,6 +75,7 @@ import {
   SkillMentionPalette,
 } from "./SkillMentionPalette";
 import { DotsGridSpinner, LiveStepsCard } from "./LiveStepsCard";
+import { ThreadContextMenu } from "./ThreadContextMenu";
 import { FileLinkTarget, MarkdownView } from "./MarkdownView";
 import { ModelThinkingPicker } from "./ModelThinkingPicker";
 import { RunningToolInfo, ToolActivityCard } from "./ToolActivityCard";
@@ -726,6 +727,11 @@ export function AssistantChatTab({
   const [editingThreadId, setEditingThreadId] = useState<string | null>(null);
   const [editingTitle, setEditingTitle] = useState("");
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [contextMenu, setContextMenu] = useState<{
+    threadId: string;
+    x: number;
+    y: number;
+  } | null>(null);
 
   const [selectedModel, setSelectedModel] = useState(defaultModel || "gemini/auto");
   const [selectedEffort, setSelectedEffort] = useState(defaultReasoningEffort || "");
@@ -2212,7 +2218,16 @@ export function AssistantChatTab({
         key={th.threadId}
         className={`chat-thread-item ${isSelected ? "active" : ""} ${
           isThreadRunning ? "is-running" : ""
-        } ${confirmDeleteId === th.threadId ? "is-confirming" : ""}`}
+        } ${confirmDeleteId === th.threadId ? "is-confirming" : ""} ${
+          contextMenu?.threadId === th.threadId ? "is-context-open" : ""
+        }`}
+        onContextMenu={(e) => {
+          if (isEditing) return;
+          e.preventDefault();
+          e.stopPropagation();
+          setConfirmDeleteId(null);
+          setContextMenu({ threadId: th.threadId, x: e.clientX, y: e.clientY });
+        }}
         onClick={() => {
           if (!isEditing) {
             setActiveThreadId(th.threadId);
@@ -3166,6 +3181,91 @@ export function AssistantChatTab({
           </div>
         </>
       )}
+
+      {/* Menu chuột phải hội thoại (phong cách ChatGPT) */}
+      {contextMenu && (() => {
+        const ctxThread = threads.find((item) => item.threadId === contextMenu.threadId);
+        if (!ctxThread) return null;
+        return (
+          <ThreadContextMenu
+            thread={ctxThread}
+            x={contextMenu.x}
+            y={contextMenu.y}
+            isVi={isVi}
+            projects={projects}
+            onClose={() => setContextMenu(null)}
+            onTogglePin={(target) => {
+              void (async () => {
+                await hubApi
+                  .updateAssistantThread(target.threadId, { pinned: !target.pinned })
+                  .catch(() => undefined);
+                await loadThreads();
+              })();
+            }}
+            onRename={(target) => {
+              setEditingThreadId(target.threadId);
+              setEditingTitle(target.title);
+            }}
+            onCopy={(text, label) => {
+              void navigator.clipboard
+                ?.writeText(text)
+                .then(() =>
+                  notify(
+                    isVi ? `Đã sao chép ${label}.` : `Copied ${label}.`,
+                  ),
+                )
+                .catch(() =>
+                  notify(
+                    isVi ? "Không sao chép được vào clipboard." : "Could not copy to clipboard.",
+                  ),
+                );
+            }}
+            onMoveToProject={(target, projectId) => {
+              void (async () => {
+                try {
+                  await hubApi.updateAssistantThread(target.threadId, { projectId });
+                  if (target.threadId === activeThreadId) {
+                    setSelectedProjectId(projectId ?? "");
+                  }
+                  const destName = projectId
+                    ? projects.find((p) => p.id === projectId)?.name ?? projectId
+                    : isVi
+                      ? "danh sách chung"
+                      : "general list";
+                  notify(
+                    isVi
+                      ? `Đã chuyển hội thoại vào ${destName}.`
+                      : `Moved conversation to ${destName}.`,
+                  );
+                  await loadThreads();
+                } catch (e) {
+                  notify(
+                    isVi
+                      ? `Lỗi chuyển dự án: ${(e as Error).message}`
+                      : `Move project failed: ${(e as Error).message}`,
+                  );
+                }
+              })();
+            }}
+            onDelete={(target) => {
+              void (async () => {
+                try {
+                  await hubApi.deleteAssistantThread(target.threadId);
+                  setConfirmDeleteId(null);
+                  if (activeThreadId === target.threadId) {
+                    setActiveThreadId(null);
+                    setMessages([]);
+                  }
+                  notify(t("assistant.threadDeleted"));
+                  await loadThreads();
+                } catch (e) {
+                  notify(t("assistant.threadDeleteErr").replace("{e}", (e as Error).message));
+                }
+              })();
+            }}
+          />
+        );
+      })()}
 
       {/* Modal Tạo Project (chọn thư mục Finder native giống ChatGPT) */}
       {addProjectModalOpen && (

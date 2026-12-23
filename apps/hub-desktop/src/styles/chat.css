@@ -1091,3 +1091,127 @@
     max-height: 240px;
   }
 }
+
+/* Menu chuột phải hội thoại (phong cách ChatGPT, hỗ trợ Light & Dark) */
+.chat-thread-item.is-context-open {
+  outline: 2px solid color-mix(in srgb, var(--primary) 75%, transparent);
+  outline-offset: -2px;
+  background: var(--bg-control-hover);
+}
+
+.thread-ctx-menu,
+.thread-ctx-submenu {
+  position: fixed;
+  z-index: 1200;
+  min-width: 210px;
+  max-width: 260px;
+  padding: 5px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: var(--bg-elevated, var(--bg-surface));
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.22), 0 2px 6px rgba(0, 0, 0, 0.08);
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+}
+
+.thread-ctx-sub-wrap {
+  position: relative;
+}
+
+.thread-ctx-submenu {
+  position: absolute;
+  top: -5px;
+  left: calc(100% + 4px);
+  min-width: 196px;
+  max-height: 280px;
+  overflow-y: auto;
+}
+
+.thread-ctx-submenu.flip-left {
+  left: auto;
+  right: calc(100% + 4px);
+}
+
+.thread-ctx-item {
+  width: 100%;
+  border: none;
+  border-radius: 8px;
+  padding: 7px 10px;
+  background: transparent;
+  color: var(--text-primary);
+  font-size: 13px;
+  line-height: 1.25;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  cursor: pointer;
+  text-align: left;
+  transition: background var(--duration-micro) var(--ease-enter);
+}
+
+.thread-ctx-item:hover,
+.thread-ctx-item.is-open {
+  background: var(--bg-control-hover);
+}
+
+.thread-ctx-item-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+}
+
+.thread-ctx-item-left svg {
+  flex-shrink: 0;
+  color: var(--text-secondary);
+}
+
+.thread-ctx-truncate {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.thread-ctx-kbd {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--text-tertiary);
+  flex-shrink: 0;
+}
+
+.thread-ctx-arrow {
+  color: var(--text-tertiary);
+  flex-shrink: 0;
+}
+
+.thread-ctx-check {
+  color: var(--primary);
+  flex-shrink: 0;
+}
+
+.thread-ctx-sep {
+  height: 1px;
+  margin: 4px 6px;
+  background: var(--border);
+}
+
+.thread-ctx-empty {
+  padding: 8px 10px;
+  font-size: 12px;
+  color: var(--text-tertiary);
+}
+
+.thread-ctx-item.is-danger:hover,
+.thread-ctx-item.is-danger.is-confirm {
+  background: var(--danger-bg);
+  color: var(--danger);
+}
+
+.thread-ctx-item.is-danger:hover svg,
+.thread-ctx-item.is-danger.is-confirm svg {
+  color: var(--danger);
+}
