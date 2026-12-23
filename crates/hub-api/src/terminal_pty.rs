@@ -43,13 +43,23 @@ pub fn resolve_native_shell() -> (String, Vec<String>, &'static str) {
         if has_pwsh {
             (
                 "pwsh.exe".to_string(),
-                vec!["-NoLogo".to_string()],
+                vec![
+                    "-NoLogo".to_string(),
+                    "-NoExit".to_string(),
+                    "-Command".to_string(),
+                    "[Console]::InputEncoding=[Console]::OutputEncoding=$OutputEncoding=[System.Text.UTF8Encoding]::new($false)".to_string(),
+                ],
                 "PowerShell 7",
             )
         } else {
             (
                 "powershell.exe".to_string(),
-                vec!["-NoLogo".to_string()],
+                vec![
+                    "-NoLogo".to_string(),
+                    "-NoExit".to_string(),
+                    "-Command".to_string(),
+                    "[Console]::InputEncoding=[Console]::OutputEncoding=$OutputEncoding=[System.Text.UTF8Encoding]::new($false)".to_string(),
+                ],
                 "PowerShell",
             )
         }
@@ -153,12 +163,7 @@ async fn handle_pty_ws(socket: WebSocket, cwd: PathBuf, cols: u16, rows: u16) {
     cmd.cwd(&cwd);
     cmd.env("TERM", "xterm-256color");
     cmd.env("COLORTERM", "truecolor");
-    #[cfg(not(target_os = "windows"))]
-    {
-        if std::env::var_os("LANG").is_none() {
-            cmd.env("LANG", "en_US.UTF-8");
-        }
-    }
+    ensure_utf8_locale_env(&mut cmd);
 
     let mut child = match pair.slave.spawn_command(cmd) {
         Ok(c) => c,
@@ -332,6 +337,39 @@ async fn handle_pty_ws(socket: WebSocket, cwd: PathBuf, cols: u16, rows: u16) {
     let _ = ws_tx.close().await;
 }
 
+fn has_utf8_marker(val: &str) -> bool {
+    let lower = val.to_ascii_lowercase();
+    lower.contains("utf-8") || lower.contains("utf8")
+}
+
+/// Bảo đảm locale UTF-8 cho PTY để gõ/hiển thị tiếng Việt có dấu mượt mà trên macOS/Linux/Windows.
+fn ensure_utf8_locale_env(cmd: &mut CommandBuilder) {
+    #[cfg(not(target_os = "windows"))]
+    {
+        let lang_ok = std::env::var("LANG")
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty() && has_utf8_marker(&v));
+        if !lang_ok {
+            cmd.env("LANG", "en_US.UTF-8");
+        }
+        let lc_ctype_ok = std::env::var("LC_CTYPE")
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty() && has_utf8_marker(&v));
+        if !lc_ctype_ok {
+            cmd.env("LC_CTYPE", "en_US.UTF-8");
+        }
+        if let Ok(lc_all) = std::env::var("LC_ALL") {
+            if !lc_all.trim().is_empty() && !has_utf8_marker(&lc_all) {
+                cmd.env("LC_ALL", "en_US.UTF-8");
+            }
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        cmd.env("PYTHONIOENCODING", "utf-8");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -406,6 +444,75 @@ mod tests {
         assert!(
             collected.contains("PTY_ECHO_OK_123"),
             "không nhận được output từ PTY thật: {collected}"
+        );
+    }
+
+    #[test]
+    fn pty_echoes_vietnamese_utf8_text() {
+        let (program, args, _label) = resolve_native_shell();
+        let pty_system = native_pty_system();
+        let pair = pty_system
+            .openpty(PtySize {
+                rows: 24,
+                cols: 120,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .expect("openpty");
+
+        let mut cmd = CommandBuilder::new(&program);
+        for a in &args {
+            cmd.arg(a);
+        }
+        cmd.cwd(std::env::temp_dir());
+        cmd.env("TERM", "xterm-256color");
+        ensure_utf8_locale_env(&mut cmd);
+
+        let mut child = pair.slave.spawn_command(cmd).expect("spawn");
+        drop(pair.slave);
+
+        let mut reader = pair.master.try_clone_reader().expect("reader");
+        let mut writer = pair.master.take_writer().expect("writer");
+
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            while let Ok(n) = reader.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                if tx.send(buf[..n].to_vec()).is_err() {
+                    break;
+                }
+            }
+        });
+
+        let sample = "Tiếng Việt: ă â đ ê ô ơ ư";
+        let payload = if cfg!(target_os = "windows") {
+            format!("Write-Output '{sample}'\r\nexit\r\n")
+        } else {
+            format!("printf '%s\\n' '{sample}'\nexit\n")
+        };
+        writer.write_all(payload.as_bytes()).expect("write");
+        writer.flush().expect("flush");
+
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let mut raw_bytes = Vec::new();
+        while Instant::now() < deadline {
+            if let Ok(chunk) = rx.recv_timeout(Duration::from_millis(200)) {
+                raw_bytes.extend_from_slice(&chunk);
+                let txt = String::from_utf8_lossy(&raw_bytes);
+                if txt.contains("Tiếng Việt") && txt.contains("ă â đ ê ô ơ ư") {
+                    break;
+                }
+            }
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        let txt = String::from_utf8_lossy(&raw_bytes);
+        assert!(
+            txt.contains("Tiếng Việt: ă â đ ê ô ơ ư"),
+            "PTY làm hỏng ký tự tiếng Việt UTF-8: {txt}"
         );
     }
 }

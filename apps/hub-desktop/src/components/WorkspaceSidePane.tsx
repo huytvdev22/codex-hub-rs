@@ -651,19 +651,41 @@ export function WorkspaceSidePane({
     return () => window.removeEventListener("focus", onFocus);
   }, [project, loadGitDiff]);
 
+  const terminalSeqRef = useRef(1);
   const openKindTab = useCallback(
-    (kind: "new" | "files" | "changes" | "terminal") => {
+    (kind: "new" | "files" | "changes" | "terminal", forceNewTerminal = false) => {
       const titleMap: Record<typeof kind, string> = {
         new: t("ws.newTab"),
         files: t("ws.files"),
         changes: t("ws.changes"),
-        terminal: t("ws.terminal"),
+        terminal: project?.name ?? t("ws.terminal"),
       };
+      if (kind === "terminal" && forceNewTerminal) {
+        terminalSeqRef.current += 1;
+        const newId = `terminal:${terminalSeqRef.current}`;
+        setTabs((prev) => [...prev, { id: newId, kind: "terminal", title: titleMap.terminal }]);
+        setActiveTabId(newId);
+        return;
+      }
       setTabs((prev) => {
+        if (kind === "terminal") {
+          const existing = prev.find((x) => x.kind === "terminal");
+          if (existing) {
+            setActiveTabId(existing.id);
+            return prev;
+          }
+        }
         if (prev.some((x) => x.id === kind)) return prev;
         return [...prev, { id: kind, kind, title: titleMap[kind] }];
       });
-      setActiveTabId(kind);
+      if (kind !== "terminal") {
+        setActiveTabId(kind);
+      } else {
+        setActiveTabId((cur) => {
+          const curIsTerm = cur === "terminal" || cur.startsWith("terminal:");
+          return curIsTerm ? cur : "terminal";
+        });
+      }
       if (project) {
         if (kind === "files") void loadTree(project.id);
         if (kind === "changes") void loadGitDiff(project.id);
@@ -1209,12 +1231,12 @@ export function WorkspaceSidePane({
     if (tab.kind === "new") return t("ws.newTab");
     if (tab.kind === "files") return t("ws.files");
     if (tab.kind === "changes") return t("ws.changes");
-    if (tab.kind === "terminal") return t("ws.terminal");
+    if (tab.kind === "terminal") return project?.name ?? tab.title ?? t("ws.terminal");
     return tab.title;
   };
 
   const hasNewTab = tabs.some((x) => x.kind === "new");
-  const hasTerminalTab = tabs.some((x) => x.kind === "terminal");
+  const terminalTabs = tabs.filter((x) => x.kind === "terminal");
   const dirtyCount = gitDiff?.files.length ?? project?.dirtyCount ?? 0;
   const allDiffsExpanded = Boolean(
     visibleDiffFiles.length > 0 &&
@@ -1305,13 +1327,16 @@ export function WorkspaceSidePane({
               </div>
             );
           })}
-          {!hasNewTab && (
+          {(!hasNewTab || activeTab?.kind === "terminal") && (
             <button
               type="button"
               className="ws-tab-add"
-              title={t("ws.newTab")}
-              aria-label={t("ws.newTab")}
-              onClick={() => openKindTab("new")}
+              title={activeTab?.kind === "terminal" ? (isVi ? "Mở thêm Terminal" : "New Terminal tab") : t("ws.newTab")}
+              aria-label={activeTab?.kind === "terminal" ? (isVi ? "Mở thêm Terminal" : "New Terminal tab") : t("ws.newTab")}
+              onClick={() => {
+                if (activeTab?.kind === "terminal") openKindTab("terminal", true);
+                else openKindTab("new");
+              }}
             >
               <Plus size={13} />
             </button>
@@ -2121,20 +2146,24 @@ export function WorkspaceSidePane({
           </div>
         ) : null}
 
-        {hasTerminalTab && (
-          <div
-            className="ws-terminal-host"
-            style={{ display: activeTab?.kind === "terminal" ? "flex" : "none" }}
-          >
-            <PtyTerminalView
-              projectId={project?.id ?? "default"}
-              projectName={project?.name}
-              rootPath={project?.rootPath}
-              active={activeTab?.kind === "terminal"}
-              onAskAi={onAskAi}
-            />
-          </div>
-        )}
+        {terminalTabs.map((tTab) => {
+          const isTermActive = activeTab?.id === tTab.id;
+          return (
+            <div
+              key={tTab.id}
+              className="ws-terminal-host"
+              style={{ display: isTermActive ? "flex" : "none" }}
+            >
+              <PtyTerminalView
+                projectId={project?.id ?? "default"}
+                projectName={project?.name}
+                rootPath={project?.rootPath}
+                active={isTermActive}
+                onAskAi={onAskAi}
+              />
+            </div>
+          );
+        })}
       </div>
 
       {selectionAsk && (

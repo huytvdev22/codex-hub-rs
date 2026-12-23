@@ -3,7 +3,7 @@ import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import { WebLinksAddon } from "@xterm/addon-web-links";
 import "@xterm/xterm/css/xterm.css";
-import { RotateCcw, Sparkles, Terminal as TerminalIcon, Trash2 } from "lucide-react";
+import { RotateCcw, Sparkles, Trash2 } from "lucide-react";
 import { buildProjectTerminalWsUrl, openExternalUrl } from "../lib/api";
 import { useI18n } from "../lib/i18n";
 
@@ -13,11 +13,11 @@ function readTerminalTheme() {
   const isDark = document.documentElement.getAttribute("data-theme") === "dark";
   if (isDark) {
     return {
-      background: "#12151a",
-      foreground: "#e4e7ec",
-      cursor: "#34d399",
-      cursorAccent: "#12151a",
-      selectionBackground: "rgba(52, 211, 153, 0.28)",
+      background: "#141414",
+      foreground: "#ececec",
+      cursor: "#f4f4f5",
+      cursorAccent: "#141414",
+      selectionBackground: "rgba(255, 255, 255, 0.2)",
       black: "#1f242d",
       red: "#f87171",
       green: "#4ade80",
@@ -25,39 +25,39 @@ function readTerminalTheme() {
       blue: "#60a5fa",
       magenta: "#c084fc",
       cyan: "#22d3ee",
-      white: "#e4e7ec",
-      brightBlack: "#64748b",
+      white: "#ececec",
+      brightBlack: "#71717a",
       brightRed: "#fca5a5",
       brightGreen: "#86efac",
       brightYellow: "#fde047",
       brightBlue: "#93c5fd",
       brightMagenta: "#d8b4fe",
       brightCyan: "#67e8f9",
-      brightWhite: "#f8fafc",
+      brightWhite: "#fafafa",
     };
   }
   return {
-    background: "#f7f8fa",
-    foreground: "#1e2430",
-    cursor: "#059669",
-    cursorAccent: "#f7f8fa",
-    selectionBackground: "rgba(5, 150, 105, 0.18)",
-    black: "#1e2430",
-    red: "#dc2626",
-    green: "#059669",
+    background: "#ffffff",
+    foreground: "#18181b",
+    cursor: "#18181b",
+    cursorAccent: "#ffffff",
+    selectionBackground: "rgba(24, 24, 27, 0.14)",
+    black: "#18181b",
+    red: "#c2410c",
+    green: "#15803d",
     yellow: "#b45309",
-    blue: "#2563eb",
-    magenta: "#7c3aed",
-    cyan: "#0891b2",
-    white: "#e5e7eb",
-    brightBlack: "#6b7280",
-    brightRed: "#ef4444",
-    brightGreen: "#10b981",
+    blue: "#1d4ed8",
+    magenta: "#7e22ce",
+    cyan: "#0e7490",
+    white: "#e4e4e7",
+    brightBlack: "#71717a",
+    brightRed: "#dc2626",
+    brightGreen: "#16a34a",
     brightYellow: "#d97706",
-    brightBlue: "#3b82f6",
-    brightMagenta: "#8b5cf6",
-    brightCyan: "#06b6d4",
-    brightWhite: "#f9fafb",
+    brightBlue: "#2563eb",
+    brightMagenta: "#9333ea",
+    brightCyan: "#0891b2",
+    brightWhite: "#fafafa",
   };
 }
 
@@ -115,10 +115,12 @@ export function PtyTerminalView({
     const term = new Terminal({
       cursorBlink: true,
       cursorStyle: "bar",
+      macOptionIsMeta: false,
+      allowProposedApi: true,
       fontFamily:
-        'var(--font-mono, "JetBrains Mono", "SF Mono", "Cascadia Code", Menlo, Consolas, monospace)',
-      fontSize: 12.5,
-      lineHeight: 1.32,
+        '"SF Mono", "JetBrains Mono", Menlo, "Cascadia Code", Consolas, var(--font-mono, monospace)',
+      fontSize: 13,
+      lineHeight: 1.38,
       scrollback: 5000,
       convertEol: false,
       theme: readTerminalTheme(),
@@ -132,6 +134,15 @@ export function PtyTerminalView({
     );
     term.open(host);
 
+    // Tắt tự sửa từ / viết hoa trên helper textarea để không phá bộ gõ Telex/VNI/OpenKey/UniKey.
+    const helperTextarea = host.querySelector("textarea.xterm-helper-textarea");
+    if (helperTextarea instanceof HTMLTextAreaElement) {
+      helperTextarea.setAttribute("autocorrect", "off");
+      helperTextarea.setAttribute("autocapitalize", "off");
+      helperTextarea.setAttribute("autocomplete", "off");
+      helperTextarea.setAttribute("spellcheck", "false");
+    }
+
     termRef.current = term;
     fitRef.current = fit;
     setStatus("connecting");
@@ -141,9 +152,12 @@ export function PtyTerminalView({
     let disposed = false;
     let resizeTimer: number | null = null;
 
-    // Đồng bộ phím tắt copy/clear tự nhiên như IntelliJ/iTerm.
+    // Đồng bộ phím tắt copy/clear tự nhiên; tuyệt đối không chặn khi đang ghép dấu IME tiếng Việt.
     term.attachCustomKeyEventHandler((ev) => {
       if (ev.type !== "keydown") return true;
+      if (ev.isComposing || ev.keyCode === 229 || ev.key === "Process" || ev.key === "Dead") {
+        return true;
+      }
       const isMac = typeof navigator !== "undefined" && /Mac/i.test(navigator.platform || navigator.userAgent);
       const key = ev.key.toLowerCase();
       if (term.hasSelection() && ((isMac && ev.metaKey && key === "c") || (!isMac && ev.ctrlKey && ev.shiftKey && key === "c"))) {
@@ -167,7 +181,9 @@ export function PtyTerminalView({
     const dataDispose = term.onData((data) => {
       const ws = wsRef.current;
       if (ws && ws.readyState === WebSocket.OPEN) {
-        ws.send(data);
+        // Chuẩn hóa NFC tránh macOS NFD tách dấu khiến zsh/bash hiển thị lệch dấu tiếng Việt.
+        const normalized = typeof data.normalize === "function" ? data.normalize("NFC") : data;
+        ws.send(normalized);
       }
     });
 
@@ -331,43 +347,46 @@ export function PtyTerminalView({
           ? t("ws.termExited").replace("{code}", String(exitCode ?? 0))
           : "Error";
 
+  const forceShowActions = hasSelection || status === "exited" || status === "error";
+
   return (
-    <div className="ws-terminal-view">
-      <div className="ws-term-toolbar">
-        <div className="ws-term-cwd mono" title={rootPath ?? "~"}>
-          <TerminalIcon size={12} />
-          <span className={`ws-pty-status-dot ${status}`} title={statusText} />
-          <span>{projectName ?? "~"}</span>
-          {shellLabel && <span className="ws-pty-shell-pill">{shellLabel}</span>}
-        </div>
-        <div className="ws-term-actions">
-          <button
-            type="button"
-            className="btn ws-mini-btn"
-            onClick={handleAskAi}
-          >
-            <Sparkles size={11} />
-            <span>{hasSelection ? t("ws.askAiSelection") : t("ws.askAiError")}</span>
-          </button>
-          <button
-            type="button"
-            className="chat-icon-btn"
-            title={t("ws.termClear")}
-            aria-label={t("ws.termClear")}
-            onClick={() => termRef.current?.clear()}
-          >
-            <Trash2 size={12} />
-          </button>
-          <button
-            type="button"
-            className="chat-icon-btn"
-            title={t("ws.termRestart")}
-            aria-label={t("ws.termRestart")}
-            onClick={() => setSessionSeq((n) => n + 1)}
-          >
-            <RotateCcw size={12} />
-          </button>
-        </div>
+    <div
+      className={`ws-terminal-view ws-terminal-clean${forceShowActions ? " show-actions" : ""}`}
+      title={rootPath ? `${projectName ?? "~"} · ${rootPath}${shellLabel ? ` · ${shellLabel}` : ""}` : undefined}
+    >
+      <div className="ws-term-floating-actions">
+        {(status === "exited" || status === "error" || status === "connecting") && (
+          <span className="ws-term-float-status" title={statusText}>
+            <span className={`ws-pty-status-dot ${status}`} />
+            <span>{shellLabel || statusText}</span>
+          </span>
+        )}
+        <button
+          type="button"
+          className="btn ws-mini-btn ws-term-float-btn"
+          onClick={handleAskAi}
+        >
+          <Sparkles size={11} />
+          <span>{hasSelection ? t("ws.askAiSelection") : t("ws.askAiError")}</span>
+        </button>
+        <button
+          type="button"
+          className="chat-icon-btn ws-term-float-icon"
+          title={t("ws.termClear")}
+          aria-label={t("ws.termClear")}
+          onClick={() => termRef.current?.clear()}
+        >
+          <Trash2 size={12} />
+        </button>
+        <button
+          type="button"
+          className="chat-icon-btn ws-term-float-icon"
+          title={t("ws.termRestart")}
+          aria-label={t("ws.termRestart")}
+          onClick={() => setSessionSeq((n) => n + 1)}
+        >
+          <RotateCcw size={12} />
+        </button>
       </div>
 
       <div
