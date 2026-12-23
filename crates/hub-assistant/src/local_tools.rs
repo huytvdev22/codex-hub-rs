@@ -74,6 +74,21 @@ pub fn resolve_assistant_workspace(hub_home: &Path) -> PathBuf {
     hub_home.to_path_buf()
 }
 
+fn is_env_template_file(file_name: &str) -> bool {
+    matches!(
+        file_name,
+        ".env.example" | ".env.sample" | ".env.template" | ".env.dist"
+    )
+}
+
+fn is_source_code_extension(file_name: &str) -> bool {
+    const CODE_EXTS: &[&str] = &[
+        ".rs", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".java", ".kt", ".go", ".py", ".cs",
+        ".md", ".txt", ".html", ".css", ".scss", ".sql",
+    ];
+    CODE_EXTS.iter().any(|ext| file_name.ends_with(ext))
+}
+
 /// Kiểm tra đường dẫn có nằm trong vùng cấm cứng không.
 pub fn is_path_denied(path: &Path) -> bool {
     let raw = path
@@ -94,6 +109,9 @@ pub fn is_path_denied(path: &Path) -> bool {
         return true;
     }
     let file_name = trimmed.rsplit('/').next().unwrap_or(trimmed);
+    if is_env_template_file(file_name) {
+        return false;
+    }
     if file_name == ".env" || file_name.starts_with(".env.") {
         return true;
     }
@@ -103,7 +121,8 @@ pub fn is_path_denied(path: &Path) -> bool {
         } else if *tok == ".env" {
             false
         } else {
-            file_name.contains(tok)
+            // Không chặn nhầm file mã nguồn/tài liệu kiểu `SecretService.java` hoặc `credentials.ts`.
+            !is_source_code_extension(file_name) && file_name.contains(tok)
         }
     }) {
         return true;
@@ -166,6 +185,11 @@ pub fn is_command_denied(cmd: &str) -> bool {
             return true;
         }
         let name = t.rsplit('/').next().unwrap_or(t);
+        if is_env_template_file(name) {
+            continue;
+        }
+        // `auth.json` và `config.toml` chỉ cấm bên trong `~/.codex/` (đã kiểm ở `is_denied_codex_path`),
+        // tránh chặn nhầm `.cargo/config.toml` hay `src/config.toml` trong dự án thường.
         if name == ".env"
             || name.starts_with(".env.")
             || name.ends_with(".pem")
@@ -174,7 +198,6 @@ pub fn is_command_denied(cmd: &str) -> bool {
             || name.ends_with(".pfx")
             || name.contains("id_rsa")
             || name.contains("id_ed25519")
-            || CODEX_SENSITIVE_FILES.contains(&name)
         {
             return true;
         }
@@ -479,6 +502,13 @@ mod tests {
             .await
             .unwrap_err();
         assert!(denied.contains("vùng cấm cứng"));
+        assert!(!is_command_denied("cat .cargo/config.toml"));
+        assert!(!is_command_denied("cat .env.example"));
+        assert!(is_command_denied("cat ~/.codex/config.toml"));
+        assert!(is_command_denied("cat ~/.codex/auth.json"));
+        assert!(!is_path_denied(Path::new("/repo/src/SecretService.java")));
+        assert!(!is_path_denied(Path::new("/repo/.env.example")));
+        assert!(is_path_denied(Path::new("/repo/.env.production")));
         let _ = fs::remove_dir_all(&tmp);
     }
 }
