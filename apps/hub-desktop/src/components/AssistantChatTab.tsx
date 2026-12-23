@@ -49,6 +49,7 @@ import {
   AssistantMessageItem,
   AssistantProjectItem,
   AssistantThread,
+  AsyncJobItem,
   ChatAttachmentItem,
   DesktopImageInput,
   fetchAssistantMediaBlobUrl,
@@ -127,6 +128,14 @@ function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function formatBgElapsed(startedAtMs: number, nowMs: number): string {
+  const sec = Math.max(0, Math.floor((nowMs - startedAtMs) / 1000));
+  if (sec < 60) return `${sec}s`;
+  const min = Math.floor(sec / 60);
+  const rem = sec % 60;
+  return `${min}m ${String(rem).padStart(2, "0")}s`;
 }
 
 function sourceLabel(src?: string): string {
@@ -454,6 +463,12 @@ const MessageRow = memo(function MessageRow({
             <Bot size={13} />
           </span>
           <span className="chat-assistant-name">{m.model || "Assistant"}</span>
+          {m.source === "async_job" && (
+            <span className="chat-msg-source-pill async">{t("assistant.chat.sourceAsyncJob")}</span>
+          )}
+          {m.source === "cron" && (
+            <span className="chat-msg-source-pill cron">{t("assistant.chat.sourceCron")}</span>
+          )}
           {clockText && (
             <span className="mono chat-muted" title={fullDateText}>
               {clockText}
@@ -846,6 +861,9 @@ export function AssistantChatTab({
 
   const [localLiveByThread, setLocalLiveByThread] = useState<Record<string, LiveTurnState>>({});
   const [remoteLiveByThread, setRemoteLiveByThread] = useState<Record<string, LiveTurnState>>({});
+  const [runningAsyncJobs, setRunningAsyncJobs] = useState<AsyncJobItem[]>([]);
+  const [cancelingJobIds, setCancelingJobIds] = useState<Record<string, boolean>>({});
+  const [bgElapsedNow, setBgElapsedNow] = useState<number>(() => Date.now());
   const [liveElapsedSec, setLiveElapsedSec] = useState(0);
 
   const abortByThreadRef = useRef<Map<string, AbortController>>(new Map());
@@ -1119,8 +1137,32 @@ export function AssistantChatTab({
       .catch(() => undefined);
   }, []);
 
+  const runningAsyncJobsByThread = useMemo(() => {
+    const map: Record<string, AsyncJobItem[]> = {};
+    for (const job of runningAsyncJobs) {
+      if (job.status !== "running") continue;
+      if (!map[job.threadId]) map[job.threadId] = [];
+      map[job.threadId].push(job);
+    }
+    return map;
+  }, [runningAsyncJobs]);
+
+  const activeThreadAsyncJobs = useMemo(
+    () => (activeThreadId ? runningAsyncJobsByThread[activeThreadId] ?? [] : []),
+    [activeThreadId, runningAsyncJobsByThread],
+  );
+
+  const otherThreadAsyncJobs = useMemo(
+    () =>
+      runningAsyncJobs.filter(
+        (job) => job.status === "running" && job.threadId !== activeThreadId,
+      ),
+    [runningAsyncJobs, activeThreadId],
+  );
+
   const hasLocalLive = Object.keys(localLiveByThread).length > 0;
   const hasRemoteLive = Object.keys(remoteLiveByThread).length > 0;
+  const hasRunningAsyncJobs = runningAsyncJobs.length > 0;
   const activeLocalLive = activeThreadId ? localLiveByThread[activeThreadId] ?? null : null;
   const activeRemoteLive =
     activeThreadId && !activeLocalLive ? remoteLiveByThread[activeThreadId] ?? null : null;
@@ -1130,10 +1172,38 @@ export function AssistantChatTab({
 
   loadThreadsRef.current = loadThreads;
 
-  // Báo trạng thái đang chạy nền (Desktop hoặc Telegram/Cron) lên App Shell để hiện chấm xanh trên Icon Rail.
+  // Báo trạng thái đang chạy nền (Desktop, Telegram/Cron hoặc async_exec) lên App Shell để hiện chấm xanh trên Icon Rail.
   useEffect(() => {
-    onBusyChange?.(hasLocalLive || hasRemoteLive);
-  }, [hasLocalLive, hasRemoteLive, onBusyChange]);
+    onBusyChange?.(hasLocalLive || hasRemoteLive || hasRunningAsyncJobs);
+  }, [hasLocalLive, hasRemoteLive, hasRunningAsyncJobs, onBusyChange]);
+
+  // Đếm thời gian sống cho các tác vụ nền đang chạy.
+  useEffect(() => {
+    if (!hasRunningAsyncJobs) return;
+    setBgElapsedNow(Date.now());
+    const id = window.setInterval(() => setBgElapsedNow(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, [hasRunningAsyncJobs]);
+
+  const handleCancelBgJob = useCallback(
+    async (jobId: string) => {
+      setCancelingJobIds((prev) => ({ ...prev, [jobId]: true }));
+      try {
+        await hubApi.cancelAssistantAsyncJob(jobId);
+        setRunningAsyncJobs((prev) => prev.filter((j) => j.id !== jobId));
+        notify(t("assistant.chat.bgTaskCanceled").replace("{id}", jobId));
+      } catch (e) {
+        notify((e as Error).message);
+      } finally {
+        setCancelingJobIds((prev) => {
+          const next = { ...prev };
+          delete next[jobId];
+          return next;
+        });
+      }
+    },
+    [notify, t],
+  );
 
   useEffect(() => {
     return () => {
@@ -1156,7 +1226,7 @@ export function AssistantChatTab({
 
     subscribeAssistantEvents(
       {
-        onSnapshot: ({ activeTurns }) => {
+        onSnapshot: ({ activeTurns, asyncJobs }) => {
           const nextMap: Record<string, LiveTurnState> = {};
           for (const item of activeTurns) {
             if (localLiveByThreadRef.current[item.threadId]) continue;
@@ -1176,6 +1246,25 @@ export function AssistantChatTab({
             };
           }
           setRemoteLiveByThread(nextMap);
+          setRunningAsyncJobs(
+            Array.isArray(asyncJobs)
+              ? asyncJobs.filter((j) => j.status === "running")
+              : [],
+          );
+        },
+        onAsyncJobUpdated: ({ job }) => {
+          setRunningAsyncJobs((prev) => {
+            if (job.status === "running") {
+              const idx = prev.findIndex((j) => j.id === job.id);
+              if (idx >= 0) {
+                const next = [...prev];
+                next[idx] = job;
+                return next;
+              }
+              return [job, ...prev];
+            }
+            return prev.filter((j) => j.id !== job.id);
+          });
         },
         onTurnStarted: (ev) => {
           if (!localLiveByThreadRef.current[ev.threadId]) {
@@ -1187,7 +1276,7 @@ export function AssistantChatTab({
                 model: ev.model,
                 startedAtMs: ev.startedAtMs || Date.now(),
                 phase: "",
-                focus: "",
+                focus: ev.focus ?? "",
                 steps: [],
                 tools: [],
                 runningTool: null,
@@ -2430,9 +2519,17 @@ export function AssistantChatTab({
   const renderThreadRow = (th: AssistantThread) => {
     const isSelected = th.threadId === activeThreadId;
     const isEditing = editingThreadId === th.threadId;
-    const isThreadRunning = Boolean(
+    const hasTurnLive = Boolean(
       localLiveByThread[th.threadId] || remoteLiveByThread[th.threadId],
     );
+    const threadBgJobs = runningAsyncJobsByThread[th.threadId] ?? [];
+    const hasThreadBgJobs = threadBgJobs.length > 0;
+    const isThreadRunning = hasTurnLive || hasThreadBgJobs;
+    const bgTooltip = hasThreadBgJobs
+      ? `${t("assistant.chat.bgTaskRunning")}: ${threadBgJobs.map((j) => j.cmd).join(" · ")}`
+      : isVi
+        ? "Đang xử lý..."
+        : "Running...";
     return (
       <div
         key={th.threadId}
@@ -2460,10 +2557,14 @@ export function AssistantChatTab({
           {isThreadRunning && (
             <span
               className="chat-thread-live-indicator"
-              title={isVi ? "Đang xử lý..." : "Running..."}
+              title={bgTooltip}
               aria-hidden="true"
             >
-              <DotsGridSpinner className="chat-thread-live-spinner" />
+              {hasTurnLive ? (
+                <DotsGridSpinner className="chat-thread-live-spinner" />
+              ) : (
+                <Loader2 size={12} className="chat-spin chat-thread-bg-spinner" />
+              )}
             </span>
           )}
           {th.pinned && <Pin size={11} className="chat-pin-mark" />}
@@ -2720,12 +2821,14 @@ export function AssistantChatTab({
                         {!isExpanded &&
                           pThreads.some((th) =>
                             Boolean(
-                              localLiveByThread[th.threadId] || remoteLiveByThread[th.threadId],
+                              localLiveByThread[th.threadId] ||
+                                remoteLiveByThread[th.threadId] ||
+                                (runningAsyncJobsByThread[th.threadId]?.length ?? 0) > 0,
                             ),
                           ) && (
                             <span
                               className="chat-thread-live-indicator"
-                              title={isVi ? "Có hội thoại đang chạy" : "Has running chat"}
+                              title={isVi ? "Có hội thoại / tác vụ nền đang chạy" : "Has running chat or background task"}
                               aria-hidden="true"
                             >
                               <DotsGridSpinner className="chat-thread-live-spinner" />
@@ -2852,6 +2955,30 @@ export function AssistantChatTab({
           </div>
 
           <div className="chat-header-right">
+            {otherThreadAsyncJobs.length > 0 && (
+              <button
+                type="button"
+                className="chat-header-bg-pill"
+                title={t("assistant.chat.bgTaskCount").replace(
+                  "{n}",
+                  String(otherThreadAsyncJobs.length),
+                )}
+                onClick={() => {
+                  const target = otherThreadAsyncJobs[0];
+                  setActiveThreadId(target.threadId);
+                  setSidePaneFullView(false);
+                  const found = threads.find((th) => th.threadId === target.threadId);
+                  if (found?.projectId) setSelectedProjectId(found.projectId);
+                }}
+              >
+                <Loader2 size={12} className="chat-spin" />
+                <span>
+                  {isVi
+                    ? `${otherThreadAsyncJobs.length} tác vụ nền`
+                    : `${otherThreadAsyncJobs.length} bg task`}
+                </span>
+              </button>
+            )}
             {!sidePaneOpen && (
               <button
                 type="button"
@@ -3018,9 +3145,13 @@ export function AssistantChatTab({
                             ? isVi
                               ? "Telegram · Đang xử lý..."
                               : "Telegram · Working..."
-                            : isVi
-                              ? "Đang xử lý..."
-                              : "Working..."))
+                            : activeLiveTurn.source === "async_job"
+                              ? t("assistant.chat.workingAsyncJob")
+                              : activeLiveTurn.source === "cron"
+                                ? t("assistant.chat.workingCron")
+                                : isVi
+                                  ? "Đang xử lý..."
+                                  : "Working..."))
                     }
                     elapsedSec={liveElapsedSec}
                   />
@@ -3060,6 +3191,41 @@ export function AssistantChatTab({
             </button>
           )}
         </div>
+
+        {/* Thanh tác vụ nền đang chạy tường minh kèm icon xoay xoay */}
+        {activeThreadAsyncJobs.length > 0 && (
+          <div className="chat-bg-jobs-panel" role="status" aria-live="polite">
+            {activeThreadAsyncJobs.map((job) => {
+              const canceling = Boolean(cancelingJobIds[job.id]);
+              return (
+                <div key={job.id} className="chat-bg-job-row">
+                  <Loader2 size={13} className="chat-spin chat-bg-job-spinner" />
+                  <span className="chat-bg-job-label">{t("assistant.chat.bgTaskRunning")}</span>
+                  <code
+                    className="chat-bg-job-cmd mono"
+                    title={`${job.cmd}\nID: ${job.id}${job.pid ? ` · PID: ${job.pid}` : ""}\nCWD: ${job.workdir}`}
+                  >
+                    {job.cmd}
+                  </code>
+                  <span className="chat-bg-job-id mono">{job.id}</span>
+                  <span className="chat-bg-job-elapsed mono">
+                    {formatBgElapsed(job.startedAtMs, bgElapsedNow)}
+                  </span>
+                  <button
+                    type="button"
+                    className="chat-bg-job-stop"
+                    disabled={canceling}
+                    title={t("assistant.chat.bgTaskCancel")}
+                    onClick={() => void handleCancelBgJob(job.id)}
+                  >
+                    <Square size={10} />
+                    <span>{t("assistant.chat.stop")}</span>
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        )}
 
         {/* Khung nhập liệu kiểu Chatbot 2 tầng */}
         <footer className="chat-composer-wrap">

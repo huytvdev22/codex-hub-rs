@@ -622,6 +622,19 @@ export const hubApi = {
     request<{ ok: boolean; message: string }>(`/admin/assistant/schedules/${encodeURIComponent(id)}/run`, {
       method: "POST",
     }),
+  listAssistantAsyncJobs: (opts?: { threadId?: string; runningOnly?: boolean }) => {
+    const params = new URLSearchParams();
+    if (opts?.threadId) params.set("threadId", opts.threadId);
+    if (opts?.runningOnly) params.set("runningOnly", "true");
+    const qs = params.toString();
+    return request<{ object: string; data: AsyncJobItem[] }>(
+      `/admin/assistant/async-jobs${qs ? `?${qs}` : ""}`,
+    );
+  },
+  cancelAssistantAsyncJob: (jobId: string) =>
+    request<AsyncJobItem>(`/admin/assistant/async-jobs/${encodeURIComponent(jobId)}/cancel`, {
+      method: "POST",
+    }),
   deleteAssistantThread: (threadId: string) =>
     request<{ ok: boolean; message: string }>(
       `/admin/assistant/threads/${encodeURIComponent(threadId)}`,
@@ -987,8 +1000,23 @@ export interface ActiveAssistantTurnItem {
   attachments: ChatAttachmentItem[];
 }
 
+export interface AsyncJobItem {
+  id: string;
+  threadId: string;
+  cmd: string;
+  workdir: string;
+  pid?: number | null;
+  status: "running" | "completed" | "failed" | "timed_out" | "canceled" | string;
+  exitCode?: number | null;
+  outputTail: string;
+  startedAtMs: number;
+  finishedAtMs?: number | null;
+  elapsedMs?: number | null;
+  timeoutSecs: number;
+}
+
 export interface AssistantRealtimeCallbacks {
-  onSnapshot?: (ev: { activeTurns: ActiveAssistantTurnItem[] }) => void;
+  onSnapshot?: (ev: { activeTurns: ActiveAssistantTurnItem[]; asyncJobs: AsyncJobItem[] }) => void;
   onTurnStarted?: (ev: {
     threadId: string;
     turnId: string;
@@ -996,7 +1024,9 @@ export interface AssistantRealtimeCallbacks {
     model: string;
     startedAtMs: number;
     userMessage?: AssistantMessageItem | null;
+    focus?: string | null;
   }) => void;
+  onAsyncJobUpdated?: (ev: { job: AsyncJobItem }) => void;
   onPhase?: (ev: { threadId: string; turnId: string; phase: string; label: string }) => void;
   onFocus?: (ev: { threadId: string; turnId: string; text: string }) => void;
   onSteps?: (ev: { threadId: string; turnId: string; steps: StepChecklistItem[] }) => void;
@@ -1621,7 +1651,11 @@ export function subscribeAssistantEvents(
                 case "snapshot":
                   callbacks.onSnapshot?.({
                     activeTurns: Array.isArray(obj?.activeTurns) ? obj.activeTurns : [],
+                    asyncJobs: Array.isArray(obj?.asyncJobs) ? obj.asyncJobs : [],
                   });
+                  break;
+                case "async_job_updated":
+                  if (obj?.job) callbacks.onAsyncJobUpdated?.(obj);
                   break;
                 case "turn_started":
                   callbacks.onTurnStarted?.(obj);

@@ -1249,3 +1249,136 @@
 .thread-ctx-item.is-danger.is-confirm svg {
   color: var(--danger);
 }
+
+/* Tác vụ chạy nền (async_exec) & badge nguồn xử lý ngầm */
+.chat-thread-bg-spinner {
+  color: var(--primary);
+  display: block;
+}
+
+.chat-header-bg-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--primary) 35%, transparent);
+  background: var(--primary-soft);
+  color: var(--primary);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: opacity var(--duration-micro) var(--ease-enter);
+}
+
+.chat-header-bg-pill:hover {
+  opacity: 0.85;
+}
+
+.chat-bg-jobs-panel {
+  max-width: var(--chat-reading-width);
+  width: calc(100% - 32px);
+  margin: 0 auto 8px;
+  padding: 6px 10px;
+  border-radius: var(--radius-md);
+  border: 1px solid color-mix(in srgb, var(--primary) 28%, var(--border));
+  background: var(--primary-soft);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.chat-bg-job-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  font-size: 12px;
+  color: var(--text-primary);
+}
+
+.chat-bg-job-spinner {
+  color: var(--primary);
+  flex-shrink: 0;
+}
+
+.chat-bg-job-label {
+  font-weight: 600;
+  color: var(--primary);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.chat-bg-job-cmd {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+
+.chat-bg-job-id {
+  font-size: 11px;
+  color: var(--text-tertiary);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.chat-bg-job-elapsed {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.chat-bg-job-stop {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg-elevated);
+  color: var(--danger);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background var(--duration-micro) var(--ease-enter);
+}
+
+.chat-bg-job-stop:hover:not(:disabled) {
+  background: var(--danger-bg);
+}
+
+.chat-bg-job-stop:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.chat-msg-source-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.chat-msg-source-pill.async {
+  background: var(--primary-soft);
+  color: var(--primary);
+}
+
+.chat-msg-source-pill.cron {
+  background: var(--warning-bg, rgba(217, 119, 6, 0.14));
+  color: var(--warning, #b45309);
+}

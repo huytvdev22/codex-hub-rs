@@ -279,6 +279,13 @@ pub struct AssistantChatOptions<'a> {
     pub default_delivery_topic_id: Option<i64>,
     /// Ghi đè thư mục làm việc (`cwd`) cho lượt chat thuộc một Project cục bộ.
     pub workspace_override: Option<PathBuf>,
+    /// Khi `true`, không ghi `prompt` vào DB dưới dạng bong bóng `role: "user"` và phát `userMessage: null`
+    /// (dùng cho tác vụ nền / lịch tự động xử lý ngầm rồi chỉ gửi phản hồi của Assistant).
+    pub silent_user_prompt: bool,
+    /// Tiêu đề sạch khi tạo/cập nhật thread mới thay vì lấy nguyên `prompt` kích hoạt ngầm.
+    pub thread_title_override: Option<&'a str>,
+    /// Nhãn focus ban đầu để UI hiển thị ngay lý do đang xử lý ngầm.
+    pub initial_focus: Option<&'a str>,
 }
 
 impl std::fmt::Debug for AssistantChatOptions<'_> {
@@ -294,6 +301,7 @@ impl std::fmt::Debug for AssistantChatOptions<'_> {
             .field("disable_memory_write", &self.disable_memory_write)
             .field("disable_learning_tools", &self.disable_learning_tools)
             .field("allow_exec_override", &self.allow_exec_override)
+            .field("silent_user_prompt", &self.silent_user_prompt)
             .field(
                 "builtin_server",
                 &self.builtin_tools.as_ref().map(|b| b.server_name()),
@@ -362,6 +370,8 @@ pub enum AssistantRealtimeEvent {
         started_at_ms: u64,
         #[serde(rename = "userMessage", skip_serializing_if = "Option::is_none")]
         user_message: Option<AssistantMessageRecord>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        focus: Option<String>,
     },
     FocusUpdated {
         #[serde(rename = "threadId")]
@@ -414,6 +424,9 @@ pub enum AssistantRealtimeEvent {
         #[serde(skip_serializing_if = "Option::is_none")]
         error: Option<String>,
     },
+    AsyncJobUpdated {
+        job: AsyncJobRecord,
+    },
 }
 
 /// RAII Guard bảo đảm `active_turns` luôn được dọn sạch và phát `TurnFinished` khi lượt kết thúc/lỗi/hủy.
@@ -438,6 +451,7 @@ impl ActiveTurnGuard {
         let source = snapshot.source.clone();
         let model = snapshot.model.clone();
         let started_at_ms = snapshot.started_at_ms;
+        let focus = snapshot.focus.clone();
         if let Ok(mut guard) = active_turns.lock() {
             guard.insert(thread_id.clone(), snapshot);
         }
@@ -448,6 +462,7 @@ impl ActiveTurnGuard {
             model,
             started_at_ms,
             user_message,
+            focus,
         });
         Self {
             thread_id,
@@ -870,15 +885,33 @@ impl AssistantService {
             delivery_sink: Arc::new(std::sync::Mutex::new(None)),
             scheduler_stop_tx: Arc::new(std::sync::Mutex::new(None)),
             scheduler_run_lock: Arc::new(tokio::sync::Mutex::new(())),
-            realtime_tx,
+            realtime_tx: realtime_tx.clone(),
             active_turns: Arc::new(std::sync::Mutex::new(HashMap::new())),
-            async_jobs: Arc::new(AsyncExecManager::new()),
+            async_jobs: Arc::new(AsyncExecManager::with_realtime(realtime_tx)),
         }
     }
 
     /// Trình quản lý tác vụ chạy nền (`async_exec`) kèm callback tự đánh thức thread gốc.
     pub fn async_jobs(&self) -> Arc<AsyncExecManager> {
         self.async_jobs.clone()
+    }
+
+    /// Trả về danh sách tác vụ nền `async_exec` đang ở trạng thái `Running`.
+    pub fn list_active_async_jobs(&self) -> Vec<AsyncJobRecord> {
+        self.async_jobs.list_running(None)
+    }
+
+    /// Kiểm tra xem một thread có lượt Assistant đang chạy dở dang hay không.
+    pub fn is_thread_turn_active(&self, thread_id: &str) -> bool {
+        let target = if thread_id.starts_with("assistant:") {
+            thread_id.to_string()
+        } else {
+            format!("assistant:{thread_id}")
+        };
+        self.active_turns
+            .lock()
+            .map(|g| g.contains_key(&target))
+            .unwrap_or(false)
     }
 
     /// Tìm thư mục gốc dự án được gắn với `thread_id` (nếu có và không nằm trong Hard Denylist).
@@ -1600,27 +1633,41 @@ impl AssistantService {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or("api");
+        let thread_title = opts
+            .thread_title_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(prompt);
         self.record_thread_with_source(
             &scoped_thread_id,
-            prompt,
+            thread_title,
             source_label,
             &model,
             effort_opt.as_deref(),
         );
-        let user_message_record = self.store.as_ref().and_then(|s| {
-            s.append_message(NewAssistantMessage {
-                thread_id: &scoped_thread_id,
-                role: "user",
-                source: source_label,
-                content: prompt,
-                tool_summary: None,
-                attachments: &opts.user_attachments,
-                model: Some(&model),
-                reasoning_effort: effort_opt.as_deref(),
-                worked_ms: None,
+        let user_message_record = if opts.silent_user_prompt {
+            None
+        } else {
+            self.store.as_ref().and_then(|s| {
+                s.append_message(NewAssistantMessage {
+                    thread_id: &scoped_thread_id,
+                    role: "user",
+                    source: source_label,
+                    content: prompt,
+                    tool_summary: None,
+                    attachments: &opts.user_attachments,
+                    model: Some(&model),
+                    reasoning_effort: effort_opt.as_deref(),
+                    worked_ms: None,
+                })
+                .ok()
             })
-            .ok()
-        });
+        };
+        let initial_focus = opts
+            .initial_focus
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         let user_message_id = user_message_record.as_ref().map(|r| r.id);
         let turn_guard = ActiveTurnGuard::start(
             self.active_turns.clone(),
@@ -1632,7 +1679,7 @@ impl AssistantService {
                 model: model.clone(),
                 started_at_ms: unix_now_ms(),
                 phase: None,
-                focus: None,
+                focus: initial_focus,
                 steps: Vec::new(),
                 tools: Vec::new(),
                 running_tool: None,
@@ -3601,7 +3648,13 @@ mod tests {
         let thread = store.get_thread(origin_tid).expect("get").expect("exists");
         assert_eq!(thread.source, "desktop");
         let msgs = store.list_messages(origin_tid, None, 10).expect("msgs");
-        assert!(msgs.iter().any(|m| m.content.contains("Đã đọc xong log")));
+        assert!(
+            !msgs.iter().any(|m| m.role == "user"),
+            "cron xử lý ngầm không được lưu prompt kích hoạt thành bong bóng user"
+        );
+        assert!(msgs.iter().any(|m| m.role == "assistant"
+            && m.source == "cron"
+            && m.content.contains("Đã đọc xong log")));
 
         let _ = fs::remove_dir_all(&tmp);
     }

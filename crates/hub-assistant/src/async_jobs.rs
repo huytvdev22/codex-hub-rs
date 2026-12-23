@@ -7,7 +7,7 @@
 use crate::desktop_tools::DesktopBuiltinTools;
 use crate::local_tools;
 use crate::scheduler::unix_now_ms;
-use crate::{AssistantChatOptions, AssistantService};
+use crate::{AssistantChatOptions, AssistantRealtimeEvent, AssistantService};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -84,12 +84,29 @@ struct ManagedJob {
 #[derive(Default)]
 pub struct AsyncExecManager {
     jobs: Mutex<HashMap<String, ManagedJob>>,
+    realtime_tx: Option<tokio::sync::broadcast::Sender<AssistantRealtimeEvent>>,
 }
 
 impl AsyncExecManager {
     pub fn new() -> Self {
         Self {
             jobs: Mutex::new(HashMap::new()),
+            realtime_tx: None,
+        }
+    }
+
+    pub fn with_realtime(tx: tokio::sync::broadcast::Sender<AssistantRealtimeEvent>) -> Self {
+        Self {
+            jobs: Mutex::new(HashMap::new()),
+            realtime_tx: Some(tx),
+        }
+    }
+
+    fn emit_update(&self, record: &AsyncJobRecord) {
+        if let Some(tx) = &self.realtime_tx {
+            let _ = tx.send(AssistantRealtimeEvent::AsyncJobUpdated {
+                job: record.clone(),
+            });
         }
     }
 
@@ -109,6 +126,13 @@ impl AsyncExecManager {
         out
     }
 
+    pub fn list_running(&self, thread_filter: Option<&str>) -> Vec<AsyncJobRecord> {
+        self.list(thread_filter)
+            .into_iter()
+            .filter(|r| r.status == AsyncJobStatus::Running)
+            .collect()
+    }
+
     pub fn get(&self, job_id: &str) -> Option<AsyncJobRecord> {
         let target = job_id.trim();
         let guard = self.jobs.lock().ok()?;
@@ -117,22 +141,29 @@ impl AsyncExecManager {
 
     pub fn cancel(&self, job_id: &str) -> Result<AsyncJobRecord, String> {
         let target = job_id.trim();
-        let mut guard = self
-            .jobs
-            .lock()
-            .map_err(|_| "Khóa AsyncExecManager bị lỗi.".to_string())?;
-        let entry = guard
-            .get_mut(target)
-            .ok_or_else(|| format!("Không tìm thấy tác vụ nền `{target}`."))?;
-        if entry.record.status != AsyncJobStatus::Running {
-            return Ok(entry.record.clone());
+        let (record, changed) = {
+            let mut guard = self
+                .jobs
+                .lock()
+                .map_err(|_| "Khóa AsyncExecManager bị lỗi.".to_string())?;
+            let entry = guard
+                .get_mut(target)
+                .ok_or_else(|| format!("Không tìm thấy tác vụ nền `{target}`."))?;
+            if entry.record.status != AsyncJobStatus::Running {
+                (entry.record.clone(), false)
+            } else {
+                entry.record.status = AsyncJobStatus::Canceled;
+                entry.record.finished_at_ms = Some(unix_now_ms());
+                if let Some(tx) = entry.cancel_tx.take() {
+                    let _ = tx.send(());
+                }
+                (entry.record.clone(), true)
+            }
+        };
+        if changed {
+            self.emit_update(&record);
         }
-        entry.record.status = AsyncJobStatus::Canceled;
-        entry.record.finished_at_ms = Some(unix_now_ms());
-        if let Some(tx) = entry.cancel_tx.take() {
-            let _ = tx.send(());
-        }
-        Ok(entry.record.clone())
+        Ok(record)
     }
 
     /// Thực thi tool `async_exec` với các action: `start` (mặc định nếu có `cmd`), `list`, `status`, `cancel`.
@@ -359,6 +390,7 @@ impl AsyncExecManager {
                 },
             );
         }
+        self.emit_update(&record);
 
         let manager = self.clone();
         let job_id_task = job_id.clone();
@@ -403,23 +435,41 @@ impl AsyncExecManager {
 
             let elapsed_ms = started.elapsed().as_millis() as u64;
             let finished_at_ms = unix_now_ms();
-            if let Ok(mut guard) = manager.jobs.lock() {
-                if let Some(entry) = guard.get_mut(&job_id_task) {
-                    if entry.record.status == AsyncJobStatus::Canceled {
+            let updated_record = {
+                if let Ok(mut guard) = manager.jobs.lock() {
+                    if let Some(entry) = guard.get_mut(&job_id_task) {
+                        if entry.record.status == AsyncJobStatus::Canceled {
+                            entry.cancel_tx = None;
+                            return;
+                        }
+                        entry.record.status = final_status;
+                        entry.record.exit_code = exit_code;
+                        entry.record.output_tail = output_tail.clone();
+                        entry.record.finished_at_ms = Some(finished_at_ms);
+                        entry.record.elapsed_ms = Some(elapsed_ms);
                         entry.cancel_tx = None;
-                        return;
+                        Some(entry.record.clone())
+                    } else {
+                        None
                     }
-                    entry.record.status = final_status;
-                    entry.record.exit_code = exit_code;
-                    entry.record.output_tail = output_tail.clone();
-                    entry.record.finished_at_ms = Some(finished_at_ms);
-                    entry.record.elapsed_ms = Some(elapsed_ms);
-                    entry.cancel_tx = None;
+                } else {
+                    None
                 }
+            };
+            if let Some(rec) = updated_record.as_ref() {
+                manager.emit_update(rec);
             }
 
             if !should_callback {
                 return;
+            }
+
+            // Chờ gọn tối đa 30s nếu lượt chat gốc trên cùng thread chưa kết thúc để tránh tranh chấp `active_turns`.
+            for _ in 0..120 {
+                if !assistant.is_thread_turn_active(&ctx.thread_id) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
             }
 
             let elapsed_sec = format!("{:.1}s", (elapsed_ms as f64) / 1000.0);
@@ -436,9 +486,11 @@ impl AsyncExecManager {
 Lệnh: `{cmd_str}`\n\
 Trạng thái: `{}` | Mã thoát: `{exit_label}` | Thời gian: `{elapsed_sec}`\n\
 Output cuối:\n{shown_output}\n\n\
-Hãy tóm tắt ngắn gọn kết quả tác vụ nền này cho mình ngay trong cuộc trò chuyện hiện tại nhé.",
+Đây là kết quả hệ thống xử lý ngầm (không hiển thị như tin nhắn của người dùng). Hãy báo thẳng và tóm tắt ngắn gọn kết quả tác vụ nền này bằng tiếng Việt tự nhiên, không cần lặp lại khung thô `[KẾT QUẢ TÁC VỤ NỀN ...]`.",
                 final_status.as_label()
             );
+            let focus_text =
+                format!("Tác vụ nền {job_id_task} hoàn tất · Đang tổng hợp kết quả...");
 
             let chat_key = ctx
                 .thread_id
@@ -465,6 +517,8 @@ Hãy tóm tắt ngắn gọn kết quả tác vụ nền này cho mình ngay tro
                         builtin_tools: Some(desktop_tools),
                         default_delivery_chat_id: ctx.default_delivery_chat_id,
                         default_delivery_topic_id: ctx.default_delivery_topic_id,
+                        silent_user_prompt: true,
+                        initial_focus: Some(&focus_text),
                         ..AssistantChatOptions::default()
                     },
                 )
@@ -676,6 +730,7 @@ mod tests {
 
         let tid = "assistant:desk_origin_1";
         svc.record_thread_with_source(tid, "Luồng gốc", "desktop", "gemini/auto", None);
+        let mut rt_rx = svc.subscribe_realtime();
 
         let ctx = AsyncJobContext {
             thread_id: tid.into(),
@@ -723,9 +778,45 @@ mod tests {
         // Đảm bảo không làm mất source desktop gốc.
         assert_eq!(thread.source, "desktop");
         let msgs = store.list_messages(tid, None, 10).expect("msgs");
-        assert!(msgs
-            .iter()
-            .any(|m| m.role == "assistant" && m.content.contains("Tác vụ nền đã hoàn tất OK!")));
+        assert!(
+            !msgs.iter().any(|m| m.role == "user"),
+            "callback tác vụ nền không được tạo bong bóng tin nhắn user"
+        );
+        assert!(msgs.iter().any(|m| {
+            m.role == "assistant"
+                && m.source == "async_job"
+                && m.content.contains("Tác vụ nền đã hoàn tất OK!")
+        }));
+
+        let mut saw_running_ev = false;
+        let mut saw_completed_ev = false;
+        let mut saw_silent_turn_started = false;
+        while let Ok(ev) = rt_rx.try_recv() {
+            match ev {
+                AssistantRealtimeEvent::AsyncJobUpdated { job } => {
+                    if job.id == job_id && job.status == AsyncJobStatus::Running {
+                        saw_running_ev = true;
+                    }
+                    if job.id == job_id && job.status == AsyncJobStatus::Completed {
+                        saw_completed_ev = true;
+                    }
+                }
+                AssistantRealtimeEvent::TurnStarted {
+                    source,
+                    user_message,
+                    focus,
+                    ..
+                } if source == "async_job" => {
+                    assert!(user_message.is_none());
+                    assert!(focus.is_some());
+                    saw_silent_turn_started = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_running_ev, "phải phát AsyncJobUpdated(Running)");
+        assert!(saw_completed_ev, "phải phát AsyncJobUpdated(Completed)");
+        assert!(saw_silent_turn_started, "phải phát TurnStarted silent");
 
         let status_out = svc
             .async_jobs()

@@ -1006,6 +1006,9 @@ pub async fn execute_schedule_job(
         None,
     ));
 
+    let focus_label = format!("Lịch tự động «{}» · Đang xử lý ngầm...", job.title);
+    let workspace_override = is_reply_to_existing_thread.then_some(pre_cmd_workspace);
+
     let chat_res = tokio::time::timeout(
         Duration::from_secs(JOB_HARD_TIMEOUT_SECS),
         assistant.run_text_chat_with_options(
@@ -1020,6 +1023,10 @@ pub async fn execute_schedule_job(
                 builtin_tools: Some(desktop_tools),
                 default_delivery_chat_id: job.delivery_chat_id,
                 default_delivery_topic_id: job.delivery_topic_id,
+                workspace_override,
+                silent_user_prompt: true,
+                thread_title_override: Some(&job.title),
+                initial_focus: Some(&focus_label),
                 ..crate::AssistantChatOptions::default()
             },
         ),

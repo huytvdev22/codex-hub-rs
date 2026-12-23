@@ -1,7 +1,7 @@
 //! Các route Desktop Chat, Media Preview, Memory Search/Remember và Cron Schedules
 //! cho phân hệ Assistant (toàn bộ nằm dưới Bearer Auth + OpenAPI 3.0.3).
 
-use crate::schema::{hub_error_to_http, AdminActionResponse, OpenAiErrorEnvelope};
+use crate::schema::{hub_error_to_http, AdminActionResponse, OpenAiErrorBody, OpenAiErrorEnvelope};
 use crate::ApiAppState;
 use axum::extract::{Path, Query, State};
 use axum::http::{header, StatusCode};
@@ -16,8 +16,8 @@ use hub_assistant::media_inbox::{
 use hub_assistant::scheduler::{NewScheduleInput, ScheduleEntry};
 use hub_assistant::store::{MemorySearchBackend, SqliteFts5Backend};
 use hub_assistant::{
-    AssistantChatOptions, AssistantRealtimeEvent, AssistantTurnEvent, DesktopBuiltinTools,
-    MemoryTab, ToolExecutionRecord,
+    AssistantChatOptions, AssistantRealtimeEvent, AssistantTurnEvent, AsyncJobRecord,
+    DesktopBuiltinTools, MemoryTab, ToolExecutionRecord,
 };
 use hub_core::HubError;
 use hub_turn_engine::{LiveTurnEvent, LiveTurnPhase};
@@ -45,6 +45,8 @@ pub const ROUTE_ADMIN_ASST_SCHEDULES: &str = "/admin/assistant/schedules";
 pub const ROUTE_ADMIN_ASST_SCHEDULE_ITEM: &str = "/admin/assistant/schedules/{id}";
 pub const ROUTE_ADMIN_ASST_SCHEDULE_TOGGLE: &str = "/admin/assistant/schedules/{id}/toggle";
 pub const ROUTE_ADMIN_ASST_SCHEDULE_RUN: &str = "/admin/assistant/schedules/{id}/run";
+pub const ROUTE_ADMIN_ASST_ASYNC_JOBS: &str = "/admin/assistant/async-jobs";
+pub const ROUTE_ADMIN_ASST_ASYNC_JOB_CANCEL: &str = "/admin/assistant/async-jobs/{job_id}/cancel";
 
 fn err_resp(err: &HubError) -> Response {
     let (status, env) = hub_error_to_http(err);
@@ -1194,11 +1196,14 @@ pub async fn admin_assistant_events(
 
     // Gửi ảnh chụp trạng thái các lượt đang chạy ngay khi client vừa kết nối.
     let initial_snapshot = assistant.list_active_turns();
-    let _ = tx.send(
-        Event::default()
-            .event("snapshot")
-            .data(json!({ "activeTurns": initial_snapshot }).to_string()),
-    );
+    let initial_async_jobs: Vec<AsyncJobDto> = assistant
+        .list_active_async_jobs()
+        .into_iter()
+        .map(AsyncJobDto::from)
+        .collect();
+    let _ = tx.send(Event::default().event("snapshot").data(
+        json!({ "activeTurns": initial_snapshot, "asyncJobs": initial_async_jobs }).to_string(),
+    ));
 
     tokio::spawn(async move {
         loop {
@@ -1212,6 +1217,7 @@ pub async fn admin_assistant_events(
                             model,
                             started_at_ms,
                             user_message,
+                            focus,
                         }) => {
                             let payload = json!({
                                 "threadId": thread_id,
@@ -1220,6 +1226,7 @@ pub async fn admin_assistant_events(
                                 "model": model,
                                 "startedAtMs": started_at_ms,
                                 "userMessage": user_message.map(msg_record_to_dto),
+                                "focus": focus,
                             });
                             if tx.send(Event::default().event("turn_started").data(payload.to_string())).is_err() {
                                 break;
@@ -1315,12 +1322,25 @@ pub async fn admin_assistant_events(
                                 break;
                             }
                         }
+                        Ok(AssistantRealtimeEvent::AsyncJobUpdated { job }) => {
+                            let payload = json!({
+                                "job": AsyncJobDto::from(job),
+                            });
+                            if tx.send(Event::default().event("async_job_updated").data(payload.to_string())).is_err() {
+                                break;
+                            }
+                        }
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                             let snap = assistant.list_active_turns();
+                            let jobs: Vec<AsyncJobDto> = assistant
+                                .list_active_async_jobs()
+                                .into_iter()
+                                .map(AsyncJobDto::from)
+                                .collect();
                             if tx.send(
                                 Event::default()
                                     .event("snapshot")
-                                    .data(json!({ "activeTurns": snap }).to_string()),
+                                    .data(json!({ "activeTurns": snap, "asyncJobs": jobs }).to_string()),
                             ).is_err() {
                                 break;
                             }
@@ -1361,4 +1381,122 @@ pub async fn admin_assistant_events(
             .interval(std::time::Duration::from_secs(15))
             .text("ping"),
     )
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AsyncJobDto {
+    pub id: String,
+    pub thread_id: String,
+    pub cmd: String,
+    pub workdir: String,
+    #[serde(default)]
+    pub pid: Option<u32>,
+    pub status: String,
+    #[serde(default)]
+    pub exit_code: Option<i32>,
+    #[serde(default)]
+    pub output_tail: String,
+    pub started_at_ms: u64,
+    #[serde(default)]
+    pub finished_at_ms: Option<u64>,
+    #[serde(default)]
+    pub elapsed_ms: Option<u64>,
+    pub timeout_secs: u64,
+}
+
+impl From<AsyncJobRecord> for AsyncJobDto {
+    fn from(r: AsyncJobRecord) -> Self {
+        Self {
+            id: r.id,
+            thread_id: r.thread_id,
+            cmd: r.cmd,
+            workdir: r.workdir,
+            pid: r.pid,
+            status: r.status.as_label().to_string(),
+            exit_code: r.exit_code,
+            output_tail: r.output_tail,
+            started_at_ms: r.started_at_ms,
+            finished_at_ms: r.finished_at_ms,
+            elapsed_ms: r.elapsed_ms,
+            timeout_secs: r.timeout_secs,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct AsyncJobsListResponse {
+    pub object: String,
+    pub data: Vec<AsyncJobDto>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AsyncJobsQuery {
+    pub thread_id: Option<String>,
+    pub running_only: Option<bool>,
+}
+
+/// Liệt kê các tác vụ chạy nền (`async_exec`) của Assistant.
+#[utoipa::path(
+    get,
+    path = "/admin/assistant/async-jobs",
+    security(("BearerAuth" = [])),
+    params(
+        ("threadId" = Option<String>, Query, description = "Lọc theo thread_id"),
+        ("runningOnly" = Option<bool>, Query, description = "Chỉ trả về tác vụ đang chạy")
+    ),
+    responses(
+        (status = 200, description = "Danh sách tác vụ nền", body = AsyncJobsListResponse)
+    )
+)]
+pub async fn admin_list_async_jobs(
+    State(state): State<ApiAppState>,
+    Query(q): Query<AsyncJobsQuery>,
+) -> Response {
+    let mgr = state.assistant.async_jobs();
+    let filter = q.thread_id.as_deref();
+    let jobs = if q.running_only.unwrap_or(false) {
+        mgr.list_running(filter)
+    } else {
+        mgr.list(filter)
+    };
+    let data: Vec<AsyncJobDto> = jobs.into_iter().map(AsyncJobDto::from).collect();
+    Json(AsyncJobsListResponse {
+        object: "list".to_string(),
+        data,
+    })
+    .into_response()
+}
+
+/// Gửi yêu cầu hủy một tác vụ nền (`async_exec`).
+#[utoipa::path(
+    post,
+    path = "/admin/assistant/async-jobs/{job_id}/cancel",
+    security(("BearerAuth" = [])),
+    params(("job_id" = String, Path, description = "ID tác vụ nền")),
+    responses(
+        (status = 200, description = "Đã gửi yêu cầu hủy tác vụ nền", body = AsyncJobDto),
+        (status = 404, description = "Không tìm thấy tác vụ nền", body = OpenAiErrorEnvelope)
+    )
+)]
+pub async fn admin_cancel_async_job(
+    State(state): State<ApiAppState>,
+    Path(job_id): Path<String>,
+) -> Response {
+    match state.assistant.async_jobs().cancel(&job_id) {
+        Ok(rec) => Json(AsyncJobDto::from(rec)).into_response(),
+        Err(msg) => (
+            StatusCode::NOT_FOUND,
+            Json(OpenAiErrorEnvelope {
+                error: OpenAiErrorBody {
+                    message: msg,
+                    error_type: "invalid_request_error".to_string(),
+                    code: "async_job_not_found".to_string(),
+                    retryable: false,
+                },
+            }),
+        )
+            .into_response(),
+    }
 }

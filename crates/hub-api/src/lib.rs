@@ -15,9 +15,10 @@ pub mod sse;
 pub mod workspace_routes;
 
 pub use assistant_chat_routes::{
-    ROUTE_ADMIN_ASST_CHAT_SEND, ROUTE_ADMIN_ASST_CHAT_STOP, ROUTE_ADMIN_ASST_EVENTS,
-    ROUTE_ADMIN_ASST_MEDIA, ROUTE_ADMIN_ASST_MEMORY_REMEMBER, ROUTE_ADMIN_ASST_MEMORY_SEARCH,
-    ROUTE_ADMIN_ASST_SCHEDULES, ROUTE_ADMIN_ASST_SCHEDULE_ITEM, ROUTE_ADMIN_ASST_SCHEDULE_RUN,
+    ROUTE_ADMIN_ASST_ASYNC_JOBS, ROUTE_ADMIN_ASST_ASYNC_JOB_CANCEL, ROUTE_ADMIN_ASST_CHAT_SEND,
+    ROUTE_ADMIN_ASST_CHAT_STOP, ROUTE_ADMIN_ASST_EVENTS, ROUTE_ADMIN_ASST_MEDIA,
+    ROUTE_ADMIN_ASST_MEMORY_REMEMBER, ROUTE_ADMIN_ASST_MEMORY_SEARCH, ROUTE_ADMIN_ASST_SCHEDULES,
+    ROUTE_ADMIN_ASST_SCHEDULE_ITEM, ROUTE_ADMIN_ASST_SCHEDULE_RUN,
     ROUTE_ADMIN_ASST_SCHEDULE_TOGGLE, ROUTE_ADMIN_ASST_THREAD_CREATE,
     ROUTE_ADMIN_ASST_THREAD_MESSAGES, ROUTE_ADMIN_ASST_THREAD_PATCH,
 };
@@ -539,6 +540,14 @@ pub fn build_router(state: ApiAppState) -> Router {
         .route(
             ROUTE_ADMIN_ASST_SCHEDULE_RUN,
             post(assistant_chat_routes::admin_run_schedule_now),
+        )
+        .route(
+            ROUTE_ADMIN_ASST_ASYNC_JOBS,
+            get(assistant_chat_routes::admin_list_async_jobs),
+        )
+        .route(
+            ROUTE_ADMIN_ASST_ASYNC_JOB_CANCEL,
+            post(assistant_chat_routes::admin_cancel_async_job),
         )
         .route(
             ROUTE_ADMIN_ASSISTANT_MEMORY,
@@ -2699,6 +2708,7 @@ mod tests {
         let text = String::from_utf8_lossy(&bytes);
         assert!(text.contains("event: snapshot"), "first frame: {text}");
         assert!(text.contains("activeTurns"), "first frame: {text}");
+        assert!(text.contains("asyncJobs"), "first frame: {text}");
 
         let _ = fs::remove_dir_all(&tmp);
     }
