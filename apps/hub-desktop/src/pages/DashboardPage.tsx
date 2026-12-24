@@ -5,7 +5,6 @@ import {
   ArrowRight,
   Bot,
   Eye,
-  EyeOff,
   LogIn,
   RefreshCw,
   Square,
@@ -23,8 +22,6 @@ import {
 import {
   DashboardAlert,
   DashboardLiveTurn,
-  DashboardProfileHealth,
-  DashboardRecentEvent,
   DashboardSnapshot,
   DashboardStreamState,
   DiagnosticEntry,
@@ -70,18 +67,6 @@ function formatUptime(sec: number): string {
   return `${m}m ${sec % 60}s`;
 }
 
-function formatClock(ms: number): string {
-  try {
-    return new Date(ms).toLocaleTimeString([], {
-      hour: "2-digit",
-      minute: "2-digit",
-      second: "2-digit",
-    });
-  } catch {
-    return "—";
-  }
-}
-
 function phaseLabelKey(phase: string): MessageKey {
   switch (phase) {
     case "queued":
@@ -103,27 +88,6 @@ function phaseLabelKey(phase: string): MessageKey {
   }
 }
 
-function eventStatusMeta(ev: DashboardRecentEvent, t: (k: MessageKey) => string) {
-  const s = ev.status.toLowerCase();
-  if (s === "blocked" || ev.category === "blocked" || ev.category === "quota") {
-    return { cls: "cooldown", label: t("dash.status.blocked") };
-  }
-  if (s !== "ok") {
-    return { cls: "error", label: t("dash.status.err") };
-  }
-  if (!ev.hasEnvelope) {
-    return { cls: "neutral", label: t("dash.status.noEnv") };
-  }
-  return { cls: "ready", label: t("dash.status.ok") };
-}
-
-function profileBadgeClass(status: string): string {
-  if (status === "ready") return "ready";
-  if (status === "paused") return "paused";
-  if (status === "blocked" || status === "signed_out") return "error";
-  return "cooldown";
-}
-
 export function DashboardPage({
   notify,
   gatewayStartupError,
@@ -132,16 +96,15 @@ export function DashboardPage({
   onNavigate,
   onOpenSettings,
   onOpenMonitoringTab,
-  onOpenDiagnostic,
 }: {
   notify: (msg: string) => void;
   gatewayStartupError?: string | null;
   embedded?: boolean;
   onStreamStateChange?: (st: DashboardStreamState) => void;
   onNavigate: (route: AppRoute) => void;
-  onOpenSettings?: (section: "profiles" | "models" | "assistant") => void;
-  onOpenMonitoringTab?: (tab: "usage" | "performance" | "diagnostics") => void;
-  onOpenDiagnostic: (rpId: string) => void;
+  onOpenSettings?: (section: "providers" | "profiles" | "models" | "assistant") => void;
+  onOpenMonitoringTab?: (tab: "profiles" | "usage" | "performance" | "diagnostics") => void;
+  onOpenDiagnostic?: (rpId: string) => void;
 }) {
   const { lang, t } = useI18n();
   const isVi = lang === "vi";
@@ -319,7 +282,7 @@ export function DashboardPage({
         notify(`Đã kiểm tra lại hạn mức ${alert.provider}/${alert.profileId}.`);
         await manualRefresh();
       } else {
-        if (onOpenSettings) onOpenSettings("profiles");
+        if (onOpenSettings) onOpenSettings("providers");
         else onNavigate("settings");
       }
     } catch (e) {
@@ -367,36 +330,6 @@ export function DashboardPage({
       notify(res.message);
     } catch (e) {
       notify(`Lỗi hủy tất cả: ${(e as Error).message}`);
-    } finally {
-      setBusyKey(null);
-    }
-  };
-
-  const handleToggleBrowserProfile = async (p: DashboardProfileHealth) => {
-    const isHeaded = p.windowMode === "headed";
-    const nextMode = isHeaded ? "headless-new" : "headed";
-    setBusyKey(`mode:${p.provider}/${p.id}`);
-    try {
-      const res = await hubApi.setWindowMode(p.provider, p.id, nextMode);
-      notify(res.message);
-      await manualRefresh();
-    } catch (e) {
-      notify(
-        `${isHeaded ? "Lỗi ẩn trình duyệt" : "Lỗi mở trình duyệt"}: ${(e as Error).message}`,
-      );
-    } finally {
-      setBusyKey(null);
-    }
-  };
-
-  const handleRefreshProfile = async (p: DashboardProfileHealth) => {
-    setBusyKey(`lim:${p.provider}/${p.id}`);
-    try {
-      await hubApi.refreshLimits(p.provider, p.id, false);
-      notify(`Đã làm mới hạn mức ${p.provider}/${p.id}.`);
-      await manualRefresh();
-    } catch (e) {
-      notify(`Lỗi làm mới ${p.provider}/${p.id}: ${(e as Error).message}`);
     } finally {
       setBusyKey(null);
     }
@@ -506,14 +439,25 @@ export function DashboardPage({
           </div>
         </div>
 
-        <div className="dash-kpi">
-          <div className="stat-label">{t("dash.kpi.liveTurns")}</div>
+        <div className={`dash-kpi ${liveTurns.length > 0 ? "is-live" : ""}`}>
+          <div className="dash-kpi-head">
+            <span className="stat-label">
+              {isVi ? "Luồng trực tiếp" : t("dash.kpi.liveTurns")}
+            </span>
+            {liveTurns.length > 0 && <span className="mon-live-dot" aria-hidden="true" />}
+          </div>
           <div className="dash-kpi-value">
             {runningCount} {t("dash.kpi.running")} · {queuedCount} {t("dash.kpi.queued")}
           </div>
           <div className="dash-kpi-sub">
             {`${t("dash.kpi.queueCap")}: ${snap?.gateway.maxConcurrentTurnsPerProfile ?? 1}/profile`}
-            {liveTurns.length === 0 ? (isVi ? " · Đang rảnh" : " · Idle") : ""}
+            {liveTurns.length === 0
+              ? isVi
+                ? " · Đang rảnh"
+                : " · Idle"
+              : isVi
+                ? " · Đang xử lý"
+                : " · Processing"}
           </div>
         </div>
 
@@ -547,14 +491,18 @@ export function DashboardPage({
 
       {/* 3. Live Turns & Queue — Chỉ bung card khi thực sự có turn đang chạy/chờ */}
       {liveTurns.length > 0 && (
-        <div className="card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-          <div className="between">
+        <div className="card mon-live-card">
+          <div className="between mon-live-head">
             <div className="row" style={{ gap: 8 }}>
-              <Activity size={16} />
-              <strong>{t("dash.live.title")}</strong>
-              <span className="badge neutral">{liveTurns.length}</span>
+              <span className="mon-live-dot" aria-hidden="true" />
+              <Activity size={15} />
+              <strong>
+                {isVi ? "Luồng đang xử lý & Hàng đợi" : t("dash.live.title")}
+              </strong>
+              <span className="badge mon-badge-primary">{liveTurns.length}</span>
             </div>
             <button
+              type="button"
               className="btn danger"
               disabled={busyKey === "cancel-all"}
               onClick={() => void handleCancelAll()}
@@ -572,24 +520,33 @@ export function DashboardPage({
               const liveElapsed = Math.max(turn.elapsedMs, nowTick - turn.startedAtMs);
               return (
                 <div key={turn.turnId} className="turn-item">
-                  <div className="between">
-                    <div className="row" style={{ gap: 8 }}>
-                      <span className="mono" style={{ color: "var(--text-primary)" }}>
+                  <div className="between" style={{ gap: 8, flexWrap: "wrap" }}>
+                    <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
+                      <span className="mono" style={{ fontWeight: 600, color: "var(--text-primary)" }}>
                         {turn.provider}/{turn.profileId}
                       </span>
-                      <span className="badge neutral">{turn.modelSlug}</span>
-                      <span className="badge neutral">{turn.clientType}</span>
-                      {turn.queuePosition != null && (
-                        <span className="badge cooldown">
+                      <span className="badge neutral mono">{turn.modelSlug}</span>
+                      <span className="badge neutral mono">{turn.clientType}</span>
+                      {turn.queuePosition != null ? (
+                        <span className="badge warning">
                           {t("dash.live.queuePos")} #{turn.queuePosition}
+                        </span>
+                      ) : (
+                        <span className="badge mon-badge-primary">
+                          {isVi
+                            ? `Pha ${activeIdx + 1}/7 · ${t(phaseLabelKey(TURN_PHASES[activeIdx]))}`
+                            : `Phase ${activeIdx + 1}/7 · ${t(phaseLabelKey(TURN_PHASES[activeIdx]))}`}
                         </span>
                       )}
                     </div>
                     <div className="row" style={{ gap: 8 }}>
-                      <span className="mono">{formatDurationMs(liveElapsed)}</span>
+                      <span className="mono" style={{ fontVariantNumeric: "tabular-nums" }}>
+                        {formatDurationMs(liveElapsed)}
+                      </span>
                       <button
+                        type="button"
                         className="btn danger"
-                        style={{ height: 26, padding: "0 8px", fontSize: 11 }}
+                        style={{ height: 26, padding: "0 10px", fontSize: 11.5 }}
                         disabled={busyKey === `cancel:${turn.turnId}`}
                         onClick={() => void handleCancelTurn(turn.turnId)}
                       >
@@ -746,189 +703,69 @@ export function DashboardPage({
         </div>
       </div>
 
-      {/* 5. 2 cột song song: Sức khỏe Profiles & Phân rã độ trễ */}
-      <div className="dash-split">
-        <div className="card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-          <div className="between">
-            <strong>{t("dash.profiles.title")}</strong>
-            <button
-              className="btn"
-              style={{ height: 26, padding: "0 8px", fontSize: 12 }}
-              onClick={() =>
-                onOpenSettings ? onOpenSettings("profiles") : onNavigate("settings")
-              }
-            >
-              {t("dash.profiles.openSetup")} <ArrowRight size={12} />
-            </button>
-          </div>
-          {!snap || snap.profiles.length === 0 ? (
-            <div style={{ color: "var(--text-tertiary)", fontSize: 13 }}>
-              {t("dash.profiles.empty")}
-            </div>
-          ) : (
-            <div className="metric-list">
-              {snap.profiles.map((p) => (
-                <div key={`${p.provider}/${p.id}`} className="metric-row" style={{ gap: 10 }}>
-                  <div style={{ minWidth: 0, display: "flex", flexDirection: "column", gap: 2 }}>
-                    <div className="row" style={{ gap: 6 }}>
-                      <span className="mono" style={{ color: "var(--text-primary)" }}>
-                        {p.provider}/{p.id}
-                      </span>
-                      <span className={`badge ${profileBadgeClass(p.status)}`}>{p.status}</span>
-                      {p.sessionRefreshDue && <span className="badge cooldown">48h</span>}
-                    </div>
-                    <div className="dash-kpi-sub">
-                      {`${p.activeTabs} ${t("dash.profiles.tabs")}`}
-                      {p.resetAtMs
-                        ? ` · ${t("dash.profiles.resetAt")} ${formatClock(p.resetAtMs)}`
-                        : ""}
-                    </div>
-                  </div>
-                  <div className="row" style={{ gap: 6, flexShrink: 0 }}>
-                    <button
-                      type="button"
-                      className={`dash-icon-btn ${p.windowMode === "headed" ? "active" : ""}`}
-                      title={
-                        p.windowMode === "headed"
-                          ? t("dash.action.hideBrowser")
-                          : t("dash.action.showBrowser")
-                      }
-                      aria-label={
-                        p.windowMode === "headed"
-                          ? t("dash.action.hideBrowser")
-                          : t("dash.action.showBrowser")
-                      }
-                      disabled={busyKey !== null}
-                      onClick={() => void handleToggleBrowserProfile(p)}
-                    >
-                      {p.windowMode === "headed" ? <EyeOff size={13} /> : <Eye size={13} />}
-                    </button>
-                    <button
-                      type="button"
-                      className="dash-icon-btn"
-                      title={t("common.refresh")}
-                      aria-label={t("common.refresh")}
-                      disabled={busyKey !== null}
-                      onClick={() => void handleRefreshProfile(p)}
-                    >
-                      <RefreshCw size={12} />
-                    </button>
-                  </div>
-                </div>
-              ))}
-            </div>
-          )}
-        </div>
-
-        <div className="card" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+      {/* 5. Hàng cuối cân đối: Phân rã độ trễ & Trợ lý / Telegram */}
+      <div className="mon-overview-bottom">
+        <div className="card mon-bottom-card">
           <div className="between">
             <strong>{isVi ? "Phân rã độ trễ trung bình" : "Average latency breakdown"}</strong>
             <button
-              className="btn"
-              style={{ height: 26, padding: "0 8px", fontSize: 12 }}
+              type="button"
+              className="btn eco-compact-btn"
               onClick={() =>
                 onOpenMonitoringTab ? onOpenMonitoringTab("performance") : onNavigate("monitor")
               }
             >
-              {isVi ? "Mở Performance" : "Open Performance"} <ArrowRight size={12} />
+              {isVi ? "Mở Hiệu năng" : "Open Performance"} <ArrowRight size={12} />
             </button>
           </div>
           <PhaseBreakdownBar entries={perfHistory} isVi={isVi} />
-          <div className="dash-assistant-strip">
-            <div className="row" style={{ gap: 6, color: "var(--text-secondary)" }}>
-              <Bot size={14} />
-              <span>{t("dash.res.assistant")}</span>
-            </div>
-            <div className="row" style={{ gap: 6 }}>
-              {snap && (
-                <>
-                  <span className={`badge ${snap.assistant.enabled ? "ready" : "paused"}`}>
-                    {snap.assistant.enabled ? t("dash.res.on") : t("dash.res.off")}
-                  </span>
-                  <span
-                    className={`badge ${snap.assistant.telegramRunning ? "ready" : "neutral"}`}
-                  >
-                    {snap.assistant.telegramRunning
-                      ? t("dash.res.tgRunning")
-                      : t("dash.res.tgStopped")}
-                  </span>
-                  <span className="mono" style={{ fontSize: 11.5 }}>
-                    {snap.assistant.threadsCount} {t("dash.res.threads")}
-                  </span>
-                </>
-              )}
-              <button
-                className="btn"
-                style={{ height: 24, padding: "0 8px", fontSize: 11 }}
-                onClick={() =>
-                  onOpenSettings ? onOpenSettings("assistant") : onNavigate("assistant")
-                }
-              >
-                {t("dash.res.openAssistant")}
-              </button>
-            </div>
-          </div>
-        </div>
-      </div>
-
-      {/* 6. Sự kiện gần nhất (8 dòng) */}
-      <div className="card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-        <div className="between">
-          <strong>{t("dash.events.title")}</strong>
-          <button
-            className="btn"
-            style={{ height: 26, padding: "0 8px", fontSize: 12 }}
-            onClick={() =>
-              onOpenMonitoringTab ? onOpenMonitoringTab("diagnostics") : onNavigate("monitor")
-            }
-          >
-            {t("dash.events.openDiag")} <ArrowRight size={12} />
-          </button>
         </div>
 
-        {!snap || snap.recentEvents.length === 0 ? (
-          <div style={{ color: "var(--text-tertiary)", fontSize: 13 }}>
-            {t("dash.events.empty")}
+        <div className="card mon-bottom-card">
+          <div className="between">
+            <div className="row" style={{ gap: 7 }}>
+              <Bot size={15} />
+              <strong>{isVi ? "Trợ lý & Telegram" : t("dash.res.assistant")}</strong>
+            </div>
+            <button
+              type="button"
+              className="btn eco-compact-btn"
+              onClick={() =>
+                onOpenSettings ? onOpenSettings("assistant") : onNavigate("assistant")
+              }
+            >
+              {isVi ? "Mở Trợ lý" : t("dash.res.openAssistant")} <ArrowRight size={12} />
+            </button>
           </div>
-        ) : (
-          <div className="table-wrap">
-            <table className="table">
-              <thead>
-                <tr>
-                  <th>{t("dash.events.colTime")}</th>
-                  <th>{t("dash.events.colStatus")}</th>
-                  <th>{t("dash.events.colProfile")}</th>
-                  <th>{t("dash.events.colModel")}</th>
-                  <th>{t("dash.events.colDuration")}</th>
-                  <th>{t("dash.events.colSource")}</th>
-                </tr>
-              </thead>
-              <tbody>
-                {snap.recentEvents.map((ev) => {
-                  const meta = eventStatusMeta(ev, t);
-                  return (
-                    <tr
-                      key={ev.rpId}
-                      className="event-row"
-                      onClick={() => onOpenDiagnostic(ev.rpId)}
-                    >
-                      <td className="mono">{formatClock(ev.timestampMs)}</td>
-                      <td>
-                        <span className={`badge ${meta.cls}`}>{meta.label}</span>
-                      </td>
-                      <td className="mono">
-                        {ev.provider}/{ev.profileId}
-                      </td>
-                      <td className="mono">{ev.modelSlug}</td>
-                      <td className="mono">{formatDurationMs(ev.totalMs)}</td>
-                      <td className="mono">{ev.extractionSource ?? ev.category}</td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
+          <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
+            {snap ? (
+              <>
+                <span className={`badge ${snap.assistant.enabled ? "ready" : "neutral"}`}>
+                  {isVi
+                    ? `Trợ lý: ${snap.assistant.enabled ? "Bật" : "Tắt"}`
+                    : snap.assistant.enabled
+                      ? t("dash.res.on")
+                      : t("dash.res.off")}
+                </span>
+                <span className={`badge ${snap.assistant.telegramRunning ? "ready" : "neutral"}`}>
+                  {snap.assistant.telegramRunning
+                    ? t("dash.res.tgRunning")
+                    : t("dash.res.tgStopped")}
+                </span>
+                <span className="badge neutral mono">
+                  {snap.assistant.threadsCount} {t("dash.res.threads")}
+                </span>
+              </>
+            ) : (
+              <span className="badge neutral">—</span>
+            )}
           </div>
-        )}
+          <div className="dash-kpi-sub">
+            {isVi
+              ? "Theo dõi phiên trò chuyện, lịch Cron và đồng bộ Telegram Bridge."
+              : "Monitor conversations, scheduled Cron jobs, and Telegram Bridge status."}
+          </div>
+        </div>
       </div>
     </div>
   );

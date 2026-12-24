@@ -532,8 +532,9 @@ export function LiveResourceSparkline({
 
   const w = 340;
   const h = 76;
-  const padX = 2;
-  const padY = 6;
+  const padL = 38;
+  const padR = 4;
+  const padY = 8;
   const min = Math.min(...series);
   const max = Math.max(...series);
   const rawSpan = max - min;
@@ -545,13 +546,15 @@ export function LiveResourceSparkline({
   const floor = Math.max(0, mid - paddedSpan * 0.55);
   const ceil = floor + paddedSpan;
   const effSpan = Math.max(ceil - floor, 1);
+  const ceilLabel = mode === "ram" ? `${Math.round(ceil)}` : `${Math.round(ceil)}%`;
+  const floorLabel = mode === "ram" ? `${Math.round(floor)}` : `${Math.round(floor)}%`;
 
   const pts = series.map((v, i) => ({
-    x: padX + (i / (series.length - 1)) * (w - padX * 2),
+    x: padL + (i / (series.length - 1)) * (w - padL - padR),
     y: h - padY - Math.min(1, Math.max(0, (v - floor) / effSpan)) * (h - padY * 2),
   }));
   const linePath = buildSmoothPath(pts);
-  const areaPath = `${linePath} L ${pts[pts.length - 1].x.toFixed(1)} ${h} L ${pts[0].x.toFixed(1)} ${h} Z`;
+  const areaPath = `${linePath} L ${pts[pts.length - 1].x.toFixed(1)} ${h - padY} L ${pts[0].x.toFixed(1)} ${h - padY} Z`;
 
   const totalMb = Math.max(0.1, rustMb + webviewMb + chromeMb);
   const rustPct = clampPct((rustMb / totalMb) * 100);
@@ -563,10 +566,32 @@ export function LiveResourceSparkline({
       <svg className="chart-svg" viewBox={`0 0 ${w} ${h}`} role="img" aria-label="Live resource curve">
         <defs>
           <linearGradient id={gradId} x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0%" stopColor="var(--primary)" stopOpacity="0.28" />
+            <stop offset="0%" stopColor="var(--primary)" stopOpacity="0.24" />
             <stop offset="100%" stopColor="var(--primary)" stopOpacity="0.02" />
           </linearGradient>
         </defs>
+        <line x1={padL} x2={w - padR} y1={padY} y2={padY} stroke="var(--border-light)" strokeDasharray="3 3" />
+        <line x1={padL} x2={w - padR} y1={h - padY} y2={h - padY} stroke="var(--border)" />
+        <text
+          x={padL - 5}
+          y={padY + 3.5}
+          textAnchor="end"
+          fontSize="9.5"
+          fill="var(--text-tertiary)"
+          style={{ fontFamily: "var(--font-mono)" }}
+        >
+          {ceilLabel}
+        </text>
+        <text
+          x={padL - 5}
+          y={h - padY + 3}
+          textAnchor="end"
+          fontSize="9.5"
+          fill="var(--text-tertiary)"
+          style={{ fontFamily: "var(--font-mono)" }}
+        >
+          {floorLabel}
+        </text>
         <path d={areaPath} fill={`url(#${gradId})`} />
         <path d={linePath} fill="none" stroke="var(--primary)" strokeWidth={2} strokeLinecap="round" />
       </svg>
