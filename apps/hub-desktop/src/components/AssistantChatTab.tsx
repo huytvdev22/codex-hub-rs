@@ -11,6 +11,7 @@ import {
   useState,
 } from "react";
 import {
+  AlertCircle,
   ArrowDown,
   ArrowUp,
   Bot,
@@ -208,30 +209,45 @@ function parseToolSummary(raw?: string | null): {
 function mergeMessagesById(
   existing: AssistantMessageItem[],
   incoming: AssistantMessageItem[],
+  resolvedOptimisticId?: number,
 ): AssistantMessageItem[] {
   const map = new Map<number, AssistantMessageItem>();
+  const pendingLocal: AssistantMessageItem[] = [];
   for (const m of existing) {
-    if (m.id > 0) map.set(m.id, m);
+    if (m.id > 0) {
+      map.set(m.id, m);
+    } else if (
+      m.id !== resolvedOptimisticId &&
+      (m.sendStatus === "error" || m.sendStatus === "sending")
+    ) {
+      pendingLocal.push(m);
+    }
   }
   for (const m of incoming) {
     map.set(m.id, m);
   }
-  return Array.from(map.values()).sort((a, b) => a.id - b.id);
+  const merged = Array.from(map.values()).sort((a, b) => a.id - b.id);
+  return pendingLocal.length > 0 ? [...merged, ...pendingLocal] : merged;
 }
 
 const MediaAttachment = memo(function MediaAttachment({
   att,
   onPreview,
+  uploading = false,
+  error = false,
 }: {
   att: ChatAttachmentItem;
   onPreview: (url: string, name: string) => void;
+  uploading?: boolean;
+  error?: boolean;
 }) {
   const [blobUrl, setBlobUrl] = useState<string | null>(null);
   const [failed, setFailed] = useState(false);
   const isImage = att.kind === "image" || att.mimeType?.startsWith("image/");
+  const displayUrl = att.previewUrl || blobUrl;
 
   useEffect(() => {
-    if (!isImage) return;
+    if (!isImage || att.previewUrl || !att.relativePath) return;
     let active = true;
     let created: string | null = null;
     fetchAssistantMediaBlobUrl(att.relativePath)
@@ -250,7 +266,7 @@ const MediaAttachment = memo(function MediaAttachment({
       active = false;
       if (created) URL.revokeObjectURL(created);
     };
-  }, [att.relativePath, isImage]);
+  }, [att.previewUrl, att.relativePath, isImage]);
 
   if (!isImage) {
     return (
@@ -262,7 +278,7 @@ const MediaAttachment = memo(function MediaAttachment({
     );
   }
 
-  if (failed) {
+  if (failed && !displayUrl) {
     return (
       <div className="chat-file-chip">
         <ImagePlus size={14} />
@@ -274,14 +290,24 @@ const MediaAttachment = memo(function MediaAttachment({
   return (
     <button
       type="button"
-      className="chat-img-thumb-btn"
-      onClick={() => blobUrl && onPreview(blobUrl, att.fileName)}
+      className={`chat-img-thumb-btn${error ? " is-error" : ""}`}
+      onClick={() => displayUrl && onPreview(displayUrl, att.fileName)}
       title={att.caption ?? att.fileName}
     >
-      {blobUrl ? (
-        <img src={blobUrl} alt={att.caption ?? att.fileName} className="chat-img-thumb" />
+      {displayUrl ? (
+        <img src={displayUrl} alt={att.caption ?? att.fileName} className="chat-img-thumb" />
       ) : (
         <div className="chat-img-skeleton" />
+      )}
+      {uploading && (
+        <div className="chat-img-overlay" aria-hidden="true">
+          <Loader2 size={18} className="spin" />
+        </div>
+      )}
+      {!uploading && error && (
+        <div className="chat-img-overlay is-error" aria-hidden="true">
+          <AlertCircle size={18} />
+        </div>
       )}
     </button>
   );
@@ -322,6 +348,8 @@ const MessageRow = memo(function MessageRow({
   onPreview,
   onRegenerate,
   onReusePrompt,
+  onRetrySend,
+  onDismissFailed,
   onOpenFileLink,
   onViewChanges,
 }: {
@@ -339,6 +367,8 @@ const MessageRow = memo(function MessageRow({
   onPreview: (url: string, name: string) => void;
   onRegenerate: (messageId: number) => void;
   onReusePrompt: (text: string) => void;
+  onRetrySend?: (msg: AssistantMessageItem) => void;
+  onDismissFailed?: (msgId: number) => void;
   onOpenFileLink: (target: FileLinkTarget) => void;
   onViewChanges: (opts?: { scope?: "session" | "git"; files?: string[] }) => void;
 }) {
@@ -452,11 +482,51 @@ const MessageRow = memo(function MessageRow({
             <div className="chat-att-grid">
               {m.attachments.map((att, idx) => (
                 <MediaAttachment
-                  key={`${att.relativePath}-${idx}`}
+                  key={`${att.relativePath || att.fileName}-${idx}`}
                   att={att}
                   onPreview={onPreview}
+                  uploading={m.sendStatus === "sending"}
+                  error={m.sendStatus === "error"}
                 />
               ))}
+            </div>
+          )}
+
+          {m.sendStatus === "sending" && m.attachments && m.attachments.length > 0 && (
+            <div className="chat-img-uploading-hint">
+              <Loader2 size={12} className="spin" />
+              <span>{isVi ? "Đang tải ảnh lên..." : "Uploading image(s)..."}</span>
+            </div>
+          )}
+
+          {m.sendStatus === "error" && (
+            <div className="chat-msg-error-bar" role="alert">
+              <AlertCircle size={13} />
+              <span className="chat-msg-error-text">
+                {m.sendError || (isVi ? "Gửi tin nhắn thất bại." : "Failed to send message.")}
+              </span>
+              <div className="chat-msg-error-actions">
+                {onRetrySend && m.retryPayload && (
+                  <button
+                    type="button"
+                    className="chat-msg-error-btn"
+                    onClick={() => onRetrySend(m)}
+                  >
+                    <RotateCcw size={11} />
+                    <span>{isVi ? "Thử lại" : "Retry"}</span>
+                  </button>
+                )}
+                {onDismissFailed && (
+                  <button
+                    type="button"
+                    className="chat-msg-error-btn"
+                    title={isVi ? "Xóa tin nhắn lỗi" : "Remove failed message"}
+                    onClick={() => onDismissFailed(m.id)}
+                  >
+                    <X size={11} />
+                  </button>
+                )}
+              </div>
             </div>
           )}
 
@@ -2613,13 +2683,14 @@ export function AssistantChatTab({
       imagesOverride?: DesktopImageInput[];
       skillsOverride?: string[];
       targetThreadOverride?: string;
+      isRetry?: boolean;
     },
   ) => {
     const raw = (overrideText ?? composerText).trim();
     const imagesDraft = opts?.imagesOverride ?? pendingImages;
     if (!raw && imagesDraft.length === 0) return;
 
-    if (!opts?.bypassQueue && raw.startsWith("/")) {
+    if (!opts?.bypassQueue && !opts?.isRetry && raw.startsWith("/")) {
       const handled = await executeSlashCommand(raw);
       if (handled) return;
     }
@@ -2661,20 +2732,47 @@ export function AssistantChatTab({
     manualStopThreadsRef.current.delete(targetThreadId);
     const imagesToSend = [...imagesDraft];
     const mentionedSkills = extractMentionedSkills(raw, enabledSkills);
-    const skillsToSend = Array.from(
-      new Set([...(opts?.skillsOverride ?? selectedSkills), ...mentionedSkills]),
-    );
+    const skillsToSend = opts?.isRetry
+      ? [...(opts.skillsOverride ?? [])]
+      : Array.from(
+          new Set([...(opts?.skillsOverride ?? selectedSkills), ...mentionedSkills]),
+        );
     const optimisticId = -Date.now();
+    const optimisticAttachments: ChatAttachmentItem[] = imagesToSend.map((img, idx) => ({
+      relativePath: "",
+      fileName: img.name || `image-${idx + 1}.png`,
+      kind: "image",
+      mimeType: img.mimeType || "image/png",
+      sizeBytes: 0,
+      previewUrl: img.dataUrl,
+    }));
     const optimisticUser: AssistantMessageItem = {
       id: optimisticId,
       threadId: targetThreadId,
       role: "user",
       source: "desktop",
       content: raw || (isVi ? "Hãy xem ảnh đính kèm." : "Please inspect the attached image(s)."),
-      attachments: [],
+      attachments: optimisticAttachments,
       model: selectedModel,
       reasoningEffort: selectedEffort || null,
       createdAtMs: Date.now(),
+      sendStatus: optimisticAttachments.length > 0 ? "sending" : undefined,
+      sendError: null,
+      retryPayload: {
+        message: raw,
+        images: imagesToSend,
+        skillNames: skillsToSend,
+      },
+    };
+
+    const markOptimisticError = (msg: string) => {
+      setMessages((prev) =>
+        prev.map((item) =>
+          item.id === optimisticId
+            ? { ...item, sendStatus: "error", sendError: msg }
+            : item,
+        ),
+      );
     };
 
     const updateLocalTurn = (patch: (cur: LiveTurnState) => LiveTurnState) => {
@@ -2704,9 +2802,11 @@ export function AssistantChatTab({
         }),
       );
     }
-    setComposerText("");
-    setSlashDismissed(false);
-    setPendingImages([]);
+    if (!opts?.isRetry) {
+      setComposerText("");
+      setSlashDismissed(false);
+      setPendingImages([]);
+    }
     setLocalLiveByThread((prev) => ({
       ...prev,
       [targetThreadId]: {
@@ -2761,6 +2861,23 @@ export function AssistantChatTab({
               tools: [...cur.tools, ev],
             }));
           },
+          onUserAttachments: (atts) => {
+            setMessages((prev) =>
+              prev.map((item) => {
+                if (item.id !== optimisticId) return item;
+                const mergedAtts = atts.map((serverAtt, idx) => ({
+                  ...serverAtt,
+                  previewUrl: item.attachments[idx]?.previewUrl ?? null,
+                }));
+                return {
+                  ...item,
+                  sendStatus: undefined,
+                  sendError: null,
+                  attachments: mergedAtts.length > 0 ? mergedAtts : item.attachments,
+                };
+              }),
+            );
+          },
           onAttachment: (att) => {
             updateLocalTurn((cur) => ({ ...cur, attachments: [...cur.attachments, att] }));
           },
@@ -2768,13 +2885,16 @@ export function AssistantChatTab({
             if (targetThreadId && activeThreadIdRef.current === targetThreadId) {
               try {
                 const res = await hubApi.listAssistantMessages(targetThreadId, undefined, 10);
-                // Hợp nhất theo ID để giữ nguyên các trang lịch sử cũ người dùng đã lazy-load.
                 if (activeThreadIdRef.current === targetThreadId) {
                   scrollToBottomOnNextRenderRef.current = true;
-                  setMessages((prev) => mergeMessagesById(prev, res.data));
+                  setMessages((prev) => mergeMessagesById(prev, res.data, optimisticId));
                 }
               } catch {
-                // Bỏ qua lỗi refresh phụ.
+                setMessages((prev) =>
+                  prev.map((item) =>
+                    item.id === optimisticId ? { ...item, sendStatus: undefined } : item,
+                  ),
+                );
               }
             }
             void loadThreads();
@@ -2783,6 +2903,7 @@ export function AssistantChatTab({
             }
           },
           onError: (msg) => {
+            markOptimisticError(msg);
             notify(t("assistant.chat.sendErr").replace("{e}", msg));
           },
         },
@@ -2790,7 +2911,11 @@ export function AssistantChatTab({
       );
     } catch (e) {
       if ((e as Error).name !== "AbortError") {
-        notify(t("assistant.chat.sendErr").replace("{e}", (e as Error).message));
+        const errMsg = (e as Error).message;
+        markOptimisticError(errMsg);
+        notify(t("assistant.chat.sendErr").replace("{e}", errMsg));
+      } else {
+        markOptimisticError(isVi ? "Đã hủy gửi." : "Send cancelled.");
       }
     } finally {
       abortByThreadRef.current.delete(targetThreadId);
@@ -3562,6 +3687,20 @@ export function AssistantChatTab({
                   onPreview={handlePreview}
                   onRegenerate={handleRegenerate}
                   onReusePrompt={handleReusePrompt}
+                  onRetrySend={(failedMsg) => {
+                    const payload = failedMsg.retryPayload;
+                    if (!payload) return;
+                    setMessages((prev) => prev.filter((item) => item.id !== failedMsg.id));
+                    void handleSend(payload.message, {
+                      imagesOverride: payload.images,
+                      skillsOverride: payload.skillNames,
+                      targetThreadOverride: failedMsg.threadId,
+                      isRetry: true,
+                    });
+                  }}
+                  onDismissFailed={(msgId) => {
+                    setMessages((prev) => prev.filter((item) => item.id !== msgId));
+                  }}
                   onOpenFileLink={handleOpenFileLink}
                   onViewChanges={handleViewChanges}
                 />

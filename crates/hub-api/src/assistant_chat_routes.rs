@@ -659,6 +659,15 @@ pub async fn admin_assistant_chat_send(
             }
         }
 
+        if !user_atts.is_empty() {
+            let dto_atts: Vec<ChatAttachmentDto> = user_atts.iter().cloned().map(Into::into).collect();
+            let _ = sse_tx.send(
+                Event::default()
+                    .event("user_attachments")
+                    .data(json!({ "attachments": dto_atts }).to_string()),
+            );
+        }
+
         let skill_instructions =
             collect_skill_instructions(&state.assistant, &req.skill_names, &msg);
         let (tool_tx, mut tool_rx) = mpsc::unbounded_channel::<AssistantTurnEvent>();

@@ -1010,6 +1010,8 @@ export interface ChatAttachmentItem {
   mimeType: string;
   caption?: string | null;
   sizeBytes: number;
+  /** URL preview cục bộ (data: / blob:) chỉ dùng ở client cho tin nhắn lạc quan. */
+  previewUrl?: string | null;
 }
 
 export type StepChecklistStatus = "pending" | "in_progress" | "done" | "failed";
@@ -1039,6 +1041,14 @@ export interface AssistantMessageItem {
   reasoningEffort?: string | null;
   workedMs?: number | null;
   createdAtMs: number;
+  /** Trạng thái gửi cục bộ chỉ dùng ở client cho tin nhắn lạc quan. */
+  sendStatus?: "sending" | "error";
+  sendError?: string | null;
+  retryPayload?: {
+    message: string;
+    images: DesktopImageInput[];
+    skillNames: string[];
+  } | null;
 }
 
 export interface DesktopImageInput {
@@ -1078,6 +1088,7 @@ export interface DesktopChatStreamCallbacks {
   onSteps?: (ev: { steps: StepChecklistItem[] }) => void;
   onToolStart?: (ev: { step: number; toolName: string; target?: string | null }) => void;
   onToolDone?: (ev: ToolExecutionEventItem) => void;
+  onUserAttachments?: (atts: ChatAttachmentItem[]) => void;
   onAttachment?: (att: ChatAttachmentItem) => void;
   onFinal?: (res: DesktopChatFinalEvent) => void;
   onError?: (message: string) => void;
@@ -1672,6 +1683,11 @@ export async function streamAssistantChat(
               break;
             case "tool_done":
               callbacks.onToolDone?.(obj);
+              break;
+            case "user_attachments":
+              if (Array.isArray(obj?.attachments)) {
+                callbacks.onUserAttachments?.(obj.attachments);
+              }
               break;
             case "attachment":
               callbacks.onAttachment?.(obj);
