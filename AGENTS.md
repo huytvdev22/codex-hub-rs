@@ -71,3 +71,14 @@ cargo test --workspace
 - Không ghi cookie, token, mật khẩu hoặc prompt thật vào log/fixture test.
 - Mọi fixture trong `fixtures/` chỉ dùng dữ liệu tổng hợp (synthetic).
 - Thư mục dữ liệu `~/.codex-hub` và các file cấu hình luôn ghi atomic với quyền `0700` (dir) / `0600` (file) trên Unix.
+
+## 13. Chuẩn UI Desktop Settings & Design Tokens (`apps/hub-desktop`)
+- Ưu tiên bố cục phẳng (`.settings-section`, `.settings-row`, segmented sub-tabs `.asst-settings-tabs`), **không dùng `<input type="checkbox">` thô** (luôn dùng `.ui-switch`) và không lồng `.card` trong `.card`.
+- Mọi overflow menu (`⋯`), context menu và modal đều render qua `createPortal(..., document.body)` (`.thread-ctx-menu`, `.ws-modal-backdrop`) kèm clamp mép viewport để không bị cắt bởi `overflow: hidden`.
+- Chip/toggle đang chọn phải tương thích tốt với theme đơn sắc (Monochrome/Graphite): phân biệt bằng dấu tích + nền `--primary-soft` + viền mảnh `1px solid color-mix(in srgb, var(--primary) 35%, var(--border))` (tránh viền `1.5px+ solid var(--primary)` gây nặng mắt).
+- Chỉ dùng token thật trong `tokens.css` (`--bg-elevated`, `--bg-code`, `--primary`, `--danger`) và class badge thật (`ready`, `warning`, `error`, `neutral`) — cấm biến/class chết (`--color-bg-elevated`, `--color-accent`, `--color-danger`, `.badge.ok`/`.warn`/`.danger`).
+- Khi mention file hoặc đoạn code trong Chat (`@file`, `@file:L1-L2`), chỉ đính kèm tham chiếu (reference-only), không đổ thẳng toàn bộ nội dung file vào prompt để tránh tràn ngữ cảnh.
+
+## 14. Quy trình Tự kiểm thử UI & Bảng Trello dự án
+- Sau khi sửa UI Desktop, chủ động chạy cổng kiểm định + `cargo build --release`, khởi động lại `hub-desktop` và tự kiểm thử trực quan cả **Light & Dark Mode** bằng `cua-driver` (không cần hỏi lại user), sau đó khôi phục giao diện về Light Mode.
+- Khi user yêu cầu kiểm tra/xử lý thẻ Trello cho `codex-hub-rs`, chỉ tập trung board **`opensource`**, list **`codex-hub`** (xử lý & tự test xong thì chuyển thẻ sang **`chờ review`**).

@@ -66,20 +66,28 @@ Mốc tham chiếu thực tế trên Mac M1 16GB (`ed4270a`):
 
 Đọc skill `cua-driver` trước khi thao tác. Checklist kiểm tra nhanh:
 1. `list_windows` → tìm `hub-desktop (pid ...) "Codex Hub"`.
-2. **Setup:**
-   - Verify `Gateway: Đang chạy`, số profile `Ready`, banner đỏ `Trùng cổng` nếu test port conflict.
-   - Đổi ngôn ngữ `VI → EN → VI`: kiểm tra dịch đủ cả nội dung bên trong từng card (`Add profile`, `Save settings`, `Clear Cache (Keep Cookies)`...).
-   - **Auto-Switch & Load Balance:** bật 1 công tắc → `Lưu cấu hình` → xác minh `~/.codex-hub/failover-settings.json` có quyền `0600`, sau đó trả lại giá trị gốc.
-   - **Storage & Clear Cache:** dọn cache phải giữ nguyên cookie/session (`cacheBytes → 0`, gọi 1 turn vẫn `HTTP 200`).
+2. **Settings — Nhà cung cấp AI** *(Master–Detail 6 provider + Điều phối & Failover)*:
+   - Verify `Gateway: Đang chạy`, số `sẵn sàng/tổng` tài khoản + số model trên rail trái, banner đỏ `Trùng cổng` nếu test port conflict.
+   - Đổi ngôn ngữ `VI → EN → VI`: kiểm tra dịch đủ tiêu đề, nút hành động và menu `⋯`.
+   - **Điều phối & Failover:** kiểm tra độ tương phản chip chọn/chưa chọn (viền mảnh, dấu tích rõ); bật 1 công tắc → `Lưu cấu hình` → xác minh `~/.codex-hub/failover-settings.json` có quyền `0600`, sau đó trả lại giá trị gốc.
+   - **Trình duyệt & Nâng cao (Storage & Clear Cache):** dọn cache phải giữ nguyên cookie/session (`cacheBytes → 0`, gọi 1 turn vẫn `HTTP 200`).
+   - **Tích hợp & Codex:** kiểm tra cấu hình route `~/.codex/config.toml` không lặp lại ở màn Providers.
 3. **Monitoring:**
    - **Usage:** tách `Chat`/`Image`/`TTS`; badge Limits phải là `blocked` (đỏ) khi gặp *unusual traffic*.
    - **Performance:** tách rõ `Process CPU` và `System CPU`; test `Start Session` → chạy 1 lượt ngắn → `Stop Session`.
    - **Diagnostics:** kiểm tra cột `CATEGORY`, bấm 1 dòng `rp_...` mở panel `Raw Response` vs `Extracted` và nút `Mở file trace`.
-4. **Ecosystem / Assistant / Settings:**
-   - Ecosystem đọc đủ MCP server từ `~/.codex/config.toml`.
-   - Assistant hiện đủ Overview, Telegram Pairing, Threads, Audit.
-   - Settings hiện đúng `GitHub Repo = huytvdev22/codex-hub-rs`.
+4. **Trợ lý & Telegram / MCP Servers / Skills / Settings:**
+   - **Trợ lý & Telegram:** kiểm tra đủ 3 sub-tab (`Trợ lý`, `Telegram Bridge`, `Hội thoại & Nhật ký` — chuyển pill `Threads gần đây` / `Activity Audit`), không còn checkbox thô hay lặp cảnh báo `Full access`.
+   - **MCP Servers:** kiểm tra 2 sub-tab (`Máy chủ`, `Nhập & Nguồn ngoài`), drawer `Tools`, portal menu `⋯` (`Test`/`Sửa`/`OAuth`/`Xóa` 2 bước), và modal `Thêm MCP`.
+   - **Skills:** kiểm tra 3 sub-tab (`Thư viện Skills` — toolbar 1 dòng không rớt nút `Sync`, `Thư mục nguồn`, `Xem trước Prompt`).
+   - **Cập nhật:** hiện đúng `GitHub Repo = huytvdev22/codex-hub-rs`.
 5. Xác nhận toast thông báo tự tắt sau ~4s hoặc ngay khi đổi tab.
+
+### 3.1. Bẫy `cua-driver` trên macOS Tauri v2 (WKWebView)
+- **Luôn gọi `bring_to_front` trước khi thao tác/chụp ảnh:** khi cửa sổ ở nền (đèn giao thông xám), WKWebView tạm dừng CSS `transition` khiến `.ui-switch` và active nav có thể bị đóng băng ở frame cũ dù DOM/state đã đổi.
+- **Luôn truyền cùng `"session"` ở mọi lệnh CLI `cua-driver call`:** bỏ qua `session` khiến snapshot bị hủy ngay sau lệnh đọc và gây `stale_element_token`.
+- **Đúng tên trường & tham số:** cây accessibility nằm ở `tree_markdown` (không phải `tree`); `scroll` dùng `direction` + `amount` (không có `delta_y`); luôn ưu tiên `element_token` thay vì tọa độ `x, y`.
+- **Ánh xạ vai trò AX & đổi theme:** nút `role="switch"` / `aria-pressed` hiện là `AXCheckBox`; nút `aria-haspopup="menu"` hiện là `AXPopUpButton`; khi lọc regex trên `tree_markdown` luôn neo theo vai trò + nhãn (tránh match nhầm `[actions=[press]]`); nút đổi theme xoay **3 trạng thái** (`Sáng (Light)` → `Theo hệ thống` → `Tối (Dark)`).
 
 ## 4. Test `codex exec` Đơn / Đa Tab / Tạo Web App
 
