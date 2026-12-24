@@ -19,7 +19,6 @@ import {
   Save,
   Search,
   Server,
-  ServerCog,
   SlidersHorizontal,
   Sparkles,
   Stethoscope,
@@ -37,6 +36,7 @@ import {
   hubApi,
   HubSettings,
   ModelItem,
+  StorageReport,
   UiState,
   UpdateCheckResult,
   UpdaterSettings,
@@ -53,13 +53,13 @@ import {
 import { AssistantPage } from "./AssistantPage";
 import type { AppRoute } from "./DashboardPage";
 import { EcosystemPage } from "./EcosystemPage";
-import { ModelsPage } from "./ModelsPage";
-import { SetupPage } from "./SetupPage";
+import { ProvidersPage } from "./ProvidersPage";
 
 export type SettingsSectionId =
   | "general"
   | "appearance"
   | "personalization"
+  | "providers"
   | "profiles"
   | "models"
   | "assistant"
@@ -69,6 +69,17 @@ export type SettingsSectionId =
   | "browser"
   | "integrations"
   | "updates";
+
+function normalizeSectionId(id: SettingsSectionId): SettingsSectionId {
+  return id === "profiles" || id === "models" ? "providers" : id;
+}
+
+function formatStorageBytes(b: number): string {
+  if (b >= 1024 * 1024 * 1024) return `${(b / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  if (b >= 1024 * 1024) return `${(b / (1024 * 1024)).toFixed(1)} MB`;
+  if (b >= 1024) return `${(b / 1024).toFixed(1)} KB`;
+  return `${b} B`;
+}
 
 interface SearchIndexEntry {
   section: SettingsSectionId;
@@ -249,20 +260,28 @@ const SEARCH_INDEX: SearchIndexEntry[] = [
     keywords: "personalization persona custom prompt ca nhan hoa",
   },
   {
-    section: "profiles",
-    titleVi: "Tài khoản & Profiles",
-    titleEn: "Accounts & Profiles",
-    descVi: "Đăng nhập web AI, Failover, Cache/Storage và kết nối Codex",
-    descEn: "Sign in web AI accounts, Failover, Storage, Codex setup",
-    keywords: "profiles login account failover storage cache setup tai khoan",
+    section: "providers",
+    titleVi: "Nhà cung cấp AI",
+    titleEn: "AI Providers",
+    descVi: "Quản lý tài khoản web AI, đăng nhập, model, Thinking, Failover và sao lưu",
+    descEn: "Manage web AI accounts, sign-in, models, Thinking, Failover, and backup",
+    keywords: "providers profiles models login account failover backup gemini chatgpt claude aistudio duck m365 thinking tai khoan",
   },
   {
-    section: "models",
-    titleVi: "Models & Providers",
-    titleEn: "Models & Providers",
-    descVi: "Bật/tắt provider, model, quét lại và cấu hình Thinking mặc định",
-    descEn: "Toggle providers, models, refresh catalog, default Thinking",
-    keywords: "models providers gemini chatgpt claude aistudio duck m365 thinking",
+    section: "browser",
+    titleVi: "Dung lượng & Dọn Cache",
+    titleEn: "Storage & Cache Cleanup",
+    descVi: "Dọn cache trình duyệt (giữ nguyên cookie) và xóa thư mục mồ côi",
+    descEn: "Clear browser caches (keeps cookies) and remove orphan folders",
+    keywords: "storage cache cleanup orphan dung luong don dep",
+  },
+  {
+    section: "integrations",
+    titleVi: "Kết nối Codex CLI",
+    titleEn: "Codex CLI Connection",
+    descVi: "Gắn route ~/.codex/config.toml, chọn Subagents, ngắt kết nối",
+    descEn: "Connect ~/.codex/config.toml route, subagents mode, disconnect",
+    keywords: "codex cli connect config toml subagents route",
   },
   {
     section: "assistant",
@@ -430,7 +449,7 @@ export function SettingsPage({
   useEffect(() => {
     if (!initialSection) return;
     setSearchQuery("");
-    setActiveSection(initialSection);
+    setActiveSection(normalizeSectionId(initialSection));
     onConsumeInitialSection?.();
   }, [initialSection, onConsumeInitialSection]);
 
@@ -438,6 +457,19 @@ export function SettingsPage({
   const [savedSettings, setSavedSettings] = useState<HubSettings | null>(null);
   const [models, setModels] = useState<ModelItem[]>([]);
   const [health, setHealth] = useState<HealthzResponse | null>(null);
+  const [storage, setStorage] = useState<StorageReport | null>(null);
+  const [storageBusy, setStorageBusy] = useState<string | null>(null);
+  const [codexStatus, setCodexStatus] = useState<{
+    connected: boolean;
+    configPath: string;
+    currentBaseUrl: string | null;
+    expectedBaseUrl: string;
+    subagentProtocol: string;
+    warning: string | null;
+  } | null>(null);
+  const [replaceRoute, setReplaceRoute] = useState(true);
+  const [subagentMode, setSubagentMode] = useState("compatibility-v1");
+  const [codexBusy, setCodexBusy] = useState<string | null>(null);
   const [doctor, setDoctor] = useState<DoctorReport | null>(null);
   const [updater, setUpdater] = useState<UpdaterSettings | null>(null);
   const [updateCheck, setUpdateCheck] = useState<UpdateCheckResult | null>(null);
@@ -448,17 +480,24 @@ export function SettingsPage({
 
   const load = async () => {
     try {
-      const [s, h, u, m] = await Promise.all([
+      const [s, h, u, m, st, cs] = await Promise.all([
         hubApi.getSettings(),
         hubApi.healthz(),
         hubApi.getUpdaterSettings().catch(() => null),
         hubApi.listModels().catch(() => null),
+        hubApi.getStorage().catch(() => null),
+        hubApi.getCodexStatus().catch(() => null),
       ]);
       setSettings(s);
       setSavedSettings(s);
       setHealth(h);
       if (u) setUpdater(u);
       if (m?.data) setModels(m.data);
+      if (st) setStorage(st);
+      if (cs) {
+        setCodexStatus(cs);
+        setSubagentMode(cs.subagentProtocol || "compatibility-v1");
+      }
     } catch (e) {
       notify(t("settings.loadErr").replace("{e}", (e as Error).message));
     }
@@ -557,8 +596,7 @@ export function SettingsPage({
     {
       label: t("settings.group.ai"),
       items: [
-        { id: "profiles", label: t("settings.nav.profiles"), icon: <ServerCog size={15} /> },
-        { id: "models", label: t("settings.nav.models"), icon: <Layers size={15} /> },
+        { id: "providers", label: t("settings.nav.providers"), icon: <Layers size={15} /> },
         { id: "assistant", label: t("settings.nav.assistant"), icon: <Bot size={15} /> },
       ],
     },
@@ -584,8 +622,9 @@ export function SettingsPage({
     general: t("settings.nav.general"),
     appearance: t("settings.nav.appearance"),
     personalization: t("settings.nav.personalization"),
-    profiles: t("settings.nav.profiles"),
-    models: t("settings.nav.models"),
+    providers: t("settings.nav.providers"),
+    profiles: t("settings.nav.providers"),
+    models: t("settings.nav.providers"),
     assistant: t("settings.nav.assistant"),
     mcp: t("settings.nav.mcp"),
     skills: t("settings.nav.skills"),
@@ -596,6 +635,7 @@ export function SettingsPage({
   };
 
   const isWideSection =
+    activeSection === "providers" ||
     activeSection === "profiles" ||
     activeSection === "models" ||
     activeSection === "assistant" ||
@@ -734,25 +774,16 @@ export function SettingsPage({
               </>
             )}
 
-            {/* Tài khoản & Profiles (nhúng từ SetupPage) */}
-            {activeSection === "profiles" && (
+            {/* Nhà cung cấp AI (Hợp nhất Profiles + Models — Master–Detail) */}
+            {(activeSection === "providers" ||
+              activeSection === "profiles" ||
+              activeSection === "models") && (
               <>
                 <div className="settings-page-head">
-                  <h1 className="settings-page-title">{t("settings.nav.profiles")}</h1>
-                  <p className="settings-page-desc">{t("settings.profilesDesc")}</p>
+                  <h1 className="settings-page-title">{t("settings.nav.providers")}</h1>
+                  <p className="settings-page-desc">{t("settings.providersDesc")}</p>
                 </div>
-                <SetupPage embedded notify={notify} gatewayStartupError={gatewayStartupError} />
-              </>
-            )}
-
-            {/* Models (thiết kế lại Flat Divider Rows + Provider Pills) */}
-            {activeSection === "models" && (
-              <>
-                <div className="settings-page-head">
-                  <h1 className="settings-page-title">{t("settings.nav.models")}</h1>
-                  <p className="settings-page-desc">{t("models.desc")}</p>
-                </div>
-                <ModelsPage embedded notify={notify} />
+                <ProvidersPage notify={notify} gatewayStartupError={gatewayStartupError} />
               </>
             )}
 
@@ -1343,6 +1374,91 @@ export function SettingsPage({
                     </>
                   )}
                 </div>
+
+                {storage && (
+                  <div className="settings-section">
+                    <div className="settings-section-head">
+                      <div className="settings-section-label">{t("setup.storageTitle")}</div>
+                      <span className="badge neutral">
+                        {t("setup.storageTotal")}: {formatStorageBytes(storage.totalBytes)}
+                      </span>
+                    </div>
+                    <div className="stats-grid" style={{ marginBottom: 8 }}>
+                      <div className="stat-card">
+                        <div className="stat-label">{t("setup.storageProfiles")}</div>
+                        <div className="stat-value">{formatStorageBytes(storage.profilesBytes)}</div>
+                      </div>
+                      <div className="stat-card">
+                        <div className="stat-label">{t("setup.storageCache")}</div>
+                        <div className="stat-value">{formatStorageBytes(storage.cacheBytes)}</div>
+                      </div>
+                      <div className="stat-card">
+                        <div className="stat-label">{t("setup.storageLogs")}</div>
+                        <div className="stat-value">{formatStorageBytes(storage.logsBytes)}</div>
+                      </div>
+                      <div className="stat-card">
+                        <div className="stat-label">{t("setup.storageOrphans")}</div>
+                        <div className="stat-value">{storage.orphans.length}</div>
+                      </div>
+                    </div>
+                    <SettingRow
+                      title={t("setup.clearCache")}
+                      desc={t("setup.storageDesc")}
+                    >
+                      <button
+                        type="button"
+                        className="btn"
+                        disabled={storageBusy === "clear-cache"}
+                        onClick={async () => {
+                          setStorageBusy("clear-cache");
+                          try {
+                            const res = await hubApi.clearStorageCaches();
+                            notify(
+                              `Đã giải phóng ${formatStorageBytes(res.freedBytes)} (${res.removedEntries} thư mục cache).`,
+                            );
+                            await load();
+                          } catch (e) {
+                            notify(`Lỗi dọn cache: ${(e as Error).message}`);
+                          } finally {
+                            setStorageBusy(null);
+                          }
+                        }}
+                      >
+                        {t("setup.clearCache")}
+                      </button>
+                    </SettingRow>
+                    <SettingRow
+                      title={`${t("setup.removeOrphans")} (${storage.orphans.length})`}
+                      desc={
+                        lang === "vi"
+                          ? "Xóa thư mục profile không còn được tham chiếu."
+                          : "Delete unreferenced orphan profile directories."
+                      }
+                    >
+                      <button
+                        type="button"
+                        className="btn danger"
+                        disabled={storage.orphans.length === 0 || storageBusy === "rm-orphans"}
+                        onClick={async () => {
+                          setStorageBusy("rm-orphans");
+                          try {
+                            const res = await hubApi.removeOrphanStorage();
+                            notify(
+                              `Đã xóa ${res.removedEntries} thư mục mồ côi (${formatStorageBytes(res.freedBytes)}).`,
+                            );
+                            await load();
+                          } catch (e) {
+                            notify(`Lỗi xóa orphan: ${(e as Error).message}`);
+                          } finally {
+                            setStorageBusy(null);
+                          }
+                        }}
+                      >
+                        <Trash2 size={13} /> {t("setup.removeOrphans")}
+                      </button>
+                    </SettingRow>
+                  </div>
+                )}
               </>
             )}
 
@@ -1355,7 +1471,91 @@ export function SettingsPage({
                 </div>
 
                 <div className="settings-section">
-                  <div className="settings-section-label">{t("settings.codexSectionLabel")}</div>
+                  <div className="settings-section-head">
+                    <div className="settings-section-label">{t("settings.codexSectionLabel")}</div>
+                    {codexStatus && (
+                      <span className={`badge ${codexStatus.connected ? "ready" : "paused"}`}>
+                        {codexStatus.connected
+                          ? t("setup.codexConnected")
+                          : t("setup.codexDisconnected")}
+                      </span>
+                    )}
+                  </div>
+
+                  {codexStatus && (
+                    <SettingRow
+                      title={t("setup.codexTitle")}
+                      desc={`${codexStatus.configPath} → ${codexStatus.currentBaseUrl ?? t("setup.codexDefault")}`}
+                    >
+                      {codexStatus.connected ? (
+                        <button
+                          type="button"
+                          className="btn"
+                          disabled={codexBusy === "disc"}
+                          onClick={async () => {
+                            setCodexBusy("disc");
+                            try {
+                              await hubApi.disconnectCodex();
+                              notify(t("setup.codexDisconnectOk"));
+                              await load();
+                            } catch (e) {
+                              notify((e as Error).message);
+                            } finally {
+                              setCodexBusy(null);
+                            }
+                          }}
+                        >
+                          {t("setup.codexDisconnect")}
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          className="btn primary"
+                          disabled={codexBusy === "conn"}
+                          onClick={async () => {
+                            setCodexBusy("conn");
+                            try {
+                              await hubApi.connectCodex(replaceRoute, subagentMode);
+                              notify(t("setup.codexConnectOk"));
+                              await load();
+                            } catch (e) {
+                              notify((e as Error).message);
+                            } finally {
+                              setCodexBusy(null);
+                            }
+                          }}
+                        >
+                          {t("setup.codexConnect")}
+                        </button>
+                      )}
+                    </SettingRow>
+                  )}
+
+                  {codexStatus?.warning && (
+                    <div style={{ fontSize: 12, color: "var(--warning, #d97706)", padding: "0 4px 6px" }}>
+                      {codexStatus.warning}
+                    </div>
+                  )}
+
+                  <SettingRow title="Subagents protocol">
+                    <select
+                      className="select settings-control-select"
+                      value={subagentMode}
+                      onChange={(e) => setSubagentMode(e.target.value)}
+                    >
+                      <option value="compatibility-v1">compatibility-v1</option>
+                      <option value="native">native</option>
+                    </select>
+                  </SettingRow>
+
+                  <SettingRow title={t("setup.codexReplaceRoute")}>
+                    <ToggleSwitch
+                      checked={replaceRoute}
+                      label={t("setup.codexReplaceRoute")}
+                      onChange={setReplaceRoute}
+                    />
+                  </SettingRow>
+
                   <SettingRow
                     title={t("settings.disableAutoCompact")}
                     desc={t("settings.disableAutoCompactDesc")}
@@ -1430,7 +1630,7 @@ export function SettingsPage({
                   <button
                     type="button"
                     className="settings-link-row"
-                    onClick={() => setActiveSection("profiles")}
+                    onClick={() => setActiveSection("providers")}
                   >
                     <div className="settings-row-info">
                       <div className="settings-row-title">{t("settings.linkSetupTitle")}</div>

@@ -134,11 +134,13 @@ styles/
 - 5 khối phẳng trên bề mặt `--bg-elevated` (viền `1px`): Action Required, 4 KPI Cards, Live Turns & thanh tiến độ 7 pha thuần CSS, 2 cột Profiles Health / Tài nguyên & Tiến trình, bảng Sự kiện gần nhất (8 dòng).
 - Luồng SSE tự đóng khi rời tab hoặc ẩn cửa sổ.
 
-### 5.3. **Setup** (Master–Detail + Multi-Profile Grid)
-- Cột trái danh sách provider kèm số profile sẵn sàng; cột phải lưới thẻ profile (`Ready` xanh, `Signed out` đỏ, `Cooldown` cam, `Paused` xám) với `Sign in`, `Show / Hide Browser`, `Fetch Models`, `Pause / Resume`, `Delete` 2 bước.
+### 5.3. **Nhà cung cấp AI** *(Hợp nhất Profiles & Models — Master–Detail)*
+- Cột trái (`224px`): 6 provider kèm chấm trạng thái, số `sẵn sàng/tổng` tài khoản + số model, cùng mục **Điều phối & Failover** (Auto-Switch & Load Balance dùng `ui-switch` + pill mảnh Emerald).
+- Cột phải: Header provider (bật/tắt, Quét model, `+ Thêm tài khoản` inline) → **Tài khoản** dạng row phẳng (1 nút hành động chính theo ngữ cảnh + overflow menu `⋯` qua portal) → **Models** dạng row phẳng (không phân trang 15 dòng cứng, dropdown Thinking gọn, `ui-switch`). Sao lưu/Nhập `.codexprofiles` mở qua modal gọn.
 
-### 5.4. **Models**
-- Bật/tắt provider đồng bộ với Setup, ưu tiên `<provider>/auto`, ghi đè reasoning override.
+### 5.4. **Tích hợp & Lưu trữ (trong `Settings`)**
+- **`Trình duyệt & Nâng cao`:** bổ sung khối **Dung lượng & Dọn Cache** (Profiles, Cache, Logs, Thư mục mồ côi + nút dọn cache giữ cookie).
+- **`Tích hợp & Codex`:** tập trung duy nhất cấu hình kết nối `~/.codex/config.toml` (trạng thái, `Subagents`, công tắc thay thế route, Kết nối / Ngắt kết nối) — không lặp lại ở màn Providers.
 
 ### 5.5. **Monitoring** (`Usage` · `Performance` · `Diagnostics`)
 - Tách `Chat`/`Image`/`TTS`, bảng breakdown latency từ `performance.jsonl`, xem raw vs extracted `rp_...`.
