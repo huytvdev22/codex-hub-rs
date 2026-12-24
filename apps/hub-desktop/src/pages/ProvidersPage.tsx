@@ -3,6 +3,7 @@ import { createPortal } from "react-dom";
 import {
   AlertTriangle,
   Archive,
+  Check,
   CheckCircle2,
   Download,
   Eye,
@@ -687,7 +688,18 @@ export function ProvidersPage({
                   </div>
 
                   <div className="providers-section-block">
-                    <div className="providers-section-label">{t("setup.failoverAsProviders")}</div>
+                    <div className="providers-section-head">
+                      <span className="providers-section-label">{t("setup.failoverAsProviders")}</span>
+                      <span className="providers-section-hint">
+                        {failover.autoSwitchProviders.length === 0
+                          ? isVi
+                            ? "Mặc định: tất cả"
+                            : "Default: all"
+                          : isVi
+                            ? `Đã chọn ${failover.autoSwitchProviders.length}/${PROVIDERS.length}`
+                            : `Selected ${failover.autoSwitchProviders.length}/${PROVIDERS.length}`}
+                      </span>
+                    </div>
                     <div className="models-provider-pills">
                       {PROVIDERS.map((p) => {
                         const active = failover.autoSwitchProviders.includes(p.id);
@@ -695,7 +707,8 @@ export function ProvidersPage({
                           <button
                             key={`as-${p.id}`}
                             type="button"
-                            className={`models-pill-btn ${active ? "active" : ""}`}
+                            aria-pressed={active}
+                            className={`providers-select-chip ${active ? "is-selected" : ""}`}
                             onClick={() =>
                               setFailover({
                                 ...failover,
@@ -706,7 +719,10 @@ export function ProvidersPage({
                               })
                             }
                           >
-                            {p.shortName}
+                            <span className="providers-select-check" aria-hidden="true">
+                              {active && <Check size={10} strokeWidth={3} />}
+                            </span>
+                            <span>{p.shortName}</span>
                           </button>
                         );
                       })}
@@ -714,7 +730,18 @@ export function ProvidersPage({
                   </div>
 
                   <div className="providers-section-block">
-                    <div className="providers-section-label">{t("setup.failoverLbProviders")}</div>
+                    <div className="providers-section-head">
+                      <span className="providers-section-label">{t("setup.failoverLbProviders")}</span>
+                      <span className="providers-section-hint">
+                        {failover.loadBalanceProviders.length === 0
+                          ? isVi
+                            ? "Mặc định: tất cả"
+                            : "Default: all"
+                          : isVi
+                            ? `Đã chọn ${failover.loadBalanceProviders.length}/${PROVIDERS.length}`
+                            : `Selected ${failover.loadBalanceProviders.length}/${PROVIDERS.length}`}
+                      </span>
+                    </div>
                     <div className="models-provider-pills">
                       {PROVIDERS.map((p) => {
                         const active = failover.loadBalanceProviders.includes(p.id);
@@ -722,7 +749,8 @@ export function ProvidersPage({
                           <button
                             key={`lb-${p.id}`}
                             type="button"
-                            className={`models-pill-btn ${active ? "active" : ""}`}
+                            aria-pressed={active}
+                            className={`providers-select-chip ${active ? "is-selected" : ""}`}
                             onClick={() =>
                               setFailover({
                                 ...failover,
@@ -733,7 +761,10 @@ export function ProvidersPage({
                               })
                             }
                           >
-                            {p.shortName}
+                            <span className="providers-select-check" aria-hidden="true">
+                              {active && <Check size={10} strokeWidth={3} />}
+                            </span>
+                            <span>{p.shortName}</span>
                           </button>
                         );
                       })}
