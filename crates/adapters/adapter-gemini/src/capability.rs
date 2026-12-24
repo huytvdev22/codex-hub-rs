@@ -580,17 +580,46 @@ async fn read_menu_item_labels(session: &CdpPageSession) -> Vec<String> {
     let menu_json = serde_json::to_string(GEMINI_MODE_MENU).unwrap_or_default();
     let radio_json = serde_json::to_string(GEMINI_MODE_RADIO_ITEM).unwrap_or_default();
     let visible_menu_expr = js_find_visible_mode_menu(&menu_json);
+    let thinking_trig_expr = js_find_thinking_trigger_expr(&visible_menu_expr);
     let js = format!(
         r#"(() => {{
   const menu = {visible_menu_expr};
   if (!menu) return [];
+  const hasThinkingTrigger = Boolean(({thinking_trig_expr}));
+  const effortRe = /^(?:minimal|low|medium|high|xhigh|extra\s*high|thấp|trung\s*bình|cao|rất\s*cao)$/i;
   return Array.from(menu.querySelectorAll({radio_json}))
-    .filter((el) => !el.closest('.submenu-container, [data-nested]'))
+    .filter((el) => {{
+      if (el.closest('.submenu-container, [data-nested]')) return false;
+      if (!hasThinkingTrigger) return true;
+      const modeId = (el.getAttribute('data-mode-id') || '').toLowerCase();
+      const firstLine = (el.innerText || el.textContent || '').trim().split(/\r?\n/)[0].trim().toLowerCase();
+      if (effortRe.test(firstLine) && (!modeId || effortRe.test(modeId))) return false;
+      return true;
+    }})
     .map((el) => (el.innerText || el.textContent || '').trim().replace(/\s+/g, ' ').slice(0, 60))
     .filter(Boolean);
 }})()"#
     );
     session.eval_read_state(&js).await.unwrap_or_default()
+}
+
+fn js_filter_model_items_expr(visible_menu_expr: &str, radio_json: &str) -> String {
+    let thinking_trig_expr = js_find_thinking_trigger_expr(visible_menu_expr);
+    format!(
+        r#"(() => {{
+  const menu = ({visible_menu_expr}) || document;
+  const hasThinkingTrigger = Boolean(({thinking_trig_expr}));
+  const effortRe = /^(?:minimal|low|medium|high|xhigh|extra\s*high|thấp|trung\s*bình|cao|rất\s*cao)$/i;
+  return Array.from(menu.querySelectorAll({radio_json})).filter((el) => {{
+    if (el.closest('.submenu-container, [data-nested]')) return false;
+    if (!hasThinkingTrigger) return true;
+    const modeId = (el.getAttribute('data-mode-id') || '').toLowerCase();
+    const firstLine = (el.innerText || el.textContent || '').trim().split(/\r?\n/)[0].trim().toLowerCase();
+    if (effortRe.test(firstLine) && (!modeId || effortRe.test(modeId))) return false;
+    return true;
+  }});
+}})()"#
+    )
 }
 
 fn build_model_item_probe_js(clean_slug: &str, is_auto: bool) -> String {
@@ -600,13 +629,13 @@ fn build_model_item_probe_js(clean_slug: &str, is_auto: bool) -> String {
     let is_auto_js = if is_auto { "true" } else { "false" };
     let visible_menu_expr = js_find_visible_mode_menu(&menu_json);
     let thinking_trig_expr = js_find_thinking_trigger_expr(&visible_menu_expr);
+    let items_expr = js_filter_model_items_expr(&visible_menu_expr, &radio_json);
 
     format!(
         r#"(() => {{
   const menu = {visible_menu_expr};
   if (!menu) return {{ foundIndex: -1, isQuotaLocked: false, itemCount: 0, hasThinkingTrigger: false }};
-  const items = Array.from(menu.querySelectorAll({radio_json}))
-    .filter((el) => !el.closest('.submenu-container, [data-nested]'));
+  const items = {items_expr};
   const hasThinkingTrigger = Boolean(({thinking_trig_expr}));
   const targetSlug = {slug_json};
   const isAuto = {is_auto_js};
@@ -638,6 +667,7 @@ async fn find_model_item_state(
     let menu_json = serde_json::to_string(GEMINI_MODE_MENU).unwrap_or_default();
     let radio_json = serde_json::to_string(GEMINI_MODE_RADIO_ITEM).unwrap_or_default();
     let visible_menu_expr = js_find_visible_mode_menu(&menu_json);
+    let items_expr = js_filter_model_items_expr(&visible_menu_expr, &radio_json);
     let js = build_model_item_probe_js(clean_slug, is_auto);
 
     #[derive(Deserialize)]
@@ -654,7 +684,7 @@ async fn find_model_item_state(
     let res: ProbeRes = session.eval_read_state(&js).await?;
     let element_expr = if res.found_index >= 0 {
         Some(format!(
-            "(() => {{ const menu = ({visible_menu_expr}) || document; const el = Array.from(menu.querySelectorAll({radio_json})).filter((item) => !item.closest('.submenu-container, [data-nested]'))[{}]; if (el && typeof el.scrollIntoView === 'function') {{ try {{ el.scrollIntoView({{ block: 'center', inline: 'center', behavior: 'instant' }}); }} catch {{}} }} return el || null; }})()",
+            "(() => {{ const el = ({items_expr})[{}]; if (el && typeof el.scrollIntoView === 'function') {{ try {{ el.scrollIntoView({{ block: 'center', inline: 'center', behavior: 'instant' }}); }} catch {{}} }} return el || null; }})()",
             res.found_index
         ))
     } else {
@@ -725,7 +755,7 @@ fn js_find_thinking_trigger_expr(visible_menu_expr: &str) -> String {
     const byText = preferred.find((el) => /thinking\s*level|mức\s*độ\s*suy\s*(?:luận|nghĩ)/i.test(el.innerText || el.textContent || ''));
     return byText || preferred[0];
   }}
-  const candidates = Array.from(menu.querySelectorAll('[role="menuitem"], gem-menu-item, button')).filter((el) => isVis(el) && !el.closest('.submenu-container, [data-nested]'));
+  const candidates = Array.from(menu.querySelectorAll('[role="menuitem"], gem-menu-item, button, [aria-expanded], [role="button"], .thinking-level')).filter((el) => isVis(el) && !el.closest('.submenu-container, [data-nested]'));
   return candidates.find((el) => /thinking\s*level|mức\s*độ\s*suy\s*(?:luận|nghĩ)/i.test(el.innerText || el.textContent || '')) || null;
 }})()"#
     )
@@ -860,9 +890,21 @@ async fn try_select_thinking_level(
         checked: bool,
     }
 
-    // 2d. Mở submenu đa tầng: Thử 1 = DOM hover + CDP hover_selector
-    let dom_hover_js = format!(
-        r#"(() => {{
+    // 2d. Kiểm tra TRƯỚC xem inline accordion / submenu đã mở sẵn chưa (vd tài khoản Dạng C `Thinking level ^`).
+    // Tuyệt đối không hover/click trigger nếu đã mở sẵn vì click sẽ làm đóng sập accordion!
+    let mut sub_probe = session
+        .eval_read_state::<SubmenuProbe>(&probe_item_js)
+        .await
+        .unwrap_or(SubmenuProbe {
+            sub_open: false,
+            idx: -1,
+            checked: false,
+        });
+
+    if !sub_probe.sub_open {
+        // Mở submenu đa tầng: Thử 1 = DOM hover + CDP hover_selector
+        let dom_hover_js = format!(
+            r#"(() => {{
   const el = ({thinking_trig_expr});
   if (!el) return false;
   const r = el.getBoundingClientRect();
@@ -872,38 +914,34 @@ async fn try_select_thinking_level(
   }}
   return true;
 }})()"#
-    );
-    let _: Result<bool, _> = session
-        .eval_json(&dom_hover_js, Duration::from_secs(1))
-        .await;
-    let _ = driver
-        .hover_selector(
-            session,
-            GEMINI_THINKING_LEVEL_TRIGGER,
-            Duration::from_millis(450),
-        )
-        .await;
+        );
+        let _: Result<bool, _> = session
+            .eval_json(&dom_hover_js, Duration::from_secs(1))
+            .await;
+        let _ = driver
+            .hover_selector(
+                session,
+                GEMINI_THINKING_LEVEL_TRIGGER,
+                Duration::from_millis(450),
+            )
+            .await;
 
-    let mut sub_probe = SubmenuProbe {
-        sub_open: false,
-        idx: -1,
-        checked: false,
-    };
-    let hover_deadline = std::time::Instant::now() + Duration::from_millis(320);
-    loop {
-        if let Ok(p) = session
-            .eval_read_state::<SubmenuProbe>(&probe_item_js)
-            .await
-        {
-            sub_probe = p;
-            if sub_probe.sub_open {
+        let hover_deadline = std::time::Instant::now() + Duration::from_millis(320);
+        loop {
+            if let Ok(p) = session
+                .eval_read_state::<SubmenuProbe>(&probe_item_js)
+                .await
+            {
+                sub_probe = p;
+                if sub_probe.sub_open {
+                    break;
+                }
+            }
+            if std::time::Instant::now() >= hover_deadline {
                 break;
             }
+            tokio::time::sleep(Duration::from_millis(80)).await;
         }
-        if std::time::Instant::now() >= hover_deadline {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(80)).await;
     }
 
     // Thử 2 (quan trọng cho Native WebView & Base UI React ở cửa sổ hẹp): click trực tiếp + ArrowRight.

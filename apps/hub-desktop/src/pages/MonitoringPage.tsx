@@ -56,7 +56,8 @@ export function MonitoringPage({
     retentionDays: 14,
   });
   const [selectedDiag, setSelectedDiag] = useState<DiagnosticDetail | null>(null);
-  const [busy, setBusy] = useState(false);
+  const [busyKey, setBusyKey] = useState<string | null>(null);
+  const busy = busyKey !== null;
 
   const load = async (statusFilter = diagFilter, categoryFilter = diagCategory) => {
     try {
@@ -137,18 +138,58 @@ export function MonitoringPage({
     return sortedFilteredDiag.slice(start, start + diagPageSize);
   }, [sortedFilteredDiag, diagPage, diagPageSize]);
 
-  const refreshLimits = async () => {
-    setBusy(true);
+  const refreshLimits = async (provider?: string, profileId?: string) => {
+    const key = provider && profileId ? `${provider}::${profileId}` : provider ? `${provider}::*` : "__all__";
+    setBusyKey(key);
     try {
-      const res = await hubApi.refreshLimits("gemini", undefined, true);
+      const res = await hubApi.refreshLimits(provider, profileId, true);
       setLimits(res.data);
-      notify("Đã ép kiểm tra lại hạn mức Gemini (Force).");
+      notify(
+        provider && profileId
+          ? `Đã kiểm tra hạn mức ${provider}/${profileId}.`
+          : provider
+            ? `Đã kiểm tra hạn mức tất cả profile ${provider}.`
+            : "Đã kiểm tra hạn mức tất cả provider hỗ trợ.",
+      );
     } catch (e) {
       notify(`Lỗi kiểm tra hạn mức: ${(e as Error).message}`);
     } finally {
-      setBusy(false);
+      setBusyKey(null);
     }
   };
+
+  const limitProviderLabel = (p: string) =>
+    p === "gemini"
+      ? "Google Gemini"
+      : p === "chatgpt"
+        ? "ChatGPT Web"
+        : p === "claude"
+          ? "Claude Web"
+          : p === "ai-studio"
+            ? "AI Studio"
+            : p === "duck-ai"
+              ? "Duck.ai"
+              : p === "m365-copilot"
+                ? "M365 Copilot"
+                : p;
+
+  const groupedLimits = useMemo(() => {
+    const supported: Record<string, LimitItem[]> = {};
+    const unsupportedProviders = new Set<string>();
+    for (const item of limits) {
+      const hasBucketsOrCooldown = Boolean(item.buckets && item.buckets.length > 0);
+      if (item.support === "unsupported" && !hasBucketsOrCooldown && item.status === "unsupported") {
+        unsupportedProviders.add(item.provider);
+        continue;
+      }
+      if (!supported[item.provider]) supported[item.provider] = [];
+      supported[item.provider].push(item);
+    }
+    return {
+      supportedGroups: Object.entries(supported),
+      unsupportedProviders: Array.from(unsupportedProviders),
+    };
+  }, [limits]);
 
   const openDiagDetail = async (entryId: string) => {
     try {
@@ -276,54 +317,157 @@ export function MonitoringPage({
           )}
 
           <div className="card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-            <div className="between">
+            <div className="between" style={{ flexWrap: "wrap", gap: 8 }}>
               <strong>Hạn mức các profile</strong>
-              <button className="btn primary" disabled={busy} onClick={() => void refreshLimits()}>
-                <RefreshCw size={13} /> {busy ? "Đang kiểm tra..." : "Kiểm tra lại Gemini (Force)"}
+              <button
+                className="btn primary"
+                disabled={busy}
+                onClick={() => void refreshLimits()}
+              >
+                <RefreshCw size={13} />{" "}
+                {busyKey === "__all__" ? "Đang kiểm tra..." : "Kiểm tra tất cả"}
               </button>
             </div>
             <div style={{ fontSize: 12, color: "var(--color-text-tertiary)" }}>
-              Tự cache tối thiểu 15 phút (backoff 30 phút nếu gặp cảnh báo unusual traffic từ Google).
+              Tự cache tối thiểu 15 phút (backoff 30 phút nếu gặp cảnh báo unusual traffic). Có thể kiểm tra riêng từng profile hoặc từng nhà cung cấp.
             </div>
-            {limits.length === 0 ? (
+
+            {groupedLimits.supportedGroups.length === 0 ? (
               <div style={{ color: "var(--color-text-secondary)", fontSize: 13 }}>
-                Chưa có dữ liệu hạn mức. Bấm "Kiểm tra lại Gemini" để quét trang `/usage`.
+                Chưa có profile nào hỗ trợ kiểm tra hạn mức hoặc chưa tải xong dữ liệu.
               </div>
             ) : (
-              <table className="table">
-                <thead>
-                  <tr>
-                    <th>Profile</th>
-                    <th>Gói</th>
-                    <th>Trạng thái</th>
-                    <th>Chi tiết</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {limits.map((l) => (
-                    <tr key={`${l.provider}/${l.profileId}`}>
-                      <td className="mono">{`${l.provider}/${l.profileId}`}</td>
-                      <td>{l.planName ?? "—"}</td>
-                      <td>
-                        <span
-                          className={`badge ${
+              <div className="limits-groups">
+                {groupedLimits.supportedGroups.map(([providerId, entries]) => {
+                  const scopeNote = entries.find((e) => e.scopeNote)?.scopeNote;
+                  return (
+                    <div className="limits-provider-group" key={providerId}>
+                      <div className="between" style={{ flexWrap: "wrap", gap: 6 }}>
+                        <div className="limits-provider-heading">
+                          <strong>{limitProviderLabel(providerId)}</strong>
+                          {scopeNote && <span className="limits-scope-note">{scopeNote}</span>}
+                        </div>
+                        <button
+                          className="btn"
+                          style={{ padding: "4px 9px", fontSize: 12 }}
+                          disabled={busy}
+                          onClick={() => void refreshLimits(providerId)}
+                        >
+                          <RefreshCw size={12} />{" "}
+                          {busyKey === `${providerId}::*`
+                            ? "Đang quét..."
+                            : `Quét ${limitProviderLabel(providerId)}`}
+                        </button>
+                      </div>
+
+                      <div className="limits-card-grid">
+                        {entries.map((l) => {
+                          const entryKey = `${l.provider}::${l.profileId}`;
+                          const isRefreshing = busyKey === entryKey || busyKey === "__all__" || busyKey === `${l.provider}::*`;
+                          const badgeCls =
                             l.status === "ok"
                               ? "ready"
                               : l.status === "blocked" ||
                                   l.status === "exhausted" ||
                                   l.status === "error"
                                 ? "error"
-                                : "cooldown"
-                          }`}
-                        >
-                          {l.status}
-                        </span>
-                      </td>
-                      <td>{l.summary}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
+                                : l.status === "unchecked"
+                                  ? "neutral"
+                                  : "cooldown";
+                          return (
+                            <article className={`limit-card is-${l.status}`} key={entryKey}>
+                              <div className="between" style={{ gap: 8 }}>
+                                <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
+                                  <strong className="mono" style={{ fontSize: 13 }}>
+                                    {l.profileName && l.profileName !== l.profileId
+                                      ? `${l.profileName} (${l.profileId})`
+                                      : l.profileId}
+                                  </strong>
+                                  {l.planName && <span className="badge neutral">{l.planName}</span>}
+                                  <span className={`badge ${badgeCls}`}>{l.status}</span>
+                                </div>
+                                <button
+                                  className="btn"
+                                  style={{ padding: "3px 8px", fontSize: 11.5 }}
+                                  disabled={busy}
+                                  onClick={() => void refreshLimits(l.provider, l.profileId)}
+                                >
+                                  <RefreshCw size={11} /> {isRefreshing ? "..." : "Kiểm tra"}
+                                </button>
+                              </div>
+
+                              {l.buckets && l.buckets.length > 0 ? (
+                                <ul className="limit-bucket-list">
+                                  {l.buckets.map((b) => (
+                                    <li className="limit-bucket-item" key={b.id}>
+                                      <div className="between" style={{ fontSize: 12 }}>
+                                        <span>{b.label}</span>
+                                        <span className="mono">
+                                          {b.percentUsed !== null
+                                            ? b.remainingText || `${Math.max(0, 100 - b.percentUsed)}% left`
+                                            : b.remainingText || "—"}
+                                        </span>
+                                      </div>
+                                      {b.percentUsed !== null && (
+                                        <progress
+                                          className={`limit-progress is-${b.severity}`}
+                                          max={100}
+                                          value={b.percentUsed}
+                                          aria-label={`${l.profileId} ${b.label}`}
+                                        />
+                                      )}
+                                      {(b.usedText || b.resetText) && (
+                                        <div className="limit-bucket-meta">
+                                          <span>{b.usedText || ""}</span>
+                                          <span>{b.resetText || ""}</span>
+                                        </div>
+                                      )}
+                                    </li>
+                                  ))}
+                                </ul>
+                              ) : (
+                                <div className="limit-summary-note">
+                                  {l.lastError || l.summary || (l.authenticated === false ? "Chưa đăng nhập." : "Chưa có dữ liệu hạn mức.")}
+                                </div>
+                              )}
+
+                              {l.cycleUsage && l.cycleUsage.length > 0 && (
+                                <div className="limit-cycle-box">
+                                  <div className="limit-cycle-title">Lịch sử chạm quota (chu kỳ)</div>
+                                  {l.cycleUsage.map((c) => (
+                                    <div className="limit-cycle-row" key={c.modelSlug}>
+                                      <span className="mono">{c.modelSlug}</span>
+                                      <span>{c.hitCount} lần</span>
+                                    </div>
+                                  ))}
+                                </div>
+                              )}
+
+                              <div className="limit-card-foot">
+                                <span>
+                                  {l.checkedAtMs > 0
+                                    ? `Kiểm tra: ${new Date(l.checkedAtMs).toLocaleString()}`
+                                    : "Chưa kiểm tra"}
+                                </span>
+                                {l.providerUpdatedText && <span>{l.providerUpdatedText}</span>}
+                              </div>
+                            </article>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+
+            {groupedLimits.unsupportedProviders.length > 0 && (
+              <div className="limits-unsupported-row">
+                <span>Provider chưa hỗ trợ kiểm tra trực tiếp:</span>{" "}
+                <strong>
+                  {groupedLimits.unsupportedProviders.map(limitProviderLabel).join(" · ")}
+                </strong>
+              </div>
             )}
           </div>
         </>

@@ -310,6 +310,15 @@ export function ModelsPage({
                     {m.supports_reasoning && (
                       <span className="picker-reasoning-badge">Thinking</span>
                     )}
+                    {m.supported_profiles && m.supported_profiles.length > 0 && (
+                      <span
+                        className="badge neutral"
+                        style={{ fontSize: 10 }}
+                        title={m.supported_profiles.join(", ")}
+                      >
+                        {m.supported_profiles.length} profile
+                      </span>
+                    )}
                     {isAllProviders && (
                       <span className="badge neutral" style={{ fontSize: 10 }}>
                         {prov}

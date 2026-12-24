@@ -40,18 +40,49 @@ export interface ModelItem {
   priority: number;
   supports_reasoning: boolean;
   supported_reasoning_levels?: string[];
+  supported_profiles?: string[];
+  profile_reasoning_levels?: Record<string, string[]>;
   enabled: boolean;
   reasoning_override?: string | null;
+}
+
+export interface LimitBucket {
+  id: string;
+  label: string;
+  percentUsed: number | null;
+  usedText?: string | null;
+  remainingText?: string | null;
+  resetAtMs?: number | null;
+  resetText?: string | null;
+  severity: "ok" | "warning" | "exhausted" | "info" | string;
+}
+
+export interface QuotaCycleUsage {
+  modelSlug: string;
+  hitCount: number;
+  lastHitAtMs: number;
+  lastResetAtMs?: number | null;
+  lastSummary: string;
 }
 
 export interface LimitItem {
   provider: string;
   profileId: string;
+  profileName?: string;
+  authenticated?: boolean;
+  support?: "supported" | "unsupported" | string;
   status: string;
   planName: string | null;
   resetAtMs: number | null;
   summary: string;
   checkedAtMs: number;
+  buckets?: LimitBucket[];
+  cycleUsage?: QuotaCycleUsage[];
+  sourceUrl?: string | null;
+  sourceKind?: string | null;
+  scopeNote?: string | null;
+  providerUpdatedText?: string | null;
+  lastError?: string | null;
 }
 
 export interface PerformanceEntry {
@@ -250,11 +281,16 @@ export const hubApi = {
       "/admin/models/reset",
       { method: "POST" },
     ),
-  listLimits: () => request<{ data: LimitItem[] }>("/admin/limits"),
-  refreshLimits: (provider = "gemini", profileId?: string, force = false) =>
-    request<{ data: LimitItem[] }>("/admin/limits/refresh", {
+  listLimits: () =>
+    request<{ data: LimitItem[]; warningThresholdPercent?: number }>("/admin/limits"),
+  refreshLimits: (provider?: string, profileId?: string, force = false) =>
+    request<{ data: LimitItem[]; warningThresholdPercent?: number }>("/admin/limits/refresh", {
       method: "POST",
-      body: JSON.stringify({ provider, profile_id: profileId ?? null, force }),
+      body: JSON.stringify({
+        provider: provider ?? null,
+        profile_id: profileId ?? null,
+        force,
+      }),
     }),
   getPerformance: () => request<{ data: PerformanceEntry[] }>("/admin/performance"),
   getDiagnostics: (status = "all", category = "all") => {

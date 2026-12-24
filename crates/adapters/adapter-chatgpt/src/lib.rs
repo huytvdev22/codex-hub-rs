@@ -556,6 +556,24 @@ impl WebTextTurnProvider for ChatGptAdapter {
                 .is_some_and(|s| !s.trim().is_empty())
         {
             wait_for_existing_conversation_hydrated(&session, Duration::from_secs(3)).await;
+            if let Some(expected) = input
+                .existing_conversation_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let post_url: String = session
+                    .eval_json("location.href", Duration::from_secs(3))
+                    .await
+                    .unwrap_or_default();
+                if parse_chatgpt_conversation_id(&post_url).is_none() {
+                    return Err(HubError::ConversationNotFound {
+                        provider: ProviderId::ChatGpt,
+                        conversation_id: expected.to_string(),
+                        message: format!("ChatGPT đã chuyển hướng khỏi đoạn chat cũ về {post_url}"),
+                    });
+                }
+            }
         }
 
         let _ = install_clipboard_salvage(
@@ -802,6 +820,7 @@ impl ModelDiscoveryProvider for ChatGptAdapter {
             remote_model_id: None,
             display_name: "ChatGPT Web - Auto".to_string(),
             supports_reasoning: true,
+            supported_reasoning_levels: Vec::new(),
             priority: 0,
         }];
 
@@ -854,12 +873,440 @@ impl ModelDiscoveryProvider for ChatGptAdapter {
                     remote_model_id: Some(first_line.to_string()),
                     display_name: format!("ChatGPT Web - {first_line}"),
                     supports_reasoning: true,
+                    supported_reasoning_levels: Vec::new(),
                     priority: (idx + 1) as u32,
                 });
             }
         }
         press_key(&session, "Escape", "Escape", 27, None).await;
         Ok(models)
+    }
+}
+
+const CHATGPT_USAGE_URL: &str = "https://chatgpt.com/settings/usage?tab=overview";
+const CHATGPT_USAGE_SCOPE_NOTE: &str =
+    "Plan limits apply across Codex, Work, and Workspace Agents (web chat conversations are not included).";
+
+fn format_chatgpt_plan_name(plan_type: Option<&str>) -> Option<String> {
+    let clean = plan_type?.trim().to_ascii_lowercase();
+    if clean.is_empty() {
+        return None;
+    }
+    let label = match clean.as_str() {
+        "free" => "ChatGPT Free",
+        "plus" => "ChatGPT Plus",
+        "pro" => "ChatGPT Pro",
+        "team" => "ChatGPT Team",
+        "business" => "ChatGPT Business",
+        "enterprise" => "ChatGPT Enterprise",
+        "edu" => "ChatGPT Edu",
+        "go" => "ChatGPT Go",
+        other => {
+            let mut chars = other.chars();
+            let first = chars.next().map(|c| c.to_ascii_uppercase()).unwrap_or('?');
+            return Some(format!("ChatGPT {first}{}", chars.as_str()));
+        }
+    };
+    Some(label.to_string())
+}
+
+fn format_duration_compact_secs(seconds: u64) -> Option<String> {
+    if seconds == 0 {
+        return None;
+    }
+    let total_minutes = seconds.div_ceil(60).max(1);
+    if total_minutes < 60 {
+        return Some(format!("Resets in {total_minutes}m"));
+    }
+    let total_hours = total_minutes / 60;
+    let mins = total_minutes % 60;
+    if total_hours < 24 {
+        return Some(if mins > 0 {
+            format!("Resets in {total_hours}h {mins}m")
+        } else {
+            format!("Resets in {total_hours}h")
+        });
+    }
+    let days = total_hours / 24;
+    let hours = total_hours % 24;
+    Some(if hours > 0 {
+        format!("Resets in {days}d {hours}h")
+    } else {
+        format!("Resets in {days}d")
+    })
+}
+
+fn resolve_window_label(prefix: &str, window_secs: Option<u64>, fallback: &str) -> String {
+    match window_secs {
+        Some(18_000) => format!("{prefix}5-hour limit"),
+        Some(604_800) => format!("{prefix}Weekly limit"),
+        Some(s) if s > 0 => {
+            let hours = (s + 1800) / 3600;
+            if hours >= 24 && hours % 24 == 0 {
+                format!("{prefix}{}-day limit", hours / 24)
+            } else {
+                format!("{prefix}{hours}-hour limit")
+            }
+        }
+        _ => format!("{prefix}{fallback}"),
+    }
+}
+
+fn build_wham_window_bucket(
+    id: &str,
+    label: String,
+    window: &serde_json::Value,
+) -> hub_core::UsageLimitBucket {
+    let used_raw = window
+        .get("used_percent")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0);
+    let percent_used = if used_raw.is_finite() {
+        used_raw.round().clamp(0.0, 100.0) as u32
+    } else {
+        0
+    };
+    let left = 100u32.saturating_sub(percent_used);
+    let reset_at_ms = window
+        .get("reset_at")
+        .and_then(|v| v.as_f64())
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .map(|s| (s * 1000.0).round() as u64);
+    let reset_text = window
+        .get("reset_after_seconds")
+        .and_then(|v| v.as_f64())
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .and_then(|s| format_duration_compact_secs(s.round() as u64));
+    let severity = hub_core::compute_limit_bucket_severity(Some(percent_used)).to_string();
+    hub_core::UsageLimitBucket {
+        id: id.to_string(),
+        label,
+        percent_used: Some(percent_used),
+        used_text: Some(format!("{percent_used}% used")),
+        remaining_text: Some(format!("{left}% left")),
+        reset_at_ms,
+        reset_text,
+        severity,
+    }
+}
+
+/// Phân tích JSON `/backend-api/wham/usage` thành `ProfileUsageSnapshot` đầy đủ buckets.
+pub fn parse_chatgpt_wham_usage_payload(
+    payload: &serde_json::Value,
+    profile_id: &str,
+    source_url: &str,
+) -> ProfileUsageSnapshot {
+    let mut buckets = Vec::new();
+    let rl = payload.get("rate_limit");
+    if let Some(w) = rl
+        .and_then(|r| r.get("primary_window"))
+        .filter(|v| v.is_object())
+    {
+        let secs = w.get("limit_window_seconds").and_then(|v| v.as_u64());
+        buckets.push(build_wham_window_bucket(
+            "primary_window",
+            resolve_window_label("", secs, "5-hour limit"),
+            w,
+        ));
+    }
+    if let Some(w) = rl
+        .and_then(|r| r.get("secondary_window"))
+        .filter(|v| v.is_object())
+    {
+        let secs = w.get("limit_window_seconds").and_then(|v| v.as_u64());
+        buckets.push(build_wham_window_bucket(
+            "secondary_window",
+            resolve_window_label("", secs, "Weekly limit"),
+            w,
+        ));
+    }
+    let cr = payload.get("code_review_rate_limit");
+    if let Some(w) = cr
+        .and_then(|r| r.get("primary_window"))
+        .filter(|v| v.is_object())
+    {
+        let secs = w.get("limit_window_seconds").and_then(|v| v.as_u64());
+        buckets.push(build_wham_window_bucket(
+            "code_review_primary",
+            resolve_window_label("Code Review · ", secs, "5-hour limit"),
+            w,
+        ));
+    }
+    if let Some(w) = cr
+        .and_then(|r| r.get("secondary_window"))
+        .filter(|v| v.is_object())
+    {
+        let secs = w.get("limit_window_seconds").and_then(|v| v.as_u64());
+        buckets.push(build_wham_window_bucket(
+            "code_review_secondary",
+            resolve_window_label("Code Review · ", secs, "Weekly limit"),
+            w,
+        ));
+    }
+    if let Some(credits) = payload.get("credits").filter(|v| v.is_object()) {
+        let unlimited = credits
+            .get("unlimited")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let balance_text = if unlimited {
+            "Unlimited credits".to_string()
+        } else {
+            let bal = credits
+                .get("balance")
+                .and_then(|v| match v {
+                    serde_json::Value::Null => None,
+                    serde_json::Value::String(s) => {
+                        let t = s.trim();
+                        (!t.is_empty() && !t.eq_ignore_ascii_case("null")).then(|| t.to_string())
+                    }
+                    other => Some(other.to_string()),
+                })
+                .unwrap_or_else(|| "0".to_string());
+            format!("{bal} credits remaining")
+        };
+        let reset_passes = payload
+            .get("rate_limit_reset_credits")
+            .and_then(|v| v.get("available_count"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        buckets.push(hub_core::UsageLimitBucket {
+            id: "credits".to_string(),
+            label: "Credits".to_string(),
+            percent_used: None,
+            used_text: None,
+            remaining_text: Some(balance_text),
+            reset_at_ms: None,
+            reset_text: (reset_passes > 0).then(|| format!("{reset_passes} reset pass available")),
+            severity: "info".to_string(),
+        });
+    }
+
+    let limit_reached = rl
+        .and_then(|r| r.get("limit_reached"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+        || rl
+            .and_then(|r| r.get("allowed"))
+            .and_then(|v| v.as_bool())
+            .is_some_and(|allowed| !allowed);
+    let exhausted = limit_reached
+        || buckets
+            .iter()
+            .any(|b| b.percent_used.is_some_and(|p| p >= 100));
+    let reset_at_ms = buckets.iter().find_map(|b| b.reset_at_ms);
+    let reset_at = buckets.iter().find_map(|b| b.reset_text.clone());
+    let summary = buckets
+        .iter()
+        .map(|b| {
+            format!(
+                "{}: {}",
+                b.label,
+                b.remaining_text.as_deref().unwrap_or("—")
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" · ");
+    let plan_name = format_chatgpt_plan_name(payload.get("plan_type").and_then(|v| v.as_str()))
+        .or_else(|| Some("ChatGPT Web".to_string()));
+
+    ProfileUsageSnapshot {
+        provider: ProviderId::ChatGpt,
+        profile_id: profile_id.to_string(),
+        plan_name,
+        exhausted,
+        reset_at,
+        summary: if summary.is_empty() {
+            "Bình thường".to_string()
+        } else {
+            summary
+        },
+        reset_at_ms,
+        buckets,
+        source_url: Some(source_url.to_string()),
+        source_kind: Some("network-json".to_string()),
+        scope_note: Some(CHATGPT_USAGE_SCOPE_NOTE.to_string()),
+        provider_updated_text: None,
+        last_error: None,
+    }
+}
+
+fn extract_pct_u32(text: &str) -> Option<u32> {
+    let bytes = text.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'%' && i > 0 {
+            let start = text[..i]
+                .rfind(|c: char| !(c.is_ascii_digit() || c == '.'))
+                .map(|p| p + 1)
+                .unwrap_or(0);
+            if let Ok(val) = text[start..i].parse::<f64>() {
+                if val.is_finite() {
+                    return Some(val.round().clamp(0.0, 100.0) as u32);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Phân tích DOM fallback trên trang `/settings/usage?tab=overview` khi `/backend-api/wham/usage` không khả dụng.
+pub fn parse_chatgpt_usage_dom_snapshot(
+    dom: &serde_json::Value,
+    profile_id: &str,
+) -> ProfileUsageSnapshot {
+    let url = dom
+        .get("url")
+        .and_then(|v| v.as_str())
+        .unwrap_or(CHATGPT_USAGE_URL)
+        .to_string();
+    let main_text = dom.get("mainText").and_then(|v| v.as_str()).unwrap_or("");
+    let plan_line = dom
+        .get("planLine")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let credits_line = dom
+        .get("creditsLine")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
+    let mut buckets = Vec::new();
+    if let Some(arr) = dom.get("progresses").and_then(|v| v.as_array()) {
+        for (idx, item) in arr.iter().enumerate() {
+            let value = item.get("value").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let max = item
+                .get("max")
+                .and_then(|v| v.as_f64())
+                .filter(|m| *m > 0.0)
+                .unwrap_or(100.0);
+            let raw_left = ((value / max) * 100.0).round().clamp(0.0, 100.0) as u32;
+            let container = item
+                .get("containerText")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let lines: Vec<&str> = container
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .collect();
+            let used_line = lines.iter().find(|l| {
+                let lo = l.to_ascii_lowercase();
+                lo.contains('%') && lo.contains("used")
+            });
+            let left_line = lines.iter().find(|l| {
+                let lo = l.to_ascii_lowercase();
+                lo.contains('%') && lo.contains("left")
+            });
+            let reset_line = lines
+                .iter()
+                .find(|l| l.to_ascii_lowercase().contains("resets in"))
+                .map(|s| (*s).to_string());
+            let percent_used = used_line
+                .and_then(|l| extract_pct_u32(l))
+                .or_else(|| {
+                    left_line
+                        .and_then(|l| extract_pct_u32(l))
+                        .map(|p| 100u32.saturating_sub(p))
+                })
+                .unwrap_or_else(|| 100u32.saturating_sub(raw_left));
+            let label = lines
+                .iter()
+                .find(|l| {
+                    let lo = l.to_ascii_lowercase();
+                    !lo.contains('%') && !lo.contains("resets in")
+                })
+                .map(|s| (*s).to_string())
+                .unwrap_or_else(|| match idx {
+                    0 => "5-hour limit".to_string(),
+                    1 => "Weekly limit".to_string(),
+                    _ => format!("Limit {}", idx + 1),
+                });
+            let severity = hub_core::compute_limit_bucket_severity(Some(percent_used)).to_string();
+            buckets.push(hub_core::UsageLimitBucket {
+                id: format!("dom_limit_{}", idx + 1),
+                label,
+                percent_used: Some(percent_used),
+                used_text: Some(format!("{percent_used}% used")),
+                remaining_text: Some(
+                    left_line.map(|s| (*s).to_string()).unwrap_or_else(|| {
+                        format!("{}% left", 100u32.saturating_sub(percent_used))
+                    }),
+                ),
+                reset_at_ms: None,
+                reset_text: reset_line,
+                severity,
+            });
+        }
+    }
+    if let Some(cl) = credits_line {
+        buckets.push(hub_core::UsageLimitBucket {
+            id: "credits".to_string(),
+            label: "Credits".to_string(),
+            percent_used: None,
+            used_text: None,
+            remaining_text: Some(cl),
+            reset_at_ms: None,
+            reset_text: None,
+            severity: "info".to_string(),
+        });
+    }
+
+    let exhausted = detect_chatgpt_limit_message(main_text).is_some()
+        || buckets
+            .iter()
+            .any(|b| b.percent_used.is_some_and(|p| p >= 100));
+    let source_kind = if buckets.is_empty() {
+        "dom-fallback"
+    } else {
+        "dom"
+    };
+    let summary = if !buckets.is_empty() {
+        buckets
+            .iter()
+            .map(|b| {
+                format!(
+                    "{}: {}",
+                    b.label,
+                    b.remaining_text.as_deref().unwrap_or("—")
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" · ")
+    } else {
+        detect_chatgpt_limit_message(main_text).unwrap_or_else(|| {
+            let line_summary: String = main_text
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .take(8)
+                .collect::<Vec<_>>()
+                .join(" | ");
+            if line_summary.is_empty() {
+                "Bình thường".to_string()
+            } else {
+                line_summary.chars().take(360).collect()
+            }
+        })
+    };
+
+    ProfileUsageSnapshot {
+        provider: ProviderId::ChatGpt,
+        profile_id: profile_id.to_string(),
+        plan_name: plan_line.or_else(|| Some("ChatGPT Web".to_string())),
+        exhausted,
+        reset_at: buckets.iter().find_map(|b| b.reset_text.clone()),
+        summary,
+        reset_at_ms: None,
+        last_error: buckets.is_empty().then(|| {
+            "Không tìm thấy chỉ số hạn mức trên trang ChatGPT Settings Usage.".to_string()
+        }),
+        buckets,
+        source_url: Some(url),
+        source_kind: Some(source_kind.to_string()),
+        scope_note: Some(CHATGPT_USAGE_SCOPE_NOTE.to_string()),
+        provider_updated_text: None,
     }
 }
 
@@ -874,9 +1321,9 @@ impl UsageLimitProvider for ChatGptAdapter {
             .eval_json("location.href", Duration::from_secs(3))
             .await
             .unwrap_or_default();
-        if !cur_url.starts_with(self.base_url()) {
+        if !cur_url.starts_with("https://chatgpt.com/settings/usage") {
             session
-                .navigate(self.base_url(), Duration::from_secs(20))
+                .navigate(CHATGPT_USAGE_URL, Duration::from_secs(20))
                 .await?;
         }
         let after_url: String = session
@@ -891,27 +1338,98 @@ impl UsageLimitProvider for ChatGptAdapter {
             });
         }
         self.check_cloudflare(&session, &surface.profile_id).await?;
-        let err_sel_json =
-            serde_json::to_string(CHATGPT_ERROR_BANNER).unwrap_or_else(|_| "\"\"".to_string());
-        let text: String = session
-            .eval_json(
-                &format!(
-                    "(() => Array.from(document.querySelectorAll({err_sel_json})).map(e => e.innerText || '').join('\\n'))()"
-                ),
-                Duration::from_secs(3),
+
+        // Chiến lược 1: lấy `accessToken` từ `/api/auth/session` rồi gọi `/backend-api/wham/usage`.
+        // Chỉ kết luận `AuthRequired` nếu `/api/auth/session` xác nhận không có `user` lẫn `accessToken`.
+        let wham_res = session
+            .eval_value(
+                r#"(async () => {
+                  try {
+                    const sessRes = await fetch('/api/auth/session', { credentials: 'include' });
+                    const sessStatus = sessRes.status;
+                    let sessData = null;
+                    if (sessRes.ok) {
+                      try { sessData = await sessRes.json(); } catch {}
+                    }
+                    const accessToken = (sessData && typeof sessData.accessToken === 'string') ? sessData.accessToken : '';
+                    const hasUser = Boolean(sessData && sessData.user);
+                    if (sessStatus === 200 && !hasUser && !accessToken) {
+                      return { status: 401, signedOut: true, payload: null };
+                    }
+                    const headers = accessToken ? { Authorization: 'Bearer ' + accessToken } : {};
+                    const r = await fetch('/backend-api/wham/usage', { credentials: 'include', headers });
+                    if (!r.ok) return { status: r.status, signedOut: false, payload: null };
+                    const data = await r.json();
+                    return { status: r.status, signedOut: false, payload: data };
+                  } catch (e) {
+                    return { status: 0, signedOut: false, payload: null };
+                  }
+                })()"#,
+                Duration::from_secs(10),
             )
             .await
-            .unwrap_or_default();
+            .unwrap_or(serde_json::Value::Null);
+        let wham_status = wham_res.get("status").and_then(|v| v.as_u64()).unwrap_or(0);
+        let confirmed_signed_out = wham_res
+            .get("signedOut")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if confirmed_signed_out {
+            return Err(HubError::AuthRequired {
+                provider: ProviderId::ChatGpt,
+                profile_id: surface.profile_id.clone(),
+                message: "Phiên ChatGPT chưa đăng nhập hoặc đã hết hạn.".to_string(),
+            });
+        }
+        if (200..300).contains(&wham_status) {
+            if let Some(payload) = wham_res.get("payload").filter(|v| v.is_object()) {
+                return Ok(parse_chatgpt_wham_usage_payload(
+                    payload,
+                    &surface.profile_id,
+                    &after_url,
+                ));
+            }
+        }
 
-        let limit = detect_chatgpt_limit_message(&text);
-        Ok(ProfileUsageSnapshot {
-            provider: ProviderId::ChatGpt,
-            profile_id: surface.profile_id.clone(),
-            plan_name: Some("ChatGPT Web".to_string()),
-            exhausted: limit.is_some(),
-            reset_at: None,
-            summary: limit.unwrap_or_else(|| "Bình thường".to_string()),
-        })
+        // Chiến lược 2: DOM fallback trên trang `/settings/usage?tab=overview`.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+        loop {
+            let has_prog: bool = session
+                .eval_json(
+                    "Boolean(document.querySelector('main progress'))",
+                    Duration::from_secs(2),
+                )
+                .await
+                .unwrap_or(false);
+            if has_prog || tokio::time::Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        let dom = session
+            .eval_value(
+                r#"(() => {
+                  const main = document.querySelector('main') || document.body;
+                  const mainText = (main?.innerText || '').slice(0, 6000);
+                  const lines = mainText.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+                  const planLine = lines.find(l => /^ChatGPT\s+(Free|Plus|Pro|Team|Enterprise|Business|Edu|Go)\b/i.test(l)) || null;
+                  const creditsLine = lines.find(l => /\bcredits?\s+remaining\b/i.test(l)) || null;
+                  const progresses = Array.from((main || document).querySelectorAll('progress')).map(el => {
+                    const container = el.closest('div')?.parentElement?.parentElement || el.parentElement?.parentElement || el.parentElement;
+                    return {
+                      value: typeof el.value === 'number' ? el.value : 0,
+                      max: typeof el.max === 'number' && el.max > 0 ? el.max : 100,
+                      containerText: (container?.innerText || '').trim(),
+                    };
+                  });
+                  return { url: String(location.href || ''), planLine, creditsLine, mainText, progresses };
+                })()"#,
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap_or(serde_json::Value::Null);
+
+        Ok(parse_chatgpt_usage_dom_snapshot(&dom, &surface.profile_id))
     }
 }
 
@@ -935,6 +1453,59 @@ mod tests {
         assert_eq!(normalize_chatgpt_model_slug("GPT-4o Mini"), "gpt-4o-mini");
         assert!(detect_chatgpt_limit_message("You've reached your Free plan limit").is_some());
         assert!(detect_chatgpt_limit_message("Everything looks good").is_none());
+    }
+
+    #[test]
+    fn parses_wham_usage_and_dom_fallback_snapshots() {
+        let payload = serde_json::json!({
+            "plan_type": "plus",
+            "rate_limit": {
+                "allowed": true,
+                "limit_reached": false,
+                "primary_window": { "used_percent": 82, "limit_window_seconds": 18000, "reset_after_seconds": 3900, "reset_at": 1700004000 },
+                "secondary_window": { "used_percent": 25, "limit_window_seconds": 604800, "reset_after_seconds": 86400 }
+            },
+            "credits": { "unlimited": false, "balance": "120" }
+        });
+        let snap = parse_chatgpt_wham_usage_payload(&payload, "main", CHATGPT_USAGE_URL);
+        assert_eq!(snap.plan_name.as_deref(), Some("ChatGPT Plus"));
+        assert!(!snap.exhausted);
+        assert_eq!(snap.buckets.len(), 3);
+        assert_eq!(snap.buckets[0].severity, "warning");
+        assert_eq!(snap.buckets[0].remaining_text.as_deref(), Some("18% left"));
+        assert_eq!(snap.source_kind.as_deref(), Some("network-json"));
+
+        let dom = serde_json::json!({
+            "url": CHATGPT_USAGE_URL,
+            "planLine": "ChatGPT Pro",
+            "creditsLine": "50 credits remaining",
+            "mainText": "ChatGPT Pro\n5-hour limit\n40% left\nResets in 2h",
+            "progresses": [{ "value": 40, "max": 100, "containerText": "5-hour limit\n40% left\nResets in 2h" }]
+        });
+        let dom_snap = parse_chatgpt_usage_dom_snapshot(&dom, "main");
+        assert_eq!(dom_snap.buckets.len(), 2);
+        assert_eq!(dom_snap.buckets[0].percent_used, Some(60));
+        assert_eq!(dom_snap.source_kind.as_deref(), Some("dom"));
+
+        let null_credits = serde_json::json!({
+            "plan_type": "free",
+            "rate_limit": {
+                "allowed": true,
+                "limit_reached": false,
+                "primary_window": { "used_percent": 0, "limit_window_seconds": 2592000 }
+            },
+            "credits": { "unlimited": false, "balance": null }
+        });
+        let null_snap = parse_chatgpt_wham_usage_payload(&null_credits, "huy", CHATGPT_USAGE_URL);
+        let credit_bucket = null_snap
+            .buckets
+            .iter()
+            .find(|b| b.id == "credits")
+            .expect("credits bucket");
+        assert_eq!(
+            credit_bucket.remaining_text.as_deref(),
+            Some("0 credits remaining")
+        );
     }
 
     #[test]

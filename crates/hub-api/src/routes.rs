@@ -76,11 +76,11 @@ use crate::schema::{
     CreateProfileRequest, DetectedBrowserDto, DiagnosticEntryDto, DiagnosticsListResponse,
     GeminiTtsRequest, GeminiTtsResponse, GeneratedImageDto, HealthzResponse, HubSettingsDto,
     ImageEditEntry, ImageEditInputItem, ImagesEditRequest, ImagesGenerateRequest, ImagesResponse,
-    LimitItemDto, LimitsListResponse, LowResourceDto, ModelObject, ModelOverrideRequest,
-    ModelsListResponse, OpenAiErrorBody, OpenAiErrorEnvelope, PerformanceEntryDto,
-    PerformanceListResponse, ProfileItemDto, ProfilesListResponse, ProviderToggleRequest,
-    RefreshTargetRequest, ResponseObject, ResponseUsage, ResponsesCreateRequest,
-    V2ResponsesRequest, WindowModeRequest,
+    LimitBucketDto, LimitItemDto, LimitsListResponse, LowResourceDto, ModelObject,
+    ModelOverrideRequest, ModelsListResponse, OpenAiErrorBody, OpenAiErrorEnvelope,
+    PerformanceEntryDto, PerformanceListResponse, ProfileItemDto, ProfilesListResponse,
+    ProviderToggleRequest, QuotaCycleUsageDto, RefreshTargetRequest, ResponseObject, ResponseUsage,
+    ResponsesCreateRequest, V2ResponsesRequest, WindowModeRequest,
 };
 use crate::sse::{
     build_response_object, collect_custom_tool_names, emit_error_sse_events,
@@ -513,6 +513,8 @@ impl utoipa::Modify for BearerAuthAddon {
         ModelsListResponse,
         ResponseUsage,
         ResponseObject,
+        LimitBucketDto,
+        QuotaCycleUsageDto,
         LimitItemDto,
         LimitsListResponse,
         AdminActionResponse,
@@ -932,35 +934,56 @@ fn extract_reasoning_effort(raw: &Value) -> Option<String> {
     responses((status = 200, description = "Trạng thái hạn mức công khai", body = LimitsListResponse))
 )]
 pub async fn list_limits(State(state): State<ApiAppState>) -> Response {
-    match state.engine.limits().list_all() {
-        Ok(records) => {
-            let data = records
+    match state.engine.list_limits_snapshot() {
+        Ok(items) => {
+            let data = items
                 .into_iter()
-                .map(|r| {
-                    let status = if r.status == hub_browser_host::LimitStatus::Ok
-                        && hub_browser_host::is_unusual_traffic_summary(&r.summary)
-                    {
-                        hub_browser_host::LimitStatus::Blocked
-                    } else if r.status == hub_browser_host::LimitStatus::Ok
-                        && r.summary.trim().is_empty()
-                    {
-                        hub_browser_host::LimitStatus::Unavailable
-                    } else {
-                        r.status
-                    };
-                    LimitItemDto {
-                        provider: r.provider.as_slug().to_string(),
-                        profile_id: r.profile_id,
-                        status: status.as_slug().to_string(),
-                        plan_name: r.plan_name,
-                        reset_at_ms: r.reset_at_ms,
-                        summary: r.summary,
-                        checked_at_ms: r.checked_at_ms,
-                    }
+                .map(|r| LimitItemDto {
+                    provider: r.provider.as_slug().to_string(),
+                    profile_id: r.profile_id,
+                    profile_name: r.profile_name,
+                    authenticated: r.authenticated,
+                    support: r.support,
+                    status: r.status,
+                    plan_name: r.plan_name,
+                    reset_at_ms: r.reset_at_ms,
+                    summary: r.summary,
+                    checked_at_ms: r.checked_at_ms,
+                    buckets: r
+                        .buckets
+                        .into_iter()
+                        .map(|b| LimitBucketDto {
+                            id: b.id,
+                            label: b.label,
+                            percent_used: b.percent_used,
+                            used_text: b.used_text,
+                            remaining_text: b.remaining_text,
+                            reset_at_ms: b.reset_at_ms,
+                            reset_text: b.reset_text,
+                            severity: b.severity,
+                        })
+                        .collect(),
+                    cycle_usage: r
+                        .cycle_usage
+                        .into_iter()
+                        .map(|c| QuotaCycleUsageDto {
+                            model_slug: c.model_slug,
+                            hit_count: c.hit_count,
+                            last_hit_at_ms: c.last_hit_at_ms,
+                            last_reset_at_ms: c.last_reset_at_ms,
+                            last_summary: c.last_summary,
+                        })
+                        .collect(),
+                    source_url: r.source_url,
+                    source_kind: r.source_kind,
+                    scope_note: r.scope_note,
+                    provider_updated_text: r.provider_updated_text,
+                    last_error: r.last_error,
                 })
                 .collect();
             Json(LimitsListResponse {
                 object: "list".to_string(),
+                warning_threshold_percent: hub_core::DEFAULT_LIMIT_WARNING_THRESHOLD_PERCENT,
                 data,
             })
             .into_response()
@@ -1207,14 +1230,25 @@ pub async fn admin_limits_refresh(
     State(state): State<ApiAppState>,
     Json(req): Json<RefreshTargetRequest>,
 ) -> Response {
-    let provider = req
+    let provider = match req
         .provider
         .as_deref()
-        .and_then(ProviderId::parse_slug)
-        .unwrap_or(ProviderId::Gemini);
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => match ProviderId::parse_slug(raw) {
+            Some(p) => Some(p),
+            None => {
+                return error_response(&HubError::InvalidRequest(format!(
+                    "Provider '{raw}' không hợp lệ"
+                )));
+            }
+        },
+        None => None,
+    };
     match state
         .engine
-        .refresh_limits_with_options(provider, req.profile_id.as_deref(), req.force)
+        .refresh_limits_batch(provider, req.profile_id.as_deref(), req.force)
         .await
     {
         Ok(_) => list_limits(State(state)).await,

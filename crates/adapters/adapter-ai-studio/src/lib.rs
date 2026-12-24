@@ -114,6 +114,31 @@ pub(crate) fn extract_url_query_param(raw_url: &str, name: &str) -> Option<Strin
     None
 }
 
+/// Tách `conversation_id` từ URL Google AI Studio (`/prompts/<id>`, bỏ qua `new_chat`).
+pub fn parse_ai_studio_conversation_id(raw_url: &str) -> Option<String> {
+    let without_query = raw_url.split(['?', '#']).next().unwrap_or(raw_url).trim();
+    let idx = without_query.find("/prompts/")?;
+    let rest = &without_query[idx + "/prompts/".len()..];
+    let id = rest.split('/').next()?.trim();
+    if id.is_empty() || id.eq_ignore_ascii_case("new_chat") {
+        return None;
+    }
+    let valid_len = (6..=128).contains(&id.len());
+    let valid_chars = id
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+    (valid_len && valid_chars).then(|| id.to_string())
+}
+
+/// Dựng URL hội thoại Google AI Studio dạng `{base}/prompts/{conversation_id}`.
+pub fn build_ai_studio_conversation_url(base_url: &str, conversation_id: &str) -> String {
+    format!(
+        "{}/prompts/{}",
+        base_url.trim_end_matches('/'),
+        conversation_id.trim()
+    )
+}
+
 /// Dựng URL chat Google AI Studio (kèm `?model=<id>` nếu chỉ định model cụ thể).
 pub fn build_ai_studio_chat_url(base_url: &str, model_slug: &str) -> String {
     let base = base_url.trim_end_matches('/');
@@ -190,6 +215,7 @@ pub fn build_discovered_ai_studio_models(
         remote_model_id: None,
         display_name: "AI Studio - Auto".to_string(),
         supports_reasoning: true,
+        supported_reasoning_levels: Vec::new(),
         priority: 0,
     }];
     let mut seen = std::collections::HashSet::new();
@@ -221,6 +247,7 @@ pub fn build_discovered_ai_studio_models(
             remote_model_id: Some(remote_id),
             display_name: format!("AI Studio - {display_name}"),
             supports_reasoning: true,
+            supported_reasoning_levels: Vec::new(),
             priority,
         });
     }
@@ -235,6 +262,7 @@ fn default_ai_studio_models() -> Vec<DiscoveredModel> {
             remote_model_id: None,
             display_name: "AI Studio - Auto".to_string(),
             supports_reasoning: true,
+            supported_reasoning_levels: Vec::new(),
             priority: 0,
         },
         DiscoveredModel {
@@ -243,6 +271,7 @@ fn default_ai_studio_models() -> Vec<DiscoveredModel> {
             remote_model_id: Some("gemini-2.5-pro".to_string()),
             display_name: "AI Studio - Gemini 2.5 Pro".to_string(),
             supports_reasoning: true,
+            supported_reasoning_levels: Vec::new(),
             priority: 1,
         },
         DiscoveredModel {
@@ -251,6 +280,7 @@ fn default_ai_studio_models() -> Vec<DiscoveredModel> {
             remote_model_id: Some(speech::AI_STUDIO_DEFAULT_TTS_MODEL.to_string()),
             display_name: "AI Studio - Gemini 2.5 Pro TTS".to_string(),
             supports_reasoning: false,
+            supported_reasoning_levels: Vec::new(),
             priority: 2,
         },
     ]
@@ -482,7 +512,15 @@ impl WebTextTurnProvider for AiStudioAdapter {
         let (session, cdp_connect_ms) = self.get_or_connect_session(surface).await?;
         notify_phase(TurnExecutionPhase::Navigating);
         let requested_model = normalize_ai_studio_model_id(&input.model_slug);
-        let target_url = build_ai_studio_chat_url(self.base_url(), &input.model_slug);
+        let existing_cid = input
+            .existing_conversation_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let target_url = match existing_cid {
+            Some(cid) => build_ai_studio_conversation_url(self.base_url(), cid),
+            None => build_ai_studio_chat_url(self.base_url(), &input.model_slug),
+        };
         let cur_url: String = session
             .eval_json("location.href", Duration::from_secs(3))
             .await
@@ -495,9 +533,21 @@ impl WebTextTurnProvider for AiStudioAdapter {
             });
         }
         let mut model_select_ms = 0u64;
-        if !is_chat_url_matching_target(&cur_url, self.base_url(), requested_model.as_deref()) {
+        let cur_cid = parse_ai_studio_conversation_id(&cur_url);
+        let need_nav = match existing_cid {
+            Some(cid) => cur_cid.as_deref() != Some(cid),
+            None => {
+                cur_cid.is_some()
+                    || !is_chat_url_matching_target(
+                        &cur_url,
+                        self.base_url(),
+                        requested_model.as_deref(),
+                    )
+            }
+        };
+        if need_nav {
             let nav_t0 = Instant::now();
-            if requested_model.is_some() {
+            if existing_cid.is_none() && requested_model.is_some() {
                 notify_phase(TurnExecutionPhase::SelectingModel);
             }
             session
@@ -514,7 +564,7 @@ impl WebTextTurnProvider for AiStudioAdapter {
                     message: "Phiên Google AI Studio chưa đăng nhập.".to_string(),
                 });
             }
-            if requested_model.is_some() {
+            if existing_cid.is_none() && requested_model.is_some() {
                 model_select_ms = nav_t0.elapsed().as_millis() as u64;
             }
         }
@@ -525,6 +575,23 @@ impl WebTextTurnProvider for AiStudioAdapter {
             "khung nhập AI Studio",
         )
         .await?;
+        if need_nav {
+            if let Some(expected) = existing_cid {
+                let post_url: String = session
+                    .eval_json("location.href", Duration::from_secs(3))
+                    .await
+                    .unwrap_or_default();
+                if parse_ai_studio_conversation_id(&post_url).is_none() {
+                    return Err(HubError::ConversationNotFound {
+                        provider: ProviderId::AiStudio,
+                        conversation_id: expected.to_string(),
+                        message: format!(
+                            "AI Studio đã chuyển hướng khỏi đoạn chat cũ về {post_url}"
+                        ),
+                    });
+                }
+            }
+        }
         notify_phase(TurnExecutionPhase::Submitting);
 
         let turn_sel_json =
@@ -837,9 +904,16 @@ impl WebTextTurnProvider for AiStudioAdapter {
             "code-block".to_string()
         };
 
+        let after_url: String = session
+            .eval_json("location.href", Duration::from_secs(2))
+            .await
+            .unwrap_or_default();
+        let conversation_id =
+            parse_ai_studio_conversation_id(&after_url).or(input.existing_conversation_id);
+
         Ok(WebTextTurnOutput {
             raw_response,
-            conversation_id: None,
+            conversation_id,
             extraction_source,
             elapsed_ms: turn_start.elapsed().as_millis() as u64,
             timing: TurnTimingBreakdown {
@@ -1138,5 +1212,23 @@ mod tests {
         let slugs: Vec<&str> = models.iter().map(|m| m.slug.as_str()).collect();
         assert_eq!(slugs, vec!["auto", "gemini-4-hydrogen", "gemini-2-5-pro"]);
         assert_eq!(models[2].remote_model_id.as_deref(), Some("gemini-2.5-pro"));
+    }
+
+    #[test]
+    fn parses_and_builds_ai_studio_conversation_urls() {
+        assert_eq!(
+            parse_ai_studio_conversation_id("https://aistudio.google.com/prompts/new_chat"),
+            None
+        );
+        assert_eq!(
+            parse_ai_studio_conversation_id(
+                "https://aistudio.google.com/prompts/1AbCdEfGhIjKlMnOpQr?model=gemini-2.5-pro"
+            ),
+            Some("1AbCdEfGhIjKlMnOpQr".to_string())
+        );
+        assert_eq!(
+            build_ai_studio_conversation_url("https://aistudio.google.com/", "1AbCdEfGhIjKlMnOpQr"),
+            "https://aistudio.google.com/prompts/1AbCdEfGhIjKlMnOpQr"
+        );
     }
 }

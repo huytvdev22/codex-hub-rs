@@ -36,6 +36,7 @@ pub fn hub_error_to_http(err: &HubError) -> (StatusCode, OpenAiErrorEnvelope) {
         HubError::BrowserIdleTimeout { .. } => "browser_idle_timeout",
         HubError::BrowserHardTimeout { .. } => "browser_hard_timeout",
         HubError::InvalidRequest(_) => "invalid_request",
+        HubError::ConversationNotFound { .. } => "conversation_not_found",
         HubError::Upstream(_) => "upstream_error",
         HubError::Io(_) => "io_error",
         HubError::Internal(_) => "internal_error",
@@ -76,6 +77,10 @@ pub struct ModelObject {
     pub supports_reasoning: bool,
     #[serde(default)]
     pub supported_reasoning_levels: Vec<String>,
+    #[serde(default)]
+    pub supported_profiles: Vec<String>,
+    #[serde(default)]
+    pub profile_reasoning_levels: BTreeMap<String, Vec<String>>,
     pub enabled: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning_override: Option<String>,
@@ -92,6 +97,8 @@ impl From<ModelCatalogEntry> for ModelObject {
             priority: entry.priority,
             supports_reasoning: entry.supports_reasoning,
             supported_reasoning_levels,
+            supported_profiles: entry.supported_profiles,
+            profile_reasoning_levels: entry.profile_reasoning_levels,
             enabled: entry.enabled,
             reasoning_override: entry.reasoning_override,
         }
@@ -134,19 +141,70 @@ pub struct ResponseObject {
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
+pub struct LimitBucketDto {
+    pub id: String,
+    pub label: String,
+    pub percent_used: Option<u32>,
+    #[serde(default)]
+    pub used_text: Option<String>,
+    #[serde(default)]
+    pub remaining_text: Option<String>,
+    #[serde(default)]
+    pub reset_at_ms: Option<u64>,
+    #[serde(default)]
+    pub reset_text: Option<String>,
+    pub severity: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct QuotaCycleUsageDto {
+    pub model_slug: String,
+    pub hit_count: u64,
+    pub last_hit_at_ms: u64,
+    #[serde(default)]
+    pub last_reset_at_ms: Option<u64>,
+    pub last_summary: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
 pub struct LimitItemDto {
     pub provider: String,
     pub profile_id: String,
+    #[serde(default)]
+    pub profile_name: String,
+    #[serde(default)]
+    pub authenticated: bool,
+    #[serde(default)]
+    pub support: String,
     pub status: String,
     pub plan_name: Option<String>,
     pub reset_at_ms: Option<u64>,
     pub summary: String,
     pub checked_at_ms: u64,
+    #[serde(default)]
+    pub buckets: Vec<LimitBucketDto>,
+    #[serde(default)]
+    pub cycle_usage: Vec<QuotaCycleUsageDto>,
+    #[serde(default)]
+    pub source_url: Option<String>,
+    #[serde(default)]
+    pub source_kind: Option<String>,
+    #[serde(default)]
+    pub scope_note: Option<String>,
+    #[serde(default)]
+    pub provider_updated_text: Option<String>,
+    #[serde(default)]
+    pub last_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
 pub struct LimitsListResponse {
     pub object: String,
+    #[serde(default)]
+    pub warning_threshold_percent: u32,
     pub data: Vec<LimitItemDto>,
 }
 

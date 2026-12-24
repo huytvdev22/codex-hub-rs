@@ -110,6 +110,225 @@ pub fn is_active_blocked_record(
     true
 }
 
+/// Phân loại trạng thái hạn mức kết hợp cả danh sách `buckets` có cấu trúc (ngưỡng cảnh báo 80%).
+pub fn classify_limit_status_with_buckets(
+    exhausted: bool,
+    summary: &str,
+    buckets: &[hub_core::UsageLimitBucket],
+) -> LimitStatus {
+    if is_unusual_traffic_summary(summary) {
+        return LimitStatus::Blocked;
+    }
+    if exhausted
+        || buckets
+            .iter()
+            .any(|b| b.severity == "exhausted" || b.percent_used.is_some_and(|p| p >= 100))
+    {
+        return LimitStatus::Exhausted;
+    }
+    if buckets.iter().any(|b| {
+        b.severity == "warning"
+            || b.percent_used
+                .is_some_and(|p| p >= hub_core::DEFAULT_LIMIT_WARNING_THRESHOLD_PERCENT)
+    }) {
+        return LimitStatus::Warning;
+    }
+    if !buckets.is_empty() {
+        return LimitStatus::Ok;
+    }
+    classify_limit_status(exhausted, summary)
+}
+
+/// Định dạng khoảng thời gian còn lại tới mốc reset (ví dụ `"2h 15m"`, `"45m"`, `"3d 4h"`).
+pub fn format_reset_remaining_text(until_ms: u64, now_ms: u64) -> String {
+    if until_ms <= now_ms {
+        return "soon".to_string();
+    }
+    let total_minutes = (until_ms - now_ms).div_ceil(60_000).max(1);
+    if total_minutes < 60 {
+        return format!("{total_minutes}m");
+    }
+    let total_hours = total_minutes / 60;
+    let mins = total_minutes % 60;
+    if total_hours < 24 {
+        return if mins > 0 {
+            format!("{total_hours}h {mins}m")
+        } else {
+            format!("{total_hours}h")
+        };
+    }
+    let days = total_hours / 24;
+    let hours = total_hours % 24;
+    if hours > 0 {
+        format!("{days}d {hours}h")
+    } else {
+        format!("{days}d")
+    }
+}
+
+/// Lấy độ lệch múi giờ local so với UTC (ms) một lần duy nhất (`+0700` -> `+25_200_000`).
+fn local_tz_offset_ms() -> i64 {
+    static OFFSET: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+    *OFFSET.get_or_init(|| {
+        #[cfg(unix)]
+        {
+            let Ok(out) = std::process::Command::new("date").arg("+%z").output() else {
+                return 0;
+            };
+            if !out.status.success() {
+                return 0;
+            }
+            let s = String::from_utf8_lossy(&out.stdout);
+            parse_tz_offset_str(s.trim()).unwrap_or(0)
+        }
+        #[cfg(not(unix))]
+        {
+            0
+        }
+    })
+}
+
+fn parse_tz_offset_str(raw: &str) -> Option<i64> {
+    if raw.len() != 5 {
+        return None;
+    }
+    let sign = match raw.as_bytes()[0] {
+        b'+' => 1i64,
+        b'-' => -1i64,
+        _ => return None,
+    };
+    let hours: i64 = raw[1..3].parse().ok()?;
+    let mins: i64 = raw[3..5].parse().ok()?;
+    if hours > 23 || mins > 59 {
+        return None;
+    }
+    Some(sign * (hours * 60 + mins) * 60_000)
+}
+
+/// Phân tích chuỗi gợi ý mốc reset (epoch ms/s, relative duration `"in 2h 30m"`, hoặc `"HH:MM"` theo giờ local).
+pub fn parse_quota_reset_at_ms(raw_text: &str, now_ms: u64) -> Option<u64> {
+    parse_quota_reset_at_ms_with_tz_offset(raw_text, now_ms, local_tz_offset_ms())
+}
+
+/// Phân tích chuỗi gợi ý mốc reset với độ lệch múi giờ `tz_offset_ms` tường minh (`+07:00` = `+25_200_000`).
+pub fn parse_quota_reset_at_ms_with_tz_offset(
+    raw_text: &str,
+    now_ms: u64,
+    tz_offset_ms: i64,
+) -> Option<u64> {
+    let trimmed = raw_text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    // 1. Epoch ms / s dạng số thuần.
+    if trimmed.chars().all(|c| c.is_ascii_digit()) {
+        let num = trimmed.parse::<u64>().ok()?;
+        return if num > 1_000_000_000_000 {
+            Some(num)
+        } else if num > 1_000_000_000 {
+            Some(num.saturating_mul(1000))
+        } else {
+            None
+        };
+    }
+
+    let lower = trimmed.to_ascii_lowercase();
+
+    // 2. Relative duration EN/VI: "Resets in 2d 3h 15m" / "trong 2 giờ 30 phút".
+    let has_rel_hint = lower.contains("in ")
+        || lower.contains("trong ")
+        || lower.ends_with('m')
+        || lower.ends_with('h')
+        || lower.ends_with('d');
+    if has_rel_hint {
+        let mut total_ms: u64 = 0;
+        let tokens: Vec<&str> = lower
+            .split(|c: char| !(c.is_ascii_alphanumeric()))
+            .filter(|t| !t.is_empty())
+            .collect();
+        let mut i = 0;
+        while i < tokens.len() {
+            let tok = tokens[i];
+            if let Some(pos) = tok.find(|c: char| !c.is_ascii_digit()) {
+                let (num_s, unit) = tok.split_at(pos);
+                if let Ok(n) = num_s.parse::<u64>() {
+                    let mult = unit_to_ms(unit);
+                    if mult > 0 {
+                        total_ms = total_ms.saturating_add(n.saturating_mul(mult));
+                    }
+                }
+            } else if i + 1 < tokens.len() {
+                if let Ok(n) = tok.parse::<u64>() {
+                    let mult = unit_to_ms(tokens[i + 1]);
+                    if mult > 0 {
+                        total_ms = total_ms.saturating_add(n.saturating_mul(mult));
+                        i += 1;
+                    }
+                }
+            }
+            i += 1;
+        }
+        if total_ms > 0 {
+            return Some(now_ms.saturating_add(total_ms));
+        }
+    }
+
+    // 3. Thời điểm trong ngày dạng `HH:MM` (tùy chọn `am`/`pm`) theo UTC gần nhất ở tương lai.
+    let bytes = lower.as_bytes();
+    for i in 0..bytes.len() {
+        if bytes[i] == b':' && i >= 1 && i + 2 < bytes.len() {
+            let h_start = lower[..i]
+                .rfind(|c: char| !c.is_ascii_digit())
+                .map(|p| p + 1)
+                .unwrap_or(0);
+            let h_str = &lower[h_start..i];
+            let m_end = lower[i + 1..]
+                .find(|c: char| !c.is_ascii_digit())
+                .map(|p| i + 1 + p)
+                .unwrap_or(lower.len());
+            let m_str = &lower[i + 1..m_end];
+            if (1..=2).contains(&h_str.len()) && m_str.len() == 2 {
+                if let (Ok(mut hour), Ok(min)) = (h_str.parse::<u64>(), m_str.parse::<u64>()) {
+                    if min >= 60 || hour > 23 {
+                        continue;
+                    }
+                    let tail = lower[m_end..].trim_start();
+                    if tail.starts_with("pm") && hour < 12 {
+                        hour += 12;
+                    } else if tail.starts_with("am") && hour == 12 {
+                        hour = 0;
+                    }
+                    let day_ms = 86_400_000i128;
+                    let target_offset = ((hour * 60 + min) * 60_000) as i128;
+                    let local_now = now_ms as i128 + tz_offset_ms as i128;
+                    let current_offset = local_now.rem_euclid(day_ms);
+                    let day_start_local = local_now - current_offset;
+                    let candidate_local = if target_offset > current_offset {
+                        day_start_local + target_offset
+                    } else {
+                        day_start_local + day_ms + target_offset
+                    };
+                    let candidate_utc = candidate_local - tz_offset_ms as i128;
+                    return (candidate_utc >= 0).then_some(candidate_utc as u64);
+                }
+            }
+        }
+    }
+
+    None
+}
+
+fn unit_to_ms(unit: &str) -> u64 {
+    match unit {
+        "d" | "day" | "days" | "ngày" => 86_400_000,
+        "h" | "hr" | "hrs" | "hour" | "hours" | "giờ" => 3_600_000,
+        "m" | "min" | "mins" | "minute" | "minutes" | "phút" => 60_000,
+        "s" | "sec" | "secs" | "second" | "seconds" | "giây" => 1_000,
+        _ => 0,
+    }
+}
+
 /// Bản ghi hạn mức và cooldown từng model của một profile.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -123,6 +342,18 @@ pub struct ProfileLimitRecord {
     pub checked_at_ms: u64,
     #[serde(default)]
     pub model_cooldowns: BTreeMap<String, u64>,
+    #[serde(default)]
+    pub buckets: Vec<hub_core::UsageLimitBucket>,
+    #[serde(default)]
+    pub source_url: Option<String>,
+    #[serde(default)]
+    pub source_kind: Option<String>,
+    #[serde(default)]
+    pub scope_note: Option<String>,
+    #[serde(default)]
+    pub provider_updated_text: Option<String>,
+    #[serde(default)]
+    pub last_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -231,6 +462,12 @@ impl LimitStore {
                 summary: summary.to_string(),
                 checked_at_ms: now_ms,
                 model_cooldowns,
+                buckets: Vec::new(),
+                source_url: None,
+                source_kind: None,
+                scope_note: None,
+                provider_updated_text: None,
+                last_error: Some(summary.to_string()),
             },
         );
         state.updated_at_ms = now_ms;
@@ -266,6 +503,12 @@ impl LimitStore {
                 summary: String::new(),
                 checked_at_ms: now_ms,
                 model_cooldowns: BTreeMap::new(),
+                buckets: Vec::new(),
+                source_url: None,
+                source_kind: None,
+                scope_note: None,
+                provider_updated_text: None,
+                last_error: None,
             });
         record.status = LimitStatus::Exhausted;
         record.reset_at_ms = Some(until_ms);
@@ -301,6 +544,12 @@ impl LimitStore {
                 summary: String::new(),
                 checked_at_ms: now_ms,
                 model_cooldowns: BTreeMap::new(),
+                buckets: Vec::new(),
+                source_url: None,
+                source_kind: None,
+                scope_note: None,
+                provider_updated_text: None,
+                last_error: Some(summary.to_string()),
             });
         record.status = LimitStatus::SignedOut;
         record.summary = summary.to_string();
@@ -492,6 +741,12 @@ mod tests {
             summary: "unusual traffic".into(),
             checked_at_ms: now - 60_000,
             model_cooldowns: BTreeMap::new(),
+            buckets: Vec::new(),
+            source_url: None,
+            source_kind: None,
+            scope_note: None,
+            provider_updated_text: None,
+            last_error: None,
         };
         assert!(is_active_blocked_record(&fresh_rec, None, now));
         assert!(is_active_blocked_record(
@@ -527,5 +782,42 @@ mod tests {
             .clear_blocked_if_present(ProviderId::Gemini, "main")
             .expect("idempotent clear"));
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn parses_reset_durations_and_classifies_bucket_severity() {
+        let now = 1_700_000_000_000u64;
+        assert_eq!(
+            parse_quota_reset_at_ms("Resets in 2h 30m", now),
+            Some(now + 150 * 60_000)
+        );
+        assert_eq!(
+            format_reset_remaining_text(now + 135 * 60_000, now),
+            "2h 15m"
+        );
+        let warn_bucket = hub_core::UsageLimitBucket {
+            id: "w".into(),
+            label: "5-hour".into(),
+            percent_used: Some(85),
+            used_text: Some("85% used".into()),
+            remaining_text: Some("15% left".into()),
+            reset_at_ms: None,
+            reset_text: None,
+            severity: "warning".into(),
+        };
+        assert_eq!(
+            classify_limit_status_with_buckets(false, "5-hour: 85%", &[warn_bucket]),
+            LimitStatus::Warning
+        );
+
+        // 05:27 UTC == 12:27 +07:00 -> "Resets at 12:50 PM" phải là +23 phút.
+        let now_0527_utc = 1_798_089_600_000u64 + 27 * 60_000; // 2026-12-24 05:27 UTC (wait: check exact modulo)
+        let exact_0527 = now_0527_utc - (now_0527_utc % 86_400_000) + (5 * 60 + 27) * 60_000;
+        let plus7 = 7 * 3_600_000i64;
+        assert_eq!(parse_tz_offset_str("+0700"), Some(plus7));
+        assert_eq!(
+            parse_quota_reset_at_ms_with_tz_offset("Resets at 12:50 PM", exact_0527, plus7),
+            Some(exact_0527 + 23 * 60_000)
+        );
     }
 }

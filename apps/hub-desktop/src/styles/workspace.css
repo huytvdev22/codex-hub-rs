@@ -1756,28 +1756,19 @@
   min-width: 0;
   display: flex;
   flex-direction: column;
-  background: #ffffff;
-}
-
-[data-theme="dark"] .ws-terminal-clean {
-  background: #141414;
+  background: var(--bg-app);
 }
 
 .ws-term-footer {
   height: 28px;
   padding: 0 10px;
   border-top: 1px solid var(--border-light);
-  background: #fafafa;
+  background: var(--bg-sidebar);
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
   flex-shrink: 0;
-}
-
-[data-theme="dark"] .ws-term-footer {
-  background: #181818;
-  border-top-color: rgba(255, 255, 255, 0.08);
 }
 
 .ws-term-footer-left,
@@ -1831,15 +1822,9 @@
 
 .ws-pty-stage .composition-view {
   z-index: 20 !important;
-  background: #ffffff !important;
-  color: #18181b !important;
-  border-bottom: 1.5px solid #18181b;
-}
-
-[data-theme="dark"] .ws-pty-stage .composition-view {
-  background: #141414 !important;
-  color: #ececec !important;
-  border-bottom-color: #ececec;
+  background: var(--bg-app) !important;
+  color: var(--text-primary) !important;
+  border-bottom: 1.5px solid var(--text-primary);
 }
 
 .ws-pty-status-dot {

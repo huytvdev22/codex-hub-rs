@@ -292,3 +292,148 @@
     grid-template-columns: 1fr;
   }
 }
+
+/* Limits Dashboard (Thẻ #28) */
+.limits-groups {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.limits-provider-group {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.limits-provider-heading {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.limits-scope-note {
+  font-size: 11.5px;
+  color: var(--text-tertiary);
+}
+
+.limits-card-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(290px, 1fr));
+  gap: 10px;
+}
+
+.limit-card {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-elevated);
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.limit-card.is-exhausted,
+.limit-card.is-blocked {
+  border-color: color-mix(in srgb, var(--danger, #e5484d) 45%, var(--border));
+}
+
+.limit-card.is-warning {
+  border-color: color-mix(in srgb, #f59e0b 45%, var(--border));
+}
+
+.limit-bucket-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.limit-bucket-item {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.limit-progress {
+  width: 100%;
+  height: 7px;
+  appearance: none;
+  -webkit-appearance: none;
+  border: none;
+  border-radius: 999px;
+  overflow: hidden;
+  background: var(--border-light);
+}
+
+.limit-progress::-webkit-progress-bar {
+  background: var(--border-light);
+  border-radius: 999px;
+}
+
+.limit-progress::-webkit-progress-value {
+  border-radius: 999px;
+  background: var(--primary);
+}
+
+.limit-progress.is-warning::-webkit-progress-value {
+  background: #f59e0b;
+}
+
+.limit-progress.is-exhausted::-webkit-progress-value {
+  background: var(--danger, #e5484d);
+}
+
+.limit-bucket-meta {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--text-tertiary);
+}
+
+.limit-summary-note {
+  font-size: 12.5px;
+  color: var(--text-secondary);
+  line-height: 1.4;
+}
+
+.limit-cycle-box {
+  border-top: 1px dashed var(--border-light);
+  padding-top: 7px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.limit-cycle-title {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-tertiary);
+}
+
+.limit-cycle-row {
+  display: flex;
+  justify-content: space-between;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+
+.limit-card-foot {
+  border-top: 1px solid var(--border-light);
+  padding-top: 6px;
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--text-tertiary);
+}
+
+.limits-unsupported-row {
+  border-top: 1px solid var(--border-light);
+  padding-top: 8px;
+  font-size: 12px;
+  color: var(--text-tertiary);
+}

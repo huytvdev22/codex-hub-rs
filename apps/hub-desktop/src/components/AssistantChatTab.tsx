@@ -764,23 +764,23 @@ export function AssistantChatTab({
   const [showManualPath, setShowManualPath] = useState(false);
   const [pickingFolder, setPickingFolder] = useState(false);
   const [addingProject, setAddingProject] = useState(false);
+  const [editingProjectId, setEditingProjectId] = useState<string | null>(null);
+  const [editingProjectName, setEditingProjectName] = useState("");
+  const [savingProjectRename, setSavingProjectRename] = useState(false);
 
-  const [sidePaneOpen, setSidePaneOpen] = useState<boolean>(() => {
-    try {
-      return window.localStorage.getItem("codex_hub_ws_pane_open_v1") === "1";
-    } catch {
-      return false;
-    }
-  });
+  const chatLayoutRef = useRef<HTMLDivElement | null>(null);
+  const [availableMainRightWidth, setAvailableMainRightWidth] = useState<number>(1000);
+  // Mặc định ẩn Right Tab mỗi lần mở app; người dùng vẫn mở/đóng tự do trong phiên.
+  const [sidePaneOpen, setSidePaneOpen] = useState<boolean>(false);
   const [sidePaneFullView, setSidePaneFullView] = useState(false);
   const [sidePaneWidth, setSidePaneWidth] = useState<number>(() => {
     try {
       const saved = Number(window.localStorage.getItem("codex_hub_ws_pane_width_v1"));
-      if (Number.isFinite(saved) && saved >= 360 && saved <= 680) return saved;
+      if (Number.isFinite(saved) && saved >= 280 && saved <= 680) return saved;
     } catch {
       // Bỏ qua lỗi quota.
     }
-    return 480;
+    return 400;
   });
   const [resizingPane, setResizingPane] = useState(false);
   const [pendingOpenFile, setPendingOpenFile] = useState<{
@@ -884,11 +884,6 @@ export function AssistantChatTab({
     setSidePaneOpen((prev) => {
       const next = !prev;
       if (!next) setSidePaneFullView(false);
-      try {
-        window.localStorage.setItem("codex_hub_ws_pane_open_v1", next ? "1" : "0");
-      } catch {
-        // Bỏ qua lỗi quota.
-      }
       return next;
     });
   }, []);
@@ -927,13 +922,30 @@ export function AssistantChatTab({
     void loadProjects();
   }, [loadProjects]);
 
+  const computeRightPaneBounds = (avail: number) => {
+    const maxW = Math.max(240, Math.min(680, Math.floor((avail - 6) * 0.46)));
+    const minW = Math.min(280, maxW);
+    return { minW, maxW };
+  };
+  const { minW: rightPaneMinW, maxW: rightPaneMaxW } =
+    computeRightPaneBounds(availableMainRightWidth);
+  const effectiveSidePaneWidth = Math.min(rightPaneMaxW, Math.max(rightPaneMinW, sidePaneWidth));
+
   const startPaneResize = useCallback(
-    (startX: number) => {
-      const startW = sidePaneWidth;
+    (startX: number, threadListCurrentlyOpen: boolean) => {
+      const startW = effectiveSidePaneWidth;
       setResizingPane(true);
       const onMove = (e: MouseEvent) => {
         const delta = startX - e.clientX;
-        const clamped = Math.min(680, Math.max(360, startW + delta));
+        const el = chatLayoutRef.current;
+        const layoutW = el?.clientWidth ?? 1264;
+        const sidebarEl = el?.querySelector<HTMLElement>(".chat-sidebar");
+        const sidebarW = threadListCurrentlyOpen
+          ? (sidebarEl?.getBoundingClientRect().width ?? 264)
+          : 0;
+        const liveAvail = Math.max(480, Math.floor(layoutW - sidebarW));
+        const { minW, maxW } = computeRightPaneBounds(liveAvail);
+        const clamped = Math.min(maxW, Math.max(minW, startW + delta));
         setSidePaneWidth(clamped);
       };
       const onUp = () => {
@@ -952,7 +964,7 @@ export function AssistantChatTab({
       document.addEventListener("mousemove", onMove);
       document.addEventListener("mouseup", onUp);
     },
-    [sidePaneWidth],
+    [effectiveSidePaneWidth],
   );
 
   const [threadListOpen, setThreadListOpen] = useState<boolean>(() => {
@@ -962,6 +974,53 @@ export function AssistantChatTab({
       return true;
     }
   });
+
+  useEffect(() => {
+    const el = chatLayoutRef.current;
+    if (!el) return;
+    const measure = () => {
+      const layoutW = el.clientWidth;
+      if (layoutW <= 0) return;
+      const sidebarEl = el.querySelector<HTMLElement>(".chat-sidebar");
+      const sidebarW = threadListOpen ? (sidebarEl?.getBoundingClientRect().width ?? 264) : 0;
+      const avail = Math.max(480, Math.floor(layoutW - sidebarW));
+      setAvailableMainRightWidth(avail);
+    };
+    measure();
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [threadListOpen]);
+
+  const commitProjectRename = useCallback(
+    async (projectId: string, currentName: string) => {
+      if (savingProjectRename) return;
+      const trimmed = editingProjectName.trim();
+      if (!trimmed) {
+        notify(t("ws.projectNameEmpty"));
+        return;
+      }
+      if (trimmed === currentName.trim()) {
+        setEditingProjectId(null);
+        return;
+      }
+      setSavingProjectRename(true);
+      try {
+        const updated = await hubApi.updateProject(projectId, { name: trimmed });
+        setProjects((prev) =>
+          prev.map((item) => (item.id === projectId ? { ...item, name: updated.name } : item)),
+        );
+        setEditingProjectId(null);
+        notify(t("ws.projectRenamed").replace("{name}", updated.name));
+        await loadProjects();
+      } catch (e) {
+        notify((e as Error).message);
+      } finally {
+        setSavingProjectRename(false);
+      }
+    },
+    [editingProjectName, loadProjects, notify, savingProjectRename, t],
+  );
   const toggleThreadList = useCallback(() => {
     setThreadListOpen((prev) => {
       const next = !prev;
@@ -1895,11 +1954,6 @@ export function AssistantChatTab({
         if (matched) setSelectedProjectId(matched.id);
       }
       setSidePaneOpen(true);
-      try {
-        window.localStorage.setItem("codex_hub_ws_pane_open_v1", "1");
-      } catch {
-        // Bỏ qua.
-      }
       setPendingOpenFile({
         path: target.path,
         startLine: target.startLine,
@@ -1923,11 +1977,6 @@ export function AssistantChatTab({
   const handleViewChanges = useCallback(
     (opts?: { scope?: "session" | "git"; files?: string[] }) => {
       setSidePaneOpen(true);
-      try {
-        window.localStorage.setItem("codex_hub_ws_pane_open_v1", "1");
-      } catch {
-        // Bỏ qua.
-      }
       setPendingTabSwitch({
         kind: "changes",
         changesScope: opts?.scope ?? "git",
@@ -2532,16 +2581,28 @@ export function AssistantChatTab({
                     ? "Chưa có dữ liệu hạn mức."
                     : "No quota records yet."
                   : undefined,
-              rows: items.map((it) => ({
-                label: `${it.provider} / ${it.profileId}`,
-                value: it.summary || it.status,
-                badge:
-                  it.status === "ok" || it.status === "ready"
-                    ? "ready"
-                    : it.status === "blocked" || it.status === "exhausted"
-                      ? "error"
-                      : "warning",
-              })),
+              rows: items.map((it) => {
+                const bucketText =
+                  it.buckets && it.buckets.length > 0
+                    ? it.buckets
+                        .map((b) =>
+                          b.percentUsed !== null
+                            ? `${b.label}: ${b.usedText || `${b.percentUsed}%`}`
+                            : `${b.label}: ${b.remainingText || "—"}`,
+                        )
+                        .join(" · ")
+                    : "";
+                return {
+                  label: `${it.provider} / ${it.profileId}`,
+                  value: bucketText || it.summary || it.status,
+                  badge:
+                    it.status === "ok" || it.status === "ready"
+                      ? "ready"
+                      : it.status === "blocked" || it.status === "exhausted" || it.status === "error"
+                        ? "error"
+                        : "warning",
+                };
+              }),
             });
           } catch (e) {
             notify((e as Error).message);
@@ -3276,6 +3337,7 @@ export function AssistantChatTab({
 
   return (
     <div
+      ref={chatLayoutRef}
       className={`chat-layout ${fullBleed ? "full-bleed" : ""} ${
         threadListOpen ? "" : "threads-collapsed"
       } ${sidePaneOpen ? "with-side-pane" : ""} ${
@@ -3380,6 +3442,7 @@ export function AssistantChatTab({
                 const isProjectSelectedAlone =
                   isActiveProj && (!hasActiveChildThread || !isExpanded);
                 const isConfirmRm = confirmRemoveProjectId === p.id;
+                const isEditingProj = editingProjectId === p.id;
                 return (
                   <div
                     key={p.id}
@@ -3394,8 +3457,9 @@ export function AssistantChatTab({
                           : hasActiveChildThread && isExpanded
                             ? "has-active-child"
                             : ""
-                      } ${confirmRemoveProjectId === p.id ? "is-confirming" : ""}`}
+                      } ${isConfirmRm || isEditingProj ? "is-confirming" : ""}`}
                       onClick={() => {
+                        if (isEditingProj) return;
                         setSelectedProjectId(p.id);
                         setExpandedProjects((prev) => ({ ...prev, [p.id]: !isExpanded }));
                       }}
@@ -3407,10 +3471,65 @@ export function AssistantChatTab({
                         ) : (
                           <Folder size={13} className="chat-project-folder-icon" />
                         )}
-                        <span className="chat-project-name" title={p.rootPath}>
-                          {p.name}
-                        </span>
+                        {isEditingProj ? (
+                          <div
+                            className="row"
+                            style={{ flex: 1, gap: 4, flexWrap: "nowrap", minWidth: 0 }}
+                            onClick={(e) => e.stopPropagation()}
+                          >
+                            <input
+                              className="input"
+                              style={{ height: 22, padding: "0 6px", fontSize: 12, flex: 1, minWidth: 0 }}
+                              value={editingProjectName}
+                              maxLength={80}
+                              autoFocus
+                              disabled={savingProjectRename}
+                              onChange={(e) => setEditingProjectName(e.target.value)}
+                              onKeyDown={(e) => {
+                                if (e.key === "Enter") {
+                                  e.preventDefault();
+                                  void commitProjectRename(p.id, p.name);
+                                } else if (e.key === "Escape") {
+                                  e.preventDefault();
+                                  setEditingProjectId(null);
+                                }
+                              }}
+                            />
+                            <button
+                              type="button"
+                              className="chat-icon-btn"
+                              title={t("ws.renameProject")}
+                              disabled={savingProjectRename}
+                              onClick={() => void commitProjectRename(p.id, p.name)}
+                            >
+                              <Check size={12} />
+                            </button>
+                            <button
+                              type="button"
+                              className="chat-icon-btn"
+                              title={isVi ? "Hủy" : "Cancel"}
+                              disabled={savingProjectRename}
+                              onClick={() => setEditingProjectId(null)}
+                            >
+                              <X size={12} />
+                            </button>
+                          </div>
+                        ) : (
+                          <span
+                            className="chat-project-name"
+                            title={p.rootPath}
+                            onDoubleClick={(e) => {
+                              e.stopPropagation();
+                              setConfirmRemoveProjectId(null);
+                              setEditingProjectId(p.id);
+                              setEditingProjectName(p.name);
+                            }}
+                          >
+                            {p.name}
+                          </span>
+                        )}
                         {!isExpanded &&
+                          !isEditingProj &&
                           pThreads.some((th) =>
                             Boolean(
                               localLiveByThread[th.threadId] ||
@@ -3426,7 +3545,7 @@ export function AssistantChatTab({
                               <DotsGridSpinner className="chat-thread-live-spinner" />
                             </span>
                           )}
-                        {p.dirtyCount > 0 && (
+                        {!isEditingProj && p.dirtyCount > 0 && (
                           <span
                             className="chat-project-dirty"
                             title={
@@ -3439,46 +3558,60 @@ export function AssistantChatTab({
                           </span>
                         )}
                       </div>
-                      <div className="chat-project-actions" onClick={(e) => e.stopPropagation()}>
-                        <button
-                          type="button"
-                          className="chat-icon-btn"
-                          title={t("ws.newChatInProject")}
-                          onClick={() => startDraftChat(p.id)}
-                        >
-                          <Plus size={12} />
-                        </button>
-                        {isConfirmRm ? (
-                          <button
-                            type="button"
-                            className="chat-icon-btn danger"
-                            title={t("ws.confirmRemoveProject")}
-                            onClick={async () => {
-                              try {
-                                await hubApi.deleteProject(p.id);
-                                setConfirmRemoveProjectId(null);
-                                if (selectedProjectId === p.id) setSelectedProjectId(null);
-                                notify(t("ws.projectRemoved"));
-                                await loadProjects();
-                                await loadThreads();
-                              } catch (e) {
-                                notify((e as Error).message);
-                              }
-                            }}
-                          >
-                            <Check size={12} />
-                          </button>
-                        ) : (
+                      {!isEditingProj && (
+                        <div className="chat-project-actions" onClick={(e) => e.stopPropagation()}>
                           <button
                             type="button"
                             className="chat-icon-btn"
-                            title={t("ws.removeProject")}
-                            onClick={() => setConfirmRemoveProjectId(p.id)}
+                            title={t("ws.newChatInProject")}
+                            onClick={() => startDraftChat(p.id)}
                           >
-                            <Trash2 size={11} />
+                            <Plus size={12} />
                           </button>
-                        )}
-                      </div>
+                          <button
+                            type="button"
+                            className="chat-icon-btn"
+                            title={t("ws.renameProject")}
+                            onClick={() => {
+                              setConfirmRemoveProjectId(null);
+                              setEditingProjectId(p.id);
+                              setEditingProjectName(p.name);
+                            }}
+                          >
+                            <Pencil size={11} />
+                          </button>
+                          {isConfirmRm ? (
+                            <button
+                              type="button"
+                              className="chat-icon-btn danger"
+                              title={t("ws.confirmRemoveProject")}
+                              onClick={async () => {
+                                try {
+                                  await hubApi.deleteProject(p.id);
+                                  setConfirmRemoveProjectId(null);
+                                  if (selectedProjectId === p.id) setSelectedProjectId(null);
+                                  notify(t("ws.projectRemoved"));
+                                  await loadProjects();
+                                  await loadThreads();
+                                } catch (e) {
+                                  notify((e as Error).message);
+                                }
+                              }}
+                            >
+                              <Check size={12} />
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              className="chat-icon-btn"
+                              title={t("ws.removeProject")}
+                              onClick={() => setConfirmRemoveProjectId(p.id)}
+                            >
+                              <Trash2 size={11} />
+                            </button>
+                          )}
+                        </div>
+                      )}
                     </div>
                     {isExpanded && pThreads.length > 0 && (
                       <div className="chat-project-threads">
@@ -4162,11 +4295,6 @@ export function AssistantChatTab({
                           if (activeProject) {
                             setSidePaneOpen(true);
                             setPendingTabSwitch({ kind: "files", seq: wsSeqRef.current++ });
-                            try {
-                              window.localStorage.setItem("codex_hub_ws_pane_open_v1", "1");
-                            } catch {
-                              // Bỏ qua lỗi lưu trữ.
-                            }
                           } else {
                             setAddProjectModalOpen(true);
                           }
@@ -4358,7 +4486,7 @@ export function AssistantChatTab({
               className={`ws-resizer ${resizingPane ? "dragging" : ""}`}
               onMouseDown={(e) => {
                 e.preventDefault();
-                startPaneResize(e.clientX);
+                startPaneResize(e.clientX, threadListOpen);
               }}
             />
           )}
@@ -4366,7 +4494,12 @@ export function AssistantChatTab({
             style={
               sidePaneFullView
                 ? { flex: "1 1 auto", minWidth: 0, minHeight: 0, display: "flex" }
-                : { width: sidePaneWidth, flex: `0 0 ${sidePaneWidth}px`, minHeight: 0, display: "flex" }
+                : {
+                    width: effectiveSidePaneWidth,
+                    flex: `0 0 ${effectiveSidePaneWidth}px`,
+                    minHeight: 0,
+                    display: "flex",
+                  }
             }
           >
             <WorkspaceSidePane
@@ -4385,11 +4518,6 @@ export function AssistantChatTab({
               onClosePane={() => {
                 setSidePaneFullView(false);
                 setSidePaneOpen(false);
-                try {
-                  window.localStorage.setItem("codex_hub_ws_pane_open_v1", "0");
-                } catch {
-                  // Bỏ qua.
-                }
               }}
               onAskAi={(promptText) => {
                 setSidePaneFullView(false);

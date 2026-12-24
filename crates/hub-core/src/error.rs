@@ -70,6 +70,13 @@ pub enum HubError {
     #[error("Yêu cầu không hợp lệ: {0}")]
     InvalidRequest(String),
 
+    #[error("Không thể mở lại cuộc trò chuyện {conversation_id} trên {provider}: {message}")]
+    ConversationNotFound {
+        provider: ProviderId,
+        conversation_id: String,
+        message: String,
+    },
+
     #[error("Lỗi upstream từ trình duyệt/web provider: {0}")]
     Upstream(String),
 
@@ -87,7 +94,9 @@ impl HubError {
             HubError::AuthRequired { .. } => 401,
             HubError::QuotaExhausted { .. } => 429,
             HubError::SafeguardBlocked { .. } | HubError::InvalidRequest(_) => 400,
-            HubError::Protocol { .. } | HubError::Upstream(_) => 502,
+            HubError::Protocol { .. }
+            | HubError::ConversationNotFound { .. }
+            | HubError::Upstream(_) => 502,
             HubError::BrowserIdleTimeout { .. } | HubError::BrowserHardTimeout { .. } => 504,
             HubError::BrowserNotFound { .. } => 503,
             HubError::Io(_) | HubError::Internal(_) => 500,
@@ -106,7 +115,7 @@ impl HubError {
                 "upstream_timeout"
             }
             HubError::BrowserNotFound { .. } => "browser_unavailable",
-            HubError::Upstream(_) => "upstream_error",
+            HubError::Upstream(_) | HubError::ConversationNotFound { .. } => "upstream_error",
             HubError::Io(_) | HubError::Internal(_) => "server_error",
         }
     }
@@ -115,7 +124,9 @@ impl HubError {
     /// Lưu ý: `AuthRequired`, `QuotaExhausted`, `SafeguardBlocked` và lỗi CAPTCHA/unusual traffic trả `false`.
     pub fn is_retryable(&self) -> bool {
         match self {
-            HubError::Protocol { .. } | HubError::BrowserIdleTimeout { .. } => true,
+            HubError::Protocol { .. }
+            | HubError::BrowserIdleTimeout { .. }
+            | HubError::ConversationNotFound { .. } => true,
             HubError::Upstream(msg) => {
                 let lower = msg.to_ascii_lowercase();
                 !(lower.contains("unusual traffic")

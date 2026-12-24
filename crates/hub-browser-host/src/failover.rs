@@ -1,7 +1,7 @@
 //! Điều phối chọn profile đầu lượt và tự động failover khi hết quota hoặc mất phiên đăng nhập.
 
 use crate::failover_stores::{ProfileFailoverSettingsStore, ProfileQuotaCycleStore};
-use crate::limits::{normalize_model_slug, LimitStore};
+use crate::limits::LimitStore;
 use crate::profile::{ProfileAuthStatus, ProfileMeta, ProfileStore};
 use hub_core::{HubError, ProviderId};
 use serde::{Deserialize, Serialize};
@@ -106,6 +106,7 @@ pub struct ProfileFailoverCoordinator {
     settings_store: Option<ProfileFailoverSettingsStore>,
     quota_cycles: Option<ProfileQuotaCycleStore>,
     in_flight: Arc<Mutex<HashMap<String, usize>>>,
+    last_load_balanced: Arc<Mutex<HashMap<ProviderId, String>>>,
 }
 
 impl ProfileFailoverCoordinator {
@@ -117,6 +118,7 @@ impl ProfileFailoverCoordinator {
             settings_store: None,
             quota_cycles: None,
             in_flight: Arc::new(Mutex::new(HashMap::new())),
+            last_load_balanced: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -132,6 +134,7 @@ impl ProfileFailoverCoordinator {
             settings_store: Some(settings_store),
             quota_cycles: Some(quota_cycles),
             in_flight: Arc::new(Mutex::new(HashMap::new())),
+            last_load_balanced: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -194,6 +197,26 @@ impl ProfileFailoverCoordinator {
         sticky_profile_id: Option<&str>,
         now_ms: u64,
     ) -> Result<InitialProfileResolution, HubError> {
+        self.resolve_initial_profile_with_candidates(
+            provider,
+            model_slug,
+            explicit_profile_id,
+            sticky_profile_id,
+            None,
+            now_ms,
+        )
+    }
+
+    /// Chọn profile khả dụng đầu lượt, ưu tiên giao với `preferred_profiles` (hỗ trợ model/thinking) nếu có.
+    pub fn resolve_initial_profile_with_candidates(
+        &self,
+        provider: ProviderId,
+        model_slug: &str,
+        explicit_profile_id: Option<&str>,
+        sticky_profile_id: Option<&str>,
+        preferred_profiles: Option<&HashSet<String>>,
+        now_ms: u64,
+    ) -> Result<InitialProfileResolution, HubError> {
         if let Some(explicit) = explicit_profile_id.map(str::trim).filter(|s| !s.is_empty()) {
             let id = explicit.to_ascii_lowercase();
             return Ok(InitialProfileResolution {
@@ -205,29 +228,56 @@ impl ProfileFailoverCoordinator {
         }
 
         let eligible = self.eligible_profiles(provider, model_slug, &HashSet::new(), now_ms)?;
-        let eligible_ids: Vec<String> = eligible.iter().map(|m| m.id.clone()).collect();
+        let mut eligible_ids: Vec<String> = eligible.iter().map(|m| m.id.clone()).collect();
+        if let Some(preferred) = preferred_profiles {
+            if !preferred.is_empty() {
+                let narrowed: Vec<String> = eligible_ids
+                    .iter()
+                    .filter(|id| preferred.contains(*id))
+                    .cloned()
+                    .collect();
+                if !narrowed.is_empty() {
+                    eligible_ids = narrowed;
+                }
+            }
+        }
         let sticky_clean = sticky_profile_id
             .map(|s| s.trim().to_ascii_lowercase())
             .filter(|s| !s.is_empty());
 
         let settings = self.settings();
+        let lb_enabled = settings.allows_load_balance(provider);
         if let Some(sticky) = &sticky_clean {
-            if eligible_ids.iter().any(|id| id == sticky) && !settings.allows_load_balance(provider)
-            {
-                return Ok(InitialProfileResolution {
-                    profile_id: Some(sticky.clone()),
-                    pinned_by_caller: false,
-                    switched_from_sticky: false,
-                    eligible_profile_ids: eligible_ids,
-                });
+            if eligible_ids.iter().any(|id| id == sticky) {
+                if !lb_enabled {
+                    return Ok(InitialProfileResolution {
+                        profile_id: Some(sticky.clone()),
+                        pinned_by_caller: false,
+                        switched_from_sticky: false,
+                        eligible_profile_ids: eligible_ids,
+                    });
+                }
+                let sticky_load = self.in_flight_count(provider, sticky, model_slug);
+                let min_load = eligible_ids
+                    .iter()
+                    .map(|id| self.in_flight_count(provider, id, model_slug))
+                    .min()
+                    .unwrap_or(0);
+                // Giữ sticky khi profile đang rảnh để bảo toàn `conversation_id` trên thread cũ.
+                // Chỉ san tải sang profile khác khi sticky đang bận và có profile rảnh hơn.
+                if sticky_load == 0 || sticky_load <= min_load {
+                    return Ok(InitialProfileResolution {
+                        profile_id: Some(sticky.clone()),
+                        pinned_by_caller: false,
+                        switched_from_sticky: false,
+                        eligible_profile_ids: eligible_ids,
+                    });
+                }
             }
         }
 
-        let selected = if settings.allows_load_balance(provider) {
-            eligible_ids
-                .iter()
-                .min_by_key(|id| self.in_flight_count(provider, id, model_slug))
-                .cloned()
+        let selected = if lb_enabled {
+            self.pick_load_balanced_profile(provider, &eligible_ids)
         } else {
             eligible_ids.first().cloned()
         };
@@ -243,6 +293,43 @@ impl ProfileFailoverCoordinator {
             switched_from_sticky,
             eligible_profile_ids: eligible_ids,
         })
+    }
+
+    fn pick_load_balanced_profile(
+        &self,
+        provider: ProviderId,
+        eligible_ids: &[String],
+    ) -> Option<String> {
+        if eligible_ids.is_empty() {
+            return None;
+        }
+        let min_load = eligible_ids
+            .iter()
+            .map(|id| self.in_flight_count(provider, id, ""))
+            .min()
+            .unwrap_or(0);
+        let tied: Vec<&String> = eligible_ids
+            .iter()
+            .filter(|id| self.in_flight_count(provider, id, "") == min_load)
+            .collect();
+        if tied.is_empty() {
+            return eligible_ids.first().cloned();
+        }
+        if let Ok(mut last_map) = self.last_load_balanced.lock() {
+            let start_idx = last_map
+                .get(&provider)
+                .and_then(|last| eligible_ids.iter().position(|id| id == last))
+                .map(|idx| (idx + 1) % eligible_ids.len())
+                .unwrap_or(0);
+            for offset in 0..eligible_ids.len() {
+                let candidate = &eligible_ids[(start_idx + offset) % eligible_ids.len()];
+                if tied.contains(&candidate) {
+                    last_map.insert(provider, candidate.clone());
+                    return Some(candidate.clone());
+                }
+            }
+        }
+        tied.first().map(|s| (*s).clone())
     }
 
     /// Xử lý lỗi hết hạn mức: lưu cooldown vào `LimitStore` rồi trả profile dự phòng tiếp theo nếu có.
@@ -281,11 +368,16 @@ impl ProfileFailoverCoordinator {
 
         let mut excluded = ctx.excluded_ids.clone();
         excluded.insert(failed.clone());
-        let next = self
+        let next_ids: Vec<String> = self
             .eligible_profiles(ctx.provider, ctx.model_slug, &excluded, ctx.now_ms)?
             .into_iter()
-            .next()
-            .map(|p| p.id);
+            .map(|p| p.id)
+            .collect();
+        let next = if settings.allows_load_balance(ctx.provider) {
+            self.pick_load_balanced_profile(ctx.provider, &next_ids)
+        } else {
+            next_ids.into_iter().next()
+        };
 
         Ok(FailoverDecision {
             should_failover: next.is_some(),
@@ -322,11 +414,16 @@ impl ProfileFailoverCoordinator {
 
         let mut excluded = excluded_ids.clone();
         excluded.insert(failed.clone());
-        let next = self
+        let next_ids: Vec<String> = self
             .eligible_profiles(provider, model_slug, &excluded, now_ms)?
             .into_iter()
-            .next()
-            .map(|p| p.id);
+            .map(|p| p.id)
+            .collect();
+        let next = if settings.allows_load_balance(provider) {
+            self.pick_load_balanced_profile(provider, &next_ids)
+        } else {
+            next_ids.into_iter().next()
+        };
 
         Ok(FailoverDecision {
             should_failover: next.is_some(),
@@ -371,12 +468,11 @@ impl ProfileFailoverCoordinator {
     }
 }
 
-fn inflight_key(provider: ProviderId, profile_id: &str, model_slug: &str) -> String {
+fn inflight_key(provider: ProviderId, profile_id: &str, _model_slug: &str) -> String {
     format!(
-        "{}:{}:{}",
+        "{}:{}",
         provider.as_slug(),
-        profile_id.trim().to_ascii_lowercase(),
-        normalize_model_slug(provider, model_slug)
+        profile_id.trim().to_ascii_lowercase()
     )
 }
 
@@ -479,6 +575,100 @@ mod tests {
             .expect("lb");
         assert_eq!(picked.profile_id.as_deref(), Some("p2"));
 
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn round_robins_sequential_new_threads_when_load_balance_enabled() {
+        let tmp = std::env::temp_dir().join(format!("codex-hub-rr-test-{}", Uuid::new_v4()));
+        let profiles = ProfileStore::new(&tmp);
+        let limits = LimitStore::new(&tmp);
+        for id in ["p1", "p2", "p3"] {
+            profiles
+                .create_profile(ProviderId::Gemini, id, None)
+                .expect(id);
+        }
+        let coord = ProfileFailoverCoordinator::new(
+            profiles,
+            limits,
+            FailoverSettings {
+                auto_switch_on_quota: true,
+                auto_switch_on_auth: true,
+                load_balance: true,
+                auto_switch_providers: Vec::new(),
+                load_balance_providers: Vec::new(),
+            },
+        );
+        let picked: Vec<String> = (0..4)
+            .map(|_| {
+                coord
+                    .resolve_initial_profile(ProviderId::Gemini, "auto", None, None, 1_000)
+                    .expect("pick")
+                    .profile_id
+                    .expect("some")
+            })
+            .collect();
+        assert_eq!(picked, vec!["p1", "p2", "p3", "p1"]);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn keeps_idle_sticky_profile_even_when_load_balance_enabled() {
+        let tmp = std::env::temp_dir().join(format!("codex-hub-sticky-lb-{}", Uuid::new_v4()));
+        let profiles = ProfileStore::new(&tmp);
+        let limits = LimitStore::new(&tmp);
+        profiles
+            .create_profile(ProviderId::Gemini, "p1", None)
+            .expect("p1");
+        profiles
+            .create_profile(ProviderId::Gemini, "p2", None)
+            .expect("p2");
+        let coord = ProfileFailoverCoordinator::new(
+            profiles,
+            limits,
+            FailoverSettings {
+                auto_switch_on_quota: true,
+                auto_switch_on_auth: true,
+                load_balance: true,
+                auto_switch_providers: Vec::new(),
+                load_balance_providers: Vec::new(),
+            },
+        );
+        let picked = coord
+            .resolve_initial_profile(ProviderId::Gemini, "auto", None, Some("p2"), 1_000)
+            .expect("pick");
+        assert_eq!(picked.profile_id.as_deref(), Some("p2"));
+        assert!(!picked.switched_from_sticky);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn balances_across_different_models_on_same_profile() {
+        let tmp = std::env::temp_dir().join(format!("codex-hub-diff-model-lb-{}", Uuid::new_v4()));
+        let profiles = ProfileStore::new(&tmp);
+        let limits = LimitStore::new(&tmp);
+        profiles
+            .create_profile(ProviderId::Gemini, "p1", None)
+            .expect("p1");
+        profiles
+            .create_profile(ProviderId::Gemini, "p2", None)
+            .expect("p2");
+        let coord = ProfileFailoverCoordinator::new(
+            profiles,
+            limits,
+            FailoverSettings {
+                auto_switch_on_quota: true,
+                auto_switch_on_auth: true,
+                load_balance: true,
+                auto_switch_providers: Vec::new(),
+                load_balance_providers: Vec::new(),
+            },
+        );
+        let _g1 = coord.acquire_in_flight(ProviderId::Gemini, "p1", "helium");
+        let picked = coord
+            .resolve_initial_profile(ProviderId::Gemini, "neon", None, None, 1_000)
+            .expect("pick");
+        assert_eq!(picked.profile_id.as_deref(), Some("p2"));
         let _ = fs::remove_dir_all(&tmp);
     }
 }

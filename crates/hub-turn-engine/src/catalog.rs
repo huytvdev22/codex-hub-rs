@@ -24,9 +24,38 @@ pub struct ModelCatalogEntry {
     pub supports_reasoning: bool,
     #[serde(default)]
     pub supported_reasoning_levels: Vec<String>,
+    #[serde(default)]
+    pub supported_profiles: Vec<String>,
+    #[serde(default)]
+    pub profile_reasoning_levels: BTreeMap<String, Vec<String>>,
     pub priority: u32,
     pub enabled: bool,
     pub reasoning_override: Option<String>,
+}
+
+const REASONING_LEVEL_ORDER: &[&str] = &["minimal", "low", "medium", "high", "xhigh"];
+
+fn normalize_reasoning_levels_union(
+    lists: impl Iterator<Item = impl AsRef<[String]>>,
+) -> Vec<String> {
+    let mut set = std::collections::HashSet::new();
+    for list in lists {
+        for lvl in list.as_ref() {
+            let clean = lvl.trim().to_ascii_lowercase();
+            if !clean.is_empty() {
+                set.insert(clean);
+            }
+        }
+    }
+    let mut out: Vec<String> = REASONING_LEVEL_ORDER
+        .iter()
+        .filter(|lvl| set.remove(**lvl))
+        .map(|lvl| (*lvl).to_string())
+        .collect();
+    let mut extra: Vec<String> = set.into_iter().collect();
+    extra.sort();
+    out.extend(extra);
+    out
 }
 
 /// Danh sách mức độ reasoning mặc định theo từng provider (Claude có `xhigh`, M365 Copilot có `low`/`high`).
@@ -67,6 +96,9 @@ struct CatalogFile {
     provider_enabled: BTreeMap<String, bool>,
     #[serde(default)]
     models: Vec<ModelCatalogEntry>,
+    /// Bản đồ `"<provider>:<profile_id>" -> { "<model_id>": [reasoning_levels...] }`.
+    #[serde(default)]
+    profile_models: BTreeMap<String, BTreeMap<String, Vec<String>>>,
 }
 
 impl Default for CatalogFile {
@@ -86,6 +118,7 @@ impl Default for CatalogFile {
                 default_auto_entry(ProviderId::DuckAi, "Duck.ai - Auto"),
                 default_auto_entry(ProviderId::M365Copilot, "M365 Copilot - Auto"),
             ],
+            profile_models: BTreeMap::new(),
         }
     }
 }
@@ -99,6 +132,8 @@ pub fn default_auto_entry(provider: ProviderId, display_name: &str) -> ModelCata
         remote_model_id: None,
         supports_reasoning: true,
         supported_reasoning_levels: default_reasoning_levels_for(provider, true),
+        supported_profiles: Vec::new(),
+        profile_reasoning_levels: BTreeMap::new(),
         priority: 0,
         enabled: true,
         reasoning_override: None,
@@ -114,6 +149,8 @@ pub fn default_gemini_auto_entry() -> ModelCatalogEntry {
         remote_model_id: None,
         supports_reasoning: false,
         supported_reasoning_levels: Vec::new(),
+        supported_profiles: Vec::new(),
+        profile_reasoning_levels: BTreeMap::new(),
         priority: 0,
         enabled: true,
         reasoning_override: None,
@@ -237,6 +274,13 @@ impl ModelCatalogStore {
         for d in discovered {
             let id = format!("{}/{}", provider.as_slug(), d.slug);
             let prev = old_map.get(&id);
+            let levels = if !d.supports_reasoning {
+                Vec::new()
+            } else if !d.supported_reasoning_levels.is_empty() {
+                normalize_reasoning_levels_union(std::iter::once(&d.supported_reasoning_levels))
+            } else {
+                default_reasoning_levels_for(provider, true)
+            };
             added.push(ModelCatalogEntry {
                 id,
                 provider,
@@ -244,10 +288,9 @@ impl ModelCatalogStore {
                 display_name: d.display_name.clone(),
                 remote_model_id: d.remote_model_id.clone(),
                 supports_reasoning: d.supports_reasoning,
-                supported_reasoning_levels: default_reasoning_levels_for(
-                    provider,
-                    d.supports_reasoning,
-                ),
+                supported_reasoning_levels: levels,
+                supported_profiles: Vec::new(),
+                profile_reasoning_levels: BTreeMap::new(),
                 priority: if d.slug == "auto" {
                     0
                 } else {
@@ -270,6 +313,186 @@ impl ModelCatalogStore {
         self.save(&file)?;
         let _ = self.sync_codex_catalog_file();
         Ok(file.models)
+    }
+
+    /// Cập nhật danh mục model theo từng profile và hợp nhất (union) cho `provider`.
+    /// - `replace_all_profiles = true`: xóa bản đồ cũ của provider trước khi ghi `per_profile`.
+    /// - `replace_all_profiles = false`: chỉ cập nhật các profile có mặt trong `per_profile`, giữ nguyên profile khác.
+    pub fn replace_provider_models_by_profiles(
+        &self,
+        provider: ProviderId,
+        per_profile: &[(String, Vec<DiscoveredModel>)],
+        replace_all_profiles: bool,
+    ) -> Result<Vec<ModelCatalogEntry>, HubError> {
+        let mut file = self.load_or_default()?;
+        let old_map: BTreeMap<String, ModelCatalogEntry> = file
+            .models
+            .iter()
+            .filter(|m| m.provider == provider)
+            .map(|m| (m.id.clone(), m.clone()))
+            .collect();
+
+        let prefix = format!("{}:", provider.as_slug());
+        if replace_all_profiles {
+            file.profile_models.retain(|k, _| !k.starts_with(&prefix));
+        }
+
+        let mut meta_map: BTreeMap<String, DiscoveredModel> = BTreeMap::new();
+        for (raw_pid, models) in per_profile {
+            let pid = raw_pid.trim().to_ascii_lowercase();
+            if pid.is_empty() {
+                continue;
+            }
+            let mut profile_entry: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            for d in models {
+                let id = format!("{}/{}", provider.as_slug(), d.slug);
+                let levels = if !d.supports_reasoning {
+                    Vec::new()
+                } else if !d.supported_reasoning_levels.is_empty() {
+                    normalize_reasoning_levels_union(std::iter::once(&d.supported_reasoning_levels))
+                } else {
+                    default_reasoning_levels_for(provider, true)
+                };
+                profile_entry.insert(id.clone(), levels);
+                meta_map
+                    .entry(id)
+                    .and_modify(|existing| {
+                        if d.priority < existing.priority {
+                            existing.priority = d.priority;
+                        }
+                        if existing.remote_model_id.is_none() && d.remote_model_id.is_some() {
+                            existing.remote_model_id = d.remote_model_id.clone();
+                        }
+                    })
+                    .or_insert_with(|| d.clone());
+            }
+            if provider == ProviderId::Gemini {
+                profile_entry
+                    .entry(DEFAULT_MODEL_ID.to_string())
+                    .or_default();
+            }
+            file.profile_models
+                .insert(format!("{prefix}{pid}"), profile_entry);
+        }
+
+        // Hợp nhất union từ mọi profile đã ghi nhận cho provider.
+        let mut union_profiles: BTreeMap<String, BTreeMap<String, Vec<String>>> = BTreeMap::new();
+        for (k, model_map) in &file.profile_models {
+            let Some(pid) = k.strip_prefix(&prefix) else {
+                continue;
+            };
+            for (model_id, levels) in model_map {
+                union_profiles
+                    .entry(model_id.clone())
+                    .or_default()
+                    .insert(pid.to_string(), levels.clone());
+            }
+        }
+
+        file.models.retain(|m| m.provider != provider);
+
+        let mut added = Vec::new();
+        for (id, profile_levels_map) in union_profiles {
+            let prev = old_map.get(&id);
+            let meta = meta_map.get(&id);
+            let slug = id
+                .strip_prefix(&format!("{}/", provider.as_slug()))
+                .unwrap_or(&id)
+                .to_string();
+            let supported_profiles: Vec<String> = profile_levels_map.keys().cloned().collect();
+            let merged_levels = normalize_reasoning_levels_union(profile_levels_map.values());
+            let supports_reasoning = !merged_levels.is_empty();
+            let display_name = meta
+                .map(|d| d.display_name.clone())
+                .or_else(|| prev.map(|p| p.display_name.clone()))
+                .unwrap_or_else(|| format!("{} - {slug}", provider.as_slug()));
+            let remote_model_id = meta
+                .and_then(|d| d.remote_model_id.clone())
+                .or_else(|| prev.and_then(|p| p.remote_model_id.clone()));
+            let priority = if slug == "auto" {
+                0
+            } else {
+                meta.map(|d| d.priority.max(1))
+                    .or_else(|| prev.map(|p| p.priority.max(1)))
+                    .unwrap_or(10)
+            };
+            added.push(ModelCatalogEntry {
+                id,
+                provider,
+                slug,
+                display_name,
+                remote_model_id,
+                supports_reasoning,
+                supported_reasoning_levels: merged_levels,
+                supported_profiles,
+                profile_reasoning_levels: profile_levels_map,
+                priority,
+                enabled: prev.map(|p| p.enabled).unwrap_or(true),
+                reasoning_override: prev.and_then(|p| p.reasoning_override.clone()),
+            });
+        }
+
+        if provider == ProviderId::Gemini && !added.iter().any(|m| m.slug == "auto") {
+            added.insert(0, default_gemini_auto_entry());
+        }
+
+        file.models.extend(added);
+        sort_catalog_models(&mut file.models);
+        file.provider_enabled
+            .entry(provider.as_slug().to_string())
+            .or_insert(true);
+        self.save(&file)?;
+        let _ = self.sync_codex_catalog_file();
+        Ok(file.models)
+    }
+
+    /// Trả về tập profile ưu tiên hỗ trợ `(provider, model_slug, required_effort)`.
+    /// Trả `None` nếu là `auto` hoặc chưa từng quét profile nào cho `provider`.
+    pub fn preferred_profiles_for_model(
+        &self,
+        provider: ProviderId,
+        model_slug: &str,
+        required_effort: Option<&str>,
+    ) -> Option<std::collections::HashSet<String>> {
+        let slug = model_slug.trim().to_ascii_lowercase();
+        if slug.is_empty() || slug == "auto" {
+            return None;
+        }
+        let file = self.load_or_default().ok()?;
+        let prefix = format!("{}:", provider.as_slug());
+        let has_scanned_any = file.profile_models.keys().any(|k| k.starts_with(&prefix));
+        if !has_scanned_any {
+            return None;
+        }
+        let model_id = format!("{}/{}", provider.as_slug(), slug);
+        let req_eff = required_effort
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+
+        let mut model_matches = std::collections::HashSet::new();
+        let mut effort_matches = std::collections::HashSet::new();
+
+        for (k, model_map) in &file.profile_models {
+            let Some(pid) = k.strip_prefix(&prefix) else {
+                continue;
+            };
+            if let Some(levels) = model_map.get(&model_id) {
+                model_matches.insert(pid.to_string());
+                if let Some(ref eff) = req_eff {
+                    if levels.iter().any(|l| l.eq_ignore_ascii_case(eff)) {
+                        effort_matches.insert(pid.to_string());
+                    }
+                }
+            }
+        }
+
+        if !effort_matches.is_empty() {
+            Some(effort_matches)
+        } else if !model_matches.is_empty() {
+            Some(model_matches)
+        } else {
+            None
+        }
     }
 
     pub fn set_model_override(
@@ -510,6 +733,8 @@ mod tests {
             remote_model_id: None,
             supports_reasoning: true,
             supported_reasoning_levels: Vec::new(),
+            supported_profiles: Vec::new(),
+            profile_reasoning_levels: BTreeMap::new(),
             priority: 1,
             enabled: true,
             reasoning_override: None,
@@ -527,5 +752,94 @@ mod tests {
 
         let m365 = default_auto_entry(ProviderId::M365Copilot, "M365 Copilot - Auto");
         assert_eq!(m365.effective_reasoning_levels(), vec!["low", "high"]);
+    }
+
+    #[test]
+    fn merges_per_profile_models_and_filters_by_model_and_effort() {
+        let tmp = std::env::temp_dir().join(format!("codex-hub-multi-cat-{}", Uuid::new_v4()));
+        let store = ModelCatalogStore::new(&tmp);
+
+        let p25 = vec![
+            DiscoveredModel {
+                provider: ProviderId::Gemini,
+                slug: "auto".into(),
+                remote_model_id: None,
+                display_name: "Gemini Web - Auto".into(),
+                supports_reasoning: false,
+                supported_reasoning_levels: vec![],
+                priority: 0,
+            },
+            DiscoveredModel {
+                provider: ProviderId::Gemini,
+                slug: "helium".into(),
+                remote_model_id: Some("helium".into()),
+                display_name: "Gemini Web - Helium".into(),
+                supports_reasoning: false,
+                supported_reasoning_levels: vec![],
+                priority: 1,
+            },
+        ];
+        let p26 = vec![
+            DiscoveredModel {
+                provider: ProviderId::Gemini,
+                slug: "auto".into(),
+                remote_model_id: Some("auto".into()),
+                display_name: "Gemini Web - Auto".into(),
+                supports_reasoning: false,
+                supported_reasoning_levels: vec![],
+                priority: 0,
+            },
+            DiscoveredModel {
+                provider: ProviderId::Gemini,
+                slug: "helium".into(),
+                remote_model_id: Some("helium".into()),
+                display_name: "Gemini Web - Helium".into(),
+                supports_reasoning: true,
+                supported_reasoning_levels: vec!["low".into(), "medium".into(), "high".into()],
+                priority: 1,
+            },
+            DiscoveredModel {
+                provider: ProviderId::Gemini,
+                slug: "neon".into(),
+                remote_model_id: Some("neon".into()),
+                display_name: "Gemini Web - Neon".into(),
+                supports_reasoning: true,
+                supported_reasoning_levels: vec!["low".into(), "high".into()],
+                priority: 2,
+            },
+        ];
+
+        store
+            .replace_provider_models_by_profiles(
+                ProviderId::Gemini,
+                &[("huytvdev25".into(), p25), ("huytvdev26".into(), p26)],
+                true,
+            )
+            .expect("merge");
+
+        let helium = store
+            .get_model("gemini/helium")
+            .expect("get helium")
+            .expect("exists");
+        assert!(helium.supports_reasoning);
+        assert_eq!(
+            helium.supported_reasoning_levels,
+            vec!["low", "medium", "high"]
+        );
+        assert_eq!(helium.supported_profiles, vec!["huytvdev25", "huytvdev26"]);
+
+        let pref_high = store
+            .preferred_profiles_for_model(ProviderId::Gemini, "helium", Some("high"))
+            .expect("pref high");
+        assert!(pref_high.contains("huytvdev26"));
+        assert!(!pref_high.contains("huytvdev25"));
+
+        let pref_neon = store
+            .preferred_profiles_for_model(ProviderId::Gemini, "neon", None)
+            .expect("pref neon");
+        assert_eq!(pref_neon.len(), 1);
+        assert!(pref_neon.contains("huytvdev26"));
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

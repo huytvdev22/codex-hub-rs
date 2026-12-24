@@ -16,12 +16,13 @@ use crate::assistant_templates::{
 use crate::prompt::{
     format_trailing_tool_results, format_user_input_answers, has_coding_shell_or_patch_tool,
     has_named_tool, is_apply_patch_verification_error, is_tool_result_error,
-    is_user_input_tool_result, resolve_permission_recovery_hint, PromptSectionMetrics,
+    is_user_input_tool_result, package_prior_history, resolve_permission_recovery_hint,
+    trim_head_tail, PromptSectionMetrics,
 };
 use crate::sanitizer::sanitize_codex_boilerplate;
 use hub_core::{
-    NormalizedApprovalMechanism, NormalizedCodexRequest, NormalizedPermissionContext,
-    NormalizedTool, NormalizedToolResult, NormalizedTurnRole,
+    NormalizedApprovalMechanism, NormalizedCodexRequest, NormalizedDocumentAttachment,
+    NormalizedPermissionContext, NormalizedTool, NormalizedToolResult,
 };
 
 pub const DEFAULT_ASSISTANT_MAX_PROMPT_CHARS: usize = 36_000;
@@ -84,6 +85,11 @@ pub struct AssistantPromptCompileInput<'a> {
     pub selected_skills_text: Option<String>,
     pub allow_tools_describe: bool,
     pub allow_skills_describe: bool,
+    pub history_attach_threshold_chars: usize,
+    pub supports_document_attachments: bool,
+    pub force_attach_history_as_document: bool,
+    pub handoff_from_provider: Option<String>,
+    pub is_recovery_handoff: bool,
 }
 
 impl<'a> AssistantPromptCompileInput<'a> {
@@ -103,6 +109,11 @@ impl<'a> AssistantPromptCompileInput<'a> {
             selected_skills_text: None,
             allow_tools_describe: !normalized.tools.is_empty(),
             allow_skills_describe: true,
+            history_attach_threshold_chars: MAX_ASSISTANT_PRIOR_HISTORY_CHARS,
+            supports_document_attachments: true,
+            force_attach_history_as_document: false,
+            handoff_from_provider: None,
+            is_recovery_handoff: false,
         }
     }
 }
@@ -111,6 +122,8 @@ impl<'a> AssistantPromptCompileInput<'a> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AssistantPromptCompileResult {
     pub final_prompt: String,
+    pub document_attachments: Vec<NormalizedDocumentAttachment>,
+    pub fallback_prompt_without_documents: Option<String>,
     pub scenario: AssistantPromptScenario,
     pub metrics: PromptSectionMetrics,
     pub has_tool_errors: bool,
@@ -316,6 +329,8 @@ impl AssistantPromptCompiler {
             metrics.final_prompt = final_prompt.chars().count();
             return AssistantPromptCompileResult {
                 final_prompt,
+                document_attachments: Vec::new(),
+                fallback_prompt_without_documents: None,
                 scenario: AssistantPromptScenario::StructuredJsonOutput,
                 metrics,
                 has_tool_errors: false,
@@ -479,10 +494,39 @@ impl AssistantPromptCompiler {
             None
         };
 
+        let mut document_attachments = Vec::new();
+        let mut fallback_prompt_without_documents = None;
         let prior_history_text = if input.is_new_conversation && !req.prior_history.is_empty() {
-            let built = build_assistant_prior_history(&req.prior_history);
-            metrics.history = built.chars().count();
-            (!built.is_empty()).then_some(built)
+            let handoff_banner = if let Some(prev) = input
+                .handoff_from_provider
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(format!(
+                    "[CHUYỂN TIẾP PHIÊN LÀM VIỆC]\nMình vừa chuyển cuộc trò chuyện này từ `{prev}` sang bạn. Hãy tiếp nối liền mạch ngữ cảnh các lượt trước dưới đây rồi xử lý yêu cầu mới nhất của mình."
+                ))
+            } else if input.is_recovery_handoff {
+                Some(
+                    "[KHÔI PHỤC PHIÊN LÀM VIỆC]\nMình vừa mở lại cuộc trò chuyện mới để tiếp nối phiên làm việc đang dở. Hãy nắm lại ngữ cảnh các lượt trước dưới đây rồi xử lý yêu cầu mới nhất của mình."
+                        .to_string(),
+                )
+            } else {
+                None
+            };
+            let pkg = package_prior_history(
+                &req.prior_history,
+                input.history_attach_threshold_chars,
+                input.supports_document_attachments,
+                input.force_attach_history_as_document,
+                handoff_banner.as_deref(),
+            );
+            metrics.history = pkg.raw_chars;
+            if let Some(doc) = pkg.document_attachment {
+                document_attachments.push(doc);
+            }
+            fallback_prompt_without_documents = pkg.fallback_text;
+            (!pkg.inline_text.trim().is_empty()).then_some(pkg.inline_text)
         } else {
             None
         };
@@ -647,60 +691,25 @@ impl AssistantPromptCompiler {
         }
 
         metrics.final_prompt = final_prompt.chars().count();
+
+        if let Some(ref mut fallback) = fallback_prompt_without_documents {
+            let replaced = prior_history_text
+                .as_deref()
+                .filter(|h| !h.is_empty() && final_prompt.contains(h))
+                .map(|h| final_prompt.replacen(h, fallback, 1))
+                .unwrap_or_else(|| format!("{final_prompt}\n\n{fallback}"));
+            *fallback = trim_head_tail(&replaced, max_chars, 0.55);
+        }
+
         AssistantPromptCompileResult {
             final_prompt,
+            document_attachments,
+            fallback_prompt_without_documents,
             scenario,
             metrics,
             has_tool_errors,
         }
     }
-}
-
-fn build_assistant_prior_history(turns: &[hub_core::NormalizedTurn]) -> String {
-    let mut kept_rev: Vec<String> = Vec::new();
-    let mut used_chars = 0usize;
-    let mut dropped_older = false;
-
-    for turn in turns.iter().rev() {
-        let entry = match turn.role {
-            NormalizedTurnRole::User => format!("Mình: {}", turn.content.trim()),
-            NormalizedTurnRole::Assistant => format!("Bạn: {}", turn.content.trim()),
-            NormalizedTurnRole::Tool => {
-                let compact = truncate_chars_ellipsis(
-                    turn.content.trim(),
-                    MAX_ASSISTANT_HISTORY_TOOL_OUTPUT_CHARS,
-                );
-                if turn
-                    .call_id
-                    .as_deref()
-                    .is_some_and(|id| !id.trim().is_empty())
-                {
-                    format!("Kết quả lệnh trước đó:\n{compact}")
-                } else {
-                    format!("Ngữ cảnh hiện tại:\n{compact}")
-                }
-            }
-            NormalizedTurnRole::Developer => continue,
-        };
-        let entry_chars = entry.chars().count();
-        if !kept_rev.is_empty() && used_chars + entry_chars > MAX_ASSISTANT_PRIOR_HISTORY_CHARS {
-            dropped_older = true;
-            break;
-        }
-        used_chars += entry_chars + 2;
-        kept_rev.push(entry);
-    }
-
-    if kept_rev.is_empty() {
-        return String::new();
-    }
-    kept_rev.reverse();
-    let prefix = if dropped_older {
-        "... [Đã lược bớt lịch sử cũ hơn] ...\n\n"
-    } else {
-        ""
-    };
-    format!("Bối cảnh gần nhất:\n{prefix}{}", kept_rev.join("\n\n"))
 }
 
 fn take_tail_chars(text: &str, count: usize) -> String {
@@ -711,15 +720,6 @@ fn take_tail_chars(text: &str, count: usize) -> String {
     text.chars().skip(total.saturating_sub(count)).collect()
 }
 
-fn truncate_chars_ellipsis(text: &str, max_chars: usize) -> String {
-    let total = text.chars().count();
-    if total <= max_chars {
-        return text.to_string();
-    }
-    let head: String = text.chars().take(max_chars).collect();
-    format!("{head}…")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -728,8 +728,8 @@ mod tests {
     };
     use hub_core::{
         CollaborationMode, NormalizedCustomTool, NormalizedFunctionTool, NormalizedImageAttachment,
-        NormalizedSandboxMode, NormalizedToolIdentity, NormalizedTurn, ToolResultKind,
-        WebProtocolErrorCode,
+        NormalizedSandboxMode, NormalizedToolIdentity, NormalizedTurn, NormalizedTurnRole,
+        ToolResultKind, WebProtocolErrorCode,
     };
     use serde_json::json;
 
@@ -1120,5 +1120,94 @@ mod tests {
             .final_prompt
             .contains("có sẵn `read_file` để đọc tệp văn bản trên máy"));
         assert!(!out.final_prompt.contains("exec_command"));
+    }
+
+    #[test]
+    fn packages_prior_history_inline_or_txt_attachment_and_skips_when_continuing() {
+        let short_turns = vec![
+            NormalizedTurn {
+                id: Some("1".into()),
+                role: NormalizedTurnRole::User,
+                content: "Mình đang viết app Rust.".into(),
+                tool_name: None,
+                call_id: None,
+                is_user_text: true,
+            },
+            NormalizedTurn {
+                id: Some("2".into()),
+                role: NormalizedTurnRole::Assistant,
+                content: "Tuyệt vời, mình sẽ hỗ trợ bạn về Rust.".into(),
+                tool_name: None,
+                call_id: None,
+                is_user_text: false,
+            },
+        ];
+        let mut req_short = base_req();
+        req_short.prior_history = short_turns;
+        req_short.latest_user_instruction = Some("Nên dùng tokio không?".into());
+
+        // Ngắn + recovery -> nhúng inline có banner, không tạo .txt.
+        let mut in_short = AssistantPromptCompileInput::new(&req_short, true);
+        in_short.is_recovery_handoff = true;
+        let out_short = AssistantPromptCompiler::compile(&in_short);
+        assert!(out_short.document_attachments.is_empty());
+        assert!(out_short.fallback_prompt_without_documents.is_none());
+        assert!(out_short
+            .final_prompt
+            .contains("[KHÔI PHỤC PHIÊN LÀM VIỆC]"));
+        assert!(out_short
+            .final_prompt
+            .contains("Tuyệt vời, mình sẽ hỗ trợ bạn về Rust."));
+
+        // Đang tiếp nối chat cũ (is_new_conversation=false) -> bỏ qua prior_history.
+        let out_cont =
+            AssistantPromptCompiler::compile(&AssistantPromptCompileInput::new(&req_short, false));
+        assert!(out_cont.document_attachments.is_empty());
+        assert!(!out_cont
+            .final_prompt
+            .contains("Tuyệt vời, mình sẽ hỗ trợ bạn về Rust."));
+
+        // Lịch sử dài (> 16_000 chars) + hỗ trợ .txt -> đính kèm conversation-history.txt.
+        let mut req_long = base_req();
+        req_long.latest_user_instruction = Some("Tổng hợp lại giúp mình".into());
+        req_long.prior_history = (0..25)
+            .map(|i| NormalizedTurn {
+                id: Some(i.to_string()),
+                role: if i % 2 == 0 {
+                    NormalizedTurnRole::User
+                } else {
+                    NormalizedTurnRole::Assistant
+                },
+                content: format!("Lượt {i}: {}", "nội dung dài ".repeat(70)),
+                tool_name: None,
+                call_id: None,
+                is_user_text: i % 2 == 0,
+            })
+            .collect();
+
+        let mut in_long_txt = AssistantPromptCompileInput::new(&req_long, true);
+        in_long_txt.supports_document_attachments = true;
+        in_long_txt.is_recovery_handoff = true;
+        let out_long_txt = AssistantPromptCompiler::compile(&in_long_txt);
+        assert_eq!(out_long_txt.document_attachments.len(), 1);
+        assert_eq!(
+            out_long_txt.document_attachments[0].name,
+            "conversation-history.txt"
+        );
+        assert!(out_long_txt
+            .final_prompt
+            .contains("[KHÔI PHỤC PHIÊN LÀM VIỆC]"));
+        assert!(out_long_txt.fallback_prompt_without_documents.is_some());
+
+        // Lịch sử dài + không hỗ trợ .txt -> không tạo file giả, rút gọn inline.
+        let mut in_long_inline = AssistantPromptCompileInput::new(&req_long, true);
+        in_long_inline.supports_document_attachments = false;
+        in_long_inline.handoff_from_provider = Some("gemini".into());
+        let out_long_inline = AssistantPromptCompiler::compile(&in_long_inline);
+        assert!(out_long_inline.document_attachments.is_empty());
+        assert!(out_long_inline.fallback_prompt_without_documents.is_none());
+        assert!(out_long_inline
+            .final_prompt
+            .contains("[CHUYỂN TIẾP PHIÊN LÀM VIỆC]"));
     }
 }

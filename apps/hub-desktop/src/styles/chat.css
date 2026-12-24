@@ -495,6 +495,8 @@
 /* Flat Assistant Response (NO heavy box) */
 .chat-assistant-row {
   width: 100%;
+  min-width: 0;
+  max-width: 100%;
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -1563,6 +1565,8 @@
   display: flex;
   flex-direction: column;
   gap: 9px;
+  min-width: 0;
+  max-width: 100%;
   font-size: var(--text-base);
   color: var(--text-primary);
 }
@@ -1687,8 +1691,60 @@
 
 .md-table-wrap {
   overflow-x: auto;
+  max-width: 100%;
+  min-width: 0;
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
+}
+
+.md-table-card {
+  max-width: 100%;
+  min-width: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  overflow: hidden;
+  background: var(--bg-surface);
+}
+
+.md-table-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 10px;
+  font-size: 11px;
+  color: var(--text-tertiary);
+  background: var(--bg-elevated);
+  border-bottom: 1px solid var(--border-light);
+}
+
+.md-table-meta {
+  font-family: var(--font-mono);
+}
+
+.md-table-expand-btn {
+  border: 1px solid var(--border-light);
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 11px;
+  padding: 2px 7px;
+  border-radius: var(--radius-xs);
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  cursor: pointer;
+}
+
+.md-table-expand-btn:hover {
+  background: var(--bg-control-hover);
+  color: var(--text-primary);
+}
+
+.md-table-scroll {
+  width: 100%;
+  max-width: 100%;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
 }
 
 .md-table {
@@ -1697,12 +1753,24 @@
   font-size: 13px;
 }
 
+.md-table.is-wide-table {
+  width: max-content;
+  min-width: 100%;
+}
+
 .md-table th,
 .md-table td {
   border-bottom: 1px solid var(--border-light);
   border-right: 1px solid var(--border-light);
   padding: 7px 10px;
   text-align: left;
+}
+
+.md-table.is-wide-table td {
+  min-width: 110px;
+  max-width: 340px;
+  vertical-align: top;
+  overflow-wrap: break-word;
 }
 
 .md-table th:last-child,
@@ -1715,8 +1783,37 @@
 }
 
 .md-table th {
+  white-space: nowrap;
   background: var(--bg-elevated);
   font-weight: 600;
+}
+
+.md-table-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 1300;
+  background: var(--bg-backdrop);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+}
+
+.md-table-modal {
+  width: min(94vw, 1360px);
+  max-height: 85vh;
+  display: flex;
+  flex-direction: column;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.35);
+  overflow: hidden;
+}
+
+.md-table-modal-body {
+  overflow: auto;
+  flex: 1;
 }
 
 @media (max-width: 900px) {

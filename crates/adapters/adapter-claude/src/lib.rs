@@ -731,6 +731,24 @@ impl WebTextTurnProvider for ClaudeAdapter {
                 .is_some_and(|s| !s.trim().is_empty())
         {
             wait_for_existing_conversation_hydrated(&session, Duration::from_secs(3)).await;
+            if let Some(expected) = input
+                .existing_conversation_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let post_url: String = session
+                    .eval_json("location.href", Duration::from_secs(3))
+                    .await
+                    .unwrap_or_default();
+                if parse_claude_conversation_id(&post_url).is_none() {
+                    return Err(HubError::ConversationNotFound {
+                        provider: ProviderId::Claude,
+                        conversation_id: expected.to_string(),
+                        message: format!("Claude đã chuyển hướng khỏi đoạn chat cũ về {post_url}"),
+                    });
+                }
+            }
         }
 
         let _ = install_clipboard_salvage(
@@ -1005,6 +1023,7 @@ impl ModelDiscoveryProvider for ClaudeAdapter {
             remote_model_id: None,
             display_name: "Claude Web - Auto".to_string(),
             supports_reasoning: true,
+            supported_reasoning_levels: Vec::new(),
             priority: 0,
         }];
 
@@ -1053,6 +1072,7 @@ impl ModelDiscoveryProvider for ClaudeAdapter {
                     remote_model_id: Some(first_line.to_string()),
                     display_name: format!("Claude Web - {first_line}"),
                     supports_reasoning: true,
+                    supported_reasoning_levels: Vec::new(),
                     priority: (idx + 1) as u32,
                 });
             }
@@ -1114,19 +1134,53 @@ impl UsageLimitProvider for ClaudeAdapter {
         let msg = text.get("text").and_then(|v| v.as_str()).unwrap_or("");
         let parsed = detect_claude_limit_notice(msg);
         let exhausted = blocked || parsed.is_some();
+        let summary = parsed.clone().unwrap_or_else(|| {
+            if blocked {
+                "Đã chạm giới hạn gửi tin nhắn".to_string()
+            } else {
+                "Bình thường".to_string()
+            }
+        });
+        let reset_text = parsed.as_deref().and_then(|s| {
+            let lower = s.to_ascii_lowercase();
+            for marker in ["until ", "resets ", "at ", "đến ", "lúc "] {
+                if let Some(idx) = lower.find(marker) {
+                    let tail = s[idx..].trim().trim_end_matches('.');
+                    if !tail.is_empty() {
+                        return Some(tail.to_string());
+                    }
+                }
+            }
+            None
+        });
+        let buckets = if exhausted {
+            vec![hub_core::UsageLimitBucket {
+                id: "claude_usage".to_string(),
+                label: "Claude usage limit".to_string(),
+                percent_used: Some(100),
+                used_text: Some("100% used".to_string()),
+                remaining_text: Some("0% left".to_string()),
+                reset_at_ms: None,
+                reset_text: reset_text.clone(),
+                severity: "exhausted".to_string(),
+            }]
+        } else {
+            Vec::new()
+        };
         Ok(ProfileUsageSnapshot {
             provider: ProviderId::Claude,
             profile_id: surface.profile_id.clone(),
             plan_name: Some("Claude Web".to_string()),
             exhausted,
-            reset_at: None,
-            summary: parsed.unwrap_or_else(|| {
-                if blocked {
-                    "Đã chạm giới hạn gửi tin nhắn".to_string()
-                } else {
-                    "Bình thường".to_string()
-                }
-            }),
+            reset_at: reset_text,
+            summary,
+            reset_at_ms: None,
+            buckets,
+            source_url: Some(after_url),
+            source_kind: Some("dom".to_string()),
+            scope_note: None,
+            provider_updated_text: None,
+            last_error: None,
         })
     }
 }

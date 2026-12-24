@@ -88,7 +88,41 @@ pub struct DiscoveredModel {
     pub remote_model_id: Option<String>,
     pub display_name: String,
     pub supports_reasoning: bool,
+    #[serde(default)]
+    pub supported_reasoning_levels: Vec<String>,
     pub priority: u32,
+}
+
+/// Ngưỡng mặc định cảnh báo mức sử dụng hạn mức (% đã dùng).
+pub const DEFAULT_LIMIT_WARNING_THRESHOLD_PERCENT: u32 = 80;
+
+/// Phân loại mức độ nghiêm trọng cho một bucket hạn mức (`"info"` | `"ok"` | `"warning"` | `"exhausted"`).
+pub fn compute_limit_bucket_severity(percent_used: Option<u32>) -> &'static str {
+    match percent_used {
+        None => "info",
+        Some(p) if p >= 100 => "exhausted",
+        Some(p) if p >= DEFAULT_LIMIT_WARNING_THRESHOLD_PERCENT => "warning",
+        Some(_) => "ok",
+    }
+}
+
+/// Một cửa sổ / hạng mục hạn mức có cấu trúc (5-hour, Weekly, Code Review, Credits, ...).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageLimitBucket {
+    pub id: String,
+    pub label: String,
+    pub percent_used: Option<u32>,
+    #[serde(default)]
+    pub used_text: Option<String>,
+    #[serde(default)]
+    pub remaining_text: Option<String>,
+    #[serde(default)]
+    pub reset_at_ms: Option<u64>,
+    #[serde(default)]
+    pub reset_text: Option<String>,
+    /// `"ok"` | `"warning"` | `"exhausted"` | `"info"`
+    pub severity: String,
 }
 
 /// Trạng thái hạn mức đọc từ UI của một profile.
@@ -101,6 +135,20 @@ pub struct ProfileUsageSnapshot {
     pub exhausted: bool,
     pub reset_at: Option<String>,
     pub summary: String,
+    #[serde(default)]
+    pub reset_at_ms: Option<u64>,
+    #[serde(default)]
+    pub buckets: Vec<UsageLimitBucket>,
+    #[serde(default)]
+    pub source_url: Option<String>,
+    #[serde(default)]
+    pub source_kind: Option<String>,
+    #[serde(default)]
+    pub scope_note: Option<String>,
+    #[serde(default)]
+    pub provider_updated_text: Option<String>,
+    #[serde(default)]
+    pub last_error: Option<String>,
 }
 
 /// Ảnh tham chiếu đầu vào cho chế độ chỉnh sửa ảnh (`/v1/images/edits`).

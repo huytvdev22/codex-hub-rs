@@ -1,5 +1,6 @@
-import { Fragment, memo, ReactNode, useMemo, useState } from "react";
-import { Check, Copy } from "lucide-react";
+import { Fragment, memo, ReactNode, useEffect, useMemo, useState } from "react";
+import { createPortal } from "react-dom";
+import { Check, Copy, Maximize2, Minimize2, X } from "lucide-react";
 import { openExternalUrl } from "../lib/api";
 import { HighlightedCodeBlock, langToSampleFilename } from "../lib/codeHighlight";
 import { FileTypeIcon } from "./FileTypeIcon";
@@ -293,6 +294,106 @@ function renderInline(
   return nodes;
 }
 
+function MarkdownTable({
+  headers,
+  rows,
+  blockKey,
+  onOpenFileLink,
+}: {
+  headers: string[];
+  rows: string[][];
+  blockKey: string;
+  onOpenFileLink?: (target: FileLinkTarget) => void;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  const isWide = headers.length >= 4;
+
+  useEffect(() => {
+    if (!expanded) return;
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") {
+        setExpanded(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [expanded]);
+
+  const tableEl = (
+    <table className={isWide ? "md-table is-wide-table" : "md-table"}>
+      <thead>
+        <tr>
+          {headers.map((h, ci) => (
+            <th key={`th-${ci}`}>{renderInline(h, `th-${blockKey}-${ci}`, onOpenFileLink)}</th>
+          ))}
+        </tr>
+      </thead>
+      <tbody>
+        {rows.map((r, ri) => (
+          <tr key={`tr-${ri}`}>
+            {headers.map((_, ci) => (
+              <td key={`td-${ci}`}>
+                {renderInline(r[ci] ?? "", `td-${blockKey}-${ri}-${ci}`, onOpenFileLink)}
+              </td>
+            ))}
+          </tr>
+        ))}
+      </tbody>
+    </table>
+  );
+
+  return (
+    <>
+      <div className="md-table-card">
+        <div className="md-table-head">
+          <span className="md-table-meta">
+            {headers.length} cols × {rows.length} rows
+          </span>
+          <button
+            type="button"
+            className="md-table-expand-btn"
+            onClick={() => setExpanded((prev) => !prev)}
+            title={expanded ? "Thu gọn bảng" : "Mở rộng bảng"}
+          >
+            {expanded ? <Minimize2 size={12} /> : <Maximize2 size={12} />}
+            <span>{expanded ? "Thu gọn" : "Mở rộng"}</span>
+          </button>
+        </div>
+        <div className="md-table-scroll">{tableEl}</div>
+      </div>
+
+      {expanded &&
+        createPortal(
+          <div
+            className="md-table-modal-backdrop"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Bảng mở rộng"
+            onClick={() => setExpanded(false)}
+          >
+            <div className="md-table-modal" onClick={(ev) => ev.stopPropagation()}>
+              <div className="md-table-head">
+                <span className="md-table-meta">
+                  {headers.length} cols × {rows.length} rows
+                </span>
+                <button
+                  type="button"
+                  className="md-table-expand-btn"
+                  onClick={() => setExpanded(false)}
+                >
+                  <X size={13} />
+                  <span>Thu gọn</span>
+                </button>
+              </div>
+              <div className="md-table-modal-body">{tableEl}</div>
+            </div>
+          </div>,
+          document.body,
+        )}
+    </>
+  );
+}
+
 function CodeBlock({ lang, code }: { lang: string; code: string }) {
   const [copied, setCopied] = useState(false);
 
@@ -428,28 +529,13 @@ function parseMarkdownBlocks(
         i += 1;
       }
       blocks.push(
-        <div key={`tbl-${i}`} className="md-table-wrap">
-          <table className="md-table">
-            <thead>
-              <tr>
-                {headers.map((h, ci) => (
-                  <th key={`th-${ci}`}>{renderInline(h, `th-${i}-${ci}`, onOpenFileLink)}</th>
-                ))}
-              </tr>
-            </thead>
-            <tbody>
-              {rows.map((r, ri) => (
-                <tr key={`tr-${ri}`}>
-                  {headers.map((_, ci) => (
-                    <td key={`td-${ci}`}>
-                      {renderInline(r[ci] ?? "", `td-${i}-${ri}-${ci}`, onOpenFileLink)}
-                    </td>
-                  ))}
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>,
+        <MarkdownTable
+          key={`tbl-${i}`}
+          headers={headers}
+          rows={rows}
+          blockKey={`${i}`}
+          onOpenFileLink={onOpenFileLink}
+        />,
       );
       continue;
     }

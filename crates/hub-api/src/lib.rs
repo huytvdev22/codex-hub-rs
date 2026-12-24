@@ -2301,6 +2301,12 @@ mod tests {
                 summary: "About this page | Our systems have detected unusual traffic".into(),
                 checked_at_ms: now_ms - 60_000,
                 model_cooldowns: Default::default(),
+                buckets: Vec::new(),
+                source_url: None,
+                source_kind: None,
+                scope_note: None,
+                provider_updated_text: None,
+                last_error: None,
             })
             .expect("upsert active blocked");
 
@@ -2384,6 +2390,12 @@ mod tests {
                 summary: "unusual traffic".into(),
                 checked_at_ms: now_ms - hub_browser_host::BLOCKED_STATUS_TTL_MS - 5_000,
                 model_cooldowns: Default::default(),
+                buckets: Vec::new(),
+                source_url: None,
+                source_kind: None,
+                scope_note: None,
+                provider_updated_text: None,
+                last_error: None,
             })
             .expect("upsert stale blocked");
 

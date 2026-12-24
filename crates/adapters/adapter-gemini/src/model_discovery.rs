@@ -9,7 +9,7 @@ use hub_cdp::{CdpPageSession, VerifiedCdpClick, VerifiedClickPolicy, VerifiedCli
 use hub_core::{DiscoveredModel, HubError, ProviderId};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -28,7 +28,79 @@ pub struct RawGeminiDomModeItem {
 #[serde(rename_all = "camelCase")]
 struct DomMenuProbe {
     has_thinking_submenu: bool,
+    #[serde(default)]
+    thinking_levels: Vec<String>,
     items: Vec<RawGeminiDomModeItem>,
+}
+
+const THINKING_LEVEL_ORDER: &[&str] = &["minimal", "low", "medium", "high", "xhigh"];
+
+/// Chuẩn hóa nhãn mức độ suy luận EN/VI về slug chuẩn (`minimal` | `low` | `medium` | `high` | `xhigh`).
+pub fn normalize_gemini_thinking_level(raw: &str) -> Option<&'static str> {
+    let clean = strip_gemini_ui_icon_tokens(raw);
+    let lower = clean.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return None;
+    }
+    let first_line = lower.lines().next().unwrap_or(&lower).trim();
+    if first_line.starts_with("xhigh")
+        || first_line.starts_with("extra high")
+        || first_line.starts_with("rất cao")
+    {
+        return Some("xhigh");
+    }
+    if first_line.starts_with("minimal") || first_line.starts_with("tối thiểu") {
+        return Some("minimal");
+    }
+    if first_line.starts_with("low") || first_line.starts_with("thấp") {
+        return Some("low");
+    }
+    if first_line.starts_with("medium") || first_line.starts_with("trung bình") {
+        return Some("medium");
+    }
+    if first_line.starts_with("high") || first_line.starts_with("cao") {
+        return Some("high");
+    }
+    None
+}
+
+fn is_pure_thinking_level_item(item: &RawGeminiDomModeItem) -> bool {
+    // Không lọc bỏ nếu DOM có `data-mode-id` kiểu model thật (không trùng tên level).
+    if let Some(mid) = item.mode_id.as_deref() {
+        let lower_mid = mid.trim().to_ascii_lowercase();
+        if !lower_mid.is_empty()
+            && !THINKING_LEVEL_ORDER.contains(&lower_mid.as_str())
+            && !lower_mid.contains("thinking_level")
+            && !lower_mid.contains("effort")
+        {
+            return false;
+        }
+    }
+    let clean_label = strip_gemini_ui_icon_tokens(&item.label);
+    let first = clean_label
+        .lines()
+        .next()
+        .unwrap_or(&clean_label)
+        .trim()
+        .to_ascii_lowercase();
+    matches!(
+        first.as_str(),
+        "minimal" | "low" | "medium" | "high" | "xhigh" | "thấp" | "trung bình" | "cao" | "rất cao"
+    )
+}
+
+fn normalize_thinking_levels(raw: &[String]) -> Vec<String> {
+    let mut found = HashSet::new();
+    for item in raw {
+        if let Some(lvl) = normalize_gemini_thinking_level(item) {
+            found.insert(lvl);
+        }
+    }
+    THINKING_LEVEL_ORDER
+        .iter()
+        .filter(|lvl| found.contains(**lvl))
+        .map(|lvl| (*lvl).to_string())
+        .collect()
 }
 
 /// Chuẩn hóa slug model từ nhãn UI (ví dụ `"Helium 2.5"` -> `"gemini/helium-2.5"`).
@@ -79,11 +151,26 @@ pub fn build_gemini_discovered_models(
     raw_items: &[RawGeminiDomModeItem],
     has_thinking_submenu: bool,
 ) -> Vec<DiscoveredModel> {
+    let fallback_levels: Vec<String> = if has_thinking_submenu {
+        vec!["low".to_string(), "medium".to_string(), "high".to_string()]
+    } else {
+        Vec::new()
+    };
+    build_gemini_discovered_models_with_levels(raw_items, has_thinking_submenu, &fallback_levels)
+}
+
+/// Chuẩn hóa danh sách model kèm danh sách mức thinking thực tế đọc được từ từng tài khoản Gemini.
+pub fn build_gemini_discovered_models_with_levels(
+    raw_items: &[RawGeminiDomModeItem],
+    has_thinking_submenu: bool,
+    thinking_levels: &[String],
+) -> Vec<DiscoveredModel> {
     static LEGACY_RE: OnceLock<Regex> = OnceLock::new();
     let legacy_re = LEGACY_RE
         .get_or_init(|| Regex::new(r"(?i)^(?:fast|thinking|pro|flash)\b").expect("static"));
 
     let mut cleaned: Vec<(&RawGeminiDomModeItem, String)> = Vec::new();
+    let mut inferred_levels: Vec<String> = Vec::new();
     for item in raw_items {
         if item.is_disabled {
             continue;
@@ -98,6 +185,11 @@ pub fn build_gemini_discovered_models(
         if item.label.trim().is_empty() {
             continue;
         }
+        // Chặn radio effort inline (vd `Low` / `Medium` / `High` trên `huytvdev27`) lọt thành model giả.
+        if has_thinking_submenu && is_pure_thinking_level_item(item) {
+            inferred_levels.push(item.label.clone());
+            continue;
+        }
         let ui_label = clean_gemini_ui_label(item);
         if !ui_label.is_empty() {
             cleaned.push((item, ui_label));
@@ -108,6 +200,19 @@ pub fn build_gemini_discovered_models(
         return Vec::new();
     }
 
+    let resolved_levels: Vec<String> = if has_thinking_submenu {
+        let mut combined: Vec<String> = thinking_levels.to_vec();
+        combined.extend(inferred_levels);
+        let norm = normalize_thinking_levels(&combined);
+        if norm.is_empty() {
+            vec!["low".to_string(), "medium".to_string(), "high".to_string()]
+        } else {
+            norm
+        }
+    } else {
+        Vec::new()
+    };
+
     // Giao diện cổ điển (Fast / Thinking / Pro không có submenu Thinking level): giữ `gemini/auto` mặc định.
     if !has_thinking_submenu && cleaned.iter().all(|(_, lbl)| legacy_re.is_match(lbl)) {
         let mode_names: Vec<&str> = cleaned.iter().map(|(_, lbl)| lbl.as_str()).collect();
@@ -117,6 +222,7 @@ pub fn build_gemini_discovered_models(
             remote_model_id: None,
             display_name: format!("Gemini Web - Auto ({})", mode_names.join(" / ")),
             supports_reasoning: false,
+            supported_reasoning_levels: Vec::new(),
             priority: 0,
         }];
     }
@@ -137,12 +243,18 @@ pub fn build_gemini_discovered_models(
             .strip_prefix("gemini/")
             .unwrap_or(&full_slug)
             .to_string();
+        let supports_reasoning = !is_auto && has_thinking_submenu;
         results.push(DiscoveredModel {
             provider: ProviderId::Gemini,
             slug,
             remote_model_id: item.mode_id.clone(),
             display_name: format!("Gemini Web - {ui_label}"),
-            supports_reasoning: !is_auto && has_thinking_submenu,
+            supports_reasoning,
+            supported_reasoning_levels: if supports_reasoning {
+                resolved_levels.clone()
+            } else {
+                Vec::new()
+            },
             priority: if is_auto { 0 } else { 10 },
         });
     }
@@ -157,6 +269,7 @@ pub fn build_gemini_discovered_models(
                 remote_model_id: None,
                 display_name: "Gemini Web - Auto".to_string(),
                 supports_reasoning: false,
+                supported_reasoning_levels: Vec::new(),
                 priority: 0,
             },
         );
@@ -169,6 +282,173 @@ pub fn build_gemini_discovered_models(
     }
 
     results
+}
+
+/// Chuẩn hóa danh sách model kèm danh sách mức thinking riêng cho TỪNG model (hỗ trợ trường hợp Gemini ẩn `Thinking level` khi đứng ở `Auto`).
+pub fn build_gemini_discovered_models_per_model(
+    raw_items: &[RawGeminiDomModeItem],
+    per_model_levels: &HashMap<String, Vec<String>>,
+) -> Vec<DiscoveredModel> {
+    let any_has_thinking = per_model_levels.values().any(|lvls| !lvls.is_empty());
+    let mut models = build_gemini_discovered_models_with_levels(raw_items, any_has_thinking, &[]);
+    if !any_has_thinking {
+        return models;
+    }
+    for m in &mut models {
+        if m.slug == "auto" {
+            m.supports_reasoning = false;
+            m.supported_reasoning_levels.clear();
+            continue;
+        }
+        if let Some(lvls) = per_model_levels.get(&m.slug) {
+            let norm = normalize_thinking_levels(lvls);
+            m.supports_reasoning = !norm.is_empty();
+            m.supported_reasoning_levels = norm;
+        } else {
+            m.supports_reasoning = false;
+            m.supported_reasoning_levels.clear();
+        }
+    }
+    models
+}
+
+fn model_slug_from_raw_item(item: &RawGeminiDomModeItem) -> Option<String> {
+    if item.is_disabled {
+        return None;
+    }
+    if item
+        .mode_id
+        .as_deref()
+        .is_some_and(|id| id.trim().to_ascii_lowercase().starts_with("upsell_"))
+    {
+        return None;
+    }
+    if item.label.trim().is_empty() {
+        return None;
+    }
+    let ui_label = clean_gemini_ui_label(item);
+    if ui_label.is_empty() || ui_label.eq_ignore_ascii_case("auto") {
+        return None;
+    }
+    let full = normalize_gemini_slug_from_label(&ui_label);
+    Some(full.strip_prefix("gemini/").unwrap_or(&full).to_string())
+}
+
+async fn ensure_mode_menu_open_for_discovery(
+    session: &CdpPageSession,
+    menu_json: &str,
+) -> Result<bool, HubError> {
+    let check_open_js = format!(
+        r#"(() => {{
+  const menus = Array.from(document.querySelectorAll({menu_json}));
+  return menus.some((m) => {{
+    const r = m.getBoundingClientRect();
+    const st = getComputedStyle(m);
+    return r.width > 0 && r.height > 0 && st.display !== 'none' && st.visibility !== 'hidden';
+  }});
+}})()"#
+    );
+    if session
+        .eval_read_state::<bool>(&check_open_js)
+        .await
+        .unwrap_or(false)
+    {
+        return Ok(true);
+    }
+
+    let policy = VerifiedClickPolicy {
+        max_attempts: 2,
+        post_condition_timeout_ms: 2_000,
+    };
+    let click_res = VerifiedCdpClick::click_selector(
+        session,
+        GEMINI_MODE_PICKER_TRIGGER,
+        None,
+        &policy,
+        || async {
+            let open: bool = session
+                .eval_read_state(&check_open_js)
+                .await
+                .unwrap_or(false);
+            Ok(if open {
+                VerifiedClickState::Satisfied
+            } else {
+                VerifiedClickState::Ready
+            })
+        },
+    )
+    .await;
+
+    if click_res.is_ok() {
+        return Ok(true);
+    }
+
+    // Fallback DOM click cho tab WebView vừa cold-start.
+    let trig_json = serde_json::to_string(GEMINI_MODE_PICKER_TRIGGER).unwrap_or_default();
+    let dom_click_js = format!(
+        "(() => {{ const el = document.querySelector({trig_json}); if (!el) return false; try {{ el.click(); return true; }} catch {{ return false; }} }})()"
+    );
+    let _: Result<bool, _> = session
+        .eval_json(&dom_click_js, Duration::from_secs(2))
+        .await;
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(1_500);
+    loop {
+        if session
+            .eval_read_state::<bool>(&check_open_js)
+            .await
+            .unwrap_or(false)
+        {
+            return Ok(true);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Ok(false);
+        }
+        tokio::time::sleep(Duration::from_millis(120)).await;
+    }
+}
+
+async fn click_model_option_in_menu(
+    session: &CdpPageSession,
+    target_slug: &str,
+    mode_id: Option<&str>,
+) -> bool {
+    let menu_sel = serde_json::to_string(GEMINI_MODE_MENU).unwrap_or_default();
+    let radio_sel = serde_json::to_string(GEMINI_MODE_RADIO_ITEM).unwrap_or_default();
+    let slug_json = serde_json::to_string(&target_slug.to_ascii_lowercase()).unwrap_or_default();
+    let mid_json =
+        serde_json::to_string(&mode_id.unwrap_or("").to_ascii_lowercase()).unwrap_or_default();
+    let js = format!(
+        r#"(() => {{
+  const isVis = (el) => {{
+    if (!el) return false;
+    const r = el.getBoundingClientRect();
+    const st = getComputedStyle(el);
+    return r.width > 0 && r.height > 0 && st.display !== 'none' && st.visibility !== 'hidden';
+  }};
+  const menus = Array.from(document.querySelectorAll({menu_sel}));
+  const menu = menus.find(isVis) || menus[0];
+  if (!menu) return false;
+  const targetSlug = {slug_json};
+  const targetMid = {mid_json};
+  const items = Array.from(menu.querySelectorAll({radio_sel})).filter((el) => !el.closest('.submenu-container, [data-nested]'));
+  const found = items.find((el) => {{
+    const testId = el.getAttribute('data-test-id') || '';
+    const m = /^bard-mode-option-(.+)$/i.exec(testId);
+    const mid = (el.getAttribute('data-mode-id') || (m ? m[1] : '')).toLowerCase();
+    const txt = (el.innerText || el.textContent || '').toLowerCase();
+    if (targetSlug === 'auto') {{
+      return mid === 'auto' || /(?:^|[\s\n])(?:auto|tự\s+động)(?:$|[\s\n])/i.test(txt);
+    }}
+    return (targetMid && mid === targetMid) || (mid && mid.includes(targetSlug)) || txt.includes(targetSlug);
+  }});
+  if (!found) return false;
+  try {{ found.click(); return true; }} catch {{ return false; }}
+}})()"#
+    );
+    session
+        .eval_json::<bool>(&js, Duration::from_secs(2))
+        .await
+        .unwrap_or(false)
 }
 
 /// Quét danh sách model thực tế trên trang `/app` của Gemini qua `CdpPageSession`.
@@ -196,14 +476,12 @@ pub async fn discover_models_on_session(
         });
     }
 
-    let trigger_json = serde_json::to_string(GEMINI_MODE_PICKER_TRIGGER)
-        .map_err(|e| HubError::Internal(format!("Serialize trigger lỗi: {e}")))?;
     let menu_json = serde_json::to_string(GEMINI_MODE_MENU)
         .map_err(|e| HubError::Internal(format!("Serialize menu lỗi: {e}")))?;
 
-    // Chờ riêng Mode Picker (trên Gemini Pro SPA nút picker thường hydrate chậm hơn composer 1-3s).
+    // Chờ riêng Mode Picker (tăng lên 8s để an toàn cho tab WebView vừa cold-start).
     let has_trigger =
-        wait_for_selector(session, GEMINI_MODE_PICKER_TRIGGER, Duration::from_secs(5)).await;
+        wait_for_selector(session, GEMINI_MODE_PICKER_TRIGGER, Duration::from_secs(8)).await;
     if !has_trigger {
         return Ok(vec![DiscoveredModel {
             provider: ProviderId::Gemini,
@@ -211,38 +489,111 @@ pub async fn discover_models_on_session(
             remote_model_id: None,
             display_name: "Gemini Web - Auto".to_string(),
             supports_reasoning: false,
+            supported_reasoning_levels: Vec::new(),
             priority: 0,
         }]);
     }
-    let _ = trigger_json;
 
-    let policy = VerifiedClickPolicy {
-        max_attempts: 2,
-        post_condition_timeout_ms: 2_000,
-    };
-    let _ = VerifiedCdpClick::click_selector(
-        session,
-        GEMINI_MODE_PICKER_TRIGGER,
-        None,
-        &policy,
-        || async {
-            let open: bool = session
-                .eval_read_state(&format!(
-                    "(() => {{ const m = document.querySelector({menu_json}); if (!m) return false; const st = getComputedStyle(m); return st.display !== 'none' && st.visibility !== 'hidden'; }})()"
-                ))
-                .await
-                .unwrap_or(false);
-            Ok(if open {
-                VerifiedClickState::Satisfied
-            } else {
-                VerifiedClickState::Ready
-            })
-        },
-    )
-    .await?;
+    if !ensure_mode_menu_open_for_discovery(session, &menu_json).await? {
+        return Err(HubError::Upstream(format!(
+            "Không mở được Mode Picker Gemini trên profile '{profile_id}'."
+        )));
+    }
 
     let probe_js = build_menu_probe_js();
-    let probe: DomMenuProbe = session.eval_read_state(&probe_js).await?;
+    let initial_probe: DomMenuProbe = session.eval_read_state(&probe_js).await?;
+
+    // Ghi nhớ model đang được check ban đầu để khôi phục trước khi đóng menu.
+    let initial_checked = initial_probe.items.iter().find(|it| it.is_checked);
+    let initial_checked_slug = initial_checked.and_then(|it| {
+        let lbl = clean_gemini_ui_label(it);
+        if lbl.eq_ignore_ascii_case("auto") {
+            Some("auto".to_string())
+        } else {
+            model_slug_from_raw_item(it)
+        }
+    });
+    let initial_checked_mode_id = initial_checked.and_then(|it| it.mode_id.clone());
+
+    let mut current_checked_slug = initial_checked_slug.clone();
+    let mut per_model_levels: HashMap<String, Vec<String>> = HashMap::new();
+
+    // Duyệt tối đa 4 model cụ thể (không phải `auto`, không phải radio effort) để đọc `Thinking level` thực tế.
+    // Lý do: trên Gemini Web, khi đang đứng ở `Auto`, UI ẩn hoàn toàn mục `Thinking level`.
+    let candidate_models: Vec<(String, Option<String>)> = initial_probe
+        .items
+        .iter()
+        .filter(|it| !(initial_probe.has_thinking_submenu && is_pure_thinking_level_item(it)))
+        .filter_map(|it| model_slug_from_raw_item(it).map(|slug| (slug, it.mode_id.clone())))
+        .take(4)
+        .collect();
+
+    let is_legacy_only = !initial_probe.has_thinking_submenu
+        && !candidate_models.is_empty()
+        && candidate_models
+            .iter()
+            .all(|(s, _)| matches!(s.as_str(), "fast" | "thinking" | "pro" | "flash"));
+
+    if !is_legacy_only {
+        for (slug, mode_id) in &candidate_models {
+            let mut cur_probe = if current_checked_slug.as_deref() == Some(slug.as_str()) {
+                let _ = ensure_mode_menu_open_for_discovery(session, &menu_json).await;
+                session
+                    .eval_read_state::<DomMenuProbe>(&probe_js)
+                    .await
+                    .ok()
+            } else {
+                let _ = ensure_mode_menu_open_for_discovery(session, &menu_json).await;
+                if click_model_option_in_menu(session, slug, mode_id.as_deref()).await {
+                    current_checked_slug = Some(slug.clone());
+                    tokio::time::sleep(Duration::from_millis(240)).await;
+                    let _ = ensure_mode_menu_open_for_discovery(session, &menu_json).await;
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                    session
+                        .eval_read_state::<DomMenuProbe>(&probe_js)
+                        .await
+                        .ok()
+                } else {
+                    None
+                }
+            };
+
+            if let Some(ref mut p) = cur_probe {
+                if p.has_thinking_submenu {
+                    if p.thinking_levels.is_empty() {
+                        if let Ok(levels) = probe_thinking_flyout_levels(session).await {
+                            if !levels.is_empty() {
+                                p.thinking_levels = levels;
+                            }
+                        }
+                    }
+                    let norm = normalize_thinking_levels(&p.thinking_levels);
+                    let final_levels = if norm.is_empty() {
+                        vec!["low".to_string(), "medium".to_string(), "high".to_string()]
+                    } else {
+                        norm
+                    };
+                    per_model_levels.insert(slug.clone(), final_levels);
+                } else {
+                    per_model_levels.insert(slug.clone(), Vec::new());
+                }
+            }
+        }
+    }
+
+    // Khôi phục lại lựa chọn ban đầu nếu đã chuyển model trong quá trình probe.
+    if let Some(ref orig_slug) = initial_checked_slug {
+        if current_checked_slug.as_deref() != Some(orig_slug.as_str())
+            && ensure_mode_menu_open_for_discovery(session, &menu_json)
+                .await
+                .unwrap_or(false)
+        {
+            let _ =
+                click_model_option_in_menu(session, orig_slug, initial_checked_mode_id.as_deref())
+                    .await;
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+    }
 
     // Đóng menu gọn gàng bằng Escape.
     let _ = session
@@ -266,10 +617,79 @@ pub async fn discover_models_on_session(
         )
         .await;
 
-    Ok(build_gemini_discovered_models(
-        &probe.items,
-        probe.has_thinking_submenu,
+    if is_legacy_only {
+        return Ok(build_gemini_discovered_models_with_levels(
+            &initial_probe.items,
+            initial_probe.has_thinking_submenu,
+            &initial_probe.thinking_levels,
+        ));
+    }
+
+    Ok(build_gemini_discovered_models_per_model(
+        &initial_probe.items,
+        &per_model_levels,
     ))
+}
+
+async fn probe_thinking_flyout_levels(session: &CdpPageSession) -> Result<Vec<String>, HubError> {
+    let menu_sel = serde_json::to_string(GEMINI_MODE_MENU).unwrap_or_default();
+    let think_sel = serde_json::to_string(GEMINI_THINKING_LEVEL_TRIGGER).unwrap_or_default();
+    let hover_js = format!(
+        r#"(() => {{
+  const menus = Array.from(document.querySelectorAll({menu_sel}));
+  const menu = menus.find((m) => {{ const r = m.getBoundingClientRect(); const st = getComputedStyle(m); return r.width > 0 && r.height > 0 && st.display !== 'none' && st.visibility !== 'hidden'; }}) || menus[0];
+  if (!menu) return false;
+  const trigger = menu.querySelector({think_sel}) || Array.from(menu.querySelectorAll('[role="menuitem"], gem-menu-item, button, [aria-expanded], [role="button"]')).find((el) => /thinking\s*level|mức\s*độ\s*suy\s*(?:luận|nghĩ)/i.test(el.innerText || el.textContent || ''));
+  if (!trigger) return false;
+  const r = trigger.getBoundingClientRect();
+  const opts = {{ bubbles: true, cancelable: true, view: window, clientX: r.left + r.width / 2, clientY: r.top + r.height / 2 }};
+  for (const name of ['pointerover', 'pointerenter', 'mouseover', 'mouseenter', 'pointermove']) {{
+    try {{ trigger.dispatchEvent(new (name.startsWith('pointer') ? PointerEvent : MouseEvent)(name, opts)); }} catch {{}}
+  }}
+  return true;
+}})()"#
+    );
+    let hovered: bool = session
+        .eval_json(&hover_js, Duration::from_secs(1))
+        .await
+        .unwrap_or(false);
+    if !hovered {
+        return Ok(Vec::new());
+    }
+    let read_js = format!(
+        r#"(() => {{
+  const isVis = (el) => {{
+    if (!el) return false;
+    const r = el.getBoundingClientRect();
+    const st = getComputedStyle(el);
+    return r.width > 0 && r.height > 0 && st.display !== 'none' && st.visibility !== 'hidden';
+  }};
+  const effortRe = /^(?:minimal|low|medium|high|xhigh|extra\s*high|thấp|trung\s*bình|cao|rất\s*cao)\b/i;
+  const mainMenus = Array.from(document.querySelectorAll({menu_sel})).filter(isVis);
+  const sub = Array.from(document.querySelectorAll('.submenu-container, [data-nested], [role="menu"], gem-menu'))
+    .filter((m) => isVis(m) && !mainMenus.includes(m))
+    .find((m) => Array.from(m.querySelectorAll('[role="menuitemradio"], [role="menuitem"], gem-menu-item')).some((it) => effortRe.test((it.innerText || it.textContent || '').trim())));
+  const root = sub || mainMenus[0];
+  if (!root) return [];
+  return Array.from(root.querySelectorAll('[role="menuitemradio"], [role="menuitem"], gem-menu-item'))
+    .filter(isVis)
+    .map((el) => (el.innerText || el.textContent || '').trim())
+    .filter((txt) => effortRe.test(txt));
+}})()"#
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(550);
+    loop {
+        if let Ok(levels) = session.eval_read_state::<Vec<String>>(&read_js).await {
+            let norm = normalize_thinking_levels(&levels);
+            if !norm.is_empty() {
+                return Ok(norm);
+            }
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Ok(Vec::new());
+        }
+        tokio::time::sleep(Duration::from_millis(110)).await;
+    }
 }
 
 async fn wait_for_selector(session: &CdpPageSession, selector: &str, timeout: Duration) -> bool {
@@ -304,28 +724,68 @@ fn build_menu_probe_js() -> String {
 
     format!(
         r#"(() => {{
-  const menu = document.querySelector({menu_sel});
-  if (!menu) return {{ hasThinkingSubmenu: false, items: [] }};
-  const hasThinkingSubmenu = Boolean(menu.querySelector({think_sel}));
-  const items = Array.from(menu.querySelectorAll({radio_sel}))
-    .filter((el) => !el.closest('.submenu-container, [data-nested]'))
-    .map((el) => {{
-      const labelEl = el.querySelector('.label');
-      const sublabelEl = el.querySelector('.sublabel');
-      const lines = (el.innerText || el.textContent || '')
-        .split(/\r?\n/)
-        .map((l) => l.trim())
-        .filter((l) => l.length > 0 && !/^(?:check(?:_small)?|done)$/i.test(l));
-      const label = (labelEl?.innerText || labelEl?.textContent || '').trim() || lines[0] || '';
-      const sublabel = (sublabelEl?.innerText || sublabelEl?.textContent || '').trim() || (lines.length > 1 ? lines.slice(1).join(' ') : null);
-      const testId = el.getAttribute('data-test-id') || '';
-      const m = /^bard-mode-option-(.+)$/i.exec(testId);
-      const modeId = el.getAttribute('data-mode-id') || (m ? m[1] : null);
-      const isChecked = el.getAttribute('aria-checked') === 'true' || el.hasAttribute('data-selected');
-      const isDisabled = el.getAttribute('aria-disabled') === 'true' || el.hasAttribute('disabled');
-      return {{ label, sublabel, modeId, isChecked, isDisabled }};
-    }});
-  return {{ hasThinkingSubmenu, items }};
+  const isVis = (el) => {{
+    if (!el) return false;
+    const r = el.getBoundingClientRect();
+    const st = getComputedStyle(el);
+    return r.width > 0 && r.height > 0 && st.display !== 'none' && st.visibility !== 'hidden';
+  }};
+  const menus = Array.from(document.querySelectorAll({menu_sel}));
+  const menu = menus.find(isVis) || menus[0] || null;
+  if (!menu) return {{ hasThinkingSubmenu: false, thinkingLevels: [], items: [] }};
+
+  const thinkLabelRe = /thinking\s*level|mức\s*độ\s*suy\s*(?:luận|nghĩ)/i;
+  const effortItemRe = /^(?:minimal|low|medium|high|xhigh|extra\s*high|thấp|trung\s*bình|cao|rất\s*cao)\b/i;
+
+  const hasSubmenuTrigger = Boolean(menu.querySelector({think_sel}));
+  const hasInlineThinkingHeader = Array.from(
+    menu.querySelectorAll('[role="menuitem"], gem-menu-item, button, [aria-expanded], [role="button"], .thinking-level')
+  ).some((el) => isVis(el) && thinkLabelRe.test(el.innerText || el.textContent || ''));
+  const hasThinkingSubmenu = hasSubmenuTrigger || hasInlineThinkingHeader;
+
+  const rawRadios = Array.from(menu.querySelectorAll({radio_sel}));
+  const nestedEffortRadios = rawRadios.filter((el) => el.closest('.submenu-container, [data-nested]'));
+  const thinkingLevels = [];
+  const items = [];
+
+  for (const el of rawRadios) {{
+    const labelEl = el.querySelector('.label');
+    const sublabelEl = el.querySelector('.sublabel');
+    const lines = (el.innerText || el.textContent || '')
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter((l) => l.length > 0 && !/^(?:check(?:_small)?|done)$/i.test(l));
+    const label = (labelEl?.innerText || labelEl?.textContent || '').trim() || lines[0] || '';
+    const sublabel = (sublabelEl?.innerText || sublabelEl?.textContent || '').trim() || (lines.length > 1 ? lines.slice(1).join(' ') : null);
+    const testId = el.getAttribute('data-test-id') || '';
+    const m = /^bard-mode-option-(.+)$/i.exec(testId);
+    const modeId = el.getAttribute('data-mode-id') || (m ? m[1] : null);
+    const isChecked = el.getAttribute('aria-checked') === 'true' || el.hasAttribute('data-selected');
+    const isDisabled = el.getAttribute('aria-disabled') === 'true' || el.hasAttribute('disabled');
+
+    if (el.closest('.submenu-container, [data-nested]')) {{
+      if (effortItemRe.test(label)) thinkingLevels.push(label);
+      continue;
+    }}
+
+    // Dạng C (inline accordion `Thinking level ^`): các radio Low/Medium/High nằm cùng main menu.
+    if (hasThinkingSubmenu && !isDisabled && effortItemRe.test(label) && (!modeId || /^(?:minimal|low|medium|high|xhigh)$/i.test(modeId))) {{
+      thinkingLevels.push(label);
+      continue;
+    }}
+
+    items.push({{ label, sublabel, modeId, isChecked, isDisabled }});
+  }}
+
+  // Bổ sung nếu submenu Thinking level là menu thứ 2 đang mở hoặc chứa item không phải radio.
+  if (hasThinkingSubmenu && thinkingLevels.length === 0) {{
+    for (const el of nestedEffortRadios) {{
+      const txt = (el.innerText || el.textContent || '').trim();
+      if (effortItemRe.test(txt)) thinkingLevels.push(txt);
+    }}
+  }}
+
+  return {{ hasThinkingSubmenu, thinkingLevels, items }};
 }})()"#
     )
 }
@@ -400,5 +860,197 @@ mod tests {
         assert_eq!(models[0].slug, "auto");
         assert_eq!(models[0].priority, 0);
         assert!(models[0].display_name.contains("Fast / Thinking / Pro"));
+    }
+
+    #[test]
+    fn account_a_flyout_keeps_thinking_levels() {
+        let items = vec![
+            RawGeminiDomModeItem {
+                label: "Auto".into(),
+                sublabel: Some("Adapts to your needs".into()),
+                mode_id: Some("auto".into()),
+                is_checked: true,
+                is_disabled: false,
+            },
+            RawGeminiDomModeItem {
+                label: "Everyday help".into(),
+                sublabel: Some("Helium".into()),
+                mode_id: Some("helium".into()),
+                is_checked: false,
+                is_disabled: false,
+            },
+            RawGeminiDomModeItem {
+                label: "Deeper analysis".into(),
+                sublabel: Some("Neon".into()),
+                mode_id: Some("neon".into()),
+                is_checked: false,
+                is_disabled: false,
+            },
+        ];
+        let models = build_gemini_discovered_models_with_levels(
+            &items,
+            true,
+            &["low".into(), "medium".into(), "high".into()],
+        );
+        assert_eq!(models.len(), 3);
+        assert_eq!(models[0].slug, "auto");
+        assert!(!models[0].supports_reasoning);
+        assert_eq!(models[1].slug, "helium");
+        assert!(models[1].supports_reasoning);
+        assert_eq!(
+            models[1].supported_reasoning_levels,
+            vec!["low", "medium", "high"]
+        );
+        assert_eq!(models[2].slug, "neon");
+    }
+
+    #[test]
+    fn account_b_without_auto_or_thinking_adds_auto_fallback_and_no_reasoning() {
+        let items = vec![
+            RawGeminiDomModeItem {
+                label: "Everyday help".into(),
+                sublabel: Some("Helium".into()),
+                mode_id: Some("helium".into()),
+                is_checked: true,
+                is_disabled: false,
+            },
+            RawGeminiDomModeItem {
+                label: "Deeper analysis".into(),
+                sublabel: Some("Neon".into()),
+                mode_id: Some("neon".into()),
+                is_checked: false,
+                is_disabled: false,
+            },
+        ];
+        let models = build_gemini_discovered_models_with_levels(&items, false, &[]);
+        assert_eq!(models.len(), 3);
+        assert_eq!(models[0].slug, "auto");
+        assert!(!models[0].supports_reasoning);
+        assert_eq!(models[1].slug, "helium");
+        assert!(!models[1].supports_reasoning);
+        assert!(models[1].supported_reasoning_levels.is_empty());
+        assert_eq!(models[2].slug, "neon");
+        assert!(!models[2].supports_reasoning);
+    }
+
+    #[test]
+    fn account_c_inline_accordion_filters_effort_radios_from_models() {
+        let items = vec![
+            RawGeminiDomModeItem {
+                label: "Auto".into(),
+                sublabel: Some("Adapts to your needs".into()),
+                mode_id: Some("auto".into()),
+                is_checked: true,
+                is_disabled: false,
+            },
+            RawGeminiDomModeItem {
+                label: "Everyday help".into(),
+                sublabel: Some("Helium".into()),
+                mode_id: Some("helium".into()),
+                is_checked: false,
+                is_disabled: false,
+            },
+            RawGeminiDomModeItem {
+                label: "Deeper analysis".into(),
+                sublabel: Some("Neon".into()),
+                mode_id: Some("neon".into()),
+                is_checked: false,
+                is_disabled: false,
+            },
+            RawGeminiDomModeItem {
+                label: "Low".into(),
+                sublabel: None,
+                mode_id: None,
+                is_checked: false,
+                is_disabled: false,
+            },
+            RawGeminiDomModeItem {
+                label: "Medium".into(),
+                sublabel: None,
+                mode_id: None,
+                is_checked: true,
+                is_disabled: false,
+            },
+            RawGeminiDomModeItem {
+                label: "High".into(),
+                sublabel: None,
+                mode_id: None,
+                is_checked: false,
+                is_disabled: false,
+            },
+        ];
+        let models = build_gemini_discovered_models_with_levels(&items, true, &[]);
+        assert_eq!(models.len(), 3);
+        assert!(!models.iter().any(|m| m.slug == "low"));
+        assert!(!models.iter().any(|m| m.slug == "medium"));
+        assert!(!models.iter().any(|m| m.slug == "high"));
+        assert_eq!(
+            models[1].supported_reasoning_levels,
+            vec!["low", "medium", "high"]
+        );
+    }
+
+    #[test]
+    fn custom_thinking_levels_subset_is_preserved() {
+        let items = vec![RawGeminiDomModeItem {
+            label: "Deeper analysis".into(),
+            sublabel: Some("Neon".into()),
+            mode_id: Some("neon".into()),
+            is_checked: true,
+            is_disabled: false,
+        }];
+        let models = build_gemini_discovered_models_with_levels(
+            &items,
+            true,
+            &["high".into(), "low".into(), "xhigh".into()],
+        );
+        let neon = models.iter().find(|m| m.slug == "neon").expect("neon");
+        assert_eq!(
+            neon.supported_reasoning_levels,
+            vec!["low", "high", "xhigh"]
+        );
+    }
+
+    #[test]
+    fn builds_per_model_thinking_levels_when_models_differ() {
+        let items = vec![
+            RawGeminiDomModeItem {
+                label: "Auto".into(),
+                sublabel: Some("Adapts to your needs".into()),
+                mode_id: Some("auto".into()),
+                is_checked: true,
+                is_disabled: false,
+            },
+            RawGeminiDomModeItem {
+                label: "Everyday help".into(),
+                sublabel: Some("Helium".into()),
+                mode_id: Some("helium".into()),
+                is_checked: false,
+                is_disabled: false,
+            },
+            RawGeminiDomModeItem {
+                label: "Deeper analysis".into(),
+                sublabel: Some("Neon".into()),
+                mode_id: Some("neon".into()),
+                is_checked: false,
+                is_disabled: false,
+            },
+        ];
+        let mut map = HashMap::new();
+        map.insert("helium".to_string(), vec![]);
+        map.insert(
+            "neon".to_string(),
+            vec!["low".into(), "medium".into(), "high".into()],
+        );
+        let models = build_gemini_discovered_models_per_model(&items, &map);
+        let helium = models.iter().find(|m| m.slug == "helium").expect("helium");
+        let neon = models.iter().find(|m| m.slug == "neon").expect("neon");
+        assert!(!helium.supports_reasoning);
+        assert!(helium.supported_reasoning_levels.is_empty());
+        assert!(neon.supports_reasoning);
+        assert_eq!(
+            neon.supported_reasoning_levels,
+            vec!["low", "medium", "high"]
+        );
     }
 }

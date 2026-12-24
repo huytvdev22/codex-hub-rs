@@ -285,12 +285,17 @@ impl WebPromptCompiler {
 
         // 1. Đóng gói lịch sử hội thoại khi mở cuộc trò chuyện mới (PriorHistoryPackager).
         let history_pkg = if input.is_new_conversation && !req.prior_history.is_empty() {
+            let handoff_banner = input.handoff_from_provider.as_deref().map(|prev| {
+                format!(
+                    "[CHUYỂN TIẾP PHIÊN LÀM VIỆC]\nMình vừa chuyển cuộc trò chuyện này từ `{prev}` sang bạn. Hãy tiếp nối liền mạch ngữ cảnh các lượt trước dưới đây rồi xử lý yêu cầu mới nhất của mình."
+                )
+            });
             let pkg = package_prior_history(
                 &req.prior_history,
                 input.history_attach_threshold_chars,
                 input.supports_document_attachments,
                 input.force_attach_history_as_document,
-                input.handoff_from_provider.as_deref(),
+                handoff_banner.as_deref(),
             );
             metrics.history = pkg.raw_chars;
             if let Some(doc) = pkg.document_attachment {
@@ -1065,19 +1070,19 @@ pub(crate) fn format_user_input_answers(raw: &str) -> String {
     }
 }
 
-struct PackagedPriorHistory {
-    inline_text: String,
-    fallback_text: Option<String>,
-    document_attachment: Option<NormalizedDocumentAttachment>,
-    raw_chars: usize,
+pub(crate) struct PackagedPriorHistory {
+    pub(crate) inline_text: String,
+    pub(crate) fallback_text: Option<String>,
+    pub(crate) document_attachment: Option<NormalizedDocumentAttachment>,
+    pub(crate) raw_chars: usize,
 }
 
-fn package_prior_history(
+pub(crate) fn package_prior_history(
     turns: &[NormalizedTurn],
     attach_threshold_chars: usize,
     supports_document_attachments: bool,
     force_attach_as_document: bool,
-    handoff_from_provider: Option<&str>,
+    handoff_banner: Option<&str>,
 ) -> PackagedPriorHistory {
     let mut raw_chars = 0usize;
     let recent_keep_start = turns.len().saturating_sub(RECENT_TOOL_KEEP_TURNS);
@@ -1123,11 +1128,10 @@ fn package_prior_history(
 
     let transcript = entries.join("\n\n");
     let transcript_chars = transcript.chars().count();
-    let handoff_note = handoff_from_provider.map(|prev| {
-        format!(
-            "[CHUYỂN TIẾP PHIÊN LÀM VIỆC]\nMình vừa chuyển cuộc trò chuyện này từ `{prev}` sang bạn. Hãy tiếp nối liền mạch ngữ cảnh các lượt trước dưới đây rồi xử lý yêu cầu mới nhất của mình."
-        )
-    });
+    let handoff_note = handoff_banner
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
 
     if !supports_document_attachments {
         let history_block = if transcript_chars <= attach_threshold_chars {

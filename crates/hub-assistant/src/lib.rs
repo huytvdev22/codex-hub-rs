@@ -42,7 +42,8 @@ pub use store::{
 use hub_core::{
     atomic_write_private_file, ensure_private_dir, HubError, ImageTurnInput, ImageTurnOutput,
     NormalizedApprovalMechanism, NormalizedPermissionContext, NormalizedSandboxMode,
-    NormalizedToolResult, ProviderId, ToolResultKind, DEFAULT_MODEL_ID,
+    NormalizedToolResult, NormalizedTurn, NormalizedTurnRole, ProviderId, ToolResultKind,
+    DEFAULT_MODEL_ID,
 };
 use hub_protocol::CodexPayloadNormalizer;
 use hub_turn_engine::{
@@ -1339,6 +1340,13 @@ impl AssistantService {
         if !deleted {
             return Ok(false);
         }
+        self.engine.clear_conversation(target);
+        if let Some(stripped) = target.strip_prefix("assistant:") {
+            self.engine.clear_conversation(stripped);
+        } else {
+            self.engine
+                .clear_conversation(&format!("assistant:{target}"));
+        }
         self.append_audit(
             "admin",
             "delete_thread",
@@ -1346,6 +1354,38 @@ impl AssistantService {
             true,
         );
         Ok(true)
+    }
+
+    /// Nạp lịch sử hội thoại đã lưu trong SQLite (chạy trước khi ghi tin nhắn user hiện tại).
+    fn load_thread_prior_history(&self, scoped_thread_id: &str) -> Vec<NormalizedTurn> {
+        let Some(store) = self.store.as_ref() else {
+            return Vec::new();
+        };
+        let Ok(records) = store.list_messages(scoped_thread_id, None, 200) else {
+            return Vec::new();
+        };
+        records
+            .into_iter()
+            .filter_map(|rec| {
+                let text = rec.content.trim();
+                if text.is_empty() {
+                    return None;
+                }
+                let (role, is_user_text) = match rec.role.as_str() {
+                    "user" => (NormalizedTurnRole::User, true),
+                    "assistant" => (NormalizedTurnRole::Assistant, false),
+                    _ => return None,
+                };
+                Some(NormalizedTurn {
+                    id: Some(rec.id.to_string()),
+                    role,
+                    content: text.to_string(),
+                    tool_name: None,
+                    call_id: None,
+                    is_user_text,
+                })
+            })
+            .collect()
     }
 
     pub fn list_audit(&self, limit: usize) -> Vec<AssistantAuditEntry> {
@@ -1769,6 +1809,10 @@ impl AssistantService {
             &model,
             effort_opt.as_deref(),
         );
+        let prior_history = self.load_thread_prior_history(&scoped_thread_id);
+        if !prior_history.is_empty() && normalized.prior_history.is_empty() {
+            normalized.prior_history = prior_history;
+        }
         let user_message_record = if opts.silent_user_prompt {
             None
         } else {
@@ -3833,5 +3877,90 @@ mod tests {
             ]
         );
         let _ = fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn loads_prior_history_from_sqlite_without_non_chat_roles_or_empty_messages() {
+        let tmp = std::env::temp_dir().join(format!("codex-hub-hist-{}", Uuid::new_v4()));
+        let store = AssistantStore::open(&tmp).expect("open db");
+        store
+            .upsert_thread("assistant:h1", "Chat 1", "desktop", "gemini/auto", None)
+            .expect("upsert");
+        store
+            .append_message(NewAssistantMessage {
+                thread_id: "assistant:h1",
+                role: "user",
+                source: "desktop",
+                content: "Xin chào",
+                tool_summary: None,
+                attachments: &[],
+                model: Some("gemini/auto"),
+                reasoning_effort: None,
+                worked_ms: None,
+            })
+            .expect("m1");
+        store
+            .append_message(NewAssistantMessage {
+                thread_id: "assistant:h1",
+                role: "assistant",
+                source: "desktop",
+                content: "Chào bạn!",
+                tool_summary: None,
+                attachments: &[],
+                model: Some("gemini/auto"),
+                reasoning_effort: None,
+                worked_ms: None,
+            })
+            .expect("m2");
+        store
+            .append_message(NewAssistantMessage {
+                thread_id: "assistant:h1",
+                role: "system",
+                source: "desktop",
+                content: "bỏ qua",
+                tool_summary: None,
+                attachments: &[],
+                model: None,
+                reasoning_effort: None,
+                worked_ms: None,
+            })
+            .expect("m3");
+        store
+            .append_message(NewAssistantMessage {
+                thread_id: "assistant:h1",
+                role: "user",
+                source: "desktop",
+                content: "   ",
+                tool_summary: None,
+                attachments: &[],
+                model: None,
+                reasoning_effort: None,
+                worked_ms: None,
+            })
+            .expect("m4");
+
+        let profiles = ProfileStore::new(&tmp);
+        profiles
+            .create_profile(ProviderId::Gemini, "main", Some("Main"))
+            .expect("profile");
+        let limits = LimitStore::new(&tmp);
+        let failover =
+            ProfileFailoverCoordinator::new(profiles, limits.clone(), FailoverSettings::default());
+        let engine = Arc::new(WebTurnEngine::new(
+            Arc::new(MockHost),
+            failover,
+            limits,
+            ModelCatalogStore::new(&tmp),
+            TelemetryStore::new(&tmp),
+            TurnEngineConfig::default(),
+        ));
+        let svc = AssistantService::new(&tmp, engine);
+        let history = svc.load_thread_prior_history("assistant:h1");
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0].role, NormalizedTurnRole::User);
+        assert_eq!(history[0].content, "Xin chào");
+        assert_eq!(history[1].role, NormalizedTurnRole::Assistant);
+        assert_eq!(history[1].content, "Chào bạn!");
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

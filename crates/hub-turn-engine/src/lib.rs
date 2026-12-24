@@ -17,8 +17,9 @@ pub use assistant_session::{
 pub use catalog::{default_gemini_auto_entry, ModelCatalogEntry, ModelCatalogStore};
 pub use conversation::{ConversationRegistry, ConversationTrackState, RecordConversationTurn};
 pub use engine::{
-    LiveTurnEvent, LiveTurnPhase, LiveTurnSnapshot, TokenUsageEstimate, TurnClientType,
-    TurnEngineConfig, TurnExecutionRequest, TurnOutcome, TurnStatusEvent, WebTurnEngine,
+    EnrichedProfileLimit, LiveTurnEvent, LiveTurnPhase, LiveTurnSnapshot, TokenUsageEstimate,
+    TurnClientType, TurnEngineConfig, TurnExecutionRequest, TurnOutcome, TurnStatusEvent,
+    WebTurnEngine,
 };
 pub use state_stores::{
     ResponseStateRecord, ResponsesStateStore, ThreadProviderBinding, ThreadProviderBindingStore,

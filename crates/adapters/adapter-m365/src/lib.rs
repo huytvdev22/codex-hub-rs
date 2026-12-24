@@ -1172,6 +1172,7 @@ impl ModelDiscoveryProvider for M365CopilotAdapter {
             remote_model_id: None,
             display_name: "M365 Copilot - Auto".to_string(),
             supports_reasoning: true,
+            supported_reasoning_levels: Vec::new(),
             priority: 0,
         }])
     }

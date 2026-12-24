@@ -37,9 +37,9 @@ use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 use url::{
     build_gemini_conversation_url, detect_gemini_signed_out_dom,
-    dismiss_discovery_dialog_if_visible, is_gemini_auth_url, read_current_url,
-    should_navigate_to_gemini_target, wait_for_gemini_conversation_id, GEMINI_HOME_URL,
-    GEMINI_ORIGIN, GEMINI_USAGE_URL,
+    dismiss_discovery_dialog_if_visible, is_gemini_auth_url, parse_gemini_conversation_id,
+    read_current_url, should_navigate_to_gemini_target, wait_for_gemini_conversation_id,
+    GEMINI_HOME_URL, GEMINI_ORIGIN, GEMINI_USAGE_URL,
 };
 use usage_limit::check_usage_limit_on_session;
 
@@ -296,6 +296,23 @@ impl GeminiAdapter {
         wait_for_composer_idle(session, Duration::from_secs(15)).await?;
         if should_nav && input.existing_conversation_id.is_some() {
             wait_for_existing_conversation_hydrated(session, Duration::from_secs(4)).await;
+            if let Some(expected) = input
+                .existing_conversation_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let post_hydrate_url = read_current_url(session).await.unwrap_or_default();
+                if parse_gemini_conversation_id(&post_hydrate_url).is_none() {
+                    return Err(HubError::ConversationNotFound {
+                        provider: ProviderId::Gemini,
+                        conversation_id: expected.to_string(),
+                        message: format!(
+                            "Gemini đã chuyển hướng khỏi đoạn chat cũ về {post_hydrate_url}"
+                        ),
+                    });
+                }
+            }
         }
 
         let driver = HumanInteractionDriver::new(self.config.interaction_profile);
@@ -650,6 +667,35 @@ async fn press_enter_once(session: &CdpPageSession) -> Result<(), HubError> {
     Ok(())
 }
 
+async fn click_visible_send_button_dom(session: &CdpPageSession) -> bool {
+    let Ok(sel_json) = serde_json::to_string(GEMINI_SEND_BUTTON) else {
+        return false;
+    };
+    let dom_click_js = format!(
+        r#"(() => {{
+  const isVisible = (el) => {{
+    if (!el) return false;
+    const r = el.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) return false;
+    const st = getComputedStyle(el);
+    return st.display !== 'none' && st.visibility !== 'hidden';
+  }};
+  const btn = Array.from(document.querySelectorAll({sel_json})).find(
+    (el) => isVisible(el) && !el.disabled && el.getAttribute('aria-disabled') !== 'true'
+  );
+  if (btn) {{
+    btn.click();
+    return true;
+  }}
+  return false;
+}})()"#
+    );
+    session
+        .eval_json::<bool>(&dom_click_js, Duration::from_secs(2))
+        .await
+        .unwrap_or(false)
+}
+
 /// Gửi prompt text trên Gemini Web kèm chống gửi đúp và xác nhận post-condition
 /// (composer trống, nút Stop hiện, hoặc request `StreamGenerate` đã khởi phát).
 async fn submit_text_prompt(
@@ -661,6 +707,8 @@ async fn submit_text_prompt(
     let deadline = Instant::now() + timeout;
     let mut attempt: u32 = 0;
     let mut click_attempted = false;
+    let mut click_attempted_at: Option<Instant> = None;
+    let mut dom_click_fallback_used = false;
     let mut enter_fallback_used = false;
     let mut last_stop_visible = false;
     let mut last_composer_len: usize = 0;
@@ -703,7 +751,7 @@ async fn submit_text_prompt(
                 .map(|e| format!(", clickErr={e}"))
                 .unwrap_or_default();
             return Err(HubError::Upstream(format!(
-                "Không thể xác nhận prompt đã gửi lên Gemini (clickAttempted={click_attempted}, enterFallback={enter_fallback_used}, stopVisible={last_stop_visible}, composerLen={last_composer_len}, sendDisabled={last_send_disabled}, netSeen={}{err_suffix})",
+                "Không thể xác nhận prompt đã gửi lên Gemini (clickAttempted={click_attempted}, domClickFallback={dom_click_fallback_used}, enterFallback={enter_fallback_used}, stopVisible={last_stop_visible}, composerLen={last_composer_len}, sendDisabled={last_send_disabled}, netSeen={}{err_suffix})",
                 net_snap.total_seen
             )));
         }
@@ -714,42 +762,46 @@ async fn submit_text_prompt(
         }
 
         if click_attempted {
+            if !probe.send_disabled
+                && probe.composer_len > 0
+                && net_snap.in_flight_count == 0
+                && net_snap.total_seen == 0
+            {
+                let waited_enough =
+                    click_attempted_at.is_some_and(|t| t.elapsed() >= Duration::from_millis(900));
+                if !dom_click_fallback_used && (last_click_error.is_some() || waited_enough) {
+                    dom_click_fallback_used = true;
+                    let _ = click_visible_send_button_dom(session).await;
+                    click_attempted_at = Some(Instant::now());
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                    continue;
+                }
+                if dom_click_fallback_used && !enter_fallback_used && waited_enough {
+                    enter_fallback_used = true;
+                    let _ = driver
+                        .focus_selector(session, GEMINI_COMPOSER, Duration::from_secs(2))
+                        .await;
+                    let _ = press_enter_once(session).await;
+                    click_attempted_at = Some(Instant::now());
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                    continue;
+                }
+            }
             tokio::time::sleep(Duration::from_millis(100)).await;
             continue;
         }
 
         if probe.send_clickable && !probe.send_disabled {
             click_attempted = true;
+            click_attempted_at = Some(Instant::now());
             if let Err(err) = driver
                 .click_selector(session, GEMINI_SEND_BUTTON, Duration::from_secs(5))
                 .await
             {
                 last_click_error = Some(err.to_string());
                 let after_err = tracker.snapshot();
-                if after_err.in_flight_count == 0
-                    && after_err.total_seen == 0
-                    && !enter_fallback_used
-                {
-                    enter_fallback_used = true;
-                    let _ = press_enter_once(session).await;
-                    tokio::time::sleep(Duration::from_millis(120)).await;
-                    let after_enter = tracker.snapshot();
-                    let still_unsent = read_submit_probe_state(session)
-                        .await
-                        .is_ok_and(|p| !p.stop_visible && p.composer_len > 0 && !p.send_disabled);
-                    if after_enter.in_flight_count == 0
-                        && after_enter.total_seen == 0
-                        && still_unsent
-                    {
-                        if let Ok(sel_json) = serde_json::to_string(GEMINI_SEND_BUTTON) {
-                            let dom_click_js = format!(
-                                "(() => {{ const btn = document.querySelector({sel_json}); if (btn && !btn.disabled) {{ btn.click(); return true; }} return false; }})()"
-                            );
-                            let _: Result<bool, _> = session
-                                .eval_json(&dom_click_js, Duration::from_secs(2))
-                                .await;
-                        }
-                    }
+                if after_err.in_flight_count == 0 && after_err.total_seen == 0 {
+                    continue;
                 }
             }
             tokio::time::sleep(Duration::from_millis(100)).await;

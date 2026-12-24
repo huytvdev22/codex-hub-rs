@@ -309,7 +309,8 @@ async fn read_upload_settlement_snapshot(
   const hasPreview = Boolean(document.querySelector({preview_sel}));
   const stillLoading = Array.from(document.querySelectorAll({loading_sel})).some(isVisible)
     || Boolean(document.querySelector({loading_sel}));
-  const sendBtn = document.querySelector({send_sel});
+  const sendBtn = Array.from(document.querySelectorAll({send_sel})).find(isVisible)
+    || document.querySelector({send_sel});
   const sendDisabled = Boolean(
     sendBtn && (sendBtn.disabled || sendBtn.getAttribute('aria-disabled') === 'true')
   );

@@ -369,6 +369,7 @@ impl WebTextTurnProvider for DuckAiAdapter {
             parse_duck_ai_conversation_id(&cur_url).as_deref() != Some(expected_id.trim())
         } else {
             !cur_url.starts_with(self.base_url())
+                || parse_duck_ai_conversation_id(&cur_url).is_some()
         };
         if need_navigate {
             session
@@ -743,6 +744,7 @@ impl ModelDiscoveryProvider for DuckAiAdapter {
             remote_model_id: None,
             display_name: "Duck.ai - Auto".to_string(),
             supports_reasoning: true,
+            supported_reasoning_levels: Vec::new(),
             priority: 0,
         }];
         let (session, _) = self.get_or_connect_session(surface).await?;
@@ -769,6 +771,7 @@ impl ModelDiscoveryProvider for DuckAiAdapter {
                     remote_model_id: Some(first.to_string()),
                     display_name: format!("Duck.ai - {first}"),
                     supports_reasoning: true,
+                    supported_reasoning_levels: Vec::new(),
                     priority: (idx + 1) as u32,
                 });
             }

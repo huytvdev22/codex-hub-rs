@@ -11,22 +11,27 @@ type PtyStatus = "connecting" | "connected" | "exited" | "error";
 
 function readTerminalTheme() {
   const isDark = document.documentElement.getAttribute("data-theme") === "dark";
+  const style = getComputedStyle(document.documentElement);
+  const bg = style.getPropertyValue("--bg-app").trim() || (isDark ? "#141414" : "#ffffff");
+  const fg = style.getPropertyValue("--text-primary").trim() || (isDark ? "#ededed" : "#171717");
+  const muted = style.getPropertyValue("--text-tertiary").trim() || "#71717a";
+  const border = style.getPropertyValue("--border").trim() || (isDark ? "#2e2e2e" : "#e5e5e7");
   if (isDark) {
     return {
-      background: "#141414",
-      foreground: "#ececec",
-      cursor: "#f4f4f5",
-      cursorAccent: "#141414",
+      background: bg,
+      foreground: fg,
+      cursor: fg,
+      cursorAccent: bg,
       selectionBackground: "rgba(255, 255, 255, 0.2)",
-      black: "#1f242d",
+      black: border,
       red: "#f87171",
       green: "#4ade80",
       yellow: "#facc15",
       blue: "#60a5fa",
       magenta: "#c084fc",
       cyan: "#22d3ee",
-      white: "#ececec",
-      brightBlack: "#71717a",
+      white: fg,
+      brightBlack: muted,
       brightRed: "#fca5a5",
       brightGreen: "#86efac",
       brightYellow: "#fde047",
@@ -37,20 +42,20 @@ function readTerminalTheme() {
     };
   }
   return {
-    background: "#ffffff",
-    foreground: "#18181b",
-    cursor: "#18181b",
-    cursorAccent: "#ffffff",
+    background: bg,
+    foreground: fg,
+    cursor: fg,
+    cursorAccent: bg,
     selectionBackground: "rgba(24, 24, 27, 0.14)",
-    black: "#18181b",
+    black: fg,
     red: "#c2410c",
     green: "#15803d",
     yellow: "#b45309",
     blue: "#1d4ed8",
     magenta: "#7e22ce",
     cyan: "#0e7490",
-    white: "#e4e4e7",
-    brightBlack: "#71717a",
+    white: border,
+    brightBlack: muted,
     brightRed: "#dc2626",
     brightGreen: "#16a34a",
     brightYellow: "#d97706",
@@ -386,7 +391,10 @@ export function PtyTerminalView({
     const themeObs = new MutationObserver(() => {
       term.options.theme = readTerminalTheme();
     });
-    themeObs.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
+    themeObs.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ["data-theme", "data-surface", "data-accent"],
+    });
 
     // Mở WebSocket gắn trực tiếp với PTY shell gốc.
     buildProjectTerminalWsUrl(projectId, {

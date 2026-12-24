@@ -302,6 +302,169 @@ impl SurfaceReleaseGuard {
     }
 }
 
+/// Dữ liệu hạn mức hợp nhất giữa `ProfileStore`, `LimitStore` và `ProfileQuotaCycleStore`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EnrichedProfileLimit {
+    pub provider: ProviderId,
+    pub profile_id: String,
+    pub profile_name: String,
+    pub authenticated: bool,
+    pub support: String,
+    pub status: String,
+    pub plan_name: Option<String>,
+    pub reset_at_ms: Option<u64>,
+    pub summary: String,
+    pub checked_at_ms: u64,
+    #[serde(default)]
+    pub buckets: Vec<hub_core::UsageLimitBucket>,
+    #[serde(default)]
+    pub cycle_usage: Vec<hub_browser_host::QuotaCycleRecord>,
+    #[serde(default)]
+    pub source_url: Option<String>,
+    #[serde(default)]
+    pub source_kind: Option<String>,
+    #[serde(default)]
+    pub scope_note: Option<String>,
+    #[serde(default)]
+    pub provider_updated_text: Option<String>,
+    #[serde(default)]
+    pub last_error: Option<String>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_enriched_limit(
+    provider: ProviderId,
+    profile_id: String,
+    profile_name: String,
+    authenticated: bool,
+    is_supported: bool,
+    rec: Option<ProfileLimitRecord>,
+    cycle_usage: Vec<hub_browser_host::QuotaCycleRecord>,
+    now_ms: u64,
+) -> EnrichedProfileLimit {
+    let support = if is_supported {
+        "supported".to_string()
+    } else {
+        "unsupported".to_string()
+    };
+
+    let Some(r) = rec else {
+        let status = if !authenticated {
+            "signed_out"
+        } else if !is_supported {
+            "unsupported"
+        } else {
+            "unchecked"
+        };
+        let summary = if !authenticated {
+            "Chưa đăng nhập".to_string()
+        } else if !is_supported {
+            "Provider chưa hỗ trợ kiểm tra quota trực tiếp".to_string()
+        } else {
+            "Chưa kiểm tra hạn mức".to_string()
+        };
+        return EnrichedProfileLimit {
+            provider,
+            profile_id,
+            profile_name,
+            authenticated,
+            support,
+            status: status.to_string(),
+            plan_name: None,
+            reset_at_ms: None,
+            summary,
+            checked_at_ms: 0,
+            buckets: Vec::new(),
+            cycle_usage,
+            source_url: None,
+            source_kind: None,
+            scope_note: None,
+            provider_updated_text: None,
+            last_error: None,
+        };
+    };
+
+    let active_cooldowns: Vec<(String, u64)> = r
+        .model_cooldowns
+        .iter()
+        .filter(|(_, until)| **until > now_ms)
+        .map(|(m, until)| (m.clone(), *until))
+        .collect();
+
+    let mut buckets = r.buckets;
+    for (model_slug, until_ms) in &active_cooldowns {
+        let id = format!("cooldown:{model_slug}");
+        if !buckets.iter().any(|b| b.id == id) {
+            buckets.push(hub_core::UsageLimitBucket {
+                id,
+                label: model_slug.clone(),
+                percent_used: Some(100),
+                used_text: Some("100% used".to_string()),
+                remaining_text: Some("0 remaining".to_string()),
+                reset_at_ms: Some(*until_ms),
+                reset_text: Some(format!(
+                    "Resets in {}",
+                    hub_browser_host::format_reset_remaining_text(*until_ms, now_ms)
+                )),
+                severity: "exhausted".to_string(),
+            });
+        }
+    }
+
+    let mut status = if r.status == LimitStatus::Ok
+        && hub_browser_host::is_unusual_traffic_summary(&r.summary)
+    {
+        LimitStatus::Blocked
+    } else if r.status == LimitStatus::Ok && r.summary.trim().is_empty() && buckets.is_empty() {
+        LimitStatus::Unavailable
+    } else {
+        r.status
+    };
+
+    let mut summary = r.summary;
+    let mut reset_at_ms = r.reset_at_ms;
+    let expired_exhausted = status == LimitStatus::Exhausted
+        && active_cooldowns.is_empty()
+        && reset_at_ms.is_some_and(|ts| ts <= now_ms);
+    let status_str = if !authenticated {
+        "signed_out".to_string()
+    } else if !is_supported && active_cooldowns.is_empty() && buckets.is_empty() {
+        summary = "Provider chưa hỗ trợ kiểm tra quota trực tiếp".to_string();
+        "unsupported".to_string()
+    } else if expired_exhausted {
+        buckets.clear();
+        reset_at_ms = None;
+        summary = "Cửa sổ giới hạn trước đó đã reset. Hãy kiểm tra lại.".to_string();
+        "unchecked".to_string()
+    } else {
+        if !active_cooldowns.is_empty() && status == LimitStatus::Ok {
+            status = LimitStatus::Exhausted;
+        }
+        status.as_slug().to_string()
+    };
+
+    EnrichedProfileLimit {
+        provider,
+        profile_id,
+        profile_name,
+        authenticated,
+        support,
+        status: status_str,
+        plan_name: r.plan_name,
+        reset_at_ms,
+        summary,
+        checked_at_ms: r.checked_at_ms,
+        buckets,
+        cycle_usage,
+        source_url: r.source_url,
+        source_kind: r.source_kind,
+        scope_note: r.scope_note,
+        provider_updated_text: r.provider_updated_text,
+        last_error: r.last_error,
+    }
+}
+
 impl Drop for SurfaceReleaseGuard {
     fn drop(&mut self) {
         if !self.armed {
@@ -382,7 +545,7 @@ impl WebTurnEngine {
             limits,
             catalog,
             telemetry,
-            conversations: ConversationRegistry::new(),
+            conversations: ConversationRegistry::with_hub_home(&hub_home),
             assistant_sessions: AssistantPromptSessionStore::new(),
             thread_profiles: ThreadProfileBindingStore::new(&hub_home),
             thread_providers: ThreadProviderBindingStore::new(&hub_home),
@@ -435,6 +598,13 @@ impl WebTurnEngine {
 
     pub fn thread_profiles(&self) -> &ThreadProfileBindingStore {
         &self.thread_profiles
+    }
+
+    pub fn clear_conversation(&self, key: &str) {
+        let trimmed = key.trim();
+        if !trimmed.is_empty() {
+            self.conversations.remove(trimmed);
+        }
     }
 
     pub fn register_text_provider(&self, provider: Arc<dyn WebTextTurnProvider>) {
@@ -866,6 +1036,8 @@ impl WebTurnEngine {
     }
 
     /// Quét danh sách model thật từ giao diện của `provider` và lưu vào `ModelCatalogStore`.
+    /// - Khi `profile_id` là `Some`: quét đúng 1 profile đó và cập nhật phần dữ liệu của profile đó.
+    /// - Khi `profile_id` là `None`: quét toàn bộ profile khả dụng rồi hợp nhất (union) theo provider.
     pub async fn refresh_models(
         &self,
         provider: ProviderId,
@@ -882,24 +1054,102 @@ impl WebTurnEngine {
                 ))
             })?;
 
-        let selected_profile = self.pick_profile(provider, "auto", profile_id, None)?;
-        let surface = self
-            .host
-            .acquire_surface(SurfaceAcquireRequest {
+        if let Some(pid) = profile_id.map(str::trim).filter(|s| !s.is_empty()) {
+            let selected_profile = self.pick_profile(provider, "auto", Some(pid), None)?;
+            let surface = self
+                .host
+                .acquire_surface(SurfaceAcquireRequest {
+                    provider,
+                    profile_id: selected_profile.clone(),
+                    conversation_key: None,
+                    existing_conversation_id: None,
+                    mode: self.window_mode(),
+                })
+                .await?;
+            let res = discovery.discover_models(&surface).await;
+            let _ = self.host.release_surface(&surface.surface_id, false).await;
+            let discovered = res?;
+            self.catalog.replace_provider_models_by_profiles(
                 provider,
-                profile_id: selected_profile,
-                conversation_key: None,
-                existing_conversation_id: None,
-                mode: self.window_mode(),
-            })
-            .await?;
+                &[(selected_profile, discovered.clone())],
+                false,
+            )?;
+            return Ok(discovered);
+        }
 
-        let res = discovery.discover_models(&surface).await;
-        let _ = self.host.release_surface(&surface.surface_id, false).await;
-        let discovered = res?;
-        self.catalog
-            .replace_provider_models(provider, &discovered)?;
-        Ok(discovered)
+        // Quét toàn bộ profile khả dụng (chưa tắt, chưa SignedOut) của provider.
+        let store = hub_browser_host::ProfileStore::new(self.telemetry.hub_home());
+        let candidates: Vec<String> = store
+            .list_profiles(Some(provider))
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|p| {
+                !p.disabled && p.auth_status != hub_browser_host::ProfileAuthStatus::SignedOut
+            })
+            .map(|p| p.id)
+            .collect();
+        let target_ids = if candidates.is_empty() {
+            vec![self.pick_profile(provider, "auto", None, None)?]
+        } else {
+            candidates
+        };
+
+        let mut per_profile: Vec<(String, Vec<DiscoveredModel>)> = Vec::new();
+        let mut last_err: Option<HubError> = None;
+        for pid in target_ids {
+            let surface = match self
+                .host
+                .acquire_surface(SurfaceAcquireRequest {
+                    provider,
+                    profile_id: pid.clone(),
+                    conversation_key: None,
+                    existing_conversation_id: None,
+                    mode: self.window_mode(),
+                })
+                .await
+            {
+                Ok(s) => s,
+                Err(err) => {
+                    last_err = Some(err);
+                    continue;
+                }
+            };
+            let res = discovery.discover_models(&surface).await;
+            let _ = self.host.release_surface(&surface.surface_id, false).await;
+            match res {
+                Ok(models) => per_profile.push((pid, models)),
+                Err(err) => {
+                    tracing::warn!(%provider, profile_id = %pid, %err, "Bỏ qua profile lỗi khi quét models");
+                    last_err = Some(err);
+                }
+            }
+        }
+
+        if per_profile.is_empty() {
+            return Err(last_err.unwrap_or_else(|| {
+                HubError::Upstream(format!(
+                    "Không quét được model nào cho provider '{provider}'"
+                ))
+            }));
+        }
+
+        let all_entries =
+            self.catalog
+                .replace_provider_models_by_profiles(provider, &per_profile, true)?;
+        let merged = all_entries
+            .into_iter()
+            .filter(|e| e.provider == provider)
+            .map(|e| DiscoveredModel {
+                provider: e.provider,
+                slug: e.slug,
+                remote_model_id: e.remote_model_id,
+                display_name: e.display_name,
+                supports_reasoning: e.supports_reasoning,
+                supported_reasoning_levels: e.supported_reasoning_levels,
+                priority: e.priority,
+            })
+            .collect();
+        Ok(merged)
     }
 
     /// Kiểm tra hạn mức thực tế từ giao diện của `provider` (tôn trọng cache 15 phút / backoff 30 phút nếu `!force`).
@@ -955,6 +1205,13 @@ impl WebTurnEngine {
                         exhausted: rec.status == LimitStatus::Exhausted,
                         reset_at: rec.reset_at_ms.map(|ts| ts.to_string()),
                         summary,
+                        reset_at_ms: rec.reset_at_ms,
+                        buckets: rec.buckets,
+                        source_url: rec.source_url,
+                        source_kind: rec.source_kind,
+                        scope_note: rec.scope_note,
+                        provider_updated_text: rec.provider_updated_text,
+                        last_error: rec.last_error,
                     });
                 }
             }
@@ -985,23 +1242,231 @@ impl WebTurnEngine {
                         &selected_profile,
                         &preview_text(&msg, 240),
                     );
+                } else if matches!(err, HubError::AuthRequired { .. }) {
+                    let _ = self.limits.record_auth_signed_out(
+                        provider,
+                        &selected_profile,
+                        &preview_text(&msg, 240),
+                        unix_now_ms(),
+                    );
                 }
                 return Err(err);
             }
         };
 
+        let checked_at = unix_now_ms();
+        let reset_at_ms = snap.reset_at_ms.or_else(|| {
+            snap.reset_at
+                .as_deref()
+                .and_then(|s| hub_browser_host::parse_quota_reset_at_ms(s, checked_at))
+        });
+        let prev_cooldowns: std::collections::BTreeMap<String, u64> = self
+            .limits
+            .get_record(provider, &selected_profile)
+            .ok()
+            .flatten()
+            .map(|r| {
+                r.model_cooldowns
+                    .into_iter()
+                    .filter(|(_, until)| *until > checked_at)
+                    .collect()
+            })
+            .unwrap_or_default();
+
         let record = ProfileLimitRecord {
             provider,
             profile_id: selected_profile,
-            status: hub_browser_host::classify_limit_status(snap.exhausted, &snap.summary),
+            status: hub_browser_host::classify_limit_status_with_buckets(
+                snap.exhausted,
+                &snap.summary,
+                &snap.buckets,
+            ),
             plan_name: snap.plan_name.clone(),
-            reset_at_ms: None,
+            reset_at_ms,
             summary: snap.summary.clone(),
-            checked_at_ms: unix_now_ms(),
-            model_cooldowns: Default::default(),
+            checked_at_ms: checked_at,
+            model_cooldowns: prev_cooldowns,
+            buckets: snap.buckets.clone(),
+            source_url: snap.source_url.clone(),
+            source_kind: snap.source_kind.clone(),
+            scope_note: snap.scope_note.clone(),
+            provider_updated_text: snap.provider_updated_text.clone(),
+            last_error: snap.last_error.clone(),
         };
         self.limits.upsert_record(record)?;
         Ok(snap)
+    }
+
+    /// Kiểm tra hạn mức theo lô: 1 profile, 1 provider (mọi profile khả dụng), hoặc toàn bộ provider hỗ trợ.
+    pub async fn refresh_limits_batch(
+        &self,
+        provider: Option<ProviderId>,
+        profile_id: Option<&str>,
+        force: bool,
+    ) -> Result<Vec<ProfileUsageSnapshot>, HubError> {
+        let clean_pid = profile_id.map(str::trim).filter(|s| !s.is_empty());
+        if let (Some(prov), Some(pid)) = (provider, clean_pid) {
+            return Ok(vec![
+                self.refresh_limits_with_options(prov, Some(pid), force)
+                    .await?,
+            ]);
+        }
+
+        let target_providers: Vec<ProviderId> = if let Some(prov) = provider {
+            vec![prov]
+        } else {
+            self.limit_providers
+                .lock()
+                .map(|m| m.keys().copied().collect())
+                .unwrap_or_default()
+        };
+
+        let store = hub_browser_host::ProfileStore::new(self.telemetry.hub_home());
+        let mut results = Vec::new();
+        for prov in target_providers {
+            let profiles: Vec<String> = store
+                .list_profiles(Some(prov))
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|p| {
+                    !p.disabled && p.auth_status != hub_browser_host::ProfileAuthStatus::SignedOut
+                })
+                .map(|p| p.id)
+                .collect();
+            for pid in profiles {
+                match self
+                    .refresh_limits_with_options(prov, Some(&pid), force)
+                    .await
+                {
+                    Ok(snap) => results.push(snap),
+                    Err(err) => {
+                        tracing::warn!(%prov, profile_id = %pid, %err, "Lỗi kiểm tra hạn mức profile trong batch");
+                        if !matches!(
+                            err,
+                            HubError::SafeguardBlocked { .. } | HubError::AuthRequired { .. }
+                        ) {
+                            let now_ms = unix_now_ms();
+                            let prev = self.limits.get_record(prov, &pid).ok().flatten();
+                            let _ = self.limits.upsert_record(ProfileLimitRecord {
+                                provider: prov,
+                                profile_id: pid.clone(),
+                                status: LimitStatus::Error,
+                                plan_name: prev.as_ref().and_then(|r| r.plan_name.clone()),
+                                reset_at_ms: prev.as_ref().and_then(|r| r.reset_at_ms),
+                                summary: preview_text(&err.to_string(), 240),
+                                checked_at_ms: now_ms,
+                                model_cooldowns: prev
+                                    .as_ref()
+                                    .map(|r| r.model_cooldowns.clone())
+                                    .unwrap_or_default(),
+                                buckets: prev
+                                    .as_ref()
+                                    .map(|r| r.buckets.clone())
+                                    .unwrap_or_default(),
+                                source_url: prev.as_ref().and_then(|r| r.source_url.clone()),
+                                source_kind: prev.as_ref().and_then(|r| r.source_kind.clone()),
+                                scope_note: prev.as_ref().and_then(|r| r.scope_note.clone()),
+                                provider_updated_text: prev
+                                    .as_ref()
+                                    .and_then(|r| r.provider_updated_text.clone()),
+                                last_error: Some(preview_text(&err.to_string(), 240)),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        Ok(results)
+    }
+
+    /// Hợp nhất danh sách profile từ `ProfileStore` + `LimitStore` + `ProfileQuotaCycleStore`.
+    pub fn list_limits_snapshot(&self) -> Result<Vec<EnrichedProfileLimit>, HubError> {
+        let now_ms = unix_now_ms();
+        let store = hub_browser_host::ProfileStore::new(self.telemetry.hub_home());
+        let profiles = store.list_profiles(None).unwrap_or_default();
+        let records = self.limits.list_all()?;
+        let supported_providers: std::collections::HashSet<ProviderId> = self
+            .limit_providers
+            .lock()
+            .map(|m| m.keys().copied().collect())
+            .unwrap_or_default();
+        let all_cycles = self
+            .failover
+            .quota_cycles()
+            .and_then(|c| c.list().ok())
+            .unwrap_or_default();
+
+        let mut rec_map: std::collections::BTreeMap<(String, String), ProfileLimitRecord> =
+            std::collections::BTreeMap::new();
+        for r in records {
+            rec_map.insert(
+                (
+                    r.provider.as_slug().to_string(),
+                    r.profile_id.to_ascii_lowercase(),
+                ),
+                r,
+            );
+        }
+
+        let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+
+        for p in profiles {
+            if p.disabled {
+                continue;
+            }
+            let key = (p.provider.as_slug().to_string(), p.id.to_ascii_lowercase());
+            seen.insert(key.clone());
+            let rec = rec_map.remove(&key);
+            let is_supported = supported_providers.contains(&p.provider);
+            let authenticated = p.auth_status != hub_browser_host::ProfileAuthStatus::SignedOut;
+            let cycle_usage: Vec<hub_browser_host::QuotaCycleRecord> = all_cycles
+                .iter()
+                .filter(|c| c.provider == p.provider && c.profile_id.eq_ignore_ascii_case(&p.id))
+                .cloned()
+                .collect();
+            let profile_name = if p.display_name.trim().is_empty() {
+                p.id.clone()
+            } else {
+                p.display_name.clone()
+            };
+
+            out.push(build_enriched_limit(
+                p.provider,
+                p.id,
+                profile_name,
+                authenticated,
+                is_supported,
+                rec,
+                cycle_usage,
+                now_ms,
+            ));
+        }
+
+        // Bổ sung các bản ghi mồ côi trong limits-state.json (ví dụ trong unit test không tạo ProfileStore).
+        for (_, r) in rec_map {
+            let is_supported = supported_providers.contains(&r.provider);
+            let cycle_usage: Vec<hub_browser_host::QuotaCycleRecord> = all_cycles
+                .iter()
+                .filter(|c| {
+                    c.provider == r.provider && c.profile_id.eq_ignore_ascii_case(&r.profile_id)
+                })
+                .cloned()
+                .collect();
+            let pid = r.profile_id.clone();
+            out.push(build_enriched_limit(
+                r.provider,
+                pid.clone(),
+                pid,
+                r.status != LimitStatus::SignedOut,
+                is_supported,
+                Some(r),
+                cycle_usage,
+                now_ms,
+            ));
+        }
+
+        Ok(out)
     }
 
     /// Thực thi một turn đầy đủ kèm Failover, Adaptive Re-Anchor, Protocol Retry & Telemetry.
@@ -1114,11 +1579,17 @@ impl WebTurnEngine {
             .map(|c| c.profile_id.as_str())
             .or(persisted_profile.as_deref());
 
-        let mut profile_id = self.pick_profile(
+        let preferred_profiles = self.catalog.preferred_profiles_for_model(
+            provider,
+            &model_slug,
+            effective_effort.as_deref(),
+        );
+        let mut profile_id = self.pick_profile_for_model(
             provider,
             &model_slug,
             req.explicit_profile_id.as_deref(),
             sticky_profile,
+            preferred_profiles.as_ref(),
         )?;
         self.register_live_turn(
             &req.turn_id,
@@ -1137,20 +1608,29 @@ impl WebTurnEngine {
         let is_assistant = matches!(req.client_type, TurnClientType::Assistant);
         let is_assistant_ephemeral =
             is_assistant && req.normalized.structured_json_output && conv_key.is_none();
-        let assistant_session_key = is_assistant.then(|| {
-            let scope = if is_assistant_ephemeral {
-                format!("assistant:ephemeral:{}:{}", provider.as_slug(), req.turn_id)
-            } else {
-                format!(
-                    "assistant:{}:{}",
-                    provider.as_slug(),
-                    conv_key.as_deref().unwrap_or(&req.turn_id)
-                )
-            };
-            sha256_hex_full(&scope)
-        });
 
         for hop in 0..max_hops {
+            let _in_flight_guard =
+                self.failover
+                    .acquire_in_flight(provider, &profile_id, &model_slug);
+            let assistant_session_key = is_assistant.then(|| {
+                let scope = if is_assistant_ephemeral {
+                    format!(
+                        "assistant:ephemeral:{}:{}:{}",
+                        provider.as_slug(),
+                        profile_id,
+                        req.turn_id
+                    )
+                } else {
+                    format!(
+                        "assistant:{}:{}:{}",
+                        provider.as_slug(),
+                        profile_id,
+                        conv_key.as_deref().unwrap_or(&req.turn_id)
+                    )
+                };
+                sha256_hex_full(&scope)
+            });
             let sem = self.profile_semaphore(provider, &profile_id);
             let heartbeat_ms_wait = self.config.heartbeat_interval_ms.max(200);
             let mut wait_hb = tokio::time::interval(Duration::from_millis(heartbeat_ms_wait));
@@ -1250,108 +1730,143 @@ impl WebTurnEngine {
             let mut assistant_avail_skills_digest = String::new();
             let mut assistant_sel_skills_digest = String::new();
             let mut assistant_has_tool_errors = false;
-            let effective_is_new_assistant = is_assistant
-                && (hop > 0
-                    || is_assistant_ephemeral
-                    || (existing_conv_id.is_none()
-                        && assistant_session_key
+            let mut recovered_from_lost_conversation = false;
+            let mut forced_new_chat = hop > 0;
+            let supports_docs = adapter.supports_document_attachments();
+            let hub_home = self.telemetry.hub_home();
+            let compile_turn_prompt =
+                |eff_existing_conv_id: Option<&str>,
+                 force_new_chat: bool,
+                 recovered: bool,
+                 avail_digest_out: &mut String,
+                 sel_digest_out: &mut String,
+                 has_tool_errors_out: &mut bool| {
+                    let eff_is_new_assistant = is_assistant
+                        && (force_new_chat
+                            || is_assistant_ephemeral
+                            || (eff_existing_conv_id.is_none()
+                                && assistant_session_key
+                                    .as_deref()
+                                    .is_none_or(|k| !self.assistant_sessions.has_snapshot(k))));
+                    let is_recovery_handoff = (force_new_chat
+                        || recovered
+                        || (eff_existing_conv_id.is_none()
+                            && !req.normalized.prior_history.is_empty()))
+                        && switched_from_provider.is_none();
+                    let (p, mut d, fb) = if req.raw_passthrough {
+                        let raw_text = req
+                            .normalized
+                            .latest_user_instruction
+                            .clone()
+                            .unwrap_or_default();
+                        (raw_text, Vec::new(), None)
+                    } else if is_assistant {
+                        let assistant_skills_enabled =
+                            crate::prompt_context::is_assistant_skills_enabled(hub_home);
+                        let (avail_skills, sel_skills_text, avail_digest, sel_digest) =
+                            if assistant_skills_enabled && !req.normalized.structured_json_output {
+                                crate::prompt_context::load_assistant_skills_context(
+                                    hub_home,
+                                    req.normalized.latest_user_instruction.as_deref(),
+                                    assistant_max_chars,
+                                )
+                            } else {
+                                (Vec::new(), None, String::new(), String::new())
+                            };
+                        *avail_digest_out = avail_digest;
+                        *sel_digest_out = sel_digest;
+                        let directives = assistant_session_key
                             .as_deref()
-                            .is_none_or(|k| !self.assistant_sessions.has_snapshot(k))));
-            let (mut current_prompt, mut docs, fallback_prompt) = if req.raw_passthrough {
-                let raw_text = req
-                    .normalized
-                    .latest_user_instruction
-                    .clone()
-                    .unwrap_or_default();
-                (raw_text, Vec::new(), None)
-            } else if is_assistant {
-                let hub_home = self.telemetry.hub_home();
-                let assistant_skills_enabled =
-                    crate::prompt_context::is_assistant_skills_enabled(hub_home);
-                let (avail_skills, sel_skills_text, avail_digest, sel_digest) =
-                    if assistant_skills_enabled && !req.normalized.structured_json_output {
-                        crate::prompt_context::load_assistant_skills_context(
-                            hub_home,
-                            req.normalized.latest_user_instruction.as_deref(),
-                            assistant_max_chars,
+                            .map(|k| {
+                                self.assistant_sessions.resolve_turn_directives(
+                                    k,
+                                    eff_is_new_assistant,
+                                    &req.normalized,
+                                    avail_digest_out,
+                                    sel_digest_out,
+                                    None,
+                                )
+                            })
+                            .unwrap_or_default();
+                        let mut compile_input =
+                            AssistantPromptCompileInput::new(&req.normalized, eff_is_new_assistant);
+                        compile_input.has_tool_executor = has_tool_executor;
+                        compile_input.allow_skills_describe = assistant_skills_enabled;
+                        compile_input.max_prompt_chars = assistant_max_chars;
+                        compile_input.directives = directives;
+                        compile_input.available_skills = avail_skills;
+                        compile_input.selected_skills_text = sel_skills_text;
+                        compile_input.supports_document_attachments = supports_docs;
+                        compile_input.force_attach_history_as_document = false;
+                        compile_input.handoff_from_provider =
+                            switched_from_provider.map(|pr| pr.as_slug().to_string());
+                        compile_input.is_recovery_handoff = is_recovery_handoff;
+                        let compiled = AssistantPromptCompiler::compile(&compile_input);
+                        *has_tool_errors_out = compiled.has_tool_errors;
+                        (
+                            compiled.final_prompt,
+                            compiled.document_attachments,
+                            compiled.fallback_prompt_without_documents,
                         )
                     } else {
-                        (Vec::new(), None, String::new(), String::new())
-                    };
-                assistant_avail_skills_digest = avail_digest;
-                assistant_sel_skills_digest = sel_digest;
-                let directives = assistant_session_key
-                    .as_deref()
-                    .map(|k| {
-                        self.assistant_sessions.resolve_turn_directives(
-                            k,
-                            effective_is_new_assistant,
-                            &req.normalized,
-                            &assistant_avail_skills_digest,
-                            &assistant_sel_skills_digest,
-                            None,
+                        let is_new_codex = force_new_chat || eff_existing_conv_id.is_none();
+                        let mut compile_input =
+                            PromptCompileInput::new(&req.normalized, is_new_codex);
+                        compile_input.is_windows_shell = self.config.is_windows_shell;
+                        compile_input.include_bridge_refresh = include_refresh && !force_new_chat;
+                        compile_input.has_tool_executor = has_tool_executor;
+                        compile_input.include_system_instructions = false;
+                        compile_input.supports_document_attachments = supports_docs;
+                        compile_input.force_attach_history_as_document =
+                            switched_from_provider.is_some() && supports_docs;
+                        compile_input.handoff_from_provider =
+                            switched_from_provider.map(|pr| pr.as_slug().to_string());
+                        if !req.normalized.structured_json_output {
+                            if is_new_codex {
+                                compile_input.personalization_text =
+                                    crate::prompt_context::load_personalization_prompt(hub_home);
+                            }
+                            let (skills, selected_skills_text) =
+                                crate::prompt_context::load_codex_skills_context(
+                                    hub_home,
+                                    &req.normalized,
+                                    is_new_codex,
+                                );
+                            compile_input.skills = skills;
+                            compile_input.selected_skills_text = selected_skills_text;
+                        }
+                        let compiled = WebPromptCompiler::compile(&compile_input);
+                        (
+                            compiled.final_prompt,
+                            compiled.document_attachments,
+                            compiled.fallback_prompt_without_documents,
                         )
-                    })
-                    .unwrap_or_default();
-                let mut compile_input =
-                    AssistantPromptCompileInput::new(&req.normalized, effective_is_new_assistant);
-                compile_input.has_tool_executor = has_tool_executor;
-                compile_input.allow_skills_describe = assistant_skills_enabled;
-                compile_input.max_prompt_chars = assistant_max_chars;
-                compile_input.directives = directives;
-                compile_input.available_skills = avail_skills;
-                compile_input.selected_skills_text = sel_skills_text;
-                let compiled = AssistantPromptCompiler::compile(&compile_input);
-                assistant_has_tool_errors = compiled.has_tool_errors;
-                (compiled.final_prompt, Vec::new(), None)
-            } else {
-                let mut compile_input =
-                    PromptCompileInput::new(&req.normalized, existing_conv_id.is_none());
-                let supports_docs = adapter.supports_document_attachments();
-                compile_input.is_windows_shell = self.config.is_windows_shell;
-                compile_input.include_bridge_refresh = include_refresh;
-                compile_input.has_tool_executor = has_tool_executor;
-                compile_input.include_system_instructions = false;
-                compile_input.supports_document_attachments = supports_docs;
-                compile_input.force_attach_history_as_document =
-                    switched_from_provider.is_some() && supports_docs;
-                compile_input.handoff_from_provider =
-                    switched_from_provider.map(|p| p.as_slug().to_string());
-                if !req.normalized.structured_json_output {
-                    let hub_home = self.telemetry.hub_home();
-                    if existing_conv_id.is_none() {
-                        compile_input.personalization_text =
-                            crate::prompt_context::load_personalization_prompt(hub_home);
+                    };
+                    if !image_docs.is_empty() {
+                        d.extend(image_docs.iter().cloned());
                     }
-                    let (skills, selected_skills_text) =
-                        crate::prompt_context::load_codex_skills_context(
-                            hub_home,
-                            &req.normalized,
-                            existing_conv_id.is_none(),
-                        );
-                    compile_input.skills = skills;
-                    compile_input.selected_skills_text = selected_skills_text;
-                }
-                let compiled = WebPromptCompiler::compile(&compile_input);
-                (
-                    compiled.final_prompt,
-                    compiled.document_attachments,
-                    compiled.fallback_prompt_without_documents,
-                )
+                    (p, d, fb)
+                };
+
+            let initial_existing_conv_id = if forced_new_chat {
+                None
+            } else {
+                existing_conv_id.clone()
             };
-            if !image_docs.is_empty() {
-                docs.extend(image_docs);
-            }
+            let (mut current_prompt, mut docs, mut fallback_prompt) = compile_turn_prompt(
+                initial_existing_conv_id.as_deref(),
+                forced_new_chat,
+                recovered_from_lost_conversation,
+                &mut assistant_avail_skills_digest,
+                &mut assistant_sel_skills_digest,
+                &mut assistant_has_tool_errors,
+            );
 
             let input_tokens = count_tokens(&current_prompt);
             if prompt_preview_for_trace.is_none() {
                 prompt_preview_for_trace = Some(preview_text(&current_prompt, 2_000));
             }
-            let mut active_conv_id = if effective_is_new_assistant && hop > 0 {
-                None
-            } else {
-                existing_conv_id
-            };
+            let mut active_conv_id = initial_existing_conv_id;
             let mut proto_attempt = 0u8;
             let effective_max_retries = if is_assistant {
                 self.config.max_protocol_retries.max(2)
@@ -1517,6 +2032,51 @@ impl WebTurnEngine {
                                 .set_window_mode(provider, &profile_id, BrowserWindowMode::Headed)
                                 .await;
                         }
+                        self.record_failure(
+                            &req.turn_id,
+                            provider,
+                            &profile_id,
+                            &model_slug,
+                            turn_start.elapsed().as_millis() as u64,
+                            &err,
+                        );
+                        return Err(err);
+                    }
+                    Err(err @ HubError::ConversationNotFound { .. }) => {
+                        if !recovered_from_lost_conversation {
+                            tracing::warn!(
+                                provider = %provider,
+                                profile_id = %profile_id,
+                                error = %err,
+                                "Cuộc trò chuyện cũ trên web không còn tồn tại; tự mở đoạn chat mới kèm ngữ cảnh"
+                            );
+                            if let Some(k) = &conv_key {
+                                self.conversations.clear_remote_conversation_id(k);
+                            }
+                            if let Some(sk) = assistant_session_key.as_deref() {
+                                self.assistant_sessions.reset(sk);
+                            }
+                            recovered_from_lost_conversation = true;
+                            forced_new_chat = true;
+                            active_conv_id = None;
+                            proto_attempt = 0;
+                            internal_bridge_rounds_used = 0;
+                            let (new_prompt, new_docs, new_fb) = compile_turn_prompt(
+                                None,
+                                forced_new_chat,
+                                recovered_from_lost_conversation,
+                                &mut assistant_avail_skills_digest,
+                                &mut assistant_sel_skills_digest,
+                                &mut assistant_has_tool_errors,
+                            );
+                            current_prompt = new_prompt;
+                            docs = new_docs;
+                            fallback_prompt = new_fb;
+                            round_prompt = current_prompt.clone();
+                            continue;
+                        }
+                        surface_guard.disarm();
+                        let _ = self.host.release_surface(&surface.surface_id, false).await;
                         self.record_failure(
                             &req.turn_id,
                             provider,
@@ -2051,6 +2611,23 @@ impl WebTurnEngine {
                             extracted_response: Some(message.clone()),
                             attempts: trace_attempts.clone(),
                         });
+                        if let (Some(k), Some(cid)) = (&conv_key, active_conv_id.clone()) {
+                            self.conversations.record_turn(RecordConversationTurn {
+                                key: k,
+                                provider,
+                                profile_id: &profile_id,
+                                remote_conversation_id: Some(cid),
+                                injected_refresh: include_refresh,
+                                turn_tokens: input_tokens,
+                                had_protocol_warning: true,
+                            });
+                            let _ = self.thread_profiles.bind(k, provider, &profile_id);
+                            let _ = self.thread_providers.bind_with_model(
+                                k,
+                                provider,
+                                &req.normalized.model,
+                            );
+                        }
                         surface_guard.disarm();
                         let _ = self
                             .host
@@ -2097,11 +2674,29 @@ impl WebTurnEngine {
         explicit_profile_id: Option<&str>,
         sticky_profile_id: Option<&str>,
     ) -> Result<String, HubError> {
-        let resolution = self.failover.resolve_initial_profile(
+        self.pick_profile_for_model(
             provider,
             model_slug,
             explicit_profile_id,
             sticky_profile_id,
+            None,
+        )
+    }
+
+    fn pick_profile_for_model(
+        &self,
+        provider: ProviderId,
+        model_slug: &str,
+        explicit_profile_id: Option<&str>,
+        sticky_profile_id: Option<&str>,
+        preferred_profiles: Option<&HashSet<String>>,
+    ) -> Result<String, HubError> {
+        let resolution = self.failover.resolve_initial_profile_with_candidates(
+            provider,
+            model_slug,
+            explicit_profile_id,
+            sticky_profile_id,
+            preferred_profiles,
             unix_now_ms(),
         )?;
         resolution.profile_id.ok_or_else(|| HubError::AuthRequired {
@@ -2632,6 +3227,13 @@ mod tests {
                     exhausted: false,
                     reset_at: None,
                     summary: format!("scan #{n}"),
+                    reset_at_ms: None,
+                    buckets: Vec::new(),
+                    source_url: None,
+                    source_kind: None,
+                    scope_note: None,
+                    provider_updated_text: None,
+                    last_error: None,
                 })
             }
         }
@@ -3417,6 +4019,183 @@ mod tests {
         assert!(sent[1].prompt.contains("summary_obj"));
         assert!(sent[2].prompt.contains("chưa khớp schema \"summary_obj\""));
         assert!(sent[2].prompt.contains("\"required\":[\"ok\",\"title\"]"));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn persists_conversation_across_restart_recovers_lost_chat_and_saves_id_on_protocol_error(
+    ) {
+        struct ConvFlowAdapter {
+            responses: Mutex<std::collections::VecDeque<Result<WebTextTurnOutput, HubError>>>,
+            captured: Arc<Mutex<Vec<WebTextTurnInput>>>,
+        }
+        #[async_trait]
+        impl WebTextTurnProvider for ConvFlowAdapter {
+            fn provider_id(&self) -> ProviderId {
+                ProviderId::Gemini
+            }
+            fn origin_url(&self) -> &'static str {
+                "https://gemini.google.com"
+            }
+            fn supports_document_attachments(&self) -> bool {
+                true
+            }
+            async fn run_text_turn(
+                &self,
+                _surface: &AcquiredSurfaceDescriptor,
+                input: WebTextTurnInput,
+            ) -> Result<WebTextTurnOutput, HubError> {
+                if let Ok(mut g) = self.captured.lock() {
+                    g.push(input);
+                }
+                self.responses
+                    .lock()
+                    .ok()
+                    .and_then(|mut q| q.pop_front())
+                    .expect("expected response")
+            }
+        }
+
+        let tmp = std::env::temp_dir().join(format!("codex-hub-persist-rec-{}", Uuid::new_v4()));
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let adapter1 = Arc::new(ConvFlowAdapter {
+            responses: Mutex::new(std::collections::VecDeque::from([
+                // Lượt 1: ProtocolError hết retry nhưng vẫn trả về conversation_id.
+                Ok(WebTextTurnOutput {
+                    raw_response: "Không có envelope".into(),
+                    conversation_id: Some("gem_saved_001".into()),
+                    extraction_source: "dom".into(),
+                    elapsed_ms: 10,
+                    timing: Default::default(),
+                }),
+                Ok(WebTextTurnOutput {
+                    raw_response: "Vẫn thiếu envelope".into(),
+                    conversation_id: Some("gem_saved_001".into()),
+                    extraction_source: "dom".into(),
+                    elapsed_ms: 10,
+                    timing: Default::default(),
+                }),
+                Ok(WebTextTurnOutput {
+                    raw_response: "Vẫn thiếu lần 3".into(),
+                    conversation_id: Some("gem_saved_001".into()),
+                    extraction_source: "dom".into(),
+                    elapsed_ms: 10,
+                    timing: Default::default(),
+                }),
+            ])),
+            captured: Arc::clone(&captured),
+        });
+        let engine1 = build_assistant_engine(&tmp, adapter1);
+        let req1 = hub_protocol::CodexPayloadNormalizer::normalize(&json!({
+            "model": "gemini/auto",
+            "metadata": { "thread_id": "assistant:thr-persist" },
+            "input": "Câu hỏi đầu tiên"
+        }))
+        .expect("norm1");
+        let err1 = engine1
+            .execute_turn(
+                TurnExecutionRequest {
+                    turn_id: "t-p1".into(),
+                    normalized: req1,
+                    explicit_profile_id: None,
+                    reasoning_effort: None,
+                    retain_surface: true,
+                    raw_passthrough: false,
+                    client_type: TurnClientType::Assistant,
+                },
+                None,
+            )
+            .await;
+        assert!(matches!(err1, Err(HubError::Protocol { .. })));
+
+        // Giả lập restart: tạo engine thứ 2 cùng `tmp`.
+        let adapter2 = Arc::new(ConvFlowAdapter {
+            responses: Mutex::new(std::collections::VecDeque::from([
+                // Lượt 2 lần 1: giả lập chat cũ bị xóa/redirect.
+                Err(HubError::ConversationNotFound {
+                    provider: ProviderId::Gemini,
+                    conversation_id: "gem_saved_001".into(),
+                    message: "redirected".into(),
+                }),
+                // Lượt 2 lần 2 (tự khôi phục): mở chat mới kèm ngữ cảnh cũ.
+                Ok(WebTextTurnOutput {
+                    raw_response: "[[RESP]]\nĐã nắm ngữ cảnh mới\n[[/RESP]]".into(),
+                    conversation_id: Some("gem_recovered_002".into()),
+                    extraction_source: "dom".into(),
+                    elapsed_ms: 12,
+                    timing: Default::default(),
+                }),
+            ])),
+            captured: Arc::clone(&captured),
+        });
+        let engine2 = {
+            let profiles = ProfileStore::new(&tmp);
+            let limits = LimitStore::new(&tmp);
+            let failover = ProfileFailoverCoordinator::new(
+                profiles,
+                limits.clone(),
+                FailoverSettings::default(),
+            );
+            let eng = WebTurnEngine::new(
+                Arc::new(DummyHost),
+                failover,
+                limits,
+                ModelCatalogStore::new(&tmp),
+                TelemetryStore::new(&tmp),
+                TurnEngineConfig {
+                    heartbeat_interval_ms: 200,
+                    refusal_reload_backoff_ms: (0, 0),
+                    ..TurnEngineConfig::default()
+                },
+            );
+            eng.register_text_provider(adapter2);
+            eng
+        };
+        let mut req2 = hub_protocol::CodexPayloadNormalizer::normalize(&json!({
+            "model": "gemini/auto",
+            "metadata": { "thread_id": "assistant:thr-persist" },
+            "input": "Câu hỏi tiếp theo"
+        }))
+        .expect("norm2");
+        req2.prior_history = vec![hub_core::NormalizedTurn {
+            id: Some("1".into()),
+            role: hub_core::NormalizedTurnRole::User,
+            content: "Ngữ cảnh cũ cần giữ lại".into(),
+            tool_name: None,
+            call_id: None,
+            is_user_text: true,
+        }];
+        let out2 = engine2
+            .execute_turn(
+                TurnExecutionRequest {
+                    turn_id: "t-p2".into(),
+                    normalized: req2,
+                    explicit_profile_id: None,
+                    reasoning_effort: None,
+                    retain_surface: true,
+                    raw_passthrough: false,
+                    client_type: TurnClientType::Assistant,
+                },
+                None,
+            )
+            .await
+            .expect("recovery ok");
+        assert!(
+            matches!(out2, TurnOutcome::FinalAnswer { conversation_id: Some(ref cid), .. } if cid == "gem_recovered_002")
+        );
+
+        let sent = captured.lock().unwrap().clone();
+        // engine2 lần 1 phải truyền đúng ID đã lưu từ engine1 qua restart.
+        let rec_try1 = &sent[sent.len() - 2];
+        assert_eq!(
+            rec_try1.existing_conversation_id.as_deref(),
+            Some("gem_saved_001")
+        );
+        // engine2 lần 2 phải xóa ID cũ và kèm ngữ cảnh phục hồi.
+        let rec_try2 = &sent[sent.len() - 1];
+        assert_eq!(rec_try2.existing_conversation_id, None);
+        assert!(rec_try2.prompt.contains("[KHÔI PHỤC PHIÊN LÀM VIỆC]"));
+        assert!(rec_try2.prompt.contains("Ngữ cảnh cũ cần giữ lại"));
         let _ = fs::remove_dir_all(&tmp);
     }
 }
