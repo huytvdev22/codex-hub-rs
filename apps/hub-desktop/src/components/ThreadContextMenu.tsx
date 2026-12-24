@@ -6,6 +6,7 @@ import {
   Folder,
   FolderInput,
   FolderX,
+  GitFork,
   Pencil,
   Pin,
   PinOff,
@@ -22,6 +23,7 @@ interface ThreadContextMenuProps {
   onClose: () => void;
   onTogglePin: (thread: AssistantThread) => void;
   onRename: (thread: AssistantThread) => void;
+  onFork: (thread: AssistantThread) => void;
   onCopy: (text: string, label: string) => void;
   onMoveToProject: (thread: AssistantThread, projectId: string | null) => void;
   onDelete: (thread: AssistantThread) => void;
@@ -38,6 +40,7 @@ export function ThreadContextMenu({
   onClose,
   onTogglePin,
   onRename,
+  onFork,
   onCopy,
   onMoveToProject,
   onDelete,
@@ -84,6 +87,10 @@ export function ThreadContextMenu({
         e.preventDefault();
         onRename(thread);
         onClose();
+      } else if (key === "f") {
+        e.preventDefault();
+        onFork(thread);
+        onClose();
       }
     };
     const onScrollOrResize = () => onClose();
@@ -98,7 +105,7 @@ export function ThreadContextMenu({
       window.removeEventListener("resize", onScrollOrResize);
       window.removeEventListener("scroll", onScrollOrResize, true);
     };
-  }, [onClose, onRename, onTogglePin, thread]);
+  }, [onClose, onFork, onRename, onTogglePin, thread]);
 
   return (
     <div
@@ -143,6 +150,23 @@ export function ThreadContextMenu({
           <span>{isVi ? "Đổi tên" : "Rename"}</span>
         </span>
         <span className="thread-ctx-kbd">R</span>
+      </button>
+
+      <button
+        type="button"
+        role="menuitem"
+        className="thread-ctx-item"
+        onMouseEnter={() => setOpenSub(null)}
+        onClick={() => {
+          onFork(thread);
+          onClose();
+        }}
+      >
+        <span className="thread-ctx-item-left">
+          <GitFork size={15} />
+          <span>{isVi ? "Fork ra chat mới" : "Fork to new chat"}</span>
+        </span>
+        <span className="thread-ctx-kbd">F</span>
       </button>
 
       <div

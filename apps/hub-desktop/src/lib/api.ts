@@ -567,6 +567,14 @@ export const hubApi = {
       method: "PATCH",
       body: JSON.stringify(payload),
     }),
+  forkAssistantThread: (
+    threadId: string,
+    payload?: { title?: string; upToMessageId?: number },
+  ) =>
+    request<AssistantThread>(`/admin/assistant/threads/${encodeURIComponent(threadId)}/fork`, {
+      method: "POST",
+      body: JSON.stringify(payload ?? {}),
+    }),
   listProjects: () => request<{ object: string; data: AssistantProjectItem[] }>("/admin/projects"),
   createProject: (payload: { name?: string; rootPath: string; defaultModel?: string | null }) =>
     request<AssistantProjectItem>("/admin/projects", {
@@ -1084,6 +1092,8 @@ export interface AssistantMessageItem {
     message: string;
     images: DesktopImageInput[];
     skillNames: string[];
+    referencedFiles?: string[];
+    referencedThreads?: string[];
   } | null;
 }
 
@@ -1101,6 +1111,8 @@ export interface DesktopChatSendPayload {
   skillNames?: string[];
   images?: DesktopImageInput[];
   projectId?: string | null;
+  referencedFiles?: string[];
+  referencedThreads?: string[];
 }
 
 export interface DesktopChatFinalEvent {

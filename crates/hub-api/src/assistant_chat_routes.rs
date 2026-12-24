@@ -33,6 +33,7 @@ use uuid::Uuid;
 
 pub const ROUTE_ADMIN_ASST_THREAD_CREATE: &str = "/admin/assistant/threads";
 pub const ROUTE_ADMIN_ASST_THREAD_PATCH: &str = "/admin/assistant/threads/{thread_id}";
+pub const ROUTE_ADMIN_ASST_THREAD_FORK: &str = "/admin/assistant/threads/{thread_id}/fork";
 pub const ROUTE_ADMIN_ASST_THREAD_MESSAGES: &str = "/admin/assistant/threads/{thread_id}/messages";
 pub const ROUTE_ADMIN_ASST_EVENTS: &str = "/admin/assistant/events";
 pub const ROUTE_ADMIN_ASST_CHAT_SEND: &str = "/admin/assistant/chat/send";
@@ -124,6 +125,15 @@ pub struct UpdateAssistantThreadRequest {
     pub project_id: Option<String>,
 }
 
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ForkAssistantThreadRequest {
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub up_to_message_id: Option<i64>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct AssistantMessageDto {
@@ -183,6 +193,10 @@ pub struct DesktopChatSendRequest {
     pub images: Vec<DesktopImageInputDto>,
     #[serde(default)]
     pub project_id: Option<String>,
+    #[serde(default)]
+    pub referenced_files: Vec<String>,
+    #[serde(default)]
+    pub referenced_threads: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, ToSchema)]
@@ -398,6 +412,262 @@ fn collect_skill_instructions(
     (!blocks.is_empty()).then(|| blocks.join("\n\n---\n\n"))
 }
 
+const MAX_REF_FILES: usize = 8;
+const MAX_REF_FILE_CHARS: usize = 6_000;
+const MAX_REF_FILES_TOTAL_CHARS: usize = 24_000;
+const MAX_REF_THREADS: usize = 5;
+const MAX_REF_THREAD_MESSAGES: usize = 40;
+const MAX_REF_THREAD_MSG_CHARS: usize = 1_500;
+const MAX_REF_THREADS_TOTAL_CHARS: usize = 24_000;
+
+fn truncate_chars_with_marker(s: &str, max_chars: usize) -> (String, bool) {
+    let mut chars = s.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        (head, true)
+    } else {
+        (head, false)
+    }
+}
+
+fn resolve_safe_referenced_file(
+    canon_root: &FsPath,
+    raw_path: &str,
+) -> Option<(std::path::PathBuf, String)> {
+    use std::path::Component;
+    let trimmed = raw_path.trim().replace('\\', "/");
+    let trimmed = trimmed.trim_start_matches("./");
+    if trimmed.is_empty() {
+        return None;
+    }
+    let p = FsPath::new(trimmed);
+    let candidate = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        let mut rel_clean = std::path::PathBuf::new();
+        for comp in p.components() {
+            match comp {
+                Component::Normal(s) => {
+                    if s == ".git" {
+                        return None;
+                    }
+                    rel_clean.push(s);
+                }
+                Component::CurDir => {}
+                Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+            }
+        }
+        if rel_clean.as_os_str().is_empty() {
+            return None;
+        }
+        canon_root.join(rel_clean)
+    };
+    let canon_target = fs::canonicalize(&candidate).ok()?;
+    if !canon_target.starts_with(canon_root) || !canon_target.is_file() {
+        return None;
+    }
+    if hub_assistant::local_tools::is_path_denied(&canon_target) {
+        return None;
+    }
+    let rel = canon_target
+        .strip_prefix(canon_root)
+        .ok()?
+        .to_string_lossy()
+        .replace('\\', "/");
+    if rel.is_empty() || rel.split('/').any(|seg| seg == ".git") {
+        return None;
+    }
+    Some((canon_target, rel))
+}
+
+fn extract_inline_file_mentions(raw_message: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let bytes = raw_message.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'@' && (i == 0 || bytes[i - 1].is_ascii_whitespace()) {
+            let start = i + 1;
+            let mut end = start;
+            while end < bytes.len() && !bytes[end].is_ascii_whitespace() {
+                end += 1;
+            }
+            if end > start {
+                let tok = raw_message[start..end].trim_end_matches([',', ';', ')', ']', ':']);
+                if !tok.is_empty() {
+                    out.push(tok.to_string());
+                }
+            }
+            i = end;
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+fn collect_referenced_context(
+    workspace_root: Option<&FsPath>,
+    store: Option<&hub_assistant::store::AssistantStore>,
+    current_thread_id: &str,
+    raw_message: &str,
+    explicit_files: &[String],
+    explicit_threads: &[String],
+) -> (Option<String>, Vec<ChatAttachment>) {
+    let mut context_sections = Vec::new();
+    let mut ref_attachments = Vec::new();
+
+    // 1. Tệp dự án được mention (@file).
+    if let Some(root) = workspace_root {
+        if let Ok(canon_root) = fs::canonicalize(root) {
+            let mut candidates: Vec<String> = Vec::new();
+            let mut seen_raw = std::collections::BTreeSet::new();
+            for p in explicit_files
+                .iter()
+                .cloned()
+                .chain(extract_inline_file_mentions(raw_message))
+            {
+                let key = p.trim().replace('\\', "/");
+                if !key.is_empty() && seen_raw.insert(key.clone()) {
+                    candidates.push(key);
+                }
+            }
+
+            let mut seen_rel = std::collections::BTreeSet::new();
+            let mut file_blocks = Vec::new();
+            let mut total_file_chars = 0usize;
+            for cand in candidates {
+                if file_blocks.len() >= MAX_REF_FILES
+                    || total_file_chars >= MAX_REF_FILES_TOTAL_CHARS
+                {
+                    break;
+                }
+                let Some((canon_path, rel)) = resolve_safe_referenced_file(&canon_root, &cand)
+                else {
+                    continue;
+                };
+                if !seen_rel.insert(rel.clone()) {
+                    continue;
+                }
+                let size_bytes = fs::metadata(&canon_path).map(|m| m.len()).unwrap_or(0);
+                let file_name = canon_path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| rel.clone());
+                let raw_bytes = match fs::read(&canon_path) {
+                    Ok(b) => b,
+                    Err(_) => continue,
+                };
+                let is_binary = raw_bytes.iter().take(4096).any(|&b| b == 0)
+                    || std::str::from_utf8(&raw_bytes).is_err();
+                let block = if is_binary {
+                    format!("### File: `{rel}` ({size_bytes} bytes)\n[Tệp nhị phân — không trích nội dung văn bản]")
+                } else {
+                    let text = String::from_utf8_lossy(&raw_bytes);
+                    let remaining = MAX_REF_FILES_TOTAL_CHARS.saturating_sub(total_file_chars);
+                    let budget = MAX_REF_FILE_CHARS.min(remaining);
+                    let (snippet, truncated) = truncate_chars_with_marker(&text, budget);
+                    let line_count = text.lines().count();
+                    total_file_chars += snippet.chars().count();
+                    let trunc_note = if truncated {
+                        "\n[...đã cắt bớt do quá dài — dùng công cụ `read_file` nếu cần đọc thêm phần còn lại]"
+                    } else {
+                        ""
+                    };
+                    format!("### File: `{rel}` ({line_count} dòng, {size_bytes} bytes)\n```\n{snippet}\n```{trunc_note}")
+                };
+                file_blocks.push(block);
+                ref_attachments.push(ChatAttachment {
+                    relative_path: rel.clone(),
+                    file_name,
+                    kind: "file_ref".to_string(),
+                    mime_type: "text/plain".to_string(),
+                    caption: Some(rel),
+                    size_bytes,
+                });
+            }
+            if !file_blocks.is_empty() {
+                context_sections.push(format!(
+                    "[TỆP ĐƯỢC NGƯỜI DÙNG THAM CHIẾU (@file)]\n{}",
+                    file_blocks.join("\n\n")
+                ));
+            }
+        }
+    }
+
+    // 2. Cuộc trò chuyện được mention hoặc kéo thả (@conversation).
+    if let Some(st) = store {
+        let mut seen_tids = std::collections::BTreeSet::new();
+        let mut thread_blocks = Vec::new();
+        let mut total_thread_chars = 0usize;
+        for raw_tid in explicit_threads {
+            if thread_blocks.len() >= MAX_REF_THREADS
+                || total_thread_chars >= MAX_REF_THREADS_TOTAL_CHARS
+            {
+                break;
+            }
+            let tid = raw_tid.trim();
+            if tid.is_empty() || tid == current_thread_id || !seen_tids.insert(tid.to_string()) {
+                continue;
+            }
+            let Some(thread) = st.get_thread(tid).ok().flatten() else {
+                continue;
+            };
+            let msgs = st
+                .list_messages(tid, None, MAX_REF_THREAD_MESSAGES)
+                .unwrap_or_default();
+            let mut lines = Vec::new();
+            lines.push(format!(
+                "### Hội thoại: \"{}\" (id: `{}`, {} tin nhắn)",
+                thread.title, thread.thread_id, thread.message_count
+            ));
+            let mut used_here = 0usize;
+            for m in msgs {
+                let role_label = if m.role == "user" {
+                    "User"
+                } else {
+                    "Assistant"
+                };
+                let (snippet, truncated) =
+                    truncate_chars_with_marker(m.content.trim(), MAX_REF_THREAD_MSG_CHARS);
+                if snippet.is_empty() {
+                    continue;
+                }
+                let entry = if truncated {
+                    format!("**{role_label}:** {snippet}...")
+                } else {
+                    format!("**{role_label}:** {snippet}")
+                };
+                let len = entry.chars().count();
+                if total_thread_chars + used_here + len > MAX_REF_THREADS_TOTAL_CHARS {
+                    lines.push("[...đã cắt bớt do vượt giới hạn ngữ cảnh — dùng `session_search` nếu cần tra thêm]".to_string());
+                    break;
+                }
+                used_here += len;
+                lines.push(entry);
+            }
+            total_thread_chars += used_here;
+            thread_blocks.push(lines.join("\n"));
+            ref_attachments.push(ChatAttachment {
+                relative_path: thread.thread_id.clone(),
+                file_name: thread.title.clone(),
+                kind: "thread_ref".to_string(),
+                mime_type: "application/x-codex-hub-thread".to_string(),
+                caption: Some(format!("{} tin nhắn", thread.message_count)),
+                size_bytes: thread.message_count,
+            });
+        }
+        if !thread_blocks.is_empty() {
+            context_sections.push(format!(
+                "[CUỘC TRÒ CHUYỆN ĐƯỢC NGƯỜI DÙNG ĐÍNH KÈM LÀM NGỮ CẢNH]\n{}",
+                thread_blocks.join("\n\n---\n\n")
+            ));
+        }
+    }
+
+    let merged = (!context_sections.is_empty()).then(|| context_sections.join("\n\n"));
+    (merged, ref_attachments)
+}
+
 #[utoipa::path(
     post,
     path = "/admin/assistant/threads",
@@ -539,6 +809,40 @@ pub async fn admin_update_assistant_thread(
 }
 
 #[utoipa::path(
+    post,
+    path = "/admin/assistant/threads/{thread_id}/fork",
+    params(("thread_id" = String, Path)),
+    security(("BearerAuth" = [])),
+    request_body = ForkAssistantThreadRequest,
+    responses((status = 200, body = DesktopThreadSummaryDto), (status = 400, body = OpenAiErrorEnvelope))
+)]
+pub async fn admin_fork_assistant_thread(
+    State(state): State<ApiAppState>,
+    Path(thread_id): Path<String>,
+    Json(req): Json<ForkAssistantThreadRequest>,
+) -> Response {
+    let Some(store) = state.assistant.store() else {
+        return err_resp(&HubError::Internal("assistant.db chưa sẵn sàng.".into()));
+    };
+    match store.fork_thread(&thread_id, req.up_to_message_id, req.title.as_deref()) {
+        Ok(t) => Json(DesktopThreadSummaryDto {
+            thread_id: t.thread_id,
+            title: t.title,
+            source: t.source,
+            last_model: t.last_model,
+            reasoning_effort: t.reasoning_effort,
+            pinned: t.pinned,
+            message_count: t.message_count,
+            project_id: t.project_id,
+            created_at_ms: t.created_at_ms,
+            updated_at_ms: t.updated_at_ms,
+        })
+        .into_response(),
+        Err(err) => err_resp(&err),
+    }
+}
+
+#[utoipa::path(
     get,
     path = "/admin/assistant/threads/{thread_id}/messages",
     params(("thread_id" = String, Path)),
@@ -624,7 +928,8 @@ pub async fn admin_assistant_chat_send(
 
     tokio::spawn(async move {
         let msg = req.message.trim().to_string();
-        if msg.is_empty() && req.images.is_empty() {
+        let has_refs = !req.referenced_files.is_empty() || !req.referenced_threads.is_empty();
+        if msg.is_empty() && req.images.is_empty() && !has_refs {
             let _ = sse_tx.send(
                 Event::default()
                     .event("error")
@@ -780,14 +1085,38 @@ pub async fn admin_assistant_chat_send(
             None
         };
 
+        let (ref_context, ref_atts) = collect_referenced_context(
+            workspace_override.as_deref(),
+            state.assistant.store().map(Arc::as_ref),
+            &thread_id,
+            &msg,
+            &req.referenced_files,
+            &req.referenced_threads,
+        );
+        if !ref_atts.is_empty() {
+            user_atts.extend(ref_atts);
+            let dto_atts: Vec<ChatAttachmentDto> =
+                user_atts.iter().cloned().map(Into::into).collect();
+            let _ = sse_tx.send(
+                Event::default()
+                    .event("user_attachments")
+                    .data(json!({ "attachments": dto_atts }).to_string()),
+            );
+        }
+
         let channel_ctx = "[KÊNH DESKTOP CHAT]\n- Bạn đang trò chuyện trực tiếp trong cửa sổ Desktop Chat của Codex Hub (không phải Telegram).\n- Để gửi ảnh hoặc tệp cho người dùng xem ngay trong khung chat, gọi `assistant_send_photo` hoặc `assistant_send_file` (không gọi `codex_telegram`).";
 
+        let fallback_prompt = if !norm_images.is_empty() {
+            "Hãy xem ảnh đính kèm."
+        } else {
+            "Hãy xem các ngữ cảnh đính kèm."
+        };
         let outcome = state
             .assistant
             .run_text_chat_with_options(
                 &chat_key,
                 if msg.is_empty() {
-                    "Hãy xem ảnh đính kèm."
+                    fallback_prompt
                 } else {
                     &msg
                 },
@@ -796,6 +1125,7 @@ pub async fn admin_assistant_chat_send(
                     model_override: model_opt,
                     reasoning_effort: eff_opt,
                     extra_instructions: skill_instructions.as_deref(),
+                    referenced_context: ref_context.as_deref(),
                     channel_context: Some(channel_ctx),
                     source: Some("desktop"),
                     images: norm_images,
@@ -1508,5 +1838,92 @@ pub async fn admin_cancel_async_job(
             }),
         )
             .into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hub_assistant::store::{AssistantStore, NewAssistantMessage};
+
+    #[test]
+    fn collects_safe_referenced_files_blocks_traversal_and_includes_threads() {
+        let tmp = std::env::temp_dir().join(format!("codex-hub-refs-{}", Uuid::new_v4()));
+        let ws = tmp.join("ws");
+        fs::create_dir_all(ws.join("src")).expect("mkdir src");
+        fs::write(
+            ws.join("src/main.rs"),
+            "fn main() { println!(\"hello\"); }\n",
+        )
+        .expect("write");
+        let outside = tmp.join("secret.txt");
+        fs::write(&outside, "TOP_SECRET").expect("write outside");
+
+        let hub_home = tmp.join("hub");
+        fs::create_dir_all(&hub_home).expect("mkdir hub");
+        let store = AssistantStore::open(&hub_home).expect("open store");
+        store
+            .upsert_thread(
+                "assistant:other_1",
+                "Thiết kế kiến trúc",
+                "desktop",
+                "gemini/auto",
+                None,
+            )
+            .expect("upsert other");
+        store
+            .append_message(NewAssistantMessage {
+                thread_id: "assistant:other_1",
+                role: "user",
+                source: "desktop",
+                content: "Dùng SQLite WAL cho chat",
+                tool_summary: None,
+                attachments: &[],
+                model: Some("gemini/auto"),
+                reasoning_effort: None,
+                worked_ms: None,
+            })
+            .expect("append user");
+        store
+            .append_message(NewAssistantMessage {
+                thread_id: "assistant:other_1",
+                role: "assistant",
+                source: "desktop",
+                content: "Đồng ý, WAL tối ưu đọc/ghi song song.",
+                tool_summary: None,
+                attachments: &[],
+                model: Some("gemini/auto"),
+                reasoning_effort: None,
+                worked_ms: Some(500),
+            })
+            .expect("append assistant");
+
+        let (ctx_opt, atts) = collect_referenced_context(
+            Some(&ws),
+            Some(&store),
+            "assistant:current",
+            "Xem giúp @src/main.rs và @../secret.txt",
+            &["../secret.txt".to_string(), "src/main.rs".to_string()],
+            &[
+                "assistant:current".to_string(),
+                "assistant:other_1".to_string(),
+                "assistant:other_1".to_string(),
+            ],
+        );
+
+        let ctx = ctx_opt.expect("context should be present");
+        assert!(ctx.contains("src/main.rs"));
+        assert!(ctx.contains("fn main()"));
+        assert!(!ctx.contains("TOP_SECRET"));
+        assert!(ctx.contains("Thiết kế kiến trúc"));
+        assert!(ctx.contains("Dùng SQLite WAL cho chat"));
+        assert!(ctx.contains("WAL tối ưu đọc/ghi song song."));
+        assert_eq!(atts.len(), 2);
+        assert_eq!(atts[0].kind, "file_ref");
+        assert_eq!(atts[0].relative_path, "src/main.rs");
+        assert_eq!(atts[1].kind, "thread_ref");
+        assert_eq!(atts[1].relative_path, "assistant:other_1");
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

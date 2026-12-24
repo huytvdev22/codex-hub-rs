@@ -924,6 +924,189 @@ impl AssistantStore {
         Ok(affected > 0)
     }
 
+    /// Sao chép (fork) toàn bộ hoặc một phần lịch sử hội thoại sang một luồng Desktop mới độc lập.
+    pub fn fork_thread(
+        &self,
+        source_thread_id: &str,
+        up_to_message_id: Option<i64>,
+        title_override: Option<&str>,
+    ) -> Result<AssistantThreadSummary, HubError> {
+        let now = unix_now_ms() as i64;
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| HubError::Internal("Khóa assistant.db bị poison.".into()))?;
+        let tx = conn.transaction().map_err(map_sqlite_err)?;
+
+        type SourceThreadMeta = (String, String, Option<String>, String, Option<String>);
+        let src_row: Option<SourceThreadMeta> = tx
+            .query_row(
+                "SELECT title, last_model, reasoning_effort, unlocked_tools_json, project_id
+                 FROM threads WHERE thread_id = ?1",
+                params![source_thread_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .optional()
+            .map_err(map_sqlite_err)?;
+
+        let Some((src_title, last_model, reasoning_effort, unlocked_tools_json, project_id)) =
+            src_row
+        else {
+            return Err(HubError::InvalidRequest(
+                "Không tìm thấy cuộc trò chuyện nguồn.".into(),
+            ));
+        };
+
+        type CopiedMsgRow = (
+            String,
+            String,
+            String,
+            String,
+            Option<String>,
+            String,
+            Option<String>,
+            Option<String>,
+            Option<i64>,
+            i64,
+        );
+        let mut copied: Vec<CopiedMsgRow> = Vec::new();
+        if let Some(max_id) = up_to_message_id {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT role, source, content_raw, content_folded, tool_summary, attachments_json, model, reasoning_effort, worked_ms, created_at_ms
+                     FROM messages WHERE thread_id = ?1 AND id <= ?2
+                     ORDER BY id ASC",
+                )
+                .map_err(map_sqlite_err)?;
+            let mapped = stmt
+                .query_map(params![source_thread_id, max_id], |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                        r.get(7)?,
+                        r.get(8)?,
+                        r.get(9)?,
+                    ))
+                })
+                .map_err(map_sqlite_err)?;
+            for item in mapped.flatten() {
+                copied.push(item);
+            }
+        } else {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT role, source, content_raw, content_folded, tool_summary, attachments_json, model, reasoning_effort, worked_ms, created_at_ms
+                     FROM messages WHERE thread_id = ?1
+                     ORDER BY id ASC",
+                )
+                .map_err(map_sqlite_err)?;
+            let mapped = stmt
+                .query_map(params![source_thread_id], |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                        r.get(7)?,
+                        r.get(8)?,
+                        r.get(9)?,
+                    ))
+                })
+                .map_err(map_sqlite_err)?;
+            for item in mapped.flatten() {
+                copied.push(item);
+            }
+        }
+
+        let new_thread_id = format!(
+            "assistant:desk_{}",
+            &uuid::Uuid::new_v4().simple().to_string()[..12]
+        );
+        let raw_title = if let Some(ov) = title_override.map(str::trim).filter(|s| !s.is_empty()) {
+            ov.to_string()
+        } else if src_title.starts_with("Fork: ") {
+            src_title
+        } else {
+            format!("Fork: {src_title}")
+        };
+        let new_title: String = raw_title.chars().take(80).collect();
+        let count = copied.len() as i64;
+
+        tx.execute(
+            "INSERT INTO threads (thread_id, title, source, last_model, reasoning_effort, pinned, message_count, unlocked_tools_json, project_id, created_at_ms, updated_at_ms)
+             VALUES (?1, ?2, 'desktop', ?3, ?4, 0, ?5, ?6, ?7, ?8, ?8)",
+            params![
+                new_thread_id,
+                new_title,
+                last_model,
+                reasoning_effort,
+                count,
+                unlocked_tools_json,
+                project_id,
+                now
+            ],
+        )
+        .map_err(map_sqlite_err)?;
+
+        for (
+            role,
+            source,
+            content_raw,
+            content_folded,
+            tool_summary,
+            attachments_json,
+            model,
+            msg_effort,
+            worked_ms,
+            created_at_ms,
+        ) in copied
+        {
+            tx.execute(
+                "INSERT INTO messages (thread_id, role, source, content_raw, content_folded, tool_summary, attachments_json, model, reasoning_effort, worked_ms, created_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                params![
+                    new_thread_id,
+                    role,
+                    source,
+                    content_raw,
+                    content_folded,
+                    tool_summary,
+                    attachments_json,
+                    model,
+                    msg_effort,
+                    worked_ms,
+                    created_at_ms,
+                ],
+            )
+            .map_err(map_sqlite_err)?;
+            let new_msg_id = tx.last_insert_rowid();
+            tx.execute(
+                "INSERT INTO messages_fts (rowid, content_raw, content_folded, thread_id, source)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    new_msg_id,
+                    content_raw,
+                    content_folded,
+                    new_thread_id,
+                    source
+                ],
+            )
+            .map_err(map_sqlite_err)?;
+        }
+
+        let summary = row_to_thread(&tx, &new_thread_id)?;
+        tx.commit().map_err(map_sqlite_err)?;
+        Ok(summary)
+    }
+
     /// Ghi tin nhắn mới vào `messages`, đồng bộ `messages_fts` và tăng `message_count`.
     pub fn append_message(
         &self,
@@ -1775,6 +1958,133 @@ mod tests {
             .expect("get t3")
             .expect("exists");
         assert_eq!(t3_empty.title, "Cuộc trò chuyện mới");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn forks_full_and_partial_threads_independently_with_fts_sync() {
+        let tmp = std::env::temp_dir().join(format!("codex-hub-store-fork-{}", Uuid::new_v4()));
+        fs::create_dir_all(&tmp).expect("mkdir");
+        let store = AssistantStore::open(&tmp).expect("open store");
+
+        let proj_dir = tmp.join("demo-proj");
+        fs::create_dir_all(&proj_dir).expect("proj dir");
+        let proj = store
+            .create_project("DemoFork", &proj_dir.to_string_lossy(), None)
+            .expect("create project");
+        store
+            .upsert_thread(
+                "assistant:src_1",
+                "Bàn về Rust",
+                "desktop",
+                "gemini/helium",
+                Some("high"),
+            )
+            .expect("upsert src");
+        store
+            .set_thread_project("assistant:src_1", Some(&proj.id))
+            .expect("set proj");
+        let m1 = store
+            .append_message(NewAssistantMessage {
+                thread_id: "assistant:src_1",
+                role: "user",
+                source: "desktop",
+                content: "Câu hỏi đầu tiên về ownership",
+                tool_summary: None,
+                attachments: &[],
+                model: Some("gemini/helium"),
+                reasoning_effort: Some("high"),
+                worked_ms: None,
+            })
+            .expect("m1");
+        let m2 = store
+            .append_message(NewAssistantMessage {
+                thread_id: "assistant:src_1",
+                role: "assistant",
+                source: "desktop",
+                content: "Ownership đảm bảo an toàn bộ nhớ lúc biên dịch",
+                tool_summary: None,
+                attachments: &[],
+                model: Some("gemini/helium"),
+                reasoning_effort: Some("high"),
+                worked_ms: Some(1200),
+            })
+            .expect("m2");
+        let _m3 = store
+            .append_message(NewAssistantMessage {
+                thread_id: "assistant:src_1",
+                role: "user",
+                source: "desktop",
+                content: "Câu hỏi cuối về lifetimes",
+                tool_summary: None,
+                attachments: &[],
+                model: Some("gemini/helium"),
+                reasoning_effort: Some("high"),
+                worked_ms: None,
+            })
+            .expect("m3");
+
+        // Fork toàn bộ.
+        let full = store
+            .fork_thread("assistant:src_1", None, None)
+            .expect("fork full");
+        assert!(full.thread_id.starts_with("assistant:desk_"));
+        assert_ne!(full.thread_id, "assistant:src_1");
+        assert_eq!(full.title, "Fork: Bàn về Rust");
+        assert_eq!(full.message_count, 3);
+        assert_eq!(full.project_id.as_deref(), Some(proj.id.as_str()));
+        assert_eq!(full.last_model, "gemini/helium");
+        assert_eq!(full.reasoning_effort.as_deref(), Some("high"));
+        assert!(!full.pinned);
+
+        // Fork lại từ thread đã có tiền tố "Fork: " không nhân đôi tiền tố.
+        let refork = store
+            .fork_thread(&full.thread_id, Some(full.message_count as i64), None)
+            .expect("refork");
+        assert_eq!(refork.title, "Fork: Bàn về Rust");
+
+        // Fork đến đúng m2 với tiêu đề tùy chỉnh.
+        let partial = store
+            .fork_thread("assistant:src_1", Some(m2.id), Some("Nhánh thử nghiệm"))
+            .expect("fork partial");
+        assert_eq!(partial.title, "Nhánh thử nghiệm");
+        assert_eq!(partial.message_count, 2);
+        let partial_msgs = store
+            .list_messages(&partial.thread_id, None, 20)
+            .expect("list partial");
+        assert_eq!(partial_msgs.len(), 2);
+        assert_eq!(partial_msgs[0].content, m1.content);
+        assert_eq!(partial_msgs[1].content, m2.content);
+
+        // FTS phải tìm được nội dung trong nhánh đã fork.
+        let hits = store.list_threads(None, Some("ownership"), 20);
+        assert!(hits.iter().any(|t| t.thread_id == partial.thread_id));
+
+        // Thêm tin mới vào nhánh fork không ảnh hưởng thread gốc.
+        store
+            .append_message(NewAssistantMessage {
+                thread_id: &partial.thread_id,
+                role: "user",
+                source: "desktop",
+                content: "Chỉ có ở nhánh fork",
+                tool_summary: None,
+                attachments: &[],
+                model: Some("gemini/helium"),
+                reasoning_effort: None,
+                worked_ms: None,
+            })
+            .expect("append fork");
+        let src_after = store
+            .get_thread("assistant:src_1")
+            .expect("get src")
+            .expect("exists");
+        assert_eq!(src_after.message_count, 3);
+
+        // Lỗi khi source không tồn tại.
+        assert!(store
+            .fork_thread("assistant:khong_ton_tai", None, None)
+            .is_err());
 
         let _ = fs::remove_dir_all(&tmp);
     }

@@ -1397,6 +1397,107 @@
   color: var(--primary);
 }
 
+.chat-chip.file-ref,
+.chat-chip.thread-ref {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 260px;
+  font-size: 12px;
+  padding: 2px 8px;
+  border-radius: var(--radius-round);
+  border: 1px solid var(--border);
+  background: var(--bg-muted);
+  color: var(--text-primary);
+}
+
+.chat-chip.thread-ref {
+  background: color-mix(in srgb, var(--info-bg, var(--primary-soft)) 78%, transparent);
+  border-color: color-mix(in srgb, var(--info, var(--primary)) 28%, var(--border));
+  color: var(--info, var(--primary));
+}
+
+.chat-chip-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.chat-file-chip.is-ref,
+.chat-file-chip.is-thread-ref {
+  cursor: pointer;
+  color: var(--text-primary);
+  transition: background var(--duration-micro) var(--ease-enter), border-color var(--duration-micro) var(--ease-enter);
+}
+
+.chat-file-chip.is-ref:hover {
+  background: var(--bg-control-hover);
+  border-color: var(--primary);
+}
+
+.chat-file-chip.is-thread-ref {
+  border-color: color-mix(in srgb, var(--info, var(--primary)) 32%, var(--border));
+  background: color-mix(in srgb, var(--info-bg, var(--primary-soft)) 55%, var(--bg-elevated));
+}
+
+.chat-file-chip.is-thread-ref:hover {
+  border-color: var(--info, var(--primary));
+  background: var(--info-bg, var(--primary-soft));
+}
+
+.chat-composer-card.is-thread-drop-over {
+  border-color: var(--primary);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--primary) 26%, transparent), 0 6px 24px rgba(0, 0, 0, 0.085);
+}
+
+.chat-thread-drop-banner {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px dashed var(--primary);
+  background: var(--primary-soft);
+  color: var(--primary);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.chat-thread-item.is-pointer-dragging {
+  opacity: 0.45;
+  cursor: grabbing;
+}
+
+.chat-thread-drag-ghost {
+  position: fixed;
+  z-index: 1400;
+  pointer-events: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  max-width: 280px;
+  padding: 7px 12px;
+  border-radius: 999px;
+  border: 1px solid var(--primary);
+  background: var(--bg-elevated, var(--bg-surface));
+  color: var(--text-primary);
+  font-size: 12.5px;
+  font-weight: 500;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.2);
+}
+
+.chat-thread-drag-ghost svg {
+  flex-shrink: 0;
+  color: var(--primary);
+}
+
+.chat-thread-drag-ghost span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .chat-pending-img {
   position: relative;
   width: 52px;

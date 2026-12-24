@@ -26,8 +26,10 @@ import {
   Folder,
   FolderOpen,
   FolderPlus,
+  GitFork,
   ImagePlus,
   Loader2,
+  MessageSquare,
   Monitor,
   PanelLeftClose,
   PanelLeftOpen,
@@ -59,6 +61,7 @@ import {
   hubApi,
   ModelItem,
   pickProjectFolder,
+  ProjectTreeEntry,
   SkillsSnapshot,
   StepChecklistItem,
   streamAssistantChat,
@@ -81,6 +84,14 @@ import {
   SkillMentionItem,
   SkillMentionPalette,
 } from "./SkillMentionPalette";
+import {
+  ContextMentionOption,
+  ContextMentionPalette,
+  ContextMentionTab,
+  filterContextFiles,
+  filterContextThreads,
+  findActiveContextMention,
+} from "./ContextMentionPalette";
 import { DotsGridSpinner, LiveStepsCard } from "./LiveStepsCard";
 import { ThreadContextMenu } from "./ThreadContextMenu";
 import { FileLinkTarget, MarkdownView } from "./MarkdownView";
@@ -233,17 +244,23 @@ function mergeMessagesById(
 const MediaAttachment = memo(function MediaAttachment({
   att,
   onPreview,
+  onOpenFileRef,
+  onOpenThreadRef,
   uploading = false,
   error = false,
 }: {
   att: ChatAttachmentItem;
   onPreview: (url: string, name: string) => void;
+  onOpenFileRef?: (path: string) => void;
+  onOpenThreadRef?: (threadId: string) => void;
   uploading?: boolean;
   error?: boolean;
 }) {
   const [blobUrl, setBlobUrl] = useState<string | null>(null);
   const [failed, setFailed] = useState(false);
   const isImage = att.kind === "image" || att.mimeType?.startsWith("image/");
+  const isFileRef = att.kind === "file_ref";
+  const isThreadRef = att.kind === "thread_ref";
   const displayUrl = att.previewUrl || blobUrl;
 
   useEffect(() => {
@@ -267,6 +284,35 @@ const MediaAttachment = memo(function MediaAttachment({
       if (created) URL.revokeObjectURL(created);
     };
   }, [att.previewUrl, att.relativePath, isImage]);
+
+  if (isFileRef) {
+    return (
+      <button
+        type="button"
+        className="chat-file-chip is-ref"
+        title={att.relativePath}
+        onClick={() => onOpenFileRef?.(att.relativePath)}
+      >
+        <FileText size={13} />
+        <span className="mono">{att.relativePath}</span>
+      </button>
+    );
+  }
+
+  if (isThreadRef) {
+    return (
+      <button
+        type="button"
+        className="chat-file-chip is-thread-ref"
+        title={`${att.fileName}${att.caption ? ` · ${att.caption}` : ""}`}
+        onClick={() => onOpenThreadRef?.(att.relativePath)}
+      >
+        <MessageSquare size={13} />
+        <span className="chat-chip-label">{att.fileName}</span>
+        {att.caption && <span className="chat-muted">{att.caption}</span>}
+      </button>
+    );
+  }
 
   if (!isImage) {
     return (
@@ -351,6 +397,8 @@ const MessageRow = memo(function MessageRow({
   onRetrySend,
   onDismissFailed,
   onOpenFileLink,
+  onOpenThreadRef,
+  onForkFromMessage,
   onViewChanges,
 }: {
   m: AssistantMessageItem;
@@ -370,6 +418,8 @@ const MessageRow = memo(function MessageRow({
   onRetrySend?: (msg: AssistantMessageItem) => void;
   onDismissFailed?: (msgId: number) => void;
   onOpenFileLink: (target: FileLinkTarget) => void;
+  onOpenThreadRef: (threadId: string) => void;
+  onForkFromMessage: (messageId: number) => void;
   onViewChanges: (opts?: { scope?: "session" | "git"; files?: string[] }) => void;
 }) {
   const { lang, t } = useI18n();
@@ -485,6 +535,8 @@ const MessageRow = memo(function MessageRow({
                   key={`${att.relativePath || att.fileName}-${idx}`}
                   att={att}
                   onPreview={onPreview}
+                  onOpenFileRef={(p) => onOpenFileLink({ path: p })}
+                  onOpenThreadRef={onOpenThreadRef}
                   uploading={m.sendStatus === "sending"}
                   error={m.sendStatus === "error"}
                 />
@@ -701,6 +753,16 @@ const MessageRow = memo(function MessageRow({
               >
                 {copied ? <Check size={13} /> : <Copy size={13} />}
               </button>
+              {m.id > 0 && (
+                <button
+                  type="button"
+                  className="chat-icon-btn"
+                  title={isVi ? "Fork từ tin nhắn này ra chat mới" : "Fork from this message"}
+                  onClick={() => onForkFromMessage(m.id)}
+                >
+                  <GitFork size={13} />
+                </button>
+              )}
               {isLastAssistant && !sending && (
                 <button
                   type="button"
@@ -769,6 +831,7 @@ export function AssistantChatTab({
   const [savingProjectRename, setSavingProjectRename] = useState(false);
 
   const chatLayoutRef = useRef<HTMLDivElement | null>(null);
+  const chatMainRef = useRef<HTMLElement | null>(null);
   const [availableMainRightWidth, setAvailableMainRightWidth] = useState<number>(1000);
   // Mặc định ẩn Right Tab mỗi lần mở app; người dùng vẫn mở/đóng tự do trong phiên.
   const [sidePaneOpen, setSidePaneOpen] = useState<boolean>(false);
@@ -1079,6 +1142,31 @@ export function AssistantChatTab({
   const [slashDismissed, setSlashDismissed] = useState(false);
   const [skillMentionIndex, setSkillMentionIndex] = useState(0);
   const [skillMentionDismissed, setSkillMentionDismissed] = useState(false);
+  const [contextMentionIndex, setContextMentionIndex] = useState(0);
+  const [contextMentionDismissed, setContextMentionDismissed] = useState(false);
+  const [contextMentionTab, setContextMentionTab] = useState<ContextMentionTab>("all");
+  const [referencedFiles, setReferencedFiles] = useState<string[]>([]);
+  const [referencedThreads, setReferencedThreads] = useState<
+    Array<{ threadId: string; title: string; messageCount: number }>
+  >([]);
+  const [projectFilesCache, setProjectFilesCache] = useState<ProjectTreeEntry[]>([]);
+  const [projectFilesTruncated, setProjectFilesTruncated] = useState(false);
+  const [remoteContextFiles, setRemoteContextFiles] = useState<ProjectTreeEntry[] | null>(null);
+  const [loadingContextFiles, setLoadingContextFiles] = useState(false);
+  const [isThreadDropOver, setIsThreadDropOver] = useState(false);
+  const [pointerDraggedThread, setPointerDraggedThread] = useState<{
+    threadId: string;
+    title: string;
+    messageCount: number;
+    x: number;
+    y: number;
+  } | null>(null);
+  const suppressNextThreadClickRef = useRef(false);
+  const draggingThreadRef = useRef<{
+    threadId: string;
+    title: string;
+    messageCount: number;
+  } | null>(null);
   const composerTextRef = useRef("");
   composerTextRef.current = composerText;
   const [pendingImages, setPendingImages] = useState<DesktopImageInput[]>([]);
@@ -1415,6 +1503,8 @@ export function AssistantChatTab({
     text: string;
     images: DesktopImageInput[];
     skills: string[];
+    referencedFiles: string[];
+    referencedThreads: string[];
     createdAtMs: number;
   };
   const [queuedByThread, setQueuedByThread] = useState<Record<string, QueuedDraft[]>>({});
@@ -2079,6 +2169,119 @@ export function AssistantChatTab({
     setSlashIndex(0);
   }, [slashSuggestions.length, composerText]);
 
+  const projectsById = useMemo(() => {
+    const map = new Map<string, AssistantProjectItem>();
+    for (const p of projects) map.set(p.id, p);
+    return map;
+  }, [projects]);
+
+  useEffect(() => {
+    const pid = activeProject?.id;
+    if (!pid) {
+      setProjectFilesCache([]);
+      setProjectFilesTruncated(false);
+      setRemoteContextFiles(null);
+      return;
+    }
+    let cancelled = false;
+    void hubApi
+      .getProjectTree(pid, { maxEntries: 300 })
+      .then((res) => {
+        if (cancelled) return;
+        setProjectFilesCache(res.entries.filter((e) => !e.isDir));
+        setProjectFilesTruncated(res.truncated);
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setProjectFilesCache([]);
+          setProjectFilesTruncated(false);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeProject?.id]);
+
+  const activeContextMention = useMemo(() => {
+    if (contextMentionDismissed) return null;
+    return findActiveContextMention(composerText, composerCaret);
+  }, [composerText, composerCaret, contextMentionDismissed]);
+
+  const localContextFiles = useMemo(() => {
+    if (!activeContextMention) return [];
+    return filterContextFiles(projectFilesCache, activeContextMention.query, 16);
+  }, [activeContextMention, projectFilesCache]);
+
+  useEffect(() => {
+    const pid = activeProject?.id;
+    const q = activeContextMention?.query.trim() ?? "";
+    if (!pid || !activeContextMention || !q) {
+      setRemoteContextFiles(null);
+      setLoadingContextFiles(false);
+      return;
+    }
+    if (!projectFilesTruncated && localContextFiles.length >= 6) {
+      setRemoteContextFiles(null);
+      setLoadingContextFiles(false);
+      return;
+    }
+    let cancelled = false;
+    setLoadingContextFiles(true);
+    const timer = window.setTimeout(() => {
+      void hubApi
+        .getProjectTree(pid, { q, maxEntries: 40 })
+        .then((res) => {
+          if (cancelled) return;
+          setRemoteContextFiles(res.entries.filter((e) => !e.isDir).slice(0, 16));
+        })
+        .catch(() => {
+          if (!cancelled) setRemoteContextFiles(null);
+        })
+        .finally(() => {
+          if (!cancelled) setLoadingContextFiles(false);
+        });
+    }, 140);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [activeProject?.id, activeContextMention, projectFilesTruncated, localContextFiles.length]);
+
+  const contextFileSuggestions = useMemo(() => {
+    if (!activeContextMention) return [];
+    return remoteContextFiles !== null && remoteContextFiles.length > 0
+      ? remoteContextFiles
+      : localContextFiles;
+  }, [activeContextMention, remoteContextFiles, localContextFiles]);
+
+  const contextThreadSuggestions = useMemo(() => {
+    if (!activeContextMention) return [];
+    return filterContextThreads(threads, activeThreadId, activeContextMention.query, 12);
+  }, [activeContextMention, threads, activeThreadId]);
+
+  const contextFlatOptions = useMemo<ContextMentionOption[]>(() => {
+    const out: ContextMentionOption[] = [];
+    if (contextMentionTab === "all" || contextMentionTab === "files") {
+      for (const entry of contextFileSuggestions) {
+        out.push({ kind: "file", entry });
+      }
+    }
+    if (contextMentionTab === "all" || contextMentionTab === "threads") {
+      for (const thread of contextThreadSuggestions) {
+        out.push({
+          kind: "thread",
+          thread,
+          projectName: thread.projectId ? (projectsById.get(thread.projectId)?.name ?? null) : null,
+        });
+      }
+    }
+    return out;
+  }, [contextMentionTab, contextFileSuggestions, contextThreadSuggestions, projectsById]);
+
+  useEffect(() => {
+    setContextMentionIndex(0);
+  }, [activeContextMention?.query, contextMentionTab, contextFlatOptions.length]);
+
   const activeSkillMention = useMemo(() => {
     if (skillMentionDismissed) return null;
     return findActiveSkillMention(composerText, composerCaret);
@@ -2093,11 +2296,12 @@ export function AssistantChatTab({
     setSkillMentionIndex(0);
   }, [activeSkillMention?.query, skillSuggestions.length]);
 
-  const insertTriggerIntoComposer = useCallback((trigger: "$" | "/") => {
+  const insertTriggerIntoComposer = useCallback((trigger: "@" | "$" | "/") => {
     setActivePopover(null);
     if (trigger === "/") {
       setSlashDismissed(false);
       setSkillMentionDismissed(true);
+      setContextMentionDismissed(true);
       setComposerText((prev) => (prev.startsWith("/") ? prev : "/"));
       setComposerCaret(1);
       window.setTimeout(() => {
@@ -2109,7 +2313,14 @@ export function AssistantChatTab({
       return;
     }
     setSlashDismissed(true);
-    setSkillMentionDismissed(false);
+    if (trigger === "@") {
+      setSkillMentionDismissed(true);
+      setContextMentionDismissed(false);
+      setContextMentionTab("all");
+    } else {
+      setContextMentionDismissed(true);
+      setSkillMentionDismissed(false);
+    }
     const el = textareaRef.current;
     const curText = composerTextRef.current;
     const rawPos =
@@ -2120,7 +2331,7 @@ export function AssistantChatTab({
     const before = curText.slice(0, safePos);
     const after = curText.slice(safePos);
     const needSpace = before.length > 0 && !/\s$/.test(before);
-    const inserted = needSpace ? " $" : "$";
+    const inserted = needSpace ? ` ${trigger}` : trigger;
     const nextText = `${before}${inserted}${after}`;
     const nextCaret = before.length + inserted.length;
     setComposerText(nextText);
@@ -2132,6 +2343,112 @@ export function AssistantChatTab({
       inputEl.setSelectionRange(nextCaret, nextCaret);
     }, 0);
   }, []);
+
+  const attachReferencedThread = useCallback(
+    (item: { threadId: string; title: string; messageCount: number }) => {
+      if (item.threadId === activeThreadIdRef.current) {
+        notify(
+          isVi
+            ? "Đang ở trong chính cuộc trò chuyện này."
+            : "You are already in this conversation.",
+        );
+        return false;
+      }
+      let added = false;
+      setReferencedThreads((prev) => {
+        if (prev.some((x) => x.threadId === item.threadId)) return prev;
+        added = true;
+        return [...prev, item].slice(0, 5);
+      });
+      if (added) {
+        notify(
+          isVi
+            ? `Đã đính kèm ngữ cảnh: "${item.title}"`
+            : `Attached conversation context: "${item.title}"`,
+        );
+      }
+      return true;
+    },
+    [isVi, notify],
+  );
+
+  const handleSelectContextMention = useCallback(
+    (option: ContextMentionOption) => {
+      if (!activeContextMention) return;
+      const before = composerText.slice(0, activeContextMention.start);
+      const after = composerText.slice(activeContextMention.end);
+      let token = "";
+      if (option.kind === "file") {
+        const rel = option.entry.path;
+        token = `@${rel} `;
+        setReferencedFiles((prev) => (prev.includes(rel) ? prev : [...prev, rel].slice(0, 8)));
+      } else {
+        const shortTitle =
+          option.thread.title.length > 36
+            ? `${option.thread.title.slice(0, 36).trimEnd()}…`
+            : option.thread.title;
+        token = `@${shortTitle} `;
+        setReferencedThreads((prev) =>
+          prev.some((x) => x.threadId === option.thread.threadId)
+            ? prev
+            : [
+                ...prev,
+                {
+                  threadId: option.thread.threadId,
+                  title: option.thread.title,
+                  messageCount: option.thread.messageCount,
+                },
+              ].slice(0, 5),
+        );
+      }
+      const nextText = `${before}${token}${after}`;
+      const nextCaret = before.length + token.length;
+      setComposerText(nextText);
+      setComposerCaret(nextCaret);
+      setContextMentionDismissed(true);
+      window.setTimeout(() => {
+        const el = textareaRef.current;
+        if (!el) return;
+        el.focus();
+        el.setSelectionRange(nextCaret, nextCaret);
+      }, 0);
+    },
+    [activeContextMention, composerText],
+  );
+
+  const handleForkThread = useCallback(
+    async (
+      sourceThreadId: string,
+      opts?: { upToMessageId?: number; title?: string },
+    ) => {
+      try {
+        const forked = await hubApi.forkAssistantThread(sourceThreadId, opts);
+        await loadThreads();
+        setSelectedProjectId(forked.projectId ?? null);
+        if (forked.projectId) {
+          setExpandedProjects((prev) => ({ ...prev, [forked.projectId!]: true }));
+        }
+        setLocalCards([]);
+        setReferencedFiles([]);
+        setReferencedThreads([]);
+        setSidePaneFullView(false);
+        setActiveThreadId(forked.threadId);
+        notify(
+          isVi
+            ? `Đã fork sang chat mới: "${forked.title}"`
+            : `Forked to new chat: "${forked.title}"`,
+        );
+        window.setTimeout(() => textareaRef.current?.focus(), 60);
+      } catch (e) {
+        notify(
+          isVi
+            ? `Lỗi fork hội thoại: ${(e as Error).message}`
+            : `Failed to fork conversation: ${(e as Error).message}`,
+        );
+      }
+    },
+    [isVi, loadThreads, notify],
+  );
 
   const handleSelectSkillMention = useCallback(
     (skill: SkillMentionItem) => {
@@ -2350,9 +2667,61 @@ export function AssistantChatTab({
     }
   };
 
+  const isInternalThreadDrag = (dt: DataTransfer | null): boolean => {
+    if (draggingThreadRef.current) return true;
+    if (!dt) return false;
+    return Array.from(dt.types ?? []).includes("application/x-codex-hub-thread");
+  };
+
   const handleDrop = (e: DragEvent<HTMLDivElement>) => {
     e.preventDefault();
     setIsDragging(false);
+    setIsThreadDropOver(false);
+
+    // Ưu tiên ref nội bộ (phòng WKWebView macOS làm rỗng custom MIME khi drop).
+    let droppedThread = draggingThreadRef.current;
+    draggingThreadRef.current = null;
+    if (!droppedThread) {
+      const rawJson = e.dataTransfer?.getData("application/x-codex-hub-thread");
+      if (rawJson) {
+        try {
+          const parsed = JSON.parse(rawJson) as {
+            threadId?: string;
+            title?: string;
+            messageCount?: number;
+          };
+          if (parsed.threadId) {
+            droppedThread = {
+              threadId: parsed.threadId,
+              title: parsed.title || parsed.threadId,
+              messageCount: parsed.messageCount ?? 0,
+            };
+          }
+        } catch {
+          // Bỏ qua lỗi parse.
+        }
+      }
+    }
+    if (!droppedThread) {
+      const plain = e.dataTransfer?.getData("text/plain") ?? "";
+      if (plain.startsWith("codex-hub-thread:")) {
+        const tid = plain.slice("codex-hub-thread:".length).trim();
+        const found = threads.find((th) => th.threadId === tid);
+        if (found) {
+          droppedThread = {
+            threadId: found.threadId,
+            title: found.title,
+            messageCount: found.messageCount,
+          };
+        }
+      }
+    }
+    if (droppedThread) {
+      attachReferencedThread(droppedThread);
+      window.setTimeout(() => textareaRef.current?.focus(), 20);
+      return;
+    }
+
     if (e.dataTransfer?.files?.length) {
       void addImageFiles(e.dataTransfer.files);
     }
@@ -2494,6 +2863,17 @@ export function AssistantChatTab({
       switch (cmd) {
         case "new":
           startDraftChat(activeProject?.id ?? null);
+          return true;
+        case "fork":
+          if (!activeThreadId) {
+            notify(
+              isVi
+                ? "Chưa có cuộc trò chuyện nào để fork."
+                : "No active conversation to fork.",
+            );
+            return true;
+          }
+          await handleForkThread(activeThreadId, arg ? { title: arg } : undefined);
           return true;
         case "stop":
           if (isActiveThreadRunning) {
@@ -2757,6 +3137,8 @@ export function AssistantChatTab({
       securityFullAccess,
       onRefreshConfig,
       insertTriggerIntoComposer,
+      activeThreadId,
+      handleForkThread,
     ],
   );
 
@@ -2779,13 +3161,20 @@ export function AssistantChatTab({
       bypassQueue?: boolean;
       imagesOverride?: DesktopImageInput[];
       skillsOverride?: string[];
+      referencedFilesOverride?: string[];
+      referencedThreadsOverride?: string[];
       targetThreadOverride?: string;
       isRetry?: boolean;
     },
   ) => {
     const raw = (overrideText ?? composerText).trim();
     const imagesDraft = opts?.imagesOverride ?? pendingImages;
-    if (!raw && imagesDraft.length === 0) return;
+    const filesDraft = opts?.referencedFilesOverride ?? referencedFiles;
+    const threadsDraft =
+      opts?.referencedThreadsOverride ?? referencedThreads.map((x) => x.threadId);
+    if (!raw && imagesDraft.length === 0 && filesDraft.length === 0 && threadsDraft.length === 0) {
+      return;
+    }
 
     if (!opts?.bypassQueue && !opts?.isRetry && raw.startsWith("/")) {
       const handled = await executeSlashCommand(raw);
@@ -2812,6 +3201,8 @@ export function AssistantChatTab({
         text: raw,
         images: [...imagesDraft],
         skills: [...(opts?.skillsOverride ?? selectedSkills)],
+        referencedFiles: [...filesDraft],
+        referencedThreads: [...threadsDraft],
         createdAtMs: Date.now(),
       };
       manualStopThreadsRef.current.delete(targetThreadId);
@@ -2821,13 +3212,18 @@ export function AssistantChatTab({
       }));
       setComposerText("");
       setSlashDismissed(false);
+      setContextMentionDismissed(false);
       setPendingImages([]);
+      setReferencedFiles([]);
+      setReferencedThreads([]);
       textareaRef.current?.focus();
       return;
     }
 
     manualStopThreadsRef.current.delete(targetThreadId);
     const imagesToSend = [...imagesDraft];
+    const filesToSend = [...filesDraft];
+    const threadsToSend = [...threadsDraft];
     const mentionedSkills = extractMentionedSkills(raw, enabledSkills);
     const skillsToSend = opts?.isRetry
       ? [...(opts.skillsOverride ?? [])]
@@ -2835,30 +3231,63 @@ export function AssistantChatTab({
           new Set([...(opts?.skillsOverride ?? selectedSkills), ...mentionedSkills]),
         );
     const optimisticId = -Date.now();
-    const optimisticAttachments: ChatAttachmentItem[] = imagesToSend.map((img, idx) => ({
-      relativePath: "",
-      fileName: img.name || `image-${idx + 1}.png`,
-      kind: "image",
-      mimeType: img.mimeType || "image/png",
-      sizeBytes: 0,
-      previewUrl: img.dataUrl,
-    }));
+    const optimisticAttachments: ChatAttachmentItem[] = [
+      ...imagesToSend.map((img, idx) => ({
+        relativePath: "",
+        fileName: img.name || `image-${idx + 1}.png`,
+        kind: "image",
+        mimeType: img.mimeType || "image/png",
+        sizeBytes: 0,
+        previewUrl: img.dataUrl,
+      })),
+      ...filesToSend.map((rel) => ({
+        relativePath: rel,
+        fileName: rel.split("/").pop() || rel,
+        kind: "file_ref",
+        mimeType: "text/plain",
+        caption: rel,
+        sizeBytes: 0,
+      })),
+      ...threadsToSend.map((tid) => {
+        const meta =
+          referencedThreads.find((x) => x.threadId === tid) ??
+          threads.find((x) => x.threadId === tid);
+        return {
+          relativePath: tid,
+          fileName: meta?.title || tid,
+          kind: "thread_ref",
+          mimeType: "application/x-codex-hub-thread",
+          caption: meta ? `${meta.messageCount} tin nhắn` : null,
+          sizeBytes: meta?.messageCount ?? 0,
+        };
+      }),
+    ];
     const optimisticUser: AssistantMessageItem = {
       id: optimisticId,
       threadId: targetThreadId,
       role: "user",
       source: "desktop",
-      content: raw || (isVi ? "Hãy xem ảnh đính kèm." : "Please inspect the attached image(s)."),
+      content:
+        raw ||
+        (imagesToSend.length > 0
+          ? isVi
+            ? "Hãy xem ảnh đính kèm."
+            : "Please inspect the attached image(s)."
+          : isVi
+            ? "Hãy xem các ngữ cảnh đính kèm."
+            : "Please inspect the attached context."),
       attachments: optimisticAttachments,
       model: selectedModel,
       reasoningEffort: selectedEffort || null,
       createdAtMs: Date.now(),
-      sendStatus: optimisticAttachments.length > 0 ? "sending" : undefined,
+      sendStatus: imagesToSend.length > 0 ? "sending" : undefined,
       sendError: null,
       retryPayload: {
         message: raw,
         images: imagesToSend,
         skillNames: skillsToSend,
+        referencedFiles: filesToSend,
+        referencedThreads: threadsToSend,
       },
     };
 
@@ -2902,7 +3331,10 @@ export function AssistantChatTab({
     if (!opts?.isRetry) {
       setComposerText("");
       setSlashDismissed(false);
+      setContextMentionDismissed(false);
       setPendingImages([]);
+      setReferencedFiles([]);
+      setReferencedThreads([]);
     }
     setLocalLiveByThread((prev) => ({
       ...prev,
@@ -2933,6 +3365,8 @@ export function AssistantChatTab({
           skillNames: skillsToSend,
           images: imagesToSend,
           projectId: activeProject?.id ?? null,
+          referencedFiles: filesToSend,
+          referencedThreads: threadsToSend,
         },
         {
           onMeta: (m) => {
@@ -3069,6 +3503,8 @@ export function AssistantChatTab({
             bypassQueue: true,
             imagesOverride: next.images,
             skillsOverride: next.skills,
+            referencedFilesOverride: next.referencedFiles,
+            referencedThreadsOverride: next.referencedThreads,
             targetThreadOverride: activeThreadId,
           });
         }
@@ -3093,6 +3529,8 @@ export function AssistantChatTab({
           bypassQueue: true,
           imagesOverride: steered.images,
           skillsOverride: steered.skills,
+          referencedFilesOverride: steered.referencedFiles,
+          referencedThreadsOverride: steered.referencedThreads,
           targetThreadOverride: activeThreadId,
         });
       }, 120);
@@ -3109,6 +3547,8 @@ export function AssistantChatTab({
         bypassQueue: true,
         imagesOverride: head.images,
         skillsOverride: head.skills,
+        referencedFilesOverride: head.referencedFiles,
+        referencedThreadsOverride: head.referencedThreads,
         targetThreadOverride: activeThreadId,
       });
     }, 150);
@@ -3117,6 +3557,38 @@ export function AssistantChatTab({
   }, [activeThreadId, isActiveThreadRunning]);
 
   const handleKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (activeContextMention && slashSuggestions.length === 0) {
+      if (contextFlatOptions.length > 0) {
+        if (e.key === "ArrowDown") {
+          e.preventDefault();
+          setContextMentionIndex((i) => (i + 1) % contextFlatOptions.length);
+          return;
+        }
+        if (e.key === "ArrowUp") {
+          e.preventDefault();
+          setContextMentionIndex(
+            (i) => (i - 1 + contextFlatOptions.length) % contextFlatOptions.length,
+          );
+          return;
+        }
+        if (e.key === "Escape") {
+          e.preventDefault();
+          setContextMentionDismissed(true);
+          return;
+        }
+        if (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey)) {
+          e.preventDefault();
+          const item = contextFlatOptions[contextMentionIndex] ?? contextFlatOptions[0];
+          if (item) handleSelectContextMention(item);
+          return;
+        }
+      } else if (e.key === "Escape") {
+        e.preventDefault();
+        setContextMentionDismissed(true);
+        return;
+      }
+    }
+
     if (activeSkillMention && slashSuggestions.length === 0) {
       if (skillSuggestions.length > 0) {
         if (e.key === "ArrowDown") {
@@ -3244,7 +3716,68 @@ export function AssistantChatTab({
     return (
       <div
         key={th.threadId}
+        onPointerDown={(e) => {
+          if (isEditing || e.button !== 0) return;
+          const targetEl = e.target as HTMLElement | null;
+          if (targetEl?.closest("button, input, a")) return;
+          const startX = e.clientX;
+          const startY = e.clientY;
+          const payload = {
+            threadId: th.threadId,
+            title: th.title,
+            messageCount: th.messageCount,
+          };
+          let startedDrag = false;
+          const prevUserSelect = document.body.style.userSelect;
+          const cleanup = () => {
+            window.removeEventListener("pointermove", onMove);
+            window.removeEventListener("pointerup", onUp);
+            window.removeEventListener("pointercancel", onCancel);
+            document.body.style.userSelect = prevUserSelect;
+            draggingThreadRef.current = null;
+            setPointerDraggedThread(null);
+            setIsThreadDropOver(false);
+          };
+          const isOverChatMain = (cx: number, cy: number) => {
+            const rect = chatMainRef.current?.getBoundingClientRect();
+            if (!rect) return false;
+            return cx >= rect.left && cx <= rect.right && cy >= rect.top && cy <= rect.bottom;
+          };
+          const onMove = (ev: PointerEvent) => {
+            const dist = Math.hypot(ev.clientX - startX, ev.clientY - startY);
+            if (!startedDrag && dist > 6) {
+              startedDrag = true;
+              draggingThreadRef.current = payload;
+              document.body.style.userSelect = "none";
+            }
+            if (!startedDrag) return;
+            setPointerDraggedThread({ ...payload, x: ev.clientX, y: ev.clientY });
+            setIsThreadDropOver(isOverChatMain(ev.clientX, ev.clientY));
+          };
+          const onUp = (ev: PointerEvent) => {
+            const overMain = startedDrag && isOverChatMain(ev.clientX, ev.clientY);
+            cleanup();
+            if (startedDrag) {
+              suppressNextThreadClickRef.current = true;
+              window.setTimeout(() => {
+                suppressNextThreadClickRef.current = false;
+              }, 150);
+              if (overMain) {
+                attachReferencedThread(payload);
+                window.setTimeout(() => textareaRef.current?.focus(), 20);
+              }
+            }
+          };
+          const onCancel = () => {
+            cleanup();
+          };
+          window.addEventListener("pointermove", onMove);
+          window.addEventListener("pointerup", onUp);
+          window.addEventListener("pointercancel", onCancel);
+        }}
         className={`chat-thread-item ${isSelected ? "active" : ""} ${
+          pointerDraggedThread?.threadId === th.threadId ? "is-pointer-dragging" : ""
+        } ${
           isThreadRunning ? "is-running" : ""
         } ${confirmDeleteId === th.threadId ? "is-confirming" : ""} ${
           contextMenu?.threadId === th.threadId ? "is-context-open" : ""
@@ -3257,6 +3790,10 @@ export function AssistantChatTab({
           setContextMenu({ threadId: th.threadId, x: e.clientX, y: e.clientY });
         }}
         onClick={() => {
+          if (suppressNextThreadClickRef.current) {
+            suppressNextThreadClickRef.current = false;
+            return;
+          }
           if (!isEditing) {
             setActiveThreadId(th.threadId);
             setSidePaneFullView(false);
@@ -3403,9 +3940,19 @@ export function AssistantChatTab({
       } ${isDragging ? "dragging" : ""}`}
       onDragOver={(e) => {
         e.preventDefault();
-        setIsDragging(true);
+        if (isInternalThreadDrag(e.dataTransfer)) {
+          setIsThreadDropOver(true);
+          setIsDragging(false);
+        } else {
+          setIsDragging(true);
+        }
       }}
-      onDragLeave={() => setIsDragging(false)}
+      onDragLeave={(e) => {
+        if (!e.currentTarget.contains(e.relatedTarget as Node)) {
+          setIsDragging(false);
+          setIsThreadDropOver(false);
+        }
+      }}
       onDrop={handleDrop}
     >
       {/* Cột trái: Danh sách luồng hội thoại hợp nhất */}
@@ -3712,7 +4259,7 @@ export function AssistantChatTab({
       </aside>
 
       {/* Cột phải: Khung hội thoại */}
-      <section className="chat-main">
+      <section ref={chatMainRef} className="chat-main">
         {/* Header tối giản */}
         <header className="chat-header">
           <div className="chat-header-title">
@@ -3769,6 +4316,21 @@ export function AssistantChatTab({
                     ? `${otherThreadAsyncJobs.length} tác vụ nền`
                     : `${otherThreadAsyncJobs.length} bg task`}
                 </span>
+              </button>
+            )}
+            {activeThread && messages.length > 0 && (
+              <button
+                type="button"
+                className="chat-icon-btn"
+                title={
+                  isVi
+                    ? "Fork cuộc trò chuyện ra chat mới (/fork)"
+                    : "Fork conversation to new chat (/fork)"
+                }
+                aria-label={isVi ? "Fork cuộc trò chuyện" : "Fork conversation"}
+                onClick={() => void handleForkThread(activeThread.threadId)}
+              >
+                <GitFork size={14} />
               </button>
             )}
             {!sidePaneOpen && (
@@ -3885,6 +4447,8 @@ export function AssistantChatTab({
                     void handleSend(payload.message, {
                       imagesOverride: payload.images,
                       skillsOverride: payload.skillNames,
+                      referencedFilesOverride: payload.referencedFiles,
+                      referencedThreadsOverride: payload.referencedThreads,
                       targetThreadOverride: failedMsg.threadId,
                       isRetry: true,
                     });
@@ -3893,6 +4457,16 @@ export function AssistantChatTab({
                     setMessages((prev) => prev.filter((item) => item.id !== msgId));
                   }}
                   onOpenFileLink={handleOpenFileLink}
+                  onOpenThreadRef={(tid) => {
+                    const found = threads.find((th) => th.threadId === tid);
+                    setActiveThreadId(tid);
+                    setSidePaneFullView(false);
+                    if (found) setSelectedProjectId(found.projectId ?? null);
+                  }}
+                  onForkFromMessage={(msgId) => {
+                    if (!activeThreadId) return;
+                    void handleForkThread(activeThreadId, { upToMessageId: msgId });
+                  }}
                   onViewChanges={handleViewChanges}
                 />
               ))
@@ -4054,7 +4628,23 @@ export function AssistantChatTab({
             onHover={setSlashIndex}
             onSelect={handleSelectSlashItem}
           />
-          {activeSkillMention && slashSuggestions.length === 0 && (
+          {activeContextMention && slashSuggestions.length === 0 && (
+            <ContextMentionPalette
+              tab={contextMentionTab}
+              onTabChange={setContextMentionTab}
+              hasActiveProject={Boolean(activeProject)}
+              loadingFiles={loadingContextFiles}
+              files={contextFileSuggestions}
+              threads={contextThreadSuggestions}
+              projectsById={projectsById}
+              activeIndex={contextMentionIndex}
+              query={activeContextMention.query}
+              isVi={isVi}
+              onHover={setContextMentionIndex}
+              onSelect={handleSelectContextMention}
+            />
+          )}
+          {activeSkillMention && !activeContextMention && slashSuggestions.length === 0 && (
             <SkillMentionPalette
               skills={skillSuggestions}
               activeIndex={skillMentionIndex}
@@ -4240,10 +4830,59 @@ export function AssistantChatTab({
                     </div>
                   )}
                   <div
-                    className={`chat-composer-card${activeQueueItems.length > 0 ? " has-queue" : ""}${showProjectContextBar ? " has-top-bar" : ""}`}
+                    className={`chat-composer-card${activeQueueItems.length > 0 ? " has-queue" : ""}${showProjectContextBar ? " has-top-bar" : ""}${isThreadDropOver ? " is-thread-drop-over" : ""}`}
                   >
-            {(selectedSkills.length > 0 || pendingImages.length > 0) && (
+            {isThreadDropOver && (
+              <div className="chat-thread-drop-banner">
+                <MessageSquare size={13} />
+                <span>
+                  {isVi
+                    ? "Thả để đính kèm ngữ cảnh cuộc trò chuyện này"
+                    : "Drop to attach this conversation as context"}
+                </span>
+              </div>
+            )}
+            {(selectedSkills.length > 0 ||
+              pendingImages.length > 0 ||
+              referencedFiles.length > 0 ||
+              referencedThreads.length > 0) && (
               <div className="chat-chips-row">
+                {referencedFiles.map((rel) => (
+                  <span key={`ref-f:${rel}`} className="chat-chip file-ref" title={rel}>
+                    <FileText size={11} />
+                    <span className="chat-chip-label mono">{rel}</span>
+                    <button
+                      type="button"
+                      className="chat-icon-btn"
+                      aria-label={isVi ? "Gỡ tệp" : "Remove file"}
+                      onClick={() => setReferencedFiles((prev) => prev.filter((p) => p !== rel))}
+                    >
+                      <X size={11} />
+                    </button>
+                  </span>
+                ))}
+                {referencedThreads.map((th) => (
+                  <span
+                    key={`ref-t:${th.threadId}`}
+                    className="chat-chip thread-ref"
+                    title={`${th.title} (${th.messageCount} ${isVi ? "tin" : "msg"})`}
+                  >
+                    <MessageSquare size={11} />
+                    <span className="chat-chip-label">{th.title}</span>
+                    <button
+                      type="button"
+                      className="chat-icon-btn"
+                      aria-label={isVi ? "Gỡ hội thoại" : "Remove conversation"}
+                      onClick={() =>
+                        setReferencedThreads((prev) =>
+                          prev.filter((item) => item.threadId !== th.threadId),
+                        )
+                      }
+                    >
+                      <X size={11} />
+                    </button>
+                  </span>
+                ))}
                 {selectedSkills.map((sk) => (
                   <span key={sk} className="chat-chip skill">
                     <Sparkles size={11} /> ${sk}
@@ -4284,6 +4923,7 @@ export function AssistantChatTab({
                 setComposerCaret(e.target.selectionStart ?? e.target.value.length);
                 setSlashDismissed(false);
                 setSkillMentionDismissed(false);
+                setContextMentionDismissed(false);
               }}
               onClick={(e) => {
                 setComposerCaret(e.currentTarget.selectionStart ?? composerText.length);
@@ -4360,6 +5000,16 @@ export function AssistantChatTab({
                       >
                         <Folder size={15} />
                         <span>{t("assistant.chat.plusFolder")}</span>
+                      </button>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        className="plus-menu-row"
+                        onClick={() => insertTriggerIntoComposer("@")}
+                      >
+                        <FileText size={15} />
+                        <span>{t("assistant.chat.plusRefs")}</span>
+                        <span className="plus-menu-kbd mono">@</span>
                       </button>
                       <button
                         type="button"
@@ -4493,7 +5143,10 @@ export function AssistantChatTab({
 
                 {isActiveThreadRunning ? (
                   <div className="row" style={{ gap: 6 }}>
-                    {(composerText.trim() || pendingImages.length > 0) && (
+                    {(composerText.trim() ||
+                      pendingImages.length > 0 ||
+                      referencedFiles.length > 0 ||
+                      referencedThreads.length > 0) && (
                       <button
                         type="button"
                         className="chat-send-circle queue"
@@ -4520,7 +5173,12 @@ export function AssistantChatTab({
                     className="chat-send-circle"
                     title={t("assistant.chat.send")}
                     aria-label={t("assistant.chat.send")}
-                    disabled={!composerText.trim() && pendingImages.length === 0}
+                    disabled={
+                      !composerText.trim() &&
+                      pendingImages.length === 0 &&
+                      referencedFiles.length === 0 &&
+                      referencedThreads.length === 0
+                    }
                     onClick={() => void handleSend()}
                   >
                     <ArrowUp size={15} />
@@ -4618,6 +5276,9 @@ export function AssistantChatTab({
             onRename={(target) => {
               setEditingThreadId(target.threadId);
               setEditingTitle(target.title);
+            }}
+            onFork={(target) => {
+              void handleForkThread(target.threadId);
             }}
             onCopy={(text, label) => {
               void navigator.clipboard
@@ -4815,6 +5476,20 @@ export function AssistantChatTab({
               </button>
             </div>
           </div>
+        </div>
+      )}
+
+      {/* Ghost badge nổi khi đang kéo hội thoại từ sidebar thả vào khung chat */}
+      {pointerDraggedThread && (
+        <div
+          className="chat-thread-drag-ghost"
+          style={{
+            left: pointerDraggedThread.x + 12,
+            top: pointerDraggedThread.y + 12,
+          }}
+        >
+          <MessageSquare size={13} />
+          <span>{pointerDraggedThread.title}</span>
         </div>
       )}
 

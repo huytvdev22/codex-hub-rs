@@ -1214,6 +1214,7 @@ textarea.input {
 
 .skill-mention-source {
   flex-shrink: 0;
+  margin-left: auto;
   font-size: 11.5px;
   color: var(--text-tertiary);
   opacity: 0.78;
@@ -1225,4 +1226,64 @@ textarea.input {
   padding: 10px 12px;
   font-size: 12px;
   color: var(--text-tertiary);
+}
+
+/* Context Mention Palette khi gõ `@` (tệp dự án & cuộc trò chuyện) */
+.context-mention-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--border-light);
+  background: var(--bg-elevated);
+}
+
+.context-mention-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.context-mention-tab {
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  font-weight: 500;
+  padding: 3px 8px;
+  border-radius: 6px;
+  cursor: pointer;
+  transition: background var(--duration-micro) var(--ease-enter), color var(--duration-micro) var(--ease-enter);
+}
+
+.context-mention-tab:hover {
+  background: var(--bg-control-hover);
+  color: var(--text-primary);
+}
+
+.context-mention-tab.active {
+  background: var(--primary-soft);
+  color: var(--primary);
+}
+
+.context-mention-hint {
+  font-size: 10.5px;
+  color: var(--text-tertiary);
+  white-space: nowrap;
+}
+
+.context-mention-group-label {
+  font-size: 10.5px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-tertiary);
+  padding: 6px 10px 2px;
+}
+
+.context-mention-truncate {
+  max-width: 280px;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }

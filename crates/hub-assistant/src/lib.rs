@@ -381,6 +381,8 @@ pub struct AssistantChatOptions<'a> {
     pub model_override: Option<&'a str>,
     pub reasoning_effort: Option<&'a str>,
     pub extra_instructions: Option<&'a str>,
+    /// Ngữ cảnh tham chiếu trực tiếp từ `@file` / `@conversation` (không lưu vào bong bóng user trong SQLite).
+    pub referenced_context: Option<&'a str>,
     /// Ngữ cảnh kênh giao tiếp (ví dụ Telegram `chat_id`, `topic_id`, thư mục `inbox`/`memory`).
     pub channel_context: Option<&'a str>,
     /// Nguồn gọi (`"telegram"` | `"desktop"` | `"cron"` | `"api"`).
@@ -420,6 +422,10 @@ impl std::fmt::Debug for AssistantChatOptions<'_> {
             .field("model_override", &self.model_override)
             .field("reasoning_effort", &self.reasoning_effort)
             .field("extra_instructions", &self.extra_instructions)
+            .field(
+                "referenced_context_len",
+                &self.referenced_context.map(str::len),
+            )
             .field("channel_context", &self.channel_context)
             .field("source", &self.source)
             .field("images_len", &self.images.len())
@@ -1592,13 +1598,20 @@ impl AssistantService {
             .extra_instructions
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        // User-first (đối chiếu ConversationScenarioBuilder): đặt yêu cầu thật lên đầu, skill kích hoạt theo sau.
-        let turn_input = match extra_skill_block {
-            Some(extra) => {
-                format!("{prompt}\n\n[Skill được người dùng kích hoạt trực tiếp cho lượt này]:\n{extra}")
-            }
-            None => prompt.to_string(),
-        };
+        let ref_ctx_block = opts
+            .referenced_context
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        // User-first (đối chiếu ConversationScenarioBuilder): đặt yêu cầu thật lên đầu, ngữ cảnh @mention & skill kích hoạt theo sau.
+        let mut turn_input = prompt.to_string();
+        if let Some(ref_ctx) = ref_ctx_block {
+            turn_input.push_str("\n\n");
+            turn_input.push_str(ref_ctx);
+        }
+        if let Some(extra) = extra_skill_block {
+            turn_input.push_str("\n\n[Skill được người dùng kích hoạt trực tiếp cho lượt này]:\n");
+            turn_input.push_str(extra);
+        }
 
         let base_catalog = if cfg.codex_mcp_enabled {
             self.get_or_discover_mcp_tools().await

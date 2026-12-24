@@ -20,7 +20,7 @@ pub use assistant_chat_routes::{
     ROUTE_ADMIN_ASST_CHAT_STOP, ROUTE_ADMIN_ASST_EVENTS, ROUTE_ADMIN_ASST_MEDIA,
     ROUTE_ADMIN_ASST_MEMORY_REMEMBER, ROUTE_ADMIN_ASST_MEMORY_SEARCH, ROUTE_ADMIN_ASST_SCHEDULES,
     ROUTE_ADMIN_ASST_SCHEDULE_ITEM, ROUTE_ADMIN_ASST_SCHEDULE_RUN,
-    ROUTE_ADMIN_ASST_SCHEDULE_TOGGLE, ROUTE_ADMIN_ASST_THREAD_CREATE,
+    ROUTE_ADMIN_ASST_SCHEDULE_TOGGLE, ROUTE_ADMIN_ASST_THREAD_CREATE, ROUTE_ADMIN_ASST_THREAD_FORK,
     ROUTE_ADMIN_ASST_THREAD_MESSAGES, ROUTE_ADMIN_ASST_THREAD_PATCH,
 };
 use axum::extract::{DefaultBodyLimit, Request, State};
@@ -565,6 +565,10 @@ pub fn build_router(state: ApiAppState) -> Router {
             ROUTE_ADMIN_ASSISTANT_THREAD_DELETE,
             delete(ecosystem_routes::admin_delete_assistant_thread)
                 .patch(assistant_chat_routes::admin_update_assistant_thread),
+        )
+        .route(
+            ROUTE_ADMIN_ASST_THREAD_FORK,
+            post(assistant_chat_routes::admin_fork_assistant_thread),
         )
         .route(
             ROUTE_ADMIN_ASST_THREAD_MESSAGES,

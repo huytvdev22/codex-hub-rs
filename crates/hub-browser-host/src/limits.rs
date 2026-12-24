@@ -181,24 +181,45 @@ fn local_tz_offset_ms() -> i64 {
             let s = String::from_utf8_lossy(&out.stdout);
             parse_tz_offset_str(s.trim()).unwrap_or(0)
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            let Ok(out) = hub_core::silent_command("powershell")
+                .args(["-NoProfile", "-Command", "Get-Date -Format zzz"])
+                .output()
+            else {
+                return 0;
+            };
+            if !out.status.success() {
+                return 0;
+            }
+            let s = String::from_utf8_lossy(&out.stdout);
+            parse_tz_offset_str(s.trim()).unwrap_or(0)
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             0
         }
     })
 }
 
+#[cfg_attr(not(any(unix, windows)), allow(dead_code))]
 fn parse_tz_offset_str(raw: &str) -> Option<i64> {
-    if raw.len() != 5 {
+    let trimmed = raw.trim();
+    let normalized = if trimmed.len() == 6 && trimmed.as_bytes()[3] == b':' {
+        format!("{}{}", &trimmed[0..3], &trimmed[4..6])
+    } else {
+        trimmed.to_string()
+    };
+    if normalized.len() != 5 {
         return None;
     }
-    let sign = match raw.as_bytes()[0] {
+    let sign = match normalized.as_bytes()[0] {
         b'+' => 1i64,
         b'-' => -1i64,
         _ => return None,
     };
-    let hours: i64 = raw[1..3].parse().ok()?;
-    let mins: i64 = raw[3..5].parse().ok()?;
+    let hours: i64 = normalized[1..3].parse().ok()?;
+    let mins: i64 = normalized[3..5].parse().ok()?;
     if hours > 23 || mins > 59 {
         return None;
     }
@@ -815,6 +836,14 @@ mod tests {
         let exact_0527 = now_0527_utc - (now_0527_utc % 86_400_000) + (5 * 60 + 27) * 60_000;
         let plus7 = 7 * 3_600_000i64;
         assert_eq!(parse_tz_offset_str("+0700"), Some(plus7));
+        assert_eq!(parse_tz_offset_str("+07:00"), Some(plus7));
+        assert_eq!(
+            parse_tz_offset_str("-05:30"),
+            Some(-((5 * 60 + 30) * 60_000))
+        );
+        assert_eq!(parse_tz_offset_str("+2400"), None);
+        assert_eq!(parse_tz_offset_str("07:00"), None);
+        assert_eq!(parse_tz_offset_str("invalid"), None);
         assert_eq!(
             parse_quota_reset_at_ms_with_tz_offset("Resets at 12:50 PM", exact_0527, plus7),
             Some(exact_0527 + 23 * 60_000)

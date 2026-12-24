@@ -28,6 +28,13 @@ export const SLASH_COMMANDS: SlashCommandDef[] = [
     descEn: "Start a new conversation",
   },
   {
+    name: "fork",
+    argsHint: "[tiêu đề]",
+    group: "chat",
+    descVi: "Nhân bản cuộc trò chuyện hiện tại ra chat mới",
+    descEn: "Fork current conversation into a new chat",
+  },
+  {
     name: "stop",
     group: "chat",
     descVi: "Dừng lượt xử lý đang chạy",
