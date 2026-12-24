@@ -1906,17 +1906,17 @@ impl AssistantService {
             let out = match out {
                 Ok(v) => v,
                 Err(err) => {
-                    // Lưu lại tiến độ tool/steps dở dang vào SQLite khi người dùng dừng hoặc lỗi giữa chừng
-                    // để UI không mất kết quả và lượt sau ("check tiếp") AI vẫn nhớ các bước đã chạy.
-                    if !tool_events.is_empty()
+                    let err_lower = err.to_string().to_lowercase();
+                    let is_cancel = err_lower.contains("cancel")
+                        || err_lower.contains("đã hủy")
+                        || err_lower.contains("bị hủy")
+                        || err_lower.contains("đã dừng");
+                    let has_partial = !tool_events.is_empty()
                         || !active_steps.is_empty()
-                        || !collected_assistant_atts.is_empty()
-                    {
-                        let err_lower = err.to_string().to_lowercase();
-                        let is_cancel = err_lower.contains("cancel")
-                            || err_lower.contains("đã hủy")
-                            || err_lower.contains("bị hủy")
-                            || err_lower.contains("đã dừng");
+                        || !collected_assistant_atts.is_empty();
+                    // Lưu lại thông báo dừng chủ động (hoặc tiến độ tool/steps dở dang) vào SQLite
+                    // để UI luôn hiển thị rõ "Bạn đã dừng câu trả lời." kể cả sau khi tải lại thread.
+                    if is_cancel || has_partial {
                         let partial_changed_files = if !tool_events.is_empty() {
                             git_snap_before.as_ref().and_then(|before| {
                                 capture_workspace_git_snapshot(&workspace)
@@ -1925,12 +1925,18 @@ impl AssistantService {
                         } else {
                             None
                         };
-                        let summary_json = build_tool_summary_json(
-                            &active_steps,
-                            &tool_events,
-                            partial_changed_files.as_deref(),
-                        );
-                        let partial_text = if is_cancel {
+                        let summary_json = if has_partial {
+                            build_tool_summary_json(
+                                &active_steps,
+                                &tool_events,
+                                partial_changed_files.as_deref(),
+                            )
+                        } else {
+                            None
+                        };
+                        let partial_text = if is_cancel && !has_partial {
+                            "Bạn đã dừng câu trả lời.".to_string()
+                        } else if is_cancel {
                             format!(
                                 "Đã dừng giữa chừng (đã chạy {} lệnh/công cụ). Nhắn \"check tiếp\" hoặc \"tiếp tục\" để AI làm tiếp từ tiến độ này.",
                                 tool_events.len()
@@ -3961,6 +3967,69 @@ mod tests {
         assert_eq!(history[0].content, "Xin chào");
         assert_eq!(history[1].role, NormalizedTurnRole::Assistant);
         assert_eq!(history[1].content, "Chào bạn!");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn persists_manual_stop_notice_even_without_tool_calls() {
+        struct CancelProvider;
+        #[async_trait::async_trait]
+        impl WebTextTurnProvider for CancelProvider {
+            fn provider_id(&self) -> ProviderId {
+                ProviderId::Gemini
+            }
+            fn origin_url(&self) -> &'static str {
+                "https://gemini.google.com"
+            }
+            async fn run_text_turn(
+                &self,
+                _s: &AcquiredSurfaceDescriptor,
+                _i: WebTextTurnInput,
+            ) -> Result<WebTextTurnOutput, HubError> {
+                Err(HubError::Upstream("Turn cancelled by user".to_string()))
+            }
+        }
+
+        let tmp = std::env::temp_dir().join(format!("codex-hub-stop-msg-{}", Uuid::new_v4()));
+        let profiles = ProfileStore::new(&tmp);
+        profiles
+            .create_profile(ProviderId::Gemini, "main", Some("Main"))
+            .expect("profile");
+        let limits = LimitStore::new(&tmp);
+        let failover =
+            ProfileFailoverCoordinator::new(profiles, limits.clone(), FailoverSettings::default());
+        let engine = Arc::new(WebTurnEngine::new(
+            Arc::new(MockHost),
+            failover,
+            limits,
+            ModelCatalogStore::new(&tmp),
+            TelemetryStore::new(&tmp),
+            TurnEngineConfig::default(),
+        ));
+        engine.register_text_provider(Arc::new(CancelProvider));
+
+        let svc = AssistantService::new(&tmp, engine);
+        let res = svc
+            .run_text_chat_with_options(
+                "stop-test",
+                "Viết bài rất dài",
+                AssistantChatOptions {
+                    model_override: Some("gemini/auto"),
+                    source: Some("desktop"),
+                    ..AssistantChatOptions::default()
+                },
+            )
+            .await;
+        assert!(res.is_err());
+
+        let msgs = svc
+            .store()
+            .expect("store")
+            .list_messages("assistant:stop-test", None, 10)
+            .expect("list");
+        let last = msgs.last().expect("has assistant stop message");
+        assert_eq!(last.role, "assistant");
+        assert_eq!(last.content, "Bạn đã dừng câu trả lời.");
         let _ = fs::remove_dir_all(&tmp);
     }
 }

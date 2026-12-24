@@ -2370,36 +2370,52 @@ export function AssistantChatTab({
 
       const localTurn = localLiveByThreadRef.current[targetTid];
       if (localTurn) {
-        // Giữ lại ngay các bước/tool đã render khi bấm Stop (tránh xóa trắng giao diện).
+        // Giữ lại ngay các bước/tool đã render hoặc chèn thông báo dừng chủ động (tránh xóa trắng giao diện).
         const hasPartial =
           localTurn.tools.length > 0 ||
           localTurn.steps.length > 0 ||
           localTurn.attachments.length > 0;
-        if (hasPartial && activeThreadIdRef.current === targetTid) {
-          const toolSummary =
-            localTurn.steps.length > 0
+        const shouldShowStopNotice = !opts?.isSteer && activeThreadIdRef.current === targetTid;
+        const stoppedTempId = -Date.now();
+        if (shouldShowStopNotice) {
+          const toolSummary = hasPartial
+            ? localTurn.steps.length > 0
               ? JSON.stringify({
                   version: 2,
                   steps: localTurn.steps,
                   tools: localTurn.tools,
                 })
-              : JSON.stringify(localTurn.tools);
-          const partialMsg: AssistantMessageItem = {
-            id: -Date.now(),
+              : JSON.stringify(localTurn.tools)
+            : null;
+          const stoppedMsg: AssistantMessageItem = {
+            id: stoppedTempId,
             threadId: targetTid,
             role: "assistant",
             source: localTurn.source || "desktop",
-            content: isVi
-              ? `Đã dừng giữa chừng (đã chạy ${localTurn.tools.length} lệnh/công cụ). Nhắn "check tiếp" hoặc "tiếp tục" để AI làm tiếp từ tiến độ này.`
-              : `Stopped mid-turn (${localTurn.tools.length} tool call(s) completed). Send "continue" to resume from this progress.`,
+            content: hasPartial
+              ? isVi
+                ? `Đã dừng giữa chừng (đã chạy ${localTurn.tools.length} lệnh/công cụ). Nhắn "check tiếp" hoặc "tiếp tục" để AI làm tiếp từ tiến độ này.`
+                : `Stopped mid-turn (${localTurn.tools.length} tool call(s) completed). Send "continue" to resume from this progress.`
+              : isVi
+                ? "Bạn đã dừng câu trả lời."
+                : "You stopped this response.",
             toolSummary,
-            attachments: localTurn.attachments,
+            attachments: hasPartial ? localTurn.attachments : [],
             model: localTurn.model || null,
             reasoningEffort: null,
             workedMs: Math.max(0, Date.now() - localTurn.startedAtMs),
             createdAtMs: Date.now(),
           };
-          setMessages((prev) => [...prev.filter((m) => m.id > 0), partialMsg]);
+          setMessages((prev) => [
+            ...prev
+              .filter((m) => m.id > 0)
+              .map((m) =>
+                m.role === "user" && m.sendStatus === "sending"
+                  ? { ...m, sendStatus: undefined, sendError: null }
+                  : m,
+              ),
+            stoppedMsg,
+          ]);
         }
 
         abortByThreadRef.current.get(targetTid)?.abort();
@@ -2413,20 +2429,28 @@ export function AssistantChatTab({
           delete next[targetTid];
           return next;
         });
-        if (hasPartial && activeThreadIdRef.current === targetTid) {
+        if (shouldShowStopNotice) {
           window.setTimeout(() => {
             if (activeThreadIdRef.current !== targetTid) return;
             void hubApi
               .listAssistantMessages(targetTid, undefined, 10)
               .then((res) => {
                 if (activeThreadIdRef.current !== targetTid) return;
+                const hasServerStopMsg = res.data.some(
+                  (m) =>
+                    m.role === "assistant" &&
+                    (m.content.includes("Bạn đã dừng câu trả lời") ||
+                      m.content.includes("Đã dừng giữa chừng")),
+                );
                 setMessages((prev) => {
-                  const clean = prev.filter((m) => m.id > 0);
-                  return mergeMessagesById(clean, res.data);
+                  const base = hasServerStopMsg
+                    ? prev.filter((m) => m.id > 0)
+                    : prev.filter((m) => m.id > 0 || m.id === stoppedTempId);
+                  return mergeMessagesById(base, res.data);
                 });
               })
               .catch(() => undefined);
-          }, 400);
+          }, 500);
         }
         return;
       }
@@ -2436,6 +2460,18 @@ export function AssistantChatTab({
         await hubApi
           .stopAssistantChat(remoteTurn.turnId)
           .catch((e: unknown) => notify((e as Error).message));
+        if (!opts?.isSteer && activeThreadIdRef.current === targetTid) {
+          window.setTimeout(() => {
+            if (activeThreadIdRef.current !== targetTid) return;
+            void hubApi
+              .listAssistantMessages(targetTid, undefined, 10)
+              .then((res) => {
+                if (activeThreadIdRef.current !== targetTid) return;
+                setMessages((prev) => mergeMessagesById(prev.filter((m) => m.id > 0), res.data));
+              })
+              .catch(() => undefined);
+          }, 500);
+        }
       }
     },
     [remoteLiveByThread, notify, isVi],
@@ -2964,6 +3000,14 @@ export function AssistantChatTab({
             }
           },
           onError: (msg) => {
+            if (manualStopThreadsRef.current.has(targetThreadId)) {
+              setMessages((prev) =>
+                prev.map((item) =>
+                  item.id === optimisticId ? { ...item, sendStatus: undefined, sendError: null } : item,
+                ),
+              );
+              return;
+            }
             markOptimisticError(msg);
             notify(t("assistant.chat.sendErr").replace("{e}", msg));
           },
@@ -2972,9 +3016,23 @@ export function AssistantChatTab({
       );
     } catch (e) {
       if ((e as Error).name !== "AbortError") {
-        const errMsg = (e as Error).message;
-        markOptimisticError(errMsg);
-        notify(t("assistant.chat.sendErr").replace("{e}", errMsg));
+        if (manualStopThreadsRef.current.has(targetThreadId)) {
+          setMessages((prev) =>
+            prev.map((item) =>
+              item.id === optimisticId ? { ...item, sendStatus: undefined, sendError: null } : item,
+            ),
+          );
+        } else {
+          const errMsg = (e as Error).message;
+          markOptimisticError(errMsg);
+          notify(t("assistant.chat.sendErr").replace("{e}", errMsg));
+        }
+      } else if (manualStopThreadsRef.current.has(targetThreadId)) {
+        setMessages((prev) =>
+          prev.map((item) =>
+            item.id === optimisticId ? { ...item, sendStatus: undefined, sendError: null } : item,
+          ),
+        );
       } else {
         markOptimisticError(isVi ? "Đã hủy gửi." : "Send cancelled.");
       }
