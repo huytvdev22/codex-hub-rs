@@ -1,6 +1,7 @@
 import { useEffect, useRef } from "react";
-import { FileText, MessageSquare } from "lucide-react";
+import { MessageSquare } from "lucide-react";
 import type { AssistantProjectItem, AssistantThread, ProjectTreeEntry } from "../lib/api";
+import { FileTypeIcon } from "./FileTypeIcon";
 
 export type ContextMentionTab = "all" | "files" | "threads";
 
@@ -48,6 +49,13 @@ function formatShortTime(tsMs: number, isVi: boolean): string {
   if (diffHr < 24) return isVi ? `${diffHr}g` : `${diffHr}h`;
   const diffDay = Math.floor(diffHr / 24);
   return isVi ? `${diffDay}n` : `${diffDay}d`;
+}
+
+function formatCompactBytes(bytes: number): string {
+  if (!bytes || bytes <= 0) return "";
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
 export function filterContextFiles(
@@ -232,10 +240,12 @@ export function ContextMentionPalette({
                       onSelect({ kind: "file", entry });
                     }}
                   >
-                    <FileText size={14} className="skill-mention-icon" />
+                    <FileTypeIcon name={entry.name} size={14} />
                     <span className="skill-mention-name">{entry.name}</span>
                     {dirHint && <span className="skill-mention-desc mono">{dirHint}</span>}
-                    <span className="skill-mention-source">{isVi ? "Tệp" : "File"}</span>
+                    <span className="skill-mention-source mono">
+                      {formatCompactBytes(entry.sizeBytes) || (isVi ? "Tệp" : "File")}
+                    </span>
                   </button>
                 );
               })

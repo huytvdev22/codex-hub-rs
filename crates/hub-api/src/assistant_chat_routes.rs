@@ -413,12 +413,33 @@ fn collect_skill_instructions(
 }
 
 const MAX_REF_FILES: usize = 8;
-const MAX_REF_FILE_CHARS: usize = 6_000;
-const MAX_REF_FILES_TOTAL_CHARS: usize = 24_000;
 const MAX_REF_THREADS: usize = 5;
 const MAX_REF_THREAD_MESSAGES: usize = 40;
 const MAX_REF_THREAD_MSG_CHARS: usize = 1_500;
 const MAX_REF_THREADS_TOTAL_CHARS: usize = 24_000;
+
+fn format_compact_bytes(bytes: u64) -> String {
+    if bytes == 0 {
+        return "0 B".to_string();
+    }
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
+    if bytes < 1024 * 1024 {
+        return format!("{:.1} KB", bytes as f64 / 1024.0);
+    }
+    format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+}
+
+fn is_image_ref_path(path: &FsPath) -> bool {
+    matches!(
+        path.extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .as_deref(),
+        Some("png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "svg" | "ico")
+    )
+}
 
 fn truncate_chars_with_marker(s: &str, max_chars: usize) -> (String, bool) {
     let mut chars = s.chars();
@@ -533,12 +554,9 @@ fn collect_referenced_context(
             }
 
             let mut seen_rel = std::collections::BTreeSet::new();
-            let mut file_blocks = Vec::new();
-            let mut total_file_chars = 0usize;
+            let mut file_lines = Vec::new();
             for cand in candidates {
-                if file_blocks.len() >= MAX_REF_FILES
-                    || total_file_chars >= MAX_REF_FILES_TOTAL_CHARS
-                {
+                if file_lines.len() >= MAX_REF_FILES {
                     break;
                 }
                 let Some((canon_path, rel)) = resolve_safe_referenced_file(&canon_root, &cand)
@@ -553,29 +571,15 @@ fn collect_referenced_context(
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_else(|| rel.clone());
-                let raw_bytes = match fs::read(&canon_path) {
-                    Ok(b) => b,
-                    Err(_) => continue,
-                };
-                let is_binary = raw_bytes.iter().take(4096).any(|&b| b == 0)
-                    || std::str::from_utf8(&raw_bytes).is_err();
-                let block = if is_binary {
-                    format!("### File: `{rel}` ({size_bytes} bytes)\n[Tệp nhị phân — không trích nội dung văn bản]")
+                let size_label = format_compact_bytes(size_bytes);
+                let tool_hint = if is_image_ref_path(&canon_path) {
+                    "view_image"
                 } else {
-                    let text = String::from_utf8_lossy(&raw_bytes);
-                    let remaining = MAX_REF_FILES_TOTAL_CHARS.saturating_sub(total_file_chars);
-                    let budget = MAX_REF_FILE_CHARS.min(remaining);
-                    let (snippet, truncated) = truncate_chars_with_marker(&text, budget);
-                    let line_count = text.lines().count();
-                    total_file_chars += snippet.chars().count();
-                    let trunc_note = if truncated {
-                        "\n[...đã cắt bớt do quá dài — dùng công cụ `read_file` nếu cần đọc thêm phần còn lại]"
-                    } else {
-                        ""
-                    };
-                    format!("### File: `{rel}` ({line_count} dòng, {size_bytes} bytes)\n```\n{snippet}\n```{trunc_note}")
+                    "read_file"
                 };
-                file_blocks.push(block);
+                file_lines.push(format!(
+                    "- `{rel}` ({size_label}) — hãy dùng công cụ `{tool_hint}` khi cần đọc nội dung tệp này."
+                ));
                 ref_attachments.push(ChatAttachment {
                     relative_path: rel.clone(),
                     file_name,
@@ -585,10 +589,10 @@ fn collect_referenced_context(
                     size_bytes,
                 });
             }
-            if !file_blocks.is_empty() {
+            if !file_lines.is_empty() {
                 context_sections.push(format!(
-                    "[TỆP ĐƯỢC NGƯỜI DÙNG THAM CHIẾU (@file)]\n{}",
-                    file_blocks.join("\n\n")
+                    "[TỆP ĐƯỢC NGƯỜI DÙNG THAM CHIẾU (@file) — CHỈ GỬI THAM CHIẾU, KHÔNG NHÚNG NỘI DUNG]\n{}",
+                    file_lines.join("\n")
                 ));
             }
         }
@@ -1913,7 +1917,11 @@ mod tests {
 
         let ctx = ctx_opt.expect("context should be present");
         assert!(ctx.contains("src/main.rs"));
-        assert!(ctx.contains("fn main()"));
+        assert!(ctx.contains("read_file"));
+        assert!(
+            !ctx.contains("fn main()"),
+            "không được nhúng nội dung file khi mention @file"
+        );
         assert!(!ctx.contains("TOP_SECRET"));
         assert!(ctx.contains("Thiết kế kiến trúc"));
         assert!(ctx.contains("Dùng SQLite WAL cho chat"));

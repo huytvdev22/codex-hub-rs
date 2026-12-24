@@ -93,6 +93,7 @@ import {
   findActiveContextMention,
 } from "./ContextMentionPalette";
 import { DotsGridSpinner, LiveStepsCard } from "./LiveStepsCard";
+import { FileTypeIcon } from "./FileTypeIcon";
 import { ThreadContextMenu } from "./ThreadContextMenu";
 import { FileLinkTarget, MarkdownView } from "./MarkdownView";
 import { ModelThinkingPicker } from "./ModelThinkingPicker";
@@ -293,7 +294,7 @@ const MediaAttachment = memo(function MediaAttachment({
         title={att.relativePath}
         onClick={() => onOpenFileRef?.(att.relativePath)}
       >
-        <FileText size={13} />
+        <FileTypeIcon name={att.relativePath || att.fileName} size={13} />
         <span className="mono">{att.relativePath}</span>
       </button>
     );
@@ -4849,7 +4850,7 @@ export function AssistantChatTab({
               <div className="chat-chips-row">
                 {referencedFiles.map((rel) => (
                   <span key={`ref-f:${rel}`} className="chat-chip file-ref" title={rel}>
-                    <FileText size={11} />
+                    <FileTypeIcon name={rel} size={13} />
                     <span className="chat-chip-label mono">{rel}</span>
                     <button
                       type="button"
