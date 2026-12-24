@@ -1200,6 +1200,22 @@ textarea.input {
   color: var(--text-secondary);
 }
 
+.skill-mention-icon.is-skill {
+  color: #2563eb;
+}
+
+.skill-mention-icon.is-mcp {
+  color: #7c3aed;
+}
+
+:root[data-theme="dark"] .skill-mention-icon.is-skill {
+  color: #60a5fa;
+}
+
+:root[data-theme="dark"] .skill-mention-icon.is-mcp {
+  color: #c084fc;
+}
+
 .skill-mention-name {
   font-weight: 500;
   color: var(--text-primary);

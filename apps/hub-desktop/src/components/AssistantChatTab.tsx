@@ -59,6 +59,7 @@ import {
   fetchAssistantMediaBlobUrl,
   GitDiffFileItem,
   hubApi,
+  McpServer,
   ModelItem,
   pickProjectFolder,
   ProjectTreeEntry,
@@ -79,11 +80,13 @@ import {
 import { ChatMessageNavigator, ChatTurnAnchor } from "./ChatMessageNavigator";
 import { ChatQueueBar } from "./ChatQueueBar";
 import {
+  buildDollarMentionEntries,
+  DollarMentionEntry,
   extractMentionedSkills,
-  filterSkillMentions,
+  filterDollarMentions,
   findActiveSkillMention,
-  SkillMentionItem,
   SkillMentionPalette,
+  tokenizeInlineMentions,
 } from "./SkillMentionPalette";
 import {
   ContextMentionOption,
@@ -404,6 +407,8 @@ const MessageRow = memo(function MessageRow({
   sending,
   projectGitStats,
   projectGitFiles,
+  mentionSkillMap,
+  mentionMcpMap,
   onPreview,
   onRegenerate,
   onReusePrompt,
@@ -425,6 +430,8 @@ const MessageRow = memo(function MessageRow({
     totalDeleted: number;
   } | null;
   projectGitFiles: GitDiffFileItem[];
+  mentionSkillMap?: ReadonlyMap<string, string>;
+  mentionMcpMap?: ReadonlyMap<string, string>;
   onPreview: (url: string, name: string) => void;
   onRegenerate: (messageId: number) => void;
   onReusePrompt: (text: string) => void;
@@ -515,7 +522,35 @@ const MessageRow = memo(function MessageRow({
           <div
             className={`chat-user-text${isLongUserMsg && !userExpanded ? " collapsed" : ""}`}
           >
-            {m.content}
+            {m.content.includes("$") &&
+            ((mentionSkillMap && mentionSkillMap.size > 0) ||
+              (mentionMcpMap && mentionMcpMap.size > 0))
+              ? tokenizeInlineMentions(
+                  m.content,
+                  mentionSkillMap ?? new Map(),
+                  mentionMcpMap ?? new Map(),
+                ).map((seg, i) =>
+                  seg.kind === "text" ? (
+                    <span key={i}>{seg.value}</span>
+                  ) : (
+                    <span
+                      key={i}
+                      className={`chat-msg-mention is-${seg.kind}`}
+                      title={
+                        seg.kind === "skill"
+                          ? isVi
+                            ? `Kỹ năng: ${seg.canonicalName}`
+                            : `Skill: ${seg.canonicalName}`
+                          : isVi
+                            ? `Máy chủ MCP: ${seg.canonicalName}`
+                            : `MCP server: ${seg.canonicalName}`
+                      }
+                    >
+                      {seg.value}
+                    </span>
+                  ),
+                )
+              : m.content}
           </div>
           {isLongUserMsg && (
             <button
@@ -1147,6 +1182,7 @@ export function AssistantChatTab({
   const [selectedModel, setSelectedModel] = useState(defaultModel || "gemini/auto");
   const [selectedEffort, setSelectedEffort] = useState(defaultReasoningEffort || "");
   const [skillsSnap, setSkillsSnap] = useState<SkillsSnapshot | null>(null);
+  const [mcpServers, setMcpServers] = useState<McpServer[]>([]);
   const [selectedSkills, setSelectedSkills] = useState<string[]>([]);
   const [activePopover, setActivePopover] = useState<
     "model" | "thinking" | "plus" | "safety" | "project" | null
@@ -1205,6 +1241,7 @@ export function AssistantChatTab({
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const textareaBackdropRef = useRef<HTMLDivElement | null>(null);
   const messagesContainerRef = useRef<HTMLDivElement | null>(null);
   const messagesContentRef = useRef<HTMLDivElement | null>(null);
   const pendingScrollRestoreRef = useRef<{ scrollHeight: number; scrollTop: number } | null>(null);
@@ -1290,6 +1327,9 @@ export function AssistantChatTab({
     if (!el) return;
     el.style.height = "auto";
     el.style.height = `${Math.min(180, Math.max(28, el.scrollHeight))}px`;
+    if (textareaBackdropRef.current) {
+      textareaBackdropRef.current.scrollTop = el.scrollTop;
+    }
   }, [composerText]);
 
   const loadThreads = useCallback(async () => {
@@ -1479,6 +1519,10 @@ export function AssistantChatTab({
     void hubApi
       .listSkills()
       .then((snap) => setSkillsSnap(snap))
+      .catch(() => undefined);
+    void hubApi
+      .listMcp()
+      .then((res) => setMcpServers(res.data))
       .catch(() => undefined);
   }, []);
 
@@ -1909,6 +1953,10 @@ export function AssistantChatTab({
       .listSkills()
       .then((snap) => setSkillsSnap(snap))
       .catch(() => undefined);
+    void hubApi
+      .listMcp()
+      .then((res) => setMcpServers(res.data))
+      .catch(() => undefined);
   }, [isActive]);
 
   useLayoutEffect(() => {
@@ -2300,6 +2348,45 @@ export function AssistantChatTab({
     setContextMentionIndex(0);
   }, [activeContextMention?.query, contextMentionTab, contextFlatOptions.length]);
 
+  const enabledMcpServers = useMemo(
+    () => mcpServers.filter((s) => s.enabled && s.policy !== "deny"),
+    [mcpServers],
+  );
+
+  const mentionSkillMap = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const sk of skillsSnap?.skills ?? []) {
+      map.set(sk.name.toLowerCase(), sk.name);
+    }
+    return map;
+  }, [skillsSnap]);
+
+  const mentionMcpMap = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const srv of mcpServers) {
+      map.set(srv.name.toLowerCase(), srv.name);
+    }
+    return map;
+  }, [mcpServers]);
+
+  const dollarMentionEntries = useMemo(
+    () => buildDollarMentionEntries(enabledSkills, enabledMcpServers),
+    [enabledSkills, enabledMcpServers],
+  );
+
+  const composerMentionSegments = useMemo(
+    () =>
+      composerText.includes("$")
+        ? tokenizeInlineMentions(composerText, mentionSkillMap, mentionMcpMap)
+        : null,
+    [composerText, mentionSkillMap, mentionMcpMap],
+  );
+
+  const hasComposerMention = useMemo(
+    () => Boolean(composerMentionSegments?.some((seg) => seg.kind !== "text")),
+    [composerMentionSegments],
+  );
+
   const activeSkillMention = useMemo(() => {
     if (skillMentionDismissed) return null;
     return findActiveSkillMention(composerText, composerCaret);
@@ -2307,8 +2394,8 @@ export function AssistantChatTab({
 
   const skillSuggestions = useMemo(() => {
     if (!activeSkillMention) return [];
-    return filterSkillMentions(enabledSkills, activeSkillMention.query);
-  }, [activeSkillMention, enabledSkills]);
+    return filterDollarMentions(dollarMentionEntries, activeSkillMention.query);
+  }, [activeSkillMention, dollarMentionEntries]);
 
   useEffect(() => {
     setSkillMentionIndex(0);
@@ -2469,11 +2556,11 @@ export function AssistantChatTab({
   );
 
   const handleSelectSkillMention = useCallback(
-    (skill: SkillMentionItem) => {
+    (entry: DollarMentionEntry) => {
       if (!activeSkillMention) return;
       const before = composerText.slice(0, activeSkillMention.start);
       const after = composerText.slice(activeSkillMention.end);
-      const token = `$${skill.name} `;
+      const token = `$${entry.name} `;
       const nextText = `${before}${token}${after}`;
       const nextCaret = before.length + token.length;
       setComposerText(nextText);
@@ -4466,6 +4553,8 @@ export function AssistantChatTab({
                   sending={isActiveThreadRunning}
                   projectGitStats={activeProject ? gitStats : null}
                   projectGitFiles={activeProject ? projectGitFiles : []}
+                  mentionSkillMap={mentionSkillMap}
+                  mentionMcpMap={mentionMcpMap}
                   onPreview={handlePreview}
                   onRegenerate={handleRegenerate}
                   onReusePrompt={handleReusePrompt}
@@ -4675,7 +4764,7 @@ export function AssistantChatTab({
           )}
           {activeSkillMention && !activeContextMention && slashSuggestions.length === 0 && (
             <SkillMentionPalette
-              skills={skillSuggestions}
+              entries={skillSuggestions}
               activeIndex={skillMentionIndex}
               query={activeSkillMention.query}
               isVi={isVi}
@@ -4959,31 +5048,56 @@ export function AssistantChatTab({
               </div>
             )}
 
-            <textarea
-              ref={textareaRef}
-              className="chat-textarea"
-              rows={1}
-              value={composerText}
-              placeholder={t("assistant.chat.inputPlaceholder")}
-              onChange={(e) => {
-                setComposerText(e.target.value);
-                setComposerCaret(e.target.selectionStart ?? e.target.value.length);
-                setSlashDismissed(false);
-                setSkillMentionDismissed(false);
-                setContextMentionDismissed(false);
-              }}
-              onClick={(e) => {
-                setComposerCaret(e.currentTarget.selectionStart ?? composerText.length);
-              }}
-              onKeyUp={(e) => {
-                setComposerCaret(e.currentTarget.selectionStart ?? composerText.length);
-              }}
-              onSelect={(e) => {
-                setComposerCaret(e.currentTarget.selectionStart ?? composerText.length);
-              }}
-              onKeyDown={handleKeyDown}
-              onPaste={handlePaste}
-            />
+            <div className="chat-textarea-wrap">
+              {hasComposerMention && composerMentionSegments && (
+                <div
+                  ref={textareaBackdropRef}
+                  className="chat-textarea-backdrop"
+                  aria-hidden="true"
+                >
+                  {composerMentionSegments.map((seg, i) =>
+                    seg.kind === "text" ? (
+                      seg.value
+                    ) : (
+                      <mark key={i} className={`chat-inline-mention is-${seg.kind}`}>
+                        {seg.value}
+                      </mark>
+                    ),
+                  )}
+                  {composerText.endsWith("\n") ? "\u200b" : null}
+                </div>
+              )}
+              <textarea
+                ref={textareaRef}
+                className={`chat-textarea${hasComposerMention ? " has-mention-backdrop" : ""}`}
+                rows={1}
+                value={composerText}
+                placeholder={t("assistant.chat.inputPlaceholder")}
+                onChange={(e) => {
+                  setComposerText(e.target.value);
+                  setComposerCaret(e.target.selectionStart ?? e.target.value.length);
+                  setSlashDismissed(false);
+                  setSkillMentionDismissed(false);
+                  setContextMentionDismissed(false);
+                }}
+                onClick={(e) => {
+                  setComposerCaret(e.currentTarget.selectionStart ?? composerText.length);
+                }}
+                onKeyUp={(e) => {
+                  setComposerCaret(e.currentTarget.selectionStart ?? composerText.length);
+                }}
+                onSelect={(e) => {
+                  setComposerCaret(e.currentTarget.selectionStart ?? composerText.length);
+                }}
+                onScroll={(e) => {
+                  if (textareaBackdropRef.current) {
+                    textareaBackdropRef.current.scrollTop = e.currentTarget.scrollTop;
+                  }
+                }}
+                onKeyDown={handleKeyDown}
+                onPaste={handlePaste}
+              />
+            </div>
 
             <div className="chat-composer-toolbar">
               <div className="chat-toolbar-left">

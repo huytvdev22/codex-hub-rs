@@ -1553,21 +1553,126 @@
   padding: 0;
 }
 
+.chat-textarea-wrap {
+  position: relative;
+  width: 100%;
+  --mention-skill-fg: #2563eb;
+  --mention-skill-bg: rgb(37 99 235 / 12%);
+  --mention-skill-border: rgb(37 99 235 / 26%);
+  --mention-mcp-fg: #7c3aed;
+  --mention-mcp-bg: rgb(124 58 237 / 12%);
+  --mention-mcp-border: rgb(124 58 237 / 26%);
+}
+
+:root[data-theme="dark"] .chat-textarea-wrap,
+:root[data-theme="dark"] .chat-user-text {
+  --mention-skill-fg: #60a5fa;
+  --mention-skill-bg: rgb(96 165 250 / 18%);
+  --mention-skill-border: rgb(96 165 250 / 32%);
+  --mention-mcp-fg: #c084fc;
+  --mention-mcp-bg: rgb(192 132 252 / 18%);
+  --mention-mcp-border: rgb(192 132 252 / 32%);
+}
+
+.chat-user-text {
+  --mention-skill-fg: #2563eb;
+  --mention-skill-bg: rgb(37 99 235 / 12%);
+  --mention-skill-border: rgb(37 99 235 / 26%);
+  --mention-mcp-fg: #7c3aed;
+  --mention-mcp-bg: rgb(124 58 237 / 12%);
+  --mention-mcp-border: rgb(124 58 237 / 26%);
+}
+
+.chat-textarea-backdrop,
 .chat-textarea {
-  border: none;
-  background: transparent;
-  color: var(--text-primary);
   font-family: var(--font-ui);
   font-size: var(--text-base);
   line-height: 1.5;
+  letter-spacing: normal;
   padding: 2px 3px;
+  width: 100%;
+  word-break: break-word;
+  overflow-wrap: break-word;
+  white-space: pre-wrap;
+}
+
+.chat-textarea-backdrop {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  overflow: hidden;
+  color: var(--text-primary);
+  background: transparent;
+}
+
+.chat-textarea {
+  display: block;
+  border: none;
+  background: transparent;
+  color: var(--text-primary);
   min-height: 28px;
   max-height: 180px;
   resize: none;
   overflow-y: auto;
   overscroll-behavior: contain;
-  width: 100%;
   outline: none;
+}
+
+.chat-textarea.has-mention-backdrop {
+  position: relative;
+  z-index: 1;
+  background: transparent;
+  color: transparent;
+  -webkit-text-fill-color: transparent;
+  caret-color: var(--text-primary);
+}
+
+.chat-textarea.has-mention-backdrop::selection {
+  background: color-mix(in srgb, var(--primary) 26%, transparent);
+}
+
+.chat-textarea.has-mention-backdrop::placeholder {
+  -webkit-text-fill-color: var(--text-tertiary);
+}
+
+.chat-inline-mention {
+  color: inherit;
+  border-radius: 4px;
+  padding: 0;
+  border: none;
+  font-weight: inherit;
+}
+
+.chat-inline-mention.is-skill {
+  color: var(--mention-skill-fg);
+  background: var(--mention-skill-bg);
+  box-shadow: 0 0 0 1.5px var(--mention-skill-bg);
+}
+
+.chat-inline-mention.is-mcp {
+  color: var(--mention-mcp-fg);
+  background: var(--mention-mcp-bg);
+  box-shadow: 0 0 0 1.5px var(--mention-mcp-bg);
+}
+
+.chat-msg-mention {
+  display: inline;
+  padding: 0 5px;
+  border-radius: 5px;
+  font-weight: 500;
+  border: 1px solid transparent;
+}
+
+.chat-msg-mention.is-skill {
+  color: var(--mention-skill-fg);
+  background: var(--mention-skill-bg);
+  border-color: var(--mention-skill-border);
+}
+
+.chat-msg-mention.is-mcp {
+  color: var(--mention-mcp-fg);
+  background: var(--mention-mcp-bg);
+  border-color: var(--mention-mcp-border);
 }
 
 .chat-textarea::placeholder {
