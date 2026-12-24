@@ -2,7 +2,7 @@
 
 [package]
 name = "hub-desktop"
-version = "1.8.7"
+version = "1.8.8"
 edition = "2021"
 license = "MIT"
 authors = ["HUYTV <huytvdev22@gmail.com>"]
