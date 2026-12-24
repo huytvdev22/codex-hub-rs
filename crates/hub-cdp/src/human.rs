@@ -600,7 +600,11 @@ impl HumanInteractionDriver {
         let newline_count = count_newlines_up_to(text, self.profile.max_keyboard_insert_lines);
         let strategy = match options.mode {
             PromptInsertMode::Auto => {
-                if char_count <= self.profile.short_type_threshold
+                // Trên Native WebView (`WKWebView`/`WebView2`), chèn nguyên khối 1 lần qua `BulkInsert`
+                // nhanh hơn, ổn định hơn và tránh lỗi lặp ký tự / lệch con trỏ khi xé lẻ 1–2 ký tự.
+                if session.is_webview() {
+                    PromptInsertMode::BulkInsert
+                } else if char_count <= self.profile.short_type_threshold
                     && newline_count <= DEFAULT_SHORT_TYPE_MAX_NEWLINES
                     && self.profile.short_type_threshold > 0
                 {
@@ -1139,9 +1143,44 @@ fn composer_text_matches(actual: &str, expected: &str) -> bool {
     if !exp_no_ws.is_empty() && act_no_ws == exp_no_ws {
         return true;
     }
-    let exp_len = exp_no_ws.chars().count();
-    let act_len = act_no_ws.chars().count();
-    exp_len > 0 && act_len * 10 >= exp_len * 9 && act_len * 4 <= exp_len * 5
+    let exp_chars: Vec<char> = exp_no_ws.chars().collect();
+    let act_chars: Vec<char> = act_no_ws.chars().collect();
+    let exp_len = exp_chars.len();
+    let act_len = act_chars.len();
+    if exp_len == 0 {
+        return false;
+    }
+    // Với chuỗi ngắn, bắt buộc khớp chính xác để bắt lỗi lặp/thiếu dù chỉ 1 ký tự (`hhaha` vs `haha`).
+    if exp_len <= 64 {
+        return false;
+    }
+    if act_len * 10 < exp_len * 9 || act_len * 4 > exp_len * 5 {
+        return false;
+    }
+    let edge_len = 8.min(exp_len / 4);
+    if edge_len == 0 || act_len < edge_len {
+        return true;
+    }
+    let tail_ok = act_chars[act_len - edge_len..] == exp_chars[exp_len - edge_len..];
+    if !tail_ok {
+        return false;
+    }
+    let head_ok = act_chars[..edge_len] == exp_chars[..edge_len];
+    if head_ok {
+        return true;
+    }
+    // Dung thứ rich editor tự ẩn dấu Markdown đầu dòng (`#`, `-`, `*`, `>`) khi độ dài không tăng.
+    if act_len <= exp_len {
+        let stripped_exp: Vec<char> = exp_chars
+            .iter()
+            .copied()
+            .skip_while(|c| matches!(c, '#' | '-' | '*' | '>'))
+            .collect();
+        if stripped_exp.len() >= edge_len && act_chars[..edge_len] == stripped_exp[..edge_len] {
+            return true;
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -1193,6 +1232,11 @@ mod tests {
         ));
         assert!(!composer_text_matches("Dòng một", expected));
         assert!(!composer_text_matches("", expected));
+        // Chặn tuyệt đối lỗi lặp/lệch ký tự đầu-cuối kiểu thẻ #33 trên Native WebView (`hhaha... .)h`).
+        assert!(!composer_text_matches("hhaha, so fun", "haha, so fun"));
+        let expected_33 = "haha, so fun\n\n(Nhắc nhẹ: BẮT BUỘC bọc toàn bộ phản hồi trong ĐÚNG 1 codeblock 4-backtick chứa đúng 1 cặp [[RESP]]...[[/RESP]] trên dòng riêng.)";
+        let buggy_33 = "hhaha, so fun\n\n(Nhắc nhẹ: BẮT BUỘC bọc toàn bộ phản hồi trong ĐÚNG 1 codeblock 4-backtick chứa đúng 1 cặp [[RESP]]...[[/RESP]] trên dòng riêng.)h";
+        assert!(!composer_text_matches(buggy_33, expected_33));
         // Chặn tuyệt đối cắt cụt và nhân đôi 2x trên Lexical.
         assert!(!composer_text_matches(&"x".repeat(25), &"x".repeat(606)));
         assert!(!composer_text_matches(&"x".repeat(75), &"x".repeat(606)));

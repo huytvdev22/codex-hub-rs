@@ -473,30 +473,60 @@ impl NativeWebviewPage for TauriWebviewPage {
     if (!inserted || (el.value || '') === before) {{
       const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
       const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
-      const next = before + text;
+      const start = typeof el.selectionStart === 'number' ? el.selectionStart : before.length;
+      const end = typeof el.selectionEnd === 'number' ? el.selectionEnd : before.length;
+      const next = before.slice(0, start) + text + before.slice(end);
       if (setter) setter.call(el, next);
       else el.value = next;
+      const caret = start + text.length;
+      try {{ el.setSelectionRange(caret, caret); }} catch {{}}
       el.dispatchEvent(new InputEvent('input', {{ bubbles: true, inputType: 'insertText', data: text }}));
       el.dispatchEvent(new Event('change', {{ bubbles: true }}));
     }}
     return true;
   }}
-  const beforeLen = (el.innerText || el.textContent || '').length;
-  const expectedGain = Math.min(text.length, 16);
-  try {{ document.execCommand('insertText', false, text); }} catch {{}}
-  let afterLen = (el.innerText || el.textContent || '').length;
-  if (afterLen < beforeLen + expectedGain) {{
-    try {{
-      const dt = new DataTransfer();
-      dt.setData('text/plain', text);
-      el.dispatchEvent(new ClipboardEvent('paste', {{ bubbles: true, cancelable: true, clipboardData: dt }}));
-    }} catch {{}}
-    afterLen = (el.innerText || el.textContent || '').length;
+  // Chuẩn hóa bỏ xuống dòng/zero-width để `<p><br></p>` rỗng không bị tính sai beforeLen=1.
+  const normVisible = (s) => String(s || '').replace(/[\r\n\u200B\uFEFF]/g, '');
+  const readVis = () => normVisible(el.textContent || el.innerText || '');
+  const beforeVis = readVis();
+  const expectedVisGain = normVisible(text).length;
+  const minGain = expectedVisGain > 0 ? Math.min(expectedVisGain, 16) : 0;
+  let execOk = false;
+  try {{ execOk = Boolean(document.execCommand('insertText', false, text)); }} catch {{}}
+  let afterVis = readVis();
+  if (
+    expectedVisGain === 0
+      ? execOk
+      : (afterVis.length >= beforeVis.length + minGain || (execOk && afterVis !== beforeVis))
+  ) {{
+    return true;
   }}
-  if (afterLen < beforeLen + expectedGain) {{
-    el.textContent = (el.textContent || '') + text;
-    el.dispatchEvent(new InputEvent('input', {{ bubbles: true, inputType: 'insertText', data: text }}));
+  let pasteHandled = false;
+  try {{
+    const dt = new DataTransfer();
+    dt.setData('text/plain', text);
+    const pasteEvt = new ClipboardEvent('paste', {{ bubbles: true, cancelable: true, clipboardData: dt }});
+    pasteHandled = !el.dispatchEvent(pasteEvt);
+  }} catch {{}}
+  afterVis = readVis();
+  if (
+    pasteHandled ||
+    (expectedVisGain > 0 && afterVis.length >= beforeVis.length + minGain)
+  ) {{
+    return true;
   }}
+  el.textContent = (el.textContent || '') + text;
+  try {{
+    const selObj = window.getSelection();
+    if (selObj) {{
+      const range = document.createRange();
+      range.selectNodeContents(el);
+      range.collapse(false);
+      selObj.removeAllRanges();
+      selObj.addRange(range);
+    }}
+  }} catch {{}}
+  el.dispatchEvent(new InputEvent('input', {{ bubbles: true, inputType: 'insertText', data: text }}));
   return true;
 }})()"#
         );
