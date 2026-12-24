@@ -1188,7 +1188,7 @@
 
 .providers-select-chip.is-selected {
   background: var(--primary-soft);
-  border: 1.5px solid var(--primary);
+  border: 1px solid color-mix(in srgb, var(--primary) 35%, var(--border));
   color: var(--text-primary);
   font-weight: 600;
 }
