@@ -5,7 +5,7 @@
 > - **Nguyên nhân gốc rễ**: React Lexical trên `WKWebView`/`WebView2` dễ rơi ký tự khi nhận văn bản dài bị chia nhiều chunk (`BulkInsert` 8,192 ký tự) và ưu tiên `execCommand('insertText')` kèm thời gian chờ ngắn trước `ClipboardEvent('paste')`.
 > - **Cách sửa**: (1) `adapter-gemini` chủ động đính kèm prompt `> 10,000` ký tự thành tệp `prompt-content.txt` (kèm reactive fallback khi gặp lỗi `"không khớp"` với prompt `> 2,000` ký tự), giữ nguyên nhắc `[[RESP]]...[[/RESP]]`; (2) `hub-cdp` & `webview_host.rs` gửi 1 chunk duy nhất tới `24,000` ký tự, ưu tiên `paste_event` trước `execCommand` trên Lexical dài/nhiều dòng và tăng thời gian chờ settle theo độ dài mà vẫn giữ nguyên bản vá `085`.
 
-- **Trạng thái**: ⏳ Chờ User Test & Confirm
+- **Trạng thái**: ✅ Đã Confirm
 - **Phạm vi**: `crates/adapters/adapter-gemini/src/lib.rs`, `crates/hub-cdp/src/human.rs`, `apps/hub-desktop/src-tauri/src/webview_host.rs`
 
 ## Chi tiết kỹ thuật
@@ -27,3 +27,8 @@
 - Unit test `webview_insert_text_js_prefers_paste_for_long_lexical_and_keeps_fix_085_guards` (`hub-desktop/src-tauri`).
 - Unit test `builds_long_prompt_txt_attachment_and_preserves_resp_reminder` (`adapter-gemini`).
 - Vượt qua `cargo fmt -- --check`, `cargo clippy --all-targets -- -D warnings`, và `cargo test` ở cả workspace gốc và `apps/hub-desktop/src-tauri`.
+
+## Kết quả kiểm thử thực tế (`gemini/helium`, Native WebView)
+- **Case 1 (Prompt dài `18,173` ký tự / `550` dòng → tự đính kèm `prompt-content.txt`)**: HTTP `200`, `timeToSubmitMs = 5,250ms`, `totalTurnMs = 11,080ms`, phản hồi đúng `END_MARKER_089_7741` (`turn_f2fae029-...`).
+- **Case 2 (Prompt vừa `3,619` ký tự / `110` dòng → ưu tiên `paste_event` trên Lexical)**: HTTP `200`, `timeToSubmitMs = 1,875ms`, `totalTurnMs = 9,251ms`, phản hồi đúng `MID_MARKER_089_3392` (`turn_a1668727-...`).
+- **Case 3 (Chuỗi ngắn `42` ký tự → chống hồi quy Fix `085`)**: HTTP `200`, `timeToSubmitMs = 1,603ms`, `totalTurnMs = 7,283ms`, phản hồi đúng `OK_085` (`turn_4bf2f0f8-...`).
