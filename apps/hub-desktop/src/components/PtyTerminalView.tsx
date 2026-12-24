@@ -187,6 +187,10 @@ export function PtyTerminalView({
     const sendToPty = (raw: string) => {
       const ws = wsRef.current;
       if (!ws || ws.readyState !== WebSocket.OPEN || !raw) return;
+      // Cuộn xuống đáy khi người dùng gõ lúc đang xem ngược scrollback.
+      if (term.buffer.active.baseY !== term.buffer.active.viewportY) {
+        term.scrollToBottom();
+      }
       // Chuẩn hóa NFC tránh macOS NFD tách dấu khiến zsh/bash hiển thị lệch dấu tiếng Việt.
       const normalized = typeof raw.normalize === "function" ? raw.normalize("NFC") : raw;
       ws.send(normalized);
@@ -196,15 +200,44 @@ export function PtyTerminalView({
       sendToPty(data);
     });
 
-    // Cầu nối IME tiếng Việt (VI Telex/VNI trên WKWebView) ở capture-phase chạy trước CompositionHelper bị lỗi của xterm.js.
+    // Cầu nối IME tiếng Việt (Apple Telex/VNI, OpenKey/EVKey trên WKWebView) ở capture-phase:
+    // chặn xterm._keyDown/CompositionHelper gọi preventDefault() đối với phím ký tự in được
+    // để AppKit interpretKeyEvents: tự xử lý bộ gõ trên helperTextarea.
     const compositionView = host.querySelector(".composition-view") as HTMLElement | null;
     let imeActive = false;
     let imeText = "";
-    let lastKey229At = 0;
     let lastCompEndAt = 0;
-    let lastSentViaBridge = "";
-    let lastSentAt = 0;
-    let pendingEnterFromIme = false;
+    let lastCommittedText = "";
+    let lastBackspaceKeydownAt = 0;
+    let pendingControlAfterIme: string | null = null;
+    let pendingControlTimer: number | null = null;
+
+    const clearPendingControl = () => {
+      pendingControlAfterIme = null;
+      if (pendingControlTimer !== null) {
+        window.clearTimeout(pendingControlTimer);
+        pendingControlTimer = null;
+      }
+    };
+
+    const getCursorCellCoords = () => {
+      const screenEl = host.querySelector(".xterm-screen") as HTMLElement | null;
+      const cols = Math.max(term.cols || 80, 1);
+      const rows = Math.max(term.rows || 24, 1);
+      const cellW = screenEl ? screenEl.clientWidth / cols : 7.2;
+      const cellH = screenEl ? screenEl.clientHeight / rows : 15;
+      const cx = Math.min(Math.max(term.buffer.active.cursorX, 0), cols - 1);
+      const cy = Math.min(Math.max(term.buffer.active.cursorY, 0), rows - 1);
+      return { x: cx * cellW, y: cy * cellH, cellH };
+    };
+
+    const syncHelperTextareaPos = () => {
+      if (!helperTextarea) return;
+      const { x, y, cellH } = getCursorCellCoords();
+      helperTextarea.style.left = `${x}px`;
+      helperTextarea.style.top = `${y}px`;
+      helperTextarea.style.height = `${Math.max(cellH, 14)}px`;
+    };
 
     const renderImePreview = (text: string) => {
       if (!compositionView) return;
@@ -213,16 +246,10 @@ export function PtyTerminalView({
         compositionView.classList.remove("active");
         return;
       }
-      const screenEl = host.querySelector(".xterm-screen") as HTMLElement | null;
-      const cols = Math.max(term.cols || 80, 1);
-      const rows = Math.max(term.rows || 24, 1);
-      const cellW = screenEl ? screenEl.clientWidth / cols : 7.2;
-      const cellH = screenEl ? screenEl.clientHeight / rows : 15;
-      const cx = Math.min(Math.max(term.buffer.active.cursorX, 0), cols - 1);
-      const cy = Math.min(Math.max(term.buffer.active.cursorY, 0), rows - 1);
+      const { x, y, cellH } = getCursorCellCoords();
       compositionView.textContent = text;
-      compositionView.style.left = `${cx * cellW}px`;
-      compositionView.style.top = `${cy * cellH}px`;
+      compositionView.style.left = `${x}px`;
+      compositionView.style.top = `${y}px`;
       compositionView.style.height = `${cellH}px`;
       compositionView.style.lineHeight = `${cellH}px`;
       compositionView.style.fontFamily =
@@ -231,15 +258,91 @@ export function PtyTerminalView({
       compositionView.classList.add("active");
     };
 
+    // Không xóa đồng bộ helperTextarea.value ngay trong compositionend để tránh gãy NSTextInputClient trên WKWebView.
+    const scheduleClearTextarea = () => {
+      if (!helperTextarea) return;
+      queueMicrotask(() => {
+        if (!imeActive && helperTextarea && helperTextarea.value.length > 0) {
+          helperTextarea.value = "";
+        }
+      });
+    };
+
+    const isControlOrNavKey = (ev: KeyboardEvent): boolean => {
+      const code = ev.code;
+      const key = ev.key;
+      if (
+        code === "Enter" ||
+        code === "NumpadEnter" ||
+        code === "Backspace" ||
+        code === "Delete" ||
+        code === "Tab" ||
+        code === "Escape" ||
+        code === "ArrowUp" ||
+        code === "ArrowDown" ||
+        code === "ArrowLeft" ||
+        code === "ArrowRight" ||
+        code === "Home" ||
+        code === "End" ||
+        code === "PageUp" ||
+        code === "PageDown" ||
+        code === "Insert" ||
+        /^F([1-9]|1[0-2])$/.test(code) ||
+        key === "Enter" ||
+        key === "Backspace" ||
+        key === "Delete" ||
+        key === "Tab" ||
+        key === "Escape" ||
+        key === "ArrowUp" ||
+        key === "ArrowDown" ||
+        key === "ArrowLeft" ||
+        key === "ArrowRight" ||
+        key === "Home" ||
+        key === "End" ||
+        key === "PageUp" ||
+        key === "PageDown" ||
+        key === "Insert" ||
+        key === "Shift" ||
+        key === "Control" ||
+        key === "Alt" ||
+        key === "Meta" ||
+        key === "CapsLock" ||
+        key === "NumLock" ||
+        key === "ScrollLock"
+      ) {
+        return true;
+      }
+      return false;
+    };
+
     const keySeqForCode = (code: string, key: string): string | null => {
       if (code === "Enter" || code === "NumpadEnter" || key === "Enter") return "\r";
       if (code === "Backspace" || key === "Backspace") return "\x7f";
+      if (code === "Delete" || key === "Delete") return "\x1b[3~";
       if (code === "Tab" || key === "Tab") return "\t";
       if (code === "Escape" || key === "Escape") return "\x1b";
       if (code === "ArrowUp" || key === "ArrowUp") return "\x1b[A";
       if (code === "ArrowDown" || key === "ArrowDown") return "\x1b[B";
       if (code === "ArrowRight" || key === "ArrowRight") return "\x1b[C";
       if (code === "ArrowLeft" || key === "ArrowLeft") return "\x1b[D";
+      if (code === "Home" || key === "Home") return "\x1b[H";
+      if (code === "End" || key === "End") return "\x1b[F";
+      if (code === "PageUp" || key === "PageUp") return "\x1b[5~";
+      if (code === "PageDown" || key === "PageDown") return "\x1b[6~";
+      return null;
+    };
+
+    const ctrlSeqForCode = (code: string): string | null => {
+      if (code.startsWith("Key") && code.length === 4) {
+        const ch = code.charCodeAt(3);
+        if (ch >= 65 && ch <= 90) {
+          return String.fromCharCode(ch - 64);
+        }
+      }
+      if (code === "BracketLeft") return "\x1b";
+      if (code === "Backslash") return "\x1c";
+      if (code === "BracketRight") return "\x1d";
+      if (code === "Space") return "\x00";
       return null;
     };
 
@@ -249,6 +352,8 @@ export function PtyTerminalView({
         typeof navigator !== "undefined" &&
         /Mac/i.test(navigator.platform || navigator.userAgent);
       const lowKey = ev.key.toLowerCase();
+
+      // Phím tắt copy/clear khi không đang ghép dấu IME.
       if (
         !imeActive &&
         ((term.hasSelection() &&
@@ -258,33 +363,79 @@ export function PtyTerminalView({
       ) {
         return;
       }
-      if (ev.isComposing || ev.keyCode === 229 || ev.key === "Process") {
-        lastKey229At = performance.now();
-        if (imeActive) {
-          if (ev.code === "Enter" || ev.code === "NumpadEnter") {
-            pendingEnterFromIme = true;
+
+      // Tổ hợp Ctrl+<phím> (Ctrl+C, Ctrl+D, Ctrl+R...) khi IME trả keyCode 229.
+      if (ev.ctrlKey && !ev.metaKey && !ev.altKey) {
+        if (ev.keyCode === 229 || ev.key === "Process") {
+          const ctrlSeq = ctrlSeqForCode(ev.code);
+          if (ctrlSeq) {
+            imeActive = false;
+            imeText = "";
+            clearPendingControl();
+            renderImePreview("");
+            sendToPty(ctrlSeq);
+            ev.preventDefault();
+            ev.stopPropagation();
+            return;
           }
-          ev.stopPropagation();
-          return;
         }
-        const seq = keySeqForCode(ev.code, ev.key);
-        if (seq) {
-          sendToPty(seq);
-          ev.preventDefault();
-          ev.stopPropagation();
-          return;
-        }
-        if (!ev.ctrlKey && !ev.metaKey && !ev.altKey) {
-          ev.stopPropagation();
-        }
+        return;
       }
+
+      // Để OS / xterm xử lý mọi phím Cmd+... (Cmd+V, Cmd+A, Cmd+C, Cmd+K...).
+      if (ev.metaKey) {
+        return;
+      }
+
+      // Đang ghép dấu IME: ghi nhớ Enter/Tab để chốt xong gửi ngay, không gọi preventDefault().
+      if (imeActive) {
+        if (ev.code === "Enter" || ev.code === "NumpadEnter" || ev.key === "Enter") {
+          pendingControlAfterIme = "\r";
+        } else if (ev.code === "Tab" || ev.key === "Tab") {
+          pendingControlAfterIme = "\t";
+        }
+        ev.stopPropagation();
+        return;
+      }
+
+      // Phím điều khiển / điều hướng khi không ghép dấu.
+      if (isControlOrNavKey(ev)) {
+        const isBackspace = ev.code === "Backspace" || ev.key === "Backspace";
+        if (ev.keyCode === 229 || ev.key === "Process") {
+          const seq = keySeqForCode(ev.code, ev.key);
+          if (seq) {
+            if (isBackspace) lastBackspaceKeydownAt = performance.now();
+            sendToPty(seq);
+            ev.preventDefault();
+            ev.stopPropagation();
+          }
+          return;
+        }
+        if (isBackspace) lastBackspaceKeydownAt = performance.now();
+        return;
+      }
+
+      // Phím ký tự in được (kể cả Dead / keyCode 229 của Apple Telex/VNI, OpenKey/EVKey, hoặc ASCII):
+      // stopPropagation() để xterm._keyDown không preventDefault(), KHÔNG gọi ev.preventDefault()
+      // để AppKit interpretKeyEvents: tự đẩy vào helperTextarea -> composition* / input.
+      if (!ev.altKey || ev.key === "Dead") {
+        syncHelperTextareaPos();
+        ev.stopPropagation();
+      }
+    };
+
+    const onCaptureKeypress = (ev: Event) => {
+      if (!helperTextarea || ev.target !== helperTextarea) return;
+      // Chặn xterm._keyPress để không gửi trùng ký tự với luồng input/composition.
+      ev.stopPropagation();
     };
 
     const onCaptureCompositionStart = (ev: Event) => {
       if (!helperTextarea || ev.target !== helperTextarea) return;
       imeActive = true;
       imeText = "";
-      pendingEnterFromIme = false;
+      clearPendingControl();
+      syncHelperTextareaPos();
       renderImePreview("");
       ev.stopPropagation();
     };
@@ -301,62 +452,79 @@ export function PtyTerminalView({
     const onCaptureCompositionEnd = (ev: Event) => {
       if (!helperTextarea || ev.target !== helperTextarea) return;
       const ce = ev as CompositionEvent;
-      const committed = ce.data || imeText || helperTextarea.value || "";
+      // Chỉ tin ce.data để không gửi ngược ký tự vừa bị người dùng bấm Backspace xóa.
+      const committed = typeof ce.data === "string" ? ce.data : "";
       imeActive = false;
       imeText = "";
       renderImePreview("");
       lastCompEndAt = performance.now();
-      helperTextarea.value = "";
       ev.stopPropagation();
       if (committed) {
-        lastSentViaBridge = committed;
-        lastSentAt = performance.now();
+        lastCommittedText = committed;
         sendToPty(committed);
       }
-      if (pendingEnterFromIme) {
-        pendingEnterFromIme = false;
-        if (!committed.endsWith("\r") && !committed.endsWith("\n")) {
-          sendToPty("\r");
+      if (pendingControlAfterIme) {
+        const ctrlSeq = pendingControlAfterIme;
+        if (committed.endsWith("\r") || committed.endsWith("\n")) {
+          clearPendingControl();
+        } else {
+          if (pendingControlTimer !== null) window.clearTimeout(pendingControlTimer);
+          pendingControlTimer = window.setTimeout(() => {
+            pendingControlTimer = null;
+            if (pendingControlAfterIme === ctrlSeq) {
+              pendingControlAfterIme = null;
+              sendToPty(ctrlSeq);
+            }
+          }, 16);
         }
       }
+      scheduleClearTextarea();
     };
 
     const onCaptureInput = (ev: Event) => {
       if (!helperTextarea || ev.target !== helperTextarea) return;
       const ie = ev as InputEvent;
-      if (imeActive || ie.inputType === "insertCompositionText") {
+      if (ie.inputType === "insertFromPaste" || ie.inputType === "insertFromDrop") {
+        return;
+      }
+      if (imeActive || ie.isComposing || ie.inputType === "insertCompositionText") {
         ev.stopPropagation();
         return;
       }
       if (ie.inputType === "insertFromComposition") {
-        helperTextarea.value = "";
         ev.stopPropagation();
+        scheduleClearTextarea();
         return;
       }
       const now = performance.now();
       if (ie.inputType === "insertText" && ie.data) {
-        if (now - lastKey229At < 120 || now - lastCompEndAt < 60) {
-          if (ie.data === lastSentViaBridge && now - lastSentAt < 40) {
-            helperTextarea.value = "";
-            ev.stopPropagation();
-            return;
-          }
-          lastSentViaBridge = ie.data;
-          lastSentAt = now;
-          sendToPty(ie.data);
-          helperTextarea.value = "";
+        if (ie.data === lastCommittedText && now - lastCompEndAt < 40) {
+          lastCommittedText = "";
           ev.stopPropagation();
+          scheduleClearTextarea();
+          return;
         }
+        lastCommittedText = "";
+        sendToPty(ie.data);
+        ev.stopPropagation();
+        scheduleClearTextarea();
         return;
       }
-      if (ie.inputType === "insertLineBreak" && now - lastKey229At < 120) {
+      if (ie.inputType === "insertLineBreak") {
+        clearPendingControl();
         sendToPty("\r");
-        helperTextarea.value = "";
+        ev.stopPropagation();
+        scheduleClearTextarea();
+        return;
+      }
+      if (ie.inputType === "deleteContentBackward" && now - lastBackspaceKeydownAt > 35) {
+        sendToPty("\x7f");
         ev.stopPropagation();
       }
     };
 
     host.addEventListener("keydown", onCaptureKeydown, { capture: true });
+    host.addEventListener("keypress", onCaptureKeypress, { capture: true });
     host.addEventListener("compositionstart", onCaptureCompositionStart, { capture: true });
     host.addEventListener("compositionupdate", onCaptureCompositionUpdate, { capture: true });
     host.addEventListener("compositionend", onCaptureCompositionEnd, { capture: true });
@@ -472,8 +640,10 @@ export function PtyTerminalView({
 
     return () => {
       disposed = true;
+      clearPendingControl();
       if (resizeTimer !== null) window.clearTimeout(resizeTimer);
       host.removeEventListener("keydown", onCaptureKeydown, { capture: true });
+      host.removeEventListener("keypress", onCaptureKeypress, { capture: true });
       host.removeEventListener("compositionstart", onCaptureCompositionStart, { capture: true });
       host.removeEventListener("compositionupdate", onCaptureCompositionUpdate, { capture: true });
       host.removeEventListener("compositionend", onCaptureCompositionEnd, { capture: true });

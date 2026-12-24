@@ -1423,6 +1423,26 @@
   white-space: nowrap;
 }
 
+.chat-chip-file-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  padding: 0;
+  margin: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+.chat-chip-line-range {
+  flex-shrink: 0;
+  color: var(--primary);
+  font-weight: 600;
+}
+
 .chat-file-chip.is-ref,
 .chat-file-chip.is-thread-ref {
   cursor: pointer;

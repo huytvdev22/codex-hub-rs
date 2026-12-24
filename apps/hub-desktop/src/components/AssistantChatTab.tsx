@@ -69,6 +69,7 @@ import {
   ToolExecutionEventItem,
 } from "../lib/api";
 import { useI18n } from "../lib/i18n";
+import { parseFileRefSpec } from "../lib/fileRef";
 import {
   ChatCommandPalette,
   filterSlashCommands,
@@ -252,7 +253,7 @@ const MediaAttachment = memo(function MediaAttachment({
 }: {
   att: ChatAttachmentItem;
   onPreview: (url: string, name: string) => void;
-  onOpenFileRef?: (path: string) => void;
+  onOpenFileRef?: (ref: { path: string; startLine?: number; endLine?: number }) => void;
   onOpenThreadRef?: (threadId: string) => void;
   uploading?: boolean;
   error?: boolean;
@@ -287,15 +288,25 @@ const MediaAttachment = memo(function MediaAttachment({
   }, [att.previewUrl, att.relativePath, isImage]);
 
   if (isFileRef) {
+    const parsed = parseFileRefSpec(att.relativePath || att.fileName);
     return (
       <button
         type="button"
         className="chat-file-chip is-ref"
         title={att.relativePath}
-        onClick={() => onOpenFileRef?.(att.relativePath)}
+        onClick={() =>
+          onOpenFileRef?.({
+            path: parsed.path,
+            startLine: parsed.startLine,
+            endLine: parsed.endLine,
+          })
+        }
       >
-        <FileTypeIcon name={att.relativePath || att.fileName} size={13} />
-        <span className="mono">{att.relativePath}</span>
+        <FileTypeIcon name={parsed.path || att.fileName} size={13} />
+        <span className="mono">{parsed.path}</span>
+        {parsed.lineLabel && (
+          <span className="chat-chip-line-range mono">:{parsed.lineLabel}</span>
+        )}
       </button>
     );
   }
@@ -536,7 +547,7 @@ const MessageRow = memo(function MessageRow({
                   key={`${att.relativePath || att.fileName}-${idx}`}
                   att={att}
                   onPreview={onPreview}
-                  onOpenFileRef={(p) => onOpenFileLink({ path: p })}
+                  onOpenFileRef={(ref) => onOpenFileLink(ref)}
                   onOpenThreadRef={onOpenThreadRef}
                   uploading={m.sendStatus === "sending"}
                   error={m.sendStatus === "error"}
@@ -3241,14 +3252,17 @@ export function AssistantChatTab({
         sizeBytes: 0,
         previewUrl: img.dataUrl,
       })),
-      ...filesToSend.map((rel) => ({
-        relativePath: rel,
-        fileName: rel.split("/").pop() || rel,
-        kind: "file_ref",
-        mimeType: "text/plain",
-        caption: rel,
-        sizeBytes: 0,
-      })),
+      ...filesToSend.map((rel) => {
+        const parsed = parseFileRefSpec(rel);
+        return {
+          relativePath: rel,
+          fileName: parsed.path.split("/").pop() || parsed.path,
+          kind: "file_ref",
+          mimeType: "text/plain",
+          caption: rel,
+          sizeBytes: 0,
+        };
+      }),
       ...threadsToSend.map((tid) => {
         const meta =
           referencedThreads.find((x) => x.threadId === tid) ??
@@ -4848,20 +4862,38 @@ export function AssistantChatTab({
               referencedFiles.length > 0 ||
               referencedThreads.length > 0) && (
               <div className="chat-chips-row">
-                {referencedFiles.map((rel) => (
-                  <span key={`ref-f:${rel}`} className="chat-chip file-ref" title={rel}>
-                    <FileTypeIcon name={rel} size={13} />
-                    <span className="chat-chip-label mono">{rel}</span>
-                    <button
-                      type="button"
-                      className="chat-icon-btn"
-                      aria-label={isVi ? "Gỡ tệp" : "Remove file"}
-                      onClick={() => setReferencedFiles((prev) => prev.filter((p) => p !== rel))}
-                    >
-                      <X size={11} />
-                    </button>
-                  </span>
-                ))}
+                {referencedFiles.map((rel) => {
+                  const parsed = parseFileRefSpec(rel);
+                  return (
+                    <span key={`ref-f:${rel}`} className="chat-chip file-ref" title={rel}>
+                      <button
+                        type="button"
+                        className="chat-chip-file-btn"
+                        onClick={() =>
+                          handleOpenFileLink({
+                            path: parsed.path,
+                            startLine: parsed.startLine,
+                            endLine: parsed.endLine,
+                          })
+                        }
+                      >
+                        <FileTypeIcon name={parsed.path} size={13} />
+                        <span className="chat-chip-label mono">{parsed.path}</span>
+                        {parsed.lineLabel && (
+                          <span className="chat-chip-line-range mono">:{parsed.lineLabel}</span>
+                        )}
+                      </button>
+                      <button
+                        type="button"
+                        className="chat-icon-btn"
+                        aria-label={isVi ? "Gỡ tệp" : "Remove file"}
+                        onClick={() => setReferencedFiles((prev) => prev.filter((p) => p !== rel))}
+                      >
+                        <X size={11} />
+                      </button>
+                    </span>
+                  );
+                })}
                 {referencedThreads.map((th) => (
                   <span
                     key={`ref-t:${th.threadId}`}
@@ -5236,16 +5268,30 @@ export function AssistantChatTab({
                 setSidePaneFullView(false);
                 setSidePaneOpen(false);
               }}
-              onAskAi={(promptText) => {
+              onMentionFileRef={(refSpec) => {
                 setSidePaneFullView(false);
-                setComposerText(promptText);
+                setReferencedFiles((prev) =>
+                  prev.includes(refSpec) ? prev : [...prev, refSpec],
+                );
                 window.setTimeout(() => {
                   const el = textareaRef.current;
                   if (!el) return;
                   el.focus();
-                  const len = promptText.length;
-                  el.setSelectionRange(len, len);
                 }, 0);
+              }}
+              onAskAi={(promptText) => {
+                setSidePaneFullView(false);
+                setComposerText((prev) => {
+                  const merged = prev.trim() ? `${prev.trimEnd()}\n\n${promptText}` : promptText;
+                  window.setTimeout(() => {
+                    const el = textareaRef.current;
+                    if (!el) return;
+                    el.focus();
+                    const len = merged.length;
+                    el.setSelectionRange(len, len);
+                  }, 0);
+                  return merged;
+                });
               }}
               onGitStatsChange={handleSidePaneGitStatsChange}
               notify={notify}

@@ -1820,6 +1820,15 @@
   background-color: transparent !important;
 }
 
+.ws-pty-stage .xterm .xterm-helper-textarea {
+  left: 0;
+  top: 0;
+  width: 1px;
+  height: 14px;
+  opacity: 0;
+  pointer-events: none;
+}
+
 .ws-pty-stage .composition-view {
   z-index: 20 !important;
   background: var(--bg-app) !important;

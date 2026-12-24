@@ -49,6 +49,7 @@ import {
 } from "../lib/api";
 import { useI18n } from "../lib/i18n";
 import { renderHighlightedLine, tokenizeCodeLines } from "../lib/codeHighlight";
+import { formatFileRefSpec } from "../lib/fileRef";
 import { FileContextMenu, FileContextTarget } from "./FileContextMenu";
 import { FileTypeIcon } from "./FileTypeIcon";
 import { PtyTerminalView } from "./PtyTerminalView";
@@ -65,7 +66,7 @@ export interface WorkspaceTabItem {
 }
 
 interface SelectionAskState {
-  source: "file";
+  source: "file" | "diff";
   text: string;
   top: number;
   left: number;
@@ -191,35 +192,61 @@ const DIFF_PREVIEW_LINE_LIMIT = 400;
 function DiffBlock({
   file,
   onOpenFile,
+  onSelectionEvent,
 }: {
   file: GitDiffFileItem;
   onOpenFile: () => void;
+  onSelectionEvent?: (containerEl: HTMLElement | null) => void;
 }) {
   const { t } = useI18n();
+  const bodyRef = useRef<HTMLDivElement | null>(null);
   const [showAll, setShowAll] = useState(false);
   useEffect(() => {
     setShowAll(false);
   }, [file.path, file.diff]);
 
-  const lines = useMemo(() => file.diff.replace(/\r\n/g, "\n").split("\n"), [file.diff]);
-  const truncated = !showAll && lines.length > DIFF_PREVIEW_LINE_LIMIT;
-  const visibleLines = truncated ? lines.slice(0, DIFF_PREVIEW_LINE_LIMIT) : lines;
+  const parsedLines = useMemo(() => {
+    const rawLines = file.diff.replace(/\r\n/g, "\n").split("\n");
+    let newLineNo: number | undefined;
+    return rawLines.map((line) => {
+      if (line.startsWith("@@")) {
+        const m = line.match(/\+(\d+)/);
+        if (m) newLineNo = Number.parseInt(m[1], 10);
+        return { line, cls: "ws-diff-line hunk", lineNo: undefined as number | undefined };
+      }
+      if (line.startsWith("+") && !line.startsWith("+++")) {
+        const ln = newLineNo;
+        if (newLineNo !== undefined) newLineNo += 1;
+        return { line, cls: "ws-diff-line add", lineNo: ln };
+      }
+      if (line.startsWith("-") && !line.startsWith("---")) {
+        return { line, cls: "ws-diff-line del", lineNo: undefined as number | undefined };
+      }
+      if (line.startsWith("+++") || line.startsWith("---")) {
+        return { line, cls: "ws-diff-line ctx", lineNo: undefined as number | undefined };
+      }
+      const ln = newLineNo;
+      if (newLineNo !== undefined && !line.startsWith("\\")) newLineNo += 1;
+      return { line, cls: "ws-diff-line ctx", lineNo: ln };
+    });
+  }, [file.diff]);
+  const truncated = !showAll && parsedLines.length > DIFF_PREVIEW_LINE_LIMIT;
+  const visibleLines = truncated ? parsedLines.slice(0, DIFF_PREVIEW_LINE_LIMIT) : parsedLines;
 
   return (
     <>
-      <div className="ws-diff-body mono">
+      <div
+        ref={bodyRef}
+        className="ws-diff-body mono"
+        onMouseUp={() => onSelectionEvent?.(bodyRef.current)}
+        onKeyUp={() => onSelectionEvent?.(bodyRef.current)}
+      >
         <div className="ws-diff-lines">
-          {visibleLines.map((line, idx) => {
-            let cls = "ws-diff-line ctx";
-            if (line.startsWith("@@")) cls = "ws-diff-line hunk";
-            else if (line.startsWith("+") && !line.startsWith("+++")) cls = "ws-diff-line add";
-            else if (line.startsWith("-") && !line.startsWith("---")) cls = "ws-diff-line del";
-            return (
-              <div key={idx} className={cls}>
-                <span className="ws-diff-text">{line || " "}</span>
-              </div>
-            );
-          })}
+          {visibleLines.map((item, idx) => (
+            <div key={idx} className={item.cls} data-line-no={item.lineNo}>
+              <span className="ws-diff-text">{item.line || " "}</span>
+            </div>
+          ))}
         </div>
       </div>
       {truncated && (
@@ -227,7 +254,7 @@ function DiffBlock({
           <span>
             {t("ws.diffShowingLines")
               .replace("{shown}", String(DIFF_PREVIEW_LINE_LIMIT))
-              .replace("{total}", String(lines.length))}
+              .replace("{total}", String(parsedLines.length))}
           </span>
           <div className="ws-diff-card-actions">
             <button
@@ -267,6 +294,7 @@ export function WorkspaceSidePane({
   onToggleThreadList,
   onClosePane,
   onAskAi,
+  onMentionFileRef,
   onGitStatsChange,
   notify,
 }: {
@@ -289,6 +317,7 @@ export function WorkspaceSidePane({
   onToggleThreadList?: () => void;
   onClosePane: () => void;
   onAskAi: (promptText: string) => void;
+  onMentionFileRef?: (refSpec: string) => void;
   onGitStatsChange?: (stats: {
     isGitRepo: boolean;
     dirtyCount: number;
@@ -860,7 +889,37 @@ export function WorkspaceSidePane({
     return () => window.clearTimeout(timer);
   }, [activeTab?.kind, activeTab?.filePath, activeTab?.startLine, activeFileData]);
 
-  // Xóa nút nổi Hỏi AI khi đổi tab/project, nhấn Escape hoặc bỏ chọn văn bản.
+  const handleAskAiSelection = useCallback(
+    (sel: SelectionAskState) => {
+      if (sel.filePath && onMentionFileRef) {
+        const refSpec = formatFileRefSpec(sel.filePath, sel.startLine, sel.endLine);
+        onMentionFileRef(refSpec);
+        setSelectionAsk(null);
+        window.getSelection()?.removeAllRanges();
+        return;
+      }
+      const raw = sel.text.trim();
+      if (!raw) return;
+      const clipped = raw.length > 4000 ? `${raw.slice(0, 4000)}\n... [truncated]` : raw;
+      const lang = codeFenceLangForPath(sel.filePath);
+      const lineRange =
+        sel.startLine !== undefined
+          ? sel.endLine !== undefined && sel.endLine !== sel.startLine
+            ? ` (L${sel.startLine}–L${sel.endLine})`
+            : ` (L${sel.startLine})`
+          : "";
+      const pathLabel = sel.filePath ?? "file";
+      const prompt = isVi
+        ? `Giúp mình xem và giải thích đoạn code sau trong \`${pathLabel}\`${lineRange}:\n\`\`\`${lang}\n${clipped}\n\`\`\``
+        : `Please review and explain this code snippet from \`${pathLabel}\`${lineRange}:\n\`\`\`${lang}\n${clipped}\n\`\`\``;
+      onAskAi(prompt);
+      setSelectionAsk(null);
+      window.getSelection()?.removeAllRanges();
+    },
+    [isVi, onAskAi, onMentionFileRef],
+  );
+
+  // Xóa nút nổi Hỏi AI khi đổi tab/project, nhấn Escape hoặc bỏ chọn văn bản; Cmd/Ctrl+L gắn chip ngay.
   useEffect(() => {
     setSelectionAsk(null);
   }, [activeTabId, project?.id]);
@@ -868,7 +927,14 @@ export function WorkspaceSidePane({
   useEffect(() => {
     if (!selectionAsk) return;
     const onKey = (e: globalThis.KeyboardEvent) => {
-      if (e.key === "Escape") setSelectionAsk(null);
+      if (e.key === "Escape") {
+        setSelectionAsk(null);
+        return;
+      }
+      if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "l") {
+        e.preventDefault();
+        handleAskAiSelection(selectionAsk);
+      }
     };
     const onSelectionChange = () => {
       const sel = window.getSelection();
@@ -882,12 +948,12 @@ export function WorkspaceSidePane({
       window.removeEventListener("keydown", onKey);
       document.removeEventListener("selectionchange", onSelectionChange);
     };
-  }, [selectionAsk]);
+  }, [selectionAsk, handleAskAiSelection]);
 
   const syncSelectionAsk = useCallback(
-    (_source: "file") => {
+    (source: "file" | "diff", explicitFilePath?: string, explicitContainer?: HTMLElement | null) => {
       window.requestAnimationFrame(() => {
-        const containerEl = codeScrollRef.current;
+        const containerEl = explicitContainer ?? codeScrollRef.current;
         if (!containerEl) {
           setSelectionAsk(null);
           return;
@@ -929,7 +995,8 @@ export function WorkspaceSidePane({
           cRect.right - padX,
         );
 
-        const filePath = activeTab?.kind === "file" ? activeTab.filePath : undefined;
+        const filePath =
+          explicitFilePath ?? (activeTab?.kind === "file" ? activeTab.filePath : undefined);
         const aLine = findLineNoFromNode(range.startContainer);
         const bLine = findLineNoFromNode(range.endContainer);
         let startLine: number | undefined;
@@ -943,7 +1010,7 @@ export function WorkspaceSidePane({
         }
 
         setSelectionAsk({
-          source: "file",
+          source,
           text,
           top,
           left,
@@ -1195,26 +1262,6 @@ export function WorkspaceSidePane({
       () => notify(isVi ? `Đã sao chép: ${text}` : `Copied: ${text}`),
       () => notify(isVi ? "Không thể sao chép đường dẫn." : "Failed to copy path."),
     );
-  };
-
-  const handleAskAiSelection = (sel: SelectionAskState) => {
-    const raw = sel.text.trim();
-    if (!raw) return;
-    const clipped = raw.length > 4000 ? `${raw.slice(0, 4000)}\n... [truncated]` : raw;
-    const lang = codeFenceLangForPath(sel.filePath);
-    const lineRange =
-      sel.startLine !== undefined
-        ? sel.endLine !== undefined && sel.endLine !== sel.startLine
-          ? ` (L${sel.startLine}–L${sel.endLine})`
-          : ` (L${sel.startLine})`
-        : "";
-    const pathLabel = sel.filePath ?? "file";
-    const prompt = isVi
-      ? `Giúp mình xem và giải thích đoạn code sau trong \`${pathLabel}\`${lineRange}:\n\`\`\`${lang}\n${clipped}\n\`\`\``
-      : `Please review and explain this code snippet from \`${pathLabel}\`${lineRange}:\n\`\`\`${lang}\n${clipped}\n\`\`\``;
-    onAskAi(prompt);
-    setSelectionAsk(null);
-    window.getSelection()?.removeAllRanges();
   };
 
   const renderTabIcon = (tab: WorkspaceTabItem) => {
@@ -2060,7 +2107,7 @@ export function WorkspaceSidePane({
               </div>
             )}
 
-            <div className="ws-changes-list">
+            <div className="ws-changes-list" onScroll={() => setSelectionAsk(null)}>
               {gitLoading && !gitDiff ? (
                 <div className="chat-empty-hint">{t("common.loading")}</div>
               ) : gitDiff && !gitDiff.isGitRepo ? (
@@ -2136,7 +2183,11 @@ export function WorkspaceSidePane({
                         </div>
                       </div>
                       {isOpen && (
-                        <DiffBlock file={f} onOpenFile={() => openFileTab(f.path)} />
+                        <DiffBlock
+                          file={f}
+                          onOpenFile={() => openFileTab(f.path)}
+                          onSelectionEvent={(el) => syncSelectionAsk("diff", f.path, el)}
+                        />
                       )}
                     </div>
                   );
@@ -2171,12 +2222,18 @@ export function WorkspaceSidePane({
           type="button"
           className="ws-selection-ask-pill"
           style={{ top: selectionAsk.top, left: selectionAsk.left }}
+          title={
+            typeof navigator !== "undefined" &&
+            /Mac/i.test(navigator.platform || navigator.userAgent)
+              ? `${t("ws.askAiSelection")} (⌘L)`
+              : `${t("ws.askAiSelection")} (Ctrl+L)`
+          }
           onMouseDown={(e) => e.preventDefault()}
           onClick={() => handleAskAiSelection(selectionAsk)}
         >
           <Sparkles size={12} />
           <span>{t("ws.askAiSelection")}</span>
-          {selectionAsk.source === "file" && selectionAsk.startLine !== undefined && (
+          {selectionAsk.startLine !== undefined && (
             <span className="ws-selection-ask-lines mono">
               {selectionAsk.endLine !== undefined &&
               selectionAsk.endLine !== selectionAsk.startLine
@@ -2212,6 +2269,10 @@ export function WorkspaceSidePane({
           }}
           onCopyPath={handleCopyEntryPath}
           onAskAi={(tgt) => {
+            if (!tgt.isDir && !tgt.isRoot && onMentionFileRef) {
+              onMentionFileRef(tgt.path);
+              return;
+            }
             const label = tgt.isRoot ? project.name : tgt.path;
             const prompt = isVi
               ? `Giúp mình xem và giải thích ${tgt.isDir ? "thư mục" : "tệp"} \`${label}\` nhé.`

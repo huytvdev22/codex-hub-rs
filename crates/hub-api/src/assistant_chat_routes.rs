@@ -451,6 +451,62 @@ fn truncate_chars_with_marker(s: &str, max_chars: usize) -> (String, bool) {
     }
 }
 
+fn parse_positive_line(raw: &str) -> Option<usize> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let val = trimmed.parse::<usize>().ok()?;
+    (1..=999_999).contains(&val).then_some(val)
+}
+
+fn parse_line_range_suffix(suffix: &str) -> Option<(usize, usize)> {
+    let s = suffix.trim();
+    if s.is_empty() {
+        return None;
+    }
+    // Hỗ trợ L12, L12-L28, L12-28, L12–L28, 12, 12-28, 12–28.
+    let s = s.strip_prefix(['L', 'l']).unwrap_or(s);
+    if let Some((a, b)) = s.split_once('-').or_else(|| s.split_once('–')) {
+        let start = parse_positive_line(a)?;
+        let b_clean = b.trim().strip_prefix(['L', 'l']).unwrap_or(b.trim());
+        let end = parse_positive_line(b_clean)?;
+        Some(if start <= end {
+            (start, end)
+        } else {
+            (end, start)
+        })
+    } else {
+        let line = parse_positive_line(s)?;
+        Some((line, line))
+    }
+}
+
+/// Tách hậu tố dải dòng (`#L12-L28`, `:12-28`, `:12`, `#L12`, ...) khỏi đường dẫn tệp.
+/// Bảo toàn dấu `:` của ổ đĩa Windows (`C:\...`).
+fn parse_file_ref_with_line_range(raw: &str) -> (&str, Option<(usize, usize)>) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return (trimmed, None);
+    }
+    if let Some((base, frag)) = trimmed.rsplit_once('#') {
+        if !base.is_empty() {
+            if let Some(range) = parse_line_range_suffix(frag) {
+                return (base, Some(range));
+            }
+        }
+    }
+    if let Some((base, tail)) = trimmed.rsplit_once(':') {
+        // Không cắt `:` ở ký tự ổ đĩa Windows (vd `C:\path` hoặc `C:/path`).
+        if base.len() > 1 || !base.as_bytes().first().is_some_and(u8::is_ascii_alphabetic) {
+            if let Some(range) = parse_line_range_suffix(tail) {
+                return (base, Some(range));
+            }
+        }
+    }
+    (trimmed, None)
+}
+
 fn resolve_safe_referenced_file(
     canon_root: &FsPath,
     raw_path: &str,
@@ -553,17 +609,23 @@ fn collect_referenced_context(
                 }
             }
 
-            let mut seen_rel = std::collections::BTreeSet::new();
+            let mut seen_refs = std::collections::BTreeSet::new();
             let mut file_lines = Vec::new();
             for cand in candidates {
                 if file_lines.len() >= MAX_REF_FILES {
                     break;
                 }
-                let Some((canon_path, rel)) = resolve_safe_referenced_file(&canon_root, &cand)
+                let (path_part, line_range) = parse_file_ref_with_line_range(&cand);
+                let Some((canon_path, rel)) = resolve_safe_referenced_file(&canon_root, path_part)
                 else {
                     continue;
                 };
-                if !seen_rel.insert(rel.clone()) {
+                let canonical_ref = match line_range {
+                    Some((s, e)) if s == e => format!("{rel}:{s}"),
+                    Some((s, e)) => format!("{rel}:{s}-{e}"),
+                    None => rel.clone(),
+                };
+                if !seen_refs.insert(canonical_ref.clone()) {
                     continue;
                 }
                 let size_bytes = fs::metadata(&canon_path).map(|m| m.len()).unwrap_or(0);
@@ -572,20 +634,26 @@ fn collect_referenced_context(
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_else(|| rel.clone());
                 let size_label = format_compact_bytes(size_bytes);
-                let tool_hint = if is_image_ref_path(&canon_path) {
-                    "view_image"
-                } else {
-                    "read_file"
+                let is_img = is_image_ref_path(&canon_path);
+                let tool_hint = if is_img { "view_image" } else { "read_file" };
+                let line_desc = match (is_img, line_range) {
+                    (false, Some((s, e))) if s == e => format!(
+                        "- `{rel}` dòng {s} ({size_label}) — hãy dùng công cụ `read_file` (`start_line={s}`, `end_line={s}`) khi cần đọc đoạn code này."
+                    ),
+                    (false, Some((s, e))) => format!(
+                        "- `{rel}` dòng {s}–{e} ({size_label}) — hãy dùng công cụ `read_file` (`start_line={s}`, `end_line={e}`) khi cần đọc đoạn code này."
+                    ),
+                    _ => format!(
+                        "- `{rel}` ({size_label}) — hãy dùng công cụ `{tool_hint}` khi cần đọc nội dung tệp này."
+                    ),
                 };
-                file_lines.push(format!(
-                    "- `{rel}` ({size_label}) — hãy dùng công cụ `{tool_hint}` khi cần đọc nội dung tệp này."
-                ));
+                file_lines.push(line_desc);
                 ref_attachments.push(ChatAttachment {
-                    relative_path: rel.clone(),
+                    relative_path: canonical_ref.clone(),
                     file_name,
                     kind: "file_ref".to_string(),
                     mime_type: "text/plain".to_string(),
-                    caption: Some(rel),
+                    caption: Some(canonical_ref),
                     size_bytes,
                 });
             }
@@ -1906,8 +1974,13 @@ mod tests {
             Some(&ws),
             Some(&store),
             "assistant:current",
-            "Xem giúp @src/main.rs và @../secret.txt",
-            &["../secret.txt".to_string(), "src/main.rs".to_string()],
+            "Xem giúp @src/main.rs#L10-L25 và @../secret.txt:1-10",
+            &[
+                "../secret.txt:1-10".to_string(),
+                "src/main.rs:5-12".to_string(),
+                "src/main.rs:42".to_string(),
+                "src/main.rs:42".to_string(),
+            ],
             &[
                 "assistant:current".to_string(),
                 "assistant:other_1".to_string(),
@@ -1917,6 +1990,11 @@ mod tests {
 
         let ctx = ctx_opt.expect("context should be present");
         assert!(ctx.contains("src/main.rs"));
+        assert!(ctx.contains("start_line=5"));
+        assert!(ctx.contains("end_line=12"));
+        assert!(ctx.contains("start_line=10"));
+        assert!(ctx.contains("end_line=25"));
+        assert!(ctx.contains("start_line=42"));
         assert!(ctx.contains("read_file"));
         assert!(
             !ctx.contains("fn main()"),
@@ -1926,12 +2004,51 @@ mod tests {
         assert!(ctx.contains("Thiết kế kiến trúc"));
         assert!(ctx.contains("Dùng SQLite WAL cho chat"));
         assert!(ctx.contains("WAL tối ưu đọc/ghi song song."));
-        assert_eq!(atts.len(), 2);
+        assert_eq!(atts.len(), 4);
         assert_eq!(atts[0].kind, "file_ref");
-        assert_eq!(atts[0].relative_path, "src/main.rs");
-        assert_eq!(atts[1].kind, "thread_ref");
-        assert_eq!(atts[1].relative_path, "assistant:other_1");
+        assert_eq!(atts[0].relative_path, "src/main.rs:5-12");
+        assert_eq!(atts[0].file_name, "main.rs");
+        assert_eq!(atts[1].relative_path, "src/main.rs:42");
+        assert_eq!(atts[2].relative_path, "src/main.rs:10-25");
+        assert_eq!(atts[3].kind, "thread_ref");
+        assert_eq!(atts[3].relative_path, "assistant:other_1");
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn parses_file_ref_line_range_suffixes_safely() {
+        assert_eq!(
+            parse_file_ref_with_line_range("src/main.rs#L12-L28"),
+            ("src/main.rs", Some((12, 28)))
+        );
+        assert_eq!(
+            parse_file_ref_with_line_range("src/main.rs#L28-12"),
+            ("src/main.rs", Some((12, 28)))
+        );
+        assert_eq!(
+            parse_file_ref_with_line_range("src/main.rs:12–28"),
+            ("src/main.rs", Some((12, 28)))
+        );
+        assert_eq!(
+            parse_file_ref_with_line_range("src/main.rs:L7"),
+            ("src/main.rs", Some((7, 7)))
+        );
+        assert_eq!(
+            parse_file_ref_with_line_range("src/main.rs#L9"),
+            ("src/main.rs", Some((9, 9)))
+        );
+        assert_eq!(
+            parse_file_ref_with_line_range(r"C:\repo\main.rs"),
+            (r"C:\repo\main.rs", None)
+        );
+        assert_eq!(
+            parse_file_ref_with_line_range(r"C:\repo\main.rs:10-20"),
+            (r"C:\repo\main.rs", Some((10, 20)))
+        );
+        assert_eq!(
+            parse_file_ref_with_line_range("src/main.rs:0"),
+            ("src/main.rs:0", None)
+        );
     }
 }
