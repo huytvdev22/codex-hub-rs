@@ -2569,17 +2569,11 @@ impl WebTurnEngine {
                                     internal_bridge_rounds_used += 1;
                                     proto_attempt = 0;
                                     let anchor = if req.normalized.tools.iter().any(|t| {
-                                        matches!(
-                                            t.identity()
-                                                .qualified_name
-                                                .strip_prefix("functions.")
-                                                .unwrap_or(&t.identity().qualified_name),
-                                            "exec_command"
-                                                | "apply_patch"
-                                                | "shell"
-                                                | "shell_command"
-                                                | "write_stdin"
-                                        )
+                                        t.identity()
+                                            .qualified_name
+                                            .strip_prefix("functions.")
+                                            .unwrap_or(&t.identity().qualified_name)
+                                            .eq_ignore_ascii_case("apply_patch")
                                     }) {
                                         ASSISTANT_TOOL_TURN_ANCHOR
                                     } else {

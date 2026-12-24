@@ -36,6 +36,10 @@ pub enum StepChecklistStatus {
 pub struct StepChecklistItem {
     pub title: String,
     pub status: StepChecklistStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elapsed_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at_ms: Option<u64>,
 }
 
 /// Kết quả phân tích nội dung bên trong thẻ `[[STEP]]...[[/STEP]]`.
@@ -277,11 +281,7 @@ impl StrictResponseParser {
             let body_trimmed = body_without_notes.trim();
             if let Some(inner) = try_unwrap_outer_fence(body_trimmed) {
                 let inner_trimmed = inner.trim();
-                if inner_trimmed.starts_with(CALL_OPEN)
-                    || inner_trimmed
-                        .get(..PATCH_OPEN.len())
-                        .is_some_and(|p| p.eq_ignore_ascii_case(PATCH_OPEN))
-                {
+                if inner_trimmed.starts_with(CALL_OPEN) || is_apply_patch_open(inner_trimmed) {
                     match extract_tool_calls_outside_code(inner_trimmed) {
                         Ok(rescued) if !rescued.calls.is_empty() => {
                             extraction = rescued;
@@ -294,6 +294,21 @@ impl StrictResponseParser {
         }
 
         if !extraction.calls.is_empty() {
+            // Fail-closed: chặn reserved control marker hỏng lọt vào commentary trước tool call đầu tiên.
+            let leading_outside_code = strip_markdown_code_blocks(&extraction.leading_prose);
+            let leading_markers = detect_reserved_control_markers(&leading_outside_code);
+            if !leading_markers.is_empty() {
+                let err_code = classify_leaked_marker_error(&leading_markers);
+                return protocol_error(
+                    raw_response,
+                    err_code,
+                    format!(
+                        "Phát hiện thẻ điều khiển chưa hợp lệ ({}) trước khối lệnh trong {RESP_OPEN}.",
+                        leading_markers.join(", ")
+                    ),
+                );
+            }
+
             // Cho phép preamble ngắn trước tool call đầu tiên đưa vào `commentary`,
             // nhưng chặn văn bản báo cáo sau tool call cuối cùng (#131/#136/#140).
             if !extraction.trailing_prose.trim().is_empty() {
@@ -313,6 +328,20 @@ impl StrictResponseParser {
                 step_note: raw_step_note,
                 raw_response: raw_response.to_string(),
             };
+        }
+
+        // Chốt chặn Fail-Closed bên trong `[[RESP]]`: tuyệt đối không để thẻ lệnh thô/hỏng lọt ra UI như FinalAnswer.
+        let leaked_markers = detect_reserved_control_markers(&body_outside_code);
+        if !leaked_markers.is_empty() {
+            let err_code = classify_leaked_marker_error(&leaked_markers);
+            return protocol_error(
+                raw_response,
+                err_code,
+                format!(
+                    "Phản hồi chứa thẻ điều khiển chưa hợp lệ ({}) bên trong {RESP_OPEN}.",
+                    leaked_markers.join(", ")
+                ),
+            );
         }
 
         // 8. Final Answer: xử lý thẻ `<proposed_plan>` lẻ khi không ở Plan Mode.
@@ -383,8 +412,12 @@ fn detect_reserved_control_markers(content: &str) -> Vec<&'static str> {
     let lower = content.to_ascii_lowercase();
     let checks: &[(&str, &str)] = &[
         ("[[call]]", CALL_OPEN),
+        ("[[call ", CALL_OPEN),
+        ("[[call\t", CALL_OPEN),
         ("[[/call]]", CALL_CLOSE),
         ("[[patch]]", PATCH_OPEN),
+        ("[[patch ", PATCH_OPEN),
+        ("[[patch\t", PATCH_OPEN),
         ("[[/patch]]", PATCH_CLOSE),
         ("<thought", "<thought>"),
         ("</thought>", "</thought>"),
@@ -400,11 +433,32 @@ fn detect_reserved_control_markers(content: &str) -> Vec<&'static str> {
     ];
     let mut found = Vec::new();
     for (needle, label) in checks {
-        if lower.contains(needle) {
+        if lower.contains(needle) && !found.contains(label) {
             found.push(*label);
         }
     }
     found
+}
+
+fn classify_leaked_marker_error(markers: &[&str]) -> WebProtocolErrorCode {
+    if markers.iter().any(|m| {
+        matches!(
+            *m,
+            PATCH_OPEN
+                | PATCH_CLOSE
+                | "*** Begin Patch"
+                | "*** End Patch"
+                | "*** Add File:"
+                | "*** Update File:"
+                | "*** Delete File:"
+        )
+    }) {
+        WebProtocolErrorCode::InvalidPatchEnvelope
+    } else if markers.iter().any(|m| matches!(*m, CALL_OPEN | CALL_CLOSE)) {
+        WebProtocolErrorCode::InvalidToolShape
+    } else {
+        WebProtocolErrorCode::MultipleResponseEnvelopes
+    }
 }
 
 /// Cứu hộ an toàn cho final answer mở fence 3-4 backticks + `[[RESP]]` có chứa nested codeblock
@@ -818,10 +872,172 @@ fn is_closing_fence(trimmed_line: &str, ch: char, min_len: usize) -> bool {
     len >= min_len && trimmed_line[len..].trim().is_empty()
 }
 
+/// Phân tích thẻ mở `[[PATCH]]` hoặc `[[PATCH path="..."]]` / `[[PATCH file="..."]]` / `[[PATCH target="..."]]`.
+fn parse_patch_open_tag(trimmed_line: &str) -> Option<(Option<String>, &str)> {
+    let bytes = trimmed_line.as_bytes();
+    if bytes.len() >= PATCH_OPEN.len()
+        && bytes[..PATCH_OPEN.len()].eq_ignore_ascii_case(PATCH_OPEN.as_bytes())
+    {
+        return Some((None, &trimmed_line[PATCH_OPEN.len()..]));
+    }
+    const PATCH_ATTR_PREFIX: &str = "[[PATCH";
+    if bytes.len() <= PATCH_ATTR_PREFIX.len()
+        || !bytes[..PATCH_ATTR_PREFIX.len()].eq_ignore_ascii_case(PATCH_ATTR_PREFIX.as_bytes())
+    {
+        return None;
+    }
+    let next_ch = trimmed_line[PATCH_ATTR_PREFIX.len()..].chars().next()?;
+    if next_ch != ' ' && next_ch != '\t' {
+        return None;
+    }
+    let close_rel = trimmed_line[PATCH_ATTR_PREFIX.len()..].find("]]")?;
+    let attrs_raw =
+        trimmed_line[PATCH_ATTR_PREFIX.len()..PATCH_ATTR_PREFIX.len() + close_rel].trim();
+    let rest = &trimmed_line[PATCH_ATTR_PREFIX.len() + close_rel + 2..];
+    let opt_path = extract_patch_tag_path(attrs_raw);
+    Some((opt_path, rest))
+}
+
+fn extract_patch_tag_path(attrs_raw: &str) -> Option<String> {
+    let trimmed = attrs_raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    for key in ["path=", "file=", "target="] {
+        let mut search_from = 0usize;
+        while let Some(rel) = lower[search_from..].find(key) {
+            let pos = search_from + rel;
+            let boundary_ok = pos == 0
+                || trimmed[..pos]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_whitespace());
+            if boundary_ok {
+                let val_part = trimmed[pos + key.len()..].trim_start();
+                let extracted = if let Some(after_q) = val_part.strip_prefix('"') {
+                    after_q.split('"').next()
+                } else if let Some(after_q) = val_part.strip_prefix('\'') {
+                    after_q.split('\'').next()
+                } else {
+                    val_part.split_whitespace().next()
+                };
+                if let Some(p) = extracted.map(str::trim).filter(|s| !s.is_empty()) {
+                    return Some(p.to_string());
+                }
+            }
+            search_from = pos + key.len();
+        }
+    }
+    // Chuỗi đường dẫn đơn không chứa dấu `=` và khoảng trắng: `[[PATCH src/main.rs]]`.
+    if !trimmed.contains('=') && !trimmed.chars().any(char::is_whitespace) {
+        let cleaned = trimmed.trim_matches('"').trim_matches('\'').trim();
+        if !cleaned.is_empty() {
+            return Some(cleaned.to_string());
+        }
+    }
+    None
+}
+
 fn is_apply_patch_open(trimmed_line: &str) -> bool {
-    trimmed_line
-        .get(..PATCH_OPEN.len())
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(PATCH_OPEN))
+    parse_patch_open_tag(trimmed_line).is_some()
+}
+
+/// Chuẩn hóa nội dung `[[PATCH]]` về định dạng chuẩn `*** Begin Patch` ... `*** End Patch`
+/// (cứu hộ trường hợp model xuất `[[PATCH path="..."]]` kèm unified diff `@@ -a,b +c,d @@`).
+fn normalize_patch_payload(raw_patch: &str, tag_path: Option<&str>) -> String {
+    let trimmed = raw_patch.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if trimmed.starts_with("*** Begin Patch") {
+        return trimmed.to_string();
+    }
+    if trimmed.starts_with("*** Add File: ")
+        || trimmed.starts_with("*** Update File: ")
+        || trimmed.starts_with("*** Delete File: ")
+    {
+        if trimmed.ends_with("*** End Patch") {
+            return format!("*** Begin Patch\n{trimmed}");
+        }
+        return format!("*** Begin Patch\n{trimmed}\n*** End Patch");
+    }
+
+    let lines: Vec<&str> = trimmed.lines().collect();
+    let mut is_new_file = false;
+    let mut header_path: Option<String> = None;
+    let mut body_lines: Vec<&str> = Vec::with_capacity(lines.len());
+    let mut saw_unified_marker = false;
+    let mut saw_hunk_or_minus = false;
+    let mut saw_diff_line = false;
+
+    for line in &lines {
+        if line.starts_with("diff --git ")
+            || line.starts_with("index ")
+            || line.starts_with("new file mode ")
+            || line.starts_with("deleted file mode ")
+        {
+            saw_unified_marker = true;
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("--- ") {
+            saw_unified_marker = true;
+            if rest.trim() == "/dev/null" {
+                is_new_file = true;
+            }
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("+++ ") {
+            saw_unified_marker = true;
+            let p = rest.trim();
+            if p != "/dev/null" && !p.is_empty() {
+                let clean = p.strip_prefix("b/").unwrap_or(p).trim();
+                if !clean.is_empty() {
+                    header_path = Some(clean.to_string());
+                }
+            }
+            continue;
+        }
+        if line.starts_with("@@") {
+            saw_unified_marker = true;
+            saw_hunk_or_minus = true;
+        } else if line.starts_with('-') {
+            saw_hunk_or_minus = true;
+            saw_diff_line = true;
+        } else if line.starts_with('+') || line.starts_with(' ') {
+            saw_diff_line = true;
+        }
+        body_lines.push(line);
+    }
+
+    let resolved_path = tag_path
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or(header_path);
+
+    let has_non_empty_body = body_lines.iter().any(|l| !l.trim().is_empty());
+    let all_non_empty_added = has_non_empty_body
+        && body_lines
+            .iter()
+            .all(|l| l.is_empty() || l.starts_with('+'));
+
+    if let Some(path) = resolved_path {
+        if has_non_empty_body && (saw_unified_marker || saw_diff_line) {
+            let body = body_lines.join("\n");
+            if is_new_file || (!saw_hunk_or_minus && all_non_empty_added) {
+                let add_body = body_lines
+                    .iter()
+                    .map(|l| if l.is_empty() { "+" } else { *l })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                return format!("*** Begin Patch\n*** Add File: {path}\n{add_body}\n*** End Patch");
+            }
+            return format!("*** Begin Patch\n*** Update File: {path}\n{body}\n*** End Patch");
+        }
+    }
+
+    trimmed.to_string()
 }
 
 fn strip_markdown_code_blocks(content: &str) -> String {
@@ -972,6 +1188,8 @@ fn parse_checklist_line(raw: &str) -> Option<StepChecklistItem> {
     Some(StepChecklistItem {
         title: truncate_note_chars(&title, 140),
         status,
+        elapsed_ms: None,
+        started_at_ms: None,
     })
 }
 
@@ -1108,9 +1326,7 @@ fn is_call_or_patch_open_line(trimmed: &str) -> bool {
     let bytes = trimmed.as_bytes();
     let is_call = bytes.len() >= CALL_OPEN.len()
         && bytes[..CALL_OPEN.len()].eq_ignore_ascii_case(CALL_OPEN.as_bytes());
-    let is_patch = bytes.len() >= PATCH_OPEN.len()
-        && bytes[..PATCH_OPEN.len()].eq_ignore_ascii_case(PATCH_OPEN.as_bytes());
-    is_call || is_patch
+    is_call || is_apply_patch_open(trimmed)
 }
 
 fn strip_step_notes_raw(body: &str) -> (String, Option<String>) {
@@ -1466,9 +1682,8 @@ fn extract_tool_calls_outside_code(
             continue;
         }
 
-        // 2. Khối `[[PATCH]]...[[/PATCH]]`
-        if is_apply_patch_open(trimmed) {
-            let first_rest = &trimmed[PATCH_OPEN.len()..];
+        // 2. Khối `[[PATCH]]...[[/PATCH]]` (hỗ trợ cứu hộ `[[PATCH path="..."]]` kèm unified diff).
+        if let Some((tag_path, first_rest)) = parse_patch_open_tag(trimmed) {
             let mut buf = String::new();
             let mut closed = false;
             if let Some(pos) = first_rest.find(PATCH_CLOSE) {
@@ -1496,12 +1711,13 @@ fn extract_tool_calls_outside_code(
                     format!("Tìm thấy {PATCH_OPEN} nhưng thiếu thẻ đóng {PATCH_CLOSE}."),
                 ));
             }
-            let patch = strip_single_inner_fence(buf.trim());
-            validate_patch_envelope_and_grammar(patch)?;
+            let raw_patch = strip_single_inner_fence(buf.trim());
+            let patch = normalize_patch_payload(raw_patch, tag_path.as_deref());
+            validate_patch_envelope_and_grammar(&patch)?;
             calls.push(StrictWebToolCall {
                 id: None,
                 name: "apply_patch".to_string(),
-                arguments: Value::String(patch.to_string()),
+                arguments: Value::String(patch),
             });
             i += 1;
             continue;
@@ -2209,6 +2425,77 @@ mod tests {
                 code: WebProtocolErrorCode::InvalidToolJson,
                 ..
             }
+        ));
+    }
+
+    #[test]
+    fn rescues_patch_tag_with_path_attribute_and_unified_diff() {
+        let sample = r#"[[RESP]]
+[[STEP]]
+- [x] Khảo sát mã nguồn
+- [>] Sửa 2 tệp
+- [ ] Chạy test
+[[/STEP]]
+[[PATCH path="crates/hub-browser-host/src/failover.rs"]]
+@@ -264,3 +264,4 @@
+ let a = 1;
+-let b = 2;
++let b = 3;
++let c = 4;
+[[/PATCH]]
+[[PATCH path="crates/hub-api/src/admin_extra.rs"]]
+@@ -10,2 +10,3 @@
+ fn foo() {}
++fn bar() {}
+[[/PATCH]]
+[[/RESP]]"#;
+        match StrictResponseParser::parse(sample) {
+            StrictWebResponseResult::ToolCalls {
+                calls, step_note, ..
+            } => {
+                assert_eq!(calls.len(), 2);
+                assert_eq!(calls[0].name, "apply_patch");
+                let p0 = calls[0].arguments.as_str().expect("patch str 0");
+                assert!(p0.starts_with("*** Begin Patch\n*** Update File: crates/hub-browser-host/src/failover.rs\n@@ -264,3 +264,4 @@"));
+                assert!(p0.ends_with("\n*** End Patch"));
+
+                assert_eq!(calls[1].name, "apply_patch");
+                let p1 = calls[1].arguments.as_str().expect("patch str 1");
+                assert!(p1.starts_with(
+                    "*** Begin Patch\n*** Update File: crates/hub-api/src/admin_extra.rs\n"
+                ));
+                assert!(p1.ends_with("\n*** End Patch"));
+                assert!(step_note.is_some());
+            }
+            other => panic!("Kỳ vọng cứu hộ thành 2 ToolCalls apply_patch, nhận: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn fail_closed_blocks_malformed_control_markers_inside_resp() {
+        let bad_patch = "[[RESP]]\n[[PATCH]]\n@@ -1,1 +1,1 @@\n-old\n+new\n[[/PATCH]]\n[[/RESP]]";
+        assert!(matches!(
+            StrictResponseParser::parse(bad_patch),
+            StrictWebResponseResult::ProtocolError {
+                code: WebProtocolErrorCode::InvalidPatchEnvelope,
+                ..
+            }
+        ));
+
+        let bad_call_attr =
+            "[[RESP]]\n[[CALL name=\"read_file\"]]{\"path\":\"a.rs\"}[[/CALL]]\n[[/RESP]]";
+        assert!(matches!(
+            StrictResponseParser::parse(bad_call_attr),
+            StrictWebResponseResult::ProtocolError {
+                code: WebProtocolErrorCode::InvalidToolShape,
+                ..
+            }
+        ));
+
+        let doc_example = "[[RESP]]\nVí dụ cú pháp patch:\n```text\n[[PATCH]]\n*** Begin Patch\n*** End Patch\n[[/PATCH]]\n```\n[[/RESP]]";
+        assert!(matches!(
+            StrictResponseParser::parse(doc_example),
+            StrictWebResponseResult::FinalAnswer { .. }
         ));
     }
 }

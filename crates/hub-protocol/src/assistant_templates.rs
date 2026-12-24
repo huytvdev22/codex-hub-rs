@@ -5,8 +5,11 @@ use crate::templates::build_text_only_chat_protocol;
 use hub_core::WebProtocolErrorCode;
 use serde_json::Value;
 
-/// Gợi ý định dạng nhẹ cho Turn 2+ hội thoại bình thường (có tool executor).
+/// Gợi ý định dạng nhẹ cho Turn 2+ hội thoại bình thường (có tool executor kèm `apply_patch`).
 pub const ASSISTANT_CONVERSATION_HINT: &str = "(Nhắc nhẹ: BẮT BUỘC bọc toàn bộ phản hồi trong ĐÚNG 1 codeblock 4-backtick ````markdown chứa đúng 1 cặp `[[RESP]]`...`[[/RESP]]` trên dòng riêng; cần chạy lệnh/lấy URL/sửa file/gọi MCP thì đừng bảo tự chạy tay hay từ chối — xuất thẳng `[[CALL]]` hoặc `[[PATCH]]` để app mình chạy hộ, xong hết thì viết Markdown trong `[[RESP]]`.)";
+
+/// Gợi ý định dạng nhẹ cho Turn 2+ hội thoại có tool nhưng KHÔNG có `apply_patch` (Safe mode / MCP-only).
+pub const ASSISTANT_CONVERSATION_NO_PATCH_HINT: &str = "(Nhắc nhẹ: BẮT BUỘC bọc toàn bộ phản hồi trong ĐÚNG 1 codeblock 4-backtick ````markdown chứa đúng 1 cặp `[[RESP]]`...`[[/RESP]]` trên dòng riêng; cần gọi công cụ trong danh sách thì đừng bảo tự chạy tay hay từ chối — xuất thẳng `[[CALL]]` để app mình chạy hộ, xong hết thì viết Markdown trong `[[RESP]]`.)";
 
 /// Gợi ý định dạng nhẹ cho Turn 2+ hội thoại văn bản thuần (không có tool executor).
 pub const ASSISTANT_CONVERSATION_TEXT_ONLY_HINT: &str = "(Nhắc nhẹ: BẮT BUỘC bọc toàn bộ phản hồi trong ĐÚNG 1 codeblock 4-backtick ````markdown chứa đúng 1 cặp `[[RESP]]`...`[[/RESP]]` trên dòng riêng; phiên này chỉ trò chuyện văn bản trực tiếp nên không xuất thẻ lệnh.)";
@@ -111,7 +114,7 @@ pub fn build_assistant_protocol_for_tools(
         );
     }
     let apply_patch_block = if has_apply_patch {
-        "\n   - Tạo/sửa file bằng `[[PATCH]]` (công cụ `apply_patch`, mỗi lượt 1 file, giữ đúng 100% thụt lề, file mới dùng `*** Add File:` kèm `+` mỗi dòng). Luôn ưu tiên `[[PATCH]]` khi tạo/sửa file code dài — KHÔNG nhồi cả file vào `exec_command` (`cat <<'EOF'`) để tránh lỗi escape JSON:\n\
+        "\n   - Tạo/sửa file bằng đúng thẻ mở `[[PATCH]]` (KHÔNG gắn thuộc tính như `path=\"...\"` vào thẻ mở `[[PATCH]]`; công cụ `apply_patch`, **mỗi lượt CHỈ gửi ĐÚNG 1 khối `[[PATCH]]` cho 1 file** — đặc biệt khi tạo file mới hoặc sửa file có ký tự `$` / `${...}` bắt buộc tách từng lượt 1 file để giao diện web không hiểu nhầm công thức `$...$` làm gộp mất xuống dòng; dùng `*** Begin Patch` ... `*** End Patch`, giữ đúng 100% thụt lề, file mới dùng `*** Add File:` kèm `+` mỗi dòng). Luôn ưu tiên `[[PATCH]]` khi tạo/sửa file code dài — KHÔNG nhồi cả file vào `exec_command` (`cat <<'EOF'`) để tránh lỗi escape JSON:\n\
      ````markdown\n\
      [[RESP]]\n\
      [[PATCH]]\n\
@@ -203,6 +206,15 @@ pub fn build_assistant_format_retry_prompt(
     if !has_tool_executor {
         return format!(
             "Phản hồi vừa rồi chưa đọc được do lỗi định dạng [{code:?}]: {message}\n\nHãy bọc toàn bộ câu trả lời văn bản trong ĐÚNG 1 codeblock 4-backtick ````markdown chứa đúng 1 cặp `[[RESP]]`...`[[/RESP]]` (không dùng thẻ lệnh):\n````markdown\n[[RESP]]\n... câu trả lời Markdown ...\n[[/RESP]]\n````"
+        );
+    }
+
+    if matches!(
+        code,
+        WebProtocolErrorCode::InvalidPatchEnvelope | WebProtocolErrorCode::InvalidPatchGrammar
+    ) {
+        return format!(
+            "Bản vá vừa rồi bị thiếu khung `*** Begin Patch`...`*** End Patch` hoặc bị giao diện web gộp mất xuống dòng (thường do gửi gộp nhiều file hoặc có nhiều cặp ký tự `$` / `${{...}}`). ({message})\n\nBạn hãy tách nhỏ và gửi lại **từng file một** (mỗi lượt ĐÚNG 1 khối `[[PATCH]]` cho 1 file, chia hunk ngắn hơn nếu có `${{...}}`) bên trong ĐÚNG 1 codeblock 4-backtick ````markdown chứa `[[RESP]]`...`[[/RESP]]` nhé:\n````markdown\n[[RESP]]\n[[PATCH]]\n*** Begin Patch\n*** Update File: path/to/file.ext\n...\n*** End Patch\n[[/PATCH]]\n[[/RESP]]\n````"
         );
     }
 

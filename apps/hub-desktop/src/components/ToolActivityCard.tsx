@@ -17,6 +17,7 @@ import {
   Wrench,
 } from "lucide-react";
 import { ToolExecutionEventItem } from "../lib/api";
+import { formatDurationHuman } from "../lib/formatDuration";
 import { FileLinkTarget } from "./MarkdownView";
 
 export type ToolActivityKind =
@@ -35,6 +36,7 @@ export type ToolActivityKind =
 export interface RunningToolInfo {
   toolName: string;
   target?: string | null;
+  checklistStepIndex?: number | null;
 }
 
 interface ClassifiedTool {
@@ -349,6 +351,115 @@ function buildSummaryHeader(
   return { text, primaryKind };
 }
 
+export const ToolExecutionRows = memo(function ToolExecutionRows({
+  tools,
+  runningTool = null,
+  isVi = true,
+  onOpenFileLink,
+}: {
+  tools: ToolExecutionEventItem[];
+  runningTool?: RunningToolInfo | null;
+  isVi?: boolean;
+  onOpenFileLink?: (target: FileLinkTarget) => void;
+}) {
+  const [expandedRows, setExpandedRows] = useState<Record<number, boolean>>({});
+  const runningInfo = runningTool ? classifyTool(runningTool.toolName, runningTool.target) : null;
+
+  if (tools.length === 0 && !runningTool) return null;
+
+  return (
+    <>
+      {tools.map((ev, idx) => {
+        const info = classifyTool(ev.toolName, ev.target);
+        const isExpanded = Boolean(expandedRows[idx]);
+        const headline = isVi ? info.verbVi : info.verbEn;
+        const detailText = info.detail || ev.summary;
+        const tooltip = ev.target ? `${ev.toolName}: ${ev.target}` : `${ev.toolName} · ${ev.summary}`;
+        const durLabel =
+          typeof ev.durationMs === "number" && ev.durationMs >= 0
+            ? formatDurationHuman(ev.durationMs, { isVi, subSecondDetail: true })
+            : null;
+        return (
+          <div
+            key={`${ev.step}-${ev.toolName}-${idx}`}
+            className={`tool-activity-item ${!ev.ok ? "is-error" : ""}`}
+          >
+            <button
+              type="button"
+              className="tool-activity-row"
+              title={tooltip}
+              onClick={() =>
+                setExpandedRows((prev) => ({ ...prev, [idx]: !prev[idx] }))
+              }
+            >
+              <span className={`tool-activity-row-icon ${!ev.ok ? "is-error" : ""}`}>
+                {renderKindIcon(info.kind, ev.toolName, 12)}
+              </span>
+              <span className="tool-activity-row-text">
+                <span className="tool-activity-verb">{headline}</span>
+                {detailText && (
+                  <span className="tool-activity-arg mono">{detailText}</span>
+                )}
+              </span>
+              {durLabel && (
+                <span className="tool-activity-duration mono">{durLabel}</span>
+              )}
+              {!ev.ok && (
+                <span className="tool-activity-err-badge">
+                  {formatErrorBadge(ev.summary, isVi)}
+                </span>
+              )}
+            </button>
+
+            {isExpanded && (
+              <div className="tool-activity-detail">
+                <div className="tool-activity-detail-meta mono">
+                  <span>{ev.toolName}</span>
+                  {info.filePathCandidate && onOpenFileLink && (
+                    <button
+                      type="button"
+                      className="tool-activity-open-btn"
+                      onClick={() =>
+                        onOpenFileLink({ path: info.filePathCandidate! })
+                      }
+                    >
+                      {isVi ? "Mở tệp" : "Open file"}
+                    </button>
+                  )}
+                </div>
+                {ev.target && (
+                  <div className="tool-activity-detail-line mono">{ev.target}</div>
+                )}
+                {ev.summary && (
+                  <div className="tool-activity-detail-line mono muted">{ev.summary}</div>
+                )}
+              </div>
+            )}
+          </div>
+        );
+      })}
+
+      {runningTool && runningInfo && (
+        <div className="tool-activity-item is-running">
+          <div className="tool-activity-row static">
+            <span className="tool-activity-row-icon running">
+              <Loader2 size={12} className="chat-spin" />
+            </span>
+            <span className="tool-activity-row-text">
+              <span className="tool-activity-verb">
+                {isVi ? runningInfo.verbVi : runningInfo.verbEn}
+              </span>
+              {runningInfo.detail && (
+                <span className="tool-activity-arg mono">{runningInfo.detail}</span>
+              )}
+            </span>
+          </div>
+        </div>
+      )}
+    </>
+  );
+});
+
 export const ToolActivityCard = memo(function ToolActivityCard({
   tools,
   runningTool = null,
@@ -363,7 +474,6 @@ export const ToolActivityCard = memo(function ToolActivityCard({
   onOpenFileLink?: (target: FileLinkTarget) => void;
 }) {
   const [open, setOpen] = useState(defaultOpen);
-  const [expandedRows, setExpandedRows] = useState<Record<number, boolean>>({});
 
   const summaryInfo = useMemo(
     () => buildSummaryHeader(tools, runningTool, isVi),
@@ -372,8 +482,6 @@ export const ToolActivityCard = memo(function ToolActivityCard({
   const errorCount = useMemo(() => tools.filter((ev) => !ev.ok).length, [tools]);
 
   if (tools.length === 0 && !runningTool) return null;
-
-  const runningInfo = runningTool ? classifyTool(runningTool.toolName, runningTool.target) : null;
 
   return (
     <div className="tool-activity-card">
@@ -399,86 +507,12 @@ export const ToolActivityCard = memo(function ToolActivityCard({
 
       {open && (
         <div className="tool-activity-list">
-          {tools.map((ev, idx) => {
-            const info = classifyTool(ev.toolName, ev.target);
-            const isExpanded = Boolean(expandedRows[idx]);
-            const headline = isVi ? info.verbVi : info.verbEn;
-            const detailText = info.detail || ev.summary;
-            const tooltip = ev.target ? `${ev.toolName}: ${ev.target}` : `${ev.toolName} · ${ev.summary}`;
-            return (
-              <div
-                key={`${ev.step}-${ev.toolName}-${idx}`}
-                className={`tool-activity-item ${!ev.ok ? "is-error" : ""}`}
-              >
-                <button
-                  type="button"
-                  className="tool-activity-row"
-                  title={tooltip}
-                  onClick={() =>
-                    setExpandedRows((prev) => ({ ...prev, [idx]: !prev[idx] }))
-                  }
-                >
-                  <span className={`tool-activity-row-icon ${!ev.ok ? "is-error" : ""}`}>
-                    {renderKindIcon(info.kind, ev.toolName, 12)}
-                  </span>
-                  <span className="tool-activity-row-text">
-                    <span className="tool-activity-verb">{headline}</span>
-                    {detailText && (
-                      <span className="tool-activity-arg mono">{detailText}</span>
-                    )}
-                  </span>
-                  {!ev.ok && (
-                    <span className="tool-activity-err-badge">
-                      {formatErrorBadge(ev.summary, isVi)}
-                    </span>
-                  )}
-                </button>
-
-                {isExpanded && (
-                  <div className="tool-activity-detail">
-                    <div className="tool-activity-detail-meta mono">
-                      <span>{ev.toolName}</span>
-                      {info.filePathCandidate && onOpenFileLink && (
-                        <button
-                          type="button"
-                          className="tool-activity-open-btn"
-                          onClick={() =>
-                            onOpenFileLink({ path: info.filePathCandidate! })
-                          }
-                        >
-                          {isVi ? "Mở tệp" : "Open file"}
-                        </button>
-                      )}
-                    </div>
-                    {ev.target && (
-                      <div className="tool-activity-detail-line mono">{ev.target}</div>
-                    )}
-                    {ev.summary && (
-                      <div className="tool-activity-detail-line mono muted">{ev.summary}</div>
-                    )}
-                  </div>
-                )}
-              </div>
-            );
-          })}
-
-          {runningTool && runningInfo && (
-            <div className="tool-activity-item is-running">
-              <div className="tool-activity-row static">
-                <span className="tool-activity-row-icon running">
-                  <Loader2 size={12} className="chat-spin" />
-                </span>
-                <span className="tool-activity-row-text">
-                  <span className="tool-activity-verb">
-                    {isVi ? runningInfo.verbVi : runningInfo.verbEn}
-                  </span>
-                  {runningInfo.detail && (
-                    <span className="tool-activity-arg mono">{runningInfo.detail}</span>
-                  )}
-                </span>
-              </div>
-            </div>
-          )}
+          <ToolExecutionRows
+            tools={tools}
+            runningTool={runningTool}
+            isVi={isVi}
+            onOpenFileLink={onOpenFileLink}
+          />
         </div>
       )}
     </div>

@@ -1066,18 +1066,50 @@ pub async fn admin_assistant_chat_send(
                     _ = done_rx.changed() => break,
                     evt = tool_rx.recv() => {
                         match evt {
-                            Some(AssistantTurnEvent::ToolStart { step, tool_name, target }) => {
+                            Some(AssistantTurnEvent::ToolStart {
+                                step,
+                                tool_name,
+                                target,
+                                checklist_step_index,
+                            }) => {
                                 let _ = forward_tx.send(
                                     Event::default()
                                         .event("tool_start")
-                                        .data(json!({ "step": step, "toolName": tool_name, "target": target }).to_string()),
+                                        .data(
+                                            json!({
+                                                "step": step,
+                                                "toolName": tool_name,
+                                                "target": target,
+                                                "checklistStepIndex": checklist_step_index,
+                                            })
+                                            .to_string(),
+                                        ),
                                 );
                             }
-                            Some(AssistantTurnEvent::ToolDone { step, tool_name, ok, summary, target }) => {
+                            Some(AssistantTurnEvent::ToolDone {
+                                step,
+                                tool_name,
+                                ok,
+                                summary,
+                                target,
+                                checklist_step_index,
+                                duration_ms,
+                            }) => {
                                 let _ = forward_tx.send(
                                     Event::default()
                                         .event("tool_done")
-                                        .data(json!({ "step": step, "toolName": tool_name, "ok": ok, "summary": summary, "target": target }).to_string()),
+                                        .data(
+                                            json!({
+                                                "step": step,
+                                                "toolName": tool_name,
+                                                "ok": ok,
+                                                "summary": summary,
+                                                "target": target,
+                                                "checklistStepIndex": checklist_step_index,
+                                                "durationMs": duration_ms,
+                                            })
+                                            .to_string(),
+                                        ),
                                 );
                             }
                             Some(AssistantTurnEvent::FocusUpdated { text }) => {
@@ -1670,6 +1702,7 @@ pub async fn admin_assistant_events(
                             step,
                             tool_name,
                             target,
+                            checklist_step_index,
                         }) => {
                             let payload = json!({
                                 "threadId": thread_id,
@@ -1677,6 +1710,7 @@ pub async fn admin_assistant_events(
                                 "step": step,
                                 "toolName": tool_name,
                                 "target": target,
+                                "checklistStepIndex": checklist_step_index,
                             });
                             if tx.send(Event::default().event("tool_start").data(payload.to_string())).is_err() {
                                 break;
@@ -1695,6 +1729,8 @@ pub async fn admin_assistant_events(
                                 "ok": record.ok,
                                 "summary": record.summary,
                                 "target": record.target,
+                                "checklistStepIndex": record.checklist_step_index,
+                                "durationMs": record.duration_ms,
                             });
                             if tx.send(Event::default().event("tool_done").data(payload.to_string())).is_err() {
                                 break;

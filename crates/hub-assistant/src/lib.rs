@@ -122,8 +122,225 @@ fn build_fallback_steps_from_focus_trail(focus_trail: &[String]) -> Vec<StepChec
             } else {
                 StepChecklistStatus::Done
             },
+            elapsed_ms: None,
+            started_at_ms: None,
         })
         .collect()
+}
+
+fn current_checklist_step_index(steps: &[StepChecklistItem]) -> Option<usize> {
+    if steps.is_empty() {
+        return None;
+    }
+    if let Some(idx) = steps
+        .iter()
+        .position(|s| s.status == StepChecklistStatus::InProgress)
+    {
+        return Some(idx);
+    }
+    if let Some(idx) = steps
+        .iter()
+        .position(|s| s.status == StepChecklistStatus::Pending)
+    {
+        return Some(idx);
+    }
+    steps
+        .iter()
+        .rposition(|s| s.status == StepChecklistStatus::Done)
+}
+
+fn reconcile_step_timings(
+    prev_steps: &[StepChecklistItem],
+    new_steps: &mut [StepChecklistItem],
+    phase_started_ms: &mut u64,
+    now_ms: u64,
+) {
+    if new_steps.is_empty() {
+        *phase_started_ms = now_ms;
+        return;
+    }
+
+    let delta_ms = now_ms.saturating_sub(*phase_started_ms);
+
+    if prev_steps.is_empty() {
+        let done_indices: Vec<usize> = new_steps
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| (s.status == StepChecklistStatus::Done).then_some(i))
+            .collect();
+        if !done_indices.is_empty() {
+            let share = delta_ms / done_indices.len() as u64;
+            let mut rem = delta_ms % done_indices.len() as u64;
+            for idx in done_indices {
+                let extra = if rem > 0 {
+                    rem -= 1;
+                    1
+                } else {
+                    0
+                };
+                new_steps[idx].elapsed_ms = Some(share.saturating_add(extra));
+                new_steps[idx].started_at_ms = None;
+            }
+            for item in new_steps.iter_mut() {
+                if item.status == StepChecklistStatus::InProgress {
+                    item.started_at_ms = Some(now_ms);
+                }
+            }
+        } else {
+            for item in new_steps.iter_mut() {
+                if item.status == StepChecklistStatus::InProgress {
+                    item.started_at_ms = Some(*phase_started_ms);
+                }
+            }
+        }
+        *phase_started_ms = now_ms;
+        return;
+    }
+
+    // 1. Bảo toàn thời lượng & mốc bắt đầu từ danh sách trước đó (theo index+title, fallback theo title).
+    let mut matched_prev_idx: Vec<Option<usize>> = Vec::with_capacity(new_steps.len());
+    for (i, item) in new_steps.iter_mut().enumerate() {
+        let matched = if prev_steps
+            .get(i)
+            .is_some_and(|p| p.title.trim() == item.title.trim())
+        {
+            Some(i)
+        } else {
+            prev_steps
+                .iter()
+                .position(|p| p.title.trim() == item.title.trim())
+        };
+        if let Some(pi) = matched {
+            item.elapsed_ms = prev_steps[pi].elapsed_ms;
+            item.started_at_ms = prev_steps[pi].started_at_ms;
+        }
+        matched_prev_idx.push(matched);
+    }
+
+    // 2. Tính khoảng thời gian vừa trôi qua kể từ bước InProgress trước đó.
+    let prev_in_prog_start = prev_steps
+        .iter()
+        .find(|s| s.status == StepChecklistStatus::InProgress)
+        .and_then(|s| s.started_at_ms)
+        .unwrap_or(*phase_started_ms);
+    let span_ms = now_ms.saturating_sub(prev_in_prog_start);
+
+    // Các bước vừa chuyển sang Done/Failed trong nhịp này.
+    let newly_finished: Vec<usize> = new_steps
+        .iter()
+        .enumerate()
+        .filter_map(|(i, item)| {
+            let is_now_done = matches!(
+                item.status,
+                StepChecklistStatus::Done | StepChecklistStatus::Failed
+            );
+            let was_done = matched_prev_idx[i].is_some_and(|pi| {
+                matches!(
+                    prev_steps[pi].status,
+                    StepChecklistStatus::Done | StepChecklistStatus::Failed
+                )
+            });
+            (is_now_done && !was_done).then_some(i)
+        })
+        .collect();
+
+    if !newly_finished.is_empty() && span_ms > 0 {
+        let share = span_ms / newly_finished.len() as u64;
+        let mut rem = span_ms % newly_finished.len() as u64;
+        for idx in newly_finished {
+            let extra = if rem > 0 {
+                rem -= 1;
+                1
+            } else {
+                0
+            };
+            let prev_acc = new_steps[idx].elapsed_ms.unwrap_or(0);
+            new_steps[idx].elapsed_ms = Some(prev_acc.saturating_add(share.saturating_add(extra)));
+            new_steps[idx].started_at_ms = None;
+        }
+    } else {
+        for item in new_steps.iter_mut() {
+            if matches!(
+                item.status,
+                StepChecklistStatus::Done | StepChecklistStatus::Failed
+            ) {
+                item.started_at_ms = None;
+            }
+        }
+    }
+
+    // 3. Cập nhật mốc started_at_ms cho bước InProgress hiện tại.
+    for (i, item) in new_steps.iter_mut().enumerate() {
+        if item.status == StepChecklistStatus::InProgress {
+            let was_in_prog = matched_prev_idx[i]
+                .is_some_and(|pi| prev_steps[pi].status == StepChecklistStatus::InProgress);
+            if !was_in_prog || item.started_at_ms.is_none() {
+                item.started_at_ms = Some(now_ms);
+            }
+        } else if item.status == StepChecklistStatus::Pending {
+            item.started_at_ms = None;
+        }
+    }
+    *phase_started_ms = now_ms;
+}
+
+fn finalize_step_timings(
+    steps: &mut [StepChecklistItem],
+    phase_started_ms: u64,
+    now_ms: u64,
+    mark_all_done: bool,
+) {
+    if steps.is_empty() {
+        return;
+    }
+    if mark_all_done {
+        let unfinished: Vec<usize> = steps
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| {
+                matches!(
+                    s.status,
+                    StepChecklistStatus::InProgress | StepChecklistStatus::Pending
+                )
+                .then_some(i)
+            })
+            .collect();
+        if !unfinished.is_empty() {
+            let earliest_start = steps
+                .iter()
+                .filter(|s| s.status == StepChecklistStatus::InProgress)
+                .filter_map(|s| s.started_at_ms)
+                .min()
+                .unwrap_or(phase_started_ms);
+            let span_ms = now_ms.saturating_sub(earliest_start);
+            let share = span_ms / unfinished.len() as u64;
+            let mut rem = span_ms % unfinished.len() as u64;
+            for idx in unfinished {
+                let extra = if rem > 0 {
+                    rem -= 1;
+                    1
+                } else {
+                    0
+                };
+                let prev_acc = steps[idx].elapsed_ms.unwrap_or(0);
+                steps[idx].elapsed_ms = Some(prev_acc.saturating_add(share.saturating_add(extra)));
+                steps[idx].status = StepChecklistStatus::Done;
+                steps[idx].started_at_ms = None;
+            }
+        }
+    } else {
+        for item in steps.iter_mut() {
+            if item.status == StepChecklistStatus::InProgress {
+                let start = item.started_at_ms.unwrap_or(phase_started_ms);
+                let prev_acc = item.elapsed_ms.unwrap_or(0);
+                item.elapsed_ms = Some(prev_acc.saturating_add(now_ms.saturating_sub(start)));
+            }
+            item.started_at_ms = None;
+        }
+    }
+    for item in steps.iter_mut() {
+        item.started_at_ms = None;
+    }
 }
 
 fn is_resume_prompt(text: &str) -> bool {
@@ -691,6 +908,8 @@ pub enum AssistantTurnEvent {
         tool_name: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         target: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        checklist_step_index: Option<usize>,
     },
     ToolDone {
         step: usize,
@@ -699,6 +918,10 @@ pub enum AssistantTurnEvent {
         summary: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         target: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        checklist_step_index: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration_ms: Option<u64>,
     },
     FocusUpdated {
         text: String,
@@ -786,6 +1009,10 @@ pub struct ToolExecutionRecord {
     pub summary: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checklist_step_index: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
 }
 
 /// Snapshot công cụ đang thực thi trong một lượt Assistant.
@@ -796,6 +1023,8 @@ pub struct RunningToolSnapshot {
     pub tool_name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checklist_step_index: Option<usize>,
 }
 
 /// Ảnh chụp trạng thái hiện tại của một lượt Assistant đang chạy (dùng cho đồng bộ realtime Telegram ↔ Desktop).
@@ -863,6 +1092,8 @@ pub enum AssistantRealtimeEvent {
         tool_name: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         target: Option<String>,
+        #[serde(rename = "checklistStepIndex", skip_serializing_if = "Option::is_none")]
+        checklist_step_index: Option<usize>,
     },
     ToolDone {
         #[serde(rename = "threadId")]
@@ -970,7 +1201,13 @@ impl ActiveTurnGuard {
         });
     }
 
-    fn tool_start(&self, step: usize, tool_name: &str, target: Option<String>) {
+    fn tool_start(
+        &self,
+        step: usize,
+        tool_name: &str,
+        target: Option<String>,
+        checklist_step_index: Option<usize>,
+    ) {
         if let Ok(mut guard) = self.active_turns.lock() {
             if let Some(snap) = guard.get_mut(&self.thread_id) {
                 if snap.turn_id == self.turn_id {
@@ -978,6 +1215,7 @@ impl ActiveTurnGuard {
                         step,
                         tool_name: tool_name.to_string(),
                         target: target.clone(),
+                        checklist_step_index,
                     });
                 }
             }
@@ -988,6 +1226,7 @@ impl ActiveTurnGuard {
             step,
             tool_name: tool_name.to_string(),
             target,
+            checklist_step_index,
         });
     }
 
@@ -1158,6 +1397,7 @@ fn extract_tool_target(bare_name: &str, args: &Value) -> Option<String> {
     } else if lower == "apply_patch" {
         non_empty_arg_str(args, &["path", "file_path", "file"])
             .map(str::to_string)
+            .or_else(|| args.as_str().and_then(extract_patch_target))
             .or_else(|| {
                 non_empty_arg_str(args, &["input", "patch", "diff"]).and_then(extract_patch_target)
             })
@@ -1255,6 +1495,16 @@ fn describe_tool_focus(bare_name: &str, args: &Value) -> String {
                 format!("Đọc tệp {name}")
             }
             None => "Đọc tệp trong workspace".to_string(),
+        },
+        "apply_patch" => match target {
+            Some(p) => {
+                let name = Path::new(&p)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(&p);
+                format!("Cập nhật tệp {name}")
+            }
+            None => "Áp dụng bản vá tệp".to_string(),
         },
         "exec_command" | "shell_command" => match target {
             Some(c) => format!("Chạy lệnh: {c}"),
@@ -1830,7 +2080,7 @@ impl AssistantService {
             let os_label = local_os_label();
             let workspace = local_tools::resolve_assistant_workspace(&self.hub_home);
             let tool_scope_note = if cfg.security_full_access {
-                "Mình đang bật Full access: bạn có thể dùng `exec_command`, `read_file` và các công cụ MCP đã khai báo / mở khóa qua `tool_search`."
+                "Mình đang bật Full access: bạn có thể dùng `exec_command`, `apply_patch`, `read_file` và các công cụ MCP đã khai báo / mở khóa qua `tool_search`."
             } else if has_tools {
                 "Phiên này chỉ được gọi đúng các công cụ đã khai báo (hoặc mở khóa qua `tool_search`)."
             } else {
@@ -2182,10 +2432,19 @@ impl AssistantService {
             .as_ref()
             .and_then(|cp| cp.last_tool_output.clone());
         let is_complex_task = is_complex_task_prompt(&original_goal);
+        let turn_started_wall_ms = unix_now_ms();
+        let mut step_phase_started_ms = turn_started_wall_ms;
         let mut active_steps: Vec<StepChecklistItem> = loaded_checkpoint
             .as_ref()
             .map(|cp| cp.steps.clone())
             .unwrap_or_default();
+        for item in &mut active_steps {
+            if item.status == StepChecklistStatus::InProgress {
+                item.started_at_ms = Some(turn_started_wall_ms);
+            } else {
+                item.started_at_ms = None;
+            }
+        }
         let user_message_record = if opts.silent_user_prompt {
             None
         } else {
@@ -2337,12 +2596,18 @@ impl AssistantService {
                         } else {
                             None
                         };
-                        let checkpoint_steps = if active_steps.is_empty() && !focus_trail.is_empty()
-                        {
-                            build_fallback_steps_from_focus_trail(&focus_trail)
-                        } else {
-                            active_steps.clone()
-                        };
+                        let mut checkpoint_steps =
+                            if active_steps.is_empty() && !focus_trail.is_empty() {
+                                build_fallback_steps_from_focus_trail(&focus_trail)
+                            } else {
+                                active_steps.clone()
+                            };
+                        finalize_step_timings(
+                            &mut checkpoint_steps,
+                            step_phase_started_ms,
+                            unix_now_ms(),
+                            false,
+                        );
                         let summary_json = if has_partial || !checkpoint_steps.is_empty() {
                             build_tool_summary_json(
                                 &checkpoint_steps,
@@ -2396,17 +2661,25 @@ impl AssistantService {
                     ..
                 } => {
                     if !is_text_only && !did_verification_nudge && step + 1 < max_mcp_steps {
-                        let pending_steps: Vec<&StepChecklistItem> = active_steps
+                        let unfinished_steps: Vec<&StepChecklistItem> = active_steps
                             .iter()
-                            .filter(|s| s.status == StepChecklistStatus::Pending)
+                            .filter(|s| {
+                                matches!(
+                                    s.status,
+                                    StepChecklistStatus::InProgress | StepChecklistStatus::Pending
+                                )
+                            })
                             .collect();
-                        let pending_count = pending_steps.len();
-                        let has_actionable_pending = ever_edited_code
-                            || pending_steps
+                        let has_pending = unfinished_steps
+                            .iter()
+                            .any(|s| s.status == StepChecklistStatus::Pending);
+                        let unfinished_count = unfinished_steps.len();
+                        let has_actionable_unfinished = ever_edited_code
+                            || unfinished_steps
                                 .iter()
                                 .any(|s| step_requires_tool_action(&s.title));
                         if has_unverified_code_edits
-                            || (pending_count >= 2 && has_actionable_pending)
+                            || (has_pending && unfinished_count >= 2 && has_actionable_unfinished)
                         {
                             did_verification_nudge = true;
                             let reason = if has_unverified_code_edits {
@@ -2422,13 +2695,12 @@ impl AssistantService {
                         }
                     }
                     if !active_steps.is_empty() {
-                        for item in &mut active_steps {
-                            if item.status == StepChecklistStatus::InProgress
-                                || item.status == StepChecklistStatus::Pending
-                            {
-                                item.status = StepChecklistStatus::Done;
-                            }
-                        }
+                        finalize_step_timings(
+                            &mut active_steps,
+                            step_phase_started_ms,
+                            unix_now_ms(),
+                            true,
+                        );
                         if let Some(tx) = &opts.progress_tx {
                             let _ = tx.send(AssistantTurnEvent::StepsUpdated {
                                 steps: active_steps.clone(),
@@ -2450,9 +2722,23 @@ impl AssistantService {
                     let mut emitted_focus = false;
                     if let Some(raw_note) = step_note.as_deref() {
                         if let Some(parsed) = parse_step_note_content(raw_note) {
+                            let prev_steps = active_steps.clone();
                             let (steps_changed, focus_opt) =
                                 apply_parsed_step_note(&mut active_steps, parsed);
                             if steps_changed {
+                                reconcile_step_timings(
+                                    &prev_steps,
+                                    &mut active_steps,
+                                    &mut step_phase_started_ms,
+                                    unix_now_ms(),
+                                );
+                                if prev_steps.is_empty() && !active_steps.is_empty() {
+                                    for ev in &mut tool_events {
+                                        if ev.checklist_step_index.is_none() {
+                                            ev.checklist_step_index = Some(0);
+                                        }
+                                    }
+                                }
                                 turn_guard.update_steps(active_steps.clone());
                             }
                             if let Some(text) = focus_opt {
@@ -2509,12 +2795,20 @@ impl AssistantService {
                                 .strip_prefix("functions.")
                                 .unwrap_or(call.name.trim());
                             let target = extract_tool_target(bare_name, &call.arguments);
-                            turn_guard.tool_start(step + 1, bare_name, target.clone());
+                            let active_step_idx = current_checklist_step_index(&active_steps);
+                            let tool_t0 = Instant::now();
+                            turn_guard.tool_start(
+                                step + 1,
+                                bare_name,
+                                target.clone(),
+                                active_step_idx,
+                            );
                             if let Some(tx) = &opts.progress_tx {
                                 let _ = tx.send(AssistantTurnEvent::ToolStart {
                                     step: step + 1,
                                     tool_name: bare_name.to_string(),
                                     target: target.clone(),
+                                    checklist_step_index: active_step_idx,
                                 });
                             }
                             let sig = format!(
@@ -2657,6 +2951,21 @@ impl AssistantService {
                                     Ok(out) => (true, out),
                                     Err(err) => (false, format!("Error: {err}")),
                                 }
+                            } else if bare_name.eq_ignore_ascii_case("apply_patch") {
+                                if effective_allow_exec {
+                                    match local_tools::execute_apply_patch(
+                                        &call.arguments,
+                                        &workspace,
+                                    ) {
+                                        Ok(out) => (true, out),
+                                        Err(err) => (false, err),
+                                    }
+                                } else {
+                                    (
+                                        false,
+                                        "Error: Chế độ hiện tại chưa bật Full access (hoặc cron job tắt allow_exec) nên không thể chạy `apply_patch`.".to_string(),
+                                    )
+                                }
                             } else if bare_name.eq_ignore_ascii_case("exec_command") {
                                 if effective_allow_exec {
                                     match local_tools::execute_exec_command(
@@ -2743,12 +3052,15 @@ impl AssistantService {
                                 .chars()
                                 .take(140)
                                 .collect();
+                            let tool_duration_ms = tool_t0.elapsed().as_millis() as u64;
                             let record = ToolExecutionRecord {
                                 step: step + 1,
                                 tool_name: bare_name.to_string(),
                                 ok,
                                 summary: short_summary.clone(),
                                 target: target.clone(),
+                                checklist_step_index: active_step_idx,
+                                duration_ms: Some(tool_duration_ms),
                             };
                             tool_events.push(record.clone());
                             turn_guard.tool_done(record);
@@ -2759,6 +3071,8 @@ impl AssistantService {
                                     ok,
                                     summary: short_summary,
                                     target,
+                                    checklist_step_index: active_step_idx,
+                                    duration_ms: Some(tool_duration_ms),
                                 });
                             }
                             self.append_audit(
@@ -2782,11 +3096,16 @@ impl AssistantService {
                                 last_tool_output_raw =
                                     Some(clip_chars(&output, LAST_TOOL_OUTPUT_MAX_CHARS));
                             }
+                            let res_kind = if bare_name.eq_ignore_ascii_case("apply_patch") {
+                                ToolResultKind::Custom
+                            } else {
+                                ToolResultKind::Function
+                            };
                             results.push(NormalizedToolResult {
                                 call_id,
                                 tool_name: Some(call.name.clone()),
                                 call_summary: Some(format!("Tool {}", bare_name)),
-                                kind: ToolResultKind::Function,
+                                kind: res_kind,
                                 output,
                             });
                         }
@@ -2888,11 +3207,18 @@ impl AssistantService {
         } else {
             None
         };
-        let final_steps = if hit_step_cap && active_steps.is_empty() && !focus_trail.is_empty() {
+        let mut final_steps = if hit_step_cap && active_steps.is_empty() && !focus_trail.is_empty()
+        {
             build_fallback_steps_from_focus_trail(&focus_trail)
         } else {
             active_steps.clone()
         };
+        finalize_step_timings(
+            &mut final_steps,
+            step_phase_started_ms,
+            unix_now_ms(),
+            !hit_step_cap,
+        );
         let tool_summary_json = build_tool_summary_json(
             &final_steps,
             &tool_events,
@@ -3395,7 +3721,7 @@ mod tests {
         assert!(captured[0].contains("Hướng dẫn & Ghi nhớ Trợ lý:"));
         assert!(captured[0].contains("Bạn là trợ lý test."));
         assert!(captured[0].contains("mcp__demo__echo"));
-        assert!(!captured[0].contains("apply_patch"));
+        assert!(captured[0].contains("apply_patch"));
         assert!(captured[1].contains("TOOL_RESULT:hello"));
         assert_eq!(list_calls.load(Ordering::SeqCst), 0); // hit cache
 
@@ -4538,6 +4864,8 @@ mod tests {
             ok: true,
             summary: "ok".into(),
             target: Some("src/main.rs".into()),
+            checklist_step_index: Some(0),
+            duration_ms: Some(12),
         }];
         let json_str = build_tool_summary_json(
             &fallback,
@@ -4706,5 +5034,159 @@ mod tests {
         assert_eq!(seen.len(), 3);
         assert!(seen[2].contains("Khoan đã hoàn tất"));
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn rescues_and_executes_patch_path_attr_and_enforces_unfinished_step_gate() {
+        struct PatchAttrAdapter {
+            calls: std::sync::atomic::AtomicUsize,
+            prompts: Arc<std::sync::Mutex<Vec<String>>>,
+        }
+        #[async_trait::async_trait]
+        impl WebTextTurnProvider for PatchAttrAdapter {
+            fn provider_id(&self) -> ProviderId {
+                ProviderId::Gemini
+            }
+            fn origin_url(&self) -> &'static str {
+                "https://gemini.google.com"
+            }
+            async fn run_text_turn(
+                &self,
+                _s: &AcquiredSurfaceDescriptor,
+                input: WebTextTurnInput,
+            ) -> Result<WebTextTurnOutput, HubError> {
+                let n = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                self.prompts.lock().unwrap().push(input.prompt);
+                let raw = match n {
+                    0 => concat!(
+                        "[[RESP]]\n",
+                        "[[STEP]]\n",
+                        "- [x] Khảo sát mã nguồn\n",
+                        "- [>] Sửa sample.rs\n",
+                        "- [ ] Chạy test xác nhận\n",
+                        "[[/STEP]]\n",
+                        "[[PATCH path=\"sample.rs\"]]\n",
+                        "@@ -1,2 +1,2 @@\n",
+                        " fn value() -> i32 {\n",
+                        "-    1\n",
+                        "+    42\n",
+                        "[[/PATCH]]\n",
+                        "[[/RESP]]"
+                    ),
+                    1 => "[[RESP]]\nĐã sửa xong sample.rs!\n[[/RESP]]",
+                    _ => "[[RESP]]\nĐã hoàn tất sửa và kiểm tra sample.rs.\n[[/RESP]]",
+                };
+                Ok(WebTextTurnOutput {
+                    raw_response: raw.into(),
+                    conversation_id: Some("gem_patch_attr_01".into()),
+                    extraction_source: "clipboard-copy".into(),
+                    elapsed_ms: 5,
+                    timing: Default::default(),
+                })
+            }
+        }
+
+        let tmp = std::env::temp_dir().join(format!("codex-hub-patch-e2e-{}", Uuid::new_v4()));
+        let proj_dir = tmp.join("ws");
+        fs::create_dir_all(&proj_dir).expect("mkdir");
+        fs::write(
+            proj_dir.join("sample.rs"),
+            "fn value() -> i32 {\n    1\n}\n",
+        )
+        .expect("seed");
+
+        let profiles = ProfileStore::new(&tmp);
+        profiles
+            .create_profile(ProviderId::Gemini, "main", Some("Main"))
+            .expect("profile");
+        let limits = LimitStore::new(&tmp);
+        let failover =
+            ProfileFailoverCoordinator::new(profiles, limits.clone(), FailoverSettings::default());
+        let engine = Arc::new(WebTurnEngine::new(
+            Arc::new(MockHost),
+            failover,
+            limits,
+            ModelCatalogStore::new(&tmp),
+            TelemetryStore::new(&tmp),
+            TurnEngineConfig::default(),
+        ));
+        let prompts = Arc::new(std::sync::Mutex::new(Vec::new()));
+        engine.register_text_provider(Arc::new(PatchAttrAdapter {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            prompts: Arc::clone(&prompts),
+        }));
+
+        let svc = AssistantService::new(&tmp, engine);
+        let res = svc
+            .run_text_chat_with_options(
+                "patch-attr-test",
+                "Sửa hàm value trong sample.rs trả về 42 rồi kiểm tra",
+                AssistantChatOptions {
+                    model_override: Some("gemini/auto"),
+                    source: Some("desktop"),
+                    allow_exec_override: Some(true),
+                    workspace_override: Some(proj_dir.clone()),
+                    ..AssistantChatOptions::default()
+                },
+            )
+            .await
+            .expect("turn ok");
+
+        assert!(fs::read_to_string(proj_dir.join("sample.rs"))
+            .expect("read")
+            .contains("    42"));
+        assert!(res
+            .tool_events
+            .iter()
+            .any(|t| t.tool_name == "apply_patch" && t.ok));
+        assert!(res.content.contains("Đã hoàn tất sửa"));
+        assert_eq!(prompts.lock().unwrap().len(), 3);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn reconcile_and_finalize_step_timings_tracks_wall_clock_duration() {
+        let mut phase_start = 1_000u64;
+        let prev: Vec<StepChecklistItem> = Vec::new();
+        let mut step1 = vec![
+            StepChecklistItem {
+                title: "Khảo sát".into(),
+                status: StepChecklistStatus::InProgress,
+                elapsed_ms: None,
+                started_at_ms: None,
+            },
+            StepChecklistItem {
+                title: "Sửa code".into(),
+                status: StepChecklistStatus::Pending,
+                elapsed_ms: None,
+                started_at_ms: None,
+            },
+            StepChecklistItem {
+                title: "Kiểm thử".into(),
+                status: StepChecklistStatus::Pending,
+                elapsed_ms: None,
+                started_at_ms: None,
+            },
+        ];
+        reconcile_step_timings(&prev, &mut step1, &mut phase_start, 5_000);
+        assert_eq!(step1[0].started_at_ms, Some(1_000));
+        assert_eq!(current_checklist_step_index(&step1), Some(0));
+
+        let mut step2 = step1.clone();
+        step2[0].status = StepChecklistStatus::Done;
+        step2[1].status = StepChecklistStatus::InProgress;
+        step2[0].started_at_ms = None;
+        reconcile_step_timings(&step1, &mut step2, &mut phase_start, 11_000);
+        assert_eq!(step2[0].elapsed_ms, Some(10_000));
+        assert_eq!(step2[0].started_at_ms, None);
+        assert_eq!(step2[1].started_at_ms, Some(11_000));
+        assert_eq!(current_checklist_step_index(&step2), Some(1));
+
+        finalize_step_timings(&mut step2, phase_start, 21_000, true);
+        assert_eq!(step2[0].elapsed_ms, Some(10_000));
+        assert_eq!(step2[1].elapsed_ms, Some(5_000));
+        assert_eq!(step2[2].elapsed_ms, Some(5_000));
+        assert!(step2.iter().all(|s| s.status == StepChecklistStatus::Done));
+        assert!(step2.iter().all(|s| s.started_at_ms.is_none()));
     }
 }

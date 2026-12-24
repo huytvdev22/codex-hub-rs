@@ -8,10 +8,10 @@ use crate::assistant_catalog::{
 };
 use crate::assistant_templates::{
     build_assistant_protocol_for_tools, build_assistant_structured_json_protocol,
-    ASSISTANT_CONVERSATION_HINT, ASSISTANT_CONVERSATION_TEXT_ONLY_HINT,
-    ASSISTANT_IMAGE_ATTACHMENT_HINT, ASSISTANT_MCP_TOOL_RESULT_HEADER,
-    ASSISTANT_MCP_TOOL_TURN_ANCHOR, ASSISTANT_TOOL_ERROR_HEADER, ASSISTANT_TOOL_RESULT_HEADER,
-    ASSISTANT_TOOL_TURN_ANCHOR, ASSISTANT_USER_INPUT_HEADER,
+    ASSISTANT_CONVERSATION_HINT, ASSISTANT_CONVERSATION_NO_PATCH_HINT,
+    ASSISTANT_CONVERSATION_TEXT_ONLY_HINT, ASSISTANT_IMAGE_ATTACHMENT_HINT,
+    ASSISTANT_MCP_TOOL_RESULT_HEADER, ASSISTANT_MCP_TOOL_TURN_ANCHOR, ASSISTANT_TOOL_ERROR_HEADER,
+    ASSISTANT_TOOL_RESULT_HEADER, ASSISTANT_TOOL_TURN_ANCHOR, ASSISTANT_USER_INPUT_HEADER,
 };
 use crate::prompt::{
     format_user_input_answers, has_coding_shell_or_patch_tool, has_named_tool,
@@ -698,8 +698,10 @@ impl AssistantPromptCompiler {
             has_deferred,
             has_read_file,
         );
-        let conv_hint = if has_any_tools {
+        let conv_hint = if has_apply_patch {
             ASSISTANT_CONVERSATION_HINT
+        } else if has_any_tools {
+            ASSISTANT_CONVERSATION_NO_PATCH_HINT
         } else {
             ASSISTANT_CONVERSATION_TEXT_ONLY_HINT
         };
@@ -772,6 +774,12 @@ impl AssistantPromptCompiler {
                 }
                 AssistantPromptScenario::ToolErrorFeedback => {
                     parts.push(ASSISTANT_TOOL_ERROR_HEADER.to_string());
+                    if has_apply_patch_err {
+                        parts.push(crate::templates::build_apply_patch_error_recovery_hint(
+                            cfg!(windows),
+                            has_read_file,
+                        ));
+                    }
                     if let Some(hint) = perm_recovery_hint {
                         parts.push(hint.to_string());
                     }

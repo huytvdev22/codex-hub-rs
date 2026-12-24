@@ -6,6 +6,7 @@
 **/build/
 **/release/
 **/*.rs.bk
+*.tsbuildinfo
 
 # OS & IDE
 .DS_Store

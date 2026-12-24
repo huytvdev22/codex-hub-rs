@@ -1063,6 +1063,8 @@ export type StepChecklistStatus = "pending" | "in_progress" | "done" | "failed";
 export interface StepChecklistItem {
   title: string;
   status: StepChecklistStatus;
+  elapsedMs?: number | null;
+  startedAtMs?: number | null;
 }
 
 export interface ToolExecutionEventItem {
@@ -1071,6 +1073,8 @@ export interface ToolExecutionEventItem {
   ok: boolean;
   summary: string;
   target?: string | null;
+  checklistStepIndex?: number | null;
+  durationMs?: number | null;
 }
 
 export interface AssistantMessageItem {
@@ -1134,7 +1138,12 @@ export interface DesktopChatStreamCallbacks {
   onPhase?: (ev: { phase: string; label: string }) => void;
   onFocus?: (ev: { text: string }) => void;
   onSteps?: (ev: { steps: StepChecklistItem[] }) => void;
-  onToolStart?: (ev: { step: number; toolName: string; target?: string | null }) => void;
+  onToolStart?: (ev: {
+    step: number;
+    toolName: string;
+    target?: string | null;
+    checklistStepIndex?: number | null;
+  }) => void;
   onToolDone?: (ev: ToolExecutionEventItem) => void;
   onUserAttachments?: (atts: ChatAttachmentItem[]) => void;
   onAttachment?: (att: ChatAttachmentItem) => void;
@@ -1152,7 +1161,12 @@ export interface ActiveAssistantTurnItem {
   focus?: string | null;
   steps: StepChecklistItem[];
   tools: ToolExecutionEventItem[];
-  runningTool?: { step: number; toolName: string; target?: string | null } | null;
+  runningTool?: {
+    step: number;
+    toolName: string;
+    target?: string | null;
+    checklistStepIndex?: number | null;
+  } | null;
   attachments: ChatAttachmentItem[];
 }
 
@@ -1192,6 +1206,7 @@ export interface AssistantRealtimeCallbacks {
     step: number;
     toolName: string;
     target?: string | null;
+    checklistStepIndex?: number | null;
   }) => void;
   onToolDone?: (
     ev: ToolExecutionEventItem & { threadId: string; turnId: string },

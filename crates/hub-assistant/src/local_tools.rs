@@ -237,6 +237,11 @@ pub fn build_local_tool_schemas(allow_exec_command: bool, include_tool_search: b
                 }
             }
         }));
+        tools.push(json!({
+            "type": "custom",
+            "name": "apply_patch",
+            "description": "Tạo, sửa hoặc xóa tệp theo định dạng patch chuẩn (`*** Begin Patch` ... `*** End Patch`)."
+        }));
     }
     tools.push(json!({
         "type": "function",
@@ -428,6 +433,406 @@ pub async fn execute_exec_command(args: &Value, default_cwd: &Path) -> Result<St
     Ok(format!("Exit code: {code}\nOutput:\n{clipped}"))
 }
 
+enum PatchFileOp {
+    Add {
+        path: PathBuf,
+        display_path: String,
+        content: String,
+    },
+    Delete {
+        path: PathBuf,
+        display_path: String,
+    },
+    Update {
+        source_path: PathBuf,
+        dest_path: PathBuf,
+        display_path: String,
+        moved_to: Option<String>,
+        content: String,
+    },
+}
+
+struct PatchHunk {
+    old_lines: Vec<String>,
+    new_lines: Vec<String>,
+}
+
+fn check_patch_path_allowed(raw_path: &str, default_cwd: &Path) -> Result<PathBuf, String> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        return Err("apply_patch verification failed: Đường dẫn tệp trong patch rỗng.".to_string());
+    }
+    let target = expand_path(trimmed, default_cwd);
+    if is_path_denied(&target) {
+        return Err(format!(
+            "Từ chối sửa/tạo/xóa tệp nhạy cảm trong vùng cấm cứng: {}",
+            target.display()
+        ));
+    }
+    // Canonicalize tệp hoặc thư mục cha gần nhất đã tồn tại để chặn symlink vượt ra vùng cấm.
+    let mut probe = target.as_path();
+    let mut suffix_parts: Vec<&std::ffi::OsStr> = Vec::new();
+    let resolved = loop {
+        if let Ok(canon) = fs::canonicalize(probe) {
+            let mut full = canon;
+            for part in suffix_parts.iter().rev() {
+                full.push(part);
+            }
+            break full;
+        }
+        if let Some(name) = probe.file_name() {
+            suffix_parts.push(name);
+        }
+        match probe.parent() {
+            Some(parent) if parent != probe => probe = parent,
+            _ => break target.clone(),
+        }
+    };
+    if is_path_denied(&resolved) {
+        return Err(format!(
+            "Từ chối sửa/tạo/xóa tệp nhạy cảm trong vùng cấm cứng: {}",
+            resolved.display()
+        ));
+    }
+    Ok(target)
+}
+
+fn find_hunk_position(
+    file_lines: &[String],
+    pattern: &[String],
+    start_hint: usize,
+) -> Option<usize> {
+    if pattern.is_empty() {
+        return Some(start_hint.min(file_lines.len()));
+    }
+    let pat_len = pattern.len();
+    if pat_len > file_lines.len() {
+        return None;
+    }
+    let search_end = file_lines.len() - pat_len;
+    let from = start_hint.min(search_end);
+
+    // Mức 1: khớp chính xác từng ký tự (ưu tiên từ vị trí sau hunk trước đó).
+    for i in from..=search_end {
+        if file_lines[i..i + pat_len] == *pattern {
+            return Some(i);
+        }
+    }
+    for i in 0..from {
+        if file_lines[i..i + pat_len] == *pattern {
+            return Some(i);
+        }
+    }
+
+    // Mức 2: khớp bỏ qua khoảng trắng cuối dòng.
+    let eq_trim_end = |a: &[String], b: &[String]| -> bool {
+        a.iter()
+            .zip(b.iter())
+            .all(|(x, y)| x.trim_end() == y.trim_end())
+    };
+    for i in from..=search_end {
+        if eq_trim_end(&file_lines[i..i + pat_len], pattern) {
+            return Some(i);
+        }
+    }
+    for i in 0..from {
+        if eq_trim_end(&file_lines[i..i + pat_len], pattern) {
+            return Some(i);
+        }
+    }
+
+    // Mức 3: khớp bỏ qua cả thụt lề đầu/cuối dòng CHỈ khi có duy nhất 1 vị trí khớp.
+    let eq_trim = |a: &[String], b: &[String]| -> bool {
+        a.iter().zip(b.iter()).all(|(x, y)| x.trim() == y.trim())
+    };
+    let mut unique_match: Option<usize> = None;
+    for i in 0..=search_end {
+        if eq_trim(&file_lines[i..i + pat_len], pattern) {
+            if unique_match.is_some() {
+                return None;
+            }
+            unique_match = Some(i);
+        }
+    }
+    unique_match
+}
+
+fn parse_hunks(lines: &[&str]) -> Vec<PatchHunk> {
+    let mut hunks = Vec::new();
+    let mut old_lines = Vec::new();
+    let mut new_lines = Vec::new();
+    let mut started = false;
+
+    let flush = |hunks: &mut Vec<PatchHunk>, old: &mut Vec<String>, new: &mut Vec<String>| {
+        if !old.is_empty() || !new.is_empty() {
+            hunks.push(PatchHunk {
+                old_lines: std::mem::take(old),
+                new_lines: std::mem::take(new),
+            });
+        }
+    };
+
+    for &raw in lines {
+        if raw.starts_with("@@") {
+            if started {
+                flush(&mut hunks, &mut old_lines, &mut new_lines);
+            }
+            started = true;
+            continue;
+        }
+        if raw == "*** End of File" || raw.starts_with("\\ No newline") {
+            continue;
+        }
+        started = true;
+        if let Some(rest) = raw.strip_prefix(' ') {
+            old_lines.push(rest.to_string());
+            new_lines.push(rest.to_string());
+        } else if let Some(rest) = raw.strip_prefix('-') {
+            old_lines.push(rest.to_string());
+        } else if let Some(rest) = raw.strip_prefix('+') {
+            new_lines.push(rest.to_string());
+        } else if raw.is_empty() {
+            old_lines.push(String::new());
+            new_lines.push(String::new());
+        } else {
+            // Dòng ngữ cảnh thiếu khoảng trắng dẫn do trình soạn thảo web cắt bớt.
+            old_lines.push(raw.to_string());
+            new_lines.push(raw.to_string());
+        }
+    }
+    flush(&mut hunks, &mut old_lines, &mut new_lines);
+    hunks
+}
+
+fn apply_update_hunks(
+    original: &str,
+    hunks: &[PatchHunk],
+    display_path: &str,
+) -> Result<String, String> {
+    let has_crlf = original.contains("\r\n");
+    let ends_with_newline = original.ends_with('\n');
+    let mut file_lines: Vec<String> = original.lines().map(ToOwned::to_owned).collect();
+    let mut cursor = 0usize;
+
+    for (hunk_idx, hunk) in hunks.iter().enumerate() {
+        let Some(pos) = find_hunk_position(&file_lines, &hunk.old_lines, cursor) else {
+            let preview = hunk
+                .old_lines
+                .first()
+                .map(|s| s.trim())
+                .unwrap_or("(empty)");
+            return Err(format!(
+                "apply_patch verification failed: Failed to find expected lines in {display_path} (hunk #{}, starts with `{preview}`).",
+                hunk_idx + 1
+            ));
+        };
+        let end = pos + hunk.old_lines.len();
+        file_lines.splice(pos..end, hunk.new_lines.iter().cloned());
+        cursor = pos + hunk.new_lines.len();
+    }
+
+    let sep = if has_crlf { "\r\n" } else { "\n" };
+    let mut out = file_lines.join(sep);
+    if ends_with_newline && (!out.is_empty() || original == "\n") {
+        out.push_str(sep);
+    }
+    Ok(out)
+}
+
+/// Thực thi `apply_patch` thuần Rust an toàn (Add/Update/Move/Delete, chặn Hard Denylist, all-or-nothing).
+pub fn execute_apply_patch(args: &Value, default_cwd: &Path) -> Result<String, String> {
+    let raw_patch = args
+        .as_str()
+        .or_else(|| args.get("input").and_then(Value::as_str))
+        .or_else(|| args.get("patch").and_then(Value::as_str))
+        .or_else(|| args.get("diff").and_then(Value::as_str))
+        .or_else(|| args.get("content").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "apply_patch verification failed: Thiếu nội dung bản vá.".to_string())?;
+
+    let lines: Vec<&str> = raw_patch.lines().collect();
+    if lines.first().copied() != Some("*** Begin Patch")
+        || lines.last().copied() != Some("*** End Patch")
+    {
+        return Err(
+            "apply_patch verification failed: Patch phải bắt đầu bằng `*** Begin Patch` và kết thúc bằng `*** End Patch`."
+                .to_string(),
+        );
+    }
+
+    let body = &lines[1..lines.len() - 1];
+    let mut ops: Vec<PatchFileOp> = Vec::new();
+    let mut i = 0usize;
+
+    while i < body.len() {
+        let line = body[i].trim_end();
+        if line.is_empty() {
+            i += 1;
+            continue;
+        }
+        if let Some(rel) = line.strip_prefix("*** Add File: ") {
+            let display_path = rel.trim().to_string();
+            let path = check_patch_path_allowed(&display_path, default_cwd)?;
+            if path.exists() {
+                return Err(format!(
+                    "apply_patch verification failed: Tệp `{display_path}` đã tồn tại; hãy dùng `*** Update File: {display_path}` thay vì `*** Add File:`."
+                ));
+            }
+            i += 1;
+            let mut content_lines = Vec::new();
+            while i < body.len() && !body[i].starts_with("*** ") {
+                if let Some(added) = body[i].strip_prefix('+') {
+                    content_lines.push(added.to_string());
+                } else {
+                    return Err(format!(
+                        "apply_patch verification failed: Dòng trong `*** Add File: {display_path}` phải bắt đầu bằng `+`."
+                    ));
+                }
+                i += 1;
+            }
+            let mut content = content_lines.join("\n");
+            if !content.is_empty() {
+                content.push('\n');
+            }
+            ops.push(PatchFileOp::Add {
+                path,
+                display_path,
+                content,
+            });
+            continue;
+        }
+        if let Some(rel) = line.strip_prefix("*** Delete File: ") {
+            let display_path = rel.trim().to_string();
+            let path = check_patch_path_allowed(&display_path, default_cwd)?;
+            if !path.is_file() {
+                return Err(format!(
+                    "apply_patch verification failed: Không tìm thấy tệp cần xóa `{display_path}`."
+                ));
+            }
+            ops.push(PatchFileOp::Delete { path, display_path });
+            i += 1;
+            continue;
+        }
+        if let Some(rel) = line.strip_prefix("*** Update File: ") {
+            let display_path = rel.trim().to_string();
+            let source_path = check_patch_path_allowed(&display_path, default_cwd)?;
+            i += 1;
+            let mut moved_to: Option<String> = None;
+            let mut dest_path = source_path.clone();
+            if i < body.len() {
+                if let Some(dst) = body[i].trim_end().strip_prefix("*** Move to: ") {
+                    let dst_clean = dst.trim().to_string();
+                    dest_path = check_patch_path_allowed(&dst_clean, default_cwd)?;
+                    moved_to = Some(dst_clean);
+                    i += 1;
+                }
+            }
+            let section_start = i;
+            while i < body.len() {
+                let cur = body[i];
+                if cur.starts_with("*** Add File: ")
+                    || cur.starts_with("*** Update File: ")
+                    || cur.starts_with("*** Delete File: ")
+                {
+                    break;
+                }
+                i += 1;
+            }
+            let hunks = parse_hunks(&body[section_start..i]);
+            if hunks.is_empty() && moved_to.is_none() {
+                return Err(format!(
+                    "apply_patch verification failed: Không có thay đổi nào trong `*** Update File: {display_path}`."
+                ));
+            }
+            let original = fs::read_to_string(&source_path).map_err(|e| {
+                format!("apply_patch verification failed: Không đọc được tệp `{display_path}`: {e}")
+            })?;
+            let updated = if hunks.is_empty() {
+                original
+            } else {
+                apply_update_hunks(&original, &hunks, &display_path)?
+            };
+            ops.push(PatchFileOp::Update {
+                source_path,
+                dest_path,
+                display_path,
+                moved_to,
+                content: updated,
+            });
+            continue;
+        }
+        return Err(format!(
+            "apply_patch verification failed: Directive không hợp lệ trong patch: `{line}`."
+        ));
+    }
+
+    if ops.is_empty() {
+        return Err(
+            "apply_patch verification failed: Patch không chứa thao tác tệp nào.".to_string(),
+        );
+    }
+
+    // Tất cả file đã kiểm chứng hợp lệ trong RAM -> ghi đĩa đồng bộ.
+    let mut summary_lines = Vec::with_capacity(ops.len() + 1);
+    summary_lines.push("Success. Updated the following files:".to_string());
+    for op in ops {
+        match op {
+            PatchFileOp::Add {
+                path,
+                display_path,
+                content,
+            } => {
+                if let Some(parent) = path.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        fs::create_dir_all(parent).map_err(|e| {
+                            format!("Không tạo được thư mục cho `{display_path}`: {e}")
+                        })?;
+                    }
+                }
+                fs::write(&path, content)
+                    .map_err(|e| format!("Không ghi được tệp `{display_path}`: {e}"))?;
+                summary_lines.push(format!("A {display_path}"));
+            }
+            PatchFileOp::Delete { path, display_path } => {
+                fs::remove_file(&path)
+                    .map_err(|e| format!("Không xóa được tệp `{display_path}`: {e}"))?;
+                summary_lines.push(format!("D {display_path}"));
+            }
+            PatchFileOp::Update {
+                source_path,
+                dest_path,
+                display_path,
+                moved_to,
+                content,
+            } => {
+                if let Some(parent) = dest_path.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        fs::create_dir_all(parent).map_err(|e| {
+                            format!("Không tạo được thư mục đích cho `{display_path}`: {e}")
+                        })?;
+                    }
+                }
+                fs::write(&dest_path, content)
+                    .map_err(|e| format!("Không ghi được tệp `{display_path}`: {e}"))?;
+                if let Some(dst_label) = moved_to {
+                    if source_path != dest_path {
+                        fs::remove_file(&source_path).map_err(|e| {
+                            format!(
+                                "Đã ghi tệp đích `{dst_label}` nhưng không xóa được tệp nguồn `{display_path}`: {e}"
+                            )
+                        })?;
+                    }
+                    summary_lines.push(format!("M {display_path} -> {dst_label}"));
+                } else {
+                    summary_lines.push(format!("M {display_path}"));
+                }
+            }
+        }
+    }
+    Ok(summary_lines.join("\n"))
+}
+
 fn truncate_chars_safe(text: &str, max_chars: usize) -> String {
     let total = text.chars().count();
     if total <= max_chars {
@@ -524,6 +929,77 @@ mod tests {
         assert!(!is_path_denied(Path::new("/repo/src/SecretService.java")));
         assert!(!is_path_denied(Path::new("/repo/.env.example")));
         assert!(is_path_denied(Path::new("/repo/.env.production")));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn executes_apply_patch_add_update_move_delete_denylist_and_all_or_nothing() {
+        let tmp = std::env::temp_dir().join(format!("codex-hub-patch-{}", Uuid::new_v4()));
+        fs::create_dir_all(&tmp).expect("mkdir");
+
+        // 1. Add File
+        let add_patch = "*** Begin Patch\n*** Add File: sub/hello.txt\n+line 1\n+line 2\n+line 3\n+line 4\n*** End Patch";
+        let add_res = execute_apply_patch(&Value::String(add_patch.into()), &tmp).expect("add");
+        assert!(add_res.contains("A sub/hello.txt"));
+        assert_eq!(
+            fs::read_to_string(tmp.join("sub/hello.txt")).expect("read"),
+            "line 1\nline 2\nline 3\nline 4\n"
+        );
+
+        // 2. Update File (multi-hunk + trailing whitespace tolerance)
+        fs::write(
+            tmp.join("sub/hello.txt"),
+            "line 1   \nline 2\nline 3\nline 4\n",
+        )
+        .expect("seed");
+        let upd_patch = "*** Begin Patch\n*** Update File: sub/hello.txt\n@@ -1,2 +1,2 @@\n line 1\n-line 2\n+LINE TWO\n@@ -4,1 +4,2 @@\n line 4\n+line 5\n*** End Patch";
+        let upd_res = execute_apply_patch(&json!({ "input": upd_patch }), &tmp).expect("update");
+        assert!(upd_res.contains("M sub/hello.txt"));
+        assert_eq!(
+            fs::read_to_string(tmp.join("sub/hello.txt")).expect("read updated"),
+            "line 1\nLINE TWO\nline 3\nline 4\nline 5\n"
+        );
+
+        // 3. All-or-nothing rollback khi hunk thứ 2 sai ngữ cảnh
+        let bad_multi = "*** Begin Patch\n*** Update File: sub/hello.txt\n@@\n-line 3\n+CHANGED\n@@\n-khong ton tai\n+NOPE\n*** End Patch";
+        let err = execute_apply_patch(&Value::String(bad_multi.into()), &tmp).unwrap_err();
+        assert!(err.starts_with("apply_patch verification failed:"));
+        assert!(fs::read_to_string(tmp.join("sub/hello.txt"))
+            .expect("unchanged")
+            .contains("line 3"));
+
+        // 3b. Chặn Add File ghi đè tệp đã tồn tại
+        let overwrite_add = "*** Begin Patch\n*** Add File: sub/hello.txt\n+overwrite\n*** End Patch";
+        let overwrite_err =
+            execute_apply_patch(&Value::String(overwrite_add.into()), &tmp).unwrap_err();
+        assert!(overwrite_err.contains("đã tồn tại"));
+        assert!(fs::read_to_string(tmp.join("sub/hello.txt"))
+            .expect("unchanged after rejected add")
+            .contains("line 1"));
+
+        // 4. Move to + Delete
+        let move_patch = "*** Begin Patch\n*** Update File: sub/hello.txt\n*** Move to: sub/renamed.txt\n@@\n-line 5\n+line five\n*** End Patch";
+        let move_res = execute_apply_patch(&Value::String(move_patch.into()), &tmp).expect("move");
+        assert!(move_res.contains("M sub/hello.txt -> sub/renamed.txt"));
+        assert!(!tmp.join("sub/hello.txt").exists());
+        assert!(fs::read_to_string(tmp.join("sub/renamed.txt"))
+            .expect("read moved")
+            .contains("line five"));
+
+        let del_patch = "*** Begin Patch\n*** Delete File: sub/renamed.txt\n*** End Patch";
+        let del_res = execute_apply_patch(&Value::String(del_patch.into()), &tmp).expect("del");
+        assert!(del_res.contains("D sub/renamed.txt"));
+        assert!(!tmp.join("sub/renamed.txt").exists());
+
+        // 5. Hard Denylist
+        let env_patch = "*** Begin Patch\n*** Add File: .env\n+SECRET=1\n*** End Patch";
+        let env_err = execute_apply_patch(&Value::String(env_patch.into()), &tmp).unwrap_err();
+        assert!(env_err.contains("vùng cấm cứng"));
+
+        let ssh_patch = "*** Begin Patch\n*** Add File: ~/.ssh/evil_key\n+bad\n*** End Patch";
+        let ssh_err = execute_apply_patch(&Value::String(ssh_patch.into()), &tmp).unwrap_err();
+        assert!(ssh_err.contains("vùng cấm cứng"));
+
         let _ = fs::remove_dir_all(&tmp);
     }
 }

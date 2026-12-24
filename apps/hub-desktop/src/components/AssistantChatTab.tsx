@@ -98,6 +98,7 @@ import {
   findActiveContextMention,
 } from "./ContextMentionPalette";
 import { DotsGridSpinner, LiveStepsCard } from "./LiveStepsCard";
+import { formatDurationHuman } from "../lib/formatDuration";
 import { FileTypeIcon } from "./FileTypeIcon";
 import { ThreadContextMenu } from "./ThreadContextMenu";
 import { ProjectContextMenu } from "./ProjectContextMenu";
@@ -495,7 +496,9 @@ const MessageRow = memo(function MessageRow({
   const showChangesBar = Boolean(projectGitStats?.isGitRepo && (hasExplicitSessionChanges || showLegacyGitBar));
   const workedLabel =
     typeof m.workedMs === "number" && m.workedMs > 0
-      ? `Worked ${(m.workedMs / 1000).toFixed(1)}s`
+      ? isVi
+        ? `Đã làm trong ${formatDurationHuman(m.workedMs, { isVi })}`
+        : `Worked ${formatDurationHuman(m.workedMs, { isVi })}`
       : null;
   const clockText = useMemo(() => {
     try {
@@ -702,20 +705,22 @@ const MessageRow = memo(function MessageRow({
         </div>
 
         <div className="chat-assistant-body">
-          {steps.length > 0 && (
+          {steps.length > 0 ? (
             <LiveStepsCard
               steps={steps}
-              completedSummaryLabel={
-                workedLabel ? `${steps.length} bước · ${workedLabel}` : `${steps.length} bước`
-              }
-            />
-          )}
-          {tools.length > 0 && (
-            <ToolActivityCard
               tools={tools}
               isVi={isVi}
+              workedMs={m.workedMs}
               onOpenFileLink={onOpenFileLink}
             />
+          ) : (
+            tools.length > 0 && (
+              <ToolActivityCard
+                tools={tools}
+                isVi={isVi}
+                onOpenFileLink={onOpenFileLink}
+              />
+            )
           )}
 
           <MarkdownView content={m.content} onOpenFileLink={onOpenFileLink} />
@@ -1911,7 +1916,11 @@ export function AssistantChatTab({
               ...prev,
               [ev.threadId]: {
                 ...cur,
-                runningTool: { toolName: ev.toolName, target: ev.target ?? null },
+                runningTool: {
+                  toolName: ev.toolName,
+                  target: ev.target ?? null,
+                  checklistStepIndex: ev.checklistStepIndex ?? null,
+                },
               },
             };
           });
@@ -1934,6 +1943,8 @@ export function AssistantChatTab({
                     ok: ev.ok,
                     summary: ev.summary,
                     target: ev.target ?? null,
+                    checklistStepIndex: ev.checklistStepIndex ?? null,
+                    durationMs: ev.durationMs ?? null,
                   },
                 ],
               },
@@ -3559,7 +3570,11 @@ export function AssistantChatTab({
           onToolStart: (ev) => {
             updateLocalTurn((cur) => ({
               ...cur,
-              runningTool: { toolName: ev.toolName, target: ev.target ?? null },
+              runningTool: {
+                toolName: ev.toolName,
+                target: ev.target ?? null,
+                checklistStepIndex: ev.checklistStepIndex ?? null,
+              },
             }));
           },
           onToolDone: (ev) => {
@@ -4653,7 +4668,11 @@ export function AssistantChatTab({
                 <div className="chat-live-progress-wrap">
                   <LiveStepsCard
                     live
+                    isVi={isVi}
                     steps={activeLiveTurn.steps}
+                    tools={activeLiveTurn.tools}
+                    runningTool={activeLiveTurn.runningTool}
+                    onOpenFileLink={handleOpenFileLink}
                     focusText={
                       activeLiveTurn.focus ||
                       (activeLiveTurn.runningTool
@@ -4676,15 +4695,16 @@ export function AssistantChatTab({
                     }
                     elapsedSec={liveElapsedSec}
                   />
-                  {(activeLiveTurn.tools.length > 0 || activeLiveTurn.runningTool) && (
-                    <ToolActivityCard
-                      tools={activeLiveTurn.tools}
-                      runningTool={activeLiveTurn.runningTool}
-                      defaultOpen
-                      isVi={isVi}
-                      onOpenFileLink={handleOpenFileLink}
-                    />
-                  )}
+                  {activeLiveTurn.steps.length === 0 &&
+                    (activeLiveTurn.tools.length > 0 || activeLiveTurn.runningTool) && (
+                      <ToolActivityCard
+                        tools={activeLiveTurn.tools}
+                        runningTool={activeLiveTurn.runningTool}
+                        defaultOpen
+                        isVi={isVi}
+                        onOpenFileLink={handleOpenFileLink}
+                      />
+                    )}
                   {activeLiveTurn.attachments.length > 0 && (
                     <div className="chat-att-grid">
                       {activeLiveTurn.attachments.map((att, idx) => (
