@@ -11,6 +11,8 @@
     "core:window:allow-is-maximized",
     "core:window:allow-close",
     "core:window:allow-set-theme",
+    "core:window:allow-set-background-color",
+    "core:webview:allow-set-webview-background-color",
     "updater:default",
     "process:default"
   ]

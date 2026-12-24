@@ -500,6 +500,7 @@
   align-items: center;
   gap: 3px;
   overflow-x: auto;
+  overscroll-behavior: contain;
   min-width: 0;
   flex: 1;
   scrollbar-width: none;
@@ -818,6 +819,7 @@
   overflow: hidden;
   max-height: 220px;
   overflow-y: auto;
+  overscroll-behavior: contain;
 }
 
 .ws-home-result-row {
@@ -936,6 +938,7 @@
 .ws-tree-list {
   flex: 1;
   overflow-y: auto;
+  overscroll-behavior: contain;
   padding: 4px 6px;
 }
 
@@ -1092,6 +1095,7 @@
 .ws-code-scroll {
   flex: 1;
   overflow: auto;
+  overscroll-behavior: contain;
   background: var(--bg-code);
   padding: 8px 0;
   font-size: 12px;
@@ -1160,6 +1164,7 @@
   flex: 1;
   min-height: 0;
   overflow: auto;
+  overscroll-behavior: contain;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -1415,6 +1420,7 @@
   min-height: 0;
   overflow-y: auto;
   overflow-x: hidden;
+  overscroll-behavior: contain;
   padding: 8px 10px;
   display: flex;
   flex-direction: column;
@@ -1505,6 +1511,7 @@
 .ws-diff-body {
   overflow-x: auto;
   overflow-y: visible;
+  overscroll-behavior: contain;
   background: var(--bg-code);
   font-size: 11.5px;
   line-height: 1.5;
@@ -1666,6 +1673,7 @@
 .ws-term-output {
   flex: 1;
   overflow: auto;
+  overscroll-behavior: contain;
   padding: 10px 12px;
   font-size: 12px;
   line-height: 1.5;
@@ -1817,6 +1825,7 @@
 
 .ws-pty-stage .xterm-viewport {
   overflow-y: auto !important;
+  overscroll-behavior: contain;
   background-color: transparent !important;
 }
 

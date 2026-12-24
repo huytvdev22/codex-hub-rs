@@ -5,6 +5,7 @@
   flex-direction: column;
   height: 100%;
   overflow: hidden;
+  overscroll-behavior: none;
   background: var(--bg-app);
 }
 
@@ -297,6 +298,7 @@
 .page-scroll {
   flex: 1;
   overflow-y: auto;
+  overscroll-behavior: contain;
   padding: 20px 24px 36px;
   background: var(--bg-surface);
 }
@@ -412,6 +414,7 @@
   width: min(560px, 100%);
   max-height: 90vh;
   overflow-y: auto;
+  overscroll-behavior: contain;
   background: var(--bg-popover);
   border: 1px solid var(--border-heavy);
   border-radius: var(--radius-lg);

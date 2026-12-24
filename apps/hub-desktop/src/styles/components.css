@@ -267,6 +267,7 @@ textarea.input {
 .table-wrap {
   width: 100%;
   overflow-x: auto;
+  overscroll-behavior: contain;
 }
 
 .table {
@@ -595,6 +596,7 @@ textarea.input {
 
 .picker-sleek-list {
   overflow-y: auto;
+  overscroll-behavior: contain;
   max-height: 380px;
   display: flex;
   flex-direction: column;
@@ -962,6 +964,7 @@ textarea.input {
 
 .picker-list {
   overflow-y: auto;
+  overscroll-behavior: contain;
   display: flex;
   flex-direction: column;
   gap: 3px;
@@ -1090,6 +1093,7 @@ textarea.input {
 .cmd-palette-list {
   max-height: 290px;
   overflow-y: auto;
+  overscroll-behavior: contain;
   padding: 4px;
   display: flex;
   flex-direction: column;
@@ -1162,6 +1166,7 @@ textarea.input {
 .skill-mention-list {
   max-height: 300px;
   overflow-y: auto;
+  overscroll-behavior: contain;
   padding: 5px;
   display: flex;
   flex-direction: column;

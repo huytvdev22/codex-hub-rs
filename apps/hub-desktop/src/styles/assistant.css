@@ -20,6 +20,7 @@
   border-right: 1px solid var(--border);
   min-height: 0;
   overflow-y: auto;
+  overscroll-behavior: contain;
   user-select: none;
   -webkit-user-select: none;
 }
@@ -376,6 +377,7 @@
   flex: 1;
   min-height: 0;
   overflow-y: auto;
+  overscroll-behavior: contain;
   padding: 24px 28px 40px;
   display: flex;
   flex-direction: column;

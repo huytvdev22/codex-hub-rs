@@ -122,6 +122,36 @@ export function saveAppearance(next: AppearanceSettings): void {
   }
 }
 
+function parseSurfacePreset(raw?: string): SurfacePreset {
+  if (raw && VALID_SURFACES.has(raw as SurfacePreset)) return raw as SurfacePreset;
+  return "default";
+}
+
+export function resolveSurfaceBgHex(resolved: ResolvedTheme, surface: SurfacePreset): string {
+  if (resolved === "dark") {
+    if (surface === "slate") return "#0f141b";
+    if (surface === "warm") return "#181512";
+    return "#141414";
+  }
+  if (surface === "slate") return "#f7f9fc";
+  if (surface === "warm") return "#faf7f2";
+  return "#ffffff";
+}
+
+function syncNativeWindowAppearance(resolved: ResolvedTheme, surface: SurfacePreset): void {
+  if (typeof window === "undefined" || !("__TAURI_INTERNALS__" in window)) return;
+  const bgHex = resolveSurfaceBgHex(resolved, surface);
+  void import("@tauri-apps/api/window")
+    .then(({ getCurrentWindow }) => getCurrentWindow().setTheme(resolved))
+    .catch(() => undefined);
+  void import("@tauri-apps/api/webviewWindow")
+    .then(({ getCurrentWebviewWindow }) => getCurrentWebviewWindow().setBackgroundColor(bgHex))
+    .catch(() => undefined);
+  void import("@tauri-apps/api/webview")
+    .then(({ getCurrentWebview }) => getCurrentWebview().setBackgroundColor(bgHex))
+    .catch(() => undefined);
+}
+
 export function applyAppearance(settings: AppearanceSettings): void {
   const root = document.documentElement;
   if (settings.accent === "emerald") delete root.dataset.accent;
@@ -135,6 +165,12 @@ export function applyAppearance(settings: AppearanceSettings): void {
 
   if (settings.fontScale === "default") delete root.dataset.fontScale;
   else root.dataset.fontScale = settings.fontScale;
+
+  const resolved: ResolvedTheme =
+    root.dataset.theme === "dark" || root.dataset.theme === "light"
+      ? root.dataset.theme
+      : resolveTheme(loadThemeMode());
+  syncNativeWindowAppearance(resolved, settings.surface);
 }
 
 export function resolveTheme(mode: ThemeMode): ResolvedTheme {
@@ -152,11 +188,10 @@ export function applyThemeMode(mode: ThemeMode): ResolvedTheme {
   root.dataset.themeSwitching = "1";
   root.dataset.theme = resolved;
   root.style.colorScheme = resolved;
-  if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
-    void import("@tauri-apps/api/window")
-      .then(({ getCurrentWindow }) => getCurrentWindow().setTheme(resolved))
-      .catch(() => undefined);
-  }
+  const surface = root.dataset.surface
+    ? parseSurfacePreset(root.dataset.surface)
+    : loadAppearance().surface;
+  syncNativeWindowAppearance(resolved, surface);
   if (typeof window !== "undefined") {
     window.requestAnimationFrame(() => {
       window.requestAnimationFrame(() => {

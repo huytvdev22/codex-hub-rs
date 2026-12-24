@@ -812,6 +812,7 @@
   min-height: 0;
   flex: 1;
   overflow-y: auto;
+  overscroll-behavior: contain;
 }
 
 .mon-diag-pane {
@@ -847,6 +848,7 @@
   word-break: break-word;
   max-height: 440px;
   overflow: auto;
+  overscroll-behavior: contain;
 }
 
 @media (max-width: 960px) {
