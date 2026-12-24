@@ -20,6 +20,8 @@ import {
   ChevronDown,
   ChevronRight,
   ChevronUp,
+  ChevronsDownUp,
+  ChevronsUpDown,
   Copy,
   FileDiff,
   FileText,
@@ -31,6 +33,7 @@ import {
   Loader2,
   MessageSquare,
   Monitor,
+  MoreHorizontal,
   PanelLeftClose,
   PanelLeftOpen,
   PanelRightOpen,
@@ -4133,15 +4136,36 @@ export function AssistantChatTab({
             <div className="chat-section-block">
               <div className="chat-section-head">
                 <span>{t("ws.projectsSection")}</span>
-                <button
-                  type="button"
-                  className="chat-icon-btn"
-                  title={t("ws.addProject")}
-                  aria-label={t("ws.addProject")}
-                  onClick={() => setAddProjectModalOpen(true)}
-                >
-                  <FolderPlus size={13} />
-                </button>
+                <div className="chat-section-head-actions">
+                  {projects.length > 0 && (() => {
+                    const allCollapsed = projects.every((p) => expandedProjects[p.id] === false);
+                    return (
+                      <button
+                        type="button"
+                        className="chat-icon-btn"
+                        title={allCollapsed ? (isVi ? "Mở rộng tất cả project" : "Expand all projects") : (isVi ? "Thu gọn tất cả project" : "Collapse all projects")}
+                        aria-label={allCollapsed ? (isVi ? "Mở rộng tất cả project" : "Expand all projects") : (isVi ? "Thu gọn tất cả project" : "Collapse all projects")}
+                        onClick={() => {
+                          const nextExpanded = allCollapsed;
+                          setExpandedProjects(
+                            Object.fromEntries(projects.map((p) => [p.id, nextExpanded])),
+                          );
+                        }}
+                      >
+                        {allCollapsed ? <ChevronsUpDown size={13} /> : <ChevronsDownUp size={13} />}
+                      </button>
+                    );
+                  })()}
+                  <button
+                    type="button"
+                    className="chat-icon-btn"
+                    title={t("ws.addProject")}
+                    aria-label={t("ws.addProject")}
+                    onClick={() => setAddProjectModalOpen(true)}
+                  >
+                    <FolderPlus size={13} />
+                  </button>
+                </div>
               </div>
               {projects.map((p) => {
                 const isExpanded = expandedProjects[p.id] !== false;
@@ -4277,6 +4301,44 @@ export function AssistantChatTab({
                           </span>
                         )}
                       </div>
+                      {!isEditingProj && (
+                        <div
+                          className="chat-project-row-actions"
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          <button
+                            type="button"
+                            className="chat-icon-btn chat-project-action-btn"
+                            title={isVi ? "Mở đoạn chat mới trong project" : "New chat in project"}
+                            aria-label={isVi ? "Mở đoạn chat mới trong project" : "New chat in project"}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setExpandedProjects((prev) => ({ ...prev, [p.id]: true }));
+                              startDraftChat(p.id);
+                            }}
+                          >
+                            <Plus size={13} />
+                          </button>
+                          <button
+                            type="button"
+                            className="chat-icon-btn chat-project-action-btn"
+                            title={isVi ? "Tùy chọn project" : "Project options"}
+                            aria-label={isVi ? "Tùy chọn project" : "Project options"}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              const rect = e.currentTarget.getBoundingClientRect();
+                              setContextMenu(null);
+                              setProjectContextMenu({
+                                projectId: p.id,
+                                x: rect.left,
+                                y: rect.bottom + 4,
+                              });
+                            }}
+                          >
+                            <MoreHorizontal size={13} />
+                          </button>
+                        </div>
+                      )}
                     </div>
                     {isExpanded && pThreads.length > 0 && (
                       <div className="chat-project-threads">
