@@ -1,4 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import {
   ChevronRight,
   Code2,
@@ -112,7 +113,7 @@ export function FileContextMenu({
     };
   }, [onClose]);
 
-  return (
+  return createPortal(
     <div
       ref={menuRef}
       className="thread-ctx-menu"
@@ -221,7 +222,7 @@ export function FileContextMenu({
           <ChevronRight size={14} className="thread-ctx-arrow" />
         </button>
         {openSub === "openWith" && (
-          <div className={`thread-ctx-sub ${flipSubLeft ? "is-left" : ""}`} role="menu">
+          <div className={`thread-ctx-submenu ${flipSubLeft ? "flip-left" : ""}`} role="menu">
             <button
               type="button"
               role="menuitem"
@@ -272,7 +273,7 @@ export function FileContextMenu({
           <ChevronRight size={14} className="thread-ctx-arrow" />
         </button>
         {openSub === "copy" && (
-          <div className={`thread-ctx-sub ${flipSubLeft ? "is-left" : ""}`} role="menu">
+          <div className={`thread-ctx-submenu ${flipSubLeft ? "flip-left" : ""}`} role="menu">
             <button
               type="button"
               role="menuitem"
@@ -367,6 +368,7 @@ export function FileContextMenu({
           </button>
         </>
       )}
-    </div>
+    </div>,
+    document.body,
   );
 }

@@ -273,7 +273,7 @@ export const hubApi = {
       "/admin/models/refresh",
       {
         method: "POST",
-        body: JSON.stringify({ provider, profile_id: profileId ?? null }),
+        body: JSON.stringify({ provider, profileId: profileId ?? null }),
       },
     ),
   resetModels: () =>
@@ -288,7 +288,7 @@ export const hubApi = {
       method: "POST",
       body: JSON.stringify({
         provider: provider ?? null,
-        profile_id: profileId ?? null,
+        profileId: profileId ?? null,
         force,
       }),
     }),

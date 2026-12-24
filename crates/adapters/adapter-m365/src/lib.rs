@@ -1164,8 +1164,41 @@ impl WebTextTurnProvider for M365CopilotAdapter {
 impl ModelDiscoveryProvider for M365CopilotAdapter {
     async fn discover_models(
         &self,
-        _surface: &AcquiredSurfaceDescriptor,
+        surface: &AcquiredSurfaceDescriptor,
     ) -> Result<Vec<DiscoveredModel>, HubError> {
+        let (session, _connect_ms) = self.get_or_connect_session(surface).await?;
+        let cur_url: String = session
+            .eval_json("location.href", Duration::from_secs(3))
+            .await
+            .unwrap_or_default();
+        if is_m365_login_url(&cur_url) {
+            return Err(HubError::AuthRequired {
+                provider: ProviderId::M365Copilot,
+                profile_id: surface.profile_id.clone(),
+                message: "Phiên M365 Copilot chưa đăng nhập hoặc đã hết hạn.".to_string(),
+            });
+        }
+        if !cur_url.starts_with(self.base_url()) || !cur_url.to_ascii_lowercase().contains("/chat")
+        {
+            let chat_url = self
+                .config
+                .custom_base_url
+                .as_deref()
+                .map(|b| format!("{}/chat", b.trim_end_matches('/')))
+                .unwrap_or_else(|| M365_CHAT_URL.to_string());
+            session.navigate(&chat_url, Duration::from_secs(25)).await?;
+            let after_nav_url: String = session
+                .eval_json("location.href", Duration::from_secs(3))
+                .await
+                .unwrap_or_default();
+            if is_m365_login_url(&after_nav_url) {
+                return Err(HubError::AuthRequired {
+                    provider: ProviderId::M365Copilot,
+                    profile_id: surface.profile_id.clone(),
+                    message: "Phiên M365 Copilot chưa đăng nhập hoặc đã hết hạn.".to_string(),
+                });
+            }
+        }
         Ok(vec![DiscoveredModel {
             provider: ProviderId::M365Copilot,
             slug: "auto".to_string(),

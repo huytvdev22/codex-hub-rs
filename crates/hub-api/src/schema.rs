@@ -241,6 +241,7 @@ pub struct ProviderToggleRequest {
 #[serde(rename_all = "camelCase")]
 pub struct RefreshTargetRequest {
     pub provider: Option<String>,
+    #[serde(alias = "profile_id")]
     pub profile_id: Option<String>,
     #[serde(default)]
     pub force: bool,
@@ -521,4 +522,26 @@ pub struct GeminiTtsRequest {
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct GeminiTtsResponse {
     pub candidates: serde_json::Value,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refresh_target_request_accepts_camel_and_snake_profile_id() {
+        let camel: RefreshTargetRequest =
+            serde_json::from_str(r#"{"provider":"m365-copilot","profileId":"huytv","force":true}"#)
+                .expect("camelCase");
+        assert_eq!(camel.provider.as_deref(), Some("m365-copilot"));
+        assert_eq!(camel.profile_id.as_deref(), Some("huytv"));
+        assert!(camel.force);
+
+        let snake: RefreshTargetRequest =
+            serde_json::from_str(r#"{"provider":"m365-copilot","profile_id":"huytv"}"#)
+                .expect("snake_case");
+        assert_eq!(snake.provider.as_deref(), Some("m365-copilot"));
+        assert_eq!(snake.profile_id.as_deref(), Some("huytv"));
+        assert!(!snake.force);
+    }
 }

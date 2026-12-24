@@ -1948,8 +1948,9 @@
   }
 }
 
-/* Menu chuột phải hội thoại (phong cách ChatGPT, hỗ trợ Light & Dark) */
-.chat-thread-item.is-context-open {
+/* Menu chuột phải hội thoại & project (phong cách ChatGPT, hỗ trợ Light & Dark) */
+.chat-thread-item.is-context-open,
+.chat-project-row.is-context-open {
   outline: 2px solid color-mix(in srgb, var(--primary) 75%, transparent);
   outline-offset: -2px;
   background: var(--bg-control-hover);

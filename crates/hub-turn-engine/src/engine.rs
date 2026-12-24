@@ -1068,7 +1068,33 @@ impl WebTurnEngine {
                 .await?;
             let res = discovery.discover_models(&surface).await;
             let _ = self.host.release_surface(&surface.surface_id, false).await;
-            let discovered = res?;
+            let store = hub_browser_host::ProfileStore::new(self.telemetry.hub_home());
+            let now_ms = unix_now_ms();
+            let discovered = match res {
+                Ok(models) => {
+                    let _ = store.set_auth_status(
+                        provider,
+                        &selected_profile,
+                        hub_browser_host::ProfileAuthStatus::SignedIn,
+                    );
+                    let _ = store.touch_last_used(provider, &selected_profile);
+                    let _ = self
+                        .limits
+                        .clear_auth_signed_out(provider, &selected_profile, now_ms);
+                    models
+                }
+                Err(err) => {
+                    if matches!(err, HubError::AuthRequired { .. }) {
+                        let _ = self.limits.record_auth_signed_out(
+                            provider,
+                            &selected_profile,
+                            &preview_text(&err.to_string(), 240),
+                            now_ms,
+                        );
+                    }
+                    return Err(err);
+                }
+            };
             self.catalog.replace_provider_models_by_profiles(
                 provider,
                 &[(selected_profile, discovered.clone())],
@@ -1117,8 +1143,27 @@ impl WebTurnEngine {
             let res = discovery.discover_models(&surface).await;
             let _ = self.host.release_surface(&surface.surface_id, false).await;
             match res {
-                Ok(models) => per_profile.push((pid, models)),
+                Ok(models) => {
+                    let _ = store.set_auth_status(
+                        provider,
+                        &pid,
+                        hub_browser_host::ProfileAuthStatus::SignedIn,
+                    );
+                    let _ = store.touch_last_used(provider, &pid);
+                    let _ = self
+                        .limits
+                        .clear_auth_signed_out(provider, &pid, unix_now_ms());
+                    per_profile.push((pid, models));
+                }
                 Err(err) => {
+                    if matches!(err, HubError::AuthRequired { .. }) {
+                        let _ = self.limits.record_auth_signed_out(
+                            provider,
+                            &pid,
+                            &preview_text(&err.to_string(), 240),
+                            unix_now_ms(),
+                        );
+                    }
                     tracing::warn!(%provider, profile_id = %pid, %err, "Bỏ qua profile lỗi khi quét models");
                     last_err = Some(err);
                 }
@@ -1260,27 +1305,36 @@ impl WebTurnEngine {
                 .as_deref()
                 .and_then(|s| hub_browser_host::parse_quota_reset_at_ms(s, checked_at))
         });
-        let prev_cooldowns: std::collections::BTreeMap<String, u64> = self
-            .limits
-            .get_record(provider, &selected_profile)
-            .ok()
-            .flatten()
-            .map(|r| {
-                r.model_cooldowns
-                    .into_iter()
-                    .filter(|(_, until)| *until > checked_at)
-                    .collect()
-            })
-            .unwrap_or_default();
+        let new_status = hub_browser_host::classify_limit_status_with_buckets(
+            snap.exhausted,
+            &snap.summary,
+            &snap.buckets,
+        );
+        let has_exhausted_bucket = snap
+            .buckets
+            .iter()
+            .any(|b| b.percent_used.is_some_and(|p| p >= 100) || b.severity == "exhausted");
+        let prev_cooldowns: std::collections::BTreeMap<String, u64> =
+            if force && new_status == LimitStatus::Ok && !has_exhausted_bucket {
+                std::collections::BTreeMap::new()
+            } else {
+                self.limits
+                    .get_record(provider, &selected_profile)
+                    .ok()
+                    .flatten()
+                    .map(|r| {
+                        r.model_cooldowns
+                            .into_iter()
+                            .filter(|(_, until)| *until > checked_at)
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
 
         let record = ProfileLimitRecord {
             provider,
             profile_id: selected_profile,
-            status: hub_browser_host::classify_limit_status_with_buckets(
-                snap.exhausted,
-                &snap.summary,
-                &snap.buckets,
-            ),
+            status: new_status,
             plan_name: snap.plan_name.clone(),
             reset_at_ms,
             summary: snap.summary.clone(),

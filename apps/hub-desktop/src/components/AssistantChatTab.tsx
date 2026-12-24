@@ -96,6 +96,7 @@ import {
 import { DotsGridSpinner, LiveStepsCard } from "./LiveStepsCard";
 import { FileTypeIcon } from "./FileTypeIcon";
 import { ThreadContextMenu } from "./ThreadContextMenu";
+import { ProjectContextMenu } from "./ProjectContextMenu";
 import { FileLinkTarget, MarkdownView } from "./MarkdownView";
 import { ModelThinkingPicker } from "./ModelThinkingPicker";
 import { RunningToolInfo, ToolActivityCard } from "./ToolActivityCard";
@@ -1134,6 +1135,11 @@ export function AssistantChatTab({
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [contextMenu, setContextMenu] = useState<{
     threadId: string;
+    x: number;
+    y: number;
+  } | null>(null);
+  const [projectContextMenu, setProjectContextMenu] = useState<{
+    projectId: string;
     x: number;
     y: number;
   } | null>(null);
@@ -4077,11 +4083,19 @@ export function AssistantChatTab({
                           : hasActiveChildThread && isExpanded
                             ? "has-active-child"
                             : ""
-                      } ${isConfirmRm || isEditingProj ? "is-confirming" : ""}`}
+                      } ${isConfirmRm || isEditingProj ? "is-confirming" : ""} ${
+                        projectContextMenu?.projectId === p.id ? "is-context-open" : ""
+                      }`}
                       onClick={() => {
                         if (isEditingProj) return;
                         setSelectedProjectId(p.id);
                         setExpandedProjects((prev) => ({ ...prev, [p.id]: !isExpanded }));
+                      }}
+                      onContextMenu={(e) => {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        setContextMenu(null);
+                        setProjectContextMenu({ projectId: p.id, x: e.clientX, y: e.clientY });
                       }}
                     >
                       <div className="chat-project-row-left">
@@ -5381,6 +5395,68 @@ export function AssistantChatTab({
                   await loadThreads();
                 } catch (e) {
                   notify(t("assistant.threadDeleteErr").replace("{e}", (e as Error).message));
+                }
+              })();
+            }}
+          />
+        );
+      })()}
+
+      {/* Menu chuột phải Project */}
+      {projectContextMenu && (() => {
+        const ctxProj = projects.find((item) => item.id === projectContextMenu.projectId);
+        if (!ctxProj) return null;
+        return (
+          <ProjectContextMenu
+            project={ctxProj}
+            x={projectContextMenu.x}
+            y={projectContextMenu.y}
+            isVi={isVi}
+            onClose={() => setProjectContextMenu(null)}
+            onNewChat={(target) => startDraftChat(target.id)}
+            onOpenFiles={(target) => {
+              setSelectedProjectId(target.id);
+              setSidePaneOpen(true);
+              setPendingTabSwitch({ kind: "files", seq: wsSeqRef.current++ });
+            }}
+            onRename={(target) => {
+              setConfirmRemoveProjectId(null);
+              setEditingProjectId(target.id);
+              setEditingProjectName(target.name);
+            }}
+            onOpenIde={(target, ide) => {
+              void hubApi
+                .openProjectInIde(target.id, ide)
+                .then((res) => notify(res.message))
+                .catch((e) => notify((e as Error).message));
+            }}
+            onCopyPath={(target) => {
+              void navigator.clipboard
+                ?.writeText(target.rootPath)
+                .then(() =>
+                  notify(
+                    isVi
+                      ? `Đã sao chép: ${target.rootPath}`
+                      : `Copied: ${target.rootPath}`,
+                  ),
+                )
+                .catch(() =>
+                  notify(
+                    isVi ? "Không thể sao chép đường dẫn." : "Failed to copy path.",
+                  ),
+                );
+            }}
+            onRemove={(target) => {
+              void (async () => {
+                try {
+                  await hubApi.deleteProject(target.id);
+                  setConfirmRemoveProjectId(null);
+                  if (selectedProjectId === target.id) setSelectedProjectId(null);
+                  notify(t("ws.projectRemoved"));
+                  await loadProjects();
+                  await loadThreads();
+                } catch (e) {
+                  notify((e as Error).message);
                 }
               })();
             }}

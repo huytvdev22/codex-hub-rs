@@ -71,11 +71,31 @@ pub(crate) fn resolve_effective_profile_status(
     login_in_progress: bool,
     now_ms: u64,
 ) -> (&'static str, Option<u64>, bool, bool) {
-    let reset_at_ms = lim.and_then(|r| r.reset_at_ms).filter(|&ts| ts > now_ms);
+    let active_model_cooldown_until = lim.and_then(|r| {
+        r.model_cooldowns
+            .values()
+            .copied()
+            .filter(|&ts| ts > now_ms)
+            .max()
+    });
+    let limit_exhausted_active = lim.is_some_and(|r| {
+        r.status == LimitStatus::Exhausted && r.reset_at_ms.is_none_or(|ts| ts > now_ms)
+    });
     let is_blocked = !meta.disabled
         && lim.is_some_and(|r| is_active_blocked_record(r, meta.last_used_at_ms, now_ms));
-    let is_exhausted = !meta.disabled
-        && (reset_at_ms.is_some() || lim.is_some_and(|r| r.status == LimitStatus::Exhausted));
+    let is_exhausted =
+        !meta.disabled && (limit_exhausted_active || active_model_cooldown_until.is_some());
+    let reset_at_ms = if is_exhausted {
+        if limit_exhausted_active {
+            lim.and_then(|r| r.reset_at_ms)
+                .filter(|&ts| ts > now_ms)
+                .or(active_model_cooldown_until)
+        } else {
+            active_model_cooldown_until
+        }
+    } else {
+        None
+    };
 
     let status = if login_in_progress {
         "signing_in"
@@ -634,4 +654,90 @@ fn read_tail_lines(path: &StdPath, limit: usize) -> Vec<String> {
     let all: Vec<&str> = raw.lines().filter(|l| !l.trim().is_empty()).collect();
     let start = all.len().saturating_sub(limit);
     all[start..].iter().map(|s| (*s).to_string()).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    fn sample_meta() -> ProfileMeta {
+        ProfileMeta {
+            provider: ProviderId::Gemini,
+            id: "test".to_string(),
+            display_name: "Test".to_string(),
+            disabled: false,
+            prefer_headed: false,
+            auth_status: ProfileAuthStatus::SignedIn,
+            created_at_ms: 0,
+            updated_at_ms: 0,
+            last_used_at_ms: None,
+            session_refresh_reminder_at_ms: None,
+        }
+    }
+
+    fn sample_limit(
+        status: LimitStatus,
+        reset_at_ms: Option<u64>,
+        cooldowns: &[(&str, u64)],
+    ) -> ProfileLimitRecord {
+        let mut model_cooldowns = BTreeMap::new();
+        for (k, v) in cooldowns {
+            model_cooldowns.insert((*k).to_string(), *v);
+        }
+        ProfileLimitRecord {
+            provider: ProviderId::Gemini,
+            profile_id: "test".to_string(),
+            status,
+            plan_name: None,
+            reset_at_ms,
+            summary: String::new(),
+            checked_at_ms: 1_000,
+            model_cooldowns,
+            buckets: Vec::new(),
+            source_url: None,
+            source_kind: None,
+            scope_note: None,
+            provider_updated_text: None,
+            last_error: None,
+        }
+    }
+
+    #[test]
+    fn resolves_profile_status_without_false_cooldown_on_ok_reset_at() {
+        let now = 10_000;
+        let meta = sample_meta();
+
+        // 1. LimitStatus::Ok có reset_at_ms ở tương lai (mốc reset chu kỳ kế tiếp) -> phải ready!
+        let ok_lim = sample_limit(LimitStatus::Ok, Some(now + 60_000), &[]);
+        assert_eq!(
+            resolve_effective_profile_status(&meta, Some(&ok_lim), false, now),
+            ("ready", None, false, false)
+        );
+
+        // 2. LimitStatus::Exhausted còn hạn -> cooldown kèm reset_at_ms
+        let ex_lim = sample_limit(LimitStatus::Exhausted, Some(now + 60_000), &[]);
+        assert_eq!(
+            resolve_effective_profile_status(&meta, Some(&ex_lim), false, now),
+            ("cooldown", Some(now + 60_000), false, true)
+        );
+
+        // 3. LimitStatus::Exhausted đã qua hạn reset -> ready
+        let ex_past = sample_limit(LimitStatus::Exhausted, Some(now - 1), &[]);
+        assert_eq!(
+            resolve_effective_profile_status(&meta, Some(&ex_past), false, now),
+            ("ready", None, false, false)
+        );
+
+        // 4. LimitStatus::Ok nhưng có model_cooldowns còn hạn -> cooldown
+        let cd_lim = sample_limit(
+            LimitStatus::Ok,
+            Some(now + 90_000),
+            &[("auto", now + 30_000)],
+        );
+        assert_eq!(
+            resolve_effective_profile_status(&meta, Some(&cd_lim), false, now),
+            ("cooldown", Some(now + 30_000), false, true)
+        );
+    }
 }
