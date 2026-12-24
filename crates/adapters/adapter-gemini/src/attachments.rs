@@ -1,9 +1,9 @@
 //! Đính kèm ảnh và tệp tài liệu trong lượt text turn trên Gemini Web, kèm chờ upload settle.
 
 use crate::selectors::{
-    GEMINI_ATTACHMENT_LOADING, GEMINI_ATTACHMENT_PREVIEW, GEMINI_DOCUMENT_FILE_INPUT,
-    GEMINI_ERROR_BANNER, GEMINI_IMAGE_FILE_INPUT, GEMINI_OPEN_MENU_OVERLAY, GEMINI_SEND_BUTTON,
-    GEMINI_UPLOAD_AND_TOOLS_BUTTON,
+    GEMINI_ANY_FILE_INPUT, GEMINI_ATTACHMENT_LOADING, GEMINI_ATTACHMENT_PREVIEW,
+    GEMINI_DOCUMENT_FILE_INPUT, GEMINI_ERROR_BANNER, GEMINI_IMAGE_FILE_INPUT,
+    GEMINI_OPEN_MENU_OVERLAY, GEMINI_SEND_BUTTON, GEMINI_UPLOAD_AND_TOOLS_BUTTON,
 };
 use hub_cdp::{
     attach_in_memory_files, CdpPageSession, FileAttachMode, HumanInteractionDriver, InMemoryFile,
@@ -31,6 +31,7 @@ pub struct AttachmentOutcome {
 #[serde(rename_all = "camelCase")]
 struct UploadSettlementSnapshot {
     has_preview: bool,
+    preview_count: usize,
     still_loading: bool,
     send_disabled: bool,
     fatal_error: Option<String>,
@@ -86,6 +87,7 @@ pub async fn attach_turn_documents(
             session,
             driver,
             GEMINI_IMAGE_FILE_INPUT,
+            None,
             &image_files,
             "ảnh",
         )
@@ -98,6 +100,7 @@ pub async fn attach_turn_documents(
             session,
             driver,
             GEMINI_DOCUMENT_FILE_INPUT,
+            Some(GEMINI_ANY_FILE_INPUT),
             &doc_files,
             "tệp đính kèm",
         )
@@ -118,10 +121,30 @@ pub async fn attach_turn_documents(
     Ok(outcome)
 }
 
+/// Đính kèm một tệp tài liệu bắt buộc (ví dụ `prompt-content.txt` cho prompt vượt ngưỡng),
+/// tự fallback sang `GEMINI_ANY_FILE_INPUT` và **không nuốt lỗi** nếu upload thất bại.
+pub async fn attach_required_document(
+    session: &CdpPageSession,
+    driver: &HumanInteractionDriver,
+    doc: &NormalizedDocumentAttachment,
+) -> Result<usize, HubError> {
+    let files = [InMemoryFile::from(doc)];
+    attach_group(
+        session,
+        driver,
+        GEMINI_DOCUMENT_FILE_INPUT,
+        Some(GEMINI_ANY_FILE_INPUT),
+        &files,
+        "tệp đính kèm",
+    )
+    .await
+}
+
 async fn attach_group(
     session: &CdpPageSession,
     driver: &HumanInteractionDriver,
     input_selector: &str,
+    fallback_selector: Option<&str>,
     files: &[InMemoryFile],
     kind_label: &str,
 ) -> Result<usize, HubError> {
@@ -129,9 +152,11 @@ async fn attach_group(
         return Ok(0);
     }
 
+    let previews_before = count_attachment_previews(session).await;
     let mut opened_menu = false;
-    if !has_input_selector(session, input_selector).await
-        && driver
+    let mut chosen_selector = input_selector;
+    if !has_input_selector(session, input_selector).await {
+        if driver
             .click_selector(
                 session,
                 GEMINI_UPLOAD_AND_TOOLS_BUTTON,
@@ -139,14 +164,23 @@ async fn attach_group(
             )
             .await
             .is_ok()
-    {
-        opened_menu = true;
-        let _ = wait_for_input_selector(session, input_selector, INPUT_MOUNT_WAIT_TIMEOUT).await;
+        {
+            opened_menu = true;
+            let _ =
+                wait_for_input_selector(session, input_selector, INPUT_MOUNT_WAIT_TIMEOUT).await;
+        }
+        if !has_input_selector(session, input_selector).await {
+            if let Some(fb) = fallback_selector {
+                if has_input_selector(session, fb).await {
+                    chosen_selector = fb;
+                }
+            }
+        }
     }
 
-    let attached = match attach_in_memory_files(
+    let mut attached = match attach_in_memory_files(
         session,
-        input_selector,
+        chosen_selector,
         files,
         FileAttachMode::DataTransfer,
         Duration::from_secs(5),
@@ -167,9 +201,83 @@ async fn attach_group(
     }
 
     if attached > 0 {
-        wait_for_upload_settlement(session, DEFAULT_UPLOAD_SETTLEMENT_TIMEOUT, kind_label).await?;
+        let saw_new_preview = wait_for_upload_settlement(
+            session,
+            DEFAULT_UPLOAD_SETTLEMENT_TIMEOUT,
+            kind_label,
+            previews_before,
+        )
+        .await?;
+
+        // Nếu gắn vào input có sẵn (`!opened_menu`) mà sau 2.5s không thấy preview mới tăng lên
+        // (input cũ trên SPA bị stale hoặc mất listener), chủ động mở menu `Upload & tools` để mount
+        // input tươi rồi gắn lại đúng 1 lần.
+        if !opened_menu && !saw_new_preview {
+            tracing::warn!(
+                kind = kind_label,
+                selector = chosen_selector,
+                previews_before,
+                "Không thấy preview mới sau khi gắn vào input có sẵn; mở Upload & tools để thử lại 1 lần"
+            );
+            let mut retry_opened = false;
+            if driver
+                .click_selector(
+                    session,
+                    GEMINI_UPLOAD_AND_TOOLS_BUTTON,
+                    Duration::from_secs(3),
+                )
+                .await
+                .is_ok()
+            {
+                retry_opened = true;
+                let _ = wait_for_input_selector(session, input_selector, INPUT_MOUNT_WAIT_TIMEOUT)
+                    .await;
+            }
+            let retry_selector = if has_input_selector(session, input_selector).await {
+                input_selector
+            } else if let Some(fb) = fallback_selector {
+                if has_input_selector(session, fb).await {
+                    fb
+                } else {
+                    chosen_selector
+                }
+            } else {
+                chosen_selector
+            };
+            let retry_res = attach_in_memory_files(
+                session,
+                retry_selector,
+                files,
+                FileAttachMode::DataTransfer,
+                Duration::from_secs(5),
+            )
+            .await;
+            if retry_opened || is_menu_overlay_open(session).await {
+                close_menu_overlay(session).await;
+            }
+            if let Ok(retry_count) = retry_res {
+                attached = retry_count;
+                if attached > 0 {
+                    let _ = wait_for_upload_settlement(
+                        session,
+                        DEFAULT_UPLOAD_SETTLEMENT_TIMEOUT,
+                        kind_label,
+                        previews_before,
+                    )
+                    .await?;
+                }
+            }
+        }
     }
     Ok(attached)
+}
+
+async fn count_attachment_previews(session: &CdpPageSession) -> usize {
+    let preview_sel = serde_json::to_string(GEMINI_ATTACHMENT_PREVIEW).unwrap_or_default();
+    session
+        .eval_read_state::<usize>(&format!("document.querySelectorAll({preview_sel}).length"))
+        .await
+        .unwrap_or(0)
 }
 
 async fn has_input_selector(session: &CdpPageSession, selector: &str) -> bool {
@@ -229,19 +337,20 @@ async fn close_menu_overlay(session: &CdpPageSession) {
 }
 
 /// Chờ Gemini xử lý tệp/ảnh đính kèm hoàn tất (`!still_loading && !send_disabled`).
-/// Nếu thấy `has_preview` thì chờ cho tới khi `has_preview && !still_loading && !send_disabled`.
-/// Nếu sau 2.5s vẫn không có `has_preview`, không `still_loading` và không `send_disabled`
-/// thì cho qua để tránh treo khi Gemini đổi class preview.
+/// Trả về `Ok(true)` nếu thấy số lượng preview tăng lên so với `previews_before` và đã settle,
+/// hoặc `Ok(false)` nếu hết 2.5s grace mà không thấy preview mới nhưng UI cũng không bận.
 pub async fn wait_for_upload_settlement(
     session: &CdpPageSession,
     timeout: Duration,
     kind_label: &str,
-) -> Result<(), HubError> {
+    previews_before: usize,
+) -> Result<bool, HubError> {
     tokio::time::sleep(Duration::from_millis(120)).await;
     let start = Instant::now();
     let deadline = start + timeout;
     let mut last_state = UploadSettlementSnapshot {
         has_preview: false,
+        preview_count: 0,
         still_loading: false,
         send_disabled: false,
         fatal_error: None,
@@ -257,22 +366,30 @@ pub async fn wait_for_upload_settlement(
                 }
             }
 
+            let has_new_preview = snap.preview_count > previews_before;
             let settled_with_preview =
-                snap.has_preview && !snap.still_loading && !snap.send_disabled;
-            let grace_passed_without_busy = !snap.has_preview
+                has_new_preview && !snap.still_loading && !snap.send_disabled;
+            let grace_passed_without_busy = !has_new_preview
                 && !snap.still_loading
                 && !snap.send_disabled
                 && start.elapsed() >= UPLOAD_PREVIEW_GRACE_TIMEOUT;
             last_state = snap;
-            if settled_with_preview || grace_passed_without_busy {
-                return Ok(());
+            if settled_with_preview {
+                return Ok(true);
+            }
+            if grace_passed_without_busy {
+                return Ok(false);
             }
         }
 
         if Instant::now() >= deadline {
             return Err(HubError::Upstream(format!(
-                "Quá thời gian chờ tải {kind_label} lên Gemini (hasPreview={}, stillLoading={}, sendDisabled={})",
-                last_state.has_preview, last_state.still_loading, last_state.send_disabled
+                "Quá thời gian chờ tải {kind_label} lên Gemini (hasPreview={}, previewCount={}, previewsBefore={}, stillLoading={}, sendDisabled={})",
+                last_state.has_preview,
+                last_state.preview_count,
+                previews_before,
+                last_state.still_loading,
+                last_state.send_disabled
             )));
         }
 
@@ -306,7 +423,8 @@ async fn read_upload_settlement_snapshot(
       break;
     }}
   }}
-  const hasPreview = Boolean(document.querySelector({preview_sel}));
+  const previewCount = document.querySelectorAll({preview_sel}).length;
+  const hasPreview = previewCount > 0;
   const stillLoading = Array.from(document.querySelectorAll({loading_sel})).some(isVisible)
     || Boolean(document.querySelector({loading_sel}));
   const sendBtn = Array.from(document.querySelectorAll({send_sel})).find(isVisible)
@@ -314,7 +432,7 @@ async fn read_upload_settlement_snapshot(
   const sendDisabled = Boolean(
     sendBtn && (sendBtn.disabled || sendBtn.getAttribute('aria-disabled') === 'true')
   );
-  return {{ hasPreview, stillLoading, sendDisabled, fatalError }};
+  return {{ hasPreview, previewCount, stillLoading, sendDisabled, fatalError }};
 }})()"#
     );
 

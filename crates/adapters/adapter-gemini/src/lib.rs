@@ -12,7 +12,7 @@ pub mod url;
 pub mod usage_limit;
 
 use async_trait::async_trait;
-use attachments::attach_turn_documents;
+use attachments::{attach_required_document, attach_turn_documents};
 use capability::{GeminiCapabilityPicker, GeminiCapabilityTarget, GeminiThinkingEffort};
 use hub_cdp::{
     block_downloads, install_clipboard_salvage, CdpPageSession, CdpSessionConfig,
@@ -293,7 +293,7 @@ impl GeminiAdapter {
         }
 
         let _ = dismiss_discovery_dialog_if_visible(session).await;
-        wait_for_composer_idle(session, Duration::from_secs(15)).await?;
+        wait_for_composer_idle(session, Duration::from_secs(18)).await?;
         if should_nav && input.existing_conversation_id.is_some() {
             wait_for_existing_conversation_hydrated(session, Duration::from_secs(4)).await;
             if let Some(expected) = input
@@ -368,17 +368,41 @@ impl GeminiAdapter {
             }
         }
 
-        // Chủ động đóng gói prompt quá dài (> 10k ký tự) thành tệp `prompt-content.txt`
-        // để tránh React Lexical trên WKWebView/WebView2 cắt cụt khi dán trực tiếp.
+        // Chỉ chủ động đóng gói thành tệp `prompt-content.txt` khi prompt vượt ngưỡng an toàn (> 28k ký tự),
+        // tránh đính kèm file tràn lan cho mọi lượt Turn 1 bình thường (vốn dài 14k–22k ký tự).
         if prompt_to_send.chars().count() > GEMINI_LONG_PROMPT_ATTACH_THRESHOLD_CHARS
             && non_image_docs_attached < GEMINI_MAX_DOCUMENT_ATTACHMENTS
         {
+            let prompt_chars = prompt_to_send.chars().count();
             let (long_doc, short_prompt) = build_long_prompt_attachment(&prompt_to_send);
-            if let Ok(out) = attach_turn_documents(session, &driver, &[long_doc]).await {
-                if out.documents_attached > 0 {
+            match attach_required_document(session, &driver, &long_doc).await {
+                Ok(n) if n > 0 => {
                     prompt_to_send = short_prompt;
                     attached_long_prompt_file = true;
-                    non_image_docs_attached += out.documents_attached;
+                    non_image_docs_attached += n;
+                }
+                Ok(_) if prompt_chars > GEMINI_COMPOSER_HARD_LIMIT_CHARS => {
+                    return Err(HubError::Upstream(format!(
+                        "Prompt quá dài ({prompt_chars} ký tự, vượt giới hạn ~32.000 ký tự của ô nhập Gemini) và không thể đính kèm tệp prompt-content.txt (0 tệp được nhận)."
+                    )));
+                }
+                Err(upload_err) if prompt_chars > GEMINI_COMPOSER_HARD_LIMIT_CHARS => {
+                    return Err(HubError::Upstream(format!(
+                        "Prompt quá dài ({prompt_chars} ký tự, vượt giới hạn ~32.000 ký tự của ô nhập Gemini) và không thể đính kèm tệp prompt-content.txt: {upload_err}"
+                    )));
+                }
+                Err(upload_err) => {
+                    tracing::warn!(
+                        error = %upload_err,
+                        prompt_chars,
+                        "Không đính kèm được prompt-content.txt; tiếp tục thử chèn trực tiếp vào ô nhập Gemini"
+                    );
+                }
+                Ok(_) => {
+                    tracing::warn!(
+                        prompt_chars,
+                        "Gemini nhận 0 tệp prompt-content.txt; tiếp tục thử chèn trực tiếp vào ô nhập Gemini"
+                    );
                 }
             }
         }
@@ -406,8 +430,8 @@ impl GeminiAdapter {
                 "Composer Gemini cắt cụt prompt dài; chuyển sang đính kèm prompt-content.txt"
             );
             let (long_doc, short_prompt) = build_long_prompt_attachment(&prompt_to_send);
-            match attach_turn_documents(session, &driver, &[long_doc]).await {
-                Ok(out) if out.documents_attached > 0 => {
+            match attach_required_document(session, &driver, &long_doc).await {
+                Ok(n) if n > 0 => {
                     driver
                         .insert_text(
                             session,
@@ -594,12 +618,42 @@ async fn wait_for_composer(session: &CdpPageSession, timeout: Duration) -> Resul
     }
 }
 
+pub(crate) async fn click_visible_stop_button_dom(session: &CdpPageSession) -> bool {
+    let Ok(stop_sel) = serde_json::to_string(GEMINI_STOP_BUTTON) else {
+        return false;
+    };
+    let dom_click_js = format!(
+        r#"(() => {{
+  const isVisible = (el) => {{
+    if (!el) return false;
+    const r = el.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) return false;
+    const st = getComputedStyle(el);
+    return st.display !== 'none' && st.visibility !== 'hidden';
+  }};
+  const btn = Array.from(document.querySelectorAll({stop_sel})).find(isVisible);
+  if (btn && typeof btn.click === 'function') {{
+    btn.click();
+    return true;
+  }}
+  return false;
+}})()"#
+    );
+    session
+        .eval_read_state::<bool>(&dom_click_js)
+        .await
+        .unwrap_or(false)
+}
+
 async fn wait_for_composer_idle(
     session: &CdpPageSession,
     timeout: Duration,
 ) -> Result<(), HubError> {
     let stop_sel = serde_json::to_string(GEMINI_STOP_BUTTON).unwrap_or_default();
-    let deadline = Instant::now() + timeout;
+    let start = Instant::now();
+    let deadline = start + timeout;
+    let mut clicked_stop = false;
+    let mut reloaded = false;
     loop {
         let stop_visible: bool = session
             .eval_read_state(&format!(
@@ -609,6 +663,31 @@ async fn wait_for_composer_idle(
             .unwrap_or(false);
         if !stop_visible {
             return Ok(());
+        }
+        let elapsed = start.elapsed();
+        if !clicked_stop && elapsed >= Duration::from_secs(6) {
+            clicked_stop = true;
+            let clicked = click_visible_stop_button_dom(session).await;
+            tracing::warn!(
+                clicked,
+                elapsed_ms = elapsed.as_millis() as u64,
+                "Composer Gemini kẹt nút Stop >= 6s, chủ động bấm Stop để gỡ kẹt"
+            );
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            continue;
+        }
+        if !reloaded && elapsed >= Duration::from_secs(10) {
+            reloaded = true;
+            tracing::warn!(
+                elapsed_ms = elapsed.as_millis() as u64,
+                "Composer Gemini vẫn kẹt nút Stop >= 10s, chủ động tải lại trang để gỡ kẹt"
+            );
+            let _ = session
+                .eval_value("location.reload(); true", Duration::from_secs(3))
+                .await;
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            let _ = wait_for_composer(session, Duration::from_secs(6)).await;
+            continue;
         }
         if Instant::now() >= deadline {
             return Err(HubError::Upstream(
@@ -923,7 +1002,8 @@ impl ImageGenerationProvider for GeminiAdapter {
     }
 }
 
-const GEMINI_LONG_PROMPT_ATTACH_THRESHOLD_CHARS: usize = 10_000;
+const GEMINI_LONG_PROMPT_ATTACH_THRESHOLD_CHARS: usize = 28_000;
+const GEMINI_COMPOSER_HARD_LIMIT_CHARS: usize = 31_000;
 const GEMINI_REACTIVE_ATTACH_MIN_CHARS: usize = 2_000;
 const GEMINI_MAX_DOCUMENT_ATTACHMENTS: usize = 2;
 
@@ -2322,5 +2402,15 @@ mod tests {
             },
         ];
         assert_eq!(count_non_image_documents(&docs), 1);
+    }
+
+    #[test]
+    fn long_prompt_attach_threshold_avoids_attaching_normal_turns() {
+        const {
+            assert!(GEMINI_LONG_PROMPT_ATTACH_THRESHOLD_CHARS >= 28_000);
+            assert!(GEMINI_LONG_PROMPT_ATTACH_THRESHOLD_CHARS < GEMINI_COMPOSER_HARD_LIMIT_CHARS);
+            assert!(GEMINI_COMPOSER_HARD_LIMIT_CHARS <= 32_000);
+        }
+        assert!(crate::selectors::GEMINI_ANY_FILE_INPUT.contains("input[type=\"file\"]"));
     }
 }

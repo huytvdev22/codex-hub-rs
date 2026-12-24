@@ -173,12 +173,6 @@
   flex: 1;
 }
 
-.chat-thread-item:hover .chat-thread-title,
-.chat-thread-item:focus-within .chat-thread-title,
-.chat-thread-item.is-confirming .chat-thread-title {
-  padding-right: 68px;
-}
-
 .chat-thread-time {
   font-size: 11px;
   color: var(--text-tertiary);
@@ -187,34 +181,9 @@
   white-space: nowrap;
 }
 
-.chat-thread-item:hover .chat-thread-time,
-.chat-thread-item:focus-within .chat-thread-time,
-.chat-thread-item.is-confirming .chat-thread-time {
-  display: none;
-}
-
 .chat-pin-mark {
   color: var(--primary);
   flex-shrink: 0;
-}
-
-.chat-thread-actions {
-  display: none;
-  position: absolute;
-  top: 50%;
-  transform: translateY(-50%);
-  right: 6px;
-  background: var(--bg-popover);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-xs);
-  padding: 1px;
-  gap: 2px;
-}
-
-.chat-thread-item:hover .chat-thread-actions,
-.chat-thread-item:focus-within .chat-thread-actions,
-.chat-thread-item.is-confirming .chat-thread-actions {
-  display: flex;
 }
 
 .chat-icon-btn {
@@ -2352,4 +2321,43 @@
 .chat-msg-source-pill.cron {
   background: var(--warning-bg, rgba(217, 119, 6, 0.14));
   color: var(--warning, #b45309);
+}
+
+.chat-checkpoint-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 8px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: var(--bg-elevated);
+  border: 1px solid color-mix(in srgb, var(--primary) 28%, var(--border));
+}
+
+.chat-checkpoint-hint {
+  font-size: 12px;
+  color: var(--text-secondary);
+  line-height: 1.4;
+}
+
+.chat-checkpoint-resume-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  height: 28px;
+  padding: 0 11px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--primary) 35%, var(--border));
+  background: var(--primary-soft);
+  color: var(--primary);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: filter 120ms ease, background 120ms ease;
+}
+
+.chat-checkpoint-resume-btn:hover {
+  filter: brightness(0.96);
 }

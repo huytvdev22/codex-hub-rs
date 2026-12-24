@@ -37,7 +37,6 @@ import {
   Paperclip,
   Pencil,
   Pin,
-  PinOff,
   Plus,
   RotateCcw,
   Search,
@@ -46,7 +45,6 @@ import {
   Sparkles,
   Square,
   Terminal,
-  Trash2,
   X,
 } from "lucide-react";
 import {
@@ -179,8 +177,9 @@ function parseToolSummary(raw?: string | null): {
   tools: ToolExecutionEventItem[];
   steps: StepChecklistItem[];
   changedFiles: string[] | null;
+  interrupted: boolean;
 } {
-  if (!raw) return { tools: [], steps: [], changedFiles: null };
+  if (!raw) return { tools: [], steps: [], changedFiles: null, interrupted: false };
   try {
     const parsed = JSON.parse(raw);
     if (Array.isArray(parsed)) {
@@ -191,10 +190,16 @@ function parseToolSummary(raw?: string | null): {
         ),
         steps: [],
         changedFiles: null,
+        interrupted: false,
       };
     }
     if (parsed && typeof parsed === "object") {
-      const rec = parsed as { tools?: unknown; steps?: unknown; changedFiles?: unknown };
+      const rec = parsed as {
+        tools?: unknown;
+        steps?: unknown;
+        changedFiles?: unknown;
+        interrupted?: unknown;
+      };
       const tools = Array.isArray(rec.tools)
         ? rec.tools.filter(
             (x): x is ToolExecutionEventItem =>
@@ -215,12 +220,12 @@ function parseToolSummary(raw?: string | null): {
             .filter((x): x is string => typeof x === "string" && x.trim().length > 0)
             .map((x) => x.replace(/\\/g, "/"))
         : null;
-      return { tools, steps, changedFiles };
+      return { tools, steps, changedFiles, interrupted: rec.interrupted === true };
     }
   } catch {
     // Có thể là tóm tắt chuỗi cũ không phải JSON.
   }
-  return { tools: [], steps: [], changedFiles: null };
+  return { tools: [], steps: [], changedFiles: null, interrupted: false };
 }
 
 function mergeMessagesById(
@@ -418,6 +423,7 @@ const MessageRow = memo(function MessageRow({
   onOpenThreadRef,
   onForkFromMessage,
   onViewChanges,
+  onResumeCheckpoint,
 }: {
   m: AssistantMessageItem;
   isLastAssistant: boolean;
@@ -441,6 +447,7 @@ const MessageRow = memo(function MessageRow({
   onOpenThreadRef: (threadId: string) => void;
   onForkFromMessage: (messageId: number) => void;
   onViewChanges: (opts?: { scope?: "session" | "git"; files?: string[] }) => void;
+  onResumeCheckpoint?: (threadId: string) => void;
 }) {
   const { lang, t } = useI18n();
   const isVi = lang === "vi";
@@ -449,10 +456,18 @@ const MessageRow = memo(function MessageRow({
   const isUser = m.role === "user";
   const userLineCount = useMemo(() => (isUser ? m.content.split("\n").length : 0), [isUser, m.content]);
   const isLongUserMsg = isUser && (m.content.length > 420 || userLineCount > 8);
-  const { tools, steps, changedFiles } = useMemo(
-    () => (isUser ? { tools: [], steps: [], changedFiles: null } : parseToolSummary(m.toolSummary)),
+  const { tools, steps, changedFiles, interrupted } = useMemo(
+    () =>
+      isUser
+        ? { tools: [], steps: [], changedFiles: null, interrupted: false }
+        : parseToolSummary(m.toolSummary),
     [isUser, m.toolSummary],
   );
+  const isCheckpointInterrupted =
+    !isUser &&
+    (interrupted ||
+      m.content.startsWith("Lượt chạy bị gián đoạn") ||
+      m.content.startsWith("Đã dừng giữa chừng"));
   const sessionMatchedFiles = useMemo(() => {
     if (!changedFiles || changedFiles.length === 0) return [];
     const set = new Set(changedFiles);
@@ -784,6 +799,31 @@ const MessageRow = memo(function MessageRow({
             </div>
           )}
 
+          {isCheckpointInterrupted && isLastAssistant && !sending && onResumeCheckpoint && (
+            <div className="chat-checkpoint-bar">
+              <span className="chat-checkpoint-hint">
+                {isVi
+                  ? tools.length > 0
+                    ? `Đã lưu tiến độ (${tools.length} lệnh/công cụ). Tiếp tục ngay từ điểm gián đoạn.`
+                    : "Đã lưu điểm dừng. Bạn có thể tiếp tục làm tiếp ngay."
+                  : tools.length > 0
+                    ? `Checkpoint saved (${tools.length} tool call(s)). Resume from here.`
+                    : "Checkpoint saved. Continue from where it stopped."}
+              </span>
+              <button
+                type="button"
+                className="chat-checkpoint-resume-btn"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onResumeCheckpoint(m.threadId);
+                }}
+              >
+                <RotateCcw size={12} />
+                <span>{isVi ? "Tiếp tục làm tiếp" : "Continue from checkpoint"}</span>
+              </button>
+            </div>
+          )}
+
           <div className="chat-msg-meta-row">
             <div className="chat-msg-footer mono">
               {m.reasoningEffort && <span>{m.reasoningEffort}</span>}
@@ -867,7 +907,6 @@ export function AssistantChatTab({
   const [selectedProjectId, setSelectedProjectId] = useState<string | null>(null);
   const [expandedProjects, setExpandedProjects] = useState<Record<string, boolean>>({});
   const [showAllProjThreads, setShowAllProjThreads] = useState<Record<string, boolean>>({});
-  const [confirmRemoveProjectId, setConfirmRemoveProjectId] = useState<string | null>(null);
   const [addProjectModalOpen, setAddProjectModalOpen] = useState(false);
   const [newProjectPath, setNewProjectPath] = useState("");
   const [newProjectName, setNewProjectName] = useState("");
@@ -1167,7 +1206,6 @@ export function AssistantChatTab({
 
   const [editingThreadId, setEditingThreadId] = useState<string | null>(null);
   const [editingTitle, setEditingTitle] = useState("");
-  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [contextMenu, setContextMenu] = useState<{
     threadId: string;
     x: number;
@@ -3399,6 +3437,11 @@ export function AssistantChatTab({
       },
     };
 
+    const prevMaxMessageId = messagesRef.current.reduce(
+      (mx, item) => (item.threadId === targetThreadId && item.id > mx ? item.id : mx),
+      0,
+    );
+
     const markOptimisticError = (msg: string) => {
       setMessages((prev) =>
         prev.map((item) =>
@@ -3407,6 +3450,29 @@ export function AssistantChatTab({
             : item,
         ),
       );
+    };
+
+    const syncCheckpointOrMarkError = async (msg: string) => {
+      try {
+        const res = await hubApi.listAssistantMessages(targetThreadId, undefined, 10);
+        const hasNewAssistantCheckpoint = res.data.some(
+          (item) => item.role === "assistant" && item.id > prevMaxMessageId,
+        );
+        if (hasNewAssistantCheckpoint) {
+          if (activeThreadIdRef.current === targetThreadId) {
+            setMessages((prev) => mergeMessagesById(prev, res.data, optimisticId));
+          }
+          void loadThreads();
+          if (activeProjectIdRef.current) {
+            void refreshActiveProjectGitStats(activeProjectIdRef.current);
+          }
+          return;
+        }
+      } catch {
+        // Bỏ qua lỗi fetch phụ và hiển thị thông báo lỗi như bình thường.
+      }
+      markOptimisticError(msg);
+      notify(t("assistant.chat.sendErr").replace("{e}", msg));
     };
 
     const updateLocalTurn = (patch: (cur: LiveTurnState) => LiveTurnState) => {
@@ -3550,8 +3616,7 @@ export function AssistantChatTab({
               );
               return;
             }
-            markOptimisticError(msg);
-            notify(t("assistant.chat.sendErr").replace("{e}", msg));
+            void syncCheckpointOrMarkError(msg);
           },
         },
         controller.signal,
@@ -3566,8 +3631,7 @@ export function AssistantChatTab({
           );
         } else {
           const errMsg = (e as Error).message;
-          markOptimisticError(errMsg);
-          notify(t("assistant.chat.sendErr").replace("{e}", errMsg));
+          void syncCheckpointOrMarkError(errMsg);
         }
       } else if (manualStopThreadsRef.current.has(targetThreadId)) {
         setMessages((prev) =>
@@ -3887,14 +3951,13 @@ export function AssistantChatTab({
           pointerDraggedThread?.threadId === th.threadId ? "is-pointer-dragging" : ""
         } ${
           isThreadRunning ? "is-running" : ""
-        } ${confirmDeleteId === th.threadId ? "is-confirming" : ""} ${
+        } ${
           contextMenu?.threadId === th.threadId ? "is-context-open" : ""
         }`}
         onContextMenu={(e) => {
           if (isEditing) return;
           e.preventDefault();
           e.stopPropagation();
-          setConfirmDeleteId(null);
           setContextMenu({ threadId: th.threadId, x: e.clientX, y: e.clientY });
         }}
         onClick={() => {
@@ -3971,69 +4034,6 @@ export function AssistantChatTab({
             <span className="chat-thread-time">{formatRelativeTime(th.updatedAtMs, isVi)}</span>
           )}
         </div>
-
-        {!isEditing && (
-          <div className="chat-thread-actions" onClick={(e) => e.stopPropagation()}>
-            <button
-              type="button"
-              className="chat-icon-btn"
-              title={th.pinned ? t("assistant.chat.unpin") : t("assistant.chat.pin")}
-              onClick={async () => {
-                await hubApi
-                  .updateAssistantThread(th.threadId, { pinned: !th.pinned })
-                  .catch(() => undefined);
-                await loadThreads();
-              }}
-            >
-              {th.pinned ? <PinOff size={12} /> : <Pin size={12} />}
-            </button>
-            <button
-              type="button"
-              className="chat-icon-btn"
-              title={t("assistant.chat.rename")}
-              onClick={() => {
-                setEditingThreadId(th.threadId);
-                setEditingTitle(th.title);
-              }}
-            >
-              <Pencil size={12} />
-            </button>
-            {confirmDeleteId === th.threadId ? (
-              <button
-                type="button"
-                className="chat-icon-btn danger"
-                title={t("assistant.confirmDelete")}
-                onClick={async () => {
-                  try {
-                    await hubApi.deleteAssistantThread(th.threadId);
-                    setConfirmDeleteId(null);
-                    if (activeThreadId === th.threadId) {
-                      setActiveThreadId(null);
-                      setMessages([]);
-                    }
-                    notify(t("assistant.threadDeleted"));
-                    await loadThreads();
-                  } catch (e) {
-                    notify(
-                      t("assistant.threadDeleteErr").replace("{e}", (e as Error).message),
-                    );
-                  }
-                }}
-              >
-                <Check size={12} />
-              </button>
-            ) : (
-              <button
-                type="button"
-                className="chat-icon-btn"
-                title={t("assistant.deleteThread")}
-                onClick={() => setConfirmDeleteId(th.threadId)}
-              >
-                <Trash2 size={12} />
-              </button>
-            )}
-          </div>
-        )}
       </div>
     );
   };
@@ -4154,7 +4154,6 @@ export function AssistantChatTab({
                 );
                 const isProjectSelectedAlone =
                   isActiveProj && (!hasActiveChildThread || !isExpanded);
-                const isConfirmRm = confirmRemoveProjectId === p.id;
                 const isEditingProj = editingProjectId === p.id;
                 return (
                   <div
@@ -4170,7 +4169,7 @@ export function AssistantChatTab({
                           : hasActiveChildThread && isExpanded
                             ? "has-active-child"
                             : ""
-                      } ${isConfirmRm || isEditingProj ? "is-confirming" : ""} ${
+                      } ${isEditingProj ? "is-confirming" : ""} ${
                         projectContextMenu?.projectId === p.id ? "is-context-open" : ""
                       }`}
                       onClick={() => {
@@ -4241,7 +4240,6 @@ export function AssistantChatTab({
                             title={p.rootPath}
                             onDoubleClick={(e) => {
                               e.stopPropagation();
-                              setConfirmRemoveProjectId(null);
                               setEditingProjectId(p.id);
                               setEditingProjectName(p.name);
                             }}
@@ -4279,60 +4277,6 @@ export function AssistantChatTab({
                           </span>
                         )}
                       </div>
-                      {!isEditingProj && (
-                        <div className="chat-project-actions" onClick={(e) => e.stopPropagation()}>
-                          <button
-                            type="button"
-                            className="chat-icon-btn"
-                            title={t("ws.newChatInProject")}
-                            onClick={() => startDraftChat(p.id)}
-                          >
-                            <Plus size={12} />
-                          </button>
-                          <button
-                            type="button"
-                            className="chat-icon-btn"
-                            title={t("ws.renameProject")}
-                            onClick={() => {
-                              setConfirmRemoveProjectId(null);
-                              setEditingProjectId(p.id);
-                              setEditingProjectName(p.name);
-                            }}
-                          >
-                            <Pencil size={11} />
-                          </button>
-                          {isConfirmRm ? (
-                            <button
-                              type="button"
-                              className="chat-icon-btn danger"
-                              title={t("ws.confirmRemoveProject")}
-                              onClick={async () => {
-                                try {
-                                  await hubApi.deleteProject(p.id);
-                                  setConfirmRemoveProjectId(null);
-                                  if (selectedProjectId === p.id) setSelectedProjectId(null);
-                                  notify(t("ws.projectRemoved"));
-                                  await loadProjects();
-                                  await loadThreads();
-                                } catch (e) {
-                                  notify((e as Error).message);
-                                }
-                              }}
-                            >
-                              <Check size={12} />
-                            </button>
-                          ) : (
-                            <button
-                              type="button"
-                              className="chat-icon-btn"
-                              title={t("ws.removeProject")}
-                              onClick={() => setConfirmRemoveProjectId(p.id)}
-                            >
-                              <Trash2 size={11} />
-                            </button>
-                          )}
-                        </div>
-                      )}
                     </div>
                     {isExpanded && pThreads.length > 0 && (
                       <div className="chat-project-threads">
@@ -4580,6 +4524,11 @@ export function AssistantChatTab({
                     setActiveThreadId(tid);
                     setSidePaneFullView(false);
                     if (found) setSelectedProjectId(found.projectId ?? null);
+                  }}
+                  onResumeCheckpoint={(tid) => {
+                    void handleSend(isVi ? "Tiếp tục làm tiếp" : "Continue from checkpoint", {
+                      targetThreadOverride: tid,
+                    });
                   }}
                   onForkFromMessage={(msgId) => {
                     if (!activeThreadId) return;
@@ -5500,7 +5449,6 @@ export function AssistantChatTab({
               void (async () => {
                 try {
                   await hubApi.deleteAssistantThread(target.threadId);
-                  setConfirmDeleteId(null);
                   if (activeThreadId === target.threadId) {
                     setActiveThreadId(null);
                     setMessages([]);
@@ -5534,7 +5482,6 @@ export function AssistantChatTab({
               setPendingTabSwitch({ kind: "files", seq: wsSeqRef.current++ });
             }}
             onRename={(target) => {
-              setConfirmRemoveProjectId(null);
               setEditingProjectId(target.id);
               setEditingProjectName(target.name);
             }}
@@ -5564,7 +5511,6 @@ export function AssistantChatTab({
               void (async () => {
                 try {
                   await hubApi.deleteProject(target.id);
-                  setConfirmRemoveProjectId(null);
                   if (selectedProjectId === target.id) setSelectedProjectId(null);
                   notify(t("ws.projectRemoved"));
                   await loadProjects();

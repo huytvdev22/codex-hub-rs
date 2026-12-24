@@ -76,6 +76,36 @@ pub async fn attach_in_memory_files(
     }
 }
 
+fn build_data_transfer_attach_js(sel_json: &str, payload_json: &str) -> String {
+    format!(
+        r#"(() => {{
+  const candidates = Array.from(document.querySelectorAll({sel_json})).filter((el) => el && el.isConnected);
+  const input = candidates.length > 0 ? candidates[candidates.length - 1] : null;
+  if (!input) return -1;
+  const dt = new DataTransfer();
+  const defs = {payload_json};
+  for (const def of defs) {{
+    const binary = atob(def.b64);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i += 1) {{
+      bytes[i] = binary.charCodeAt(i);
+    }}
+    const file = new File([bytes], def.name, {{ type: def.mimeType || 'application/octet-stream' }});
+    dt.items.add(file);
+  }}
+  try {{ input.value = ''; }} catch {{}}
+  input.files = dt.files;
+  // Chụp số tệp đã gán TRƯỚC khi bắn `change`, vì SPA (vd Gemini) có thể đọc xong và reset `input.value = ''` đồng bộ ngay trong handler.
+  const assignedCount = input.files ? input.files.length : 0;
+  if (assignedCount > 0) {{
+    input.dispatchEvent(new Event('input', {{ bubbles: true }}));
+    input.dispatchEvent(new Event('change', {{ bubbles: true }}));
+  }}
+  return assignedCount;
+}})()"#
+    )
+}
+
 async fn attach_via_data_transfer(
     session: &CdpPageSession,
     input_selector: &str,
@@ -98,27 +128,7 @@ async fn attach_via_data_transfer(
     let payload_json = serde_json::to_string(&payload)
         .map_err(|e| HubError::Internal(format!("Serialize files lỗi: {e}")))?;
 
-    let script = format!(
-        r#"(() => {{
-  const input = document.querySelector({sel_json});
-  if (!input) return -1;
-  const dt = new DataTransfer();
-  const defs = {payload_json};
-  for (const def of defs) {{
-    const binary = atob(def.b64);
-    const bytes = new Uint8Array(binary.length);
-    for (let i = 0; i < binary.length; i += 1) {{
-      bytes[i] = binary.charCodeAt(i);
-    }}
-    const file = new File([bytes], def.name, {{ type: def.mimeType || 'application/octet-stream' }});
-    dt.items.add(file);
-  }}
-  input.files = dt.files;
-  input.dispatchEvent(new Event('input', {{ bubbles: true }}));
-  input.dispatchEvent(new Event('change', {{ bubbles: true }}));
-  return input.files ? input.files.length : 0;
-}})()"#
-    );
+    let script = build_data_transfer_attach_js(&sel_json, &payload_json);
 
     let attached_count: i64 = session.eval_json(&script, timeout).await?;
     if attached_count < 0 {
@@ -234,5 +244,15 @@ mod tests {
             sanitize_temp_filename("../../evil/file name.txt", 2),
             "2-file_name.txt"
         );
+    }
+
+    #[test]
+    fn data_transfer_js_captures_assigned_count_before_change_event() {
+        let js = build_data_transfer_attach_js("\"input[type=\\\"file\\\"]\"", "[]");
+        let assign_idx = js.find("const assignedCount =").expect("assignedCount");
+        let change_idx = js.find("new Event('change'").expect("change event");
+        assert!(assign_idx < change_idx);
+        assert!(js.contains("candidates[candidates.length - 1]"));
+        assert!(js.contains("return assignedCount;"));
     }
 }

@@ -396,6 +396,7 @@ impl CodexPayloadNormalizer {
             structured_json_strict,
             available_skills,
             selected_skills,
+            task_anchor: None,
         })
     }
 }

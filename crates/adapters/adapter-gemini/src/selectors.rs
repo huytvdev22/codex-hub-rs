@@ -99,6 +99,8 @@ pub const GEMINI_TEMP_CHAT_OFF: &str = concat!(
 /// Input file tài liệu và preview đính kèm.
 pub const GEMINI_DOCUMENT_FILE_INPUT: &str =
     "input[type=\"file\"]:not([accept*=\"image\"]):not([disabled])";
+/// Fallback khi Gemini UI mới dùng chung một `<input type="file">` cho cả ảnh và tài liệu.
+pub const GEMINI_ANY_FILE_INPUT: &str = "input[type=\"file\"]:not([disabled])";
 pub const GEMINI_ATTACHMENT_PREVIEW: &str = concat!(
     "uploader-file-preview, gem-media-attachment, ",
     "ul[aria-label=\"Attached files\"] li, ",

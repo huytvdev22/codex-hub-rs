@@ -21,3 +21,8 @@
 *.codexprofiles
 tmp/
 .codex-hub-local/
+
+# Local third-party agent skills (giữ lại skill đặc thù của dự án)
+.agents/skills/*
+!.agents/skills/codex-hub-e2e-qa/
+!.agents/skills/diagnostics-analyzer/

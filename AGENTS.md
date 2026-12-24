@@ -9,6 +9,7 @@ Mỗi phiên mới **bắt buộc** đọc theo thứ tự sau trước khi đ�
 3. [DESIGN.md](./DESIGN.md) — design tokens, bố cục UI Desktop Tauri v2, CLI UX.
 4. [docs/plans/ROADMAP.md](./docs/plans/ROADMAP.md) — chặng hiện tại và mục tiêu kế tiếp.
 5. [docs/troubleshooting/README.md](./docs/troubleshooting/README.md) — tiền sử lỗi đã gặp.
+6. [docs/architecture/LONG_TASK_HARNESS.md](./docs/architecture/LONG_TASK_HARNESS.md) — khung 10 bất biến xử lý tác vụ dài (`INV-01` → `INV-10`).
 
 Không cần quay lại nghiên cứu repo TypeScript/Electron cũ (`../codex-chatgpt-web`) trừ khi cần đối chiếu chi tiết selector DOM của một adapter mới chưa port.
 

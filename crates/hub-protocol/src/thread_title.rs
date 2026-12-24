@@ -246,6 +246,7 @@ mod tests {
             structured_json_strict: None,
             available_skills: Vec::new(),
             selected_skills: Vec::new(),
+            task_anchor: None,
         }
     }
 

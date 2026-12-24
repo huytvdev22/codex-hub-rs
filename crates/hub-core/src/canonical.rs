@@ -271,4 +271,6 @@ pub struct NormalizedCodexRequest {
     pub available_skills: Vec<NormalizedHostSkill>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub selected_skills: Vec<NormalizedSelectedSkill>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_anchor: Option<String>,
 }

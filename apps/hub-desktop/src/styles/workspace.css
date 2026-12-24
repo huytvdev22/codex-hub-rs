@@ -280,20 +280,6 @@
   flex-shrink: 0;
 }
 
-.chat-project-actions {
-  display: flex;
-  align-items: center;
-  gap: 2px;
-  opacity: 0;
-  transition: opacity var(--duration-micro);
-}
-
-.chat-project-row:hover .chat-project-actions,
-.chat-project-row:focus-within .chat-project-actions,
-.chat-project-row.is-confirming .chat-project-actions {
-  opacity: 1;
-}
-
 .chat-project-threads {
   margin-left: 14px;
   padding-left: 6px;

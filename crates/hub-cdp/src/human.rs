@@ -652,9 +652,9 @@ impl HumanInteractionDriver {
                 res
             }
             PromptInsertMode::BulkInsert | PromptInsertMode::Auto => {
-                // Trên Native WebView (`WKWebView`/`WebView2`), ưu tiên gửi nguyên khối 1 lần lên tới 24k ký tự
+                // Trên Native WebView (`WKWebView`/`WebView2`), ưu tiên gửi nguyên khối 1 lần lên tới 30k ký tự
                 // để tránh cắt nhiều chunk giữa chừng gây lệch reconciliation trên React Lexical.
-                let chunk_size = if session.is_webview() && char_count <= 24_000 {
+                let chunk_size = if session.is_webview() && char_count <= 30_000 {
                     char_count.max(options.chunk_chars).max(512)
                 } else {
                     options.chunk_chars.max(512)

@@ -25,6 +25,40 @@ use std::time::{Duration, Instant};
 const GEMINI_DOM_POLL_TIMEOUT_MS: u64 = 8_000;
 const MAX_CONSECUTIVE_EVAL_ERRORS: u8 = 4;
 const POLL_ERROR_RETRY_DELAY: Duration = Duration::from_millis(350);
+const GEMINI_STREAM_TEXT_STALL_TIMEOUT: Duration = Duration::from_secs(45);
+const GEMINI_THINKING_STALL_TIMEOUT: Duration = Duration::from_secs(150);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GenerationStallKind {
+    None,
+    TextStalled,
+    ThinkingStalled,
+}
+
+/// Phân loại dead-stream theo tiến triển DOM thật (không tin mù cờ `is_generating` / `is_thinking`).
+fn classify_generation_stall(
+    effective_generating: bool,
+    is_thinking: bool,
+    has_text_progress: bool,
+    time_since_dom_progress: Duration,
+    text_stall_timeout: Duration,
+    thinking_stall_timeout: Duration,
+) -> GenerationStallKind {
+    if !effective_generating && !is_thinking {
+        return GenerationStallKind::None;
+    }
+    if is_thinking && !has_text_progress {
+        if time_since_dom_progress >= thinking_stall_timeout {
+            GenerationStallKind::ThinkingStalled
+        } else {
+            GenerationStallKind::None
+        }
+    } else if time_since_dom_progress >= text_stall_timeout {
+        GenerationStallKind::TextStalled
+    } else {
+        GenerationStallKind::None
+    }
+}
 
 fn gemini_dom_eval_timeout(session: &CdpPageSession) -> Duration {
     session
@@ -420,6 +454,7 @@ pub async fn observe_gemini_response(
 ) -> Result<GeminiObservedOutput, HubError> {
     let hard_start = Instant::now();
     let mut last_activity = Instant::now();
+    let mut last_dom_progress = Instant::now();
     let mut last_text = String::new();
     let mut last_thought_sig = String::new();
     let mut stable_cycles = 0u8;
@@ -508,13 +543,15 @@ pub async fn observe_gemini_response(
         let net_seen = net_snap.total_seen > 0;
         let effective_generating = snap.is_generating || snap.is_busy || net_in_flight;
 
-        if effective_generating {
+        if effective_generating && !seen_generating {
             seen_generating = true;
             last_activity = Instant::now();
+            last_dom_progress = Instant::now();
         }
-        if snap.is_thinking || snap.thought_signature != last_thought_sig {
+        if !snap.thought_signature.is_empty() && snap.thought_signature != last_thought_sig {
             last_thought_sig = snap.thought_signature.clone();
             last_activity = Instant::now();
+            last_dom_progress = Instant::now();
         }
 
         let has_valid_new = is_valid_new_response(
@@ -550,6 +587,7 @@ pub async fn observe_gemini_response(
         if !candidate_text.is_empty() && candidate_text != last_text {
             last_text = candidate_text.clone();
             last_activity = Instant::now();
+            last_dom_progress = Instant::now();
             stable_cycles = 0;
             quiet_with_copy_since = None;
         } else if effective_generating || candidate_text.is_empty() {
@@ -647,6 +685,42 @@ pub async fn observe_gemini_response(
             return Ok(GeminiObservedOutput {
                 raw_response: snap.raw_text,
                 extraction_source: "dom-text".to_string(),
+            });
+        }
+
+        let stall_kind = classify_generation_stall(
+            effective_generating,
+            snap.is_thinking,
+            !last_text.is_empty(),
+            last_dom_progress.elapsed(),
+            GEMINI_STREAM_TEXT_STALL_TIMEOUT,
+            GEMINI_THINKING_STALL_TIMEOUT,
+        );
+        if stall_kind != GenerationStallKind::None {
+            let stall_elapsed = last_dom_progress.elapsed();
+            let clicked_stop = crate::click_visible_stop_button_dom(session).await;
+            let stall_label = match stall_kind {
+                GenerationStallKind::ThinkingStalled => "thinking",
+                GenerationStallKind::TextStalled => "stream-text",
+                GenerationStallKind::None => "none",
+            };
+            tracing::warn!(
+                stall_kind = stall_label,
+                stall_elapsed_ms = stall_elapsed.as_millis() as u64,
+                clicked_stop,
+                last_text_len = last_text.chars().count(),
+                "Phát hiện dead-stream trên Gemini Web, đã bấm Stop và trả BrowserIdleTimeout"
+            );
+            return Err(HubError::BrowserIdleTimeout {
+                elapsed_ms: stall_elapsed.as_millis() as u64,
+                message: format!(
+                    "Gemini bị đứng stream ({stall_label}) quá {}s không có tiến triển DOM mới (clicked_stop={clicked_stop}, is_generating={}, is_thinking={}, net_in_flight={}, last_text_len={})",
+                    stall_elapsed.as_secs(),
+                    snap.is_generating,
+                    snap.is_thinking,
+                    net_in_flight,
+                    last_text.chars().count()
+                ),
             });
         }
 
@@ -1141,5 +1215,78 @@ mod tests {
         assert!(light_idx < outside_clone_idx);
         assert!(js.contains("if (!answerPanel)"));
         assert!(js.contains("answerPanel.textContent"));
+    }
+
+    #[test]
+    fn classify_generation_stall_detects_text_and_thinking_dead_streams() {
+        let text_limit = Duration::from_secs(45);
+        let think_limit = Duration::from_secs(150);
+
+        assert_eq!(
+            classify_generation_stall(
+                false,
+                false,
+                false,
+                Duration::from_secs(300),
+                text_limit,
+                think_limit
+            ),
+            GenerationStallKind::None
+        );
+        assert_eq!(
+            classify_generation_stall(
+                true,
+                false,
+                true,
+                Duration::from_secs(44),
+                text_limit,
+                think_limit
+            ),
+            GenerationStallKind::None
+        );
+        assert_eq!(
+            classify_generation_stall(
+                true,
+                false,
+                true,
+                Duration::from_secs(45),
+                text_limit,
+                think_limit
+            ),
+            GenerationStallKind::TextStalled
+        );
+        assert_eq!(
+            classify_generation_stall(
+                true,
+                true,
+                false,
+                Duration::from_secs(120),
+                text_limit,
+                think_limit
+            ),
+            GenerationStallKind::None
+        );
+        assert_eq!(
+            classify_generation_stall(
+                true,
+                true,
+                false,
+                Duration::from_secs(150),
+                text_limit,
+                think_limit
+            ),
+            GenerationStallKind::ThinkingStalled
+        );
+        assert_eq!(
+            classify_generation_stall(
+                true,
+                true,
+                true,
+                Duration::from_secs(50),
+                text_limit,
+                think_limit
+            ),
+            GenerationStallKind::TextStalled
+        );
     }
 }

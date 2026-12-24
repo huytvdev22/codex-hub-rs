@@ -521,6 +521,36 @@ fn is_captcha_or_verification_challenge(message: &str) -> bool {
         || hub_browser_host::is_unusual_traffic_summary(&lower)
 }
 
+fn is_transient_retryable_turn_error(err: &HubError, cancelled: bool) -> bool {
+    if cancelled {
+        return false;
+    }
+    match err {
+        HubError::BrowserIdleTimeout { .. } => true,
+        HubError::Upstream(msg) => {
+            let lower = msg.to_ascii_lowercase();
+            !is_captcha_or_verification_challenge(msg)
+                && !lower.contains("đã bị hủy")
+                && !lower.contains("cancelled")
+                && !lower.contains("canceled")
+        }
+        _ => false,
+    }
+}
+
+async fn sleep_cancel_aware(delay_ms: u64, cancel_rx: &mut watch::Receiver<bool>) -> bool {
+    if *cancel_rx.borrow() {
+        return true;
+    }
+    if delay_ms == 0 {
+        return false;
+    }
+    tokio::select! {
+        _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => false,
+        changed = cancel_rx.changed() => changed.is_ok() && *cancel_rx.borrow(),
+    }
+}
+
 /// Thời gian cache mặc định cho lượt quét `/usage` (15 phút) tránh chạm cảnh báo *unusual traffic*.
 pub const DEFAULT_LIMITS_REFRESH_COOLDOWN_MS: u64 = 15 * 60 * 1_000;
 /// Thời gian backoff dài hơn (30 phút) nếu lần quét trước gặp cảnh báo *unusual traffic* / *not a robot*.
@@ -1732,7 +1762,7 @@ impl WebTurnEngine {
                 .filter(|c| c.provider == provider && c.profile_id == profile_id)
                 .and_then(|c| c.remote_conversation_id.clone());
 
-            let surface = match self
+            let mut surface = match self
                 .host
                 .acquire_surface(SurfaceAcquireRequest {
                     provider,
@@ -1931,6 +1961,8 @@ impl WebTurnEngine {
             let mut internal_bridge_rounds_used = 0u8;
             let mut did_repeated_failed_tool_nudge = false;
             let mut force_reload_next = false;
+            let mut transient_retry_attempt = 0u8;
+            let mut used_emergency_rollover = false;
             let mut round_prompt = current_prompt.clone();
             let failover_next: Option<String>;
 
@@ -1964,12 +1996,6 @@ impl WebTurnEngine {
                     live_turns: Arc::clone(&self.live_turns),
                     live_turn_tx: self.live_turn_tx.clone(),
                 });
-                let run_fut =
-                    adapter.run_text_turn_with_sink(&surface, turn_input, Some(phase_sink));
-                tokio::pin!(run_fut);
-                let mut hb_interval = tokio::time::interval(Duration::from_millis(heartbeat_ms));
-                hb_interval.tick().await;
-
                 if *cancel_rx.borrow() {
                     surface_guard.disarm();
                     let _ = self.host.release_surface(&surface.surface_id, false).await;
@@ -1978,21 +2004,30 @@ impl WebTurnEngine {
                     ));
                 }
 
-                let turn_res = loop {
-                    tokio::select! {
-                        res = &mut run_fut => break res,
-                        _ = hb_interval.tick() => {
-                            if let Some(tx) = &status_tx {
-                                let _ = tx.send(TurnStatusEvent::Heartbeat {
-                                    elapsed_ms: turn_start.elapsed().as_millis() as u64,
-                                }).await;
+                let turn_res = {
+                    let run_fut =
+                        adapter.run_text_turn_with_sink(&surface, turn_input, Some(phase_sink));
+                    tokio::pin!(run_fut);
+                    let mut hb_interval =
+                        tokio::time::interval(Duration::from_millis(heartbeat_ms));
+                    hb_interval.tick().await;
+
+                    loop {
+                        tokio::select! {
+                            res = &mut run_fut => break res,
+                            _ = hb_interval.tick() => {
+                                if let Some(tx) = &status_tx {
+                                    let _ = tx.send(TurnStatusEvent::Heartbeat {
+                                        elapsed_ms: turn_start.elapsed().as_millis() as u64,
+                                    }).await;
+                                }
                             }
-                        }
-                        changed = cancel_rx.changed() => {
-                            if changed.is_ok() && *cancel_rx.borrow() {
-                                surface_guard.disarm();
-                                let _ = self.host.release_surface(&surface.surface_id, false).await;
-                                return Err(HubError::Upstream("Lượt chạy đã bị hủy theo yêu cầu".into()));
+                            changed = cancel_rx.changed() => {
+                                if changed.is_ok() && *cancel_rx.borrow() {
+                                    surface_guard.disarm();
+                                    let _ = self.host.release_surface(&surface.surface_id, false).await;
+                                    return Err(HubError::Upstream("Lượt chạy đã bị hủy theo yêu cầu".into()));
+                                }
                             }
                         }
                     }
@@ -2142,6 +2177,186 @@ impl WebTurnEngine {
                         return Err(err);
                     }
                     Err(err) => {
+                        let cancelled = *cancel_rx.borrow();
+                        if is_transient_retryable_turn_error(&err, cancelled) {
+                            let use_zero_backoff = self.config.refusal_reload_backoff_ms == (0, 0);
+                            if transient_retry_attempt == 0 {
+                                transient_retry_attempt = 1;
+                                trace_attempts.push(TurnTraceAttempt {
+                                    attempt: trace_attempts.len().saturating_add(1) as u8,
+                                    profile_id: profile_id.clone(),
+                                    outcome: "transient_retry_1".into(),
+                                    error_code: None,
+                                    extraction_source: None,
+                                    message: Some(preview_text(&err.to_string(), 400)),
+                                    elapsed_ms: turn_start.elapsed().as_millis() as u64,
+                                });
+                                tracing::warn!(
+                                    provider = %provider,
+                                    profile_id = %profile_id,
+                                    error = %err,
+                                    "Lỗi tạm thời ở lượt web; thử lại lần 1/2 với force_reload trên cùng URL"
+                                );
+                                let delay_ms = if use_zero_backoff { 0 } else { 1_500 };
+                                if sleep_cancel_aware(delay_ms, &mut cancel_rx).await {
+                                    surface_guard.disarm();
+                                    let _ =
+                                        self.host.release_surface(&surface.surface_id, false).await;
+                                    return Err(HubError::Upstream(
+                                        "Lượt chạy đã bị hủy theo yêu cầu".into(),
+                                    ));
+                                }
+                                force_reload_next = true;
+                                proto_attempt = 0;
+                                internal_bridge_rounds_used = 0;
+                                current_prompt = round_prompt.clone();
+                                continue;
+                            } else if transient_retry_attempt == 1 {
+                                transient_retry_attempt = 2;
+                                trace_attempts.push(TurnTraceAttempt {
+                                    attempt: trace_attempts.len().saturating_add(1) as u8,
+                                    profile_id: profile_id.clone(),
+                                    outcome: "transient_retry_2".into(),
+                                    error_code: None,
+                                    extraction_source: None,
+                                    message: Some(preview_text(&err.to_string(), 400)),
+                                    elapsed_ms: turn_start.elapsed().as_millis() as u64,
+                                });
+                                tracing::warn!(
+                                    provider = %provider,
+                                    profile_id = %profile_id,
+                                    error = %err,
+                                    "Lỗi tạm thời tái diễn; thử lại lần 2/2 bằng cách nhả & acquire lại cùng URL"
+                                );
+                                surface_guard.disarm();
+                                let _ = self.host.release_surface(&surface.surface_id, false).await;
+                                let delay_ms = if use_zero_backoff { 0 } else { 3_000 };
+                                if sleep_cancel_aware(delay_ms, &mut cancel_rx).await {
+                                    return Err(HubError::Upstream(
+                                        "Lượt chạy đã bị hủy theo yêu cầu".into(),
+                                    ));
+                                }
+                                match self
+                                    .host
+                                    .acquire_surface(SurfaceAcquireRequest {
+                                        provider,
+                                        profile_id: profile_id.clone(),
+                                        conversation_key: conv_key.clone(),
+                                        existing_conversation_id: active_conv_id.clone(),
+                                        mode: self.window_mode(),
+                                    })
+                                    .await
+                                {
+                                    Ok(new_surface) => {
+                                        surface = new_surface;
+                                        surface_guard = SurfaceReleaseGuard::new(
+                                            Arc::clone(&self.host),
+                                            surface.surface_id.clone(),
+                                        );
+                                        force_reload_next = true;
+                                        proto_attempt = 0;
+                                        internal_bridge_rounds_used = 0;
+                                        current_prompt = round_prompt.clone();
+                                        continue;
+                                    }
+                                    Err(acquire_err) => {
+                                        self.record_failure(
+                                            &req.turn_id,
+                                            provider,
+                                            &profile_id,
+                                            &model_slug,
+                                            turn_start.elapsed().as_millis() as u64,
+                                            &acquire_err,
+                                        );
+                                        return Err(acquire_err);
+                                    }
+                                }
+                            } else if !used_emergency_rollover
+                                && is_assistant
+                                && active_conv_id.is_some()
+                            {
+                                // INV-07 (Backup/Emergency Fallback): CHỈ kích hoạt sau khi cả 2 lần retry cùng URL thất bại.
+                                used_emergency_rollover = true;
+                                trace_attempts.push(TurnTraceAttempt {
+                                    attempt: trace_attempts.len().saturating_add(1) as u8,
+                                    profile_id: profile_id.clone(),
+                                    outcome: "emergency_rollover_backup".into(),
+                                    error_code: None,
+                                    extraction_source: None,
+                                    message: Some(preview_text(&err.to_string(), 400)),
+                                    elapsed_ms: turn_start.elapsed().as_millis() as u64,
+                                });
+                                tracing::warn!(
+                                    provider = %provider,
+                                    profile_id = %profile_id,
+                                    error = %err,
+                                    "Cả 2 lần retry cùng URL đều thất bại; kích hoạt backup INV-07 rollover sang đoạn chat mới kèm ngữ cảnh"
+                                );
+                                if let Some(k) = &conv_key {
+                                    self.conversations.clear_remote_conversation_id(k);
+                                }
+                                if let Some(sk) = assistant_session_key.as_deref() {
+                                    self.assistant_sessions.reset(sk);
+                                }
+                                surface_guard.disarm();
+                                let _ = self.host.release_surface(&surface.surface_id, false).await;
+                                let delay_ms = if use_zero_backoff { 0 } else { 1_500 };
+                                if sleep_cancel_aware(delay_ms, &mut cancel_rx).await {
+                                    return Err(HubError::Upstream(
+                                        "Lượt chạy đã bị hủy theo yêu cầu".into(),
+                                    ));
+                                }
+                                match self
+                                    .host
+                                    .acquire_surface(SurfaceAcquireRequest {
+                                        provider,
+                                        profile_id: profile_id.clone(),
+                                        conversation_key: conv_key.clone(),
+                                        existing_conversation_id: None,
+                                        mode: self.window_mode(),
+                                    })
+                                    .await
+                                {
+                                    Ok(new_surface) => {
+                                        surface = new_surface;
+                                        surface_guard = SurfaceReleaseGuard::new(
+                                            Arc::clone(&self.host),
+                                            surface.surface_id.clone(),
+                                        );
+                                        recovered_from_lost_conversation = true;
+                                        forced_new_chat = true;
+                                        active_conv_id = None;
+                                        proto_attempt = 0;
+                                        internal_bridge_rounds_used = 0;
+                                        let (new_prompt, new_docs, new_fb) = compile_turn_prompt(
+                                            None,
+                                            forced_new_chat,
+                                            recovered_from_lost_conversation,
+                                            &mut assistant_avail_skills_digest,
+                                            &mut assistant_sel_skills_digest,
+                                            &mut assistant_has_tool_errors,
+                                        );
+                                        current_prompt = new_prompt;
+                                        docs = new_docs;
+                                        fallback_prompt = new_fb;
+                                        round_prompt = current_prompt.clone();
+                                        continue;
+                                    }
+                                    Err(acquire_err) => {
+                                        self.record_failure(
+                                            &req.turn_id,
+                                            provider,
+                                            &profile_id,
+                                            &model_slug,
+                                            turn_start.elapsed().as_millis() as u64,
+                                            &acquire_err,
+                                        );
+                                        return Err(acquire_err);
+                                    }
+                                }
+                            }
+                        }
+
                         surface_guard.disarm();
                         let _ = self.host.release_surface(&surface.surface_id, false).await;
                         self.record_failure(
@@ -4250,6 +4465,291 @@ mod tests {
         assert_eq!(rec_try2.existing_conversation_id, None);
         assert!(rec_try2.prompt.contains("[KHÔI PHỤC PHIÊN LÀM VIỆC]"));
         assert!(rec_try2.prompt.contains("Ngữ cảnh cũ cần giữ lại"));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn transient_idle_timeout_retries_same_url_with_force_reload_then_succeeds() {
+        struct CaptureRetryAdapter {
+            calls: AtomicUsize,
+            captured: Arc<Mutex<Vec<WebTextTurnInput>>>,
+        }
+        #[async_trait]
+        impl WebTextTurnProvider for CaptureRetryAdapter {
+            fn provider_id(&self) -> ProviderId {
+                ProviderId::Gemini
+            }
+            fn origin_url(&self) -> &'static str {
+                "https://gemini.google.com"
+            }
+            async fn run_text_turn(
+                &self,
+                _surface: &AcquiredSurfaceDescriptor,
+                input: WebTextTurnInput,
+            ) -> Result<WebTextTurnOutput, HubError> {
+                let n = self.calls.fetch_add(1, Ordering::SeqCst);
+                self.captured.lock().unwrap().push(input);
+                if n == 0 {
+                    return Err(HubError::BrowserIdleTimeout {
+                        elapsed_ms: 45_000,
+                        message: "Gemini bị đứng stream".into(),
+                    });
+                }
+                Ok(WebTextTurnOutput {
+                    raw_response: "[[RESP]]Hoàn tất sau retry 1![[/RESP]]".into(),
+                    conversation_id: Some("gem_same_url_001".into()),
+                    extraction_source: "clipboard-copy".into(),
+                    elapsed_ms: 10,
+                    timing: Default::default(),
+                })
+            }
+        }
+
+        let tmp = std::env::temp_dir().join(format!(
+            "codex-hub-transient-retry-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let adapter = Arc::new(CaptureRetryAdapter {
+            calls: AtomicUsize::new(0),
+            captured: Arc::clone(&captured),
+        });
+        let profiles = ProfileStore::new(&tmp);
+        profiles
+            .create_profile(ProviderId::Gemini, "p1", None)
+            .expect("p1");
+        let limits = LimitStore::new(&tmp);
+        let failover =
+            ProfileFailoverCoordinator::new(profiles, limits.clone(), FailoverSettings::default());
+        let engine = WebTurnEngine::new(
+            Arc::new(DummyHost),
+            failover,
+            limits,
+            ModelCatalogStore::new(&tmp),
+            TelemetryStore::new(&tmp),
+            TurnEngineConfig {
+                heartbeat_interval_ms: 200,
+                refusal_reload_backoff_ms: (0, 0),
+                ..TurnEngineConfig::default()
+            },
+        );
+        engine.register_text_provider(adapter);
+        engine.conversations.record_turn(RecordConversationTurn {
+            key: "assistant:thr-retry",
+            provider: ProviderId::Gemini,
+            profile_id: "p1",
+            remote_conversation_id: Some("gem_same_url_001".into()),
+            injected_refresh: false,
+            turn_tokens: 10,
+            had_protocol_warning: false,
+        });
+
+        let req = hub_protocol::CodexPayloadNormalizer::normalize(&json!({
+            "model": "gemini/auto",
+            "metadata": { "thread_id": "assistant:thr-retry" },
+            "input": "Tiếp tục"
+        }))
+        .expect("norm");
+
+        let out = engine
+            .execute_turn(
+                TurnExecutionRequest {
+                    turn_id: "t-retry-1".into(),
+                    normalized: req,
+                    explicit_profile_id: None,
+                    reasoning_effort: None,
+                    retain_surface: true,
+                    raw_passthrough: false,
+                    client_type: TurnClientType::Assistant,
+                },
+                None,
+            )
+            .await
+            .expect("retry should succeed");
+        assert!(matches!(out, TurnOutcome::FinalAnswer { .. }));
+
+        let sent = captured.lock().unwrap().clone();
+        assert_eq!(sent.len(), 2);
+        assert_eq!(
+            sent[0].existing_conversation_id.as_deref(),
+            Some("gem_same_url_001")
+        );
+        assert!(!sent[0].force_reload_conversation);
+        assert_eq!(
+            sent[1].existing_conversation_id.as_deref(),
+            Some("gem_same_url_001")
+        );
+        assert!(sent[1].force_reload_conversation);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn safeguard_and_cancelled_do_not_retry() {
+        assert!(!is_transient_retryable_turn_error(
+            &HubError::SafeguardBlocked {
+                provider: ProviderId::Gemini,
+                message: "blocked".into(),
+            },
+            false
+        ));
+        assert!(!is_transient_retryable_turn_error(
+            &HubError::BrowserIdleTimeout {
+                elapsed_ms: 45_000,
+                message: "stall".into(),
+            },
+            true
+        ));
+        assert!(!is_transient_retryable_turn_error(
+            &HubError::Upstream("Xác minh captcha".into()),
+            false
+        ));
+        assert!(!is_transient_retryable_turn_error(
+            &HubError::Upstream("Lượt chạy đã bị hủy theo yêu cầu".into()),
+            false
+        ));
+        assert!(is_transient_retryable_turn_error(
+            &HubError::BrowserIdleTimeout {
+                elapsed_ms: 45_000,
+                message: "stall".into(),
+            },
+            false
+        ));
+        assert!(is_transient_retryable_turn_error(
+            &HubError::Upstream("Gemini vẫn đang sinh câu trả lời từ lượt trước".into()),
+            false
+        ));
+    }
+
+    #[tokio::test]
+    async fn emergency_rollover_backup_triggers_only_after_two_failed_retries() {
+        struct AlwaysFailTwiceThenOkAdapter {
+            calls: AtomicUsize,
+            captured: Arc<Mutex<Vec<WebTextTurnInput>>>,
+        }
+        #[async_trait]
+        impl WebTextTurnProvider for AlwaysFailTwiceThenOkAdapter {
+            fn provider_id(&self) -> ProviderId {
+                ProviderId::Gemini
+            }
+            fn origin_url(&self) -> &'static str {
+                "https://gemini.google.com"
+            }
+            async fn run_text_turn(
+                &self,
+                _surface: &AcquiredSurfaceDescriptor,
+                input: WebTextTurnInput,
+            ) -> Result<WebTextTurnOutput, HubError> {
+                let n = self.calls.fetch_add(1, Ordering::SeqCst);
+                self.captured.lock().unwrap().push(input);
+                if n < 3 {
+                    return Err(HubError::BrowserIdleTimeout {
+                        elapsed_ms: 45_000,
+                        message: "Gemini stall".into(),
+                    });
+                }
+                Ok(WebTextTurnOutput {
+                    raw_response: "[[RESP]]Khôi phục thành công qua backup rollover![[/RESP]]"
+                        .into(),
+                    conversation_id: Some("gem_rollover_new".into()),
+                    extraction_source: "clipboard-copy".into(),
+                    elapsed_ms: 10,
+                    timing: Default::default(),
+                })
+            }
+        }
+
+        let tmp = std::env::temp_dir().join(format!(
+            "codex-hub-emergency-rollover-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let adapter = Arc::new(AlwaysFailTwiceThenOkAdapter {
+            calls: AtomicUsize::new(0),
+            captured: Arc::clone(&captured),
+        });
+        let profiles = ProfileStore::new(&tmp);
+        profiles
+            .create_profile(ProviderId::Gemini, "p1", None)
+            .expect("p1");
+        let limits = LimitStore::new(&tmp);
+        let failover =
+            ProfileFailoverCoordinator::new(profiles, limits.clone(), FailoverSettings::default());
+        let engine = WebTurnEngine::new(
+            Arc::new(DummyHost),
+            failover,
+            limits,
+            ModelCatalogStore::new(&tmp),
+            TelemetryStore::new(&tmp),
+            TurnEngineConfig {
+                heartbeat_interval_ms: 200,
+                refusal_reload_backoff_ms: (0, 0),
+                ..TurnEngineConfig::default()
+            },
+        );
+        engine.register_text_provider(adapter);
+        engine.conversations.record_turn(RecordConversationTurn {
+            key: "assistant:thr-rollover",
+            provider: ProviderId::Gemini,
+            profile_id: "p1",
+            remote_conversation_id: Some("gem_stuck_old".into()),
+            injected_refresh: false,
+            turn_tokens: 10,
+            had_protocol_warning: false,
+        });
+
+        let mut req = hub_protocol::CodexPayloadNormalizer::normalize(&json!({
+            "model": "gemini/auto",
+            "metadata": { "thread_id": "assistant:thr-rollover" },
+            "input": "Tiếp tục task"
+        }))
+        .expect("norm");
+        req.prior_history = vec![hub_core::NormalizedTurn {
+            id: Some("1".into()),
+            role: hub_core::NormalizedTurnRole::User,
+            content: "Mục tiêu gốc của tác vụ".into(),
+            tool_name: None,
+            call_id: None,
+            is_user_text: true,
+        }];
+
+        let out = engine
+            .execute_turn(
+                TurnExecutionRequest {
+                    turn_id: "t-rollover".into(),
+                    normalized: req,
+                    explicit_profile_id: None,
+                    reasoning_effort: None,
+                    retain_surface: true,
+                    raw_passthrough: false,
+                    client_type: TurnClientType::Assistant,
+                },
+                None,
+            )
+            .await
+            .expect("backup rollover should succeed");
+        assert!(
+            matches!(out, TurnOutcome::FinalAnswer { conversation_id: Some(ref cid), .. } if cid == "gem_rollover_new")
+        );
+
+        let sent = captured.lock().unwrap().clone();
+        assert_eq!(sent.len(), 4);
+        assert_eq!(
+            sent[0].existing_conversation_id.as_deref(),
+            Some("gem_stuck_old")
+        );
+        assert_eq!(
+            sent[1].existing_conversation_id.as_deref(),
+            Some("gem_stuck_old")
+        );
+        assert_eq!(
+            sent[2].existing_conversation_id.as_deref(),
+            Some("gem_stuck_old")
+        );
+        assert_eq!(sent[3].existing_conversation_id, None);
+        assert!(sent[3].prompt.contains("[KHÔI PHỤC PHIÊN LÀM VIỆC]"));
+        assert!(sent[3].prompt.contains("Mục tiêu gốc của tác vụ"));
+
         let _ = fs::remove_dir_all(&tmp);
     }
 }

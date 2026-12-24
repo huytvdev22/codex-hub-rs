@@ -67,8 +67,316 @@ pub const ASSISTANT_CONFIG_FILE: &str = "assistant.json";
 pub const ASSISTANT_THREADS_FILE: &str = "assistant-threads.json";
 pub const ASSISTANT_AUDIT_LOG: &str = "logs/assistant-audit.jsonl";
 const MCP_CACHE_TTL: Duration = Duration::from_secs(180);
-const MAX_ASSISTANT_TOOL_STEPS: usize = 12;
+const MAX_ASSISTANT_TOOL_STEPS: usize = 40;
+const ORIGINAL_GOAL_MAX_CHARS: usize = 1_200;
+const LAST_TOOL_OUTPUT_MAX_CHARS: usize = 3_200;
+const GIT_GROUND_TRUTH_MAX_CHARS: usize = 1_600;
 const VN_UTC_OFFSET_SECS: i64 = 7 * 3_600;
+
+fn clip_chars(text: &str, max_chars: usize) -> String {
+    let trimmed = text.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_string();
+    }
+    let clipped: String = trimmed.chars().take(max_chars).collect();
+    format!("{clipped}...")
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CheckpointMeta<'a> {
+    interrupted: bool,
+    original_goal: Option<&'a str>,
+    last_tool_output: Option<&'a str>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LoadedCheckpoint {
+    steps: Vec<StepChecklistItem>,
+    original_goal: Option<String>,
+    last_tool_output: Option<String>,
+}
+
+fn build_fallback_steps_from_focus_trail(focus_trail: &[String]) -> Vec<StepChecklistItem> {
+    let mut unique: Vec<String> = Vec::new();
+    for raw in focus_trail {
+        let t = raw.trim();
+        if t.is_empty() {
+            continue;
+        }
+        if unique.iter().any(|existing| existing == t) {
+            continue;
+        }
+        unique.push(t.chars().take(120).collect());
+        if unique.len() >= 10 {
+            break;
+        }
+    }
+    let len = unique.len();
+    unique
+        .into_iter()
+        .enumerate()
+        .map(|(i, title)| StepChecklistItem {
+            title,
+            status: if i + 1 == len {
+                StepChecklistStatus::InProgress
+            } else {
+                StepChecklistStatus::Done
+            },
+        })
+        .collect()
+}
+
+fn is_resume_prompt(text: &str) -> bool {
+    let lower = text.trim().to_ascii_lowercase();
+    let raw_lower = text.trim().to_lowercase();
+    [
+        "tiếp tục",
+        "tiep tuc",
+        "làm tiếp",
+        "lam tiep",
+        "check tiếp",
+        "check tiep",
+        "chạy tiếp",
+        "chay tiep",
+        "resume",
+        "continue",
+        "proceed",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw) || raw_lower.contains(kw))
+}
+
+fn is_complex_task_prompt(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.chars().count() >= 500 {
+        return true;
+    }
+    let bullet_lines = trimmed
+        .lines()
+        .filter(|line| {
+            let l = line.trim_start();
+            l.starts_with("- ")
+                || l.starts_with("* ")
+                || l.starts_with("## ")
+                || l.starts_with("### ")
+                || (l.len() >= 3
+                    && l.as_bytes()[0].is_ascii_digit()
+                    && (l.as_bytes()[1] == b'.' || l.as_bytes()[1] == b')')
+                    && l.as_bytes()[2] == b' ')
+        })
+        .count();
+    if bullet_lines >= 3 {
+        return true;
+    }
+    let lower = trimmed.to_lowercase();
+    [
+        "kế hoạch",
+        "plan ",
+        "triển khai",
+        "bước 1",
+        "step 1",
+        "refactor",
+        "nâng cấp",
+        "gộp ",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+}
+
+fn is_code_edit_tool(bare_name: &str) -> bool {
+    matches!(
+        bare_name.to_ascii_lowercase().as_str(),
+        "apply_patch" | "edit_file" | "write_file" | "patch_file"
+    )
+}
+
+fn step_requires_tool_action(title: &str) -> bool {
+    let lower = title.to_lowercase();
+    [
+        "sửa",
+        "tạo",
+        "xoá",
+        "xóa",
+        "cập nhật",
+        "thêm",
+        "build",
+        "test",
+        "kiểm thử",
+        "biên dịch",
+        "chạy",
+        "edit",
+        "create",
+        "update",
+        "delete",
+        "fix",
+        "implement",
+        "compile",
+        "verify",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+}
+
+fn is_verification_command(bare_name: &str, args: &Value) -> bool {
+    let lower_name = bare_name.to_ascii_lowercase();
+    if !matches!(
+        lower_name.as_str(),
+        "exec_command" | "shell_command" | "shell"
+    ) {
+        return false;
+    }
+    let cmd = args
+        .get("cmd")
+        .or_else(|| args.get("command"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if cmd.is_empty() {
+        return false;
+    }
+    [
+        "cargo test",
+        "cargo check",
+        "cargo build",
+        "cargo clippy",
+        "npm run build",
+        "npm test",
+        "npx tsc",
+        "./build.sh",
+        "build.sh",
+        "swift build",
+        "xcodebuild",
+        "go test",
+        "pytest",
+        "jest",
+        "vitest",
+    ]
+    .iter()
+    .any(|kw| cmd.contains(kw))
+}
+
+fn collect_git_ground_truth_for_resume(workspace: &Path) -> Option<String> {
+    let status_out = hub_core::silent_command("git")
+        .arg("-C")
+        .arg(workspace)
+        .args(["status", "--short"])
+        .output()
+        .ok()?;
+    if !status_out.status.success() {
+        return None;
+    }
+    let status_text = String::from_utf8_lossy(&status_out.stdout)
+        .trim()
+        .to_string();
+    let diff_stat = hub_core::silent_command("git")
+        .arg("-C")
+        .arg(workspace)
+        .args(["diff", "--stat"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default();
+
+    let mut parts = Vec::new();
+    if status_text.is_empty() {
+        parts.push("git status --short: (clean)".to_string());
+    } else {
+        parts.push(format!("git status --short:\n{status_text}"));
+    }
+    if !diff_stat.is_empty() {
+        parts.push(format!("git diff --stat:\n{diff_stat}"));
+    }
+    Some(clip_chars(&parts.join("\n\n"), GIT_GROUND_TRUTH_MAX_CHARS))
+}
+
+fn extract_latest_interrupted_checkpoint(
+    messages: &[AssistantMessageRecord],
+) -> Option<LoadedCheckpoint> {
+    let last_assistant = messages.iter().rev().find(|m| m.role == "assistant")?;
+    let raw_summary = last_assistant.tool_summary.as_deref()?;
+    let val: Value = serde_json::from_str(raw_summary).ok()?;
+    let obj = val.as_object()?;
+    if !obj
+        .get("interrupted")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return None;
+    }
+    let steps: Vec<StepChecklistItem> = obj
+        .get("steps")
+        .cloned()
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default();
+    let original_goal = obj
+        .get("originalGoal")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let last_tool_output = obj
+        .get("lastToolOutput")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    Some(LoadedCheckpoint {
+        steps,
+        original_goal,
+        last_tool_output,
+    })
+}
+
+fn build_dynamic_task_anchor(
+    original_goal: &str,
+    active_steps: &[StepChecklistItem],
+    is_complex_without_checklist: bool,
+    consecutive_failed_batches: u8,
+    resume_git_ground_truth: Option<&str>,
+    resume_last_tool_output: Option<&str>,
+) -> String {
+    let mut lines = Vec::new();
+    lines.push("[MỤC TIÊU ĐANG LÀM]".to_string());
+    if !original_goal.trim().is_empty() {
+        lines.push(clip_chars(original_goal, ORIGINAL_GOAL_MAX_CHARS));
+    }
+    if !active_steps.is_empty() {
+        lines.push("\nTiến độ checklist hiện tại:".to_string());
+        for (i, item) in active_steps.iter().enumerate() {
+            let mark = match item.status {
+                StepChecklistStatus::Done => "x",
+                StepChecklistStatus::InProgress => ">",
+                StepChecklistStatus::Pending => " ",
+                StepChecklistStatus::Failed => "!",
+            };
+            lines.push(format!("{}. [{mark}] {}", i + 1, item.title));
+        }
+    } else if is_complex_without_checklist {
+        lines.push(
+            "\nNhắc tiến độ: Đây là tác vụ nhiều bước nhưng bạn chưa tạo checklist `[[STEP]]`. Hãy tạo checklist GFM ngắn (3–8 mục) ngay lượt này để giữ mạch xuyên suốt."
+                .to_string(),
+        );
+    }
+    if consecutive_failed_batches >= 3 {
+        lines.push(
+            "\nCảnh báo lặp lỗi (Anti-Thrashing): Đã có 3 lô lệnh liên tiếp thất bại. Đừng lặp lại cùng hướng — hãy đọc lại file/log gốc, thu hẹp giả thuyết hoặc hỏi rõ người dùng."
+                .to_string(),
+        );
+    }
+    if let Some(git_gt) = resume_git_ground_truth.filter(|s| !s.trim().is_empty()) {
+        lines.push(format!(
+            "\nTrạng thái Git thực tế (ground-truth):\n{git_gt}"
+        ));
+    }
+    if let Some(last_out) = resume_last_tool_output.filter(|s| !s.trim().is_empty()) {
+        lines.push(format!(
+            "\nKết quả tool cuối trước khi gián đoạn:\n{}",
+            clip_chars(last_out, LAST_TOOL_OUTPUT_MAX_CHARS)
+        ));
+    }
+    lines.join("\n")
+}
 
 fn local_os_label() -> &'static str {
     match std::env::consts::OS {
@@ -178,9 +486,36 @@ fn build_tool_summary_json(
     steps: &[StepChecklistItem],
     tools: &[ToolExecutionRecord],
     changed_files: Option<&[String]>,
+    checkpoint: Option<CheckpointMeta<'_>>,
 ) -> Option<String> {
-    if steps.is_empty() && tools.is_empty() && changed_files.is_none() {
+    let is_interrupted = checkpoint.is_some_and(|c| c.interrupted);
+    if steps.is_empty() && tools.is_empty() && changed_files.is_none() && !is_interrupted {
         return None;
+    }
+    if is_interrupted {
+        let mut obj = serde_json::Map::new();
+        obj.insert("version".to_string(), json!(2));
+        obj.insert("interrupted".to_string(), json!(true));
+        obj.insert("steps".to_string(), json!(steps));
+        obj.insert("tools".to_string(), json!(tools));
+        if let Some(files) = changed_files {
+            obj.insert("changedFiles".to_string(), json!(files));
+        }
+        if let Some(cp) = checkpoint {
+            if let Some(goal) = cp.original_goal.map(str::trim).filter(|s| !s.is_empty()) {
+                obj.insert(
+                    "originalGoal".to_string(),
+                    json!(clip_chars(goal, ORIGINAL_GOAL_MAX_CHARS)),
+                );
+            }
+            if let Some(out) = cp.last_tool_output.map(str::trim).filter(|s| !s.is_empty()) {
+                obj.insert(
+                    "lastToolOutput".to_string(),
+                    json!(clip_chars(out, LAST_TOOL_OUTPUT_MAX_CHARS)),
+                );
+            }
+        }
+        return serde_json::to_string(&Value::Object(obj)).ok();
     }
     if let Some(files) = changed_files {
         return serde_json::to_string(&json!({
@@ -1822,10 +2157,35 @@ impl AssistantService {
             &model,
             effort_opt.as_deref(),
         );
+        let loaded_checkpoint = if is_resume_prompt(prompt) {
+            self.store
+                .as_ref()
+                .and_then(|s| s.list_messages(&scoped_thread_id, None, 10).ok())
+                .and_then(|msgs| extract_latest_interrupted_checkpoint(&msgs))
+        } else {
+            None
+        };
         let prior_history = self.load_thread_prior_history(&scoped_thread_id);
         if !prior_history.is_empty() && normalized.prior_history.is_empty() {
             normalized.prior_history = prior_history;
         }
+        let original_goal = loaded_checkpoint
+            .as_ref()
+            .and_then(|cp| cp.original_goal.clone())
+            .unwrap_or_else(|| clip_chars(prompt, ORIGINAL_GOAL_MAX_CHARS));
+        let resume_git_ground_truth = if loaded_checkpoint.is_some() && is_project_workspace {
+            collect_git_ground_truth_for_resume(&workspace)
+        } else {
+            None
+        };
+        let resume_last_tool_output = loaded_checkpoint
+            .as_ref()
+            .and_then(|cp| cp.last_tool_output.clone());
+        let is_complex_task = is_complex_task_prompt(&original_goal);
+        let mut active_steps: Vec<StepChecklistItem> = loaded_checkpoint
+            .as_ref()
+            .map(|cp| cp.steps.clone())
+            .unwrap_or_default();
         let user_message_record = if opts.silent_user_prompt {
             None
         } else {
@@ -1861,13 +2221,20 @@ impl AssistantService {
                 started_at_ms: unix_now_ms(),
                 phase: None,
                 focus: initial_focus,
-                steps: Vec::new(),
+                steps: active_steps.clone(),
                 tools: Vec::new(),
                 running_tool: None,
                 attachments: Vec::new(),
             },
             user_message_record,
         );
+        if !active_steps.is_empty() {
+            if let Some(tx) = &opts.progress_tx {
+                let _ = tx.send(AssistantTurnEvent::StepsUpdated {
+                    steps: active_steps.clone(),
+                });
+            }
+        }
         let started = Instant::now();
         let max_mcp_steps = if is_text_only {
             1usize
@@ -1879,7 +2246,13 @@ impl AssistantService {
         let mut final_content: Option<String> = None;
         let mut tool_call_counts: HashMap<String, usize> = HashMap::new();
         let mut tool_events: Vec<ToolExecutionRecord> = Vec::new();
-        let mut active_steps: Vec<StepChecklistItem> = Vec::new();
+        let mut focus_trail: Vec<String> = Vec::new();
+        let mut last_tool_output_raw: Option<String> = None;
+        let mut consecutive_failed_batches: u8 = 0;
+        let mut has_unverified_code_edits = false;
+        let mut ever_edited_code = false;
+        let mut did_verification_nudge = false;
+        let mut hit_step_cap = false;
         let mut collected_assistant_atts: Vec<ChatAttachment> = Vec::new();
         let git_snap_before = if is_project_workspace {
             capture_workspace_git_snapshot(&workspace)
@@ -1888,6 +2261,32 @@ impl AssistantService {
         };
 
         for step in 0..max_mcp_steps {
+            let should_attach_anchor = !is_text_only
+                && (step >= 2
+                    || !active_steps.is_empty()
+                    || (is_complex_task && step >= 1 && active_steps.is_empty())
+                    || consecutive_failed_batches >= 3
+                    || (step == 0 && loaded_checkpoint.is_some()));
+            current_normalized.task_anchor = if should_attach_anchor {
+                Some(build_dynamic_task_anchor(
+                    &original_goal,
+                    &active_steps,
+                    is_complex_task && active_steps.is_empty(),
+                    consecutive_failed_batches,
+                    if step <= 1 {
+                        resume_git_ground_truth.as_deref()
+                    } else {
+                        None
+                    },
+                    if step <= 1 {
+                        resume_last_tool_output.as_deref()
+                    } else {
+                        None
+                    },
+                ))
+            } else {
+                None
+            };
             // Giữ nguyên `turn_id` xuyên suốt vòng lặp để Telegram /stop, nút ⏹ Dừng và live progress hoạt động liền mạch.
             let out = self
                 .engine
@@ -1938,11 +2337,22 @@ impl AssistantService {
                         } else {
                             None
                         };
-                        let summary_json = if has_partial {
+                        let checkpoint_steps = if active_steps.is_empty() && !focus_trail.is_empty()
+                        {
+                            build_fallback_steps_from_focus_trail(&focus_trail)
+                        } else {
+                            active_steps.clone()
+                        };
+                        let summary_json = if has_partial || !checkpoint_steps.is_empty() {
                             build_tool_summary_json(
-                                &active_steps,
+                                &checkpoint_steps,
                                 &tool_events,
                                 partial_changed_files.as_deref(),
+                                Some(CheckpointMeta {
+                                    interrupted: true,
+                                    original_goal: Some(&original_goal),
+                                    last_tool_output: last_tool_output_raw.as_deref(),
+                                }),
                             )
                         } else {
                             None
@@ -1985,6 +2395,32 @@ impl AssistantService {
                     extraction_source,
                     ..
                 } => {
+                    if !is_text_only && !did_verification_nudge && step + 1 < max_mcp_steps {
+                        let pending_steps: Vec<&StepChecklistItem> = active_steps
+                            .iter()
+                            .filter(|s| s.status == StepChecklistStatus::Pending)
+                            .collect();
+                        let pending_count = pending_steps.len();
+                        let has_actionable_pending = ever_edited_code
+                            || pending_steps
+                                .iter()
+                                .any(|s| step_requires_tool_action(&s.title));
+                        if has_unverified_code_edits
+                            || (pending_count >= 2 && has_actionable_pending)
+                        {
+                            did_verification_nudge = true;
+                            let reason = if has_unverified_code_edits {
+                                "bạn đã chỉnh sửa mã nguồn nhưng chưa chạy lệnh kiểm chứng (build/test/typecheck) thành công"
+                            } else {
+                                "checklist vẫn còn từ 2 bước đang chờ chưa hoàn tất"
+                            };
+                            current_normalized.trailing_tool_results.clear();
+                            current_normalized.latest_user_instruction = Some(format!(
+                                "Khoan đã hoàn tất nhé — {reason}. Bạn giúp mình kiểm tra/chạy lệnh build hoặc test để xác nhận thực tế (hoặc hoàn tất các mục còn lại trong `[[STEP]]`) rồi mới chốt câu trả lời cuối cùng nha. Nhớ bọc toàn bộ trong ĐÚNG 1 codeblock 4-backtick ````markdown chứa `[[RESP]]...[[/RESP]]`."
+                            ));
+                            continue;
+                        }
+                    }
                     if !active_steps.is_empty() {
                         for item in &mut active_steps {
                             if item.status == StepChecklistStatus::InProgress
@@ -2021,6 +2457,11 @@ impl AssistantService {
                             }
                             if let Some(text) = focus_opt {
                                 emitted_focus = true;
+                                if focus_trail.len() < 20
+                                    && !focus_trail.iter().any(|existing| existing == &text)
+                                {
+                                    focus_trail.push(text.clone());
+                                }
                                 turn_guard.update_focus(&text);
                                 if let Some(tx) = &opts.progress_tx {
                                     let _ = tx.send(AssistantTurnEvent::FocusUpdated { text });
@@ -2055,6 +2496,8 @@ impl AssistantService {
                     if !is_text_only && step + 1 < max_mcp_steps {
                         let mut results = Vec::new();
                         let mut did_unlock = false;
+                        let mut batch_any_ok = false;
+                        let mut batch_any_fail = false;
                         for (idx, call) in calls.iter().enumerate() {
                             let call_id = call
                                 .id
@@ -2324,6 +2767,21 @@ impl AssistantService {
                                 &format!("tool={}, thread={scoped_thread_id}", call.name),
                                 ok,
                             );
+                            if ok {
+                                batch_any_ok = true;
+                                if is_code_edit_tool(bare_name) {
+                                    has_unverified_code_edits = true;
+                                    ever_edited_code = true;
+                                } else if is_verification_command(bare_name, &call.arguments) {
+                                    has_unverified_code_edits = false;
+                                }
+                            } else {
+                                batch_any_fail = true;
+                            }
+                            if !output.trim().is_empty() {
+                                last_tool_output_raw =
+                                    Some(clip_chars(&output, LAST_TOOL_OUTPUT_MAX_CHARS));
+                            }
                             results.push(NormalizedToolResult {
                                 call_id,
                                 tool_name: Some(call.name.clone()),
@@ -2331,6 +2789,12 @@ impl AssistantService {
                                 kind: ToolResultKind::Function,
                                 output,
                             });
+                        }
+                        if batch_any_ok {
+                            consecutive_failed_batches = 0;
+                        } else if batch_any_fail {
+                            consecutive_failed_batches =
+                                consecutive_failed_batches.saturating_add(1);
                         }
                         if did_unlock {
                             let refreshed_tools = build_turn_tools_json(&mcp_catalog);
@@ -2395,8 +2859,9 @@ impl AssistantService {
                     } else if let Some(c) = commentary.filter(|s| !s.trim().is_empty()) {
                         final_content = Some(c);
                     } else if !is_text_only {
+                        hit_step_cap = true;
                         final_content = Some(format!(
-                            "Đã chạm giới hạn {} vòng gọi MCP cho lượt này. Bạn hãy thử hỏi hẹp hơn nhé.",
+                            "Đã chạm giới hạn {} vòng gọi MCP cho lượt này. Bạn hãy bấm \"Tiếp tục làm tiếp\" để AI làm nốt từ checkpoint này nhé.",
                             max_mcp_steps
                         ));
                     } else {
@@ -2423,10 +2888,20 @@ impl AssistantService {
         } else {
             None
         };
+        let final_steps = if hit_step_cap && active_steps.is_empty() && !focus_trail.is_empty() {
+            build_fallback_steps_from_focus_trail(&focus_trail)
+        } else {
+            active_steps.clone()
+        };
         let tool_summary_json = build_tool_summary_json(
-            &active_steps,
+            &final_steps,
             &tool_events,
             session_changed_files.as_deref(),
+            hit_step_cap.then_some(CheckpointMeta {
+                interrupted: true,
+                original_goal: Some(&original_goal),
+                last_tool_output: last_tool_output_raw.as_deref(),
+            }),
         );
         let assistant_message_record = self.store.as_ref().and_then(|s| {
             s.append_message(NewAssistantMessage {
@@ -4043,6 +4518,193 @@ mod tests {
         let last = msgs.last().expect("has assistant stop message");
         assert_eq!(last.role, "assistant");
         assert_eq!(last.content, "Bạn đã dừng câu trả lời.");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn interrupted_checkpoint_roundtrip_and_fallback_focus_checklist() {
+        let fallback = build_fallback_steps_from_focus_trail(&[
+            "Đọc file A".into(),
+            "Đọc file A".into(),
+            "Sửa file B".into(),
+        ]);
+        assert_eq!(fallback.len(), 2);
+        assert_eq!(fallback[0].status, StepChecklistStatus::Done);
+        assert_eq!(fallback[1].status, StepChecklistStatus::InProgress);
+
+        let tools = vec![ToolExecutionRecord {
+            step: 1,
+            tool_name: "read_file".into(),
+            ok: true,
+            summary: "ok".into(),
+            target: Some("src/main.rs".into()),
+        }];
+        let json_str = build_tool_summary_json(
+            &fallback,
+            &tools,
+            Some(&["src/main.rs".into()]),
+            Some(CheckpointMeta {
+                interrupted: true,
+                original_goal: Some("Triển khai SyncPhoto v1.3.0"),
+                last_tool_output: Some("EXIT 0 ok"),
+            }),
+        )
+        .expect("checkpoint json");
+
+        let parsed: Value = serde_json::from_str(&json_str).expect("valid json");
+        assert_eq!(
+            parsed.get("interrupted").and_then(Value::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            parsed.get("originalGoal").and_then(Value::as_str),
+            Some("Triển khai SyncPhoto v1.3.0")
+        );
+
+        let msgs = vec![AssistantMessageRecord {
+            id: 10,
+            thread_id: "assistant:t".into(),
+            role: "assistant".into(),
+            source: "desktop".into(),
+            content: "Bị gián đoạn".into(),
+            tool_summary: Some(json_str),
+            attachments: Vec::new(),
+            model: None,
+            reasoning_effort: None,
+            worked_ms: None,
+            created_at_ms: 1,
+        }];
+        let loaded = extract_latest_interrupted_checkpoint(&msgs).expect("loaded");
+        assert_eq!(loaded.steps.len(), 2);
+        assert_eq!(
+            loaded.original_goal.as_deref(),
+            Some("Triển khai SyncPhoto v1.3.0")
+        );
+        assert_eq!(loaded.last_tool_output.as_deref(), Some("EXIT 0 ok"));
+        assert!(is_resume_prompt("Tiếp tục làm tiếp"));
+        assert!(is_resume_prompt("check tiếp"));
+        assert!(is_verification_command(
+            "exec_command",
+            &json!({"cmd": "cargo test --workspace"})
+        ));
+        assert!(is_code_edit_tool("apply_patch"));
+
+        // Tương thích ngược khi không bị gián đoạn.
+        let normal = build_tool_summary_json(&[], &tools, None, None).expect("normal");
+        assert!(normal.starts_with('['));
+    }
+
+    #[tokio::test]
+    async fn verification_gate_nudges_once_after_code_edit_without_test() {
+        struct EditBuiltinStub;
+        #[async_trait::async_trait]
+        impl BuiltinToolProvider for EditBuiltinStub {
+            fn server_name(&self) -> &str {
+                "test_editor"
+            }
+            fn tool_schemas(&self) -> Vec<Value> {
+                vec![json!({
+                    "type": "function",
+                    "name": "write_file",
+                    "description": "Write file",
+                    "parameters": {
+                        "type": "object",
+                        "required": ["path", "content"],
+                        "properties": {
+                            "path": { "type": "string" },
+                            "content": { "type": "string" }
+                        }
+                    }
+                })]
+            }
+            async fn execute(
+                &self,
+                wire_name: &str,
+                _arguments: Value,
+            ) -> Option<Result<String, String>> {
+                (wire_name == "write_file").then(|| Ok("Wrote demo.txt".to_string()))
+            }
+        }
+
+        struct EditThenFinalAdapter {
+            calls: std::sync::atomic::AtomicUsize,
+            prompts: Arc<std::sync::Mutex<Vec<String>>>,
+        }
+        #[async_trait::async_trait]
+        impl WebTextTurnProvider for EditThenFinalAdapter {
+            fn provider_id(&self) -> ProviderId {
+                ProviderId::Gemini
+            }
+            fn origin_url(&self) -> &'static str {
+                "https://gemini.google.com"
+            }
+            async fn run_text_turn(
+                &self,
+                _s: &AcquiredSurfaceDescriptor,
+                input: WebTextTurnInput,
+            ) -> Result<WebTextTurnOutput, HubError> {
+                let n = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                self.prompts.lock().unwrap().push(input.prompt);
+                let raw = match n {
+                    0 => "[[RESP]]\n[[CALL]]{\"name\":\"write_file\",\"arguments\":{\"path\":\"demo.txt\",\"content\":\"hi\"}}[[/CALL]]\n[[/RESP]]",
+                    1 => "[[RESP]]\nMình đã sửa xong demo.txt!\n[[/RESP]]",
+                    _ => "[[RESP]]\nĐã kiểm chứng xong, mọi thứ ổn.\n[[/RESP]]",
+                };
+                Ok(WebTextTurnOutput {
+                    raw_response: raw.into(),
+                    conversation_id: Some("gem_verify_01".into()),
+                    extraction_source: "clipboard-copy".into(),
+                    elapsed_ms: 5,
+                    timing: Default::default(),
+                })
+            }
+        }
+
+        let tmp = std::env::temp_dir().join(format!("codex-hub-verify-gate-{}", Uuid::new_v4()));
+        let profiles = ProfileStore::new(&tmp);
+        profiles
+            .create_profile(ProviderId::Gemini, "main", Some("Main"))
+            .expect("profile");
+        let limits = LimitStore::new(&tmp);
+        let failover =
+            ProfileFailoverCoordinator::new(profiles, limits.clone(), FailoverSettings::default());
+        let engine = Arc::new(WebTurnEngine::new(
+            Arc::new(MockHost),
+            failover,
+            limits,
+            ModelCatalogStore::new(&tmp),
+            TelemetryStore::new(&tmp),
+            TurnEngineConfig::default(),
+        ));
+        let prompts = Arc::new(std::sync::Mutex::new(Vec::new()));
+        engine.register_text_provider(Arc::new(EditThenFinalAdapter {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            prompts: Arc::clone(&prompts),
+        }));
+
+        let svc = AssistantService::new(&tmp, engine);
+        let proj_dir = tmp.join("ws");
+        let _ = fs::create_dir_all(&proj_dir);
+        let res = svc
+            .run_text_chat_with_options(
+                "verify-test",
+                "Tạo file demo.txt",
+                AssistantChatOptions {
+                    model_override: Some("gemini/auto"),
+                    source: Some("desktop"),
+                    allow_exec_override: Some(true),
+                    workspace_override: Some(proj_dir),
+                    builtin_tools: Some(Arc::new(EditBuiltinStub)),
+                    ..AssistantChatOptions::default()
+                },
+            )
+            .await
+            .expect("turn ok");
+
+        assert!(res.content.contains("Đã kiểm chứng xong"));
+        let seen = prompts.lock().unwrap().clone();
+        assert_eq!(seen.len(), 3);
+        assert!(seen[2].contains("Khoan đã hoàn tất"));
         let _ = fs::remove_dir_all(&tmp);
     }
 }

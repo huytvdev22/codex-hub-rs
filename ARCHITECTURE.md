@@ -193,3 +193,9 @@ Có thể ghi đè qua biến môi trường `CODEX_HUB_HOME`. Quyền mặc đ�
 | `BrowserNotFound` | `503` | `browser_unavailable` | `false` | ❌ |
 | `Upstream` | `502` | `upstream_error` | `true` | ❌ |
 | `Io` / `Internal` | `500` | `server_error` | `false` | ❌ |
+
+---
+
+## 9. Khung Xử Lý Tác Vụ Dài (Long-Task Harness)
+
+Xem đặc tả đầy đủ 10 bất biến (`INV-01` → `INV-10`), sơ đồ luồng tổng thể và cơ chế tự phục hồi / dự phòng khẩn cấp (`INV-07` chỉ là backup sau 2 lần retry cùng URL) tại [docs/architecture/LONG_TASK_HARNESS.md](./docs/architecture/LONG_TASK_HARNESS.md).

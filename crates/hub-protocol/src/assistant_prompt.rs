@@ -14,8 +14,8 @@ use crate::assistant_templates::{
     ASSISTANT_TOOL_TURN_ANCHOR, ASSISTANT_USER_INPUT_HEADER,
 };
 use crate::prompt::{
-    format_trailing_tool_results, format_user_input_answers, has_coding_shell_or_patch_tool,
-    has_named_tool, is_apply_patch_verification_error, is_tool_result_error,
+    format_user_input_answers, has_coding_shell_or_patch_tool, has_named_tool,
+    is_apply_patch_verification_error, is_silent_search_no_match, is_tool_result_error,
     is_user_input_tool_result, package_prior_history, resolve_permission_recovery_hint,
     trim_head_tail, PromptSectionMetrics,
 };
@@ -27,8 +27,135 @@ use hub_core::{
 
 pub const DEFAULT_ASSISTANT_MAX_PROMPT_CHARS: usize = 36_000;
 pub const DEFAULT_ASSISTANT_MAX_TOOL_TURN_PROMPT_CHARS: usize = 64_000;
+/// Ngân sách tổng cho toàn bộ khối `[[RESULT]]...[[/RESULT]]` ở luồng Assistant
+/// nhằm giữ prompt tool turn là plain text (< 28k ký tự), tránh Gemini server nén `.zip`.
+pub const DEFAULT_ASSISTANT_TOOL_RESULTS_BUDGET_CHARS: usize = 23_500;
 pub const MAX_ASSISTANT_PRIOR_HISTORY_CHARS: usize = 16_000;
 pub const MAX_ASSISTANT_HISTORY_TOOL_OUTPUT_CHARS: usize = 350;
+
+/// Định dạng các kết quả tool cho luồng Assistant theo thuật toán water-filling:
+/// - Giữ nguyên 100% các kết quả ngắn.
+/// - Chia đều ngân sách còn lại cho các kết quả dài, cắt giữa (65% đầu / 35% cuối)
+///   kèm gợi ý `start_line`/`end_line` nếu là `read_file`.
+pub fn format_budgeted_assistant_tool_results(
+    results: &[NormalizedToolResult],
+    total_budget_chars: usize,
+) -> String {
+    if results.is_empty() {
+        return String::new();
+    }
+
+    let mut headers = Vec::with_capacity(results.len());
+    let mut notes = Vec::with_capacity(results.len());
+    let mut overhead = results.len().saturating_sub(1) * 2; // "\n\n" separators
+
+    for res in results {
+        let tool_label = res.tool_name.as_deref().unwrap_or("tool");
+        let summary_attr = res
+            .call_summary
+            .as_deref()
+            .map(|s| format!(" summary=\"{}\"", s.replace('"', "'")))
+            .unwrap_or_default();
+        let header = format!(
+            "[[RESULT id=\"{}\" name=\"{tool_label}\"{summary_attr}]]\n",
+            res.call_id
+        );
+        let no_match_note = if is_silent_search_no_match(
+            res.tool_name.as_deref(),
+            res.call_summary.as_deref(),
+            &res.output,
+        ) {
+            "\n(Lưu ý: exit code 1 ở rg/grep/find chỉ có nghĩa là không tìm thấy kết quả khớp, không phải lỗi thực thi.)"
+        } else {
+            ""
+        };
+        let footer = "\n[[/RESULT]]";
+        overhead = overhead
+            .saturating_add(header.chars().count())
+            .saturating_add(no_match_note.chars().count())
+            .saturating_add(footer.chars().count());
+        headers.push(header);
+        notes.push(no_match_note);
+    }
+
+    let raw_lens: Vec<usize> = results.iter().map(|r| r.output.chars().count()).collect();
+    let total_raw: usize = raw_lens.iter().sum();
+    let mut available_budget = total_budget_chars.saturating_sub(overhead);
+    let min_floor = results.len().saturating_mul(120);
+    if available_budget < min_floor {
+        available_budget = min_floor;
+    }
+
+    // Water-filling allocation
+    let mut allocs = vec![0usize; results.len()];
+    if total_raw <= available_budget {
+        allocs.copy_from_slice(&raw_lens);
+    } else {
+        let mut fixed = vec![false; results.len()];
+        let mut remaining_budget = available_budget;
+        let mut remaining_count = results.len();
+
+        loop {
+            if remaining_count == 0 {
+                break;
+            }
+            let fair_share = remaining_budget / remaining_count;
+            let mut fixed_any = false;
+            for i in 0..results.len() {
+                if !fixed[i] && raw_lens[i] <= fair_share {
+                    allocs[i] = raw_lens[i];
+                    fixed[i] = true;
+                    remaining_budget = remaining_budget.saturating_sub(raw_lens[i]);
+                    remaining_count = remaining_count.saturating_sub(1);
+                    fixed_any = true;
+                }
+            }
+            if !fixed_any {
+                let base_share = remaining_budget / remaining_count;
+                let mut leftover = remaining_budget % remaining_count;
+                for i in 0..results.len() {
+                    if !fixed[i] {
+                        let extra = if leftover > 0 {
+                            leftover -= 1;
+                            1
+                        } else {
+                            0
+                        };
+                        allocs[i] = base_share.saturating_add(extra);
+                    }
+                }
+                break;
+            }
+        }
+    }
+
+    let mut lines = Vec::with_capacity(results.len());
+    for (i, res) in results.iter().enumerate() {
+        let alloc = allocs[i];
+        let trimmed = raw_lens[i] > alloc;
+        let is_read_file = res.tool_name.as_deref() == Some("read_file");
+        let hint = if trimmed && is_read_file {
+            "\n(Gợi ý: file dài đã được lược bớt ở giữa — gọi lại `read_file` kèm `start_line`/`end_line` để đọc chi tiết phần cần xem.)"
+        } else {
+            ""
+        };
+        let content_budget = if hint.is_empty() {
+            alloc
+        } else {
+            alloc.saturating_sub(hint.chars().count()).max(120)
+        };
+        let output = if trimmed {
+            trim_head_tail(&res.output, content_budget, 0.65)
+        } else {
+            res.output.clone()
+        };
+        lines.push(format!(
+            "{}{output}{hint}{}\n[[/RESULT]]",
+            headers[i], notes[i]
+        ));
+    }
+    lines.join("\n\n")
+}
 
 /// 6 kịch bản prompt riêng của luồng Assistant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -544,7 +671,10 @@ impl AssistantPromptCompiler {
                     req.trailing_tool_results.clone()
                 };
             if !results_to_render.is_empty() {
-                let formatted = format_trailing_tool_results(&results_to_render);
+                let formatted = format_budgeted_assistant_tool_results(
+                    &results_to_render,
+                    DEFAULT_ASSISTANT_TOOL_RESULTS_BUDGET_CHARS,
+                );
                 metrics.tool_results = formatted.chars().count();
                 Some(formatted)
             } else {
@@ -584,6 +714,13 @@ impl AssistantPromptCompiler {
             ASSISTANT_MCP_TOOL_TURN_ANCHOR
         };
 
+        let task_anchor_text = req
+            .task_anchor
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+
         let build_body = |history_opt: Option<&str>| -> String {
             let mut parts: Vec<String> = Vec::new();
             let push_opt = |vec: &mut Vec<String>, opt: Option<&str>| {
@@ -599,6 +736,7 @@ impl AssistantPromptCompiler {
                 AssistantPromptScenario::FirstHandshake => {
                     push_opt(&mut parts, user_instruction_text.as_deref());
                     push_opt(&mut parts, selected_skills_text.as_deref());
+                    push_opt(&mut parts, task_anchor_text.as_deref());
                     parts.push(protocol_text.clone());
                     push_opt(&mut parts, environment_text.as_deref());
                     push_opt(&mut parts, tool_catalog_text.as_deref());
@@ -615,6 +753,7 @@ impl AssistantPromptCompiler {
                 AssistantPromptScenario::Conversation => {
                     push_opt(&mut parts, user_instruction_text.as_deref());
                     push_opt(&mut parts, selected_skills_text.as_deref());
+                    push_opt(&mut parts, task_anchor_text.as_deref());
                     parts.push(conv_hint.to_string());
                     push_opt(&mut parts, available_skills_text.as_deref());
                     push_opt(&mut parts, tool_catalog_text.as_deref());
@@ -626,6 +765,7 @@ impl AssistantPromptCompiler {
                     push_opt(&mut parts, available_skills_text.as_deref());
                     push_opt(&mut parts, tool_catalog_text.as_deref());
                     push_opt(&mut parts, tool_results_text.as_deref());
+                    push_opt(&mut parts, task_anchor_text.as_deref());
                     push_opt(&mut parts, user_instruction_text.as_deref());
                     push_opt(&mut parts, selected_skills_text.as_deref());
                     parts.push(tool_turn_anchor.to_string());
@@ -639,6 +779,7 @@ impl AssistantPromptCompiler {
                     push_opt(&mut parts, available_skills_text.as_deref());
                     push_opt(&mut parts, tool_catalog_text.as_deref());
                     push_opt(&mut parts, tool_results_text.as_deref());
+                    push_opt(&mut parts, task_anchor_text.as_deref());
                     push_opt(&mut parts, user_instruction_text.as_deref());
                     push_opt(&mut parts, selected_skills_text.as_deref());
                     parts.push(tool_turn_anchor.to_string());
@@ -649,6 +790,7 @@ impl AssistantPromptCompiler {
                     push_opt(&mut parts, available_skills_text.as_deref());
                     push_opt(&mut parts, tool_catalog_text.as_deref());
                     push_opt(&mut parts, tool_results_text.as_deref());
+                    push_opt(&mut parts, task_anchor_text.as_deref());
                     push_opt(&mut parts, user_instruction_text.as_deref());
                     push_opt(&mut parts, selected_skills_text.as_deref());
                     parts.push(tool_turn_anchor.to_string());
@@ -777,6 +919,7 @@ mod tests {
             structured_json_strict: None,
             available_skills: Vec::new(),
             selected_skills: Vec::new(),
+            task_anchor: None,
         }
     }
 
@@ -1209,5 +1352,65 @@ mod tests {
         assert!(out_long_inline
             .final_prompt
             .contains("[CHUYỂN TIẾP PHIÊN LÀM VIỆC]"));
+    }
+
+    #[test]
+    fn water_filling_budgets_eight_large_read_files_and_keeps_short_results() {
+        let mut req = base_req();
+        req.tools.push(fn_tool(
+            "read_file",
+            "Read a file",
+            json!({"type": "object", "properties": {"path": {"type": "string"}}}),
+        ));
+        req.trailing_tool_results = (0..8)
+            .map(|i| NormalizedToolResult {
+                call_id: format!("c{i}"),
+                tool_name: Some("read_file".into()),
+                call_summary: Some(format!("src/file_{i}.m")),
+                kind: ToolResultKind::Function,
+                output: if i == 0 {
+                    "SHORT_OK_CONTENT".into()
+                } else {
+                    format!("HEAD_{i}_{}_TAIL_{i}", "x".repeat(8_000))
+                },
+            })
+            .collect();
+        req.task_anchor = Some("[MỤC TIÊU ĐANG LÀM]\nĐọc 8 file và tóm tắt.".into());
+
+        let compiled =
+            AssistantPromptCompiler::compile(&AssistantPromptCompileInput::new(&req, false));
+        assert!(compiled.final_prompt.chars().count() < 27_500);
+        for i in 0..8 {
+            assert!(compiled
+                .final_prompt
+                .contains(&format!("[[RESULT id=\"c{i}\"")));
+        }
+        assert!(compiled.final_prompt.contains("SHORT_OK_CONTENT"));
+        assert!(compiled.final_prompt.contains("start_line"));
+        assert!(compiled.final_prompt.contains("[MỤC TIÊU ĐANG LÀM]"));
+    }
+
+    #[test]
+    fn injects_task_anchor_into_conversation_and_error_turns() {
+        let mut req = base_req();
+        req.task_anchor = Some("[MỤC TIÊU ĐANG LÀM]\nHoàn thành refactor UI.".into());
+        let conv = AssistantPromptCompiler::compile(&AssistantPromptCompileInput::new(&req, false));
+        assert!(conv.final_prompt.contains("[MỤC TIÊU ĐANG LÀM]"));
+
+        req.tools.push(fn_tool(
+            "exec_command",
+            "Run shell",
+            json!({"type": "object", "properties": {"cmd": {"type": "string"}}}),
+        ));
+        req.trailing_tool_results.push(NormalizedToolResult {
+            call_id: "e1".into(),
+            tool_name: Some("exec_command".into()),
+            call_summary: Some("cargo test".into()),
+            kind: ToolResultKind::Function,
+            output: "Process exited with code 1\nOutput:\ncompile error".into(),
+        });
+        let err = AssistantPromptCompiler::compile(&AssistantPromptCompileInput::new(&req, false));
+        assert_eq!(err.scenario, AssistantPromptScenario::ToolErrorFeedback);
+        assert!(err.final_prompt.contains("[MỤC TIÊU ĐANG LÀM]"));
     }
 }
