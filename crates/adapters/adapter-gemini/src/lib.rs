@@ -355,16 +355,12 @@ impl GeminiAdapter {
 
         // Đính kèm đúng input cho ảnh (`input_image`) và tài liệu (`conversation-history.txt`...) kèm chờ upload hoàn tất.
         let mut prompt_to_send = input.prompt.clone();
+        let mut non_image_docs_attached = 0usize;
+        let mut attached_long_prompt_file = false;
         if !input.documents.is_empty() {
-            let has_non_image_docs = input.documents.iter().any(|d| {
-                d.kind.as_deref() != Some("input_image")
-                    && !d
-                        .mime_type
-                        .trim()
-                        .to_ascii_lowercase()
-                        .starts_with("image/")
-            });
+            let has_non_image_docs = count_non_image_documents(&input.documents) > 0;
             let attach_out = attach_turn_documents(session, &driver, &input.documents).await?;
+            non_image_docs_attached = attach_out.documents_attached;
             if has_non_image_docs && attach_out.documents_attached == 0 {
                 if let Some(fallback) = input.fallback_prompt_without_documents {
                     prompt_to_send = fallback;
@@ -372,7 +368,22 @@ impl GeminiAdapter {
             }
         }
 
-        driver
+        // Chủ động đóng gói prompt quá dài (> 10k ký tự) thành tệp `prompt-content.txt`
+        // để tránh React Lexical trên WKWebView/WebView2 cắt cụt khi dán trực tiếp.
+        if prompt_to_send.chars().count() > GEMINI_LONG_PROMPT_ATTACH_THRESHOLD_CHARS
+            && non_image_docs_attached < GEMINI_MAX_DOCUMENT_ATTACHMENTS
+        {
+            let (long_doc, short_prompt) = build_long_prompt_attachment(&prompt_to_send);
+            if let Ok(out) = attach_turn_documents(session, &driver, &[long_doc]).await {
+                if out.documents_attached > 0 {
+                    prompt_to_send = short_prompt;
+                    attached_long_prompt_file = true;
+                    non_image_docs_attached += out.documents_attached;
+                }
+            }
+        }
+
+        if let Err(err) = driver
             .insert_text(
                 session,
                 GEMINI_COMPOSER,
@@ -380,7 +391,36 @@ impl GeminiAdapter {
                 InsertTextOptions::default(),
                 Duration::from_secs(20),
             )
-            .await?;
+            .await
+        {
+            let should_reactive_attach = !attached_long_prompt_file
+                && prompt_to_send.chars().count() > GEMINI_REACTIVE_ATTACH_MIN_CHARS
+                && non_image_docs_attached < GEMINI_MAX_DOCUMENT_ATTACHMENTS
+                && err.to_string().contains("không khớp");
+            if !should_reactive_attach {
+                return Err(err);
+            }
+            tracing::warn!(
+                error = %err,
+                prompt_chars = prompt_to_send.chars().count(),
+                "Composer Gemini cắt cụt prompt dài; chuyển sang đính kèm prompt-content.txt"
+            );
+            let (long_doc, short_prompt) = build_long_prompt_attachment(&prompt_to_send);
+            match attach_turn_documents(session, &driver, &[long_doc]).await {
+                Ok(out) if out.documents_attached > 0 => {
+                    driver
+                        .insert_text(
+                            session,
+                            GEMINI_COMPOSER,
+                            &short_prompt,
+                            InsertTextOptions::default(),
+                            Duration::from_secs(20),
+                        )
+                        .await?;
+                }
+                _ => return Err(err),
+            }
+        }
 
         // Chụp baseline & gắn tracker NGAY TRƯỚC khi gửi để tránh lệch baseline do hydrate/reflow khi chèn prompt.
         let baseline = capture_response_baseline(session).await?;
@@ -881,6 +921,55 @@ impl ImageGenerationProvider for GeminiAdapter {
     ) -> Result<ImageTurnOutput, HubError> {
         image::run_gemini_image_turn(self, surface, input).await
     }
+}
+
+const GEMINI_LONG_PROMPT_ATTACH_THRESHOLD_CHARS: usize = 10_000;
+const GEMINI_REACTIVE_ATTACH_MIN_CHARS: usize = 2_000;
+const GEMINI_MAX_DOCUMENT_ATTACHMENTS: usize = 2;
+
+fn count_non_image_documents(docs: &[hub_core::NormalizedDocumentAttachment]) -> usize {
+    docs.iter()
+        .filter(|d| {
+            d.kind.as_deref() != Some("input_image")
+                && !d
+                    .mime_type
+                    .trim()
+                    .to_ascii_lowercase()
+                    .starts_with("image/")
+        })
+        .count()
+}
+
+fn build_long_prompt_attachment(prompt: &str) -> (hub_core::NormalizedDocumentAttachment, String) {
+    let char_count = prompt.chars().count();
+    let doc = hub_core::NormalizedDocumentAttachment {
+        name: "prompt-content.txt".to_string(),
+        mime_type: "text/plain".to_string(),
+        bytes: prompt.as_bytes().to_vec(),
+        kind: Some("input_file".to_string()),
+        original_chars: Some(char_count),
+    };
+    let preview: String = prompt
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("")
+        .chars()
+        .take(140)
+        .collect();
+    let has_resp_envelope = prompt.contains("[[RESP]]") || prompt.contains("[[/RESP]]");
+    let mut short_prompt = String::from(
+        "Mình gửi toàn bộ nội dung yêu cầu dài trong tệp đính kèm `prompt-content.txt`. Bạn đọc trọn tệp đó rồi thực hiện đầy đủ theo đúng hướng dẫn bên trong giúp mình nhé.",
+    );
+    if !preview.is_empty() {
+        short_prompt.push_str(&format!("\nTiêu đề/mở đầu: {preview}"));
+    }
+    if has_resp_envelope {
+        short_prompt.push_str(
+            "\n\n(Nhắc nhẹ: BẮT BUỘC bọc toàn bộ phản hồi trong ĐÚNG 1 codeblock 4-backtick ````markdown chứa đúng 1 cặp `[[RESP]]`...`[[/RESP]]` trên dòng riêng; nếu cần gọi công cụ hoặc sửa file thì xuất `[[CALL]]` hoặc `[[PATCH]]` để app mình chạy hộ rồi gửi lại `[[RESULT]]`, xong hết thì viết Markdown trong `[[RESP]]`.)",
+        );
+    }
+    (doc, short_prompt)
 }
 
 #[cfg(test)]
@@ -2195,5 +2284,43 @@ mod tests {
         host.shutdown().await;
         srv.abort();
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn builds_long_prompt_txt_attachment_and_preserves_resp_reminder() {
+        let prompt = format!(
+            "\n# PLAN TRIỂN KHAI\n{}\n\n(Nhắc nhẹ: [[RESP]]...[[/RESP]])",
+            "Nội dung chi tiết. ".repeat(600)
+        );
+        let (doc, short_prompt) = build_long_prompt_attachment(&prompt);
+        assert_eq!(doc.name, "prompt-content.txt");
+        assert_eq!(doc.mime_type, "text/plain");
+        assert_eq!(doc.kind.as_deref(), Some("input_file"));
+        assert_eq!(doc.original_chars, Some(prompt.chars().count()));
+        assert_eq!(doc.bytes, prompt.as_bytes());
+        assert!(short_prompt.contains("prompt-content.txt"));
+        assert!(short_prompt.contains("# PLAN TRIỂN KHAI"));
+        assert!(short_prompt.contains("[[RESP]]"));
+        assert!(short_prompt.contains("[[/RESP]]"));
+        assert!(short_prompt.contains("[[CALL]]"));
+        assert!(short_prompt.contains("[[PATCH]]"));
+        assert!(short_prompt.chars().count() < 1_000);
+
+        let plain_prompt = "Chỉ là văn bản dài không dùng envelope.".repeat(400);
+        let (_, plain_short) = build_long_prompt_attachment(&plain_prompt);
+        assert!(plain_short.contains("prompt-content.txt"));
+        assert!(!plain_short.contains("[[RESP]]"));
+
+        let docs = vec![
+            doc,
+            hub_core::NormalizedDocumentAttachment {
+                name: "img.png".to_string(),
+                mime_type: "image/png".to_string(),
+                bytes: vec![1, 2, 3],
+                kind: Some("input_image".to_string()),
+                original_chars: None,
+            },
+        ];
+        assert_eq!(count_non_image_documents(&docs), 1);
     }
 }

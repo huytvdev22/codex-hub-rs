@@ -652,7 +652,13 @@ impl HumanInteractionDriver {
                 res
             }
             PromptInsertMode::BulkInsert | PromptInsertMode::Auto => {
-                let chunk_size = options.chunk_chars.max(512);
+                // Trên Native WebView (`WKWebView`/`WebView2`), ưu tiên gửi nguyên khối 1 lần lên tới 24k ký tự
+                // để tránh cắt nhiều chunk giữa chừng gây lệch reconciliation trên React Lexical.
+                let chunk_size = if session.is_webview() && char_count <= 24_000 {
+                    char_count.max(options.chunk_chars).max(512)
+                } else {
+                    options.chunk_chars.max(512)
+                };
                 self.insert_text_bulk(session, text, chunk_size, timeout)
                     .await
             }
@@ -1058,6 +1064,7 @@ impl HumanInteractionDriver {
         }
 
         if state.editor_kind == "quill" || state.editor_kind == "contenteditable" {
+            let char_count = text.chars().count();
             let strategies: &[(&str, u64)] = if state.editor_kind == "quill" {
                 &[
                     ("quill_fragment", 60),
@@ -1066,20 +1073,23 @@ impl HumanInteractionDriver {
                     ("raw_text_content", 30),
                 ]
             } else {
+                // Trên non-Quill contenteditable (vd React Lexical của Gemini mới), ưu tiên `paste_event`
+                // trước `execCommand('insertText')` để không bị mất ký tự cuối khi dán văn bản dài.
                 &[
-                    ("exec_command_insert", 60),
-                    ("paste_event", 80),
-                    ("raw_text_content", 30),
+                    ("paste_event", 100),
+                    ("exec_command_insert", 80),
+                    ("raw_text_content", 40),
                 ]
             };
 
-            for (strat, wait_ms) in strategies {
+            for (strat, base_wait_ms) in strategies {
                 // Luôn xóa sạch trước mỗi lớp fallback để tuyệt đối không nối đuôi `head+tail` hay nhân đôi `2x`.
                 self.clear_selector_value(session, selector, timeout)
                     .await?;
                 self.apply_contenteditable_strategy(session, selector, text, strat, timeout)
                     .await?;
-                tokio::time::sleep(Duration::from_millis(*wait_ms)).await;
+                let wait_ms = contenteditable_settle_wait_ms(*base_wait_ms, char_count);
+                tokio::time::sleep(Duration::from_millis(wait_ms)).await;
                 let check = self.read_selector_state(session, selector, timeout).await?;
                 if composer_text_matches(&check.value, text) {
                     return Ok(());
@@ -1088,6 +1098,16 @@ impl HumanInteractionDriver {
         }
 
         Ok(())
+    }
+}
+
+fn contenteditable_settle_wait_ms(base_ms: u64, char_count: usize) -> u64 {
+    if char_count > 10_000 {
+        base_ms + 260
+    } else if char_count > 2_000 {
+        base_ms + 120
+    } else {
+        base_ms
     }
 }
 
@@ -1245,5 +1265,14 @@ mod tests {
             &"x".repeat(10351),
             &"x".repeat(5177)
         ));
+    }
+
+    #[test]
+    fn scales_contenteditable_settle_wait_with_prompt_length() {
+        assert_eq!(contenteditable_settle_wait_ms(80, 120), 80);
+        assert_eq!(contenteditable_settle_wait_ms(80, 2_000), 80);
+        assert_eq!(contenteditable_settle_wait_ms(80, 2_001), 200);
+        assert_eq!(contenteditable_settle_wait_ms(100, 10_000), 220);
+        assert_eq!(contenteditable_settle_wait_ms(100, 17_943), 360);
     }
 }

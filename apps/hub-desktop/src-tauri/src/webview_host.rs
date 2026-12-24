@@ -461,75 +461,7 @@ impl NativeWebviewPage for TauriWebviewPage {
     async fn insert_text(&self, text: &str, timeout: Duration) -> Result<(), HubError> {
         let text_json = serde_json::to_string(text)
             .map_err(|e| HubError::Internal(format!("Serialize text lỗi: {e}")))?;
-        let js = format!(
-            r#"(() => {{
-  const text = {text_json};
-  const el = document.activeElement;
-  if (!el) return false;
-  if (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT') {{
-    const before = el.value || '';
-    let inserted = false;
-    try {{ inserted = document.execCommand('insertText', false, text); }} catch {{}}
-    if (!inserted || (el.value || '') === before) {{
-      const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
-      const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
-      const start = typeof el.selectionStart === 'number' ? el.selectionStart : before.length;
-      const end = typeof el.selectionEnd === 'number' ? el.selectionEnd : before.length;
-      const next = before.slice(0, start) + text + before.slice(end);
-      if (setter) setter.call(el, next);
-      else el.value = next;
-      const caret = start + text.length;
-      try {{ el.setSelectionRange(caret, caret); }} catch {{}}
-      el.dispatchEvent(new InputEvent('input', {{ bubbles: true, inputType: 'insertText', data: text }}));
-      el.dispatchEvent(new Event('change', {{ bubbles: true }}));
-    }}
-    return true;
-  }}
-  // Chuẩn hóa bỏ xuống dòng/zero-width để `<p><br></p>` rỗng không bị tính sai beforeLen=1.
-  const normVisible = (s) => String(s || '').replace(/[\r\n\u200B\uFEFF]/g, '');
-  const readVis = () => normVisible(el.textContent || el.innerText || '');
-  const beforeVis = readVis();
-  const expectedVisGain = normVisible(text).length;
-  const minGain = expectedVisGain > 0 ? Math.min(expectedVisGain, 16) : 0;
-  let execOk = false;
-  try {{ execOk = Boolean(document.execCommand('insertText', false, text)); }} catch {{}}
-  let afterVis = readVis();
-  if (
-    expectedVisGain === 0
-      ? execOk
-      : (afterVis.length >= beforeVis.length + minGain || (execOk && afterVis !== beforeVis))
-  ) {{
-    return true;
-  }}
-  let pasteHandled = false;
-  try {{
-    const dt = new DataTransfer();
-    dt.setData('text/plain', text);
-    const pasteEvt = new ClipboardEvent('paste', {{ bubbles: true, cancelable: true, clipboardData: dt }});
-    pasteHandled = !el.dispatchEvent(pasteEvt);
-  }} catch {{}}
-  afterVis = readVis();
-  if (
-    pasteHandled ||
-    (expectedVisGain > 0 && afterVis.length >= beforeVis.length + minGain)
-  ) {{
-    return true;
-  }}
-  el.textContent = (el.textContent || '') + text;
-  try {{
-    const selObj = window.getSelection();
-    if (selObj) {{
-      const range = document.createRange();
-      range.selectNodeContents(el);
-      range.collapse(false);
-      selObj.removeAllRanges();
-      selObj.addRange(range);
-    }}
-  }} catch {{}}
-  el.dispatchEvent(new InputEvent('input', {{ bubbles: true, inputType: 'insertText', data: text }}));
-  return true;
-}})()"#
-        );
+        let js = build_webview_insert_text_js(&text_json);
         let _ = self.eval_value(&js, timeout).await?;
         Ok(())
     }
@@ -1865,6 +1797,98 @@ impl ManagedBrowserController for HybridDesktopHost {
     }
 }
 
+fn build_webview_insert_text_js(text_json: &str) -> String {
+    format!(
+        r#"(() => {{
+  const text = {text_json};
+  const el = document.activeElement;
+  if (!el) return false;
+  if (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT') {{
+    const before = el.value || '';
+    let inserted = false;
+    try {{ inserted = document.execCommand('insertText', false, text); }} catch {{}}
+    if (!inserted || (el.value || '') === before) {{
+      const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+      const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+      const start = typeof el.selectionStart === 'number' ? el.selectionStart : before.length;
+      const end = typeof el.selectionEnd === 'number' ? el.selectionEnd : before.length;
+      const next = before.slice(0, start) + text + before.slice(end);
+      if (setter) setter.call(el, next);
+      else el.value = next;
+      const caret = start + text.length;
+      try {{ el.setSelectionRange(caret, caret); }} catch {{}}
+      el.dispatchEvent(new InputEvent('input', {{ bubbles: true, inputType: 'insertText', data: text }}));
+      el.dispatchEvent(new Event('change', {{ bubbles: true }}));
+    }}
+    return true;
+  }}
+  // Chuẩn hóa bỏ xuống dòng/zero-width để `<p><br></p>` rỗng không bị tính sai beforeLen=1.
+  const normVisible = (s) => String(s || '').replace(/[\r\n\u200B\uFEFF]/g, '');
+  const readVis = () => normVisible(el.textContent || el.innerText || '');
+  const beforeVis = readVis();
+  const expectedVisGain = normVisible(text).length;
+  const minGain = expectedVisGain > 0 ? Math.min(expectedVisGain, 16) : 0;
+  const isQuill = Boolean(el.classList && el.classList.contains('ql-editor')) || Boolean(el.closest && el.closest('rich-textarea'));
+  // Với React Lexical (non-Quill) khi chèn văn bản dài / nhiều dòng, ưu tiên `paste` trước `execCommand`
+  // để tránh rơi ký tự khi editor reconcile. Chuỗi ngắn / Quill giữ nguyên thứ tự Fix 085.
+  const preferPasteFirst = !isQuill && (expectedVisGain >= 500 || (text.includes('\n') && expectedVisGain >= 120));
+  const tryExec = () => {{
+    let execOk = false;
+    try {{ execOk = Boolean(document.execCommand('insertText', false, text)); }} catch {{}}
+    const afterVis = readVis();
+    return {{
+      ok: expectedVisGain === 0
+        ? execOk
+        : (afterVis.length >= beforeVis.length + minGain || (execOk && afterVis !== beforeVis)),
+      changed: afterVis !== beforeVis,
+    }};
+  }};
+  const tryPaste = () => {{
+    let pasteHandled = false;
+    try {{
+      const dt = new DataTransfer();
+      dt.setData('text/plain', text);
+      const pasteEvt = new ClipboardEvent('paste', {{ bubbles: true, cancelable: true, clipboardData: dt }});
+      pasteHandled = !el.dispatchEvent(pasteEvt);
+    }} catch {{}}
+    const afterVis = readVis();
+    return {{
+      ok: pasteHandled || (expectedVisGain > 0 && afterVis.length >= beforeVis.length + minGain),
+      changed: afterVis !== beforeVis,
+    }};
+  }};
+  if (preferPasteFirst) {{
+    const pasteRes = tryPaste();
+    if (pasteRes.ok) return true;
+    if (!pasteRes.changed) {{
+      const execRes = tryExec();
+      if (execRes.ok || execRes.changed) return true;
+    }} else {{
+      return true;
+    }}
+  }} else {{
+    const execRes = tryExec();
+    if (execRes.ok) return true;
+    const pasteRes = tryPaste();
+    if (pasteRes.ok) return true;
+  }}
+  el.textContent = (el.textContent || '') + text;
+  try {{
+    const selObj = window.getSelection();
+    if (selObj) {{
+      const range = document.createRange();
+      range.selectNodeContents(el);
+      range.collapse(false);
+      selObj.removeAllRanges();
+      selObj.addRange(range);
+    }}
+  }} catch {{}}
+  el.dispatchEvent(new InputEvent('input', {{ bubbles: true, inputType: 'insertText', data: text }}));
+  return true;
+}})()"#
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1946,5 +1970,19 @@ mod tests {
             ..src
         };
         assert!(portable_cookie_to_tauri(&missing_domain).is_none());
+    }
+
+    #[test]
+    fn webview_insert_text_js_prefers_paste_for_long_lexical_and_keeps_fix_085_guards() {
+        let js = build_webview_insert_text_js("\"hello\"");
+        assert!(js.contains("const normVisible = (s) =>"));
+        assert!(
+            js.contains("const minGain = expectedVisGain > 0 ? Math.min(expectedVisGain, 16) : 0;")
+        );
+        assert!(js.contains(
+            "const isQuill = Boolean(el.classList && el.classList.contains('ql-editor'))"
+        ));
+        assert!(js.contains("const preferPasteFirst = !isQuill && (expectedVisGain >= 500 || (text.includes('\\n') && expectedVisGain >= 120));"));
+        assert!(js.contains("range.collapse(false);"));
     }
 }
