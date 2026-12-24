@@ -1,4 +1,5 @@
-import { Fragment, useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { PaginationBar } from "../components/PaginationBar";
 import {
   ChevronDown,
@@ -10,12 +11,15 @@ import {
   FolderOpen,
   KeyRound,
   LogOut,
+  MoreHorizontal,
   Pencil,
   Play,
   Plus,
   RefreshCw,
   Save,
   Search,
+  Server,
+  Sparkles,
   Trash2,
   X,
 } from "lucide-react";
@@ -105,6 +109,210 @@ function parentDirOf(filePath: string): string {
   return idx > 0 ? filePath.slice(0, idx) : filePath;
 }
 
+function EcoToggle({
+  checked,
+  onChange,
+  label,
+}: {
+  checked: boolean;
+  onChange: (next: boolean) => void;
+  label: string;
+}) {
+  return (
+    <button
+      type="button"
+      role="switch"
+      aria-checked={checked}
+      aria-label={label}
+      className={`ui-switch ${checked ? "checked" : ""}`}
+      onClick={() => onChange(!checked)}
+    >
+      <span className="ui-switch-thumb" />
+    </button>
+  );
+}
+
+function McpOverflowMenu({
+  server,
+  oauth,
+  testing,
+  oauthStarting,
+  anchorRect,
+  onClose,
+  onTest,
+  onEdit,
+  onOAuthLogin,
+  onOAuthLogout,
+  onDelete,
+}: {
+  server: McpServer;
+  oauth: McpOAuthStatus | null;
+  testing: boolean;
+  oauthStarting: boolean;
+  anchorRect: DOMRect;
+  onClose: () => void;
+  onTest: () => void;
+  onEdit: () => void;
+  onOAuthLogin: () => void;
+  onOAuthLogout: () => void;
+  onDelete: () => void;
+}) {
+  const { lang, t } = useI18n();
+  const isVi = lang === "vi";
+  const menuRef = useRef<HTMLDivElement | null>(null);
+  const [pos, setPos] = useState<{ left: number; top: number }>({
+    left: anchorRect.right - 210,
+    top: anchorRect.bottom + 6,
+  });
+  const [confirmDelete, setConfirmDelete] = useState(false);
+
+  useLayoutEffect(() => {
+    const el = menuRef.current;
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    const pad = 8;
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const left = Math.max(pad, Math.min(anchorRect.right - rect.width, vw - rect.width - pad));
+    const preferTop = anchorRect.bottom + 6;
+    const top =
+      preferTop + rect.height > vh - pad
+        ? Math.max(pad, anchorRect.top - rect.height - 6)
+        : preferTop;
+    setPos({ left, top });
+  }, [anchorRect]);
+
+  useEffect(() => {
+    const onPointerDown = (e: MouseEvent) => {
+      if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
+        onClose();
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        onClose();
+      }
+    };
+    const onScrollOrResize = () => onClose();
+    window.addEventListener("mousedown", onPointerDown, true);
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("resize", onScrollOrResize);
+    window.addEventListener("scroll", onScrollOrResize, true);
+    return () => {
+      window.removeEventListener("mousedown", onPointerDown, true);
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("resize", onScrollOrResize);
+      window.removeEventListener("scroll", onScrollOrResize, true);
+    };
+  }, [onClose]);
+
+  return createPortal(
+    <div
+      ref={menuRef}
+      className="thread-ctx-menu"
+      role="menu"
+      style={{ left: pos.left, top: pos.top }}
+      onMouseDown={(e) => e.stopPropagation()}
+    >
+      <button
+        type="button"
+        role="menuitem"
+        className="thread-ctx-item"
+        disabled={testing}
+        onClick={() => {
+          onTest();
+          onClose();
+        }}
+      >
+        <span className="thread-ctx-item-left">
+          <Play size={14} />
+          <span>{testing ? t("ecosystem.testing") : t("ecosystem.test")}</span>
+        </span>
+      </button>
+
+      <button
+        type="button"
+        role="menuitem"
+        className="thread-ctx-item"
+        onClick={() => {
+          onEdit();
+          onClose();
+        }}
+      >
+        <span className="thread-ctx-item-left">
+          <Pencil size={14} />
+          <span>{t("ecosystem.edit")}</span>
+        </span>
+      </button>
+
+      {server.transport === "http" &&
+        (oauth?.state === "connected" ? (
+          <button
+            type="button"
+            role="menuitem"
+            className="thread-ctx-item"
+            onClick={() => {
+              onOAuthLogout();
+              onClose();
+            }}
+          >
+            <span className="thread-ctx-item-left">
+              <LogOut size={14} />
+              <span>{t("ecosystem.oauthLogout")}</span>
+            </span>
+          </button>
+        ) : (
+          <button
+            type="button"
+            role="menuitem"
+            className="thread-ctx-item"
+            disabled={oauthStarting}
+            onClick={() => {
+              onOAuthLogin();
+              onClose();
+            }}
+          >
+            <span className="thread-ctx-item-left">
+              <KeyRound size={14} />
+              <span>{oauthStarting ? t("ecosystem.oauthStarting") : t("ecosystem.oauthLogin")}</span>
+            </span>
+          </button>
+        ))}
+
+      <div className="thread-ctx-sep" role="separator" />
+
+      <button
+        type="button"
+        role="menuitem"
+        className={`thread-ctx-item is-danger ${confirmDelete ? "is-confirm" : ""}`}
+        onClick={() => {
+          if (!confirmDelete) {
+            setConfirmDelete(true);
+            return;
+          }
+          onDelete();
+          onClose();
+        }}
+      >
+        <span className="thread-ctx-item-left">
+          <Trash2 size={14} />
+          <span>
+            {confirmDelete
+              ? isVi
+                ? `Xác nhận xóa "${server.name}"`
+                : `Confirm delete "${server.name}"`
+              : isVi
+                ? "Xóa server"
+                : "Delete server"}
+          </span>
+        </span>
+      </button>
+    </div>,
+    document.body,
+  );
+}
+
 export function EcosystemPage({
   notify,
   embeddedSection,
@@ -121,9 +329,13 @@ export function EcosystemPage({
     if (embeddedSection) setTab(embeddedSection);
   }, [embeddedSection]);
   const [mcpPage, setMcpPage] = useState(1);
-  const [mcpPageSize, setMcpPageSize] = useState(10);
+  const [mcpPageSize, setMcpPageSize] = useState(12);
   const [skillPage, setSkillPage] = useState(1);
-  const [skillPageSize, setSkillPageSize] = useState(10);
+  const [skillPageSize, setSkillPageSize] = useState(20);
+  const [mcpSubTab, setMcpSubTab] = useState<"servers" | "import">("servers");
+  const [mcpSearch, setMcpSearch] = useState("");
+  const [mcpMenu, setMcpMenu] = useState<{ name: string; rect: DOMRect } | null>(null);
+  const [skillsSubTab, setSkillsSubTab] = useState<"library" | "dirs" | "preview">("library");
 
   // MCP state
   const [servers, setServers] = useState<McpServer[]>([]);
@@ -132,7 +344,6 @@ export function EcosystemPage({
   const [testingName, setTestingName] = useState<string | null>(null);
   const [expandedToolsName, setExpandedToolsName] = useState<string | null>(null);
   const [toolSearch, setToolSearch] = useState("");
-  const [confirmDeleteName, setConfirmDeleteName] = useState<string | null>(null);
   const [oauthStartingName, setOauthStartingName] = useState<string | null>(null);
   const [oauthPanelName, setOauthPanelName] = useState<string | null>(null);
   const [oauthLiveStatus, setOauthLiveStatus] = useState<Record<string, McpOAuthStatus>>({});
@@ -144,7 +355,6 @@ export function EcosystemPage({
   const [oauthBusy, setOauthBusy] = useState(false);
   const [mcpForm, setMcpForm] = useState<McpFormState | null>(null);
   const [savingMcp, setSavingMcp] = useState(false);
-  const [showRawImport, setShowRawImport] = useState(false);
   const [importJson, setImportJson] = useState("");
 
   // Personalization state
@@ -162,7 +372,6 @@ export function EcosystemPage({
   const [extraDirInput, setExtraDirInput] = useState("");
   const [skillQuery, setSkillQuery] = useState("");
   const [skillFilter, setSkillFilter] = useState<SkillSourceFilter>("all");
-  const [showSkillPreview, setShowSkillPreview] = useState(true);
 
   const load = async () => {
     try {
@@ -189,7 +398,7 @@ export function EcosystemPage({
   const lastFocusRef = useRef(0);
   useEffect(() => {
     const onFocus = () => {
-      if (mcpForm || showRawImport) return;
+      if (mcpForm) return;
       const now = Date.now();
       if (now - lastFocusRef.current < 5000) return;
       lastFocusRef.current = now;
@@ -198,6 +407,18 @@ export function EcosystemPage({
     window.addEventListener("focus", onFocus);
     return () => window.removeEventListener("focus", onFocus);
   });
+
+  useEffect(() => {
+    if (!mcpForm) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        setMcpForm(null);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [mcpForm]);
 
   const saveMcpForm = async () => {
     if (!mcpForm) return;
@@ -432,10 +653,50 @@ export function EcosystemPage({
     });
   }, [skills, skillQuery, skillFilter]);
 
+  const filteredServers = useMemo(() => {
+    const q = mcpSearch.trim().toLowerCase();
+    if (!q) return servers;
+    return servers.filter((s) => {
+      const cmd = s.transport === "http" ? (s.url ?? "") : `${s.command ?? ""} ${s.args.join(" ")}`;
+      return (
+        s.name.toLowerCase().includes(q) ||
+        cmd.toLowerCase().includes(q) ||
+        (s.cwd ?? "").toLowerCase().includes(q)
+      );
+    });
+  }, [servers, mcpSearch]);
+
+  const externalNewCount = useMemo(() => {
+    let count = 0;
+    for (const src of externalSources) {
+      for (const sv of src.servers) {
+        if (!sv.alreadyInstalled) count += 1;
+      }
+    }
+    return count;
+  }, [externalSources]);
+
+  const skillCounts = useMemo(() => {
+    const counts: Record<SkillSourceFilter, number> = {
+      all: 0,
+      workspace: 0,
+      hub: 0,
+      codex: 0,
+      custom: 0,
+    };
+    for (const sk of skills?.skills ?? []) {
+      counts.all += 1;
+      if (sk.source === "workspace" || sk.source === "hub" || sk.source === "codex" || sk.source === "custom") {
+        counts[sk.source] += 1;
+      }
+    }
+    return counts;
+  }, [skills]);
+
   const pagedServers = useMemo(() => {
     const start = (mcpPage - 1) * mcpPageSize;
-    return servers.slice(start, start + mcpPageSize);
-  }, [servers, mcpPage, mcpPageSize]);
+    return filteredServers.slice(start, start + mcpPageSize);
+  }, [filteredServers, mcpPage, mcpPageSize]);
 
   const pagedSkills = useMemo(() => {
     const start = (skillPage - 1) * skillPageSize;
@@ -443,6 +704,48 @@ export function EcosystemPage({
   }, [visibleSkills, skillPage, skillPageSize]);
 
   const activeSkillsCount = (skills?.skills ?? []).filter((s) => s.enabled).length;
+  const activeMenuServer = useMemo(
+    () => (mcpMenu ? servers.find((x) => x.name === mcpMenu.name) ?? null : null),
+    [mcpMenu, servers],
+  );
+
+  const runTestMcp = async (name: string) => {
+    setTestingName(name);
+    try {
+      const res = await hubApi.testMcp(name);
+      setInspectMap((prev) => ({ ...prev, [name]: res }));
+      if (res.ok && (res.toolDetails?.length ?? res.tools.length) > 0) {
+        setExpandedToolsName(name);
+      }
+      notify(
+        res.ok
+          ? t("ecosystem.mcpTestOk").replace("{name}", name).replace("{n}", String(res.tools.length))
+          : t("ecosystem.mcpTestErr").replace("{name}", name).replace("{e}", res.error ?? ""),
+      );
+      await load();
+    } finally {
+      setTestingName(null);
+    }
+  };
+
+  const runLogoutOAuth = async (name: string) => {
+    try {
+      await hubApi.logoutMcpOAuth(name);
+      setOauthLiveStatus((prev) => {
+        const next = { ...prev };
+        delete next[name];
+        return next;
+      });
+      notify(t("ecosystem.oauthLogoutMsg").replace("{name}", name));
+      await load();
+    } catch (e) {
+      notify(
+        t("ecosystem.oauthErrMsg")
+          .replace("{name}", name)
+          .replace("{e}", (e as Error).message),
+      );
+    }
+  };
 
   return (
     <div className={embedded ? "settings-embedded-body" : "page-container"}>
@@ -473,401 +776,169 @@ export function EcosystemPage({
       )}
 
       {tab === "mcp" && (
-        <>
-          <div className="between" style={{ flexWrap: "wrap", gap: 8 }}>
-            <div style={{ fontSize: 13, color: "var(--color-text-secondary)" }}>
-              {t("ecosystem.mcpDescPrefix")} <span className="mono">~/.codex/config.toml</span>{" "}
-              {t("ecosystem.mcpDescSuffix")}
-            </div>
-            <div className="row" style={{ gap: 8 }}>
-              <button
-                className="btn"
-                onClick={async () => {
-                  try {
-                    const res = await hubApi.openMcpConfig();
-                    notify(res.message);
-                  } catch (e) {
-                    notify(t("ecosystem.openConfigErr").replace("{e}", (e as Error).message));
-                  }
-                }}
-              >
-                <FileCode2 size={14} /> {t("ecosystem.openConfig")}
-              </button>
-              <button className="btn primary" onClick={() => setMcpForm(emptyMcpForm())}>
-                <Plus size={14} /> {t("ecosystem.addMcp")}
-              </button>
-            </div>
+        <div className="asst-settings-stack">
+          <div
+            className="asst-settings-tabs"
+            role="tablist"
+            aria-label={isVi ? "Mục quản lý MCP" : "MCP sections"}
+          >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={mcpSubTab === "servers"}
+              className={`asst-settings-tab ${mcpSubTab === "servers" ? "active" : ""}`}
+              onClick={() => setMcpSubTab("servers")}
+            >
+              <Server size={14} />
+              <span>{isVi ? "Máy chủ" : "Servers"}</span>
+              <span className="asst-settings-count">{servers.length}</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={mcpSubTab === "import"}
+              className={`asst-settings-tab ${mcpSubTab === "import" ? "active" : ""}`}
+              onClick={() => setMcpSubTab("import")}
+            >
+              <Download size={14} />
+              <span>{isVi ? "Nhập & Nguồn ngoài" : "Import & External"}</span>
+              {externalNewCount > 0 && (
+                <span className="asst-settings-count">{externalNewCount}</span>
+              )}
+            </button>
           </div>
 
-          {mcpForm && (
-            <div
-              className="card"
-              style={{
-                display: "flex",
-                flexDirection: "column",
-                gap: 10,
-                border: "1px solid var(--color-accent)",
-              }}
-            >
-              <div className="between">
-                <strong>
-                  {mcpForm.mode === "edit"
-                    ? t("ecosystem.editMcpTitle").replace("{name}", mcpForm.name)
-                    : t("ecosystem.addMcpTitle")}
-                </strong>
-                <button className="btn" onClick={() => setMcpForm(null)}>
-                  <X size={13} /> {t("ecosystem.close")}
-                </button>
-              </div>
-              <div className="row" style={{ flexWrap: "wrap", gap: 8 }}>
-                <label style={{ display: "flex", flexDirection: "column", gap: 4, width: 190 }}>
-                  <span style={{ fontSize: 11, color: "var(--color-text-secondary)" }}>
-                    {t("ecosystem.serverName")}
-                  </span>
+          {mcpSubTab === "servers" && (
+            <div className="asst-settings-panel">
+              <div className="eco-toolbar">
+                <div className="eco-search-wrap">
+                  <Search size={14} className="eco-search-icon" />
                   <input
-                    className="input mono"
-                    disabled={mcpForm.mode === "edit"}
-                    placeholder="docs-server"
-                    value={mcpForm.name}
-                    onChange={(e) => setMcpForm({ ...mcpForm, name: e.target.value })}
+                    className="input eco-search-input"
+                    placeholder={isVi ? "Tìm server, command hoặc URL..." : "Search server, command or URL..."}
+                    value={mcpSearch}
+                    onChange={(e) => {
+                      setMcpSearch(e.target.value);
+                      setMcpPage(1);
+                    }}
                   />
-                </label>
-                <label style={{ display: "flex", flexDirection: "column", gap: 4, width: 110 }}>
-                  <span style={{ fontSize: 11, color: "var(--color-text-secondary)" }}>
-                    {t("ecosystem.transport")}
-                  </span>
-                  <select
-                    className="select"
-                    value={mcpForm.transport}
-                    onChange={(e) =>
-                      setMcpForm({ ...mcpForm, transport: e.target.value as "stdio" | "http" })
-                    }
-                  >
-                    <option value="stdio">stdio</option>
-                    <option value="http">http</option>
-                  </select>
-                </label>
-                <label style={{ display: "flex", flexDirection: "column", gap: 4, width: 110 }}>
-                  <span style={{ fontSize: 11, color: "var(--color-text-secondary)" }}>
-                    {t("ecosystem.policy")}
-                  </span>
-                  <select
-                    className="select"
-                    value={mcpForm.policy}
-                    onChange={(e) =>
-                      setMcpForm({
-                        ...mcpForm,
-                        policy: e.target.value as "ask" | "allow" | "deny",
-                      })
-                    }
-                  >
-                    <option value="ask">ask</option>
-                    <option value="allow">allow</option>
-                    <option value="deny">deny</option>
-                  </select>
-                </label>
-                <label style={{ display: "flex", flexDirection: "column", gap: 4, width: 110 }}>
-                  <span style={{ fontSize: 11, color: "var(--color-text-secondary)" }}>
-                    {t("ecosystem.timeout")}
-                  </span>
-                  <input
-                    className="input mono"
-                    type="number"
-                    min={1}
-                    placeholder="10"
-                    value={mcpForm.timeoutSec}
-                    onChange={(e) => setMcpForm({ ...mcpForm, timeoutSec: e.target.value })}
-                  />
-                </label>
-                <label
-                  className="row"
-                  style={{ gap: 6, marginTop: 18, fontSize: 13, cursor: "pointer" }}
-                >
-                  <input
-                    type="checkbox"
-                    checked={mcpForm.enabled}
-                    onChange={(e) => setMcpForm({ ...mcpForm, enabled: e.target.checked })}
-                  />
-                  {t("ecosystem.enableServer")}
-                </label>
-              </div>
-
-              {mcpForm.transport === "stdio" ? (
-                <>
-                  <div className="row" style={{ flexWrap: "wrap", gap: 8 }}>
-                    <label
-                      style={{ display: "flex", flexDirection: "column", gap: 4, flex: 1, minWidth: 200 }}
+                  {mcpSearch && (
+                    <button
+                      type="button"
+                      className="settings-search-clear"
+                      aria-label={isVi ? "Xóa tìm kiếm" : "Clear search"}
+                      onClick={() => {
+                        setMcpSearch("");
+                        setMcpPage(1);
+                      }}
                     >
-                      <span style={{ fontSize: 11, color: "var(--color-text-secondary)" }}>
-                        {t("ecosystem.command")}
-                      </span>
-                      <input
-                        className="input mono"
-                        placeholder={t("ecosystem.commandPlaceholder")}
-                        value={mcpForm.command}
-                        onChange={(e) => setMcpForm({ ...mcpForm, command: e.target.value })}
-                      />
-                    </label>
-                    <label
-                      style={{ display: "flex", flexDirection: "column", gap: 4, flex: 1, minWidth: 200 }}
-                    >
-                      <span style={{ fontSize: 11, color: "var(--color-text-secondary)" }}>
-                        {t("ecosystem.cwd")}
-                      </span>
-                      <input
-                        className="input mono"
-                        placeholder="/Users/..."
-                        value={mcpForm.cwd}
-                        onChange={(e) => setMcpForm({ ...mcpForm, cwd: e.target.value })}
-                      />
-                    </label>
-                  </div>
-                  <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-                    <span style={{ fontSize: 11, color: "var(--color-text-secondary)" }}>
-                      {t("ecosystem.argsLabel")}
-                    </span>
-                    <textarea
-                      className="input mono"
-                      rows={3}
-                      placeholder={"-y\n@modelcontextprotocol/server-filesystem\n/path/with spaces"}
-                      value={mcpForm.argsText}
-                      onChange={(e) => setMcpForm({ ...mcpForm, argsText: e.target.value })}
-                    />
-                  </label>
-                  <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                    <div className="between">
-                      <span style={{ fontSize: 12, color: "var(--color-text-secondary)" }}>
-                        {t("ecosystem.envLabel")} <span className="mono">••••••</span>{" "}
-                        {t("ecosystem.envKeepMask")}
-                      </span>
-                      <button
-                        className="btn"
-                        type="button"
-                        onClick={() =>
-                          setMcpForm({
-                            ...mcpForm,
-                            envRows: [...mcpForm.envRows, { id: kvSeq++, key: "", value: "" }],
-                          })
-                        }
-                      >
-                        <Plus size={12} /> {t("ecosystem.addVar")}
-                      </button>
-                    </div>
-                    {mcpForm.envRows.map((row) => (
-                      <div key={row.id} className="row" style={{ gap: 6 }}>
-                        <input
-                          className="input mono"
-                          placeholder="KEY"
-                          value={row.key}
-                          onChange={(e) => updateKvRow("envRows", row.id, { key: e.target.value })}
-                          style={{ width: 200 }}
-                        />
-                        <input
-                          className="input mono"
-                          placeholder="value"
-                          value={row.value}
-                          onChange={(e) => updateKvRow("envRows", row.id, { value: e.target.value })}
-                          style={{ flex: 1 }}
-                        />
-                        <button
-                          className="btn"
-                          type="button"
-                          onClick={() =>
-                            setMcpForm({
-                              ...mcpForm,
-                              envRows: mcpForm.envRows.filter((r) => r.id !== row.id),
-                            })
-                          }
-                        >
-                          <Trash2 size={12} />
-                        </button>
-                      </div>
-                    ))}
-                  </div>
-                </>
-              ) : (
-                <>
-                  <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-                    <span style={{ fontSize: 11, color: "var(--color-text-secondary)" }}>
-                      {t("ecosystem.urlLabel")}
-                    </span>
-                    <input
-                      className="input mono"
-                      placeholder="https://example.com/mcp"
-                      value={mcpForm.url}
-                      onChange={(e) => setMcpForm({ ...mcpForm, url: e.target.value })}
-                    />
-                  </label>
-                  <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-                    <span style={{ fontSize: 11, color: "var(--color-text-secondary)" }}>
-                      {t("ecosystem.bearerEnvLabel")}
-                    </span>
-                    <input
-                      className="input mono"
-                      placeholder="TRELLO_MCP_TOKEN"
-                      value={mcpForm.bearerTokenEnvVar}
-                      onChange={(e) =>
-                        setMcpForm({ ...mcpForm, bearerTokenEnvVar: e.target.value })
+                      <X size={12} />
+                    </button>
+                  )}
+                </div>
+                <div className="eco-toolbar-actions">
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={async () => {
+                      try {
+                        const res = await hubApi.openMcpConfig();
+                        notify(res.message);
+                      } catch (e) {
+                        notify(t("ecosystem.openConfigErr").replace("{e}", (e as Error).message));
                       }
-                    />
-                  </label>
-                  <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                    <div className="between">
-                      <span style={{ fontSize: 12, color: "var(--color-text-secondary)" }}>
-                        {t("ecosystem.headersLabel")} <span className="mono">••••••</span>{" "}
-                        {t("ecosystem.headersKeepMask")}
-                      </span>
-                      <button
-                        className="btn"
-                        type="button"
-                        onClick={() =>
-                          setMcpForm({
-                            ...mcpForm,
-                            headerRows: [
-                              ...mcpForm.headerRows,
-                              { id: kvSeq++, key: "", value: "" },
-                            ],
-                          })
-                        }
-                      >
-                        <Plus size={12} /> {t("ecosystem.addHeader")}
-                      </button>
+                    }}
+                  >
+                    <FileCode2 size={14} /> {t("ecosystem.openConfig")}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn primary"
+                    onClick={() => setMcpForm(emptyMcpForm())}
+                  >
+                    <Plus size={14} /> {t("ecosystem.addMcp")}
+                  </button>
+                </div>
+              </div>
+
+              <div className="settings-section">
+                <div className="settings-section-head">
+                  <span className="settings-section-label">
+                    {isVi ? "Danh sách MCP Servers" : "Configured MCP Servers"}
+                  </span>
+                  <span className="eco-head-note">
+                    {t("ecosystem.mcpDescPrefix")} <span className="mono">~/.codex/config.toml</span>{" "}
+                    {t("ecosystem.mcpDescSuffix")}
+                  </span>
+                </div>
+
+                <div className="eco-flat-list">
+                  {pagedServers.length === 0 ? (
+                    <div className="providers-empty">
+                      {servers.length === 0 ? (
+                        <>
+                          {t("ecosystem.mcpEmptyPrefix")}{" "}
+                          <span className="mono">~/.codex/config.toml</span>.
+                        </>
+                      ) : isVi ? (
+                        "Không tìm thấy MCP server khớp từ khóa."
+                      ) : (
+                        "No MCP servers match your search."
+                      )}
                     </div>
-                    {mcpForm.headerRows.map((row) => (
-                      <div key={row.id} className="row" style={{ gap: 6 }}>
-                        <input
-                          className="input mono"
-                          placeholder="Authorization"
-                          value={row.key}
-                          onChange={(e) =>
-                            updateKvRow("headerRows", row.id, { key: e.target.value })
-                          }
-                          style={{ width: 200 }}
-                        />
-                        <input
-                          className="input mono"
-                          placeholder="Bearer ..."
-                          value={row.value}
-                          onChange={(e) =>
-                            updateKvRow("headerRows", row.id, { value: e.target.value })
-                          }
-                          style={{ flex: 1 }}
-                        />
-                        <button
-                          className="btn"
-                          type="button"
-                          onClick={() =>
-                            setMcpForm({
-                              ...mcpForm,
-                              headerRows: mcpForm.headerRows.filter((r) => r.id !== row.id),
-                            })
-                          }
-                        >
-                          <Trash2 size={12} />
-                        </button>
-                      </div>
-                    ))}
-                  </div>
-                </>
-              )}
+                  ) : (
+                    pagedServers.map((s) => {
+                      const badge = resolveInspectBadge(s);
+                      const oauth = resolveOAuthStatus(s);
+                      const isOAuthPanelOpen = oauthPanelName === s.name;
+                      const details = resolveToolDetails(s);
+                      const isExpanded = expandedToolsName === s.name;
+                      const q = toolSearch.trim().toLowerCase();
+                      const filteredTools = details.filter(
+                        (tl) =>
+                          !q ||
+                          tl.name.toLowerCase().includes(q) ||
+                          tl.description.toLowerCase().includes(q),
+                      );
+                      const cmdOrUrl =
+                        s.transport === "http"
+                          ? (s.url ?? "")
+                          : `${s.command ?? ""} ${s.args.join(" ")}`.trim();
+                      const oauthBadgeClass =
+                        oauth?.state === "connected"
+                          ? "ready"
+                          : oauth?.state === "pending"
+                            ? "warning"
+                            : oauth?.state === "expired"
+                              ? "error"
+                              : "neutral";
 
-              <div className="row" style={{ justifyContent: "flex-end", gap: 8 }}>
-                <button className="btn" onClick={() => setMcpForm(null)}>
-                  {t("common.cancel")}
-                </button>
-                <button
-                  className="btn primary"
-                  disabled={savingMcp}
-                  onClick={() => void saveMcpForm()}
-                >
-                  <Save size={14} /> {savingMcp ? t("ecosystem.saving") : t("ecosystem.saveMcp")}
-                </button>
-              </div>
-            </div>
-          )}
-
-          <div className="card table-wrap">
-            {servers.length === 0 ? (
-              <div style={{ fontSize: 13, color: "var(--color-text-secondary)" }}>
-                {t("ecosystem.mcpEmptyPrefix")} <span className="mono">~/.codex/config.toml</span>.
-              </div>
-            ) : (
-              <table className="table">
-                <thead>
-                  <tr>
-                    <th>{t("ecosystem.colServer")}</th>
-                    <th>{t("ecosystem.transport")}</th>
-                    <th>{t("ecosystem.colCommandUrl")}</th>
-                    <th>{t("ecosystem.policy")}</th>
-                    <th>{t("ecosystem.colEnabled")}</th>
-                    <th>{t("ecosystem.colActions")}</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {pagedServers.map((s) => {
-                    const badge = resolveInspectBadge(s);
-                    const oauth = resolveOAuthStatus(s);
-                    const isOAuthPanelOpen = oauthPanelName === s.name;
-                    const details = resolveToolDetails(s);
-                    const isExpanded = expandedToolsName === s.name;
-                    const q = toolSearch.trim().toLowerCase();
-                    const filteredTools = details.filter(
-                      (tl) =>
-                        !q ||
-                        tl.name.toLowerCase().includes(q) ||
-                        tl.description.toLowerCase().includes(q),
-                    );
-                    return (
-                      <Fragment key={s.name}>
-                        <tr>
-                          <td className="mono">
-                            <div style={{ fontWeight: 600 }}>{s.name}</div>
-                            {s.cwd && (
-                              <div style={{ fontSize: 11, color: "var(--color-text-tertiary)" }}>
-                                cwd: {s.cwd}
-                              </div>
-                            )}
-                          </td>
-                          <td>
-                            <span className="badge neutral">{s.transport}</span>
-                          </td>
-                          <td className="mono eco-cmd-cell" title={s.transport === "http" ? s.url ?? "" : `${s.command ?? ""} ${s.args.join(" ")}`.trim()}>
-                            {s.transport === "http"
-                              ? s.url
-                              : `${s.command ?? ""} ${s.args.join(" ")}`.trim()}
-                            {badge && (
-                              <div
-                                style={{
-                                  fontSize: 11,
-                                  color: badge.ok ? "var(--color-accent)" : "var(--color-danger)",
-                                  marginTop: 2,
-                                }}
-                              >
-                                {badge.ok
-                                  ? `OK · ${badge.latencyMs}ms · ${badge.count} tools`
-                                  : t("ecosystem.mcpErrShort").replace("{e}", badge.error ?? "")}
-                              </div>
-                            )}
-                            {s.transport === "http" && (s.bearerTokenEnvVar || oauth) && (
-                              <div className="row" style={{ gap: 6, flexWrap: "wrap", marginTop: 4 }}>
-                                {s.bearerTokenEnvVar && (
-                                  <span className="badge neutral mono" style={{ fontSize: 10 }}>
+                      return (
+                        <div key={s.name} className={`eco-mcp-item ${!s.enabled ? "is-dim" : ""}`}>
+                          <div className="eco-mcp-row">
+                            <div className="eco-mcp-info">
+                              <div className="eco-mcp-title-line">
+                                <span className="eco-mcp-name mono">{s.name}</span>
+                                <span className="badge neutral">{s.transport}</span>
+                                {badge && (
+                                  <span
+                                    className={`badge ${badge.ok ? "ready" : "error"}`}
+                                    title={badge.error ?? undefined}
+                                  >
+                                    {badge.ok
+                                      ? `OK · ${badge.latencyMs}ms · ${badge.count} tools`
+                                      : isVi
+                                        ? "Lỗi kiểm thử"
+                                        : "Inspect failed"}
+                                  </span>
+                                )}
+                                {s.transport === "http" && s.bearerTokenEnvVar && (
+                                  <span className="badge neutral mono">
                                     env: {s.bearerTokenEnvVar}
                                   </span>
                                 )}
-                                {oauth && oauth.state !== "none" && (
-                                  <span
-                                    className={`badge ${
-                                      oauth.state === "connected"
-                                        ? "ok"
-                                        : oauth.state === "pending"
-                                          ? "warn"
-                                          : oauth.state === "expired"
-                                            ? "danger"
-                                            : "neutral"
-                                    }`}
-                                    style={{ fontSize: 10 }}
-                                  >
+                                {s.transport === "http" && oauth && oauth.state !== "none" && (
+                                  <span className={`badge ${oauthBadgeClass}`}>
                                     {oauth.state === "connected"
                                       ? t("ecosystem.oauthConnected")
                                       : oauth.state === "pending"
@@ -878,484 +949,374 @@ export function EcosystemPage({
                                   </span>
                                 )}
                               </div>
-                            )}
-                          </td>
-                          <td>
-                            <select
-                              className="select"
-                              value={s.policy}
-                              onChange={async (e) => {
-                                await hubApi.setMcpPolicy(
-                                  s.name,
-                                  e.target.value as "ask" | "allow" | "deny",
-                                );
-                                await load();
-                              }}
-                            >
-                              <option value="ask">ask</option>
-                              <option value="allow">allow</option>
-                              <option value="deny">deny</option>
-                            </select>
-                          </td>
-                          <td>
-                            <input
-                              type="checkbox"
-                              checked={s.enabled}
-                              onChange={async (e) => {
-                                await hubApi.toggleMcp(s.name, e.target.checked);
-                                await load();
-                              }}
-                            />
-                          </td>
-                          <td>
-                            <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
+                              <div className="eco-mcp-sub mono" title={cmdOrUrl}>
+                                {cmdOrUrl || "—"}
+                                {s.cwd ? ` · cwd: ${s.cwd}` : ""}
+                              </div>
+                            </div>
+
+                            <div className="eco-mcp-controls">
                               {details.length > 0 && (
                                 <button
-                                  className="btn"
+                                  type="button"
+                                  className="btn eco-compact-btn"
                                   onClick={() => {
                                     setToolSearch("");
                                     setExpandedToolsName(isExpanded ? null : s.name);
                                   }}
                                 >
                                   {isExpanded ? (
+                                    <ChevronDown size={13} />
+                                  ) : (
+                                    <ChevronRight size={13} />
+                                  )}
+                                  <span>
+                                    {t("ecosystem.toolsBtn").replace("{n}", String(details.length))}
+                                  </span>
+                                </button>
+                              )}
+                              {s.transport === "http" && oauth?.state !== "connected" && (
+                                <button
+                                  type="button"
+                                  className="btn eco-compact-btn"
+                                  disabled={oauthStartingName === s.name}
+                                  onClick={() => void startOAuth(s.name, false)}
+                                >
+                                  <KeyRound size={12} />
+                                  <span>
+                                    {oauthStartingName === s.name
+                                      ? t("ecosystem.oauthStarting")
+                                      : t("ecosystem.oauthLogin")}
+                                  </span>
+                                </button>
+                              )}
+                              <select
+                                className="select eco-policy-select"
+                                aria-label={`${s.name} policy`}
+                                value={s.policy}
+                                onChange={async (e) => {
+                                  await hubApi.setMcpPolicy(
+                                    s.name,
+                                    e.target.value as "ask" | "allow" | "deny",
+                                  );
+                                  await load();
+                                }}
+                              >
+                                <option value="ask">ask</option>
+                                <option value="allow">allow</option>
+                                <option value="deny">deny</option>
+                              </select>
+                              <EcoToggle
+                                checked={s.enabled}
+                                label={s.name}
+                                onChange={async (next) => {
+                                  await hubApi.toggleMcp(s.name, next);
+                                  await load();
+                                }}
+                              />
+                              <button
+                                type="button"
+                                className="btn providers-more-btn"
+                                aria-label={isVi ? `Tùy chọn ${s.name}` : `${s.name} actions`}
+                                aria-haspopup="menu"
+                                aria-expanded={mcpMenu?.name === s.name}
+                                onClick={(e) => {
+                                  const rect = e.currentTarget.getBoundingClientRect();
+                                  setMcpMenu((cur) =>
+                                    cur?.name === s.name ? null : { name: s.name, rect },
+                                  );
+                                }}
+                              >
+                                <MoreHorizontal size={15} />
+                              </button>
+                            </div>
+                          </div>
+
+                          {badge && !badge.ok && badge.error && (
+                            <div className="eco-inline-error mono">
+                              {t("ecosystem.mcpErrShort").replace("{e}", badge.error)}
+                            </div>
+                          )}
+
+                          {s.transport === "http" && isOAuthPanelOpen && (
+                            <div className="eco-row-drawer">
+                              <div className="between" style={{ gap: 8 }}>
+                                <strong className="eco-drawer-title">
+                                  OAuth 2.0 · <span className="mono">{s.name}</span>
+                                </strong>
+                                <button
+                                  type="button"
+                                  className="btn eco-compact-btn"
+                                  onClick={() => setOauthPanelName(null)}
+                                >
+                                  <X size={12} /> {t("ecosystem.close")}
+                                </button>
+                              </div>
+                              {oauth?.lastError && (
+                                <div className="asst-warn-strip" style={{ marginTop: 0 }}>
+                                  {oauth.lastError}
+                                </div>
+                              )}
+                              {oauth?.pendingAuthUrl && (
+                                <div className="eco-drawer-stack">
+                                  <div className="eco-drawer-row">
+                                    <input
+                                      className="input mono eco-flex-input"
+                                      readOnly
+                                      value={oauth.pendingAuthUrl}
+                                    />
+                                    <button
+                                      type="button"
+                                      className="btn eco-compact-btn"
+                                      onClick={() => {
+                                        void navigator.clipboard.writeText(
+                                          oauth.pendingAuthUrl ?? "",
+                                        );
+                                        notify(t("ecosystem.oauthCopiedUrl"));
+                                      }}
+                                    >
+                                      <Copy size={12} /> {t("ecosystem.oauthCopyUrl")}
+                                    </button>
+                                    <a
+                                      className="btn eco-compact-btn"
+                                      href={oauth.pendingAuthUrl}
+                                      target="_blank"
+                                      rel="noreferrer"
+                                    >
+                                      <ExternalLink size={12} /> {t("ecosystem.oauthOpenBrowser")}
+                                    </a>
+                                  </div>
+                                  <div className="settings-row-desc">
+                                    {t("ecosystem.oauthManualHint")}
+                                  </div>
+                                  <div className="eco-drawer-row">
+                                    <input
+                                      className="input mono eco-flex-input"
+                                      placeholder={t("ecosystem.oauthManualPlaceholder")}
+                                      value={oauthManualInput}
+                                      onChange={(e) => setOauthManualInput(e.target.value)}
+                                    />
+                                    <button
+                                      type="button"
+                                      className="btn primary eco-compact-btn"
+                                      disabled={oauthBusy || !oauthManualInput.trim()}
+                                      onClick={() => void completeOAuthManually(s.name)}
+                                    >
+                                      {t("ecosystem.oauthManualSubmit")}
+                                    </button>
+                                  </div>
+                                </div>
+                              )}
+                              <div>
+                                <button
+                                  type="button"
+                                  className="btn eco-compact-btn"
+                                  onClick={() => setOauthShowAdvanced((v) => !v)}
+                                >
+                                  {oauthShowAdvanced ? (
                                     <ChevronDown size={12} />
                                   ) : (
                                     <ChevronRight size={12} />
                                   )}
-                                  {t("ecosystem.toolsBtn").replace("{n}", String(details.length))}
+                                  <span>{t("ecosystem.oauthAdvanced")}</span>
                                 </button>
-                              )}
-                              {s.transport === "http" &&
-                                (oauth?.state === "connected" ? (
-                                  <button
-                                    className="btn"
-                                    onClick={async () => {
-                                      try {
-                                        await hubApi.logoutMcpOAuth(s.name);
-                                        setOauthLiveStatus((prev) => {
-                                          const next = { ...prev };
-                                          delete next[s.name];
-                                          return next;
-                                        });
-                                        notify(
-                                          t("ecosystem.oauthLogoutMsg").replace("{name}", s.name),
-                                        );
-                                        await load();
-                                      } catch (e) {
-                                        notify(
-                                          t("ecosystem.oauthErrMsg")
-                                            .replace("{name}", s.name)
-                                            .replace("{e}", (e as Error).message),
-                                        );
-                                      }
-                                    }}
-                                  >
-                                    <LogOut size={12} /> {t("ecosystem.oauthLogout")}
-                                  </button>
-                                ) : (
-                                  <button
-                                    className="btn"
-                                    disabled={oauthStartingName === s.name}
-                                    onClick={() => void startOAuth(s.name, false)}
-                                  >
-                                    <KeyRound size={12} />{" "}
-                                    {oauthStartingName === s.name
-                                      ? t("ecosystem.oauthStarting")
-                                      : t("ecosystem.oauthLogin")}
-                                  </button>
-                                ))}
-                              <button
-                                className="btn"
-                                disabled={testingName === s.name}
-                                onClick={async () => {
-                                  setTestingName(s.name);
-                                  try {
-                                    const res = await hubApi.testMcp(s.name);
-                                    setInspectMap((prev) => ({ ...prev, [s.name]: res }));
-                                    if (res.ok && (res.toolDetails?.length ?? res.tools.length) > 0) {
-                                      setExpandedToolsName(s.name);
-                                    }
-                                    notify(
-                                      res.ok
-                                        ? t("ecosystem.mcpTestOk")
-                                            .replace("{name}", s.name)
-                                            .replace("{n}", String(res.tools.length))
-                                        : t("ecosystem.mcpTestErr")
-                                            .replace("{name}", s.name)
-                                            .replace("{e}", res.error ?? ""),
-                                    );
-                                    await load();
-                                  } finally {
-                                    setTestingName(null);
-                                  }
-                                }}
-                              >
-                                <Play size={12} />{" "}
-                                {testingName === s.name
-                                  ? t("ecosystem.testing")
-                                  : t("ecosystem.test")}
-                              </button>
-                              <button className="btn" onClick={() => setMcpForm(editMcpForm(s))}>
-                                <Pencil size={12} /> {t("ecosystem.edit")}
-                              </button>
-                              {confirmDeleteName === s.name ? (
-                                <>
-                                  <button
-                                    className="btn danger"
-                                    onClick={async () => {
-                                      await hubApi.deleteMcp(s.name);
-                                      setConfirmDeleteName(null);
-                                      notify(t("ecosystem.mcpDeleted").replace("{name}", s.name));
-                                      await load();
-                                    }}
-                                  >
-                                    {t("ecosystem.confirm")}
-                                  </button>
-                                  <button
-                                    className="btn"
-                                    onClick={() => setConfirmDeleteName(null)}
-                                  >
-                                    {t("common.cancel")}
-                                  </button>
-                                </>
-                              ) : (
-                                <button
-                                  className="btn danger"
-                                  onClick={() => setConfirmDeleteName(s.name)}
-                                >
-                                  <Trash2 size={12} />
-                                </button>
-                              )}
-                            </div>
-                          </td>
-                        </tr>
-                        {s.transport === "http" && isOAuthPanelOpen && (
-                          <tr>
-                            <td
-                              colSpan={6}
-                              style={{ background: "var(--color-bg-elevated)", padding: 12 }}
-                            >
-                              <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                                <div className="between" style={{ gap: 8 }}>
-                                  <strong style={{ fontSize: 12 }}>
-                                    OAuth 2.0 · <span className="mono">{s.name}</span>
-                                  </strong>
-                                  <button
-                                    className="btn"
-                                    onClick={() => setOauthPanelName(null)}
-                                  >
-                                    <X size={12} /> {t("ecosystem.close")}
-                                  </button>
-                                </div>
-                                {oauth?.lastError && (
-                                  <div style={{ fontSize: 12, color: "var(--color-danger)" }}>
-                                    {oauth.lastError}
-                                  </div>
-                                )}
-                                {oauth?.pendingAuthUrl && (
-                                  <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                                    <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
-                                      <input
-                                        className="input mono"
-                                        readOnly
-                                        value={oauth.pendingAuthUrl}
-                                        style={{ flex: 1, minWidth: 220, fontSize: 11 }}
-                                      />
-                                      <button
-                                        className="btn"
-                                        type="button"
-                                        onClick={() => {
-                                          void navigator.clipboard.writeText(
-                                            oauth.pendingAuthUrl ?? "",
-                                          );
-                                          notify(t("ecosystem.oauthCopiedUrl"));
-                                        }}
-                                      >
-                                        <Copy size={12} /> {t("ecosystem.oauthCopyUrl")}
-                                      </button>
-                                      <a
-                                        className="btn"
-                                        href={oauth.pendingAuthUrl}
-                                        target="_blank"
-                                        rel="noreferrer"
-                                      >
-                                        <ExternalLink size={12} />{" "}
-                                        {t("ecosystem.oauthOpenBrowser")}
-                                      </a>
-                                    </div>
-                                    <div style={{ fontSize: 11, color: "var(--color-text-secondary)" }}>
-                                      {t("ecosystem.oauthManualHint")}
-                                    </div>
-                                    <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
-                                      <input
-                                        className="input mono"
-                                        placeholder={t("ecosystem.oauthManualPlaceholder")}
-                                        value={oauthManualInput}
-                                        onChange={(e) => setOauthManualInput(e.target.value)}
-                                        style={{ flex: 1, minWidth: 220, fontSize: 11 }}
-                                      />
-                                      <button
-                                        className="btn primary"
-                                        type="button"
-                                        disabled={oauthBusy || !oauthManualInput.trim()}
-                                        onClick={() => void completeOAuthManually(s.name)}
-                                      >
-                                        {t("ecosystem.oauthManualSubmit")}
-                                      </button>
-                                    </div>
-                                  </div>
-                                )}
-                                <div>
-                                  <button
-                                    className="btn"
-                                    type="button"
-                                    style={{ fontSize: 11 }}
-                                    onClick={() => setOauthShowAdvanced((v) => !v)}
-                                  >
-                                    {oauthShowAdvanced ? (
-                                      <ChevronDown size={12} />
-                                    ) : (
-                                      <ChevronRight size={12} />
-                                    )}{" "}
-                                    {t("ecosystem.oauthAdvanced")}
-                                  </button>
-                                  {oauthShowAdvanced && (
-                                    <div
-                                      className="row"
-                                      style={{ gap: 6, flexWrap: "wrap", marginTop: 8 }}
+                                {oauthShowAdvanced && (
+                                  <div className="eco-drawer-row" style={{ marginTop: 8 }}>
+                                    <input
+                                      className="input mono eco-oauth-field"
+                                      placeholder="Client ID"
+                                      value={oauthClientId}
+                                      onChange={(e) => setOauthClientId(e.target.value)}
+                                    />
+                                    <input
+                                      className="input mono eco-oauth-field"
+                                      type="password"
+                                      placeholder="Client Secret (optional)"
+                                      value={oauthClientSecret}
+                                      onChange={(e) => setOauthClientSecret(e.target.value)}
+                                    />
+                                    <input
+                                      className="input mono eco-flex-input"
+                                      placeholder="Scopes (space separated)"
+                                      value={oauthScopes}
+                                      onChange={(e) => setOauthScopes(e.target.value)}
+                                    />
+                                    <button
+                                      type="button"
+                                      className="btn primary eco-compact-btn"
+                                      disabled={oauthStartingName === s.name}
+                                      onClick={() => void startOAuth(s.name, true)}
                                     >
-                                      <input
-                                        className="input mono"
-                                        placeholder="Client ID"
-                                        value={oauthClientId}
-                                        onChange={(e) => setOauthClientId(e.target.value)}
-                                        style={{ width: 180, fontSize: 11 }}
-                                      />
-                                      <input
-                                        className="input mono"
-                                        type="password"
-                                        placeholder="Client Secret (optional)"
-                                        value={oauthClientSecret}
-                                        onChange={(e) => setOauthClientSecret(e.target.value)}
-                                        style={{ width: 180, fontSize: 11 }}
-                                      />
-                                      <input
-                                        className="input mono"
-                                        placeholder="Scopes (space separated)"
-                                        value={oauthScopes}
-                                        onChange={(e) => setOauthScopes(e.target.value)}
-                                        style={{ flex: 1, minWidth: 160, fontSize: 11 }}
-                                      />
-                                      <button
-                                        className="btn primary"
-                                        type="button"
-                                        disabled={oauthStartingName === s.name}
-                                        onClick={() => void startOAuth(s.name, true)}
-                                      >
-                                        {t("ecosystem.oauthRetry")}
-                                      </button>
-                                    </div>
-                                  )}
-                                </div>
+                                      {t("ecosystem.oauthRetry")}
+                                    </button>
+                                  </div>
+                                )}
                               </div>
-                            </td>
-                          </tr>
-                        )}
-                        {isExpanded && (
-                          <tr>
-                            <td
-                              colSpan={6}
-                              style={{ background: "var(--color-bg-elevated)", padding: 12 }}
-                            >
-                              <div className="between" style={{ marginBottom: 8, gap: 8 }}>
-                                <strong style={{ fontSize: 12 }}>
+                            </div>
+                          )}
+
+                          {isExpanded && (
+                            <div className="eco-row-drawer">
+                              <div className="eco-drawer-head">
+                                <strong className="eco-drawer-title">
                                   {t("ecosystem.toolsListTitle")}{" "}
                                   <span className="mono">{s.name}</span> ({filteredTools.length}/
                                   {details.length})
                                 </strong>
-                                <div className="row" style={{ gap: 6 }}>
-                                  <Search size={13} />
+                                <div className="eco-search-wrap eco-tool-search">
+                                  <Search size={13} className="eco-search-icon" />
                                   <input
-                                    className="input"
+                                    className="input eco-search-input eco-tool-search-input"
                                     placeholder={t("ecosystem.filterToolPlaceholder")}
                                     value={toolSearch}
                                     onChange={(e) => setToolSearch(e.target.value)}
-                                    style={{ width: 200, padding: "4px 8px" }}
                                   />
                                 </div>
                               </div>
                               {filteredTools.length === 0 ? (
-                                <div style={{ fontSize: 12, color: "var(--color-text-tertiary)" }}>
+                                <div className="settings-row-desc">
                                   {t("ecosystem.noMatchingTools")}
                                 </div>
                               ) : (
-                                <div
-                                  style={{
-                                    display: "grid",
-                                    gridTemplateColumns: "repeat(auto-fill, minmax(260px, 1fr))",
-                                    gap: 8,
-                                  }}
-                                >
+                                <div className="eco-tools-grid">
                                   {filteredTools.map((tl) => (
-                                    <div
-                                      key={tl.name}
-                                      style={{
-                                        border: "1px solid var(--color-border)",
-                                        borderRadius: 6,
-                                        padding: 8,
-                                        fontSize: 12,
-                                      }}
-                                    >
-                                      <div className="mono" style={{ fontWeight: 600 }}>
-                                        {tl.name}
-                                      </div>
+                                    <div key={tl.name} className="eco-tool-card">
+                                      <div className="eco-tool-name mono">{tl.name}</div>
                                       {tl.description && (
-                                        <div
-                                          style={{
-                                            color: "var(--color-text-secondary)",
-                                            marginTop: 2,
-                                          }}
-                                        >
-                                          {tl.description}
-                                        </div>
+                                        <div className="eco-tool-desc">{tl.description}</div>
                                       )}
                                     </div>
                                   ))}
                                 </div>
                               )}
-                            </td>
-                          </tr>
-                        )}
-                      </Fragment>
-                    );
-                  })}
-                </tbody>
-              </table>
-            )}
-            {servers.length > mcpPageSize && (
-              <PaginationBar
-                totalItems={servers.length}
-                page={mcpPage}
-                pageSize={mcpPageSize}
-                pageSizeOptions={[10, 20, 50]}
-                onPageChange={setMcpPage}
-                onPageSizeChange={(nextSize) => {
-                  setMcpPageSize(nextSize);
-                  setMcpPage(1);
-                }}
-                isVi={isVi}
-              />
-            )}
-          </div>
-
-          {externalSources.length > 0 && (
-            <div className="card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-              <strong>{t("ecosystem.externalTitle")}</strong>
-              {externalSources.map((src) => (
-                <div
-                  key={src.sourceId}
-                  style={{
-                    border: "1px solid var(--color-border)",
-                    borderRadius: 8,
-                    padding: 10,
-                    display: "flex",
-                    flexDirection: "column",
-                    gap: 8,
-                  }}
-                >
-                  <div className="between" style={{ flexWrap: "wrap", gap: 8 }}>
-                    <div>
-                      <strong>{src.label}</strong>{" "}
-                      <span className="badge neutral">{src.servers.length}</span>
-                      <div
-                        className="mono"
-                        style={{ fontSize: 11, color: "var(--color-text-tertiary)" }}
-                      >
-                        {src.path}
-                      </div>
-                    </div>
-                    <button
-                      className="btn"
-                      onClick={async () => {
-                        try {
-                          const res = await hubApi.importMcpFromSource(src.sourceId);
-                          notify(
-                            t("ecosystem.importSourceOk")
-                              .replace("{n}", String(res.data.length))
-                              .replace("{label}", src.label),
-                          );
-                          await load();
-                        } catch (e) {
-                          notify(
-                            t("ecosystem.importSourceErr")
-                              .replace("{label}", src.label)
-                              .replace("{e}", (e as Error).message),
-                          );
-                        }
-                      }}
-                    >
-                      <Download size={13} /> {t("ecosystem.importAll")}
-                    </button>
-                  </div>
-                  <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-                    {src.servers.map((sv) => (
-                      <div key={sv.name} className="between" style={{ fontSize: 12, gap: 8 }}>
-                        <div className="mono" style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
-                          <strong>{sv.name}</strong> ({sv.transport}) —{" "}
-                          <span style={{ color: "var(--color-text-tertiary)" }}>{sv.summary}</span>
+                            </div>
+                          )}
                         </div>
-                        {sv.alreadyInstalled ? (
-                          <span className="badge ready">{t("ecosystem.alreadyInstalled")}</span>
-                        ) : (
-                          <button
-                            className="btn"
-                            onClick={async () => {
-                              try {
-                                await hubApi.importMcpFromSource(src.sourceId, [sv.name]);
-                                notify(
-                                  t("ecosystem.importSourceOneOk")
-                                    .replace("{name}", sv.name)
-                                    .replace("{label}", src.label),
-                                );
-                                await load();
-                              } catch (e) {
-                                notify(
-                                  t("ecosystem.importSourceErr")
-                                    .replace("{label}", src.label)
-                                    .replace("{e}", (e as Error).message),
-                                );
-                              }
-                            }}
-                          >
-                            <Download size={12} /> {t("ecosystem.importOne")}
-                          </button>
-                        )}
-                      </div>
-                    ))}
-                  </div>
+                      );
+                    })
+                  )}
                 </div>
-              ))}
+
+                {filteredServers.length > mcpPageSize && (
+                  <div className="eco-pagination-wrap">
+                    <PaginationBar
+                      compact
+                      totalItems={filteredServers.length}
+                      page={mcpPage}
+                      pageSize={mcpPageSize}
+                      pageSizeOptions={[12, 24, 50]}
+                      onPageChange={setMcpPage}
+                      onPageSizeChange={(nextSize) => {
+                        setMcpPageSize(nextSize);
+                        setMcpPage(1);
+                      }}
+                      isVi={isVi}
+                    />
+                  </div>
+                )}
+              </div>
             </div>
           )}
 
-          <div className="card" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-            <div className="between">
-              <strong>{t("ecosystem.rawImportTitle")}</strong>
-              <button className="btn" onClick={() => setShowRawImport((v) => !v)}>
-                {showRawImport ? t("ecosystem.hide") : t("ecosystem.openJsonBox")}
-              </button>
-            </div>
-            {showRawImport && (
-              <>
-                <textarea
-                  className="input mono"
-                  rows={4}
-                  placeholder='{"mcpServers":{"demo":{"command":"npx","args":["-y","server-demo"]}}}'
-                  value={importJson}
-                  onChange={(e) => setImportJson(e.target.value)}
-                />
-                <div className="row" style={{ justifyContent: "flex-end" }}>
+          {mcpSubTab === "import" && (
+            <div className="asst-settings-panel">
+              {externalSources.length === 0 ? (
+                <div className="settings-section">
+                  <div className="settings-section-head">
+                    <span className="settings-section-label">{t("ecosystem.externalTitle")}</span>
+                  </div>
+                  <div className="providers-empty">
+                    {isVi
+                      ? "Chưa phát hiện cấu hình MCP nào từ ứng dụng khác trên máy."
+                      : "No external MCP configurations detected on this machine."}
+                  </div>
+                </div>
+              ) : (
+                externalSources.map((src) => (
+                  <div key={src.sourceId} className="settings-section">
+                    <div className="settings-section-head">
+                      <div className="eco-ext-head-info">
+                        <div className="asst-section-title-group">
+                          <span className="settings-section-label">{src.label}</span>
+                          <span className="badge neutral">{src.servers.length}</span>
+                        </div>
+                        <div className="eco-ext-path mono">{src.path}</div>
+                      </div>
+                      <button
+                        type="button"
+                        className="btn"
+                        onClick={async () => {
+                          try {
+                            const res = await hubApi.importMcpFromSource(src.sourceId);
+                            notify(
+                              t("ecosystem.importSourceOk")
+                                .replace("{n}", String(res.data.length))
+                                .replace("{label}", src.label),
+                            );
+                            await load();
+                          } catch (e) {
+                            notify(
+                              t("ecosystem.importSourceErr")
+                                .replace("{label}", src.label)
+                                .replace("{e}", (e as Error).message),
+                            );
+                          }
+                        }}
+                      >
+                        <Download size={13} /> {t("ecosystem.importAll")}
+                      </button>
+                    </div>
+                    <div className="eco-flat-list">
+                      {src.servers.map((sv) => (
+                        <div key={sv.name} className="settings-row">
+                          <div className="settings-row-info">
+                            <div className="eco-mcp-title-line">
+                              <span className="eco-mcp-name mono">{sv.name}</span>
+                              <span className="badge neutral">{sv.transport}</span>
+                            </div>
+                            <div className="settings-row-desc mono">{sv.summary}</div>
+                          </div>
+                          <div className="settings-row-control">
+                            {sv.alreadyInstalled ? (
+                              <span className="badge ready">{t("ecosystem.alreadyInstalled")}</span>
+                            ) : (
+                              <button
+                                type="button"
+                                className="btn eco-compact-btn"
+                                onClick={async () => {
+                                  try {
+                                    await hubApi.importMcpFromSource(src.sourceId, [sv.name]);
+                                    notify(
+                                      t("ecosystem.importSourceOneOk")
+                                        .replace("{name}", sv.name)
+                                        .replace("{label}", src.label),
+                                    );
+                                    await load();
+                                  } catch (e) {
+                                    notify(
+                                      t("ecosystem.importSourceErr")
+                                        .replace("{label}", src.label)
+                                        .replace("{e}", (e as Error).message),
+                                    );
+                                  }
+                                }}
+                              >
+                                <Download size={12} /> {t("ecosystem.importOne")}
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                ))
+              )}
+
+              <div className="settings-section">
+                <div className="settings-section-head">
+                  <span className="settings-section-label">{t("ecosystem.rawImportTitle")}</span>
                   <button
+                    type="button"
                     className="btn primary"
                     disabled={!importJson.trim()}
                     onClick={async () => {
@@ -1371,13 +1332,337 @@ export function EcosystemPage({
                       }
                     }}
                   >
-                    {t("ecosystem.importJsonBtn")}
+                    <Download size={13} /> {t("ecosystem.importJsonBtn")}
                   </button>
                 </div>
-              </>
+                <p className="asst-section-note">
+                  {isVi
+                    ? "Dán trực tiếp JSON dạng mcpServers từ Claude Desktop, Cursor hoặc VS Code."
+                    : "Paste an mcpServers JSON snippet from Claude Desktop, Cursor, or VS Code."}
+                </p>
+                <textarea
+                  className="input mono eco-json-textarea"
+                  rows={6}
+                  placeholder='{"mcpServers":{"demo":{"command":"npx","args":["-y","server-demo"]}}}'
+                  value={importJson}
+                  onChange={(e) => setImportJson(e.target.value)}
+                />
+              </div>
+            </div>
+          )}
+
+          {activeMenuServer && mcpMenu && (
+            <McpOverflowMenu
+              server={activeMenuServer}
+              oauth={resolveOAuthStatus(activeMenuServer)}
+              testing={testingName === activeMenuServer.name}
+              oauthStarting={oauthStartingName === activeMenuServer.name}
+              anchorRect={mcpMenu.rect}
+              onClose={() => setMcpMenu(null)}
+              onTest={() => void runTestMcp(activeMenuServer.name)}
+              onEdit={() => setMcpForm(editMcpForm(activeMenuServer))}
+              onOAuthLogin={() => void startOAuth(activeMenuServer.name, false)}
+              onOAuthLogout={() => void runLogoutOAuth(activeMenuServer.name)}
+              onDelete={async () => {
+                await hubApi.deleteMcp(activeMenuServer.name);
+                notify(t("ecosystem.mcpDeleted").replace("{name}", activeMenuServer.name));
+                await load();
+              }}
+            />
+          )}
+
+          {mcpForm &&
+            createPortal(
+              <div className="ws-modal-backdrop" onClick={() => setMcpForm(null)}>
+                <div
+                  className="eco-modal-card"
+                  role="dialog"
+                  aria-modal="true"
+                  aria-label={
+                    mcpForm.mode === "edit"
+                      ? t("ecosystem.editMcpTitle").replace("{name}", mcpForm.name)
+                      : t("ecosystem.addMcpTitle")
+                  }
+                  onClick={(e) => e.stopPropagation()}
+                >
+                  <div className="providers-modal-head">
+                    <div>
+                      <h3 className="providers-modal-title">
+                        {mcpForm.mode === "edit"
+                          ? t("ecosystem.editMcpTitle").replace("{name}", mcpForm.name)
+                          : t("ecosystem.addMcpTitle")}
+                      </h3>
+                      <p className="providers-detail-desc">
+                        {t("ecosystem.mcpDescPrefix")}{" "}
+                        <span className="mono">~/.codex/config.toml</span>{" "}
+                        {t("ecosystem.mcpDescSuffix")}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      className="btn eco-compact-btn"
+                      aria-label={t("ecosystem.close")}
+                      onClick={() => setMcpForm(null)}
+                    >
+                      <X size={14} />
+                    </button>
+                  </div>
+
+                  <div className="eco-modal-body">
+                    <div className="eco-form-grid-top">
+                      <label className="eco-field eco-field-span2">
+                        <span className="eco-field-label">{t("ecosystem.serverName")}</span>
+                        <input
+                          className="input mono"
+                          disabled={mcpForm.mode === "edit"}
+                          placeholder="docs-server"
+                          value={mcpForm.name}
+                          onChange={(e) => setMcpForm({ ...mcpForm, name: e.target.value })}
+                        />
+                      </label>
+                      <label className="eco-field">
+                        <span className="eco-field-label">{t("ecosystem.transport")}</span>
+                        <select
+                          className="select"
+                          value={mcpForm.transport}
+                          onChange={(e) =>
+                            setMcpForm({
+                              ...mcpForm,
+                              transport: e.target.value as "stdio" | "http",
+                            })
+                          }
+                        >
+                          <option value="stdio">stdio</option>
+                          <option value="http">http</option>
+                        </select>
+                      </label>
+                      <label className="eco-field">
+                        <span className="eco-field-label">{t("ecosystem.policy")}</span>
+                        <select
+                          className="select"
+                          value={mcpForm.policy}
+                          onChange={(e) =>
+                            setMcpForm({
+                              ...mcpForm,
+                              policy: e.target.value as "ask" | "allow" | "deny",
+                            })
+                          }
+                        >
+                          <option value="ask">ask</option>
+                          <option value="allow">allow</option>
+                          <option value="deny">deny</option>
+                        </select>
+                      </label>
+                      <label className="eco-field">
+                        <span className="eco-field-label">{t("ecosystem.timeout")}</span>
+                        <input
+                          className="input mono"
+                          type="number"
+                          min={1}
+                          placeholder="10"
+                          value={mcpForm.timeoutSec}
+                          onChange={(e) => setMcpForm({ ...mcpForm, timeoutSec: e.target.value })}
+                        />
+                      </label>
+                    </div>
+
+                    <div className="providers-modal-switch-row">
+                      <span>{t("ecosystem.enableServer")}</span>
+                      <EcoToggle
+                        checked={mcpForm.enabled}
+                        label={t("ecosystem.enableServer")}
+                        onChange={(next) => setMcpForm({ ...mcpForm, enabled: next })}
+                      />
+                    </div>
+
+                    {mcpForm.transport === "stdio" ? (
+                      <>
+                        <div className="eco-form-grid-2">
+                          <label className="eco-field">
+                            <span className="eco-field-label">{t("ecosystem.command")}</span>
+                            <input
+                              className="input mono"
+                              placeholder={t("ecosystem.commandPlaceholder")}
+                              value={mcpForm.command}
+                              onChange={(e) => setMcpForm({ ...mcpForm, command: e.target.value })}
+                            />
+                          </label>
+                          <label className="eco-field">
+                            <span className="eco-field-label">{t("ecosystem.cwd")}</span>
+                            <input
+                              className="input mono"
+                              placeholder="/Users/..."
+                              value={mcpForm.cwd}
+                              onChange={(e) => setMcpForm({ ...mcpForm, cwd: e.target.value })}
+                            />
+                          </label>
+                        </div>
+                        <label className="eco-field">
+                          <span className="eco-field-label">{t("ecosystem.argsLabel")}</span>
+                          <textarea
+                            className="input mono"
+                            rows={3}
+                            placeholder={
+                              "-y\n@modelcontextprotocol/server-filesystem\n/path/with spaces"
+                            }
+                            value={mcpForm.argsText}
+                            onChange={(e) => setMcpForm({ ...mcpForm, argsText: e.target.value })}
+                          />
+                        </label>
+                        <div className="eco-kv-section">
+                          <div className="between">
+                            <span className="eco-field-label">
+                              {t("ecosystem.envLabel")} <span className="mono">••••••</span>{" "}
+                              {t("ecosystem.envKeepMask")}
+                            </span>
+                            <button
+                              className="btn eco-compact-btn"
+                              type="button"
+                              onClick={() =>
+                                setMcpForm({
+                                  ...mcpForm,
+                                  envRows: [...mcpForm.envRows, { id: kvSeq++, key: "", value: "" }],
+                                })
+                              }
+                            >
+                              <Plus size={12} /> {t("ecosystem.addVar")}
+                            </button>
+                          </div>
+                          {mcpForm.envRows.map((row) => (
+                            <div key={row.id} className="eco-kv-row">
+                              <input
+                                className="input mono eco-kv-key"
+                                placeholder="KEY"
+                                value={row.key}
+                                onChange={(e) =>
+                                  updateKvRow("envRows", row.id, { key: e.target.value })
+                                }
+                              />
+                              <input
+                                className="input mono eco-flex-input"
+                                placeholder="value"
+                                value={row.value}
+                                onChange={(e) =>
+                                  updateKvRow("envRows", row.id, { value: e.target.value })
+                                }
+                              />
+                              <button
+                                className="btn eco-compact-btn"
+                                type="button"
+                                aria-label="Remove env row"
+                                onClick={() =>
+                                  setMcpForm({
+                                    ...mcpForm,
+                                    envRows: mcpForm.envRows.filter((r) => r.id !== row.id),
+                                  })
+                                }
+                              >
+                                <Trash2 size={12} />
+                              </button>
+                            </div>
+                          ))}
+                        </div>
+                      </>
+                    ) : (
+                      <>
+                        <label className="eco-field">
+                          <span className="eco-field-label">{t("ecosystem.urlLabel")}</span>
+                          <input
+                            className="input mono"
+                            placeholder="https://example.com/mcp"
+                            value={mcpForm.url}
+                            onChange={(e) => setMcpForm({ ...mcpForm, url: e.target.value })}
+                          />
+                        </label>
+                        <label className="eco-field">
+                          <span className="eco-field-label">{t("ecosystem.bearerEnvLabel")}</span>
+                          <input
+                            className="input mono"
+                            placeholder="TRELLO_MCP_TOKEN"
+                            value={mcpForm.bearerTokenEnvVar}
+                            onChange={(e) =>
+                              setMcpForm({ ...mcpForm, bearerTokenEnvVar: e.target.value })
+                            }
+                          />
+                        </label>
+                        <div className="eco-kv-section">
+                          <div className="between">
+                            <span className="eco-field-label">
+                              {t("ecosystem.headersLabel")} <span className="mono">••••••</span>{" "}
+                              {t("ecosystem.headersKeepMask")}
+                            </span>
+                            <button
+                              className="btn eco-compact-btn"
+                              type="button"
+                              onClick={() =>
+                                setMcpForm({
+                                  ...mcpForm,
+                                  headerRows: [
+                                    ...mcpForm.headerRows,
+                                    { id: kvSeq++, key: "", value: "" },
+                                  ],
+                                })
+                              }
+                            >
+                              <Plus size={12} /> {t("ecosystem.addHeader")}
+                            </button>
+                          </div>
+                          {mcpForm.headerRows.map((row) => (
+                            <div key={row.id} className="eco-kv-row">
+                              <input
+                                className="input mono eco-kv-key"
+                                placeholder="Authorization"
+                                value={row.key}
+                                onChange={(e) =>
+                                  updateKvRow("headerRows", row.id, { key: e.target.value })
+                                }
+                              />
+                              <input
+                                className="input mono eco-flex-input"
+                                placeholder="Bearer ..."
+                                value={row.value}
+                                onChange={(e) =>
+                                  updateKvRow("headerRows", row.id, { value: e.target.value })
+                                }
+                              />
+                              <button
+                                className="btn eco-compact-btn"
+                                type="button"
+                                aria-label="Remove header row"
+                                onClick={() =>
+                                  setMcpForm({
+                                    ...mcpForm,
+                                    headerRows: mcpForm.headerRows.filter((r) => r.id !== row.id),
+                                  })
+                                }
+                              >
+                                <Trash2 size={12} />
+                              </button>
+                            </div>
+                          ))}
+                        </div>
+                      </>
+                    )}
+                  </div>
+
+                  <div className="providers-modal-actions">
+                    <button type="button" className="btn" onClick={() => setMcpForm(null)}>
+                      {t("common.cancel")}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn primary"
+                      disabled={savingMcp}
+                      onClick={() => void saveMcpForm()}
+                    >
+                      <Save size={14} /> {savingMcp ? t("ecosystem.saving") : t("ecosystem.saveMcp")}
+                    </button>
+                  </div>
+                </div>
+              </div>,
+              document.body,
             )}
-          </div>
-        </>
+        </div>
       )}
 
       {tab === "personalization" && (
@@ -1468,207 +1753,129 @@ export function EcosystemPage({
       )}
 
       {tab === "skills" && skills && (
-        <>
-          <div className="card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-            <div className="between" style={{ flexWrap: "wrap", gap: 8 }}>
-              <div>
-                <strong>{t("ecosystem.skillsDirTitle")}</strong>{" "}
-                <span className="badge ready">
-                  {t("ecosystem.skillsEnabledCount")
-                    .replace("{active}", String(activeSkillsCount))
-                    .replace("{total}", String(skills.skills.length))}
-                </span>
-                <div className="mono" style={{ fontSize: 12, color: "var(--color-text-tertiary)" }}>
-                  Bundled: {skills.bundledDir}
-                </div>
-              </div>
-              <div className="row" style={{ gap: 8 }}>
-                <button
-                  className="btn"
-                  onClick={async () => {
-                    try {
-                      const res = await hubApi.openSkillDir(skills.bundledDir);
-                      notify(res.message);
-                    } catch (e) {
-                      notify(t("ecosystem.openDirErr").replace("{e}", (e as Error).message));
-                    }
-                  }}
-                >
-                  <FolderOpen size={13} /> {t("ecosystem.openBundled")}
-                </button>
-                <button
-                  className="btn primary"
-                  onClick={async () => {
-                    const res = await hubApi.syncBundledSkills();
-                    notify(res.message);
-                    await load();
-                  }}
-                >
-                  <RefreshCw size={13} /> {t("ecosystem.syncBundled")}
-                </button>
-              </div>
-            </div>
-
-            {skills.suggestedDirs && skills.suggestedDirs.length > 0 && (
-              <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                <span style={{ fontSize: 12, color: "var(--color-text-secondary)" }}>
-                  {t("ecosystem.suggestedDirs")}
-                </span>
-                <div className="row" style={{ flexWrap: "wrap", gap: 8 }}>
-                  {skills.suggestedDirs.map((d) => (
-                    <div
-                      key={d.path}
-                      style={{
-                        border: "1px solid var(--color-border)",
-                        borderRadius: 8,
-                        padding: "6px 10px",
-                        display: "flex",
-                        alignItems: "center",
-                        gap: 8,
-                        fontSize: 12,
-                      }}
-                    >
-                      <span className="mono">{d.path}</span>
-                      <span className="badge neutral">{d.skillCount}</span>
-                      {d.alreadyAdded ? (
-                        <span className="badge ready">{t("ecosystem.scanning")}</span>
-                      ) : (
-                        <button
-                          className="btn"
-                          onClick={async () => {
-                            const next = await hubApi.manageSkillDir("add", d.path);
-                            setSkills(next);
-                            notify(t("ecosystem.dirAttached").replace("{path}", d.path));
-                          }}
-                        >
-                          <Plus size={12} /> {t("ecosystem.quickAdd")}
-                        </button>
-                      )}
-                      <button
-                        className="btn"
-                        onClick={async () => {
-                          try {
-                            await hubApi.openSkillDir(d.path);
-                          } catch (e) {
-                            notify(t("ecosystem.openDirErr").replace("{e}", (e as Error).message));
-                          }
-                        }}
-                      >
-                        <FolderOpen size={12} />
-                      </button>
-                    </div>
-                  ))}
-                </div>
-              </div>
-            )}
-
-            <div className="row" style={{ gap: 8 }}>
-              <input
-                className="input mono"
-                placeholder={t("ecosystem.addDirPlaceholder")}
-                value={extraDirInput}
-                onChange={(e) => setExtraDirInput(e.target.value)}
-                style={{ flex: 1 }}
-              />
-              <button
-                className="btn"
-                disabled={!extraDirInput.trim()}
-                onClick={async () => {
-                  const next = await hubApi.manageSkillDir("add", extraDirInput.trim());
-                  setSkills(next);
-                  setExtraDirInput("");
-                  notify(t("ecosystem.dirAdded"));
-                }}
-              >
-                <Plus size={13} /> {t("ecosystem.addDir")}
-              </button>
-            </div>
-            {skills.extraDirs.length > 0 && (
-              <div className="row" style={{ flexWrap: "wrap", gap: 6 }}>
-                {skills.extraDirs.map((dir) => (
-                  <span key={dir} className="badge neutral" style={{ gap: 6 }}>
-                    <span className="mono">{dir}</span>
-                    <button
-                      style={{ background: "transparent", border: 0, cursor: "pointer", color: "inherit" }}
-                      title={t("ecosystem.openFolderTitle")}
-                      onClick={() => void hubApi.openSkillDir(dir)}
-                    >
-                      <FolderOpen size={11} />
-                    </button>
-                    <button
-                      style={{ background: "transparent", border: 0, cursor: "pointer", color: "inherit" }}
-                      title={t("ecosystem.removeDirTitle")}
-                      onClick={async () => {
-                        setSkills(await hubApi.manageSkillDir("remove", dir));
-                      }}
-                    >
-                      ×
-                    </button>
-                  </span>
-                ))}
-              </div>
-            )}
+        <div className="asst-settings-stack">
+          <div
+            className="asst-settings-tabs"
+            role="tablist"
+            aria-label={isVi ? "Mục quản lý Skills" : "Skills sections"}
+          >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={skillsSubTab === "library"}
+              className={`asst-settings-tab ${skillsSubTab === "library" ? "active" : ""}`}
+              onClick={() => setSkillsSubTab("library")}
+            >
+              <Sparkles size={14} />
+              <span>{isVi ? "Thư viện Skills" : "Skills Library"}</span>
+              <span className="asst-settings-count">
+                {activeSkillsCount}/{skills.skills.length}
+              </span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={skillsSubTab === "dirs"}
+              className={`asst-settings-tab ${skillsSubTab === "dirs" ? "active" : ""}`}
+              onClick={() => setSkillsSubTab("dirs")}
+            >
+              <FolderOpen size={14} />
+              <span>{isVi ? "Thư mục nguồn" : "Source Folders"}</span>
+              <span className="asst-settings-count">{1 + skills.extraDirs.length}</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={skillsSubTab === "preview"}
+              className={`asst-settings-tab ${skillsSubTab === "preview" ? "active" : ""}`}
+              onClick={() => setSkillsSubTab("preview")}
+            >
+              <FileCode2 size={14} />
+              <span>{isVi ? "Xem trước Prompt" : "Prompt Preview"}</span>
+            </button>
           </div>
 
-          <div className="card table-wrap">
-            <div className="between" style={{ marginBottom: 10, flexWrap: "wrap", gap: 8 }}>
-              <div className="tabs">
-                {(["all", "workspace", "hub", "codex", "custom"] as SkillSourceFilter[]).map((f) => (
+          {skillsSubTab === "library" && (
+            <div className="asst-settings-panel">
+              <div className="eco-toolbar">
+                <div className="models-provider-pills">
+                  {(["all", "workspace", "hub", "codex", "custom"] as SkillSourceFilter[]).map(
+                    (f) => (
+                      <button
+                        type="button"
+                        key={f}
+                        className={`models-pill-btn ${skillFilter === f ? "active" : ""}`}
+                        onClick={() => {
+                          setSkillFilter(f);
+                          setSkillPage(1);
+                        }}
+                      >
+                        <span>{f === "all" ? t("ecosystem.filterAll") : f}</span>
+                        <span className="models-pill-count">{skillCounts[f]}</span>
+                      </button>
+                    ),
+                  )}
+                </div>
+                <div className="eco-toolbar-actions">
+                  <div className="eco-search-wrap eco-skill-search">
+                    <Search size={14} className="eco-search-icon" />
+                    <input
+                      className="input eco-search-input"
+                      placeholder={t("ecosystem.searchSkillPlaceholder")}
+                      value={skillQuery}
+                      onChange={(e) => {
+                        setSkillQuery(e.target.value);
+                        setSkillPage(1);
+                      }}
+                    />
+                    {skillQuery && (
+                      <button
+                        type="button"
+                        className="settings-search-clear"
+                        aria-label={isVi ? "Xóa tìm kiếm" : "Clear search"}
+                        onClick={() => {
+                          setSkillQuery("");
+                          setSkillPage(1);
+                        }}
+                      >
+                        <X size={12} />
+                      </button>
+                    )}
+                  </div>
                   <button
-                    key={f}
-                    className={`tab-btn ${skillFilter === f ? "active" : ""}`}
-                    onClick={() => {
-                      setSkillFilter(f);
-                      setSkillPage(1);
+                    type="button"
+                    className="btn"
+                    title={t("ecosystem.syncBundled")}
+                    onClick={async () => {
+                      const res = await hubApi.syncBundledSkills();
+                      notify(res.message);
+                      await load();
                     }}
                   >
-                    {f === "all" ? t("ecosystem.filterAll") : f}
+                    <RefreshCw size={13} />
+                    <span>Sync</span>
                   </button>
-                ))}
+                </div>
               </div>
-              <div className="row" style={{ gap: 6 }}>
-                <Search size={13} />
-                <input
-                  className="input"
-                  placeholder={t("ecosystem.searchSkillPlaceholder")}
-                  value={skillQuery}
-                  onChange={(e) => {
-                    setSkillQuery(e.target.value);
-                    setSkillPage(1);
-                  }}
-                  style={{ width: 240 }}
-                />
-              </div>
-            </div>
 
-            <table className="table">
-              <thead>
-                <tr>
-                  <th>{t("ecosystem.colSkill")}</th>
-                  <th>{t("ecosystem.colSource")}</th>
-                  <th>{t("ecosystem.colDesc")}</th>
-                  <th>{t("ecosystem.colFolder")}</th>
-                  <th>{t("ecosystem.colEnabled")}</th>
-                </tr>
-              </thead>
-              <tbody>
+              <div className="eco-flat-list eco-list-top-border">
                 {pagedSkills.map((sk) => (
-                  <tr key={sk.id}>
-                    <td className="mono" style={{ fontWeight: 600 }}>
-                      {sk.name}
-                    </td>
-                    <td>
-                      <span className="badge neutral">{sk.source}</span>
-                    </td>
-                    <td style={{ fontSize: 12 }}>
+                  <div key={sk.id} className={`eco-skill-row ${!sk.enabled ? "is-dim" : ""}`}>
+                    <div className="eco-skill-info">
+                      <div className="eco-mcp-title-line">
+                        <span className="eco-mcp-name mono">{sk.name}</span>
+                        <span className="badge neutral">{sk.source}</span>
+                      </div>
                       <div className="eco-skill-desc" title={sk.description || undefined}>
                         {sk.description || "—"}
                       </div>
-                    </td>
-                    <td>
+                    </div>
+                    <div className="eco-mcp-controls">
                       <button
-                        className="btn"
+                        type="button"
+                        className="btn eco-icon-btn"
                         title={sk.path}
+                        aria-label={`${t("ecosystem.openFolderTitle")}: ${sk.name}`}
                         onClick={async () => {
                           try {
                             await hubApi.openSkillDir(parentDirOf(sk.path));
@@ -1677,68 +1884,241 @@ export function EcosystemPage({
                           }
                         }}
                       >
-                        <FolderOpen size={12} /> {t("ecosystem.open")}
+                        <FolderOpen size={14} />
                       </button>
-                    </td>
-                    <td>
-                      <input
-                        type="checkbox"
+                      <EcoToggle
                         checked={sk.enabled}
-                        onChange={async (e) => {
-                          setSkills(await hubApi.toggleSkill(sk.id, e.target.checked));
+                        label={sk.name}
+                        onChange={async (next) => {
+                          setSkills(await hubApi.toggleSkill(sk.id, next));
                         }}
                       />
-                    </td>
-                  </tr>
+                    </div>
+                  </div>
                 ))}
                 {visibleSkills.length === 0 && (
-                  <tr>
-                    <td colSpan={5} className="table-empty-cell">
-                      {t("ecosystem.noMatchingSkills")}
-                    </td>
-                  </tr>
+                  <div className="providers-empty">{t("ecosystem.noMatchingSkills")}</div>
                 )}
-              </tbody>
-            </table>
-            <PaginationBar
-              totalItems={visibleSkills.length}
-              page={skillPage}
-              pageSize={skillPageSize}
-              pageSizeOptions={[10, 20, 50]}
-              onPageChange={setSkillPage}
-              onPageSizeChange={(nextSize) => {
-                setSkillPageSize(nextSize);
-                setSkillPage(1);
-              }}
-              isVi={isVi}
-            />
-          </div>
+              </div>
 
-          <div className="card" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-            <div className="between">
-              <strong>{t("ecosystem.previewTitle")}</strong>
-              <button className="btn" onClick={() => setShowSkillPreview((v) => !v)}>
-                {showSkillPreview ? t("ecosystem.collapse") : t("ecosystem.expand")}
-              </button>
+              {visibleSkills.length > skillPageSize && (
+                <div className="eco-pagination-wrap">
+                  <PaginationBar
+                    compact
+                    totalItems={visibleSkills.length}
+                    page={skillPage}
+                    pageSize={skillPageSize}
+                    pageSizeOptions={[10, 20, 50]}
+                    onPageChange={setSkillPage}
+                    onPageSizeChange={(nextSize) => {
+                      setSkillPageSize(nextSize);
+                      setSkillPage(1);
+                    }}
+                    isVi={isVi}
+                  />
+                </div>
+              )}
             </div>
-            {showSkillPreview && (
-              <pre
-                className="mono"
-                style={{
-                  margin: 0,
-                  padding: 10,
-                  background: "var(--color-bg-elevated)",
-                  borderRadius: 6,
-                  fontSize: 11,
-                  whiteSpace: "pre-wrap",
-                  wordBreak: "break-word",
-                }}
-              >
-                {skills.promptPreview || t("ecosystem.noPreview")}
-              </pre>
-            )}
-          </div>
-        </>
+          )}
+
+          {skillsSubTab === "dirs" && (
+            <div className="asst-settings-panel">
+              <div className="settings-section">
+                <div className="settings-section-head">
+                  <div className="asst-section-title-group">
+                    <span className="settings-section-label">
+                      {isVi ? "Thư mục mặc định (Bundled)" : "Default Bundled Directory"}
+                    </span>
+                    <span className="badge ready">
+                      {t("ecosystem.skillsEnabledCount")
+                        .replace("{active}", String(activeSkillsCount))
+                        .replace("{total}", String(skills.skills.length))}
+                    </span>
+                  </div>
+                </div>
+                <div className="settings-row">
+                  <div className="settings-row-info">
+                    <div className="settings-row-title mono eco-path-title">
+                      {skills.bundledDir}
+                    </div>
+                    <div className="settings-row-desc">
+                      {isVi
+                        ? "Nơi lưu bộ kỹ năng mặc định đi kèm Codex Hub."
+                        : "Stores built-in skills bundled with Codex Hub."}
+                    </div>
+                  </div>
+                  <div className="settings-row-control">
+                    <button
+                      type="button"
+                      className="btn"
+                      onClick={async () => {
+                        try {
+                          const res = await hubApi.openSkillDir(skills.bundledDir);
+                          notify(res.message);
+                        } catch (e) {
+                          notify(t("ecosystem.openDirErr").replace("{e}", (e as Error).message));
+                        }
+                      }}
+                    >
+                      <FolderOpen size={13} /> {t("ecosystem.openBundled")}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn primary"
+                      onClick={async () => {
+                        const res = await hubApi.syncBundledSkills();
+                        notify(res.message);
+                        await load();
+                      }}
+                    >
+                      <RefreshCw size={13} /> {t("ecosystem.syncBundled")}
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              {skills.suggestedDirs && skills.suggestedDirs.length > 0 && (
+                <div className="settings-section">
+                  <div className="settings-section-head">
+                    <span className="settings-section-label">{t("ecosystem.suggestedDirs")}</span>
+                  </div>
+                  {skills.suggestedDirs.map((d) => (
+                    <div key={d.path} className="settings-row">
+                      <div className="settings-row-info">
+                        <div className="eco-mcp-title-line">
+                          <span className="settings-row-title mono eco-path-title">{d.path}</span>
+                          <span className="badge neutral">{d.skillCount}</span>
+                          {d.alreadyAdded && (
+                            <span className="badge ready">{t("ecosystem.scanning")}</span>
+                          )}
+                        </div>
+                      </div>
+                      <div className="settings-row-control">
+                        {!d.alreadyAdded && (
+                          <button
+                            type="button"
+                            className="btn eco-compact-btn"
+                            onClick={async () => {
+                              const next = await hubApi.manageSkillDir("add", d.path);
+                              setSkills(next);
+                              notify(t("ecosystem.dirAttached").replace("{path}", d.path));
+                            }}
+                          >
+                            <Plus size={12} /> {t("ecosystem.quickAdd")}
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          className="btn eco-icon-btn"
+                          title={t("ecosystem.openFolderTitle")}
+                          onClick={async () => {
+                            try {
+                              await hubApi.openSkillDir(d.path);
+                            } catch (e) {
+                              notify(t("ecosystem.openDirErr").replace("{e}", (e as Error).message));
+                            }
+                          }}
+                        >
+                          <FolderOpen size={14} />
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              <div className="settings-section">
+                <div className="settings-section-head">
+                  <span className="settings-section-label">
+                    {isVi ? "Thư mục tùy chỉnh" : "Custom Directories"}
+                  </span>
+                </div>
+                <div className="eco-dir-add-row">
+                  <input
+                    className="input mono eco-flex-input"
+                    placeholder={t("ecosystem.addDirPlaceholder")}
+                    value={extraDirInput}
+                    onChange={(e) => setExtraDirInput(e.target.value)}
+                  />
+                  <button
+                    type="button"
+                    className="btn primary"
+                    disabled={!extraDirInput.trim()}
+                    onClick={async () => {
+                      const next = await hubApi.manageSkillDir("add", extraDirInput.trim());
+                      setSkills(next);
+                      setExtraDirInput("");
+                      notify(t("ecosystem.dirAdded"));
+                    }}
+                  >
+                    <Plus size={13} /> {t("ecosystem.addDir")}
+                  </button>
+                </div>
+                <div className="eco-flat-list">
+                  {skills.extraDirs.length === 0 ? (
+                    <div className="providers-empty">
+                      {isVi
+                        ? "Chưa gắn thêm thư mục SKILL.md tùy chỉnh nào."
+                        : "No custom SKILL.md directories added yet."}
+                    </div>
+                  ) : (
+                    skills.extraDirs.map((dir) => (
+                      <div key={dir} className="settings-row">
+                        <div className="settings-row-info">
+                          <div className="settings-row-title mono eco-path-title">{dir}</div>
+                        </div>
+                        <div className="settings-row-control">
+                          <button
+                            type="button"
+                            className="btn eco-icon-btn"
+                            title={t("ecosystem.openFolderTitle")}
+                            onClick={() => void hubApi.openSkillDir(dir)}
+                          >
+                            <FolderOpen size={14} />
+                          </button>
+                          <button
+                            type="button"
+                            className="btn danger eco-icon-btn"
+                            title={t("ecosystem.removeDirTitle")}
+                            onClick={async () => {
+                              setSkills(await hubApi.manageSkillDir("remove", dir));
+                            }}
+                          >
+                            <Trash2 size={14} />
+                          </button>
+                        </div>
+                      </div>
+                    ))
+                  )}
+                </div>
+              </div>
+            </div>
+          )}
+
+          {skillsSubTab === "preview" && (
+            <div className="asst-settings-panel">
+              <div className="settings-section">
+                <div className="settings-section-head">
+                  <span className="settings-section-label">{t("ecosystem.previewTitle")}</span>
+                  <button
+                    type="button"
+                    className="btn eco-compact-btn"
+                    disabled={!skills.promptPreview}
+                    onClick={() => {
+                      void navigator.clipboard.writeText(skills.promptPreview ?? "");
+                      notify(isVi ? "Đã sao chép prompt Skills." : "Copied Skills prompt.");
+                    }}
+                  >
+                    <Copy size={12} /> {isVi ? "Sao chép" : "Copy"}
+                  </button>
+                </div>
+                <pre className="eco-prompt-pre mono">
+                  {skills.promptPreview || t("ecosystem.noPreview")}
+                </pre>
+              </div>
+            </div>
+          )}
+        </div>
       )}
     </div>
   );
