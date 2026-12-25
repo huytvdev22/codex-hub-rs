@@ -2,7 +2,9 @@
 //! DOM/Clipboard extraction, auth/Cloudflare/quota guard.
 
 pub mod model_discovery;
+pub(crate) mod saved_mode;
 pub mod selectors;
+pub(crate) mod turn_steps;
 
 pub use model_discovery::{
     build_chatgpt_discovered_models, normalize_chatgpt_model_slug, RawChatGptDomModelItem,
@@ -10,18 +12,14 @@ pub use model_discovery::{
 
 use async_trait::async_trait;
 use hub_cdp::{
-    attach_in_memory_files, block_downloads, clear_salvaged_clipboard, install_clipboard_salvage,
-    poll_salvaged_clipboard, CdpPageSession, CdpSessionConfig, FileAttachMode,
-    HumanInteractionDriver, HumanInteractionProfileName, InMemoryFile, InsertTextOptions,
-    JS_SCROLL_ELEMENT_TO_BOTTOM,
+    block_downloads, CdpPageSession, CdpSessionConfig, HumanInteractionDriver,
+    HumanInteractionProfileName, InMemoryFile,
 };
 use hub_core::{
     has_complete_resp_envelope, AcquiredSurfaceDescriptor, DiscoveredModel, HubError,
-    ModelDiscoveryProvider, ProfileUsageSnapshot, ProviderId, TurnExecutionPhase, TurnPhaseSink,
-    TurnTimingBreakdown, UsageLimitProvider, WebTextTurnInput, WebTextTurnOutput,
-    WebTextTurnProvider, CALL_OPEN, PATCH_OPEN,
+    ModelDiscoveryProvider, ProfileUsageSnapshot, ProviderId, TurnPhaseSink, UsageLimitProvider,
+    WebTextTurnInput, WebTextTurnOutput, WebTextTurnProvider, CALL_OPEN, PATCH_OPEN,
 };
-use hub_protocol::html_to_clean_markdown;
 use selectors::*;
 use std::collections::{hash_map::DefaultHasher, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
@@ -186,7 +184,10 @@ pub fn select_preferred_chatgpt_response(
     (clean_copied.to_string(), "clipboard-copy")
 }
 
-async fn wait_for_existing_conversation_hydrated(session: &CdpPageSession, timeout: Duration) {
+pub(crate) async fn wait_for_existing_conversation_hydrated(
+    session: &CdpPageSession,
+    timeout: Duration,
+) {
     let msg_sel_json =
         serde_json::to_string(CHATGPT_ASSISTANT_MESSAGE).unwrap_or_else(|_| "\"\"".to_string());
     let deadline = Instant::now() + timeout;
@@ -304,7 +305,7 @@ pub(crate) async fn read_chatgpt_page_diag(
     (url, title, body, has_dom)
 }
 
-async fn wait_for_composer(
+pub(crate) async fn wait_for_composer(
     session: &CdpPageSession,
     profile_id: &str,
     timeout: Duration,
@@ -480,7 +481,7 @@ async fn read_chatgpt_submit_state(session: &CdpPageSession) -> ChatGptSubmitPro
     }
 }
 
-async fn submit_chatgpt_prompt_verified(
+pub(crate) async fn submit_chatgpt_prompt_verified(
     session: &CdpPageSession,
     driver: &HumanInteractionDriver,
     profile_id: &str,
@@ -662,9 +663,9 @@ async fn submit_chatgpt_prompt_verified(
 
 #[derive(Clone, Default)]
 pub struct ChatGptAdapter {
-    config: ChatGptAdapterConfig,
+    pub(crate) config: ChatGptAdapterConfig,
     sessions: Arc<Mutex<HashMap<String, CdpPageSession>>>,
-    doc_cache: Arc<Mutex<ChatGptDocumentCache>>,
+    pub(crate) doc_cache: Arc<Mutex<ChatGptDocumentCache>>,
 }
 
 impl std::fmt::Debug for ChatGptAdapter {
@@ -688,7 +689,7 @@ impl ChatGptAdapter {
         }
     }
 
-    fn base_url(&self) -> &str {
+    pub(crate) fn base_url(&self) -> &str {
         self.config
             .custom_base_url
             .as_deref()
@@ -696,7 +697,7 @@ impl ChatGptAdapter {
             .trim_end_matches('/')
     }
 
-    async fn get_or_connect_session(
+    pub(crate) async fn get_or_connect_session(
         &self,
         surface: &AcquiredSurfaceDescriptor,
     ) -> Result<(CdpPageSession, u64), HubError> {
@@ -718,7 +719,7 @@ impl ChatGptAdapter {
         Ok((session, connect_ms))
     }
 
-    async fn check_cloudflare(
+    pub(crate) async fn check_cloudflare(
         &self,
         session: &CdpPageSession,
         _profile_id: &str,
@@ -735,7 +736,7 @@ impl ChatGptAdapter {
         Ok(())
     }
 
-    async fn select_capability_if_needed(
+    pub(crate) async fn select_capability_if_needed(
         &self,
         session: &CdpPageSession,
         model_slug: &str,
@@ -780,315 +781,7 @@ impl WebTextTurnProvider for ChatGptAdapter {
         input: WebTextTurnInput,
         phase_sink: Option<Arc<dyn TurnPhaseSink>>,
     ) -> Result<WebTextTurnOutput, HubError> {
-        let notify_phase = |phase: TurnExecutionPhase| {
-            if let Some(sink) = &phase_sink {
-                sink.on_phase(phase);
-            }
-        };
-        let turn_start = Instant::now();
-        let (session, cdp_connect_ms) = self.get_or_connect_session(surface).await?;
-        notify_phase(TurnExecutionPhase::Navigating);
-        let target_url = input
-            .existing_conversation_id
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .map(|id| format!("{}/c/{id}", self.base_url()))
-            .unwrap_or_else(|| self.base_url().to_string());
-
-        let cur_url: String = session
-            .eval_json("location.href", Duration::from_secs(3))
-            .await
-            .unwrap_or_default();
-        if is_chatgpt_auth_url(&cur_url) {
-            return Err(HubError::AuthRequired {
-                provider: ProviderId::ChatGpt,
-                profile_id: surface.profile_id.clone(),
-                message: "Phiên ChatGPT chưa đăng nhập hoặc đã hết hạn.".to_string(),
-            });
-        }
-        let did_navigate = should_navigate_chatgpt_url(
-            &cur_url,
-            self.base_url(),
-            input.existing_conversation_id.as_deref(),
-            input.force_reload_conversation,
-        );
-        if did_navigate {
-            session
-                .navigate(&target_url, Duration::from_secs(25))
-                .await?;
-        }
-        self.check_cloudflare(&session, &surface.profile_id).await?;
-        wait_for_composer(&session, &surface.profile_id, Duration::from_secs(15)).await?;
-        if did_navigate
-            && input
-                .existing_conversation_id
-                .as_deref()
-                .is_some_and(|s| !s.trim().is_empty())
-        {
-            wait_for_existing_conversation_hydrated(&session, Duration::from_secs(3)).await;
-            if let Some(expected) = input
-                .existing_conversation_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                let post_url: String = session
-                    .eval_json("location.href", Duration::from_secs(3))
-                    .await
-                    .unwrap_or_default();
-                if parse_chatgpt_conversation_id(&post_url).is_none() {
-                    return Err(HubError::ConversationNotFound {
-                        provider: ProviderId::ChatGpt,
-                        conversation_id: expected.to_string(),
-                        message: format!("ChatGPT đã chuyển hướng khỏi đoạn chat cũ về {post_url}"),
-                    });
-                }
-            }
-        }
-
-        let _ = install_clipboard_salvage(
-            &session,
-            Some(self.base_url()),
-            true,
-            Duration::from_secs(2),
-        )
-        .await;
-        notify_phase(TurnExecutionPhase::SelectingModel);
-        let model_select_ms = self
-            .select_capability_if_needed(
-                &session,
-                &input.model_slug,
-                input.reasoning_effort.as_deref(),
-            )
-            .await;
-
-        notify_phase(TurnExecutionPhase::Submitting);
-        let mut prompt_to_send = input.prompt.clone();
-        if !input.documents.is_empty() {
-            let files: Vec<InMemoryFile> =
-                if let Some(cid) = input.existing_conversation_id.as_deref() {
-                    let mut cache = self.doc_cache.lock().await;
-                    cache.filter_uncached(cid, &input.documents)
-                } else {
-                    input.documents.iter().map(InMemoryFile::from).collect()
-                };
-            if !files.is_empty() {
-                let attach_res = attach_in_memory_files(
-                    &session,
-                    CHATGPT_DOCUMENT_FILE_INPUT,
-                    &files,
-                    FileAttachMode::DataTransfer,
-                    Duration::from_secs(10),
-                )
-                .await;
-                if attach_res.is_err() {
-                    if let Some(fallback) = input.fallback_prompt_without_documents.clone() {
-                        prompt_to_send = fallback;
-                    }
-                }
-            }
-        }
-
-        let msg_sel_json =
-            serde_json::to_string(CHATGPT_ASSISTANT_MESSAGE).unwrap_or_else(|_| "\"\"".to_string());
-        let user_msg_sel_json =
-            serde_json::to_string(CHATGPT_USER_MESSAGE).unwrap_or_else(|_| "\"\"".to_string());
-        let baseline_count: usize = session
-            .eval_json(
-                &format!("(() => document.querySelectorAll({msg_sel_json}).length)()"),
-                Duration::from_secs(3),
-            )
-            .await
-            .unwrap_or(0);
-        let baseline_user_count: usize = session
-            .eval_json(
-                &format!("(() => document.querySelectorAll({user_msg_sel_json}).length)()"),
-                Duration::from_secs(3),
-            )
-            .await
-            .unwrap_or(0);
-
-        let driver = HumanInteractionDriver::new(self.config.interaction_profile);
-        driver
-            .insert_text(
-                &session,
-                CHATGPT_COMPOSER,
-                &prompt_to_send,
-                InsertTextOptions::default(),
-                Duration::from_secs(10),
-            )
-            .await?;
-
-        submit_chatgpt_prompt_verified(
-            &session,
-            &driver,
-            &surface.profile_id,
-            baseline_count,
-            baseline_user_count,
-        )
-        .await?;
-        let time_to_submit_ms = turn_start.elapsed().as_millis() as u64;
-        notify_phase(TurnExecutionPhase::Generating);
-
-        let stop_sel_json =
-            serde_json::to_string(CHATGPT_STOP_BUTTON).unwrap_or_else(|_| "\"\"".to_string());
-        let err_sel_json =
-            serde_json::to_string(CHATGPT_ERROR_BANNER).unwrap_or_else(|_| "\"\"".to_string());
-        let hard_timeout = Duration::from_millis(self.config.hard_timeout_ms);
-        let idle_timeout = Duration::from_millis(self.config.idle_timeout_ms);
-        let mut last_activity = Instant::now();
-        let mut last_len = 0usize;
-        let mut stable_cycles = 0u32;
-        let mut consecutive_eval_errors = 0u32;
-
-        let raw_html = loop {
-            if turn_start.elapsed() >= hard_timeout {
-                return Err(HubError::BrowserHardTimeout {
-                    elapsed_ms: turn_start.elapsed().as_millis() as u64,
-                    message: "Quá thời gian tối đa chờ ChatGPT phản hồi.".to_string(),
-                });
-            }
-            if last_activity.elapsed() >= idle_timeout {
-                return Err(HubError::BrowserIdleTimeout {
-                    elapsed_ms: last_activity.elapsed().as_millis() as u64,
-                    message: "ChatGPT ngừng cập nhật quá thời gian chờ.".to_string(),
-                });
-            }
-            if session.is_closed() {
-                return Err(HubError::Upstream(
-                    "Cửa sổ/phiên trình duyệt ChatGPT đã bị đóng giữa chừng.".to_string(),
-                ));
-            }
-            let poll_js = format!(
-                r#"(() => {{
-                    const msgs = Array.from(document.querySelectorAll({msg_sel_json}));
-                    const generating = Boolean(document.querySelector({stop_sel_json}));
-                    const errEl = document.querySelector({err_sel_json});
-                    const errText = errEl ? (errEl.innerText || errEl.textContent || '').trim() : '';
-                    if (msgs.length <= {baseline_count}) {{
-                        return {{ count: msgs.length, generating, html: '', len: 0, errText }};
-                    }}
-                    const last = msgs[msgs.length - 1];
-                    {JS_SCROLL_ELEMENT_TO_BOTTOM}
-                    __codexScrollToBottom(last);
-                    const html = last.innerHTML || '';
-                    const txt = last.innerText || last.textContent || '';
-                    return {{ count: msgs.length, generating, html, len: txt.length, errText }};
-                }})()"#
-            );
-            let val = match session.eval_value(&poll_js, Duration::from_secs(5)).await {
-                Ok(v) => {
-                    consecutive_eval_errors = 0;
-                    v
-                }
-                Err(err) => {
-                    if session.is_closed() {
-                        return Err(HubError::Upstream(
-                            "Cửa sổ/phiên trình duyệt ChatGPT đã bị đóng giữa chừng.".to_string(),
-                        ));
-                    }
-                    consecutive_eval_errors += 1;
-                    if consecutive_eval_errors >= 3 {
-                        return Err(err);
-                    }
-                    serde_json::Value::Null
-                }
-            };
-            let err_text = val.get("errText").and_then(|v| v.as_str()).unwrap_or("");
-            if let Some(limit_msg) = detect_chatgpt_limit_message(err_text) {
-                return Err(HubError::QuotaExhausted {
-                    provider: ProviderId::ChatGpt,
-                    profile_id: surface.profile_id.clone(),
-                    reset_at: None,
-                    message: limit_msg,
-                });
-            }
-            let count = val.get("count").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-            let generating = val
-                .get("generating")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            let len = val.get("len").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-            if generating || len != last_len {
-                last_activity = Instant::now();
-                last_len = len;
-                stable_cycles = 0;
-            } else if count > baseline_count && len > 0 {
-                stable_cycles += 1;
-                if stable_cycles >= 3 {
-                    break val
-                        .get("html")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string();
-                }
-            }
-            tokio::time::sleep(Duration::from_millis(250)).await;
-        };
-
-        let copy_sel_json = serde_json::to_string(CHATGPT_COPY_ASSISTANT_BUTTON)
-            .unwrap_or_else(|_| "\"\"".to_string());
-        notify_phase(TurnExecutionPhase::Extracting);
-        let _ = install_clipboard_salvage(
-            &session,
-            Some(self.base_url()),
-            true,
-            Duration::from_secs(2),
-        )
-        .await;
-        let _ = clear_salvaged_clipboard(&session, Duration::from_millis(500)).await;
-        let clicked_copy: bool = session
-            .eval_json(
-                &format!(
-                    r#"(() => {{
-                        const isVis = (el) => {{
-                            if (!el || !el.isConnected) return false;
-                            const r = el.getBoundingClientRect();
-                            return r.width > 0 && r.height > 0;
-                        }};
-                        const primary = Array.from(document.querySelectorAll('button[data-testid="copy-turn-action-button"]'))
-                            .filter((el) => isVis(el) && !el.closest('[data-message-author-role="user"]'));
-                        const fallback = Array.from(document.querySelectorAll({copy_sel_json}))
-                            .filter((el) => isVis(el) && !el.closest('[data-message-author-role="user"], pre, code-block'));
-                        const btns = primary.length ? primary : fallback;
-                        if (!btns.length) return false;
-                        const btn = btns[btns.length - 1];
-                        try {{ btn.scrollIntoView({{ block: 'center', behavior: 'instant' }}); }} catch {{}}
-                        btn.click();
-                        return true;
-                    }})()"#
-                ),
-                Duration::from_secs(2),
-            )
-            .await
-            .unwrap_or(false);
-
-        let dom_markdown = html_to_clean_markdown(&raw_html);
-        let copied = if clicked_copy {
-            poll_salvaged_clipboard(&session, Duration::from_millis(1_500)).await
-        } else {
-            None
-        };
-        let (raw_response, extraction_source) =
-            select_preferred_chatgpt_response(copied.as_deref(), &dom_markdown);
-        let extraction_source = extraction_source.to_string();
-
-        let final_url: String = session
-            .eval_json("location.href", Duration::from_secs(2))
-            .await
-            .unwrap_or_default();
-
-        Ok(WebTextTurnOutput {
-            raw_response,
-            conversation_id: parse_chatgpt_conversation_id(&final_url),
-            extraction_source,
-            elapsed_ms: turn_start.elapsed().as_millis() as u64,
-            timing: TurnTimingBreakdown {
-                cdp_connect_ms,
-                model_select_ms,
-                time_to_submit_ms,
-            },
-        })
+        saved_mode::run_saved_turn(self, surface, input, phase_sink.as_deref()).await
     }
 }
 

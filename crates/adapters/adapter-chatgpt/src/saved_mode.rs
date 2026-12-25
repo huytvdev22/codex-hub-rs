@@ -1,0 +1,116 @@
+//! Điều phối lượt chạy chế độ Lưu lịch sử (Saved Chat `/c/<id>`) của ChatGPT Web.
+
+use crate::turn_steps::{
+    attach_documents_step, build_turn_output, compose_and_submit_step, install_salvage_step,
+    poll_and_extract_step, read_current_url_and_verify_not_auth, read_dom_baselines,
+    select_capability_step, verify_cloudflare_and_wait_composer, ChatGptTurnContext,
+};
+use crate::{
+    parse_chatgpt_conversation_id, should_navigate_chatgpt_url,
+    wait_for_existing_conversation_hydrated, ChatGptAdapter,
+};
+use hub_core::{
+    AcquiredSurfaceDescriptor, HubError, ProviderId, TurnExecutionPhase, TurnPhaseSink,
+    WebTextTurnInput, WebTextTurnOutput,
+};
+use std::time::{Duration, Instant};
+
+pub(crate) async fn prepare_saved_navigation(
+    ctx: &ChatGptTurnContext<'_>,
+    input: &WebTextTurnInput,
+) -> Result<(), HubError> {
+    ctx.notify_phase(TurnExecutionPhase::Navigating);
+    let target_url = input
+        .existing_conversation_id
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .map(|id| format!("{}/c/{id}", ctx.adapter.base_url()))
+        .unwrap_or_else(|| ctx.adapter.base_url().to_string());
+
+    let cur_url = read_current_url_and_verify_not_auth(ctx).await?;
+    let did_navigate = should_navigate_chatgpt_url(
+        &cur_url,
+        ctx.adapter.base_url(),
+        input.existing_conversation_id.as_deref(),
+        input.force_reload_conversation,
+    );
+    if did_navigate {
+        ctx.session
+            .navigate(&target_url, Duration::from_secs(25))
+            .await?;
+    }
+    verify_cloudflare_and_wait_composer(ctx).await?;
+    if did_navigate
+        && input
+            .existing_conversation_id
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+    {
+        wait_for_existing_conversation_hydrated(ctx.session, Duration::from_secs(3)).await;
+        if let Some(expected) = input
+            .existing_conversation_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let post_url: String = ctx
+                .session
+                .eval_json("location.href", Duration::from_secs(3))
+                .await
+                .unwrap_or_default();
+            if parse_chatgpt_conversation_id(&post_url).is_none() {
+                return Err(HubError::ConversationNotFound {
+                    provider: ProviderId::ChatGpt,
+                    conversation_id: expected.to_string(),
+                    message: format!("ChatGPT đã chuyển hướng khỏi đoạn chat cũ về {post_url}"),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) async fn resolve_saved_conversation_id(ctx: &ChatGptTurnContext<'_>) -> Option<String> {
+    let final_url: String = ctx
+        .session
+        .eval_json("location.href", Duration::from_secs(2))
+        .await
+        .unwrap_or_default();
+    parse_chatgpt_conversation_id(&final_url)
+}
+
+pub(crate) async fn run_saved_turn(
+    adapter: &ChatGptAdapter,
+    surface: &AcquiredSurfaceDescriptor,
+    input: WebTextTurnInput,
+    phase_sink: Option<&dyn TurnPhaseSink>,
+) -> Result<WebTextTurnOutput, HubError> {
+    let turn_start = Instant::now();
+    let (session, cdp_connect_ms) = adapter.get_or_connect_session(surface).await?;
+    let ctx = ChatGptTurnContext {
+        adapter,
+        surface,
+        session: &session,
+        phase_sink,
+        turn_start,
+        cdp_connect_ms,
+    };
+
+    prepare_saved_navigation(&ctx, &input).await?;
+    install_salvage_step(&ctx).await;
+    let model_select_ms = select_capability_step(&ctx, &input).await;
+    let prompt_to_send =
+        attach_documents_step(&ctx, &input, input.existing_conversation_id.as_deref()).await;
+    let baselines = read_dom_baselines(&ctx).await;
+    let time_to_submit_ms = compose_and_submit_step(&ctx, &prompt_to_send, baselines).await?;
+    let extracted = poll_and_extract_step(&ctx, baselines).await?;
+    let conversation_id = resolve_saved_conversation_id(&ctx).await;
+
+    Ok(build_turn_output(
+        &ctx,
+        extracted,
+        conversation_id,
+        model_select_ms,
+        time_to_submit_ms,
+    ))
+}

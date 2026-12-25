@@ -7,26 +7,23 @@ pub mod capability;
 pub mod image;
 pub mod model_discovery;
 pub mod observer;
+pub(crate) mod saved_mode;
 pub mod selectors;
+pub(crate) mod turn_steps;
 pub mod url;
 pub mod usage_limit;
 
 use async_trait::async_trait;
-use attachments::{attach_required_document, attach_turn_documents};
-use capability::{GeminiCapabilityPicker, GeminiCapabilityTarget, GeminiThinkingEffort};
 use hub_cdp::{
-    block_downloads, install_clipboard_salvage, CdpPageSession, CdpSessionConfig,
-    GenerationNetworkTracker, HumanInteractionDriver, HumanInteractionProfileName,
-    InsertTextOptions,
+    block_downloads, CdpPageSession, CdpSessionConfig, GenerationNetworkTracker,
+    HumanInteractionDriver, HumanInteractionProfileName,
 };
 use hub_core::{
     AcquiredSurfaceDescriptor, DiscoveredModel, HubError, ImageGenerationProvider, ImageTurnInput,
-    ImageTurnOutput, ModelDiscoveryProvider, ProfileUsageSnapshot, ProviderId, TurnExecutionPhase,
-    TurnPhaseSink, TurnTimingBreakdown, UsageLimitProvider, WebTextTurnInput, WebTextTurnOutput,
-    WebTextTurnProvider,
+    ImageTurnOutput, ModelDiscoveryProvider, ProfileUsageSnapshot, ProviderId, TurnPhaseSink,
+    UsageLimitProvider, WebTextTurnInput, WebTextTurnOutput, WebTextTurnProvider,
 };
 use model_discovery::discover_models_on_session;
-use observer::{capture_response_baseline, observe_gemini_response};
 use selectors::{
     GEMINI_ASSISTANT_RESPONSE, GEMINI_COMPOSER, GEMINI_SEND_BUTTON, GEMINI_STOP_BUTTON,
 };
@@ -36,10 +33,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 use url::{
-    build_gemini_conversation_url, detect_gemini_signed_out_dom,
-    dismiss_discovery_dialog_if_visible, is_gemini_auth_url, parse_gemini_conversation_id,
-    read_current_url, should_navigate_to_gemini_target, wait_for_gemini_conversation_id,
-    GEMINI_HOME_URL, GEMINI_ORIGIN, GEMINI_USAGE_URL,
+    detect_gemini_signed_out_dom, is_gemini_auth_url, GEMINI_HOME_URL, GEMINI_ORIGIN,
+    GEMINI_USAGE_URL,
 };
 use usage_limit::check_usage_limit_on_session;
 
@@ -148,7 +143,7 @@ impl GeminiAdapter {
         }
     }
 
-    fn base_origin(&self) -> String {
+    pub(crate) fn base_origin(&self) -> String {
         self.config
             .custom_base_url
             .as_deref()
@@ -156,7 +151,7 @@ impl GeminiAdapter {
             .unwrap_or_else(|| GEMINI_ORIGIN.to_string())
     }
 
-    fn home_url(&self) -> String {
+    pub(crate) fn home_url(&self) -> String {
         match &self.config.custom_base_url {
             Some(base) => format!("{}/app", base.trim_end_matches('/')),
             None => GEMINI_HOME_URL.to_string(),
@@ -202,16 +197,16 @@ impl WebTextTurnProvider for GeminiAdapter {
         let turn_start = Instant::now();
         let (session, cdp_connect_ms) = self.get_or_connect_session(surface).await?;
 
-        let result = self
-            .run_text_turn_inner(
-                &session,
-                turn_start,
-                cdp_connect_ms,
-                surface,
-                input,
-                phase_sink.as_deref(),
-            )
-            .await;
+        let result = saved_mode::run_saved_turn_on_session(
+            self,
+            &session,
+            turn_start,
+            cdp_connect_ms,
+            surface,
+            input,
+            phase_sink.as_deref(),
+        )
+        .await;
         if let Err(err) = &result {
             if matches!(
                 err,
@@ -223,274 +218,6 @@ impl WebTextTurnProvider for GeminiAdapter {
             }
         }
         result
-    }
-}
-
-impl GeminiAdapter {
-    async fn run_text_turn_inner(
-        &self,
-        session: &CdpPageSession,
-        turn_start: Instant,
-        cdp_connect_ms: u64,
-        surface: &AcquiredSurfaceDescriptor,
-        input: WebTextTurnInput,
-        phase_sink: Option<&dyn TurnPhaseSink>,
-    ) -> Result<WebTextTurnOutput, HubError> {
-        if let Some(sink) = phase_sink {
-            sink.on_phase(TurnExecutionPhase::Navigating);
-        }
-        let target_url = match input.existing_conversation_id.as_deref() {
-            Some(cid) => build_gemini_conversation_url(&self.base_origin(), cid)
-                .unwrap_or_else(|| self.home_url()),
-            None => self.home_url(),
-        };
-
-        let cur_url = read_current_url(session).await.unwrap_or_default();
-        let should_nav = input.force_reload_conversation
-            || should_navigate_to_gemini_target(
-                &cur_url,
-                &self.base_origin(),
-                input.existing_conversation_id.as_deref(),
-            );
-        if should_nav {
-            if input.force_reload_conversation
-                && !should_navigate_to_gemini_target(
-                    &cur_url,
-                    &self.base_origin(),
-                    input.existing_conversation_id.as_deref(),
-                )
-            {
-                let _ = session
-                    .eval_value("location.reload(); true", Duration::from_secs(3))
-                    .await;
-                tokio::time::sleep(Duration::from_millis(600)).await;
-            } else {
-                session
-                    .navigate(&target_url, Duration::from_secs(20))
-                    .await?;
-            }
-        }
-
-        let _ = install_clipboard_salvage(
-            session,
-            Some(&self.base_origin()),
-            true,
-            Duration::from_secs(2),
-        )
-        .await;
-
-        wait_for_composer(session, Duration::from_secs(25)).await?;
-        let after_url = read_current_url(session).await.unwrap_or_default();
-        if is_gemini_auth_url(&after_url)
-            || detect_gemini_signed_out_dom(session).await.unwrap_or(false)
-        {
-            return Err(HubError::AuthRequired {
-                provider: ProviderId::Gemini,
-                profile_id: surface.profile_id.clone(),
-                message: format!(
-                    "Chưa đăng nhập Gemini. Hãy chạy `codex-hub profiles login gemini {}`.",
-                    surface.profile_id
-                ),
-            });
-        }
-
-        let _ = dismiss_discovery_dialog_if_visible(session).await;
-        wait_for_composer_idle(session, Duration::from_secs(18)).await?;
-        if should_nav && input.existing_conversation_id.is_some() {
-            wait_for_existing_conversation_hydrated(session, Duration::from_secs(4)).await;
-            if let Some(expected) = input
-                .existing_conversation_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                let post_hydrate_url = read_current_url(session).await.unwrap_or_default();
-                if parse_gemini_conversation_id(&post_hydrate_url).is_none() {
-                    return Err(HubError::ConversationNotFound {
-                        provider: ProviderId::Gemini,
-                        conversation_id: expected.to_string(),
-                        message: format!(
-                            "Gemini đã chuyển hướng khỏi đoạn chat cũ về {post_hydrate_url}"
-                        ),
-                    });
-                }
-            }
-        }
-
-        let driver = HumanInteractionDriver::new(self.config.interaction_profile);
-        if self.config.use_temporary_chat_when_ephemeral && input.existing_conversation_id.is_none()
-        {
-            let _ = GeminiCapabilityPicker::ensure_temporary_chat(session, &driver).await;
-        }
-
-        if let Some(sink) = phase_sink {
-            sink.on_phase(TurnExecutionPhase::SelectingModel);
-        }
-        let target_cap = GeminiCapabilityTarget {
-            model_slug: input.model_slug.clone(),
-            reasoning_effort: GeminiThinkingEffort::parse(input.reasoning_effort.as_deref()),
-        };
-        let is_auto_model = input.model_slug.is_empty()
-            || input.model_slug.eq_ignore_ascii_case("auto")
-            || input.model_slug.eq_ignore_ascii_case("gemini/auto");
-        let skip_picker_on_retained_auto =
-            !should_nav && input.existing_conversation_id.is_some() && is_auto_model;
-        let model_select_start = Instant::now();
-        if !skip_picker_on_retained_auto {
-            let _ = GeminiCapabilityPicker::ensure_capability(
-                session,
-                &driver,
-                &target_cap,
-                &surface.profile_id,
-            )
-            .await?;
-        }
-        let model_select_ms = if skip_picker_on_retained_auto {
-            0
-        } else {
-            model_select_start.elapsed().as_millis() as u64
-        };
-        if let Some(sink) = phase_sink {
-            sink.on_model_selected(model_select_ms);
-            sink.on_phase(TurnExecutionPhase::Submitting);
-        }
-
-        // Đính kèm đúng input cho ảnh (`input_image`) và tài liệu (`conversation-history.txt`...) kèm chờ upload hoàn tất.
-        let mut prompt_to_send = input.prompt.clone();
-        let mut non_image_docs_attached = 0usize;
-        let mut attached_long_prompt_file = false;
-        if !input.documents.is_empty() {
-            let has_non_image_docs = count_non_image_documents(&input.documents) > 0;
-            let attach_out = attach_turn_documents(session, &driver, &input.documents).await?;
-            non_image_docs_attached = attach_out.documents_attached;
-            if has_non_image_docs && attach_out.documents_attached == 0 {
-                if let Some(fallback) = input.fallback_prompt_without_documents {
-                    prompt_to_send = fallback;
-                }
-            }
-        }
-
-        // Chỉ chủ động đóng gói thành tệp `prompt-content.txt` khi prompt vượt ngưỡng an toàn (> 28k ký tự),
-        // tránh đính kèm file tràn lan cho mọi lượt Turn 1 bình thường (vốn dài 14k–22k ký tự).
-        if prompt_to_send.chars().count() > GEMINI_LONG_PROMPT_ATTACH_THRESHOLD_CHARS
-            && non_image_docs_attached < GEMINI_MAX_DOCUMENT_ATTACHMENTS
-        {
-            let prompt_chars = prompt_to_send.chars().count();
-            let (long_doc, short_prompt) = build_long_prompt_attachment(&prompt_to_send);
-            match attach_required_document(session, &driver, &long_doc).await {
-                Ok(n) if n > 0 => {
-                    prompt_to_send = short_prompt;
-                    attached_long_prompt_file = true;
-                    non_image_docs_attached += n;
-                }
-                Ok(_) if prompt_chars > GEMINI_COMPOSER_HARD_LIMIT_CHARS => {
-                    return Err(HubError::Upstream(format!(
-                        "Prompt quá dài ({prompt_chars} ký tự, vượt giới hạn ~32.000 ký tự của ô nhập Gemini) và không thể đính kèm tệp prompt-content.txt (0 tệp được nhận)."
-                    )));
-                }
-                Err(upload_err) if prompt_chars > GEMINI_COMPOSER_HARD_LIMIT_CHARS => {
-                    return Err(HubError::Upstream(format!(
-                        "Prompt quá dài ({prompt_chars} ký tự, vượt giới hạn ~32.000 ký tự của ô nhập Gemini) và không thể đính kèm tệp prompt-content.txt: {upload_err}"
-                    )));
-                }
-                Err(upload_err) => {
-                    tracing::warn!(
-                        error = %upload_err,
-                        prompt_chars,
-                        "Không đính kèm được prompt-content.txt; tiếp tục thử chèn trực tiếp vào ô nhập Gemini"
-                    );
-                }
-                Ok(_) => {
-                    tracing::warn!(
-                        prompt_chars,
-                        "Gemini nhận 0 tệp prompt-content.txt; tiếp tục thử chèn trực tiếp vào ô nhập Gemini"
-                    );
-                }
-            }
-        }
-
-        if let Err(err) = driver
-            .insert_text(
-                session,
-                GEMINI_COMPOSER,
-                &prompt_to_send,
-                InsertTextOptions::default(),
-                Duration::from_secs(20),
-            )
-            .await
-        {
-            let should_reactive_attach = !attached_long_prompt_file
-                && prompt_to_send.chars().count() > GEMINI_REACTIVE_ATTACH_MIN_CHARS
-                && non_image_docs_attached < GEMINI_MAX_DOCUMENT_ATTACHMENTS
-                && err.to_string().contains("không khớp");
-            if !should_reactive_attach {
-                return Err(err);
-            }
-            tracing::warn!(
-                error = %err,
-                prompt_chars = prompt_to_send.chars().count(),
-                "Composer Gemini cắt cụt prompt dài; chuyển sang đính kèm prompt-content.txt"
-            );
-            let (long_doc, short_prompt) = build_long_prompt_attachment(&prompt_to_send);
-            match attach_required_document(session, &driver, &long_doc).await {
-                Ok(n) if n > 0 => {
-                    driver
-                        .insert_text(
-                            session,
-                            GEMINI_COMPOSER,
-                            &short_prompt,
-                            InsertTextOptions::default(),
-                            Duration::from_secs(20),
-                        )
-                        .await?;
-                }
-                _ => return Err(err),
-            }
-        }
-
-        // Chụp baseline & gắn tracker NGAY TRƯỚC khi gửi để tránh lệch baseline do hydrate/reflow khi chèn prompt.
-        let baseline = capture_response_baseline(session).await?;
-        let tracker = GenerationNetworkTracker::start(
-            session.subscribe_events(),
-            session.session_id().map(ToOwned::to_owned),
-            vec!["StreamGenerate".to_string(), "streamgenerate".to_string()],
-        );
-
-        submit_text_prompt(session, &driver, &tracker, Duration::from_secs(15)).await?;
-        let time_to_submit_ms = turn_start.elapsed().as_millis() as u64;
-
-        if let Some(sink) = phase_sink {
-            sink.on_phase(TurnExecutionPhase::Generating);
-        }
-        let observed = observe_gemini_response(
-            session,
-            &baseline,
-            &tracker,
-            Duration::from_millis(self.config.idle_timeout_ms.max(1_000)),
-            Duration::from_millis(self.config.hard_timeout_ms.max(2_000)),
-            &surface.profile_id,
-        )
-        .await?;
-
-        if let Some(sink) = phase_sink {
-            sink.on_phase(TurnExecutionPhase::Extracting);
-        }
-
-        let conversation_id = input
-            .existing_conversation_id
-            .or(wait_for_gemini_conversation_id(session, Duration::from_secs(2)).await);
-
-        Ok(WebTextTurnOutput {
-            raw_response: observed.raw_response,
-            conversation_id,
-            extraction_source: observed.extraction_source,
-            elapsed_ms: turn_start.elapsed().as_millis() as u64,
-            timing: TurnTimingBreakdown {
-                cdp_connect_ms,
-                model_select_ms,
-                time_to_submit_ms,
-            },
-        })
     }
 }
 
@@ -566,7 +293,10 @@ async fn read_page_diag_snapshot(session: &CdpPageSession) -> (String, String, S
     )
 }
 
-async fn wait_for_composer(session: &CdpPageSession, timeout: Duration) -> Result<(), HubError> {
+pub(crate) async fn wait_for_composer(
+    session: &CdpPageSession,
+    timeout: Duration,
+) -> Result<(), HubError> {
     let sel_json = serde_json::to_string(GEMINI_COMPOSER)
         .map_err(|e| HubError::Internal(format!("Serialize composer lỗi: {e}")))?;
     let deadline = Instant::now() + timeout;
@@ -647,7 +377,7 @@ pub(crate) async fn click_visible_stop_button_dom(session: &CdpPageSession) -> b
         .unwrap_or(false)
 }
 
-async fn wait_for_composer_idle(
+pub(crate) async fn wait_for_composer_idle(
     session: &CdpPageSession,
     timeout: Duration,
 ) -> Result<(), HubError> {
@@ -701,7 +431,10 @@ async fn wait_for_composer_idle(
     }
 }
 
-async fn wait_for_existing_conversation_hydrated(session: &CdpPageSession, timeout: Duration) {
+pub(crate) async fn wait_for_existing_conversation_hydrated(
+    session: &CdpPageSession,
+    timeout: Duration,
+) {
     let resp_sel = serde_json::to_string(GEMINI_ASSISTANT_RESPONSE).unwrap_or_default();
     let deadline = Instant::now() + timeout;
     let mut prev_count: usize = 0;
@@ -819,7 +552,7 @@ async fn click_visible_send_button_dom(session: &CdpPageSession) -> bool {
 
 /// Gửi prompt text trên Gemini Web kèm chống gửi đúp và xác nhận post-condition
 /// (composer trống, nút Stop hiện, hoặc request `StreamGenerate` đã khởi phát).
-async fn submit_text_prompt(
+pub(crate) async fn submit_text_prompt(
     session: &CdpPageSession,
     driver: &HumanInteractionDriver,
     tracker: &GenerationNetworkTracker,
@@ -1004,12 +737,12 @@ impl ImageGenerationProvider for GeminiAdapter {
     }
 }
 
-const GEMINI_LONG_PROMPT_ATTACH_THRESHOLD_CHARS: usize = 28_000;
-const GEMINI_COMPOSER_HARD_LIMIT_CHARS: usize = 31_000;
-const GEMINI_REACTIVE_ATTACH_MIN_CHARS: usize = 2_000;
-const GEMINI_MAX_DOCUMENT_ATTACHMENTS: usize = 2;
+pub(crate) const GEMINI_LONG_PROMPT_ATTACH_THRESHOLD_CHARS: usize = 28_000;
+pub(crate) const GEMINI_COMPOSER_HARD_LIMIT_CHARS: usize = 31_000;
+pub(crate) const GEMINI_REACTIVE_ATTACH_MIN_CHARS: usize = 2_000;
+pub(crate) const GEMINI_MAX_DOCUMENT_ATTACHMENTS: usize = 2;
 
-fn count_non_image_documents(docs: &[hub_core::NormalizedDocumentAttachment]) -> usize {
+pub(crate) fn count_non_image_documents(docs: &[hub_core::NormalizedDocumentAttachment]) -> usize {
     docs.iter()
         .filter(|d| {
             d.kind.as_deref() != Some("input_image")
@@ -1022,7 +755,9 @@ fn count_non_image_documents(docs: &[hub_core::NormalizedDocumentAttachment]) ->
         .count()
 }
 
-fn build_long_prompt_attachment(prompt: &str) -> (hub_core::NormalizedDocumentAttachment, String) {
+pub(crate) fn build_long_prompt_attachment(
+    prompt: &str,
+) -> (hub_core::NormalizedDocumentAttachment, String) {
     let char_count = prompt.chars().count();
     let doc = hub_core::NormalizedDocumentAttachment {
         name: "prompt-content.txt".to_string(),
@@ -1057,7 +792,9 @@ fn build_long_prompt_attachment(prompt: &str) -> (hub_core::NormalizedDocumentAt
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::capability::{GeminiCapabilityPicker, GeminiCapabilityTarget};
     use hub_browser_host::{select_best_browser, ManagedChromeHost, ManagedChromeHostConfig};
+    use hub_cdp::{install_clipboard_salvage, InsertTextOptions};
     use hub_core::{BrowserSurfaceHost, BrowserWindowMode, HubConfig, SurfaceAcquireRequest};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;

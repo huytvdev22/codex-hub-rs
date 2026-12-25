@@ -2,7 +2,9 @@
 //! usage-limit banner và phát hiện Cloudflare challenge (không bypass).
 
 pub mod model_discovery;
+pub(crate) mod saved_mode;
 pub mod selectors;
+pub(crate) mod turn_steps;
 
 pub use model_discovery::{
     build_claude_discovered_models, normalize_claude_model_slug, parse_claude_trigger_model_label,
@@ -11,17 +13,14 @@ pub use model_discovery::{
 
 use async_trait::async_trait;
 use hub_cdp::{
-    attach_in_memory_files, block_downloads, clear_salvaged_clipboard, install_clipboard_salvage,
-    poll_salvaged_clipboard, CdpPageSession, CdpSessionConfig, FileAttachMode,
-    HumanInteractionDriver, HumanInteractionProfileName, InMemoryFile, InsertTextOptions,
-    JS_SCROLL_ELEMENT_TO_BOTTOM,
+    block_downloads, CdpPageSession, CdpSessionConfig, HumanInteractionDriver,
+    HumanInteractionProfileName,
 };
 use hub_core::{
     AcquiredSurfaceDescriptor, DiscoveredModel, HubError, ModelDiscoveryProvider,
-    ProfileUsageSnapshot, ProviderId, TurnExecutionPhase, TurnPhaseSink, TurnTimingBreakdown,
-    UsageLimitProvider, WebTextTurnInput, WebTextTurnOutput, WebTextTurnProvider,
+    ProfileUsageSnapshot, ProviderId, TurnPhaseSink, UsageLimitProvider, WebTextTurnInput,
+    WebTextTurnOutput, WebTextTurnProvider,
 };
-use hub_protocol::html_to_clean_markdown;
 use selectors::*;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -87,7 +86,10 @@ pub fn should_navigate_claude_url(
     }
 }
 
-async fn wait_for_existing_conversation_hydrated(session: &CdpPageSession, timeout: Duration) {
+pub(crate) async fn wait_for_existing_conversation_hydrated(
+    session: &CdpPageSession,
+    timeout: Duration,
+) {
     let msg_sel_json =
         serde_json::to_string(CLAUDE_ASSISTANT_MESSAGE).unwrap_or_else(|_| "\"\"".to_string());
     let deadline = Instant::now() + timeout;
@@ -204,7 +206,7 @@ pub(crate) async fn read_claude_page_diag(
     (url, title, body, has_dom)
 }
 
-async fn wait_for_composer(
+pub(crate) async fn wait_for_composer(
     session: &CdpPageSession,
     profile_id: &str,
     timeout: Duration,
@@ -451,7 +453,7 @@ async fn dismiss_claude_blocking_dialogs(session: &CdpPageSession) -> bool {
         .unwrap_or(false)
 }
 
-async fn submit_claude_prompt_verified(
+pub(crate) async fn submit_claude_prompt_verified(
     session: &CdpPageSession,
     driver: &HumanInteractionDriver,
     profile_id: &str,
@@ -676,7 +678,7 @@ pub async fn select_claude_effort_level(session: &CdpPageSession, effort: &str) 
 
 #[derive(Clone, Default)]
 pub struct ClaudeAdapter {
-    config: ClaudeAdapterConfig,
+    pub(crate) config: ClaudeAdapterConfig,
     sessions: Arc<Mutex<HashMap<String, CdpPageSession>>>,
 }
 
@@ -700,7 +702,7 @@ impl ClaudeAdapter {
         }
     }
 
-    fn base_url(&self) -> &str {
+    pub(crate) fn base_url(&self) -> &str {
         self.config
             .custom_base_url
             .as_deref()
@@ -708,7 +710,7 @@ impl ClaudeAdapter {
             .trim_end_matches('/')
     }
 
-    async fn get_or_connect_session(
+    pub(crate) async fn get_or_connect_session(
         &self,
         surface: &AcquiredSurfaceDescriptor,
     ) -> Result<(CdpPageSession, u64), HubError> {
@@ -730,7 +732,7 @@ impl ClaudeAdapter {
         Ok((session, connect_ms))
     }
 
-    async fn check_cloudflare(
+    pub(crate) async fn check_cloudflare(
         &self,
         session: &CdpPageSession,
         _profile_id: &str,
@@ -776,308 +778,7 @@ impl WebTextTurnProvider for ClaudeAdapter {
         input: WebTextTurnInput,
         phase_sink: Option<Arc<dyn TurnPhaseSink>>,
     ) -> Result<WebTextTurnOutput, HubError> {
-        let notify_phase = |phase: TurnExecutionPhase| {
-            if let Some(sink) = &phase_sink {
-                sink.on_phase(phase);
-            }
-        };
-        let turn_start = Instant::now();
-        let (session, cdp_connect_ms) = self.get_or_connect_session(surface).await?;
-        notify_phase(TurnExecutionPhase::Navigating);
-        let target_url = input
-            .existing_conversation_id
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .map(|id| format!("{}/chat/{id}", self.base_url()))
-            .unwrap_or_else(|| format!("{}/new", self.base_url()));
-
-        let cur_url: String = session
-            .eval_json("location.href", Duration::from_secs(3))
-            .await
-            .unwrap_or_default();
-        if is_claude_auth_url(&cur_url) {
-            return Err(HubError::AuthRequired {
-                provider: ProviderId::Claude,
-                profile_id: surface.profile_id.clone(),
-                message: "Phiên Claude chưa đăng nhập hoặc đã hết hạn.".to_string(),
-            });
-        }
-        let did_navigate = should_navigate_claude_url(
-            &cur_url,
-            self.base_url(),
-            input.existing_conversation_id.as_deref(),
-            input.force_reload_conversation,
-        );
-        if did_navigate {
-            session
-                .navigate(&target_url, Duration::from_secs(25))
-                .await?;
-        }
-        self.check_cloudflare(&session, &surface.profile_id).await?;
-        wait_for_composer(&session, &surface.profile_id, Duration::from_secs(15)).await?;
-        if did_navigate
-            && input
-                .existing_conversation_id
-                .as_deref()
-                .is_some_and(|s| !s.trim().is_empty())
-        {
-            wait_for_existing_conversation_hydrated(&session, Duration::from_secs(3)).await;
-            if let Some(expected) = input
-                .existing_conversation_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                let post_url: String = session
-                    .eval_json("location.href", Duration::from_secs(3))
-                    .await
-                    .unwrap_or_default();
-                if parse_claude_conversation_id(&post_url).is_none() {
-                    return Err(HubError::ConversationNotFound {
-                        provider: ProviderId::Claude,
-                        conversation_id: expected.to_string(),
-                        message: format!("Claude đã chuyển hướng khỏi đoạn chat cũ về {post_url}"),
-                    });
-                }
-            }
-        }
-
-        let _ = install_clipboard_salvage(
-            &session,
-            Some(self.base_url()),
-            true,
-            Duration::from_secs(2),
-        )
-        .await;
-
-        notify_phase(TurnExecutionPhase::SelectingModel);
-        let model_select_ms = {
-            let slug = input.model_slug.trim().to_ascii_lowercase();
-            if slug.is_empty() || slug == "auto" {
-                0
-            } else {
-                let t0 = Instant::now();
-                let _ = model_discovery::select_claude_model_on_session(&session, &slug).await;
-                t0.elapsed().as_millis() as u64
-            }
-        };
-
-        if let Some(effort) = input.reasoning_effort.as_deref() {
-            let _ = select_claude_effort_level(&session, effort).await;
-        }
-
-        notify_phase(TurnExecutionPhase::Submitting);
-        let mut prompt_to_send = input.prompt.clone();
-        if !input.documents.is_empty() {
-            let files: Vec<InMemoryFile> = input.documents.iter().map(InMemoryFile::from).collect();
-            let attach_res = attach_in_memory_files(
-                &session,
-                CLAUDE_FILE_INPUT,
-                &files,
-                FileAttachMode::DataTransfer,
-                Duration::from_secs(10),
-            )
-            .await;
-            if attach_res.is_err() {
-                if let Some(fallback) = input.fallback_prompt_without_documents.clone() {
-                    prompt_to_send = fallback;
-                }
-            }
-        }
-
-        let msg_sel_json =
-            serde_json::to_string(CLAUDE_ASSISTANT_MESSAGE).unwrap_or_else(|_| "\"\"".to_string());
-        let user_msg_sel_json =
-            serde_json::to_string(CLAUDE_USER_MESSAGE).unwrap_or_else(|_| "\"\"".to_string());
-        let baseline_count: usize = session
-            .eval_json(
-                &format!("(() => document.querySelectorAll({msg_sel_json}).length)()"),
-                Duration::from_secs(3),
-            )
-            .await
-            .unwrap_or(0);
-        let baseline_user_count: usize = session
-            .eval_json(
-                &format!("(() => document.querySelectorAll({user_msg_sel_json}).length)()"),
-                Duration::from_secs(3),
-            )
-            .await
-            .unwrap_or(0);
-
-        let driver = HumanInteractionDriver::new(self.config.interaction_profile);
-        driver
-            .insert_text(
-                &session,
-                CLAUDE_COMPOSER,
-                &prompt_to_send,
-                InsertTextOptions::default(),
-                Duration::from_secs(10),
-            )
-            .await?;
-
-        submit_claude_prompt_verified(
-            &session,
-            &driver,
-            &surface.profile_id,
-            baseline_count,
-            baseline_user_count,
-        )
-        .await?;
-        let time_to_submit_ms = turn_start.elapsed().as_millis() as u64;
-        notify_phase(TurnExecutionPhase::Generating);
-
-        let stream_sel_json = serde_json::to_string(CLAUDE_ASSISTANT_STREAMING)
-            .unwrap_or_else(|_| "\"\"".to_string());
-        let stop_sel_json =
-            serde_json::to_string(CLAUDE_STOP_BUTTON).unwrap_or_else(|_| "\"\"".to_string());
-        let notice_sel_json =
-            serde_json::to_string(CLAUDE_NOTICES).unwrap_or_else(|_| "\"\"".to_string());
-        let hard_timeout = Duration::from_millis(self.config.hard_timeout_ms);
-        let idle_timeout = Duration::from_millis(self.config.idle_timeout_ms);
-        let mut last_activity = Instant::now();
-        let mut last_len = 0usize;
-        let mut stable_cycles = 0u32;
-        let mut consecutive_eval_errors = 0u32;
-
-        let raw_html = loop {
-            if turn_start.elapsed() >= hard_timeout {
-                return Err(HubError::BrowserHardTimeout {
-                    elapsed_ms: turn_start.elapsed().as_millis() as u64,
-                    message: "Quá thời gian tối đa chờ Claude phản hồi.".to_string(),
-                });
-            }
-            if last_activity.elapsed() >= idle_timeout {
-                return Err(HubError::BrowserIdleTimeout {
-                    elapsed_ms: last_activity.elapsed().as_millis() as u64,
-                    message: "Claude ngừng cập nhật quá thời gian chờ.".to_string(),
-                });
-            }
-            if session.is_closed() {
-                return Err(HubError::Upstream(
-                    "Cửa sổ/phiên trình duyệt Claude đã bị đóng giữa chừng.".to_string(),
-                ));
-            }
-            let poll_js = format!(
-                r#"(() => {{
-                    const msgs = Array.from(document.querySelectorAll({msg_sel_json}));
-                    const streaming = Boolean(document.querySelector({stream_sel_json}) || document.querySelector({stop_sel_json}));
-                    const notice = document.querySelector({notice_sel_json});
-                    const noticeText = notice ? (notice.innerText || notice.textContent || '').trim() : '';
-                    if (msgs.length <= {baseline_count}) {{
-                        return {{ count: msgs.length, streaming, html: '', len: 0, noticeText }};
-                    }}
-                    const last = msgs[msgs.length - 1];
-                    {JS_SCROLL_ELEMENT_TO_BOTTOM}
-                    __codexScrollToBottom(last);
-                    const txt = last.innerText || last.textContent || '';
-                    return {{ count: msgs.length, streaming, html: last.innerHTML || '', len: txt.length, noticeText }};
-                }})()"#
-            );
-            let val = match session.eval_value(&poll_js, Duration::from_secs(5)).await {
-                Ok(v) => {
-                    consecutive_eval_errors = 0;
-                    v
-                }
-                Err(err) => {
-                    if session.is_closed() {
-                        return Err(HubError::Upstream(
-                            "Cửa sổ/phiên trình duyệt Claude đã bị đóng giữa chừng.".to_string(),
-                        ));
-                    }
-                    consecutive_eval_errors += 1;
-                    if consecutive_eval_errors >= 3 {
-                        return Err(err);
-                    }
-                    serde_json::Value::Null
-                }
-            };
-            let notice_text = val.get("noticeText").and_then(|v| v.as_str()).unwrap_or("");
-            if let Some(limit_msg) = detect_claude_limit_notice(notice_text) {
-                return Err(HubError::QuotaExhausted {
-                    provider: ProviderId::Claude,
-                    profile_id: surface.profile_id.clone(),
-                    reset_at: None,
-                    message: limit_msg,
-                });
-            }
-            let count = val.get("count").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-            let streaming = val
-                .get("streaming")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            let len = val.get("len").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-            if streaming || len != last_len {
-                last_activity = Instant::now();
-                last_len = len;
-                stable_cycles = 0;
-            } else if count > baseline_count && len > 0 {
-                stable_cycles += 1;
-                if stable_cycles >= 3 {
-                    break val
-                        .get("html")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string();
-                }
-            }
-            tokio::time::sleep(Duration::from_millis(250)).await;
-        };
-
-        let copy_sel_json =
-            serde_json::to_string(CLAUDE_ACTION_BAR_COPY).unwrap_or_else(|_| "\"\"".to_string());
-        notify_phase(TurnExecutionPhase::Extracting);
-        let _ = clear_salvaged_clipboard(&session, Duration::from_millis(500)).await;
-        let clicked_copy: bool = session
-            .eval_json(
-                &format!(
-                    r#"(() => {{
-                        const btns = Array.from(document.querySelectorAll({copy_sel_json}));
-                        if (!btns.length) return false;
-                        const btn = btns[btns.length - 1];
-                        try {{ btn.scrollIntoView({{ block: 'center', behavior: 'instant' }}); }} catch {{}}
-                        btn.click();
-                        return true;
-                    }})()"#
-                ),
-                Duration::from_secs(2),
-            )
-            .await
-            .unwrap_or(false);
-
-        let (raw_response, extraction_source) = if clicked_copy {
-            if let Some(clip) =
-                poll_salvaged_clipboard(&session, Duration::from_millis(1_500)).await
-            {
-                (clip, "clipboard-copy".to_string())
-            } else {
-                (
-                    html_to_clean_markdown(&raw_html),
-                    "dom-markdown".to_string(),
-                )
-            }
-        } else {
-            (
-                html_to_clean_markdown(&raw_html),
-                "dom-markdown".to_string(),
-            )
-        };
-
-        let final_url: String = session
-            .eval_json("location.href", Duration::from_secs(2))
-            .await
-            .unwrap_or_default();
-
-        Ok(WebTextTurnOutput {
-            raw_response,
-            conversation_id: parse_claude_conversation_id(&final_url),
-            extraction_source,
-            elapsed_ms: turn_start.elapsed().as_millis() as u64,
-            timing: TurnTimingBreakdown {
-                cdp_connect_ms,
-                model_select_ms,
-                time_to_submit_ms,
-            },
-        })
+        saved_mode::run_saved_turn(self, surface, input, phase_sink.as_deref()).await
     }
 }
 
