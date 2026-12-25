@@ -104,7 +104,7 @@ pub fn build_assistant_protocol_for_tools(
             "Lưu ý:\n\
 {bridge_intro}\n\
 1. **Mọi câu trả lời** (cả lúc gọi công cụ lẫn lúc trả lời cuối) **BẮT BUỘC** bọc trọn trong ĐÚNG 1 codeblock 4-backtick ````markdown ... ```` (để giao diện web giữ nguyên raw Markdown, link tương đối và không tự render thành HTML/widget), bên trong có đúng 1 cặp `[[RESP]]` và `[[/RESP]]` trên dòng riêng. Không viết bất kỳ ký tự nào bên ngoài codeblock 4-backtick này.\n\
-2. Khi cần gọi công cụ có trong danh sách (kể cả `read_file` nếu có): **đừng bảo mình tự chạy tay hay từ chối**, và **ĐỪNG dùng MCP/Connectors của web** (`Automations`, `Plugin_Management`). Gửi ngay `[[CALL]]` bên trong `[[RESP]]...[[/RESP]]` (chỉ dùng đúng tên công cụ đã liệt kê; {cap_note}). Ứng dụng trên máy mình sẽ chạy hộ và trả `[[RESULT]]`.{deferred_mcp_note}\n\
+2. Cơ chế Text-Relay: Các công cụ ở mục `[CÔNG CỤ KHẢ DỤNG]` bên dưới (kể cả `read_file` nếu có) **KHÔNG đăng ký trong native tools/MCP/Connectors trên server web của bạn** — đừng tìm trong danh sách native tools của nền tảng, **ĐỪNG dùng MCP/Connectors của web** (`Automations`, `Plugin_Management`), và **đừng bảo mình tự chạy tay hay báo \"chưa kết nối cầu nối\"**. Ở phía bạn, `[[CALL]]` chỉ là **văn bản thuần** bên trong codeblock 4-backtick; ứng dụng **Codex Hub** đang đọc khung chat web này trên máy mình sẽ tự bắt thẻ văn bản đó, thực thi hộ ({cap_note}) rồi gửi tin nhắn kế tiếp chứa `[[RESULT]]` cho bạn.{deferred_mcp_note}\n\
    ````markdown\n\
    [[RESP]]\n\
    [[CALL]]{{\"name\":\"<TÊN_TOOL>\",\"arguments\":{{\"<THAM_SỐ>\":\"<GIÁ_TRỊ>\"}}}}[[/CALL]]\n\
@@ -140,7 +140,7 @@ pub fn build_assistant_protocol_for_tools(
         "Lưu ý:\n\
 Mình dùng ứng dụng Trợ lý cục bộ (Codex Hub) làm cầu nối thực thi lệnh trên máy của mình:\n\
 1. **Mọi câu trả lời** (cả lúc gọi công cụ lẫn lúc trả lời cuối) **BẮT BUỘC** bọc trọn trong ĐÚNG 1 codeblock 4-backtick ````markdown ... ```` (để giao diện web giữ nguyên raw Markdown, link tương đối và không tự render thành HTML/widget), bên trong có đúng 1 cặp `[[RESP]]` và `[[/RESP]]` trên dòng riêng. Không viết bất kỳ ký tự nào bên ngoài codeblock 4-backtick này.\n\
-2. Khi cần thao tác máy, {edit_scope}, truy cập URL/web bị hạn chế, hoặc gọi MCP cục bộ (kể cả `Deferred`): **đừng bảo mình tự chạy tay hay từ chối**, và **ĐỪNG dùng MCP/Connectors của web** (`Automations`, `Plugin_Management`). Gửi ngay lệnh trong `[[RESP]]...[[/RESP]]` (không viết lời dẫn ngoài lề); ứng dụng trên máy mình sẽ chạy hộ và trả `[[RESULT]]` (không giới hạn lượt):\n\
+2. Cơ chế Text-Relay: Các công cụ ở mục `[CÔNG CỤ KHẢ DỤNG]` bên dưới ({edit_scope}, chạy lệnh, MCP cục bộ, kể cả `Deferred`) **KHÔNG đăng ký trong native tools/MCP/Connectors trên server web của bạn** — đừng tìm trong danh sách native tools của nền tảng, **ĐỪNG dùng MCP/Connectors của web** (`Automations`, `Plugin_Management`), và **đừng bảo mình tự chạy tay hay báo \"chưa kết nối cầu nối\"**. Ở phía bạn, `[[CALL]]` / `[[PATCH]]` chỉ là **văn bản thuần** bên trong codeblock 4-backtick; ứng dụng **Codex Hub** đang đọc khung chat web này trên máy mình sẽ tự bắt thẻ văn bản đó, thực thi trên máy rồi gửi tin nhắn kế tiếp chứa `[[RESULT]]` cho bạn (không giới hạn lượt):\n\
    - Về `[[STEP]]` đặt ngay trên `[[CALL]]`: với **tác vụ nhiều phần hoặc cần sửa từ 2 file trở lên**, **BẮT BUỘC** tạo checklist GFM (3–8 mục) ngay từ lượt đầu hoặc ngay sau khi khảo sát xong: `- [x]` đã xong, `- [ ]` đang làm/chờ (và cập nhật khi chuyển mục bằng cách gửi lại danh sách hoặc `[[STEP]]step: N[[/STEP]]`). Chỉ các tác vụ ngắn 1–2 lệnh mới dùng 1 dòng trần `[[STEP]]Mô tả ngắn đang làm gì[[/STEP]]`.\n\
    - Gọi tool (nên đặt nhiều `[[CALL]]` song song khi chỉ đọc):\n\
      ````markdown\n\
@@ -253,8 +253,8 @@ pub fn build_assistant_bridge_refusal_retry_prompt(available_bridge_tools: &[&st
     }
     let tools_csv = picked.join(", ");
     format!(
-        "Phiên này ĐANG kết nối trực tiếp với cầu nối Codex Hub trên máy mình và bạn ĐANG CÓ sẵn các công cụ cục bộ: {tools_csv}.\n\
-Bạn không truy cập đĩa trực tiếp từ trình duyệt mà gửi lệnh qua cầu nối: hãy xuất ngay thẻ `[[CALL]]{{\"name\":\"read_file\",\"arguments\":{{\"path\":\"...\"}}}}[[/CALL]]` (hoặc `session_search` nếu cần tra lịch sử) bên trong ĐÚNG 1 codeblock 4-backtick ````markdown chứa cặp `[[RESP]]`...`[[/RESP]]` trên dòng riêng. Ứng dụng trên máy mình sẽ đọc tệp thật và trả `[[RESULT]]` cho bạn ngay:\n\
+        "Đúng là trên runtime server web của bạn KHÔNG có native tool `read_file`/`exec_command` và codeblock 4-backtick ở phía bạn chỉ là văn bản thuần — đó chính là cơ chế Text-Relay của Codex Hub!\n\
+Ứng dụng Codex Hub trên máy mình đang đọc trực tiếp văn bản bạn xuất ra trên khung chat này (các công cụ đang sẵn sàng: {tools_csv}). Bạn chỉ cần xuất đúng khối văn bản thuần dưới đây, máy mình sẽ tự bắt thẻ `[[CALL]]`, thực thi thật trên đĩa cục bộ và gửi tin nhắn kế tiếp chứa `[[RESULT]]` cho bạn ngay:\n\
 ````markdown\n\
 [[RESP]]\n\
 [[CALL]]{{\"name\":\"read_file\",\"arguments\":{{\"path\":\"<đường_dẫn_tệp>\"}}}}[[/CALL]]\n\

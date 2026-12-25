@@ -106,6 +106,75 @@ impl From<ModelCatalogEntry> for ModelObject {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ScannedModelSummaryDto {
+    pub id: String,
+    pub slug: String,
+    pub display_name: String,
+    pub supports_reasoning: bool,
+    #[serde(default)]
+    pub supported_reasoning_levels: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ProfileScanResultDto {
+    pub profile_id: String,
+    pub status: String,
+    pub duration_ms: u64,
+    #[serde(default)]
+    pub models: Vec<ScannedModelSummaryDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelsScanReportDto {
+    pub provider: String,
+    pub scanned_at_ms: u64,
+    pub duration_ms: u64,
+    #[serde(default)]
+    pub profiles: Vec<ProfileScanResultDto>,
+}
+
+impl From<hub_turn_engine::ModelsRefreshReport> for ModelsScanReportDto {
+    fn from(report: hub_turn_engine::ModelsRefreshReport) -> Self {
+        let provider_slug = report.provider.as_slug().to_string();
+        let profiles = report
+            .profiles
+            .into_iter()
+            .map(|p| ProfileScanResultDto {
+                profile_id: p.profile_id,
+                status: p.status,
+                duration_ms: p.duration_ms,
+                models: p
+                    .models
+                    .into_iter()
+                    .map(|m| ScannedModelSummaryDto {
+                        id: format!("{provider_slug}/{}", m.slug),
+                        slug: m.slug,
+                        display_name: m.display_name,
+                        supports_reasoning: m.supports_reasoning,
+                        supported_reasoning_levels: m.supported_reasoning_levels,
+                    })
+                    .collect(),
+                error: p.error,
+                warnings: p.warnings,
+            })
+            .collect();
+        Self {
+            provider: provider_slug,
+            scanned_at_ms: report.scanned_at_ms,
+            duration_ms: report.duration_ms,
+            profiles,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct ModelsListResponse {
     pub object: String,
     pub data: Vec<ModelObject>,
@@ -119,6 +188,13 @@ pub struct ModelsListResponse {
         skip_serializing_if = "Option::is_none"
     )]
     pub provider_enabled: Option<BTreeMap<String, bool>>,
+    /// Báo cáo chi tiết kết quả quét model theo từng tài khoản (chỉ trả ở `POST /admin/models/refresh`).
+    #[serde(
+        rename = "scanReport",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub scan_report: Option<ModelsScanReportDto>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]

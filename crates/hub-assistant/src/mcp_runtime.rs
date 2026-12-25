@@ -394,15 +394,15 @@ impl McpToolCatalog {
         let count = self.tools_json.len();
         let text = if allow_exec {
             format!(
-                "[MCP KHẢ DỤNG]\nĐã kết nối trực tiếp {count} công cụ MCP từ: {servers}. Bên cạnh các công cụ cục bộ (`exec_command`, `read_file`, `apply_patch`), bạn chỉ gọi đúng tên công cụ MCP đã liệt kê trong mục `[CÔNG CỤ KHẢ DỤNG]`."
+                "[MCP KHẢ DỤNG]\nCodex Hub trên máy mình đang mở sẵn {count} công cụ MCP từ: {servers} (gọi qua thẻ văn bản `[[CALL]]`, không nằm trong native tools của web). Bên cạnh các công cụ cục bộ (`exec_command`, `read_file`, `apply_patch`), bạn chỉ gọi đúng tên công cụ đã liệt kê trong mục `[CÔNG CỤ KHẢ DỤNG]`."
             )
         } else if has_read_file {
             format!(
-                "[MCP KHẢ DỤNG]\nĐã kết nối trực tiếp {count} công cụ MCP từ: {servers}. Chỉ gọi đúng tên công cụ đã liệt kê trong mục `[CÔNG CỤ KHẢ DỤNG]` (phiên này hỗ trợ `read_file` và MCP, chưa bật chạy shell hay sửa file cục bộ)."
+                "[MCP KHẢ DỤNG]\nCodex Hub trên máy mình đang mở sẵn {count} công cụ MCP từ: {servers} (gọi qua thẻ văn bản `[[CALL]]`, không nằm trong native tools của web). Chỉ gọi đúng tên công cụ đã liệt kê trong mục `[CÔNG CỤ KHẢ DỤNG]` (phiên này hỗ trợ `read_file` và MCP, chưa bật chạy shell hay sửa file cục bộ)."
             )
         } else {
             format!(
-                "[MCP KHẢ DỤNG]\nĐã kết nối trực tiếp {count} công cụ MCP từ: {servers}. Chỉ gọi đúng tên công cụ đã liệt kê trong mục `[CÔNG CỤ KHẢ DỤNG]` (phiên này không bật công cụ chạy shell hay sửa file cục bộ)."
+                "[MCP KHẢ DỤNG]\nCodex Hub trên máy mình đang mở sẵn {count} công cụ MCP từ: {servers} (gọi qua thẻ văn bản `[[CALL]]`, không nằm trong native tools của web). Chỉ gọi đúng tên công cụ đã liệt kê trong mục `[CÔNG CỤ KHẢ DỤNG]` (phiên này không bật công cụ chạy shell hay sửa file cục bộ)."
             )
         };
         Some(text)

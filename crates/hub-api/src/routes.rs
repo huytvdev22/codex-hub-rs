@@ -78,10 +78,11 @@ use crate::schema::{
     GeminiTtsRequest, GeminiTtsResponse, GeneratedImageDto, HealthzResponse, HubSettingsDto,
     ImageEditEntry, ImageEditInputItem, ImagesEditRequest, ImagesGenerateRequest, ImagesResponse,
     LimitBucketDto, LimitItemDto, LimitsListResponse, LowResourceDto, ModelObject,
-    ModelOverrideRequest, ModelsListResponse, OpenAiErrorBody, OpenAiErrorEnvelope,
-    PerformanceEntryDto, PerformanceListResponse, ProfileItemDto, ProfilesListResponse,
-    ProviderToggleRequest, QuotaCycleUsageDto, RefreshTargetRequest, ResponseObject, ResponseUsage,
-    ResponsesCreateRequest, V2ResponsesRequest, WindowModeRequest,
+    ModelOverrideRequest, ModelsListResponse, ModelsScanReportDto, OpenAiErrorBody,
+    OpenAiErrorEnvelope, PerformanceEntryDto, PerformanceListResponse, ProfileItemDto,
+    ProfileScanResultDto, ProfilesListResponse, ProviderToggleRequest, QuotaCycleUsageDto,
+    RefreshTargetRequest, ResponseObject, ResponseUsage, ResponsesCreateRequest,
+    ScannedModelSummaryDto, V2ResponsesRequest, WindowModeRequest,
 };
 use crate::sse::{
     build_response_object, collect_custom_tool_names, emit_error_sse_events,
@@ -519,6 +520,9 @@ impl utoipa::Modify for BearerAuthAddon {
         OpenAiErrorEnvelope,
         HealthzResponse,
         ModelObject,
+        ScannedModelSummaryDto,
+        ProfileScanResultDto,
+        ModelsScanReportDto,
         ModelsListResponse,
         ResponseUsage,
         ResponseObject,
@@ -765,6 +769,7 @@ pub async fn list_models(State(state): State<ApiAppState>) -> Response {
                 data: models.into_iter().map(ModelObject::from).collect(),
                 models: Some(codex_models),
                 provider_enabled: None,
+                scan_report: None,
             };
             let body = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string());
             let mut hasher = <sha2::Sha256 as sha2::Digest>::new();
@@ -1110,6 +1115,7 @@ pub async fn admin_get_models(State(state): State<ApiAppState>) -> Response {
             data: models.into_iter().map(ModelObject::from).collect(),
             models: None,
             provider_enabled,
+            scan_report: None,
         })
         .into_response(),
         Err(err) => error_response(&err),
@@ -1189,6 +1195,7 @@ pub async fn admin_models_reset(State(state): State<ApiAppState>) -> Response {
                 data: models.into_iter().map(ModelObject::from).collect(),
                 models: None,
                 provider_enabled,
+                scan_report: None,
             })
             .into_response()
         }
@@ -1213,10 +1220,23 @@ pub async fn admin_models_refresh(
         .unwrap_or(ProviderId::Gemini);
     match state
         .engine
-        .refresh_models(provider, req.profile_id.as_deref())
+        .refresh_models_detailed(provider, req.profile_id.as_deref())
         .await
     {
-        Ok(_) => admin_get_models(State(state)).await,
+        Ok((_, report)) => {
+            let provider_enabled = state.engine.catalog().list_provider_enabled().ok();
+            match state.engine.catalog().list_models() {
+                Ok(models) => Json(ModelsListResponse {
+                    object: "list".to_string(),
+                    data: models.into_iter().map(ModelObject::from).collect(),
+                    models: None,
+                    provider_enabled,
+                    scan_report: Some(ModelsScanReportDto::from(report)),
+                })
+                .into_response(),
+                Err(err) => error_response(&err),
+            }
+        }
         Err(err) => error_response(&err),
     }
 }

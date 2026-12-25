@@ -309,6 +309,133 @@ impl SurfaceReleaseGuard {
     }
 }
 
+/// Báo cáo kết quả quét model của từng tài khoản trong một đợt `refresh_models_detailed`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProfileModelScanReport {
+    pub profile_id: String,
+    /// `"ok"` | `"warning"` | `"error"`
+    pub status: String,
+    pub duration_ms: u64,
+    pub models: Vec<DiscoveredModel>,
+    pub error: Option<String>,
+    pub warnings: Vec<String>,
+}
+
+/// Báo cáo tổng hợp đợt quét model thủ công cho một provider (áp dụng cho cả 6 provider).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelsRefreshReport {
+    pub provider: ProviderId,
+    pub scanned_at_ms: u64,
+    pub duration_ms: u64,
+    pub profiles: Vec<ProfileModelScanReport>,
+}
+
+fn evaluate_profile_scan_warnings(provider: ProviderId, models: &[DiscoveredModel]) -> Vec<String> {
+    let mut warnings = Vec::new();
+    if models.is_empty() {
+        warnings.push("Không quét được model nào từ giao diện.".to_string());
+        return warnings;
+    }
+
+    let expects_multiple_models = matches!(
+        provider,
+        ProviderId::Gemini
+            | ProviderId::ChatGpt
+            | ProviderId::Claude
+            | ProviderId::AiStudio
+            | ProviderId::M365Copilot
+    );
+    let has_only_auto = models.len() == 1 && models[0].slug.eq_ignore_ascii_case("auto");
+    if expects_multiple_models && has_only_auto {
+        warnings.push(
+            "Chỉ phát hiện duy nhất model mặc định (auto) — tài khoản dùng giao diện cổ điển hoặc chưa mở được menu chọn model."
+                .to_string(),
+        );
+        return warnings;
+    }
+
+    let expects_thinking = matches!(
+        provider,
+        ProviderId::Gemini | ProviderId::ChatGpt | ProviderId::Claude | ProviderId::M365Copilot
+    );
+    let non_auto_models: Vec<&DiscoveredModel> = models
+        .iter()
+        .filter(|m| !m.slug.eq_ignore_ascii_case("auto"))
+        .collect();
+    if expects_thinking && !non_auto_models.is_empty() {
+        let any_has_thinking = non_auto_models
+            .iter()
+            .any(|m| m.supports_reasoning && !m.supported_reasoning_levels.is_empty());
+        if !any_has_thinking {
+            warnings.push(
+                "Không phát hiện mức độ Thinking trên bất kỳ model nào — tài khoản không có mục Thinking hoặc nhãn UI đã thay đổi."
+                    .to_string(),
+            );
+        }
+    }
+
+    warnings
+}
+
+fn annotate_cross_profile_scan_warnings(reports: &mut [ProfileModelScanReport]) {
+    if reports.len() < 2 {
+        return;
+    }
+
+    let mut slugs_with_thinking: std::collections::BTreeSet<String> =
+        std::collections::BTreeSet::new();
+    for report in reports.iter() {
+        if report.status == "error" {
+            continue;
+        }
+        for model in &report.models {
+            if !model.slug.eq_ignore_ascii_case("auto")
+                && model.supports_reasoning
+                && !model.supported_reasoning_levels.is_empty()
+            {
+                slugs_with_thinking.insert(model.slug.to_ascii_lowercase());
+            }
+        }
+    }
+    if slugs_with_thinking.is_empty() {
+        return;
+    }
+
+    for report in reports.iter_mut() {
+        if report.status == "error" {
+            continue;
+        }
+        let missing_thinking: Vec<String> = report
+            .models
+            .iter()
+            .filter(|m| {
+                let slug_lower = m.slug.to_ascii_lowercase();
+                slugs_with_thinking.contains(&slug_lower)
+                    && !(m.supports_reasoning && !m.supported_reasoning_levels.is_empty())
+            })
+            .map(|m| m.slug.clone())
+            .collect();
+        if !missing_thinking.is_empty() {
+            let msg = format!(
+                "Lệch khả năng Thinking so với các tài khoản khác cùng provider (thiếu Thinking trên: {}).",
+                missing_thinking.join(", ")
+            );
+            if !report
+                .warnings
+                .iter()
+                .any(|w| w.contains("Lệch khả năng Thinking"))
+            {
+                report.warnings.push(msg);
+            }
+            if report.status == "ok" {
+                report.status = "warning".to_string();
+            }
+        }
+    }
+}
+
 /// Dữ liệu hạn mức hợp nhất giữa `ProfileStore`, `LimitStore` và `ProfileQuotaCycleStore`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1110,6 +1237,18 @@ impl WebTurnEngine {
         provider: ProviderId,
         profile_id: Option<&str>,
     ) -> Result<Vec<DiscoveredModel>, HubError> {
+        self.refresh_models_detailed(provider, profile_id)
+            .await
+            .map(|(models, _)| models)
+    }
+
+    /// Quét danh sách model và trả kèm báo cáo chi tiết từng tài khoản (kể cả cảnh báo Thinking / so sánh chéo).
+    pub async fn refresh_models_detailed(
+        &self,
+        provider: ProviderId,
+        profile_id: Option<&str>,
+    ) -> Result<(Vec<DiscoveredModel>, ModelsRefreshReport), HubError> {
+        let total_start = Instant::now();
         let discovery = self
             .model_providers
             .lock()
@@ -1122,6 +1261,7 @@ impl WebTurnEngine {
             })?;
 
         if let Some(pid) = profile_id.map(str::trim).filter(|s| !s.is_empty()) {
+            let prof_start = Instant::now();
             let selected_profile = self.pick_profile(provider, "auto", Some(pid), None)?;
             let surface = self
                 .host
@@ -1169,10 +1309,25 @@ impl WebTurnEngine {
             };
             self.catalog.replace_provider_models_by_profiles(
                 provider,
-                &[(selected_profile, discovered.clone())],
+                &[(selected_profile.clone(), discovered.clone())],
                 false,
             )?;
-            return Ok(discovered);
+            let warnings = evaluate_profile_scan_warnings(provider, &discovered);
+            let status = if warnings.is_empty() { "ok" } else { "warning" }.to_string();
+            let report = ModelsRefreshReport {
+                provider,
+                scanned_at_ms: now_ms,
+                duration_ms: total_start.elapsed().as_millis() as u64,
+                profiles: vec![ProfileModelScanReport {
+                    profile_id: selected_profile,
+                    status,
+                    duration_ms: prof_start.elapsed().as_millis() as u64,
+                    models: discovered.clone(),
+                    error: None,
+                    warnings,
+                }],
+            };
+            return Ok((discovered, report));
         }
 
         // Quét toàn bộ profile khả dụng (chưa tắt, chưa SignedOut) của provider.
@@ -1193,8 +1348,10 @@ impl WebTurnEngine {
         };
 
         let mut per_profile: Vec<(String, Vec<DiscoveredModel>)> = Vec::new();
+        let mut profile_reports: Vec<ProfileModelScanReport> = Vec::new();
         let mut last_err: Option<HubError> = None;
         for pid in target_ids {
+            let prof_start = Instant::now();
             let surface = match self
                 .host
                 .acquire_surface(SurfaceAcquireRequest {
@@ -1208,6 +1365,14 @@ impl WebTurnEngine {
             {
                 Ok(s) => s,
                 Err(err) => {
+                    profile_reports.push(ProfileModelScanReport {
+                        profile_id: pid,
+                        status: "error".to_string(),
+                        duration_ms: prof_start.elapsed().as_millis() as u64,
+                        models: Vec::new(),
+                        error: Some(err.to_string()),
+                        warnings: Vec::new(),
+                    });
                     last_err = Some(err);
                     continue;
                 }
@@ -1225,6 +1390,16 @@ impl WebTurnEngine {
                     let _ = self
                         .limits
                         .clear_auth_signed_out(provider, &pid, unix_now_ms());
+                    let warnings = evaluate_profile_scan_warnings(provider, &models);
+                    let status = if warnings.is_empty() { "ok" } else { "warning" }.to_string();
+                    profile_reports.push(ProfileModelScanReport {
+                        profile_id: pid.clone(),
+                        status,
+                        duration_ms: prof_start.elapsed().as_millis() as u64,
+                        models: models.clone(),
+                        error: None,
+                        warnings,
+                    });
                     per_profile.push((pid, models));
                 }
                 Err(err) => {
@@ -1242,6 +1417,14 @@ impl WebTurnEngine {
                         );
                     }
                     tracing::warn!(%provider, profile_id = %pid, %err, "Bỏ qua profile lỗi khi quét models");
+                    profile_reports.push(ProfileModelScanReport {
+                        profile_id: pid,
+                        status: "error".to_string(),
+                        duration_ms: prof_start.elapsed().as_millis() as u64,
+                        models: Vec::new(),
+                        error: Some(err.to_string()),
+                        warnings: Vec::new(),
+                    });
                     last_err = Some(err);
                 }
             }
@@ -1254,6 +1437,8 @@ impl WebTurnEngine {
                 ))
             }));
         }
+
+        annotate_cross_profile_scan_warnings(&mut profile_reports);
 
         let all_entries =
             self.catalog
@@ -1271,7 +1456,13 @@ impl WebTurnEngine {
                 priority: e.priority,
             })
             .collect();
-        Ok(merged)
+        let report = ModelsRefreshReport {
+            provider,
+            scanned_at_ms: unix_now_ms(),
+            duration_ms: total_start.elapsed().as_millis() as u64,
+            profiles: profile_reports,
+        };
+        Ok((merged, report))
     }
 
     /// Kiểm tra hạn mức thực tế từ giao diện của `provider` (tôn trọng cache 15 phút / backoff 30 phút nếu `!force`).
@@ -4277,7 +4468,7 @@ mod tests {
             }
             let sent = captured.lock().unwrap().clone();
             assert_eq!(sent.len(), 2);
-            assert!(sent[1].prompt.contains("ĐANG kết nối trực tiếp với cầu nối Codex Hub"));
+            assert!(sent[1].prompt.contains("Text-Relay của Codex Hub"));
             assert!(sent[1].prompt.contains("read_file"));
             assert!(!sent[1].force_reload_conversation);
             let _ = fs::remove_dir_all(&tmp);
@@ -5357,5 +5548,74 @@ mod tests {
         assert!(sent[3].1.use_saved_chats);
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn evaluate_and_annotate_model_scan_warnings_cover_all_cases() {
+        let mk_model = |provider: ProviderId, slug: &str, levels: &[&str]| DiscoveredModel {
+            provider,
+            slug: slug.to_string(),
+            remote_model_id: None,
+            display_name: format!("Model {slug}"),
+            supports_reasoning: !levels.is_empty(),
+            supported_reasoning_levels: levels.iter().map(|s| (*s).to_string()).collect(),
+            priority: 0,
+        };
+
+        // 1. Chỉ phát hiện `auto`
+        let auto_only = vec![mk_model(ProviderId::Gemini, "auto", &[])];
+        let w_auto = evaluate_profile_scan_warnings(ProviderId::Gemini, &auto_only);
+        assert_eq!(w_auto.len(), 1);
+        assert!(w_auto[0].contains("auto"));
+
+        // 2. Có model cụ thể nhưng không có Thinking trên Gemini
+        let no_think = vec![
+            mk_model(ProviderId::Gemini, "auto", &[]),
+            mk_model(ProviderId::Gemini, "helium", &[]),
+            mk_model(ProviderId::Gemini, "neon", &[]),
+        ];
+        let w_no_think = evaluate_profile_scan_warnings(ProviderId::Gemini, &no_think);
+        assert_eq!(w_no_think.len(), 1);
+        assert!(w_no_think[0].contains("Thinking"));
+
+        // 3. Duck.ai không cảnh báo giả về Thinking
+        let duck_models = vec![mk_model(ProviderId::DuckAi, "gpt-4o-mini", &[])];
+        assert!(evaluate_profile_scan_warnings(ProviderId::DuckAi, &duck_models).is_empty());
+
+        // 4. So sánh chéo: profile A có Thinking trên helium, profile B không có
+        let mut reports = vec![
+            ProfileModelScanReport {
+                profile_id: "acc_a".to_string(),
+                status: "ok".to_string(),
+                duration_ms: 500,
+                models: vec![
+                    mk_model(ProviderId::Gemini, "auto", &[]),
+                    mk_model(ProviderId::Gemini, "helium", &["low", "medium", "high"]),
+                    mk_model(ProviderId::Gemini, "neon", &["low", "medium", "high"]),
+                ],
+                error: None,
+                warnings: Vec::new(),
+            },
+            ProfileModelScanReport {
+                profile_id: "acc_b".to_string(),
+                status: "ok".to_string(),
+                duration_ms: 520,
+                models: vec![
+                    mk_model(ProviderId::Gemini, "auto", &[]),
+                    mk_model(ProviderId::Gemini, "helium", &[]),
+                    mk_model(ProviderId::Gemini, "neon", &["low", "medium", "high"]),
+                ],
+                error: None,
+                warnings: Vec::new(),
+            },
+        ];
+        annotate_cross_profile_scan_warnings(&mut reports);
+        assert_eq!(reports[0].status, "ok");
+        assert!(reports[0].warnings.is_empty());
+        assert_eq!(reports[1].status, "warning");
+        assert!(reports[1]
+            .warnings
+            .iter()
+            .any(|w| w.contains("Lệch khả năng Thinking") && w.contains("helium")));
     }
 }

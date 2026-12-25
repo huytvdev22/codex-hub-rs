@@ -332,7 +332,7 @@ pub fn render_assistant_initial_catalog(
         }
     }
 
-    let mut lines = vec!["Các lệnh cầu nối hỗ trợ:".to_string()];
+    let mut lines = vec!["[CÔNG CỤ KHẢ DỤNG] (gọi qua thẻ văn bản [[CALL]] / [[PATCH]] — KHÔNG nằm trong native tools/Connectors trên server web của bạn):".to_string()];
     lines.extend(core_lines);
     if !extended_names.is_empty() {
         if allow_tools_describe {

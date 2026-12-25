@@ -3,7 +3,8 @@
 use crate::selectors::{
     strip_gemini_ui_icon_tokens, GEMINI_MODE_MENU, GEMINI_MODE_PICKER_PRIMARY_TEXT,
     GEMINI_MODE_PICKER_SECONDARY_TEXT, GEMINI_MODE_RADIO_ITEM, GEMINI_SUBMENU_FALLBACK,
-    GEMINI_TEMP_CHAT_OFF, GEMINI_TEMP_CHAT_ON, GEMINI_THINKING_LEVEL_TRIGGER,
+    GEMINI_TEMP_CHAT_OFF, GEMINI_TEMP_CHAT_ON, GEMINI_THINKING_LABEL_JS_REGEX,
+    GEMINI_THINKING_LEVEL_TRIGGER,
 };
 use hub_cdp::{
     CdpPageSession, HumanInteractionDriver, VerifiedCdpClick, VerifiedClickPolicy,
@@ -463,6 +464,7 @@ impl GeminiCapabilityPicker {
                     &visible_menu_expr,
                     &menu_open_js,
                     &policy,
+                    !model_already_matches,
                 )
                 .await
                 {
@@ -576,24 +578,70 @@ fn js_find_visible_mode_menu(menu_json: &str) -> String {
     )
 }
 
+const JS_EFFORT_ITEM_SEL: &str =
+    "[role=\"menuitemradio\"], [role=\"radio\"], [role=\"menuitem\"], gem-menu-item";
+
+const JS_INLINE_EFFORT_HELPER: &str = r#"
+  const iconTokRe = /\b(?:check_small|check|done|keyboard_arrow_down|keyboard_arrow_up|keyboard_arrow_right|expand_more|expand_less)\b/gi;
+  const cleanFirstLine = (el) => {
+    const raw = (el.innerText || el.textContent || '')
+      .split(/\r?\n/)
+      .map((l) => l.replace(iconTokRe, ' ').replace(/\s+/g, ' ').trim())
+      .find(Boolean);
+    return (raw || '').toLowerCase();
+  };
+  const strictEffortRe = /^(?:minimal|low|medium|high|xhigh|extra\s*high|tối\s*thiểu|thấp|trung\s*bình|cao|rất\s*cao)$/i;
+  const isModelModeId = (mid) => Boolean(mid && !/^(?:minimal|low|medium|high|xhigh|thinking_level|effort)/i.test(mid));
+"#;
+
+fn js_has_inline_effort_radios_expr(menu_var: &str) -> String {
+    let think_trig_sel = serde_json::to_string(GEMINI_THINKING_LEVEL_TRIGGER).unwrap_or_default();
+    let effort_sel = serde_json::to_string(JS_EFFORT_ITEM_SEL).unwrap_or_default();
+    format!(
+        r#"(() => {{
+  const root = {menu_var};
+  if (!root) return false;
+  const isVis = (el) => {{
+    if (!el) return false;
+    const r = el.getBoundingClientRect();
+    const st = getComputedStyle(el);
+    return r.width > 0 && r.height > 0 && st.display !== 'none' && st.visibility !== 'hidden';
+  }};
+  const thinkLabelRe = {GEMINI_THINKING_LABEL_JS_REGEX};
+  {JS_INLINE_EFFORT_HELPER}
+  const cands = Array.from(root.querySelectorAll({effort_sel})).filter((el) => {{
+    if (!isVis(el) || el.closest('.submenu-container, [data-nested]')) return false;
+    if (el.matches({think_trig_sel}) || el.hasAttribute('aria-haspopup') || el.hasAttribute('aria-expanded')) return false;
+    const txt = (el.innerText || el.textContent || '').trim();
+    if (txt.length <= 80 && thinkLabelRe.test(txt)) return false;
+    const modeId = (el.getAttribute('data-mode-id') || '').toLowerCase();
+    if (isModelModeId(modeId)) return false;
+    return strictEffortRe.test(cleanFirstLine(el));
+  }});
+  return cands.length >= 2;
+}})()"#
+    )
+}
+
 async fn read_menu_item_labels(session: &CdpPageSession) -> Vec<String> {
     let menu_json = serde_json::to_string(GEMINI_MODE_MENU).unwrap_or_default();
     let radio_json = serde_json::to_string(GEMINI_MODE_RADIO_ITEM).unwrap_or_default();
     let visible_menu_expr = js_find_visible_mode_menu(&menu_json);
     let thinking_trig_expr = js_find_thinking_trigger_expr(&visible_menu_expr);
+    let inline_effort_expr = js_has_inline_effort_radios_expr("menu");
     let js = format!(
         r#"(() => {{
   const menu = {visible_menu_expr};
   if (!menu) return [];
-  const hasThinkingTrigger = Boolean(({thinking_trig_expr}));
-  const effortRe = /^(?:minimal|low|medium|high|xhigh|extra\s*high|thấp|trung\s*bình|cao|rất\s*cao)$/i;
+  const hasInlineEffortRadios = {inline_effort_expr};
+  const hasThinkingTrigger = Boolean(({thinking_trig_expr})) || hasInlineEffortRadios;
+  {JS_INLINE_EFFORT_HELPER}
   return Array.from(menu.querySelectorAll({radio_json}))
     .filter((el) => {{
       if (el.closest('.submenu-container, [data-nested]')) return false;
       if (!hasThinkingTrigger) return true;
       const modeId = (el.getAttribute('data-mode-id') || '').toLowerCase();
-      const firstLine = (el.innerText || el.textContent || '').trim().split(/\r?\n/)[0].trim().toLowerCase();
-      if (effortRe.test(firstLine) && (!modeId || effortRe.test(modeId))) return false;
+      if (strictEffortRe.test(cleanFirstLine(el)) && !isModelModeId(modeId)) return false;
       return true;
     }})
     .map((el) => (el.innerText || el.textContent || '').trim().replace(/\s+/g, ' ').slice(0, 60))
@@ -605,17 +653,18 @@ async fn read_menu_item_labels(session: &CdpPageSession) -> Vec<String> {
 
 fn js_filter_model_items_expr(visible_menu_expr: &str, radio_json: &str) -> String {
     let thinking_trig_expr = js_find_thinking_trigger_expr(visible_menu_expr);
+    let inline_effort_expr = js_has_inline_effort_radios_expr("menu");
     format!(
         r#"(() => {{
   const menu = ({visible_menu_expr}) || document;
-  const hasThinkingTrigger = Boolean(({thinking_trig_expr}));
-  const effortRe = /^(?:minimal|low|medium|high|xhigh|extra\s*high|thấp|trung\s*bình|cao|rất\s*cao)$/i;
+  const hasInlineEffortRadios = {inline_effort_expr};
+  const hasThinkingTrigger = Boolean(({thinking_trig_expr})) || hasInlineEffortRadios;
+  {JS_INLINE_EFFORT_HELPER}
   return Array.from(menu.querySelectorAll({radio_json})).filter((el) => {{
     if (el.closest('.submenu-container, [data-nested]')) return false;
     if (!hasThinkingTrigger) return true;
     const modeId = (el.getAttribute('data-mode-id') || '').toLowerCase();
-    const firstLine = (el.innerText || el.textContent || '').trim().split(/\r?\n/)[0].trim().toLowerCase();
-    if (effortRe.test(firstLine) && (!modeId || effortRe.test(modeId))) return false;
+    if (strictEffortRe.test(cleanFirstLine(el)) && !isModelModeId(modeId)) return false;
     return true;
   }});
 }})()"#
@@ -629,6 +678,7 @@ fn build_model_item_probe_js(clean_slug: &str, is_auto: bool) -> String {
     let is_auto_js = if is_auto { "true" } else { "false" };
     let visible_menu_expr = js_find_visible_mode_menu(&menu_json);
     let thinking_trig_expr = js_find_thinking_trigger_expr(&visible_menu_expr);
+    let inline_effort_expr = js_has_inline_effort_radios_expr("menu");
     let items_expr = js_filter_model_items_expr(&visible_menu_expr, &radio_json);
 
     format!(
@@ -636,7 +686,8 @@ fn build_model_item_probe_js(clean_slug: &str, is_auto: bool) -> String {
   const menu = {visible_menu_expr};
   if (!menu) return {{ foundIndex: -1, isQuotaLocked: false, itemCount: 0, hasThinkingTrigger: false }};
   const items = {items_expr};
-  const hasThinkingTrigger = Boolean(({thinking_trig_expr}));
+  const hasInlineEffortRadios = {inline_effort_expr};
+  const hasThinkingTrigger = Boolean(({thinking_trig_expr})) || hasInlineEffortRadios;
   const targetSlug = {slug_json};
   const isAuto = {is_auto_js};
   for (let i = 0; i < items.length; i += 1) {{
@@ -737,7 +788,7 @@ async fn ensure_mode_menu_open(
     Ok(())
 }
 
-/// Dựng biểu thức JS tìm dòng trigger `Thinking level` bên trong `visible_menu` đang mở (EN/VI).
+/// Dựng biểu thức JS tìm dòng trigger `Thinking level` / `Cấp độ tư duy` bên trong `visible_menu` đang mở (EN/VI).
 fn js_find_thinking_trigger_expr(visible_menu_expr: &str) -> String {
     let trigger_json = serde_json::to_string(GEMINI_THINKING_LEVEL_TRIGGER).unwrap_or_default();
     format!(
@@ -750,20 +801,26 @@ fn js_find_thinking_trigger_expr(visible_menu_expr: &str) -> String {
     const st = getComputedStyle(el);
     return r.width > 0 && r.height > 0 && st.display !== 'none' && st.visibility !== 'hidden';
   }};
+  const thinkLabelRe = {GEMINI_THINKING_LABEL_JS_REGEX};
   const preferred = Array.from(menu.querySelectorAll({trigger_json})).filter((el) => isVis(el) && !el.closest('.submenu-container, [data-nested]'));
   if (preferred.length > 0) {{
-    const byText = preferred.find((el) => /thinking\s*level|mức\s*độ\s*suy\s*(?:luận|nghĩ)/i.test(el.innerText || el.textContent || ''));
+    const byText = preferred.find((el) => thinkLabelRe.test(el.innerText || el.textContent || ''));
     return byText || preferred[0];
   }}
-  const candidates = Array.from(menu.querySelectorAll('[role="menuitem"], gem-menu-item, button, [aria-expanded], [role="button"], .thinking-level')).filter((el) => isVis(el) && !el.closest('.submenu-container, [data-nested]'));
-  return candidates.find((el) => /thinking\s*level|mức\s*độ\s*suy\s*(?:luận|nghĩ)/i.test(el.innerText || el.textContent || '')) || null;
+  const candidates = Array.from(menu.querySelectorAll('[role="menuitem"], gem-menu-item, button, [aria-expanded], [role="button"], summary, .thinking-level, [data-test-id*="thinking" i]')).filter((el) => isVis(el) && !el.closest('.submenu-container, [data-nested]'));
+  return candidates.find((el) => {{
+    const txt = (el.innerText || el.textContent || '').trim();
+    return txt.length > 0 && txt.length <= 80 && thinkLabelRe.test(txt);
+  }}) || null;
 }})()"#
     )
 }
 
-/// Dựng biểu thức JS tìm submenu Thinking level (hỗ trợ `[data-nested]`, menu thứ 2 đang mở và menu mobile thay thế tại chỗ).
+/// Dựng biểu thức JS tìm submenu Thinking level (hỗ trợ `[data-nested]`, menu thứ 2 đang mở, inline accordion và menu mobile thay thế tại chỗ).
 fn js_find_thinking_submenu_expr(visible_menu_expr: &str) -> String {
     let submenu_json = serde_json::to_string(GEMINI_SUBMENU_FALLBACK).unwrap_or_default();
+    let effort_sel_json = serde_json::to_string(JS_EFFORT_ITEM_SEL).unwrap_or_default();
+    let trigger_json = serde_json::to_string(GEMINI_THINKING_LEVEL_TRIGGER).unwrap_or_default();
     format!(
         r#"(() => {{
   const mainMenu = ({visible_menu_expr});
@@ -773,9 +830,16 @@ fn js_find_thinking_submenu_expr(visible_menu_expr: &str) -> String {
     const st = getComputedStyle(el);
     return r.width > 0 && r.height > 0 && st.display !== 'none' && st.visibility !== 'hidden';
   }};
-  const effortRe = /^(?:low|fast|medium|thinking|high|pro|thấp|nhanh|trung\s*bình|cao)\b/i;
-  const hasEffortItems = (container) => Array.from(container.querySelectorAll('[role="menuitemradio"], [role="menuitem"], gem-menu-item'))
-    .some((it) => effortRe.test((it.innerText || it.textContent || '').trim()));
+  const thinkLabelRe = {GEMINI_THINKING_LABEL_JS_REGEX};
+  {JS_INLINE_EFFORT_HELPER}
+  const effortRe = /^(?:minimal|low|fast|medium|thinking|high|xhigh|extra\s*high|pro|tối\s*thiểu|thấp|nhanh|trung\s*bình|cao|rất\s*cao)\b/i;
+  const isTriggerEl = (el) => {{
+    if (el.matches({trigger_json}) || el.hasAttribute('aria-haspopup') || el.hasAttribute('aria-expanded')) return true;
+    const raw = (el.innerText || el.textContent || '').trim();
+    return raw.length <= 80 && thinkLabelRe.test(raw);
+  }};
+  const hasEffortItems = (container) => Array.from(container.querySelectorAll({effort_sel_json}))
+    .some((it) => isVis(it) && !isTriggerEl(it) && effortRe.test(cleanFirstLine(it)));
 
   // 1. Ưu tiên selector submenu chuẩn đang visible
   const direct = Array.from(document.querySelectorAll({submenu_json} + ', [role="menu"][data-nested]')).filter(isVis);
@@ -787,10 +851,14 @@ fn js_find_thinking_submenu_expr(visible_menu_expr: &str) -> String {
   const secondMenu = allMenus.find(hasEffortItems);
   if (secondMenu) return secondMenu;
 
-  // 3. Fallback giao diện mobile thay thế nội dung tại chỗ bên trong mainMenu
+  // 3. Fallback inline accordion / mobile thay thế nội dung tại chỗ bên trong mainMenu
   if (mainMenu && isVis(mainMenu)) {{
-    const radios = Array.from(mainMenu.querySelectorAll('[role="menuitemradio"]')).filter(isVis);
-    const matchingRadios = radios.filter((it) => effortRe.test((it.innerText || it.textContent || '').trim()));
+    const radios = Array.from(mainMenu.querySelectorAll({effort_sel_json})).filter((el) => {{
+      if (!isVis(el) || el.closest('.submenu-container, [data-nested]') || isTriggerEl(el)) return false;
+      const modeId = (el.getAttribute('data-mode-id') || '').toLowerCase();
+      return !isModelModeId(modeId);
+    }});
+    const matchingRadios = radios.filter((it) => strictEffortRe.test(cleanFirstLine(it)));
     if (matchingRadios.length >= 2) return mainMenu;
   }}
   return null;
@@ -798,6 +866,7 @@ fn js_find_thinking_submenu_expr(visible_menu_expr: &str) -> String {
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn try_select_thinking_level(
     session: &CdpPageSession,
     driver: &HumanInteractionDriver,
@@ -806,6 +875,7 @@ async fn try_select_thinking_level(
     visible_menu_expr: &str,
     menu_open_js: &str,
     policy: &VerifiedClickPolicy,
+    just_switched_model: bool,
 ) -> ThinkingSelectOutcome {
     // 2a. Sau khi chọn model (vd Helium), Gemini tự đóng Mode Picker -> mở lại nếu cần.
     let menu_open: bool = session.eval_read_state(menu_open_js).await.unwrap_or(false);
@@ -818,7 +888,7 @@ async fn try_select_thinking_level(
         tokio::time::sleep(Duration::from_millis(120)).await;
     }
 
-    // 2b. Tìm dòng trigger `Thinking level` bên trong visible_menu đang mở.
+    // 2b. Chuẩn bị probe cả dòng trigger lẫn submenu/inline accordion (không thoát sớm nếu inline đã mở sẵn).
     let thinking_trig_expr = js_find_thinking_trigger_expr(visible_menu_expr);
     let probe_trig_js = format!(
         r#"(() => {{
@@ -832,25 +902,10 @@ async fn try_select_thinking_level(
         found: bool,
         text: String,
     }
-    let trig_probe: ThinkingTrigProbe =
-        session
-            .eval_read_state(&probe_trig_js)
-            .await
-            .unwrap_or(ThinkingTrigProbe {
-                found: false,
-                text: String::new(),
-            });
-    if !trig_probe.found {
-        tracing::debug!(?effort, "Mode Picker không có mục Thinking level (bỏ qua)");
-        return ThinkingSelectOutcome::TriggerMissing;
-    }
-
-    // 2c. Fast-path bên trong menu: nếu mức hiện tại đã khớp thì trả Selected luôn (0 click thừa).
-    if parse_effort_from_ui_text(&trig_probe.text) == Some(effort) {
-        return ThinkingSelectOutcome::Selected;
-    }
 
     let submenu_expr = js_find_thinking_submenu_expr(visible_menu_expr);
+    let effort_sel_json = serde_json::to_string(JS_EFFORT_ITEM_SEL).unwrap_or_default();
+    let trigger_json = serde_json::to_string(GEMINI_THINKING_LEVEL_TRIGGER).unwrap_or_default();
     let eff_key = match effort {
         GeminiThinkingEffort::Low => "low",
         GeminiThinkingEffort::Medium => "medium",
@@ -859,20 +914,46 @@ async fn try_select_thinking_level(
 
     let probe_item_js = format!(
         r#"(() => {{
+  const mainMenu = ({visible_menu_expr});
   const sub = ({submenu_expr});
   if (!sub) return {{ subOpen: false, idx: -1, checked: false }};
-  const items = Array.from(sub.querySelectorAll('[role="menuitemradio"], [role="menuitem"], gem-menu-item'));
-  const patterns = {{
-    low: /^(?:low|fast|thấp|nhanh)\b/i,
-    medium: /^(?:medium|thinking|trung\s*bình)\b/i,
-    high: /^(?:high|pro|cao)\b/i,
+  const isInlineMain = Boolean(mainMenu && sub === mainMenu);
+  const isVis = (el) => {{
+    if (!el) return false;
+    const r = el.getBoundingClientRect();
+    const st = getComputedStyle(el);
+    return r.width > 0 && r.height > 0 && st.display !== 'none' && st.visibility !== 'hidden';
   }};
-  const re = patterns['{eff_key}'];
+  const thinkLabelRe = {GEMINI_THINKING_LABEL_JS_REGEX};
+  {JS_INLINE_EFFORT_HELPER}
+  const items = Array.from(sub.querySelectorAll({effort_sel_json}));
+  const strictPatterns = {{
+    low: /^(?:low|minimal|thấp|tối\s*thiểu)$/i,
+    medium: /^(?:medium|trung\s*bình)$/i,
+    high: /^(?:high|xhigh|extra\s*high|cao|rất\s*cao)$/i,
+  }};
+  const widePatterns = {{
+    low: /^(?:low|fast|minimal|thấp|nhanh|tối\s*thiểu)\b/i,
+    medium: /^(?:medium|thinking|trung\s*bình)\b/i,
+    high: /^(?:high|xhigh|pro|cao|rất\s*cao)\b/i,
+  }};
+  const re = (isInlineMain ? strictPatterns : widePatterns)['{eff_key}'];
   for (let i = 0; i < items.length; i += 1) {{
     const el = items[i];
-    const txt = (el.innerText || el.textContent || '').trim();
-    if (re.test(txt)) {{
+    if (!isVis(el)) continue;
+    if (el.matches({trigger_json}) || el.hasAttribute('aria-haspopup') || el.hasAttribute('aria-expanded')) continue;
+    const raw = (el.innerText || el.textContent || '').trim();
+    if (raw.length <= 80 && thinkLabelRe.test(raw)) continue;
+    if (isInlineMain) {{
+      if (el.closest('.submenu-container, [data-nested]')) continue;
+      const modeId = (el.getAttribute('data-mode-id') || '').toLowerCase();
+      if (isModelModeId(modeId)) continue;
+    }}
+    const first = cleanFirstLine(el);
+    if (re.test(first)) {{
       const checked = el.getAttribute('aria-checked') === 'true'
+        || el.getAttribute('aria-selected') === 'true'
+        || el.hasAttribute('data-selected')
         || el.hasAttribute('data-checked')
         || el.getAttribute('data-state') === 'checked';
       return {{ subOpen: true, idx: i, checked }};
@@ -890,17 +971,63 @@ async fn try_select_thinking_level(
         checked: bool,
     }
 
-    // 2d. Kiểm tra TRƯỚC xem inline accordion / submenu đã mở sẵn chưa (vd tài khoản Dạng C `Thinking level ^`).
-    // Tuyệt đối không hover/click trigger nếu đã mở sẵn vì click sẽ làm đóng sập accordion!
-    let mut sub_probe = session
-        .eval_read_state::<SubmenuProbe>(&probe_item_js)
+    let mut trig_probe: ThinkingTrigProbe = session
+        .eval_read_state(&probe_trig_js)
         .await
-        .unwrap_or(SubmenuProbe {
-            sub_open: false,
-            idx: -1,
-            checked: false,
+        .unwrap_or(ThinkingTrigProbe {
+            found: false,
+            text: String::new(),
         });
+    let mut sub_probe: SubmenuProbe =
+        session
+            .eval_read_state(&probe_item_js)
+            .await
+            .unwrap_or(SubmenuProbe {
+                sub_open: false,
+                idx: -1,
+                checked: false,
+            });
 
+    // Nếu vừa chuyển từ model khác (vd Tự động -> Helium), chờ ngắn để React hydrate mục Thinking level.
+    if just_switched_model && !trig_probe.found && !sub_probe.sub_open {
+        let hydrate_deadline = std::time::Instant::now() + Duration::from_millis(500);
+        while std::time::Instant::now() < hydrate_deadline {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            trig_probe =
+                session
+                    .eval_read_state(&probe_trig_js)
+                    .await
+                    .unwrap_or(ThinkingTrigProbe {
+                        found: false,
+                        text: String::new(),
+                    });
+            sub_probe = session
+                .eval_read_state(&probe_item_js)
+                .await
+                .unwrap_or(SubmenuProbe {
+                    sub_open: false,
+                    idx: -1,
+                    checked: false,
+                });
+            if trig_probe.found || sub_probe.sub_open {
+                break;
+            }
+        }
+    }
+
+    // Chỉ coi là không có Thinking level khi CẢ trigger lẫn inline effort radios đều vắng mặt.
+    if !trig_probe.found && !sub_probe.sub_open {
+        tracing::debug!(?effort, "Mode Picker không có mục Thinking level (bỏ qua)");
+        return ThinkingSelectOutcome::TriggerMissing;
+    }
+
+    // 2c. Fast-path bên trong menu: nếu mức hiện tại đã khớp thì trả Selected luôn (0 click thừa).
+    if trig_probe.found && parse_effort_from_ui_text(&trig_probe.text) == Some(effort) {
+        return ThinkingSelectOutcome::Selected;
+    }
+
+    // 2d. Nếu inline accordion / submenu chưa mở sẵn thì mới hover/click trigger.
+    // Tuyệt đối không hover/click trigger nếu đã mở sẵn vì click sẽ làm đóng sập accordion!
     if !sub_probe.sub_open {
         // Mở submenu đa tầng: Thử 1 = DOM hover + CDP hover_selector
         let dom_hover_js = format!(
@@ -1018,7 +1145,7 @@ async fn try_select_thinking_level(
 
     // 2f. Click chọn effort + post-condition tương thích cửa sổ hẹp (không chỉ đòi chữ trên header).
     let item_expr = format!(
-        "Array.from((({submenu_expr}) || document).querySelectorAll('[role=\"menuitemradio\"], [role=\"menuitem\"], gem-menu-item'))[{}]",
+        "(() => {{ const el = Array.from((({submenu_expr}) || document).querySelectorAll({effort_sel_json}))[{}]; if (el && typeof el.scrollIntoView === 'function') {{ try {{ el.scrollIntoView({{ block: 'nearest', inline: 'nearest', behavior: 'instant' }}); }} catch {{}} }} return el || null; }})()",
         sub_probe.idx
     );
     let verify_effort_applied = || async {
@@ -1263,13 +1390,18 @@ mod tests {
     fn thinking_trigger_and_submenu_finders_handle_dual_ui_and_narrow_webview() {
         let trig_js = js_find_thinking_trigger_expr("document.body");
         assert!(trig_js.contains("thinking\\s*level"));
-        assert!(trig_js.contains("mức\\s*độ\\s*suy"));
+        assert!(trig_js.contains("cấp|mức"));
+        assert!(trig_js.contains("tư\\s*duy"));
+        assert!(trig_js.contains("suy\\s*(?:luận|nghĩ)"));
+        assert!(trig_js.contains("txt.length <= 80"));
         assert!(trig_js.contains("visible") || trig_js.contains("isVis"));
 
         let sub_js = js_find_thinking_submenu_expr("document.body");
         assert!(sub_js.contains("[role=\"menu\"][data-nested]"));
         assert!(sub_js.contains("m !== mainMenu"));
         assert!(sub_js.contains("matchingRadios.length >= 2"));
+        assert!(sub_js.contains("check_small"));
+        assert!(sub_js.contains("isTriggerEl"));
     }
 
     #[test]
@@ -1313,6 +1445,9 @@ mod tests {
         let js = build_model_item_probe_js("helium", false);
         assert!(js.contains("itemCount: items.length"));
         assert!(js.contains("hasThinkingTrigger"));
+        assert!(js.contains("hasInlineEffortRadios"));
         assert!(js.contains("thinking\\s*level"));
+        assert!(js.contains("cấp|mức"));
+        assert!(js.contains("tư\\s*duy"));
     }
 }

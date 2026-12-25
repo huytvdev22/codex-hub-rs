@@ -61,7 +61,9 @@ pub fn is_bridge_capability_refusal(raw_text: &str, declared_tool_names: &[&str]
         return false;
     }
     let unescaped = hub_core::unescape_protocol_brackets(raw_text.trim());
-    if unescaped.contains("[[CALL]]") || unescaped.contains("[[PATCH]]") {
+    // Chỉ bỏ qua khi văn bản thực sự chứa cặp thẻ hành động hoàn chỉnh (`[[/CALL]]` / `[[/PATCH]]`),
+    // tránh lọt các câu từ chối chỉ nhắc tên thẻ `` `[[CALL]]` `` trong backtick.
+    if unescaped.contains("[[/CALL]]") || unescaped.contains("[[/PATCH]]") {
         return false;
     }
     // Bỏ qua tiền tố wrapper ở đầu nếu có để soi đúng 700 ký tự đầu của câu trả lời.
@@ -118,6 +120,15 @@ pub fn is_bridge_capability_refusal(raw_text: &str, declared_tool_names: &[&str]
         "chưa có công cụ",
         "không được cấp công cụ",
         "không hỗ trợ công cụ",
+        "chưa kết nối được",
+        "không kết nối được",
+        "mất kết nối",
+        "cần khôi phục kết nối",
+        "không tìm thấy công cụ",
+        "chưa tìm thấy chúng",
+        "không có cầu nối",
+        "chưa có cầu nối",
+        "chỉ coi đó là văn bản thuần",
         "don't have access to",
         "do not have access to",
         "no access to",
@@ -131,6 +142,11 @@ pub fn is_bridge_capability_refusal(raw_text: &str, declared_tool_names: &[&str]
         "truy cập đĩa",
         "đọc tệp cục bộ",
         "đọc file cục bộ",
+        "công cụ cầu nối",
+        "cầu nối cục bộ",
+        "local bridge",
+        "[[call]]",
+        "danh sách công cụ khả dụng",
         "local file",
         "local disk",
     ];
@@ -226,6 +242,16 @@ mod tests {
         assert!(is_bridge_capability_refusal(
             variant_rp645,
             &["read_file", "exec_command", "session_search"]
+        ));
+        let variant_chatgpt_3d7a = "Đại ca, em sẵn sàng review toàn bộ codebase `2.antivity-nolimit`. Tuy nhiên, phiên chat hiện tại chưa kết nối được các công cụ cầu nối cục bộ (`exec_command`, `read_file`, `apply_patch`). Em đã kiểm tra danh sách công cụ khả dụng và chưa tìm thấy chúng.";
+        assert!(is_bridge_capability_refusal(
+            variant_chatgpt_3d7a,
+            &["exec_command", "read_file", "apply_patch"]
+        ));
+        let variant_gemini_60ce = "Mình vẫn **không có cầu nối tự động thực thi `[[CALL]]` / `[[RESP]]`** ở phía runtime của phiên này — nếu mình xuất thẻ `[[CALL]]` bên trong codeblock 4-backtick thì hệ thống hiện tại chỉ coi đó là văn bản thuần.";
+        assert!(is_bridge_capability_refusal(
+            variant_gemini_60ce,
+            &["read_file", "session_search"]
         ));
         assert!(!is_bridge_capability_refusal(sample, &[]));
         assert!(!is_bridge_capability_refusal(variant_rp645, &[]));

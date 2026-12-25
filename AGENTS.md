@@ -87,6 +87,7 @@ cargo test --workspace
 - Chip/toggle đang chọn phải tương thích tốt với theme đơn sắc (Monochrome/Graphite): phân biệt bằng dấu tích + nền `--primary-soft` + viền mảnh `1px solid color-mix(in srgb, var(--primary) 35%, var(--border))` (tránh viền `1.5px+ solid var(--primary)` gây nặng mắt).
 - Chỉ dùng token thật trong `tokens.css` (`--bg-elevated`, `--bg-code`, `--primary`, `--danger`) và class badge thật (`ready`, `warning`, `error`, `neutral`) — cấm biến/class chết (`--color-bg-elevated`, `--color-accent`, `--color-danger`, `.badge.ok`/`.warn`/`.danger`).
 - Khi mention file hoặc đoạn code trong Chat (`@file`, `@file:L1-L2`), chỉ đính kèm tham chiếu (reference-only), không đổ thẳng toàn bộ nội dung file vào prompt để tránh tràn ngữ cảnh.
+- Trước khi sửa hoặc thiết kế mới giao diện FE (`apps/hub-desktop`), **bắt buộc** dựng mockup UI (ưu tiên HTML tương tác) gửi user xem và chốt bố cục/trải nghiệm trước khi viết code triển khai (trừ các sửa nhỏ mang tính kỹ thuật như sửa typo, lỗi CSS vỡ layout đơn lẻ hoặc token màu).
 
 ## 14. Quy trình Tự kiểm thử UI & Bảng Trello dự án
 - Sau khi sửa UI Desktop, chủ động chạy cổng kiểm định + `cargo build --release`, khởi động lại `hub-desktop` và tự kiểm thử trực quan cả **Light & Dark Mode** bằng `cua-driver` (không cần hỏi lại user), sau đó khôi phục giao diện về Light Mode.

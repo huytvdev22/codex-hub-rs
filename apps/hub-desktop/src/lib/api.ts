@@ -46,6 +46,30 @@ export interface ModelItem {
   reasoning_override?: string | null;
 }
 
+export interface ScannedModelSummary {
+  id: string;
+  slug: string;
+  displayName: string;
+  supportsReasoning: boolean;
+  supportedReasoningLevels?: string[];
+}
+
+export interface ProfileScanResult {
+  profileId: string;
+  status: "ok" | "warning" | "error" | string;
+  durationMs: number;
+  models: ScannedModelSummary[];
+  error?: string | null;
+  warnings: string[];
+}
+
+export interface ModelsScanReport {
+  provider: string;
+  scannedAtMs: number;
+  durationMs: number;
+  profiles: ProfileScanResult[];
+}
+
 export interface LimitBucket {
   id: string;
   label: string;
@@ -296,13 +320,14 @@ export const hubApi = {
       body: JSON.stringify({ provider, enabled }),
     }),
   refreshModels: (provider = "gemini", profileId?: string) =>
-    request<{ data: ModelItem[]; providerEnabled?: Record<string, boolean> }>(
-      "/admin/models/refresh",
-      {
-        method: "POST",
-        body: JSON.stringify({ provider, profileId: profileId ?? null }),
-      },
-    ),
+    request<{
+      data: ModelItem[];
+      providerEnabled?: Record<string, boolean>;
+      scanReport?: ModelsScanReport;
+    }>("/admin/models/refresh", {
+      method: "POST",
+      body: JSON.stringify({ provider, profileId: profileId ?? null }),
+    }),
   resetModels: () =>
     request<{ data: ModelItem[]; providerEnabled?: Record<string, boolean> }>(
       "/admin/models/reset",

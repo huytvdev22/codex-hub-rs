@@ -28,18 +28,17 @@ fn normalize_pre_code_blocks_for_htmd(html: &str) -> String {
             break;
         };
         let content_start = after_tag + rel_open_end + 1;
-        let Some(rel_close) = lower[content_start..].find("</pre>") else {
+        let Some((pre_inner_end, pre_end)) = find_matching_pre_close(&lower, content_start) else {
             break;
         };
-        let pre_inner = &html[content_start..content_start + rel_close];
-        let pre_inner_lower = &lower[content_start..content_start + rel_close];
-        let pre_end = content_start + rel_close + 6;
+        let pre_inner = &html[content_start..pre_inner_end];
+        let pre_inner_lower = &lower[content_start..pre_inner_end];
 
         out.push_str(&html[cursor..pre_start]);
         cursor = pre_end;
 
-        // Nếu không có `<code` bên trong, hoặc có `<pre` lồng, giữ nguyên cho `htmd`.
-        if pre_inner_lower.contains("<pre") {
+        // Nếu bên trong có nhiều hơn 1 khối `<code` (ví dụ `<pre>` phức tạp chứa nhiều snippet), giữ nguyên cho `htmd`.
+        if pre_inner_lower.matches("<code").count() != 1 {
             out.push_str(&html[pre_start..pre_end]);
             continue;
         }
@@ -87,6 +86,45 @@ fn normalize_pre_code_blocks_for_htmd(html: &str) -> String {
 
     out.push_str(&html[cursor..]);
     out
+}
+
+fn find_matching_pre_close(lower: &str, start: usize) -> Option<(usize, usize)> {
+    let mut depth = 1usize;
+    let mut idx = start;
+    while idx < lower.len() {
+        let next_open = lower[idx..].find("<pre").and_then(|rel| {
+            let pos = idx + rel;
+            let after = pos + 4;
+            lower
+                .as_bytes()
+                .get(after)
+                .is_some_and(|b| matches!(b, b'>' | b' ' | b'\t' | b'\n' | b'\r'))
+                .then_some(pos)
+        });
+        let next_close = lower[idx..].find("</pre>").map(|rel| idx + rel);
+        match (next_open, next_close) {
+            (Some(o), Some(c)) if o < c => {
+                depth += 1;
+                idx = o + 4;
+            }
+            (_, Some(c)) => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some((c, c + 6));
+                }
+                idx = c + 6;
+            }
+            (Some(o), None) => {
+                // Nếu thiếu thẻ đóng thì dừng an toàn.
+                idx = o + 4;
+                if idx >= lower.len() {
+                    return None;
+                }
+            }
+            (None, None) => return None,
+        }
+    }
+    None
 }
 
 fn extract_code_lang_from_open_tag(open_tag: &str) -> Option<String> {
@@ -258,5 +296,14 @@ Bạn vừa gửi (`mcp_1_0`).
             }
             other => panic!("Expected ToolCalls, got: {other:?}"),
         }
+    }
+
+    #[test]
+    fn preserves_newlines_even_when_chatgpt_codemirror_creates_nested_pre_tags() {
+        let html = "<pre><div>Markdown</div><pre><code class=\"language-markdown\">[[RESP]]\n- [ ] 1. A\n- [ ] 2. B\n[[/RESP]]</code></pre></pre>";
+        let md = html_to_clean_markdown(html);
+        assert!(md.starts_with("````markdown\n[[RESP]]\n"), "md={md}");
+        assert!(md.contains("\n- [ ] 1. A\n- [ ] 2. B\n"), "md={md}");
+        assert!(md.ends_with("[[/RESP]]\n````"), "md={md}");
     }
 }

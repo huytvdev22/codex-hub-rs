@@ -93,13 +93,21 @@ pub(crate) async fn select_capability_step(
     let skip_picker_on_retained_auto = retained_existing_dom && is_auto_model;
     let model_select_start = Instant::now();
     if !skip_picker_on_retained_auto {
-        let _ = GeminiCapabilityPicker::ensure_capability(
+        let cap_res = GeminiCapabilityPicker::ensure_capability(
             ctx.session,
             driver,
             &target_cap,
             &ctx.surface.profile_id,
         )
         .await?;
+        if target_cap.reasoning_effort.is_some() && !cap_res.thinking_selected {
+            tracing::warn!(
+                profile_id = %ctx.surface.profile_id,
+                model = %input.model_slug,
+                requested_effort = ?target_cap.reasoning_effort,
+                "Không áp được mức độ Thinking yêu cầu trên Gemini Web — giữ mức mặc định hiện tại"
+            );
+        }
     }
     let model_select_ms = if skip_picker_on_retained_auto {
         0

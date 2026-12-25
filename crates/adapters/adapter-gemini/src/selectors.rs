@@ -74,6 +74,11 @@ pub const GEMINI_MODE_RADIO_ITEM: &str = concat!(
 pub const GEMINI_THINKING_LEVEL_TRIGGER: &str =
     "gem-menu-item[value=\"thinking_level\"], [role=\"menuitem\"][aria-haspopup=\"menu\"]";
 
+/// Regex JS nhận diện tiêu đề/nút mở Thinking level trên Gemini Web (song ngữ EN/VI).
+/// Bao phủ: "Thinking level", "Cấp độ tư duy", "Mức độ tư duy", "Mức độ suy luận", "Mức độ suy nghĩ".
+pub const GEMINI_THINKING_LABEL_JS_REGEX: &str =
+    r"/thinking\s*level|(?:cấp|mức)\s*độ\s*(?:tư\s*duy|suy\s*(?:luận|nghĩ))/i";
+
 /// Submenu Thinking level đang mở.
 pub const GEMINI_SUBMENU_FALLBACK: &str =
     ".submenu-container gem-menu, [role=\"menu\"][data-nested][data-open]";

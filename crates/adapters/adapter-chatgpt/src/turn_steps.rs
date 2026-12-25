@@ -389,7 +389,7 @@ pub(crate) async fn poll_and_extract_step(
                         code.className = 'language-markdown';
                         code.textContent = codeText;
                         pre.appendChild(code);
-                        const host = cm.closest('.cm-editor') || cm;
+                        const host = cm.closest('pre') || cm.closest('.cm-editor') || cm;
                         host.replaceWith(pre);
                     }});
                     return clone.innerHTML || '';

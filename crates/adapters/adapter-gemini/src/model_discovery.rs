@@ -2,7 +2,7 @@
 
 use crate::selectors::{
     strip_gemini_ui_icon_tokens, GEMINI_COMPOSER, GEMINI_MODE_MENU, GEMINI_MODE_PICKER_TRIGGER,
-    GEMINI_MODE_RADIO_ITEM, GEMINI_THINKING_LEVEL_TRIGGER,
+    GEMINI_MODE_RADIO_ITEM, GEMINI_THINKING_LABEL_JS_REGEX, GEMINI_THINKING_LEVEL_TRIGGER,
 };
 use crate::url::{detect_gemini_signed_out_dom, is_gemini_auth_url, read_current_url};
 use hub_cdp::{CdpPageSession, VerifiedCdpClick, VerifiedClickPolicy, VerifiedClickState};
@@ -639,7 +639,11 @@ async fn probe_thinking_flyout_levels(session: &CdpPageSession) -> Result<Vec<St
   const menus = Array.from(document.querySelectorAll({menu_sel}));
   const menu = menus.find((m) => {{ const r = m.getBoundingClientRect(); const st = getComputedStyle(m); return r.width > 0 && r.height > 0 && st.display !== 'none' && st.visibility !== 'hidden'; }}) || menus[0];
   if (!menu) return false;
-  const trigger = menu.querySelector({think_sel}) || Array.from(menu.querySelectorAll('[role="menuitem"], gem-menu-item, button, [aria-expanded], [role="button"]')).find((el) => /thinking\s*level|mức\s*độ\s*suy\s*(?:luận|nghĩ)/i.test(el.innerText || el.textContent || ''));
+  const thinkLabelRe = {GEMINI_THINKING_LABEL_JS_REGEX};
+  const trigger = menu.querySelector({think_sel}) || Array.from(menu.querySelectorAll('[role="menuitem"], gem-menu-item, button, [aria-expanded], [role="button"], summary, .thinking-level, [data-test-id*="thinking" i]')).find((el) => {{
+    const txt = (el.innerText || el.textContent || '').trim();
+    return txt.length > 0 && txt.length <= 80 && thinkLabelRe.test(txt);
+  }});
   if (!trigger) return false;
   const r = trigger.getBoundingClientRect();
   const opts = {{ bubbles: true, cancelable: true, view: window, clientX: r.left + r.width / 2, clientY: r.top + r.height / 2 }};
@@ -664,20 +668,36 @@ async fn probe_thinking_flyout_levels(session: &CdpPageSession) -> Result<Vec<St
     const st = getComputedStyle(el);
     return r.width > 0 && r.height > 0 && st.display !== 'none' && st.visibility !== 'hidden';
   }};
-  const effortRe = /^(?:minimal|low|medium|high|xhigh|extra\s*high|thấp|trung\s*bình|cao|rất\s*cao)\b/i;
+  const iconTokRe = /\b(?:check_small|check|done|keyboard_arrow_down|keyboard_arrow_up|keyboard_arrow_right|expand_more|expand_less)\b/gi;
+  const cleanFirstLine = (el) => {{
+    const raw = (el.innerText || el.textContent || '')
+      .split(/\r?\n/)
+      .map((l) => l.replace(iconTokRe, ' ').replace(/\s+/g, ' ').trim())
+      .find(Boolean);
+    return (raw || '').trim();
+  }};
+  const thinkLabelRe = {GEMINI_THINKING_LABEL_JS_REGEX};
+  const effortRe = /^(?:minimal|low|medium|high|xhigh|extra\s*high|tối\s*thiểu|thấp|trung\s*bình|cao|rất\s*cao)\b/i;
+  const strictEffortRe = /^(?:minimal|low|medium|high|xhigh|extra\s*high|tối\s*thiểu|thấp|trung\s*bình|cao|rất\s*cao)$/i;
   const mainMenus = Array.from(document.querySelectorAll({menu_sel})).filter(isVis);
   const sub = Array.from(document.querySelectorAll('.submenu-container, [data-nested], [role="menu"], gem-menu'))
     .filter((m) => isVis(m) && !mainMenus.includes(m))
-    .find((m) => Array.from(m.querySelectorAll('[role="menuitemradio"], [role="menuitem"], gem-menu-item')).some((it) => effortRe.test((it.innerText || it.textContent || '').trim())));
+    .find((m) => Array.from(m.querySelectorAll('[role="menuitemradio"], [role="radio"], [role="menuitem"], gem-menu-item')).some((it) => effortRe.test(cleanFirstLine(it))));
   const root = sub || mainMenus[0];
   if (!root) return [];
-  return Array.from(root.querySelectorAll('[role="menuitemradio"], [role="menuitem"], gem-menu-item'))
-    .filter(isVis)
-    .map((el) => (el.innerText || el.textContent || '').trim())
-    .filter((txt) => effortRe.test(txt));
+  const isMain = !sub;
+  return Array.from(root.querySelectorAll('[role="menuitemradio"], [role="radio"], [role="menuitem"], gem-menu-item'))
+    .filter((el) => {{
+      if (!isVis(el)) return false;
+      const raw = (el.innerText || el.textContent || '').trim();
+      if (raw.length <= 80 && thinkLabelRe.test(raw)) return false;
+      const first = cleanFirstLine(el);
+      return isMain ? strictEffortRe.test(first) : effortRe.test(first);
+    }})
+    .map((el) => cleanFirstLine(el));
 }})()"#
     );
-    let deadline = tokio::time::Instant::now() + Duration::from_millis(550);
+    let hover_deadline = tokio::time::Instant::now() + Duration::from_millis(320);
     loop {
         if let Ok(levels) = session.eval_read_state::<Vec<String>>(&read_js).await {
             let norm = normalize_thinking_levels(&levels);
@@ -685,7 +705,37 @@ async fn probe_thinking_flyout_levels(session: &CdpPageSession) -> Result<Vec<St
                 return Ok(norm);
             }
         }
-        if tokio::time::Instant::now() >= deadline {
+        if tokio::time::Instant::now() >= hover_deadline {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    // Nếu hover không mở (vd inline accordion `Cấp độ tư duy v` đang đóng), click mở 1 lần rồi đọc lại.
+    let click_js = format!(
+        r#"(() => {{
+  const menus = Array.from(document.querySelectorAll({menu_sel}));
+  const menu = menus.find((m) => {{ const r = m.getBoundingClientRect(); const st = getComputedStyle(m); return r.width > 0 && r.height > 0 && st.display !== 'none' && st.visibility !== 'hidden'; }}) || menus[0];
+  if (!menu) return false;
+  const thinkLabelRe = {GEMINI_THINKING_LABEL_JS_REGEX};
+  const trigger = menu.querySelector({think_sel}) || Array.from(menu.querySelectorAll('[role="menuitem"], gem-menu-item, button, [aria-expanded], [role="button"], summary, .thinking-level, [data-test-id*="thinking" i]')).find((el) => {{
+    const txt = (el.innerText || el.textContent || '').trim();
+    return txt.length > 0 && txt.length <= 80 && thinkLabelRe.test(txt);
+  }});
+  if (!trigger) return false;
+  try {{ trigger.click(); return true; }} catch {{ return false; }}
+}})()"#
+    );
+    let _: Result<bool, _> = session.eval_json(&click_js, Duration::from_secs(1)).await;
+    let click_deadline = tokio::time::Instant::now() + Duration::from_millis(350);
+    loop {
+        if let Ok(levels) = session.eval_read_state::<Vec<String>>(&read_js).await {
+            let norm = normalize_thinking_levels(&levels);
+            if !norm.is_empty() {
+                return Ok(norm);
+            }
+        }
+        if tokio::time::Instant::now() >= click_deadline {
             return Ok(Vec::new());
         }
         tokio::time::sleep(Duration::from_millis(110)).await;
@@ -734,16 +784,37 @@ fn build_menu_probe_js() -> String {
   const menu = menus.find(isVis) || menus[0] || null;
   if (!menu) return {{ hasThinkingSubmenu: false, thinkingLevels: [], items: [] }};
 
-  const thinkLabelRe = /thinking\s*level|mức\s*độ\s*suy\s*(?:luận|nghĩ)/i;
-  const effortItemRe = /^(?:minimal|low|medium|high|xhigh|extra\s*high|thấp|trung\s*bình|cao|rất\s*cao)\b/i;
-
-  const hasSubmenuTrigger = Boolean(menu.querySelector({think_sel}));
-  const hasInlineThinkingHeader = Array.from(
-    menu.querySelectorAll('[role="menuitem"], gem-menu-item, button, [aria-expanded], [role="button"], .thinking-level')
-  ).some((el) => isVis(el) && thinkLabelRe.test(el.innerText || el.textContent || ''));
-  const hasThinkingSubmenu = hasSubmenuTrigger || hasInlineThinkingHeader;
+  const thinkLabelRe = {GEMINI_THINKING_LABEL_JS_REGEX};
+  const effortItemRe = /^(?:minimal|low|medium|high|xhigh|extra\s*high|tối\s*thiểu|thấp|trung\s*bình|cao|rất\s*cao)\b/i;
+  const strictEffortRe = /^(?:minimal|low|medium|high|xhigh|extra\s*high|tối\s*thiểu|thấp|trung\s*bình|cao|rất\s*cao)$/i;
+  const iconTokRe = /\b(?:check_small|check|done|keyboard_arrow_down|keyboard_arrow_up|keyboard_arrow_right|expand_more|expand_less)\b/gi;
+  const stripIcons = (s) => (s || '').replace(iconTokRe, ' ').replace(/\s+/g, ' ').trim();
 
   const rawRadios = Array.from(menu.querySelectorAll({radio_sel}));
+  const hasSubmenuTrigger = Boolean(menu.querySelector({think_sel}));
+  const hasInlineThinkingHeader = Array.from(
+    menu.querySelectorAll('[role="menuitem"], gem-menu-item, button, [aria-expanded], [role="button"], summary, .thinking-level, [data-test-id*="thinking" i]')
+  ).some((el) => {{
+    if (!isVis(el)) return false;
+    const txt = (el.innerText || el.textContent || '').trim();
+    return txt.length > 0 && txt.length <= 80 && thinkLabelRe.test(txt);
+  }});
+  const hasInlineEffortItems = rawRadios.filter((el) => {{
+    if (!isVis(el) || el.closest('.submenu-container, [data-nested]')) return false;
+    const testId = el.getAttribute('data-test-id') || '';
+    const m = /^bard-mode-option-(.+)$/i.exec(testId);
+    const modeId = (el.getAttribute('data-mode-id') || (m ? m[1] : '')).toLowerCase();
+    if (modeId && !/^(?:minimal|low|medium|high|xhigh|thinking_level|effort)/i.test(modeId)) return false;
+    const labelEl = el.querySelector('.label');
+    const lines = (el.innerText || el.textContent || '')
+      .split(/\r?\n/)
+      .map((l) => stripIcons(l))
+      .filter(Boolean);
+    const first = stripIcons(labelEl?.innerText || labelEl?.textContent || '') || lines[0] || '';
+    return strictEffortRe.test(first);
+  }}).length >= 2;
+  const hasThinkingSubmenu = hasSubmenuTrigger || hasInlineThinkingHeader || hasInlineEffortItems;
+
   const nestedEffortRadios = rawRadios.filter((el) => el.closest('.submenu-container, [data-nested]'));
   const thinkingLevels = [];
   const items = [];
@@ -753,10 +824,10 @@ fn build_menu_probe_js() -> String {
     const sublabelEl = el.querySelector('.sublabel');
     const lines = (el.innerText || el.textContent || '')
       .split(/\r?\n/)
-      .map((l) => l.trim())
-      .filter((l) => l.length > 0 && !/^(?:check(?:_small)?|done)$/i.test(l));
-    const label = (labelEl?.innerText || labelEl?.textContent || '').trim() || lines[0] || '';
-    const sublabel = (sublabelEl?.innerText || sublabelEl?.textContent || '').trim() || (lines.length > 1 ? lines.slice(1).join(' ') : null);
+      .map((l) => stripIcons(l))
+      .filter(Boolean);
+    const label = stripIcons(labelEl?.innerText || labelEl?.textContent || '') || lines[0] || '';
+    const sublabel = stripIcons(sublabelEl?.innerText || sublabelEl?.textContent || '') || (lines.length > 1 ? lines.slice(1).join(' ') : null);
     const testId = el.getAttribute('data-test-id') || '';
     const m = /^bard-mode-option-(.+)$/i.exec(testId);
     const modeId = el.getAttribute('data-mode-id') || (m ? m[1] : null);
@@ -768,7 +839,7 @@ fn build_menu_probe_js() -> String {
       continue;
     }}
 
-    // Dạng C (inline accordion `Thinking level ^`): các radio Low/Medium/High nằm cùng main menu.
+    // Dạng C (inline accordion `Thinking level ^` / `Cấp độ tư duy ^`): các radio Low/Medium/High nằm cùng main menu.
     if (hasThinkingSubmenu && !isDisabled && effortItemRe.test(label) && (!modeId || /^(?:minimal|low|medium|high|xhigh)$/i.test(modeId))) {{
       thinkingLevels.push(label);
       continue;
@@ -1050,6 +1121,71 @@ mod tests {
         assert!(neon.supports_reasoning);
         assert_eq!(
             neon.supported_reasoning_levels,
+            vec!["low", "medium", "high"]
+        );
+    }
+
+    #[test]
+    fn menu_probe_js_matches_vietnamese_cap_do_tu_duy_and_inline_effort_items() {
+        let js = build_menu_probe_js();
+        assert!(js.contains("cấp|mức"));
+        assert!(js.contains("tư\\s*duy"));
+        assert!(js.contains("hasInlineEffortItems"));
+        assert!(js.contains("check_small"));
+    }
+
+    #[test]
+    fn vietnamese_inline_effort_radios_with_check_token_are_filtered_from_models() {
+        let items = vec![
+            RawGeminiDomModeItem {
+                label: "Tự động".into(),
+                sublabel: Some("Thích ứng với nhu cầu của bạn".into()),
+                mode_id: Some("auto".into()),
+                is_checked: false,
+                is_disabled: false,
+            },
+            RawGeminiDomModeItem {
+                label: "Trợ giúp hằng ngày".into(),
+                sublabel: Some("Helium".into()),
+                mode_id: Some("helium".into()),
+                is_checked: true,
+                is_disabled: false,
+            },
+            RawGeminiDomModeItem {
+                label: "Phân tích sâu hơn".into(),
+                sublabel: Some("Neon".into()),
+                mode_id: Some("neon".into()),
+                is_checked: false,
+                is_disabled: false,
+            },
+            RawGeminiDomModeItem {
+                label: "check_small Thấp".into(),
+                sublabel: Some("Nhanh và hiệu quả".into()),
+                mode_id: None,
+                is_checked: true,
+                is_disabled: false,
+            },
+            RawGeminiDomModeItem {
+                label: "Trung bình".into(),
+                sublabel: Some("Độ sâu cân bằng".into()),
+                mode_id: None,
+                is_checked: false,
+                is_disabled: false,
+            },
+            RawGeminiDomModeItem {
+                label: "Cao".into(),
+                sublabel: Some("Cực kỳ kỹ lưỡng".into()),
+                mode_id: None,
+                is_checked: false,
+                is_disabled: false,
+            },
+        ];
+        let models = build_gemini_discovered_models_with_levels(&items, true, &[]);
+        assert_eq!(models.len(), 3);
+        let helium = models.iter().find(|m| m.slug == "helium").expect("helium");
+        assert!(helium.supports_reasoning);
+        assert_eq!(
+            helium.supported_reasoning_levels,
             vec!["low", "medium", "high"]
         );
     }

@@ -28,7 +28,9 @@ import {
   InspectProfileItem,
   InspectProfilesResponse,
   ModelItem,
+  ModelsScanReport,
   ProfileItem,
+  ProfileScanResult,
 } from "../lib/api";
 import { useI18n } from "../lib/i18n";
 
@@ -48,6 +50,40 @@ function getModelProvider(model: ModelItem): string {
   if (owned) return owned;
   const slashIdx = model.id.indexOf("/");
   return slashIdx > 0 ? model.id.slice(0, slashIdx).toLowerCase() : "";
+}
+
+function formatScanLevels(levels: string[] | undefined): string {
+  if (!levels || levels.length === 0) return "";
+  const map: Record<string, string> = {
+    minimal: "Min",
+    low: "Low",
+    medium: "Med",
+    high: "High",
+    xhigh: "XHigh",
+  };
+  return levels.map((lvl) => map[lvl.toLowerCase()] ?? lvl).join(" · ");
+}
+
+function formatDurationMs(ms: number): string {
+  if (!Number.isFinite(ms) || ms < 1000) return `${Math.max(0, Math.round(ms))}ms`;
+  return `${(ms / 1000).toFixed(1)}s`;
+}
+
+function formatScanClock(ms: number): string {
+  const d = new Date(ms || Date.now());
+  const hh = d.getHours().toString().padStart(2, "0");
+  const mm = d.getMinutes().toString().padStart(2, "0");
+  const ss = d.getSeconds().toString().padStart(2, "0");
+  return `${hh}:${mm}:${ss}`;
+}
+
+function shortModelLabel(displayName: string, slug: string): string {
+  const clean = (displayName || slug || "").trim();
+  const parts = clean.split(" - ");
+  if (parts.length >= 2 && /web|copilot|studio|duck/i.test(parts[0])) {
+    return parts.slice(1).join(" - ").trim() || slug;
+  }
+  return clean || slug;
 }
 
 function ProfileOverflowMenu({
@@ -251,6 +287,18 @@ export function ProvidersPage({
   const [newId, setNewId] = useState("");
   const [newName, setNewName] = useState("");
   const [modelSearch, setModelSearch] = useState("");
+  const [scanReportsByProvider, setScanReportsByProvider] = useState<
+    Record<string, ModelsScanReport>
+  >({});
+  const [scannedProfilesSession, setScannedProfilesSession] = useState<
+    Record<string, ProfileScanResult>
+  >({});
+  const [scanOnlyIssuesByProvider, setScanOnlyIssuesByProvider] = useState<Record<string, boolean>>(
+    {},
+  );
+  const [scanCollapsedByProvider, setScanCollapsedByProvider] = useState<Record<string, boolean>>(
+    {},
+  );
 
   const [menuState, setMenuState] = useState<{
     key: string;
@@ -492,6 +540,28 @@ export function ProvidersPage({
     [models, activeProviderMeta.id],
   );
 
+  const catalogProfileSummary = useMemo(() => {
+    const map: Record<string, { count: number; summaryLines: string[] }> = {};
+    for (const m of providerModelsAll) {
+      const pids = new Set<string>(m.supported_profiles ?? []);
+      if (m.profile_reasoning_levels) {
+        for (const pid of Object.keys(m.profile_reasoning_levels)) {
+          pids.add(pid);
+        }
+      }
+      const slug = m.id.includes("/") ? m.id.split("/").slice(1).join("/") : m.id;
+      const label = shortModelLabel(m.display_name, slug);
+      for (const pid of pids) {
+        if (!map[pid]) map[pid] = { count: 0, summaryLines: [] };
+        map[pid].count += 1;
+        const lvls = m.profile_reasoning_levels?.[pid];
+        const lvlText = formatScanLevels(lvls);
+        map[pid].summaryLines.push(lvlText ? `${label} (${lvlText})` : label);
+      }
+    }
+    return map;
+  }, [providerModelsAll]);
+
   const visibleModels = useMemo(() => {
     const q = modelSearch.trim().toLowerCase();
     if (!q) return providerModelsAll;
@@ -568,18 +638,172 @@ export function ProvidersPage({
     }
   };
 
+  const mergeProfilesIntoReport = (
+    providerId: string,
+    incomingProfiles: ProfileScanResult[],
+    fallbackDurationMs: number,
+  ) => {
+    setScanReportsByProvider((prev) => {
+      const existing = prev[providerId];
+      const baseProfiles = existing
+        ? existing.profiles.filter((p) => p.profileId !== providerId)
+        : [];
+      const nextProfiles = [...baseProfiles];
+      for (const incoming of incomingProfiles) {
+        const idx = nextProfiles.findIndex((p) => p.profileId === incoming.profileId);
+        if (idx >= 0) {
+          nextProfiles[idx] = incoming;
+        } else {
+          nextProfiles.push(incoming);
+        }
+      }
+      const totalDuration =
+        nextProfiles.length > 0
+          ? nextProfiles.reduce((acc, item) => acc + item.durationMs, 0)
+          : fallbackDurationMs;
+      return {
+        ...prev,
+        [providerId]: {
+          provider: providerId,
+          scannedAtMs: Date.now(),
+          durationMs: totalDuration,
+          profiles: nextProfiles,
+        },
+      };
+    });
+    setScannedProfilesSession((prev) => {
+      const next = { ...prev };
+      for (const item of incomingProfiles) {
+        if (item.profileId !== providerId) {
+          next[`${providerId}/${item.profileId}`] = item;
+        }
+      }
+      return next;
+    });
+    setScanCollapsedByProvider((prev) => ({ ...prev, [providerId]: false }));
+  };
+
   const handleRefreshProviderModels = async () => {
-    setBusy(`refresh:${activeProviderMeta.id}`);
+    const providerId = activeProviderMeta.id;
+    const startedAt = Date.now();
+    setBusy(`refresh:${providerId}`);
     try {
-      const res = await hubApi.refreshModels(activeProviderMeta.id);
+      const res = await hubApi.refreshModels(providerId);
       applyCatalogResponse(res);
-      notify(t("models.refreshOk").replace("{p}", activeProviderMeta.id));
+      const elapsed = Date.now() - startedAt;
+      if (res.scanReport && res.scanReport.profiles.length > 0) {
+        mergeProfilesIntoReport(
+          providerId,
+          res.scanReport.profiles,
+          res.scanReport.durationMs ?? elapsed,
+        );
+      } else {
+        const provModels = res.data.filter((m) => getModelProvider(m) === providerId);
+        mergeProfilesIntoReport(
+          providerId,
+          [
+            {
+              profileId: providerId,
+              status: provModels.length > 0 ? "ok" : "warning",
+              durationMs: elapsed,
+              models: provModels.map((m) => ({
+                id: m.id,
+                slug: m.id.includes("/") ? m.id.split("/").slice(1).join("/") : m.id,
+                displayName: m.display_name,
+                supportsReasoning: m.supports_reasoning,
+                supportedReasoningLevels: m.supported_reasoning_levels ?? [],
+              })),
+              warnings:
+                provModels.length > 0
+                  ? []
+                  : [isVi ? "Không tìm thấy model nào." : "No models found."],
+            },
+          ],
+          elapsed,
+        );
+      }
+      setScanOnlyIssuesByProvider((prev) => ({ ...prev, [providerId]: false }));
+      await load();
+      notify(t("models.refreshOk").replace("{p}", providerId));
     } catch (e) {
+      const errMsg = (e as Error).message;
+      const elapsed = Date.now() - startedAt;
+      mergeProfilesIntoReport(
+        providerId,
+        [
+          {
+            profileId: providerId,
+            status: "error",
+            durationMs: elapsed,
+            models: [],
+            error: errMsg,
+            warnings: [],
+          },
+        ],
+        elapsed,
+      );
+      await load();
       notify(
         t("models.refreshErr")
-          .replace("{p}", activeProviderMeta.id)
-          .replace("{e}", (e as Error).message),
+          .replace("{p}", providerId)
+          .replace("{e}", errMsg),
       );
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleRefreshSingleProfileModels = async (providerId: string, profileId: string) => {
+    const key = `${providerId}/${profileId}`;
+    const startedAt = Date.now();
+    setBusy(`fetch:${key}`);
+    try {
+      const res = await hubApi.refreshModels(providerId, profileId);
+      applyCatalogResponse(res);
+      const elapsed = Date.now() - startedAt;
+      const singleProfile =
+        res.scanReport?.profiles[0] ??
+        ({
+          profileId,
+          status: "ok",
+          durationMs: elapsed,
+          models: res.data
+            .filter((m) => getModelProvider(m) === providerId)
+            .map((m) => ({
+              id: m.id,
+              slug: m.id.includes("/") ? m.id.split("/").slice(1).join("/") : m.id,
+              displayName: m.display_name,
+              supportsReasoning: m.supports_reasoning,
+              supportedReasoningLevels: m.supported_reasoning_levels ?? [],
+            })),
+          warnings: [],
+        } satisfies ProfileScanResult);
+      mergeProfilesIntoReport(
+        providerId,
+        [singleProfile],
+        res.scanReport?.durationMs ?? elapsed,
+      );
+      await load();
+      notify(isVi ? `Đã quét danh sách model cho ${key}` : `Fetched models for ${key}`);
+    } catch (e) {
+      const errMsg = (e as Error).message;
+      const elapsed = Date.now() - startedAt;
+      mergeProfilesIntoReport(
+        providerId,
+        [
+          {
+            profileId,
+            status: "error",
+            durationMs: elapsed,
+            models: [],
+            error: errMsg,
+            warnings: [],
+          },
+        ],
+        elapsed,
+      );
+      await load();
+      notify(isVi ? `Lỗi: ${errMsg}` : `Error: ${errMsg}`);
     } finally {
       setBusy(null);
     }
@@ -611,6 +835,12 @@ export function ProvidersPage({
   const activeMenuProfile = menuState
     ? profiles.find((p) => `${p.provider}/${p.id}` === menuState.key) ?? null
     : null;
+
+  const activeScanReport = !isFailoverView
+    ? scanReportsByProvider[activeProviderMeta.id] ?? null
+    : null;
+  const activeScanOnlyIssues = Boolean(scanOnlyIssuesByProvider[activeProviderMeta.id]);
+  const activeScanCollapsed = Boolean(scanCollapsedByProvider[activeProviderMeta.id]);
 
   return (
     <div className="providers-container">
@@ -964,6 +1194,232 @@ export function ProvidersPage({
                 </div>
               </div>
 
+              {/* Panel kết quả quét model (dùng chung cả 6 provider) */}
+              {activeScanReport && (() => {
+                const okCount = activeScanReport.profiles.filter((p) => p.status === "ok").length;
+                const warnCount = activeScanReport.profiles.filter((p) => p.status === "warning").length;
+                const errCount = activeScanReport.profiles.filter((p) => p.status === "error").length;
+                const summaryParts: string[] = [];
+                if (okCount > 0) summaryParts.push(`${okCount} OK`);
+                if (warnCount > 0) {
+                  summaryParts.push(`${warnCount} ${isVi ? "cảnh báo" : "warn"}`);
+                }
+                if (errCount > 0) {
+                  summaryParts.push(`${errCount} ${isVi ? "lỗi" : "err"}`);
+                }
+                const summaryCls = errCount > 0 ? "error" : warnCount > 0 ? "warning" : "ready";
+                const isSingle = activeScanReport.profiles.length === 1;
+                const filteredProfiles =
+                  activeScanOnlyIssues && !isSingle
+                    ? activeScanReport.profiles.filter((p) => p.status !== "ok")
+                    : activeScanReport.profiles;
+
+                return (
+                  <section
+                    className="providers-scan-report"
+                    aria-label={isVi ? "Kết quả quét model" : "Model scan results"}
+                  >
+                    <div className="providers-scan-head">
+                      <div className="providers-scan-head-left">
+                        <span className="providers-scan-title">
+                          {isSingle
+                            ? isVi
+                              ? `Kết quả quét · ${activeProviderMeta.id}/${activeScanReport.profiles[0].profileId}`
+                              : `Scan result · ${activeProviderMeta.id}/${activeScanReport.profiles[0].profileId}`
+                            : isVi
+                              ? `Kết quả quét model · ${activeProviderMeta.name} (${activeScanReport.profiles.length})`
+                              : `Model scan results · ${activeProviderMeta.name} (${activeScanReport.profiles.length})`}
+                        </span>
+                        <span className={`badge ${summaryCls}`}>
+                          {summaryParts.join(" · ") || "0"}
+                        </span>
+                        <span className="providers-scan-meta mono">
+                          {formatScanClock(activeScanReport.scannedAtMs)} ·{" "}
+                          {formatDurationMs(activeScanReport.durationMs)}
+                        </span>
+                      </div>
+
+                      <div className="providers-scan-head-actions">
+                        {!isSingle && (
+                          <button
+                            type="button"
+                            className={`providers-scan-filter-btn ${activeScanOnlyIssues ? "is-active" : ""}`}
+                            onClick={() =>
+                              setScanOnlyIssuesByProvider((prev) => ({
+                                ...prev,
+                                [activeProviderMeta.id]: !prev[activeProviderMeta.id],
+                              }))
+                            }
+                          >
+                            {isVi ? "Chỉ hiện cảnh báo/lỗi" : "Issues only"}
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          className="providers-scan-filter-btn"
+                          onClick={() =>
+                            setScanCollapsedByProvider((prev) => ({
+                              ...prev,
+                              [activeProviderMeta.id]: !prev[activeProviderMeta.id],
+                            }))
+                          }
+                        >
+                          {activeScanCollapsed
+                            ? isVi
+                              ? "Mở rộng"
+                              : "Expand"
+                            : isVi
+                              ? "Thu gọn"
+                              : "Collapse"}
+                        </button>
+                        <button
+                          type="button"
+                          className="providers-scan-close-btn"
+                          aria-label={isVi ? "Đóng kết quả quét" : "Close scan results"}
+                          onClick={() =>
+                            setScanReportsByProvider((prev) => {
+                              const next = { ...prev };
+                              delete next[activeProviderMeta.id];
+                              return next;
+                            })
+                          }
+                        >
+                          <X size={13} />
+                        </button>
+                      </div>
+                    </div>
+
+                    {!activeScanCollapsed && (
+                      <div className="providers-scan-rows">
+                        {filteredProfiles.length === 0 ? (
+                          <div className="providers-scan-empty">
+                            {isVi
+                              ? "Không có tài khoản nào gặp cảnh báo hay lỗi."
+                              : "No accounts with warnings or errors."}
+                          </div>
+                        ) : (
+                          filteredProfiles.map((prof) => {
+                            const stCls =
+                              prof.status === "ok"
+                                ? "ready"
+                                : prof.status === "warning"
+                                  ? "warning"
+                                  : "error";
+                            const stLabel =
+                              prof.status === "ok"
+                                ? "OK"
+                                : prof.status === "warning"
+                                  ? isVi
+                                    ? "Cảnh báo"
+                                    : "Warning"
+                                  : isVi
+                                    ? "Lỗi"
+                                    : "Error";
+                            const retryTarget = providerProfiles.find(
+                              (p) => p.id === prof.profileId,
+                            );
+                            const retryBusyKey = retryTarget
+                              ? `fetch:${activeProviderMeta.id}/${prof.profileId}`
+                              : `refresh:${activeProviderMeta.id}`;
+
+                            return (
+                              <div key={prof.profileId} className="providers-scan-row">
+                                <div className="providers-scan-row-head">
+                                  <div className="providers-scan-row-meta">
+                                    <span className="providers-scan-profile-id mono">
+                                      {prof.profileId}
+                                    </span>
+                                    <span className={`badge ${stCls}`}>{stLabel}</span>
+                                    <span className="providers-scan-meta">
+                                      {prof.models.length} model ·{" "}
+                                      {formatDurationMs(prof.durationMs)}
+                                    </span>
+                                  </div>
+                                  {prof.status !== "ok" && (
+                                    <button
+                                      type="button"
+                                      className="providers-scan-retry-btn"
+                                      disabled={busy === retryBusyKey}
+                                      onClick={() => {
+                                        if (retryTarget) {
+                                          void handleRefreshSingleProfileModels(
+                                            activeProviderMeta.id,
+                                            prof.profileId,
+                                          );
+                                        } else {
+                                          void handleRefreshProviderModels();
+                                        }
+                                      }}
+                                    >
+                                      {busy === retryBusyKey
+                                        ? isVi
+                                          ? "Đang quét..."
+                                          : "Scanning..."
+                                        : isVi
+                                          ? "Quét lại"
+                                          : "Retry"}
+                                    </button>
+                                  )}
+                                </div>
+
+                                {prof.models.length > 0 && (
+                                  <div className="providers-scan-models">
+                                    {prof.models.map((m) => {
+                                      const isAuto = m.slug.toLowerCase() === "auto";
+                                      const label = shortModelLabel(m.displayName, m.slug);
+                                      const levelsText = formatScanLevels(
+                                        m.supportedReasoningLevels,
+                                      );
+                                      if (levelsText) {
+                                        return (
+                                          <span key={m.id} className="providers-scan-chip">
+                                            <span className="providers-scan-chip-name">{label}</span>
+                                            <span className="providers-scan-thinking mono">
+                                              {levelsText}
+                                            </span>
+                                          </span>
+                                        );
+                                      }
+                                      if (isAuto) {
+                                        return (
+                                          <span
+                                            key={m.id}
+                                            className="providers-scan-chip is-auto"
+                                          >
+                                            <span>{label}</span>
+                                          </span>
+                                        );
+                                      }
+                                      return (
+                                        <span key={m.id} className="providers-scan-chip">
+                                          <span className="providers-scan-chip-name">{label}</span>
+                                          <span className="providers-scan-no-thinking">
+                                            {isVi ? "Không Thinking" : "No Thinking"}
+                                          </span>
+                                        </span>
+                                      );
+                                    })}
+                                  </div>
+                                )}
+
+                                {prof.warnings.map((w, wi) => (
+                                  <div key={wi} className="providers-scan-warn">
+                                    {w}
+                                  </div>
+                                ))}
+                                {prof.error && (
+                                  <div className="providers-scan-err">{prof.error}</div>
+                                )}
+                              </div>
+                            );
+                          })
+                        )}
+                      </div>
+                    )}
+                  </section>
+                );
+              })()}
+
               {/* Khu vực 1: Tài khoản (Flat Divider Rows) */}
               <div className="providers-section-block">
                 <div className="providers-section-head">
@@ -1019,6 +1475,21 @@ export function ProvidersPage({
                       const isHeaded = Boolean(headedMap[key]);
                       const st = statusInfo(p);
                       const signedIn = isSignedIn(p);
+                      const sessionScan = scannedProfilesSession[key];
+                      const catalogScan = catalogProfileSummary[p.id];
+
+                      const sessionScanTooltip = sessionScan
+                        ? sessionScan.error
+                          ? sessionScan.error
+                          : [
+                              ...sessionScan.models.map((m) => {
+                                const lbl = shortModelLabel(m.displayName, m.slug);
+                                const lvls = formatScanLevels(m.supportedReasoningLevels);
+                                return lvls ? `${lbl} (${lvls})` : lbl;
+                              }),
+                              ...sessionScan.warnings,
+                            ].join(" · ")
+                        : "";
 
                       return (
                         <div key={key} className="providers-account-row">
@@ -1027,6 +1498,46 @@ export function ProvidersPage({
                               <div className="providers-account-title-line">
                                 <span className="providers-account-name">{p.displayName}</span>
                                 <span className={`badge ${st.cls}`}>{st.label}</span>
+                                {busy === `fetch:${key}` ? (
+                                  <span className="badge neutral">
+                                    {isVi ? "Đang quét..." : "Scanning..."}
+                                  </span>
+                                ) : sessionScan ? (
+                                  <span
+                                    className={`providers-scanned-tag ${
+                                      sessionScan.status === "ok"
+                                        ? "is-fresh"
+                                        : sessionScan.status === "warning"
+                                          ? "is-warn"
+                                          : "is-err"
+                                    }`}
+                                    title={sessionScanTooltip}
+                                  >
+                                    {sessionScan.status === "ok" && (
+                                      <Check size={10} strokeWidth={2.8} />
+                                    )}
+                                    <span>
+                                      {sessionScan.status === "error"
+                                        ? isVi
+                                          ? "Quét lỗi"
+                                          : "Scan failed"
+                                        : isVi
+                                          ? `Đã quét · ${sessionScan.models.length} model`
+                                          : `Scanned · ${sessionScan.models.length}`}
+                                    </span>
+                                  </span>
+                                ) : catalogScan && catalogScan.count > 0 ? (
+                                  <span
+                                    className="providers-scanned-tag"
+                                    title={catalogScan.summaryLines.join(" · ")}
+                                  >
+                                    <span>
+                                      {isVi
+                                        ? `Đã quét · ${catalogScan.count} model`
+                                        : `Scanned · ${catalogScan.count}`}
+                                    </span>
+                                  </span>
+                                ) : null}
                                 {p.preferHeaded && (
                                   <span className="badge neutral" style={{ fontSize: 10 }}>
                                     Headed
@@ -1117,7 +1628,7 @@ export function ProvidersPage({
                               ) : (
                                 <button
                                   type="button"
-                                  className="btn"
+                                  className={`btn providers-browser-btn ${isHeaded ? "is-open" : ""}`}
                                   disabled={busy === `mode:${key}`}
                                   onClick={() => {
                                     const nextMode = isHeaded ? "headless-new" : "headed";
@@ -1347,11 +1858,9 @@ export function ProvidersPage({
             );
           }}
           onFetchModels={() => {
-            const key = menuState.key;
-            void runAction(
-              `fetch:${key}`,
-              () => hubApi.refreshModels(activeMenuProfile.provider, activeMenuProfile.id),
-              isVi ? `Đã quét danh sách model cho ${key}` : `Fetched models for ${key}`,
+            void handleRefreshSingleProfileModels(
+              activeMenuProfile.provider,
+              activeMenuProfile.id,
             );
           }}
           onTogglePause={() => {
