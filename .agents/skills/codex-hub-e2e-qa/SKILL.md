@@ -44,6 +44,13 @@ Các tiêu chí **PASS** bắt buộc:
 - `GET /admin/diagnostics` → mọi bản ghi mới đều có `category` (`response` / `protocol` / ...), không để `null`.
 - `GET /admin/skills` → `200`, in số skill đang bật/tổng và xác nhận `system=0`.
 
+### 1.1. Quy ước HTTP API & Schema log hay nhầm khi viết script QA
+- Health check: **`GET /healthz`** (không dùng `/health`).
+- Danh sách: `GET /admin/profiles` và `GET /admin/models` trả `{ object: "list", data: [...] }` (đọc `json.data`, không phải `.profiles`/`.models`).
+- Đổi chế độ cửa sổ: **`PUT`** `/admin/profiles/{provider}/{profile_id}/window-mode` với body `{ "mode": "headed" | "headless-new" }` (`POST` sẽ trả `405`).
+- Timing trong `~/.codex-hub/logs/performance.jsonl`: nằm trong **`breakdown`** (`breakdown.acquireMs`, `breakdown.cdpConnectMs`, `breakdown.modelSelectMs`, `breakdown.timeToSubmitMs`, `breakdown.totalTurnMs`), kèm `provider`, `profileId`, `modelSlug`, `status`, `hasEnvelope`.
+- Khi quét `models-catalog.json`: key cấp cao là `version`, `providerEnabled`, `models`, `profileModels` (mỗi khóa `provider:profileId` ánh xạ `modelId -> string[]` mức reasoning).
+
 ## 2. Đo RAM / CPU Thực Tế (Tách chuẩn từng tầng)
 
 Script tự tách: `hub-desktop` Rust, `WebKit` UI Admin (khớp thời gian `etime`), cây Chrome `.codex-hub` (đếm `renderers`, `heavyRenderers > 150MB`, `defunct`), và **tự loại bỏ `cargo`/`rustc`/`ChatGPT.app`** để không đo nhầm:
@@ -89,6 +96,11 @@ Mốc tham chiếu thực tế trên Mac M1 16GB (`ed4270a`):
 - **Đúng tên trường & tham số:** cây accessibility nằm ở `tree_markdown` (không phải `tree`); `scroll` dùng `direction` + `amount` (không có `delta_y`); luôn ưu tiên `element_token` thay vì tọa độ `x, y`.
 - **Ánh xạ vai trò AX & đổi theme:** nút `role="switch"` / `aria-pressed` hiện là `AXCheckBox`; nút `aria-haspopup="menu"` hiện là `AXPopUpButton`; khi lọc regex trên `tree_markdown` luôn neo theo vai trò + nhãn (tránh match nhầm `[actions=[press]]`); nút đổi theme xoay **3 trạng thái** (`Sáng (Light)` → `Theo hệ thống` → `Tối (Dark)`).
 
+### 3.2. Fallback sang `agent-desktop` & lưu ý cache model UI
+- Nếu daemon `cua-driver` không chạy (báo `not running` dù đã cấp quyền Accessibility/Screen Recording), dùng **`agent-desktop` MCP** (`desktop_list_windows`, `desktop_snapshot`, `desktop_click`, `desktop_focus`, `desktop_screenshot`) với `window_id` dạng `w-<id>`. Riêng thao tác hover qua MCP bị chặn ở headless mode; nếu cần di chuột thật dùng CLI `agent-desktop --headed hover --xy=X,Y`.
+- `ChatPage` hiện chỉ gọi `hubApi.listModels()` lúc mount — nếu vừa chạy `POST /admin/models/refresh` từ script ngoài, cần **reload/restart `hub-desktop`** trước khi chụp kiểm tra `ModelThinkingPicker`.
+- Luôn kiểm tra cả **Light Mode** và **Dark Mode**, sau đó khôi phục về **Light Mode** (`Đổi giao diện: Sáng (Light)`).
+
 ## 4. Test `codex exec` Đơn / Đa Tab / Tạo Web App
 
 > **Quan trọng với `codex-cli 0.171.0`:**
@@ -122,6 +134,12 @@ Tiêu chí kiểm chứng:
 - Đủ 3 file `index.html`, `styles.css`, `app.js` khác rỗng.
 - `node --check app.js` thoát `0`.
 - Không còn `activeTurns` treo, `defunct: 0`.
+
+### 4.4. Kiểm thử đa gói (Free / Plus / Pro) ChatGPT & Claude
+- Khi kiểm chứng đổi model/thinking sau khi sửa adapter, chạy lần lượt:
+  1. `POST /admin/models/refresh` với `{ "provider": "chatgpt" }` và `{ "provider": "claude" }`; kiểm tra `models-catalog.json → profileModels` đủ cả tài khoản Free lẫn Plus/Pro (nếu profile Free chưa kịp hydrate ở lần đầu thì refresh lại 1 lần để xác nhận trước khi kết luận lỗi).
+  2. Gửi `POST /v1/responses` (`stream: false`, `reasoning: { effort: "low" | "high" | "xhigh" }`) trên model hỗ trợ và đối chiếu `performance.jsonl` (`status: "ok"`, `hasEnvelope: true`, `breakdown.modelSelectMs > 0` khi có đổi model/effort).
+  3. Với ChatGPT Plus/Pro, nếu có cửa sổ `Show Browser`, chụp ảnh xác nhận nhãn composer đổi khớp mức yêu cầu (ví dụ `low` → `6.2 Sol Instant`).
 
 ## 5. Kiểm Thử Skills E2E (Codex 2 nguồn + Assistant 1 nguồn)
 

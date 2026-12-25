@@ -37,15 +37,19 @@ Không cần quay lại nghiên cứu repo TypeScript/Electron cũ (`../codex-ch
   - `BrowserSurfaceHost` (trừu tượng hóa `ManagedChromeHost` và backend tương lai)
 - Lỗi domain dùng `thiserror` (`HubError`). **Cấm** `.unwrap()` / `.expect()` trên dữ liệu đầu vào, mạng, file hay DOM trong code runtime (chỉ cho phép trong unit/integration test hoặc `OnceLock`/`Regex` hằng số tĩnh đã kiểm chứng).
 - Crate `regex` của Rust **không hỗ trợ** backreference (`\1`) và lookaround (`(?=...)`, `(?<=...)`). Ưu tiên viết bộ quét chuỗi/dòng tường minh `O(n)` cho parser Markdown/XML.
+- Khi thêm cờ cấu hình trong `HubConfig` hoặc trường mới trong model SQLite, bắt buộc nối dây runtime xuyên suốt cả 3 entrypoint (`hub-cli`, `apps/hub-desktop/src-tauri`, và hot-reload trong `hub-api/src/admin_extra.rs`) cùng mọi DTO liên quan (`assistant_chat_routes` + `ecosystem_routes`) — cấm tạo công tắc UI Settings chỉ lưu JSON mà chưa nối logic xử lý.
 
 ## 6. Chiến lược Prompt cho Web Chatbot
 - Các web AI (Gemini, ChatGPT, Claude, AI Studio, Duck.ai, M365 Copilot) **không phải API thuần** — chúng luôn có system prompt gốc của nền tảng.
 - **KHÔNG** viết prompt kiểu system prompt API áp đặt danh tính (*"Bạn là trợ lý chạy trên máy..."*).
 - Luôn viết theo ngôi **"mình – bạn"** tự nhiên, **User-first ở Turn 1**: nhờ chatbot bọc toàn bộ phản hồi trong ĐÚNG 1 codeblock 4-backtick ```` ````markdown ... ```` ```` chứa cặp `[[RESP]]`...`[[/RESP]]` (bên trong có `[[CALL]]`, `[[PATCH]]...[[/PATCH]]` và `[[STEP]]` nếu cần checklist tiến độ) để ứng dụng cục bộ chạy hộ rồi gửi lại `[[RESULT]]` (nói rõ không giới hạn số lượt) — giữ nguyên raw Markdown, link tương đối và không để từng web AI tự render HTML/widget khác nhau.
 
-## 7. An toàn CDP Click, Dual-UI & Đa ngôn ngữ (EN/VI)
+## 7. An toàn CDP Click, Dual-UI, Submit & Thinking đa gói
 - Khi kiểm tra post-condition (`read_state`) cho dropdown/menu dễ tự đóng (detach khỏi DOM ngay sau click), bắt buộc evaluate ở mức `Page` (`document`) kèm timeout ngắn tường minh — không giữ handle phần tử dễ detach.
 - Mọi Web Adapter phải hỗ trợ **Dual-UI** khi nhà cung cấp A/B rollout song song giao diện cũ/mới (ví dụ Gemini: Angular/Quill cũ + React Base UI/Lexical mới) và nhãn giao diện song ngữ **EN/VI**.
+- **Verified Submit & chống gửi đúp:** Mọi adapter phải bắt buộc `click_attempted == true` mới xác nhận đã gửi (loại trừ trường hợp prompt dài thành Pasted Chip làm composer rỗng); scope selector nút `Stop` trong `form` và chỉ báo busy khi `stop_visible && !send_visible_enabled`; không đánh dấu giả `SignedIn` khi chưa thấy dấu hiệu đăng nhập/composer thật.
+- **Model / Thinking đa gói theo từng tài khoản:** Không hardcode mức reasoning chung cho cả provider; phải dò control thật theo gói (Free/Plus/Pro) trước khi đóng/chuyển chế độ menu (ví dụ ChatGPT: `Think` pill `aria-pressed` cho Free vs thanh trượt ngang `[role="slider"]` 4 nấc cho Plus/Pro trước khi bấm `viewToggle`; Claude: submenu `Effort` trong `model-selector-dropdown`, hỗ trợ cả `"max"`/`"extra"` cho `xhigh`) và luôn truyền `input.reasoning_effort` vào bước chọn capability.
+- **Phím mũi tên trên Native WebView:** `TauriWebviewPage::press_key` bắt buộc duy trì `keyCodeMap` đầy đủ (`Enter`, `Escape`, `ArrowLeft/Up/Right/Down`, `Home`, `End`) để điều khiển slider/menu tương thích React/Radix/Base UI.
 
 ## 8. Đồng bộ OpenAPI 3.0.3 (Một nguồn chân lý)
 - Khi triển khai `crates/hub-api` (Chặng 3+), mọi HTTP route và request/response schema bắt buộc khai báo bằng `utoipa::ToSchema` + `#[utoipa::path]`.
@@ -70,6 +74,7 @@ cargo test --workspace
 ## 11. Quy tắc Git & Release Notes
 - Commit message bằng **Tiếng Việt**, ngắn gọn, đúng phạm vi thay đổi.
 - Mỗi bản release đính kèm **release notes Tiếng Việt** cô đọng (tính năng mới, lỗi đã sửa, cải thiện hiệu năng/kiến trúc — không quá dài, không quá sơ sài).
+- Trước khi commit, luôn kiểm tra `git status` và `git diff` để nhận diện thay đổi từ phiên làm việc song song: chỉ `git add` đích danh các file thuộc phạm vi task hiện tại (cấm `git add -A` / `git commit -a` hay `git restore` / `git stash` lên file ngoài phạm vi khi chưa được user yêu cầu).
 
 ## 12. Bảo mật dữ liệu
 - Không ghi cookie, token, mật khẩu hoặc prompt thật vào log/fixture test.
