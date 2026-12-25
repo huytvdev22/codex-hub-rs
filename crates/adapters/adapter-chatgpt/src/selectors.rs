@@ -16,10 +16,10 @@ pub const CHATGPT_SEND_BUTTON: &str = concat!(
 );
 
 pub const CHATGPT_STOP_BUTTON: &str = concat!(
-    "button[aria-label=\"Stop\"], ",
+    "button[data-testid=\"stop-button\"], ",
     "button[aria-label=\"Stop generating\"], ",
     "button[aria-label=\"Stop streaming\"], ",
-    "button[data-testid=\"stop-button\"]"
+    "form button[aria-label=\"Stop\"]"
 );
 
 pub const CHATGPT_MODEL_PICKER_TRIGGER: &str = concat!(
@@ -40,6 +40,14 @@ pub const CHATGPT_MODEL_VIEW_TOGGLE: &str = concat!(
 pub const CHATGPT_MODEL_RADIO_ITEM: &str = "[role=\"menuitemradio\"]";
 
 pub const CHATGPT_REASONING_SLIDER_ITEM: &str = "[data-reasoning-slider=\"true\"]";
+
+/// Selector thô cho nút Think toggle trên tài khoản Free (cần kiểm tra text "Think" trong JS).
+pub const CHATGPT_THINK_TOGGLE_SELECTOR: &str = "form button[aria-pressed]";
+
+/// Fallback đọc tên model mặc định trên tài khoản Free / không có dropdown chuẩn.
+pub const CHATGPT_MODEL_BADGE_FALLBACK: &str = "button[aria-haspopup=\"menu\"][data-testid*=\"model\" i], button[data-testid=\"model-switcher-dropdown-button\"]";
+
+pub const CHATGPT_USER_MESSAGE: &str = "[data-message-author-role=\"user\"]";
 
 pub const CHATGPT_ASSISTANT_MESSAGE: &str = "[data-markdown-text-style=\"assistant-message\"]";
 

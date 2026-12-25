@@ -1,0 +1,1063 @@
+//! Bộ khám phá và lựa chọn model thực tế trên Radix Model Picker của ChatGPT Web (`chatgpt.com`).
+
+use crate::selectors::{
+    CHATGPT_COMPOSER, CHATGPT_MODEL_BADGE_FALLBACK, CHATGPT_MODEL_PICKER_TRIGGER,
+    CHATGPT_MODEL_RADIO_ITEM, CHATGPT_MODEL_VIEW_TOGGLE, CHATGPT_OPEN_PICKER_MENU,
+    CHATGPT_THINK_TOGGLE_SELECTOR,
+};
+use crate::{
+    detect_chatgpt_cloudflare_challenge, is_chatgpt_auth_url, press_key, read_chatgpt_page_diag,
+};
+use hub_cdp::{CdpPageSession, VerifiedCdpClick, VerifiedClickPolicy, VerifiedClickState};
+use hub_core::{DiscoveredModel, HubError, ProviderId};
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::time::{Duration, Instant};
+
+const READY_WAIT_TIMEOUT: Duration = Duration::from_secs(15);
+const SELECTOR_READY_TIMEOUT: Duration = Duration::from_secs(10);
+const SELECTOR_QUICK_TIMEOUT: Duration = Duration::from_secs(4);
+const MENU_OPEN_POST_TIMEOUT_MS: u64 = 2_500;
+const RADIO_WAIT_TIMEOUT: Duration = Duration::from_millis(2_500);
+const SUBMENU_SETTLE_DELAY: Duration = Duration::from_millis(240);
+
+/// Một mục thô đọc được từ Radix Model Picker của ChatGPT.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RawChatGptDomModelItem {
+    pub ui_label: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub is_checked: bool,
+    #[serde(default)]
+    pub is_account_default: bool,
+    #[serde(default)]
+    pub remote_model_id: Option<String>,
+    #[serde(default)]
+    pub is_disabled: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ChatGptMenuMeta {
+    has_view_toggle: bool,
+    #[serde(default)]
+    has_reset: bool,
+    #[serde(default)]
+    toggle_first_line: String,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum SelectorReadiness {
+    PickerReady,
+    PickerDisabled,
+    ThinkOnly,
+    None,
+}
+
+fn collapse_whitespace(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for word in raw.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    out
+}
+
+fn is_valid_remote_model_id(raw: &str) -> bool {
+    let mut chars = raw.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !first.is_ascii_alphanumeric() {
+        return false;
+    }
+    if raw.len() < 2 {
+        return false;
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
+fn strip_chatgpt_prefix(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("chatgpt/") {
+        &trimmed[8..]
+    } else {
+        trimmed
+    }
+}
+
+/// Chuẩn hóa nhãn model trên dropdown ChatGPT (`GPT-5.4`, `GPT-5.6 Sol`, `GPT-4o Mini`...)
+/// thành slug không tiền tố (giữ dấu `.` phiên bản).
+pub fn normalize_chatgpt_model_slug(label: &str) -> String {
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for ch in label.trim().to_ascii_lowercase().chars() {
+        if ch.is_ascii_alphanumeric() || ch == '.' {
+            out.push(ch);
+            prev_dash = false;
+        } else if !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    out.trim_matches(|c| c == '-' || c == '.').to_string()
+}
+
+/// Chuẩn hóa slug có ưu tiên `remote_model_id` hợp lệ từ thuộc tính DOM.
+pub fn normalize_chatgpt_slug_with_remote(ui_label: &str, remote_model_id: Option<&str>) -> String {
+    if let Some(remote) = remote_model_id {
+        let cleaned = strip_chatgpt_prefix(remote);
+        if is_valid_remote_model_id(cleaned) {
+            return cleaned.to_ascii_lowercase();
+        }
+    }
+    normalize_chatgpt_model_slug(ui_label)
+}
+
+/// Kiểm tra các tiêu đề điều hướng giả trong menu ChatGPT để không nhặt nhầm thành model.
+pub fn is_ignored_chatgpt_menu_label(label: &str) -> bool {
+    let clean = collapse_whitespace(label).to_ascii_lowercase();
+    matches!(
+        clean.as_str(),
+        "" | "legacy models" | "more models" | "select model" | "reset to default" | "power"
+    )
+}
+
+fn default_auto_model() -> DiscoveredModel {
+    DiscoveredModel {
+        provider: ProviderId::ChatGpt,
+        slug: "auto".to_string(),
+        remote_model_id: None,
+        display_name: "ChatGPT Web - Auto".to_string(),
+        supports_reasoning: false,
+        supported_reasoning_levels: Vec::new(),
+        priority: 0,
+    }
+}
+
+fn chatgpt_default_reasoning_levels() -> Vec<String> {
+    vec!["low".to_string(), "medium".to_string(), "high".to_string()]
+}
+
+/// Chuẩn hóa danh sách mục đọc từ DOM thành `Vec<DiscoveredModel>` (luôn giữ `chatgpt/auto` ở `priority: 0`).
+pub fn build_chatgpt_discovered_models(
+    raw_items: &[RawChatGptDomModelItem],
+) -> Vec<DiscoveredModel> {
+    let mut results = vec![default_auto_model()];
+    let mut seen: HashSet<String> = HashSet::new();
+    seen.insert("auto".to_string());
+
+    for item in raw_items {
+        if item.is_disabled {
+            continue;
+        }
+        let ui_label = collapse_whitespace(&item.ui_label);
+        if ui_label.is_empty() || is_ignored_chatgpt_menu_label(&ui_label) {
+            continue;
+        }
+        let remote_clean = item
+            .remote_model_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let slug = normalize_chatgpt_slug_with_remote(&ui_label, remote_clean);
+        if slug.is_empty() || slug == "auto" || !seen.insert(slug.clone()) {
+            continue;
+        }
+        let display_name = if ui_label.len() >= 7 && ui_label[..7].eq_ignore_ascii_case("chatgpt") {
+            ui_label.clone()
+        } else {
+            format!("ChatGPT - {ui_label}")
+        };
+        let remote_model_id = Some(
+            remote_clean
+                .map(ToString::to_string)
+                .unwrap_or_else(|| ui_label.clone()),
+        );
+        results.push(DiscoveredModel {
+            provider: ProviderId::ChatGpt,
+            slug,
+            remote_model_id,
+            display_name,
+            supports_reasoning: true,
+            supported_reasoning_levels: chatgpt_default_reasoning_levels(),
+            priority: results.len() as u32,
+        });
+    }
+
+    for (idx, model) in results.iter_mut().enumerate() {
+        model.priority = idx as u32;
+    }
+
+    results
+}
+
+/// Kiểm tra một ứng viên model trong menu ChatGPT có khớp `target_slug` hay không
+/// (hỗ trợ cả slug mới có dấu `.` như `gpt-5.4` lẫn slug cũ `gpt-5-4`).
+pub fn match_chatgpt_model_candidate(
+    candidate_text: &str,
+    remote_attr: Option<&str>,
+    target_slug: &str,
+) -> bool {
+    let target = strip_chatgpt_prefix(target_slug).to_ascii_lowercase();
+    if target.is_empty() {
+        return false;
+    }
+
+    if let Some(remote) = remote_attr.map(strip_chatgpt_prefix) {
+        let remote_lower = remote.to_ascii_lowercase();
+        if !remote_lower.is_empty()
+            && (remote_lower == target || remote_lower.replace('.', "-") == target)
+        {
+            return true;
+        }
+    }
+
+    let first_line = candidate_text
+        .lines()
+        .next()
+        .unwrap_or(candidate_text)
+        .trim();
+    let norm = normalize_chatgpt_model_slug(first_line);
+    if !norm.is_empty() && (norm == target || norm.replace('.', "-") == target) {
+        return true;
+    }
+
+    let line_lower = collapse_whitespace(first_line).to_ascii_lowercase();
+    let target_spaced = target.replace('-', " ");
+    !line_lower.is_empty() && (line_lower.contains(&target) || line_lower.contains(&target_spaced))
+}
+
+async fn check_auth_or_cloudflare(
+    session: &CdpPageSession,
+    profile_id: &str,
+) -> Result<(), HubError> {
+    let (url, title, body, has_dom) = read_chatgpt_page_diag(session).await;
+    if is_chatgpt_auth_url(&url) {
+        return Err(HubError::AuthRequired {
+            provider: ProviderId::ChatGpt,
+            profile_id: profile_id.to_string(),
+            message: "Phiên ChatGPT chưa đăng nhập hoặc đã hết hạn.".to_string(),
+        });
+    }
+    if let Some(reason) = detect_chatgpt_cloudflare_challenge(&url, &title, &body, has_dom) {
+        return Err(HubError::SafeguardBlocked {
+            provider: ProviderId::ChatGpt,
+            message: format!(
+                "ChatGPT đang bị Cloudflare chặn xác minh ({reason}; url={url}, title={title}). Hãy bấm Show Browser trên Dashboard/Setup để tự xác minh và giữ chế độ Headed."
+            ),
+        });
+    }
+    Ok(())
+}
+
+async fn wait_for_composer_or_trigger(
+    session: &CdpPageSession,
+    profile_id: &str,
+    timeout: Duration,
+) -> Result<(), HubError> {
+    let combined = format!("{CHATGPT_COMPOSER}, {CHATGPT_MODEL_PICKER_TRIGGER}");
+    let sel_json = serde_json::to_string(&combined).unwrap_or_else(|_| "\"body\"".to_string());
+    let deadline = Instant::now() + timeout;
+    let mut last_diag: Option<Instant> = None;
+    loop {
+        let ready: bool = session
+            .eval_read_state(&format!(
+                r#"(() => {{
+  const els = Array.from(document.querySelectorAll({sel_json}));
+  return els.some((el) => {{
+    const r = el.getBoundingClientRect();
+    const st = getComputedStyle(el);
+    return r.width > 0 && r.height > 0 && st.display !== 'none' && st.visibility !== 'hidden';
+  }});
+}})()"#
+            ))
+            .await
+            .unwrap_or(false);
+        if ready {
+            return Ok(());
+        }
+        if last_diag
+            .map(|t| t.elapsed() >= Duration::from_secs(1))
+            .unwrap_or(true)
+        {
+            last_diag = Some(Instant::now());
+            check_auth_or_cloudflare(session, profile_id).await?;
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+    check_auth_or_cloudflare(session, profile_id).await
+}
+
+async fn probe_selector_readiness_once(session: &CdpPageSession) -> SelectorReadiness {
+    let trig_json =
+        serde_json::to_string(CHATGPT_MODEL_PICKER_TRIGGER).unwrap_or_else(|_| "\"\"".to_string());
+    let think_json =
+        serde_json::to_string(CHATGPT_THINK_TOGGLE_SELECTOR).unwrap_or_else(|_| "\"\"".to_string());
+    let js = format!(
+        r#"(() => {{
+  const isVis = (el) => {{
+    if (!el || !el.isConnected) return false;
+    const r = el.getBoundingClientRect();
+    const st = getComputedStyle(el);
+    return r.width > 0 && r.height > 0 && st.display !== 'none' && st.visibility !== 'hidden';
+  }};
+  const triggers = Array.from(document.querySelectorAll({trig_json})).filter(isVis);
+  if (triggers.length > 0) {{
+    const enabled = triggers.find((el) => !el.disabled && el.getAttribute('aria-disabled') !== 'true');
+    return enabled ? 'picker-ready' : 'picker-disabled';
+  }}
+  const thinkBtns = Array.from(document.querySelectorAll({think_json})).filter((el) => {{
+    if (!isVis(el) || el.disabled || el.getAttribute('aria-disabled') === 'true') return false;
+    const txt = (el.innerText || el.textContent || '').toLowerCase();
+    const pressed = el.getAttribute('aria-pressed');
+    return txt.includes('think') && (pressed === 'true' || pressed === 'false');
+  }});
+  if (thinkBtns.length === 1) return 'think-only';
+  return 'none';
+}})()"#
+    );
+    match session
+        .eval_read_state::<String>(&js)
+        .await
+        .unwrap_or_default()
+        .as_str()
+    {
+        "picker-ready" => SelectorReadiness::PickerReady,
+        "picker-disabled" => SelectorReadiness::PickerDisabled,
+        "think-only" => SelectorReadiness::ThinkOnly,
+        _ => SelectorReadiness::None,
+    }
+}
+
+async fn wait_for_selector_readiness(
+    session: &CdpPageSession,
+    timeout: Duration,
+) -> SelectorReadiness {
+    let deadline = Instant::now() + timeout;
+    let mut saw_disabled = false;
+    loop {
+        match probe_selector_readiness_once(session).await {
+            SelectorReadiness::PickerReady => return SelectorReadiness::PickerReady,
+            SelectorReadiness::ThinkOnly => return SelectorReadiness::ThinkOnly,
+            SelectorReadiness::PickerDisabled => saw_disabled = true,
+            SelectorReadiness::None => {}
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+    if saw_disabled {
+        SelectorReadiness::PickerDisabled
+    } else {
+        SelectorReadiness::None
+    }
+}
+
+async fn is_composer_visible(session: &CdpPageSession) -> bool {
+    let comp_json = serde_json::to_string(CHATGPT_COMPOSER).unwrap_or_else(|_| "\"\"".to_string());
+    session
+        .eval_read_state::<bool>(&format!(
+            r#"(() => {{
+  const els = Array.from(document.querySelectorAll({comp_json}));
+  return els.some((el) => {{
+    const r = el.getBoundingClientRect();
+    const st = getComputedStyle(el);
+    return r.width > 0 && r.height > 0 && st.display !== 'none' && st.visibility !== 'hidden';
+  }});
+}})()"#
+        ))
+        .await
+        .unwrap_or(false)
+}
+
+async fn read_account_default_fallback(session: &CdpPageSession) -> Vec<DiscoveredModel> {
+    let badge_json =
+        serde_json::to_string(CHATGPT_MODEL_BADGE_FALLBACK).unwrap_or_else(|_| "\"\"".to_string());
+    let hint = session
+        .eval_read_state::<String>(&format!(
+            r#"(() => {{
+  const el = document.querySelector({badge_json});
+  if (!el) return '';
+  return ((el.innerText || el.textContent || '').split(/\r?\n/)[0] || '').trim();
+}})()"#
+        ))
+        .await
+        .unwrap_or_default();
+    if hint.is_empty() || is_ignored_chatgpt_menu_label(&hint) {
+        return vec![default_auto_model()];
+    }
+    build_chatgpt_discovered_models(&[RawChatGptDomModelItem {
+        ui_label: hint,
+        description: None,
+        is_checked: true,
+        is_account_default: true,
+        remote_model_id: None,
+        is_disabled: false,
+    }])
+}
+
+async fn is_chatgpt_menu_open(session: &CdpPageSession) -> bool {
+    let menu_json =
+        serde_json::to_string(CHATGPT_OPEN_PICKER_MENU).unwrap_or_else(|_| "\"\"".to_string());
+    session
+        .eval_read_state::<bool>(&format!(
+            r#"(() => {{
+  const menus = Array.from(document.querySelectorAll({menu_json}));
+  return menus.some((m) => {{
+    const r = m.getBoundingClientRect();
+    const st = getComputedStyle(m);
+    return r.width > 0 && r.height > 0 && st.display !== 'none' && st.visibility !== 'hidden';
+  }});
+}})()"#
+        ))
+        .await
+        .unwrap_or(false)
+}
+
+async fn ensure_chatgpt_menu_open(session: &CdpPageSession) -> bool {
+    if is_chatgpt_menu_open(session).await {
+        return true;
+    }
+
+    let policy = VerifiedClickPolicy {
+        max_attempts: 2,
+        post_condition_timeout_ms: MENU_OPEN_POST_TIMEOUT_MS,
+    };
+    let click_res = VerifiedCdpClick::click_selector(
+        session,
+        CHATGPT_MODEL_PICKER_TRIGGER,
+        None,
+        &policy,
+        || async {
+            Ok(if is_chatgpt_menu_open(session).await {
+                VerifiedClickState::Satisfied
+            } else {
+                VerifiedClickState::Ready
+            })
+        },
+    )
+    .await;
+
+    if click_res.is_ok() {
+        return true;
+    }
+
+    // Fallback DOM click khi CDP click gặp vấn đề trên tab cold-start hoặc WebView.
+    let trig_json =
+        serde_json::to_string(CHATGPT_MODEL_PICKER_TRIGGER).unwrap_or_else(|_| "\"\"".to_string());
+    let _: Result<bool, _> = session
+        .eval_json(
+            &format!(
+                r#"(() => {{
+  const isVis = (el) => {{
+    if (!el || !el.isConnected) return false;
+    const r = el.getBoundingClientRect();
+    const st = getComputedStyle(el);
+    return r.width > 0 && r.height > 0 && st.display !== 'none' && st.visibility !== 'hidden';
+  }};
+  const el = Array.from(document.querySelectorAll({trig_json})).find(isVis);
+  if (!el) return false;
+  try {{ el.click(); return true; }} catch {{ return false; }}
+}})()"#
+            ),
+            Duration::from_secs(2),
+        )
+        .await;
+
+    let deadline = Instant::now() + Duration::from_millis(1_500);
+    loop {
+        if is_chatgpt_menu_open(session).await {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(120)).await;
+    }
+}
+
+async fn read_chatgpt_menu_meta(session: &CdpPageSession) -> ChatGptMenuMeta {
+    let menu_json =
+        serde_json::to_string(CHATGPT_OPEN_PICKER_MENU).unwrap_or_else(|_| "\"\"".to_string());
+    let toggle_json =
+        serde_json::to_string(CHATGPT_MODEL_VIEW_TOGGLE).unwrap_or_else(|_| "\"\"".to_string());
+    let js = format!(
+        r#"(() => {{
+  const isVis = (el) => {{
+    if (!el || !el.isConnected) return false;
+    const r = el.getBoundingClientRect();
+    const st = getComputedStyle(el);
+    return r.width > 0 && r.height > 0 && st.display !== 'none' && st.visibility !== 'hidden';
+  }};
+  const menus = Array.from(document.querySelectorAll({menu_json})).filter(isVis);
+  const menu = menus[menus.length - 1] || null;
+  if (!menu) return {{ hasViewToggle: false, hasReset: false, toggleFirstLine: '' }};
+  const toggle = Array.from(menu.querySelectorAll({toggle_json})).find(isVis) || null;
+  const hasReset = Array.from(menu.querySelectorAll('[role="menuitem"]'))
+    .some((el) => /reset to default/i.test(el.textContent || ''));
+  const toggleFirstLine = toggle
+    ? ((toggle.innerText || toggle.textContent || '').trim().split(/\r?\n/)[0] || '').trim()
+    : '';
+  return {{ hasViewToggle: Boolean(toggle), hasReset, toggleFirstLine }};
+}})()"#
+    );
+    session
+        .eval_read_state::<ChatGptMenuMeta>(&js)
+        .await
+        .unwrap_or(ChatGptMenuMeta {
+            has_view_toggle: false,
+            has_reset: false,
+            toggle_first_line: String::new(),
+        })
+}
+
+/// Chuẩn hóa nhãn phiên bản ngắn từ simple view của ChatGPT (ví dụ `"6"` -> `"GPT-6"`, `"5.4"` -> `"GPT-5.4"`).
+pub fn normalize_chatgpt_short_version_label(raw: &str) -> String {
+    let clean = collapse_whitespace(raw);
+    if !clean.is_empty()
+        && clean.chars().all(|c| c.is_ascii_digit() || c == '.')
+        && clean.chars().any(|c| c.is_ascii_digit())
+    {
+        format!("GPT-{clean}")
+    } else {
+        clean
+    }
+}
+
+async fn has_visible_chatgpt_radios(session: &CdpPageSession) -> bool {
+    let menu_json =
+        serde_json::to_string(CHATGPT_OPEN_PICKER_MENU).unwrap_or_else(|_| "\"\"".to_string());
+    let radio_json =
+        serde_json::to_string(CHATGPT_MODEL_RADIO_ITEM).unwrap_or_else(|_| "\"\"".to_string());
+    session
+        .eval_read_state::<bool>(&format!(
+            r#"(() => {{
+  const isVis = (el) => {{
+    if (!el || !el.isConnected) return false;
+    const r = el.getBoundingClientRect();
+    const st = getComputedStyle(el);
+    return r.width > 0 && r.height > 0 && st.display !== 'none' && st.visibility !== 'hidden';
+  }};
+  const menus = Array.from(document.querySelectorAll({menu_json})).filter(isVis);
+  const root = menus[menus.length - 1] || null;
+  if (!root) return false;
+  return Array.from(root.querySelectorAll({radio_json})).some(isVis);
+}})()"#
+        ))
+        .await
+        .unwrap_or(false)
+}
+
+async fn click_view_toggle_and_wait_radios(session: &CdpPageSession, wait_timeout: Duration) {
+    let menu_json =
+        serde_json::to_string(CHATGPT_OPEN_PICKER_MENU).unwrap_or_else(|_| "\"\"".to_string());
+    let toggle_json =
+        serde_json::to_string(CHATGPT_MODEL_VIEW_TOGGLE).unwrap_or_else(|_| "\"\"".to_string());
+
+    // Ưu tiên VerifiedCdpClick (trên WKWebView gửi đầy đủ pointerdown -> mousedown -> focus -> pointerup -> mouseup -> click).
+    let policy = VerifiedClickPolicy {
+        max_attempts: 2,
+        post_condition_timeout_ms: 2_000,
+    };
+    let toggle_res = VerifiedCdpClick::click_selector(
+        session,
+        CHATGPT_MODEL_VIEW_TOGGLE,
+        None,
+        &policy,
+        || async {
+            Ok(if has_visible_chatgpt_radios(session).await {
+                VerifiedClickState::Satisfied
+            } else {
+                VerifiedClickState::Ready
+            })
+        },
+    )
+    .await;
+
+    if toggle_res.is_ok() {
+        tokio::time::sleep(Duration::from_millis(180)).await;
+        return;
+    }
+
+    // Fallback JS dispatch đầy đủ chuỗi pointer/mouse events cho Radix DropdownMenu.Item.
+    let clicked = session
+        .eval_json::<bool>(
+            &format!(
+                r#"(() => {{
+  const isVis = (el) => {{
+    if (!el || !el.isConnected) return false;
+    const r = el.getBoundingClientRect();
+    const st = getComputedStyle(el);
+    return r.width > 0 && r.height > 0 && st.display !== 'none' && st.visibility !== 'hidden';
+  }};
+  const menus = Array.from(document.querySelectorAll({menu_json})).filter(isVis);
+  const menu = menus[menus.length - 1] || null;
+  if (!menu) return false;
+  const toggle = Array.from(menu.querySelectorAll({toggle_json})).find(isVis);
+  if (!toggle) return false;
+  const r = toggle.getBoundingClientRect();
+  const opts = {{ bubbles: true, cancelable: true, view: window, button: 0, clientX: r.left + r.width / 2, clientY: r.top + r.height / 2 }};
+  try {{ toggle.dispatchEvent(new PointerEvent('pointerdown', opts)); }} catch {{}}
+  try {{ toggle.dispatchEvent(new MouseEvent('mousedown', opts)); }} catch {{}}
+  if (typeof toggle.focus === 'function') toggle.focus();
+  try {{ toggle.dispatchEvent(new PointerEvent('pointerup', opts)); }} catch {{}}
+  try {{ toggle.dispatchEvent(new MouseEvent('mouseup', opts)); }} catch {{}}
+  try {{ toggle.click(); return true; }} catch {{ return false; }}
+}})()"#
+            ),
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap_or(false);
+
+    if !clicked {
+        return;
+    }
+
+    let deadline = Instant::now() + wait_timeout;
+    loop {
+        if has_visible_chatgpt_radios(session).await {
+            tokio::time::sleep(Duration::from_millis(180)).await;
+            return;
+        }
+        if Instant::now() >= deadline {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(120)).await;
+    }
+}
+
+async fn collect_chatgpt_radio_items(session: &CdpPageSession) -> Vec<RawChatGptDomModelItem> {
+    let menu_json =
+        serde_json::to_string(CHATGPT_OPEN_PICKER_MENU).unwrap_or_else(|_| "\"\"".to_string());
+    let radio_json =
+        serde_json::to_string(CHATGPT_MODEL_RADIO_ITEM).unwrap_or_else(|_| "\"\"".to_string());
+    let js = format!(
+        r#"(() => {{
+  const isVis = (el) => {{
+    if (!el || !el.isConnected) return false;
+    const r = el.getBoundingClientRect();
+    const st = getComputedStyle(el);
+    return r.width > 0 && r.height > 0 && st.display !== 'none' && st.visibility !== 'hidden';
+  }};
+  const menus = Array.from(document.querySelectorAll({menu_json})).filter(isVis);
+  const targetRoot = menus[menus.length - 1] || null;
+  if (!targetRoot) return [];
+  const allRadios = Array.from(targetRoot.querySelectorAll({radio_json}));
+  const visRadios = allRadios.filter(isVis);
+  // Fallback cho 2-track picker mount sẵn radio nhưng bị transform/clip khi animation chưa xong.
+  const radios = visRadios.length > 0
+    ? visRadios
+    : allRadios.filter((el) => el.isConnected && getComputedStyle(el).display !== 'none');
+  const items = [];
+  radios.forEach((el, index) => {{
+    const lines = (el.innerText || el.textContent || '')
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+    if (lines.length === 0) return;
+    const primaryLabel = lines[0] || '';
+    if (!primaryLabel || /^(?:legacy models|more models|select model|reset to default|power)$/i.test(primaryLabel)) {{
+      return;
+    }}
+    const description = lines
+      .slice(1)
+      .filter((l) => !/^(?:default|new|legacy|beta)$/i.test(l))
+      .join(' — ') || null;
+    const remoteModelId = el.getAttribute('data-model-id') || el.getAttribute('data-value') || null;
+    const isChecked = el.getAttribute('aria-checked') === 'true';
+    const isDisabled = el.getAttribute('aria-disabled') === 'true' || el.hasAttribute('disabled');
+    items.push({{
+      uiLabel: primaryLabel,
+      description,
+      isChecked,
+      isAccountDefault: index === 0,
+      remoteModelId,
+      isDisabled,
+    }});
+  }});
+  return items;
+}})()"#
+    );
+    session
+        .eval_read_state::<Vec<RawChatGptDomModelItem>>(&js)
+        .await
+        .unwrap_or_default()
+}
+
+async fn open_legacy_or_more_submenu(session: &CdpPageSession) -> bool {
+    let menu_json =
+        serde_json::to_string(CHATGPT_OPEN_PICKER_MENU).unwrap_or_else(|_| "\"\"".to_string());
+    let clicked = session
+        .eval_json::<bool>(
+            &format!(
+                r#"(() => {{
+  const isVis = (el) => {{
+    if (!el || !el.isConnected) return false;
+    const r = el.getBoundingClientRect();
+    const st = getComputedStyle(el);
+    return r.width > 0 && r.height > 0 && st.display !== 'none' && st.visibility !== 'hidden';
+  }};
+  const menus = Array.from(document.querySelectorAll({menu_json})).filter(isVis);
+  const menu = menus[menus.length - 1] || null;
+  if (!menu) return false;
+  const trigger = Array.from(menu.querySelectorAll('[role="menuitem"]'))
+    .find((el) => isVis(el) && /(?:legacy|more\s+models)/i.test(el.innerText || el.textContent || ''));
+  if (!trigger) return false;
+  const r = trigger.getBoundingClientRect();
+  const opts = {{ bubbles: true, cancelable: true, view: window, button: 0, clientX: r.left + r.width / 2, clientY: r.top + r.height / 2 }};
+  for (const name of ['pointerover', 'pointerenter', 'mouseover', 'mouseenter', 'pointermove', 'pointerdown', 'mousedown', 'pointerup', 'mouseup']) {{
+    try {{ trigger.dispatchEvent(new (name.startsWith('pointer') ? PointerEvent : MouseEvent)(name, opts)); }} catch {{}}
+  }}
+  if (typeof trigger.focus === 'function') trigger.focus();
+  try {{ trigger.click(); return true; }} catch {{ return false; }}
+}})()"#
+            ),
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap_or(false);
+    if clicked {
+        tokio::time::sleep(SUBMENU_SETTLE_DELAY).await;
+    }
+    clicked
+}
+
+async fn close_chatgpt_menus(session: &CdpPageSession) {
+    press_key(session, "Escape", "Escape", 27, None).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    if is_chatgpt_menu_open(session).await {
+        press_key(session, "Escape", "Escape", 27, None).await;
+    }
+}
+
+/// Quét danh sách model thực tế trên giao diện ChatGPT Web qua `CdpPageSession`.
+pub async fn discover_chatgpt_models_on_session(
+    session: &CdpPageSession,
+    base_url: &str,
+    profile_id: &str,
+) -> Result<Vec<DiscoveredModel>, HubError> {
+    let base = base_url.trim_end_matches('/');
+    let cur_url: String = session
+        .eval_json("location.href", Duration::from_secs(3))
+        .await
+        .unwrap_or_default();
+    if !cur_url.starts_with(base) {
+        session.navigate(base, Duration::from_secs(20)).await?;
+    }
+
+    wait_for_composer_or_trigger(session, profile_id, READY_WAIT_TIMEOUT).await?;
+    check_auth_or_cloudflare(session, profile_id).await?;
+
+    match wait_for_selector_readiness(session, SELECTOR_READY_TIMEOUT).await {
+        SelectorReadiness::ThinkOnly => return Ok(read_account_default_fallback(session).await),
+        SelectorReadiness::PickerDisabled => {
+            check_auth_or_cloudflare(session, profile_id).await?;
+            return Err(HubError::Upstream(format!(
+                "Model Switcher ChatGPT bị vô hiệu hóa khi đang tải trên profile '{profile_id}'. Hãy mở Show Browser kiểm tra trang sẵn sàng rồi quét lại."
+            )));
+        }
+        SelectorReadiness::None => {
+            check_auth_or_cloudflare(session, profile_id).await?;
+            if !is_composer_visible(session).await {
+                return Err(HubError::BrowserIdleTimeout {
+                    elapsed_ms: SELECTOR_READY_TIMEOUT.as_millis() as u64,
+                    message: format!(
+                        "Khung nhập ChatGPT chưa sẵn sàng khi quét model trên profile '{profile_id}'."
+                    ),
+                });
+            }
+            return Ok(read_account_default_fallback(session).await);
+        }
+        SelectorReadiness::PickerReady => {}
+    }
+
+    if !ensure_chatgpt_menu_open(session).await {
+        return Err(HubError::Upstream(format!(
+            "Không mở được Model Picker ChatGPT trên profile '{profile_id}'."
+        )));
+    }
+
+    let result = async {
+        let meta = read_chatgpt_menu_meta(session).await;
+        if meta.has_view_toggle {
+            click_view_toggle_and_wait_radios(session, RADIO_WAIT_TIMEOUT).await;
+        }
+
+        let mut raw_items = collect_chatgpt_radio_items(session).await;
+
+        if open_legacy_or_more_submenu(session).await {
+            let sub_items = collect_chatgpt_radio_items(session).await;
+            for sub in sub_items {
+                if !raw_items
+                    .iter()
+                    .any(|existing| existing.ui_label.eq_ignore_ascii_case(&sub.ui_label))
+                {
+                    raw_items.push(sub);
+                }
+            }
+        }
+
+        if raw_items.is_empty()
+            && !meta.toggle_first_line.is_empty()
+            && !is_ignored_chatgpt_menu_label(&meta.toggle_first_line)
+        {
+            raw_items.push(RawChatGptDomModelItem {
+                ui_label: normalize_chatgpt_short_version_label(&meta.toggle_first_line),
+                description: None,
+                is_checked: true,
+                is_account_default: !meta.has_reset,
+                remote_model_id: None,
+                is_disabled: false,
+            });
+        }
+
+        if raw_items.is_empty() {
+            return Err(HubError::Upstream(format!(
+                "Không đọc được mục model nào trong Model Picker của ChatGPT trên profile '{profile_id}'."
+            )));
+        }
+
+        Ok(build_chatgpt_discovered_models(&raw_items))
+    }
+    .await;
+
+    close_chatgpt_menus(session).await;
+    result
+}
+
+async fn try_click_matching_chatgpt_radio(session: &CdpPageSession, target_slug: &str) -> bool {
+    let menu_json =
+        serde_json::to_string(CHATGPT_OPEN_PICKER_MENU).unwrap_or_else(|_| "\"\"".to_string());
+    let radio_json =
+        serde_json::to_string(CHATGPT_MODEL_RADIO_ITEM).unwrap_or_else(|_| "\"\"".to_string());
+    let target_json = serde_json::to_string(strip_chatgpt_prefix(target_slug))
+        .unwrap_or_else(|_| "\"\"".to_string());
+    let js = format!(
+        r#"(() => {{
+  const isVis = (el) => {{
+    if (!el || !el.isConnected) return false;
+    const r = el.getBoundingClientRect();
+    const st = getComputedStyle(el);
+    return r.width > 0 && r.height > 0 && st.display !== 'none' && st.visibility !== 'hidden';
+  }};
+  const normSlug = (s) => (s || '')
+    .toLowerCase()
+    .trim()
+    .replace(/[^a-z0-9.]+/g, '-')
+    .replace(/^[-.]+|[-.]+$/g, '');
+  const target = ({target_json} || '').toLowerCase().trim();
+  if (!target) return false;
+  const targetSpaced = target.replace(/-/g, ' ');
+  const menus = Array.from(document.querySelectorAll({menu_json})).filter(isVis);
+  const root = menus[menus.length - 1] || null;
+  if (!root) return false;
+  const radios = Array.from(root.querySelectorAll({radio_json}))
+    .filter((el) => isVis(el) && el.getAttribute('aria-disabled') !== 'true' && !el.hasAttribute('disabled'));
+  const hit = radios.find((el) => {{
+    const remote = (el.getAttribute('data-model-id') || el.getAttribute('data-value') || '')
+      .toLowerCase()
+      .replace(/^chatgpt\//, '')
+      .trim();
+    if (remote && (remote === target || remote.replace(/\./g, '-') === target)) return true;
+    const firstLine = ((el.innerText || el.textContent || '').split(/\r?\n/)[0] || '').trim();
+    const slug = normSlug(firstLine);
+    if (slug && (slug === target || slug.replace(/\./g, '-') === target)) return true;
+    const lineLower = firstLine.replace(/\s+/g, ' ').toLowerCase();
+    return lineLower.includes(target) || lineLower.includes(targetSpaced);
+  }});
+  if (!hit) return false;
+  const r = hit.getBoundingClientRect();
+  const opts = {{ bubbles: true, cancelable: true, view: window, button: 0, clientX: r.left + r.width / 2, clientY: r.top + r.height / 2 }};
+  try {{ hit.dispatchEvent(new PointerEvent('pointerdown', opts)); }} catch {{}}
+  try {{ hit.dispatchEvent(new MouseEvent('mousedown', opts)); }} catch {{}}
+  if (typeof hit.focus === 'function') hit.focus();
+  try {{ hit.dispatchEvent(new PointerEvent('pointerup', opts)); }} catch {{}}
+  try {{ hit.dispatchEvent(new MouseEvent('mouseup', opts)); }} catch {{}}
+  try {{ hit.click(); return true; }} catch {{ return false; }}
+}})()"#
+    );
+    session
+        .eval_json::<bool>(&js, Duration::from_secs(2))
+        .await
+        .unwrap_or(false)
+}
+
+/// Chọn model trên Radix Model Picker của ChatGPT Web (bất đồng bộ, có mở `viewToggle` và submenu `Legacy`/`More models`).
+pub async fn select_chatgpt_model_on_session(session: &CdpPageSession, model_slug: &str) -> bool {
+    let target = strip_chatgpt_prefix(model_slug).to_ascii_lowercase();
+    if target.is_empty() || target == "auto" {
+        return true;
+    }
+
+    if !matches!(
+        wait_for_selector_readiness(session, SELECTOR_QUICK_TIMEOUT).await,
+        SelectorReadiness::PickerReady
+    ) {
+        return false;
+    }
+
+    if !ensure_chatgpt_menu_open(session).await {
+        return false;
+    }
+
+    let meta = read_chatgpt_menu_meta(session).await;
+    if meta.has_view_toggle {
+        click_view_toggle_and_wait_radios(session, Duration::from_secs(2)).await;
+    }
+
+    let mut selected = try_click_matching_chatgpt_radio(session, &target).await;
+    if !selected && open_legacy_or_more_submenu(session).await {
+        selected = try_click_matching_chatgpt_radio(session, &target).await;
+    }
+
+    if is_chatgpt_menu_open(session).await {
+        close_chatgpt_menus(session).await;
+    }
+    selected
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_chatgpt_slugs_preserving_version_dots() {
+        assert_eq!(normalize_chatgpt_model_slug("GPT-4o Mini"), "gpt-4o-mini");
+        assert_eq!(normalize_chatgpt_model_slug("GPT-5.4"), "gpt-5.4");
+        assert_eq!(normalize_chatgpt_model_slug("GPT-5.6 Sol"), "gpt-5.6-sol");
+        assert_eq!(
+            normalize_chatgpt_slug_with_remote("GPT-5.6 Sol", Some("chatgpt/gpt-5.6-sol-pro")),
+            "gpt-5.6-sol-pro"
+        );
+    }
+
+    #[test]
+    fn builds_chatgpt_models_filtering_ignored_disabled_and_duplicates() {
+        let raw = vec![
+            RawChatGptDomModelItem {
+                ui_label: "Legacy models".to_string(),
+                description: None,
+                is_checked: false,
+                is_account_default: false,
+                remote_model_id: None,
+                is_disabled: false,
+            },
+            RawChatGptDomModelItem {
+                ui_label: "More models".to_string(),
+                description: None,
+                is_checked: false,
+                is_account_default: false,
+                remote_model_id: None,
+                is_disabled: false,
+            },
+            RawChatGptDomModelItem {
+                ui_label: "Select model".to_string(),
+                description: None,
+                is_checked: false,
+                is_account_default: false,
+                remote_model_id: None,
+                is_disabled: false,
+            },
+            RawChatGptDomModelItem {
+                ui_label: "GPT-5.4".to_string(),
+                description: Some("Flagship".to_string()),
+                is_checked: true,
+                is_account_default: true,
+                remote_model_id: Some("gpt-5.4".to_string()),
+                is_disabled: false,
+            },
+            RawChatGptDomModelItem {
+                ui_label: "GPT-5.4".to_string(),
+                description: Some("Duplicate".to_string()),
+                is_checked: false,
+                is_account_default: false,
+                remote_model_id: Some("gpt-5.4".to_string()),
+                is_disabled: false,
+            },
+            RawChatGptDomModelItem {
+                ui_label: "GPT-5.6 Pro".to_string(),
+                description: None,
+                is_checked: false,
+                is_account_default: false,
+                remote_model_id: None,
+                is_disabled: true,
+            },
+            RawChatGptDomModelItem {
+                ui_label: "ChatGPT 4o".to_string(),
+                description: None,
+                is_checked: false,
+                is_account_default: false,
+                remote_model_id: None,
+                is_disabled: false,
+            },
+        ];
+
+        let models = build_chatgpt_discovered_models(&raw);
+        assert_eq!(models.len(), 3);
+        assert_eq!(models[0].slug, "auto");
+        assert_eq!(models[0].priority, 0);
+        assert!(!models[0].supports_reasoning);
+        assert!(models[0].supported_reasoning_levels.is_empty());
+
+        assert_eq!(models[1].slug, "gpt-5.4");
+        assert_eq!(models[1].priority, 1);
+        assert_eq!(models[1].display_name, "ChatGPT - GPT-5.4");
+        assert_eq!(models[1].remote_model_id.as_deref(), Some("gpt-5.4"));
+        assert!(models[1].supports_reasoning);
+        assert_eq!(
+            models[1].supported_reasoning_levels,
+            vec!["low", "medium", "high"]
+        );
+
+        assert_eq!(models[2].slug, "chatgpt-4o");
+        assert_eq!(models[2].display_name, "ChatGPT 4o");
+        assert_eq!(models[2].priority, 2);
+    }
+
+    #[test]
+    fn matches_chatgpt_model_candidates_with_dot_and_legacy_dash() {
+        assert!(match_chatgpt_model_candidate(
+            "GPT-5.4\nFlagship model",
+            None,
+            "gpt-5.4"
+        ));
+        assert!(match_chatgpt_model_candidate(
+            "GPT-5.4\nFlagship model",
+            None,
+            "chatgpt/gpt-5-4"
+        ));
+        assert!(match_chatgpt_model_candidate(
+            "GPT-5.6 Sol",
+            None,
+            "gpt-5.6-sol"
+        ));
+        assert!(match_chatgpt_model_candidate(
+            "Custom Label",
+            Some("gpt-5.5-thinking"),
+            "gpt-5.5-thinking"
+        ));
+        assert!(!match_chatgpt_model_candidate(
+            "GPT-4o Mini",
+            None,
+            "gpt-5.4"
+        ));
+    }
+
+    #[test]
+    fn normalizes_short_version_labels_to_gpt_prefix() {
+        assert_eq!(normalize_chatgpt_short_version_label("6"), "GPT-6");
+        assert_eq!(normalize_chatgpt_short_version_label("5.4"), "GPT-5.4");
+        assert_eq!(normalize_chatgpt_short_version_label("GPT-5.4"), "GPT-5.4");
+        assert_eq!(normalize_chatgpt_short_version_label("o3"), "o3");
+    }
+}

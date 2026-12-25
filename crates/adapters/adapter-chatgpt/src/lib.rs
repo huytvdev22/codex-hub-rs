@@ -1,7 +1,12 @@
 //! Adapter ChatGPT Web (`chatgpt.com`): ProseMirror composer, Radix model picker,
 //! DOM/Clipboard extraction, auth/Cloudflare/quota guard.
 
+pub mod model_discovery;
 pub mod selectors;
+
+pub use model_discovery::{
+    build_chatgpt_discovered_models, normalize_chatgpt_model_slug, RawChatGptDomModelItem,
+};
 
 use async_trait::async_trait;
 use hub_cdp::{
@@ -208,21 +213,6 @@ async fn wait_for_existing_conversation_hydrated(session: &CdpPageSession, timeo
     }
 }
 
-pub fn normalize_chatgpt_model_slug(label: &str) -> String {
-    let mut out = String::new();
-    let mut prev_dash = false;
-    for ch in label.trim().to_ascii_lowercase().chars() {
-        if ch.is_ascii_alphanumeric() {
-            out.push(ch);
-            prev_dash = false;
-        } else if !prev_dash && !out.is_empty() {
-            out.push('-');
-            prev_dash = true;
-        }
-    }
-    out.trim_matches('-').to_string()
-}
-
 pub fn detect_chatgpt_limit_message(text: &str) -> Option<String> {
     let trimmed = text.trim();
     if trimmed.is_empty() || trimmed.len() > 400 {
@@ -275,7 +265,9 @@ pub fn detect_chatgpt_cloudflare_challenge(
     None
 }
 
-async fn read_chatgpt_page_diag(session: &CdpPageSession) -> (String, String, String, bool) {
+pub(crate) async fn read_chatgpt_page_diag(
+    session: &CdpPageSession,
+) -> (String, String, String, bool) {
     let sel_json =
         serde_json::to_string(CHATGPT_CLOUDFLARE_CHALLENGE).unwrap_or_else(|_| "\"\"".to_string());
     let js = format!(
@@ -364,13 +356,308 @@ async fn wait_for_composer(
     }
 }
 
-async fn press_key(session: &CdpPageSession, key: &str, code: &str, vk: u32, text: Option<&str>) {
+pub(crate) async fn press_key(
+    session: &CdpPageSession,
+    key: &str,
+    code: &str,
+    vk: u32,
+    text: Option<&str>,
+) {
     let _ = session
         .dispatch_key_event("keyDown", key, code, Some(vk), text, Duration::from_secs(1))
         .await;
     let _ = session
         .dispatch_key_event("keyUp", key, code, Some(vk), None, Duration::from_secs(1))
         .await;
+}
+
+/// Kiểm tra thuần điều kiện đã gửi tin nhắn thành công trên ChatGPT Web.
+/// Bắt buộc `click_attempted == true` để tránh xác nhận giả khi tab đang bận từ lượt trước.
+pub fn is_chatgpt_submit_confirmed(
+    click_attempted: bool,
+    composer_text_len: usize,
+    stop_visible: bool,
+    assistant_count: usize,
+    baseline_assistant_count: usize,
+    user_count: usize,
+    baseline_user_count: usize,
+) -> bool {
+    click_attempted
+        && (composer_text_len == 0
+            || stop_visible
+            || assistant_count > baseline_assistant_count
+            || user_count > baseline_user_count)
+}
+
+struct ChatGptSubmitProbe {
+    composer_text_len: usize,
+    stop_visible: bool,
+    stop_debug: String,
+    send_visible_enabled: bool,
+    assistant_count: usize,
+    user_count: usize,
+    err_text: String,
+}
+
+async fn read_chatgpt_submit_state(session: &CdpPageSession) -> ChatGptSubmitProbe {
+    let composer_json =
+        serde_json::to_string(CHATGPT_COMPOSER).unwrap_or_else(|_| "\"\"".to_string());
+    let send_json =
+        serde_json::to_string(CHATGPT_SEND_BUTTON).unwrap_or_else(|_| "\"\"".to_string());
+    let stop_json =
+        serde_json::to_string(CHATGPT_STOP_BUTTON).unwrap_or_else(|_| "\"\"".to_string());
+    let assistant_json =
+        serde_json::to_string(CHATGPT_ASSISTANT_MESSAGE).unwrap_or_else(|_| "\"\"".to_string());
+    let user_json =
+        serde_json::to_string(CHATGPT_USER_MESSAGE).unwrap_or_else(|_| "\"\"".to_string());
+    let err_json =
+        serde_json::to_string(CHATGPT_ERROR_BANNER).unwrap_or_else(|_| "\"\"".to_string());
+    let js = format!(
+        r#"(() => {{
+            const isVis = (el) => {{
+                if (!el || !el.isConnected) return false;
+                const r = el.getBoundingClientRect();
+                const st = getComputedStyle(el);
+                return r.width > 0 && r.height > 0 && st.display !== 'none' && st.visibility !== 'hidden';
+            }};
+            const comp = Array.from(document.querySelectorAll({composer_json})).find(isVis)
+                || document.querySelector({composer_json});
+            const compText = comp ? (comp.innerText || comp.textContent || '').trim() : '';
+            const sendBtn = Array.from(document.querySelectorAll({send_json})).find(isVis);
+            const sendEnabled = Boolean(
+                sendBtn && !sendBtn.disabled && sendBtn.getAttribute('aria-disabled') !== 'true'
+            );
+            const stopEl = Array.from(document.querySelectorAll({stop_json})).find(isVis) || null;
+            const stopVisible = Boolean(stopEl);
+            const stopDebug = stopEl
+                ? `aria=${{stopEl.getAttribute('aria-label') || ''}},testid=${{stopEl.getAttribute('data-testid') || ''}},inForm=${{Boolean(stopEl.closest('form'))}}`
+                : '';
+            const errEl = Array.from(document.querySelectorAll({err_json})).find(isVis);
+            const errText = errEl ? (errEl.innerText || errEl.textContent || '').trim().slice(0, 300) : '';
+            return {{
+                composerTextLen: compText.length,
+                stopVisible,
+                stopDebug,
+                sendVisibleEnabled: sendEnabled,
+                assistantCount: document.querySelectorAll({assistant_json}).length,
+                userCount: document.querySelectorAll({user_json}).length,
+                errText
+            }};
+        }})()"#
+    );
+    let val = session
+        .eval_value(&js, Duration::from_secs(3))
+        .await
+        .unwrap_or(serde_json::Value::Null);
+    ChatGptSubmitProbe {
+        composer_text_len: val
+            .get("composerTextLen")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(1) as usize,
+        stop_visible: val
+            .get("stopVisible")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+        stop_debug: val
+            .get("stopDebug")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
+        send_visible_enabled: val
+            .get("sendVisibleEnabled")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+        assistant_count: val
+            .get("assistantCount")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as usize,
+        user_count: val.get("userCount").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
+        err_text: val
+            .get("errText")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
+    }
+}
+
+async fn submit_chatgpt_prompt_verified(
+    session: &CdpPageSession,
+    driver: &HumanInteractionDriver,
+    profile_id: &str,
+    baseline_assistant_count: usize,
+    baseline_user_count: usize,
+) -> Result<(), HubError> {
+    const OBSERVE_WINDOW: Duration = Duration::from_millis(2_500);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let send_json =
+        serde_json::to_string(CHATGPT_SEND_BUTTON).unwrap_or_else(|_| "\"\"".to_string());
+    let composer_json =
+        serde_json::to_string(CHATGPT_COMPOSER).unwrap_or_else(|_| "\"\"".to_string());
+
+    let mut click_attempted = false;
+    let mut next_stage = 0u8; // 0 = CDP click, 1 = DOM .click(), 2 = focus + Enter, 3 = chỉ quan sát
+    let mut last_dispatch_at: Option<Instant> = None;
+    let mut saw_pre_submit_busy = false;
+    let mut last_stop_debug = String::new();
+
+    while Instant::now() < deadline {
+        if session.is_closed() {
+            return Err(HubError::Upstream(
+                "Cửa sổ/phiên trình duyệt ChatGPT đã bị đóng khi gửi tin nhắn.".to_string(),
+            ));
+        }
+
+        let state = read_chatgpt_submit_state(session).await;
+        if !state.err_text.is_empty() {
+            if let Some(limit_msg) = detect_chatgpt_limit_message(&state.err_text) {
+                return Err(HubError::QuotaExhausted {
+                    provider: ProviderId::ChatGpt,
+                    profile_id: profile_id.to_string(),
+                    reset_at: None,
+                    message: limit_msg,
+                });
+            }
+        }
+
+        if is_chatgpt_submit_confirmed(
+            click_attempted,
+            state.composer_text_len,
+            state.stop_visible,
+            state.assistant_count,
+            baseline_assistant_count,
+            state.user_count,
+            baseline_user_count,
+        ) {
+            return Ok(());
+        }
+
+        // Trên ChatGPT, nút Send và nút Stop dùng chung slot ở composer:
+        // chỉ coi là busy khi thấy nút Stop VÀ nút Send không bật.
+        if !click_attempted && state.stop_visible && !state.send_visible_enabled {
+            saw_pre_submit_busy = true;
+            if !state.stop_debug.is_empty() {
+                last_stop_debug = state.stop_debug.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            continue;
+        }
+
+        if last_dispatch_at.is_some_and(|t| t.elapsed() < OBSERVE_WINDOW) {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            continue;
+        }
+
+        match next_stage {
+            0 => {
+                if state.send_visible_enabled {
+                    match driver
+                        .click_selector(session, CHATGPT_SEND_BUTTON, Duration::from_secs(2))
+                        .await
+                    {
+                        Ok(()) => {
+                            click_attempted = true;
+                            last_dispatch_at = Some(Instant::now());
+                            next_stage = 1;
+                        }
+                        Err(_) => {
+                            // Không đợi 2.5s khi CDP click trượt — chuyển ngay sang DOM .click().
+                            next_stage = 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+            1 => {
+                if state.send_visible_enabled {
+                    let clicked = session
+                        .eval_json::<bool>(
+                            &format!(
+                                r#"(() => {{
+                                    const isVis = (el) => {{
+                                        if (!el || !el.isConnected) return false;
+                                        const r = el.getBoundingClientRect();
+                                        const st = getComputedStyle(el);
+                                        return r.width > 0 && r.height > 0 && st.display !== 'none' && st.visibility !== 'hidden';
+                                    }};
+                                    const btn = Array.from(document.querySelectorAll({send_json})).find(
+                                        (el) => isVis(el) && !el.disabled && el.getAttribute('aria-disabled') !== 'true'
+                                    );
+                                    if (!btn) return false;
+                                    btn.click();
+                                    return true;
+                                }})()"#
+                            ),
+                            Duration::from_secs(2),
+                        )
+                        .await
+                        .unwrap_or(false);
+                    if clicked {
+                        click_attempted = true;
+                        last_dispatch_at = Some(Instant::now());
+                        next_stage = 2;
+                    } else {
+                        next_stage = 2;
+                        continue;
+                    }
+                }
+            }
+            2 => {
+                if state.composer_text_len > 0 {
+                    let _ = session
+                        .eval_value(
+                            &format!(
+                                r#"(() => {{
+                                    const isVis = (el) => {{
+                                        if (!el || !el.isConnected) return false;
+                                        const r = el.getBoundingClientRect();
+                                        const st = getComputedStyle(el);
+                                        return r.width > 0 && r.height > 0 && st.display !== 'none' && st.visibility !== 'hidden';
+                                    }};
+                                    const el = Array.from(document.querySelectorAll({composer_json})).find(isVis)
+                                        || document.querySelector({composer_json});
+                                    if (el && typeof el.focus === 'function') el.focus();
+                                    return Boolean(el);
+                                }})()"#
+                            ),
+                            Duration::from_secs(1),
+                        )
+                        .await;
+                    press_key(session, "Enter", "Enter", 13, Some("\r")).await;
+                    click_attempted = true;
+                    last_dispatch_at = Some(Instant::now());
+                }
+                next_stage = 3;
+            }
+            _ => {}
+        }
+
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+
+    let final_state = read_chatgpt_submit_state(session).await;
+    if is_chatgpt_submit_confirmed(
+        click_attempted,
+        final_state.composer_text_len,
+        final_state.stop_visible,
+        final_state.assistant_count,
+        baseline_assistant_count,
+        final_state.user_count,
+        baseline_user_count,
+    ) {
+        return Ok(());
+    }
+    if !click_attempted && saw_pre_submit_busy {
+        return Err(HubError::Upstream(format!(
+            "ChatGPT đang bận sinh câu trả lời trước đó nên chưa thể gửi tin nhắn mới (stop={last_stop_debug}, sendEnabled={}, composerLen={}).",
+            final_state.send_visible_enabled, final_state.composer_text_len
+        )));
+    }
+    Err(HubError::Upstream(format!(
+        "Không gửi được tin nhắn trên ChatGPT Web (composer vẫn giữ nội dung sau khi bấm gửi; sendEnabled={}, composerLen={}, stopVisible={}).",
+        final_state.send_visible_enabled,
+        final_state.composer_text_len,
+        final_state.stop_visible
+    )))
 }
 
 #[derive(Clone, Default)]
@@ -454,30 +741,7 @@ impl ChatGptAdapter {
             return 0;
         }
         let t0 = Instant::now();
-        let trigger_json = serde_json::to_string(CHATGPT_MODEL_PICKER_TRIGGER)
-            .unwrap_or_else(|_| "\"\"".to_string());
-        let menu_json =
-            serde_json::to_string(CHATGPT_OPEN_PICKER_MENU).unwrap_or_else(|_| "\"\"".to_string());
-        let toggle_json =
-            serde_json::to_string(CHATGPT_MODEL_VIEW_TOGGLE).unwrap_or_else(|_| "\"\"".to_string());
-        let radio_json =
-            serde_json::to_string(CHATGPT_MODEL_RADIO_ITEM).unwrap_or_else(|_| "\"\"".to_string());
-        let slug_json = serde_json::to_string(&slug).unwrap_or_else(|_| "\"\"".to_string());
-        let js = format!(
-            r#"(() => {{
-                const trigger = document.querySelector({trigger_json});
-                if (!trigger) return false;
-                trigger.click();
-                const toggle = document.querySelector({toggle_json});
-                if (toggle) toggle.click();
-                const menu = document.querySelector({menu_json}) || document;
-                const items = Array.from(menu.querySelectorAll({radio_json}));
-                const hit = items.find(el => (el.innerText || el.textContent || '').toLowerCase().includes({slug_json}));
-                if (hit) {{ hit.click(); return true; }}
-                return false;
-            }})()"#
-        );
-        let _ = session.eval_value(&js, Duration::from_secs(3)).await;
+        let _ = model_discovery::select_chatgpt_model_on_session(session, &slug).await;
         t0.elapsed().as_millis() as u64
     }
 }
@@ -617,9 +881,18 @@ impl WebTextTurnProvider for ChatGptAdapter {
 
         let msg_sel_json =
             serde_json::to_string(CHATGPT_ASSISTANT_MESSAGE).unwrap_or_else(|_| "\"\"".to_string());
+        let user_msg_sel_json =
+            serde_json::to_string(CHATGPT_USER_MESSAGE).unwrap_or_else(|_| "\"\"".to_string());
         let baseline_count: usize = session
             .eval_json(
                 &format!("(() => document.querySelectorAll({msg_sel_json}).length)()"),
+                Duration::from_secs(3),
+            )
+            .await
+            .unwrap_or(0);
+        let baseline_user_count: usize = session
+            .eval_json(
+                &format!("(() => document.querySelectorAll({user_msg_sel_json}).length)()"),
                 Duration::from_secs(3),
             )
             .await
@@ -636,13 +909,14 @@ impl WebTextTurnProvider for ChatGptAdapter {
             )
             .await?;
 
-        if driver
-            .click_selector(&session, CHATGPT_SEND_BUTTON, Duration::from_secs(3))
-            .await
-            .is_err()
-        {
-            press_key(&session, "Enter", "Enter", 13, Some("\r")).await;
-        }
+        submit_chatgpt_prompt_verified(
+            &session,
+            &driver,
+            &surface.profile_id,
+            baseline_count,
+            baseline_user_count,
+        )
+        .await?;
         let time_to_submit_ms = turn_start.elapsed().as_millis() as u64;
         notify_phase(TurnExecutionPhase::Generating);
 
@@ -814,72 +1088,13 @@ impl ModelDiscoveryProvider for ChatGptAdapter {
         &self,
         surface: &AcquiredSurfaceDescriptor,
     ) -> Result<Vec<DiscoveredModel>, HubError> {
-        let mut models = vec![DiscoveredModel {
-            provider: ProviderId::ChatGpt,
-            slug: "auto".to_string(),
-            remote_model_id: None,
-            display_name: "ChatGPT Web - Auto".to_string(),
-            supports_reasoning: true,
-            supported_reasoning_levels: Vec::new(),
-            priority: 0,
-        }];
-
         let (session, _) = self.get_or_connect_session(surface).await?;
-        let cur_url: String = session
-            .eval_json("location.href", Duration::from_secs(3))
-            .await
-            .unwrap_or_default();
-        if !cur_url.starts_with(self.base_url()) {
-            session
-                .navigate(self.base_url(), Duration::from_secs(20))
-                .await?;
-        }
-        self.check_cloudflare(&session, &surface.profile_id).await?;
-
-        let trigger_json = serde_json::to_string(CHATGPT_MODEL_PICKER_TRIGGER)
-            .unwrap_or_else(|_| "\"\"".to_string());
-        let toggle_json =
-            serde_json::to_string(CHATGPT_MODEL_VIEW_TOGGLE).unwrap_or_else(|_| "\"\"".to_string());
-        let menu_json =
-            serde_json::to_string(CHATGPT_OPEN_PICKER_MENU).unwrap_or_else(|_| "\"\"".to_string());
-        let radio_json =
-            serde_json::to_string(CHATGPT_MODEL_RADIO_ITEM).unwrap_or_else(|_| "\"\"".to_string());
-        let js = format!(
-            r#"(() => {{
-                const trigger = document.querySelector({trigger_json});
-                if (!trigger) return [];
-                trigger.click();
-                const toggle = document.querySelector({toggle_json});
-                if (toggle) toggle.click();
-                const menu = document.querySelector({menu_json}) || document;
-                return Array.from(menu.querySelectorAll({radio_json}))
-                    .map(el => (el.innerText || el.textContent || '').trim())
-                    .filter(Boolean);
-            }})()"#
-        );
-        if let Ok(labels) = session
-            .eval_json::<Vec<String>>(&js, Duration::from_secs(5))
-            .await
-        {
-            for (idx, label) in labels.into_iter().enumerate() {
-                let first_line = label.lines().next().unwrap_or(&label).trim();
-                let slug = normalize_chatgpt_model_slug(first_line);
-                if slug.is_empty() || slug == "auto" || models.iter().any(|m| m.slug == slug) {
-                    continue;
-                }
-                models.push(DiscoveredModel {
-                    provider: ProviderId::ChatGpt,
-                    slug,
-                    remote_model_id: Some(first_line.to_string()),
-                    display_name: format!("ChatGPT Web - {first_line}"),
-                    supports_reasoning: true,
-                    supported_reasoning_levels: Vec::new(),
-                    priority: (idx + 1) as u32,
-                });
-            }
-        }
-        press_key(&session, "Escape", "Escape", 27, None).await;
-        Ok(models)
+        model_discovery::discover_chatgpt_models_on_session(
+            &session,
+            self.base_url(),
+            &surface.profile_id,
+        )
+        .await
     }
 }
 
@@ -1638,5 +1853,18 @@ mod tests {
         let (picked2, src2) = select_preferred_chatgpt_response(Some(matching_clip), matching_dom);
         assert_eq!(src2, "clipboard-copy");
         assert_eq!(picked2, matching_clip);
+    }
+
+    #[test]
+    fn confirms_chatgpt_submit_only_after_click_attempt() {
+        assert!(!is_chatgpt_submit_confirmed(false, 0, false, 1, 1, 1, 1));
+        assert!(!is_chatgpt_submit_confirmed(false, 120, true, 1, 1, 1, 1));
+        assert!(!is_chatgpt_submit_confirmed(false, 120, false, 2, 1, 2, 1));
+
+        assert!(!is_chatgpt_submit_confirmed(true, 120, false, 1, 1, 1, 1));
+        assert!(is_chatgpt_submit_confirmed(true, 0, false, 1, 1, 1, 1));
+        assert!(is_chatgpt_submit_confirmed(true, 120, true, 1, 1, 1, 1));
+        assert!(is_chatgpt_submit_confirmed(true, 120, false, 2, 1, 1, 1));
+        assert!(is_chatgpt_submit_confirmed(true, 120, false, 1, 1, 2, 1));
     }
 }

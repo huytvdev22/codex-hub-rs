@@ -24,6 +24,12 @@ pub const CLAUDE_EFFORT_PICKER_TRIGGER: &str = concat!(
 );
 pub const CLAUDE_EFFORT_MENU_ITEM: &str =
     "[role=\"menu\"] [role=\"menuitemradio\"], [role=\"menu\"] [role=\"menuitem\"], [role=\"listbox\"] [role=\"option\"]";
+pub const CLAUDE_PASTED_CHIP: &str =
+    "[data-testid*=\"pasted\" i], [data-testid*=\"attachment\" i], [data-testid*=\"file-thumbnail\" i]";
+pub const CLAUDE_BLOCKING_DIALOG: &str =
+    "[role=\"dialog\"], [role=\"alertdialog\"], [aria-modal=\"true\"]";
+pub const CLAUDE_BLOCKING_DIALOG_DISMISS: &str =
+    "button[aria-label=\"Close\" i], button[aria-label=\"Dismiss\" i], button[data-testid*=\"close\" i]";
 pub const CLAUDE_NOTICES: &str =
     "[data-testid=\"hub-composer-notices\"], [data-testid=\"hub-turn-failure-announcer\"], [role=\"alert\"], [data-cds=\"Banner\"]";
 pub const CLAUDE_USAGE_LIMIT_BANNER: &str =
