@@ -144,3 +144,12 @@ Tiêu chí **PASS**:
 - **Check 3 (Assistant API):** khi `assistant.json.skillsEnabled` bật thì thấy đủ skills đang bật trên UI; **không** rò skill riêng của dự án Codex, **không** có `.system/`.
 - **Anti-bot guard:** nếu gặp `google.com/sorry` / *unusual traffic* / `CAPTCHA` → script dừng ngay với exit code `2` (không retry).
 - **Telegram app thật:** phần API đã kiểm chứng đầy đủ danh sách và prompt Turn 1 của Assistant; chỉ cần mở bot Telegram gõ `/skills` để kiểm tra tay giao diện nút bấm inline trên điện thoại.
+
+## 6. Kiểm Thử E2E Assistant Live (Provider Switch / Fork / Tool Call)
+
+- **Kiểm chứng tool thật, tránh câu hỏi meta:** Yêu cầu AI gọi trực tiếp công cụ (ví dụ `session_search({ "limit": 3 })` hoặc `read_file` trên `Cargo.toml`). **Tránh** đặt câu hỏi meta bắt web AI trích nguyên văn hướng dẫn cầu nối (dễ bị Gemini chặn bằng `CannedRefusal`).
+- **Kiểm tra phả hệ Fork (khi test `upToMessageId`):** Đối chiếu đủ 3 trường `parentThreadId`, `forkedFromMessageId`, `forkedFromModel` trên cả phản hồi `POST /admin/assistant/threads/:id/fork` và danh sách `GET /admin/assistant/threads`, đồng thời kiểm tra `forkedFromModel` phản ánh đúng model của tin nhắn cuối được copy (không lấy nhầm `last_model` của nhánh cha).
+- **Dọn dẹp bắt buộc sau E2E trên `~/.codex-hub` thật:**
+  1. Xóa mọi thread test tạm (`DELETE /admin/assistant/threads/:id`).
+  2. Kiểm tra và gỡ các dòng thử nghiệm AI đã ghi qua `memory_manage` khỏi `~/.codex-hub/memory/notes.md` (giữ nguyên quyền `0600`).
+  3. Kiểm tra `GET /healthz` về `activeTurns: 0` và `httpActiveTurns: 0`; nếu gặp profile web bị kẹt `"generating"`, gọi `POST /admin/cancel-turns` kèm Bearer token và ghi rõ tên profile kẹt trong báo cáo.
