@@ -32,10 +32,11 @@ pub const DEFAULT_ASSISTANT_MAX_TOOL_TURN_PROMPT_CHARS: usize = 64_000;
 pub const DEFAULT_ASSISTANT_TOOL_RESULTS_BUDGET_CHARS: usize = 23_500;
 pub const MAX_ASSISTANT_PRIOR_HISTORY_CHARS: usize = 16_000;
 pub const MAX_ASSISTANT_HISTORY_TOOL_OUTPUT_CHARS: usize = 350;
-const MICRO_HANDOFF_MAX_CHARS: usize = 4_200;
-const MICRO_HANDOFF_GOAL_CHARS: usize = 800;
-const MICRO_HANDOFF_TAIL_TURNS: usize = 6;
-const MICRO_HANDOFF_TAIL_BUDGET_CHARS: usize = 2_800;
+const MICRO_HANDOFF_MAX_CHARS: usize = 16_000;
+const MICRO_HANDOFF_GOAL_CHARS: usize = 1_000;
+const MICRO_HANDOFF_TAIL_TURNS: usize = 8;
+const MICRO_HANDOFF_TAIL_BUDGET_CHARS: usize = 12_800;
+const MICRO_HANDOFF_SHORT_ENTRY_LOCK_CHARS: usize = 1_600;
 
 /// Định dạng các kết quả tool cho luồng Assistant theo thuật toán water-filling:
 /// - Giữ nguyên 100% các kết quả ngắn.
@@ -767,15 +768,40 @@ impl AssistantPromptCompiler {
 
             match scenario {
                 AssistantPromptScenario::FirstHandshake => {
-                    push_opt(&mut parts, user_instruction_text.as_deref());
-                    push_opt(&mut parts, selected_skills_text.as_deref());
-                    push_opt(&mut parts, task_anchor_text.as_deref());
-                    parts.push(protocol_text.clone());
-                    push_opt(&mut parts, environment_text.as_deref());
-                    push_opt(&mut parts, tool_catalog_text.as_deref());
-                    push_opt(&mut parts, developer_rules_text.as_deref());
-                    push_opt(&mut parts, available_skills_text.as_deref());
-                    push_opt(&mut parts, history_opt);
+                    let has_handoff_history = history_opt.is_some_and(|h| !h.trim().is_empty());
+                    if has_handoff_history {
+                        parts.push(protocol_text.clone());
+                        push_opt(&mut parts, environment_text.as_deref());
+                        push_opt(&mut parts, tool_catalog_text.as_deref());
+                        push_opt(&mut parts, developer_rules_text.as_deref());
+                        push_opt(&mut parts, available_skills_text.as_deref());
+                        push_opt(&mut parts, history_opt);
+                        push_opt(&mut parts, task_anchor_text.as_deref());
+                        push_opt(&mut parts, selected_skills_text.as_deref());
+                        if let Some(u) = user_instruction_text
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            let bridge_reminder = if input.has_tool_executor && has_any_tools {
+                                "\n\n(Gợi ý công cụ Codex Hub: Bạn ĐANG có sẵn `read_file` và `session_search` hoạt động trực tiếp trong phiên này. Nếu cần đối chiếu mã nguồn hoặc lịch sử gốc trên máy mình trước khi kết luận, hãy gửi `[[CALL]]{\"name\":\"read_file\",\"arguments\":{\"path\":\"...\"}}[[/CALL]]` bên trong codeblock 4-backtick ````markdown chứa `[[RESP]]...[[/RESP]]` — ứng dụng sẽ trả nội dung tệp thật trong `[[RESULT]]` ngay lượt kế tiếp.)"
+                            } else {
+                                ""
+                            };
+                            parts.push(format!(
+                                "[YÊU CẦU MỚI NHẤT CỦA MÌNH — TIẾP NỐI NGAY SAU LƯỢT TRÊN]\n{u}{bridge_reminder}"
+                            ));
+                        }
+                    } else {
+                        push_opt(&mut parts, user_instruction_text.as_deref());
+                        push_opt(&mut parts, selected_skills_text.as_deref());
+                        push_opt(&mut parts, task_anchor_text.as_deref());
+                        parts.push(protocol_text.clone());
+                        push_opt(&mut parts, environment_text.as_deref());
+                        push_opt(&mut parts, tool_catalog_text.as_deref());
+                        push_opt(&mut parts, developer_rules_text.as_deref());
+                        push_opt(&mut parts, available_skills_text.as_deref());
+                    }
                     if tool_results_text.is_some() {
                         if let Some(hint) = perm_recovery_hint {
                             parts.push(hint.to_string());
@@ -893,26 +919,46 @@ impl AssistantPromptCompiler {
     }
 }
 
+fn trim_assistant_turn_preserving_tool_note(sanitized: &str, max_chars: usize) -> String {
+    if sanitized.chars().count() <= max_chars {
+        return sanitized.to_string();
+    }
+    const MARKER: &str = "\n[Hoạt động kỹ thuật lượt này:";
+    if let Some(idx) = sanitized.rfind(MARKER) {
+        let prose = &sanitized[..idx];
+        let note = &sanitized[idx..];
+        let note_chars = note.chars().count();
+        if note_chars.saturating_add(200) < max_chars {
+            let trimmed_prose = trim_head_tail(prose, max_chars.saturating_sub(note_chars), 0.65);
+            return format!("{trimmed_prose}{note}");
+        }
+    }
+    trim_head_tail(sanitized, max_chars, 0.65)
+}
+
 fn build_assistant_micro_handoff(
     turns: &[hub_core::NormalizedTurn],
     handoff_banner: Option<&str>,
     handoff_graph_summary: Option<&str>,
     thread_id: Option<&str>,
 ) -> (String, usize) {
+    struct PreparedHandoffEntry {
+        label: String,
+        body: String,
+        is_plain_assistant: bool,
+    }
+
     let mut raw_chars = 0usize;
-    let mut entries = Vec::with_capacity(turns.len());
     let mut first_user_goal: Option<String> = None;
+    let mut prepared: Vec<PreparedHandoffEntry> = Vec::with_capacity(turns.len());
 
     for turn in turns {
         raw_chars = raw_chars.saturating_add(turn.content.chars().count());
         let mut sanitized = sanitize_transcript_protocol_tags(&turn.content);
-        let max_entry = if turn.role == NormalizedTurnRole::Tool {
-            MAX_ASSISTANT_HISTORY_TOOL_OUTPUT_CHARS
-        } else {
-            1_000
-        };
-        if sanitized.chars().count() > max_entry {
-            sanitized = trim_head_tail(&sanitized, max_entry, 0.65);
+        if turn.role == NormalizedTurnRole::Tool
+            && sanitized.chars().count() > MAX_ASSISTANT_HISTORY_TOOL_OUTPUT_CHARS
+        {
+            sanitized = trim_head_tail(&sanitized, MAX_ASSISTANT_HISTORY_TOOL_OUTPUT_CHARS, 0.65);
         }
         if first_user_goal.is_none()
             && turn.role == NormalizedTurnRole::User
@@ -924,19 +970,23 @@ fn build_assistant_micro_handoff(
                 0.8,
             ));
         }
-        let role = match turn.role {
-            NormalizedTurnRole::User => "User",
+        let (label, is_plain_assistant) = match turn.role {
+            NormalizedTurnRole::User => ("[User]\n".to_string(), false),
             NormalizedTurnRole::Assistant => {
                 if let Some(tn) = &turn.tool_name {
-                    entries.push(format!("[AssistantToolCall:{tn}]\n{sanitized}"));
-                    continue;
+                    (format!("[AssistantToolCall:{tn}]\n"), false)
+                } else {
+                    ("[Assistant]\n".to_string(), true)
                 }
-                "Assistant"
             }
-            NormalizedTurnRole::Developer => "Note",
-            NormalizedTurnRole::Tool => "ToolResult",
+            NormalizedTurnRole::Developer => ("[Note]\n".to_string(), false),
+            NormalizedTurnRole::Tool => ("[ToolResult]\n".to_string(), false),
         };
-        entries.push(format!("[{role}]\n{sanitized}"));
+        prepared.push(PreparedHandoffEntry {
+            label,
+            body: sanitized,
+            is_plain_assistant,
+        });
     }
 
     let mut sections = Vec::new();
@@ -955,39 +1005,89 @@ fn build_assistant_micro_handoff(
         .map(|tid| format!("thread_id=\"{tid}\""))
         .unwrap_or_else(|| "thread_id=\"...\"".to_string());
     sections.push(format!(
-        "Bộ nhớ sâu (không đính kèm file .txt): Nếu cần đọc chi tiết các lượt cũ hơn hoặc truy vết tệp/lệnh trước đó, hãy gọi `session_search({tid_hint}, query=\"...\")`, `session_search({tid_hint}, file_path=\"...\")` hoặc `session_search({tid_hint}, before_message_id=...)`."
+        "Bộ nhớ sâu (không đính kèm file .txt): Nếu có lượt cũ ghi `[... Đã lược bớt ...]` hoặc cần kiểm chứng lại nhận xét trước với mã nguồn/lịch sử gốc, hãy chủ động gọi `session_search({tid_hint}, query=\"...\")`, `session_search({tid_hint}, file_path=\"...\")`, `session_search({tid_hint}, before_message_id=...)` hoặc `read_file` trước khi kết luận."
     ));
 
     if let Some(goal) = first_user_goal {
-        let show_goal = entries.len() > MICRO_HANDOFF_TAIL_TURNS || entries.is_empty();
+        let show_goal = prepared.len() > MICRO_HANDOFF_TAIL_TURNS || prepared.is_empty();
         if show_goal {
             sections.push(format!("[Mục tiêu mở đầu]\n{goal}"));
         }
     }
 
-    if !entries.is_empty() {
-        let mut tail_rev = Vec::new();
-        let mut used = 0usize;
-        for entry in entries.iter().rev().take(MICRO_HANDOFF_TAIL_TURNS) {
-            let len = entry.chars().count();
-            if !tail_rev.is_empty() && used + len > MICRO_HANDOFF_TAIL_BUDGET_CHARS {
-                break;
+    if !prepared.is_empty() {
+        let tail_start = prepared.len().saturating_sub(MICRO_HANDOFF_TAIL_TURNS);
+        let tail_entries = &prepared[tail_start..];
+        let sep_overhead = tail_entries.len().saturating_sub(1) * 2;
+        let label_overhead: usize = tail_entries.iter().map(|e| e.label.chars().count()).sum();
+        let body_lens: Vec<usize> = tail_entries
+            .iter()
+            .map(|e| e.body.chars().count())
+            .collect();
+        let total_tail_chars = sep_overhead
+            .saturating_add(label_overhead)
+            .saturating_add(body_lens.iter().sum::<usize>());
+
+        let mut rendered_bodies: Vec<String> =
+            tail_entries.iter().map(|e| e.body.clone()).collect();
+        if total_tail_chars > MICRO_HANDOFF_TAIL_BUDGET_CHARS {
+            let max_short_lock_total = MICRO_HANDOFF_TAIL_BUDGET_CHARS / 2;
+            let body_budget =
+                MICRO_HANDOFF_TAIL_BUDGET_CHARS.saturating_sub(sep_overhead + label_overhead);
+            let mut locked = vec![false; tail_entries.len()];
+            let mut locked_total = 0usize;
+            for (i, &len) in body_lens.iter().enumerate() {
+                if len <= MICRO_HANDOFF_SHORT_ENTRY_LOCK_CHARS
+                    && locked_total.saturating_add(len) <= max_short_lock_total
+                {
+                    locked[i] = true;
+                    locked_total = locked_total.saturating_add(len);
+                }
             }
-            tail_rev.push(entry.clone());
-            used += len;
+            let mut remaining_budget = body_budget.saturating_sub(locked_total);
+            let long_indices_rev: Vec<usize> = (0..tail_entries.len())
+                .rev()
+                .filter(|&i| !locked[i])
+                .collect();
+            let long_count = long_indices_rev.len();
+            for (pos, idx) in long_indices_rev.into_iter().enumerate() {
+                let remaining_slots = long_count.saturating_sub(pos);
+                let cap = if remaining_slots <= 1 {
+                    remaining_budget
+                } else {
+                    (remaining_budget.saturating_mul(65) / 100)
+                        .max(remaining_budget / remaining_slots)
+                };
+                let cur_len = body_lens[idx];
+                if cur_len <= cap {
+                    remaining_budget = remaining_budget.saturating_sub(cur_len);
+                } else {
+                    let target = cap.max(180).min(cur_len);
+                    rendered_bodies[idx] = if tail_entries[idx].is_plain_assistant {
+                        trim_assistant_turn_preserving_tool_note(&tail_entries[idx].body, target)
+                    } else {
+                        trim_head_tail(&tail_entries[idx].body, target, 0.65)
+                    };
+                    let used = rendered_bodies[idx].chars().count();
+                    remaining_budget = remaining_budget.saturating_sub(used);
+                }
+            }
         }
-        tail_rev.reverse();
-        if !tail_rev.is_empty() {
-            sections.push(format!(
-                "[Diễn biến gần nhất (Hot Tail)]\n{}",
-                tail_rev.join("\n\n")
-            ));
-        }
+
+        let formatted_tail: Vec<String> = tail_entries
+            .iter()
+            .zip(rendered_bodies)
+            .map(|(e, body)| format!("{}{}", e.label, body))
+            .collect();
+        sections.push(format!(
+            "[Diễn biến gần nhất (Hot Tail)]\n{}",
+            formatted_tail.join("\n\n")
+        ));
     }
 
     let combined = sections.join("\n\n");
     let final_text = if combined.chars().count() > MICRO_HANDOFF_MAX_CHARS {
-        trim_head_tail(&combined, MICRO_HANDOFF_MAX_CHARS, 0.45)
+        trim_head_tail(&combined, MICRO_HANDOFF_MAX_CHARS, 0.30)
     } else {
         combined
     };
@@ -1599,6 +1699,183 @@ mod tests {
         assert!(out.final_prompt.contains("MỤC TIÊU ĐẦU TIÊN"));
         assert!(out.final_prompt.contains("Lượt 29"));
         assert!(out.final_prompt.contains("FORKED_FROM"));
-        assert!(out.final_prompt.chars().count() < 12_000);
+        assert!(out.final_prompt.chars().count() < 18_500);
+    }
+
+    #[test]
+    fn handoff_water_filling_preserves_long_turn1_review_even_after_short_turn2_followup() {
+        let mut req = base_req();
+        req.tools.push(fn_tool(
+            "session_search",
+            "Search session history",
+            json!({"type": "object", "properties": {"query": {"type": "string"}}}),
+        ));
+        req.tools.push(fn_tool(
+            "read_file",
+            "Read a file",
+            json!({"type": "object", "properties": {"path": {"type": "string"}}}),
+        ));
+        let long_review = format!(
+            "1. **Logic reset lặp.** {}\n\
+             2. **TEMP_CORE_M2 — Lỗi parse ngày.** {}\n\
+             3. **TEMP_CORE_M3 — Nhiễu OCR phần trăm.** {}\n\
+             4. **TEMP_CORE_M4 — Thiếu guard comment.** {}",
+            "chi tiết mục một rất cụ thể ".repeat(35),
+            "chi tiết mục hai rất cụ thể ".repeat(35),
+            "chi tiết mục ba rất cụ thể ".repeat(35),
+            "chi tiết mục bốn rất cụ thể ".repeat(35),
+        );
+        assert!(long_review.chars().count() > 3_800);
+        req.prior_history = vec![
+            NormalizedTurn {
+                id: Some("1".into()),
+                role: NormalizedTurnRole::User,
+                content: "Đọc 2 file AQQuotaEngine.m và AQUsageOCRParser.m giúp mình".into(),
+                tool_name: None,
+                call_id: None,
+                is_user_text: true,
+            },
+            NormalizedTurn {
+                id: Some("2".into()),
+                role: NormalizedTurnRole::Assistant,
+                content: long_review.clone(),
+                tool_name: None,
+                call_id: None,
+                is_user_text: false,
+            },
+            NormalizedTurn {
+                id: Some("3".into()),
+                role: NormalizedTurnRole::User,
+                content: "Mục nào dễ sai lệch nhất khi OCR bị nhiễu?".into(),
+                tool_name: None,
+                call_id: None,
+                is_user_text: true,
+            },
+            NormalizedTurn {
+                id: Some("4".into()),
+                role: NormalizedTurnRole::Assistant,
+                content: "Mục 3 (TEMP_CORE_M3) dễ gây sai lệch nhất khi `1O0%` bị hiểu thành `0%`."
+                    .repeat(6),
+                tool_name: None,
+                call_id: None,
+                is_user_text: false,
+            },
+        ];
+        req.latest_user_instruction = Some(
+            "Đánh giá lại 4 mục trên có đúng code thực tế không? Tự đọc lại file nếu cần.".into(),
+        );
+
+        let mut input = AssistantPromptCompileInput::new(&req, true);
+        input.handoff_from_provider = Some("claude".into());
+        let out = AssistantPromptCompiler::compile(&input);
+
+        assert!(out.final_prompt.contains(&long_review));
+        assert!(!out.final_prompt.contains("ký tự ở giữa"));
+        let followup_pos = out
+            .final_prompt
+            .find("[YÊU CẦU MỚI NHẤT CỦA MÌNH — TIẾP NỐI NGAY SAU LƯỢT TRÊN]")
+            .expect("missing followup marker");
+        let bridge_pos = out
+            .final_prompt
+            .find("(Gợi ý công cụ Codex Hub:")
+            .expect("missing bridge reminder");
+        assert!(followup_pos < bridge_pos);
+    }
+
+    #[test]
+    fn handoff_preserves_full_last_assistant_review_and_places_followup_question_after_history() {
+        let mut req = base_req();
+        req.tools.push(fn_tool(
+            "session_search",
+            "Search session history",
+            json!({"type": "object", "properties": {"query": {"type": "string"}}}),
+        ));
+        req.tools.push(fn_tool(
+            "read_file",
+            "Read a file",
+            json!({"type": "object", "properties": {"path": {"type": "string"}}}),
+        ));
+        let mut turns: Vec<NormalizedTurn> = (0..8)
+            .map(|i| NormalizedTurn {
+                id: Some((i + 1).to_string()),
+                role: if i % 2 == 0 {
+                    NormalizedTurnRole::User
+                } else {
+                    NormalizedTurnRole::Assistant
+                },
+                content: format!("Lịch sử cũ lượt {i}: {}", "nội dung phụ ".repeat(40)),
+                tool_name: None,
+                call_id: None,
+                is_user_text: i % 2 == 0,
+            })
+            .collect();
+        turns.push(NormalizedTurn {
+            id: Some("9".into()),
+            role: NormalizedTurnRole::User,
+            content: "Review giúp mình file src/ScreenRecorderService.m nhé".into(),
+            tool_name: None,
+            call_id: None,
+            is_user_text: true,
+        });
+        let full_review = format!(
+            "1. **Timer phiên cũ có thể phá phiên mới.** {}\n\
+             2. **Thread safety khi dừng ghi hình.** {}\n\
+             3. **Rò rỉ file tạm khi crash.** {}\n\
+             4. **Kết luận ưu tiên sửa.** {}\n\
+             [Hoạt động kỹ thuật lượt này: tools: read_file(src/ScreenRecorderService.m) ×3]",
+            "chi tiết mục một ".repeat(65),
+            "chi tiết mục hai ".repeat(65),
+            "chi tiết mục ba ".repeat(65),
+            "chốt kế hoạch sửa mục một đến ba ngay".repeat(10),
+        );
+        assert!(full_review.chars().count() > 3_500);
+        turns.push(NormalizedTurn {
+            id: Some("10".into()),
+            role: NormalizedTurnRole::Assistant,
+            content: full_review.clone(),
+            tool_name: None,
+            call_id: None,
+            is_user_text: false,
+        });
+        req.prior_history = turns;
+        req.latest_user_instruction = Some("đánh giá lại nhận xét trên có đúng không?".into());
+
+        let mut input = AssistantPromptCompileInput::new(&req, true);
+        input.handoff_from_provider = Some("claude".into());
+        let out = AssistantPromptCompiler::compile(&input);
+
+        assert!(out.final_prompt.contains(&full_review));
+        assert!(out.final_prompt.contains("Trợ lý cục bộ (Codex Hub)"));
+        assert!(!out.final_prompt.contains("Trợ lý cục bộ (Telegram)"));
+
+        let handoff_pos = out
+            .final_prompt
+            .find("[CHUYỂN TIẾP PHIÊN LÀM VIỆC]")
+            .expect("missing handoff banner");
+        let section4_pos = out
+            .final_prompt
+            .find("4. **Kết luận ưu tiên sửa.**")
+            .expect("missing section 4");
+        let followup_marker =
+            "[YÊU CẦU MỚI NHẤT CỦA MÌNH — TIẾP NỐI NGAY SAU LƯỢT TRÊN]\nđánh giá lại nhận xét trên có đúng không?";
+        let followup_pos = out
+            .final_prompt
+            .find(followup_marker)
+            .expect("missing trailing user question");
+        assert!(handoff_pos < section4_pos);
+        assert!(section4_pos < followup_pos);
+    }
+
+    #[test]
+    fn trim_assistant_turn_keeps_tool_note_at_tail() {
+        let content = format!(
+            "PHAN_DAU_OK {}\nPHAN_KET_LUAN_OK\n[Hoạt động kỹ thuật lượt này: tools: read_file(src/a.m) ×2]",
+            "x".repeat(2_000)
+        );
+        let trimmed = trim_assistant_turn_preserving_tool_note(&content, 600);
+        assert!(trimmed.contains("PHAN_DAU_OK"));
+        assert!(trimmed.contains("PHAN_KET_LUAN_OK"));
+        assert!(trimmed.contains("[Hoạt động kỹ thuật lượt này: tools: read_file(src/a.m) ×2]"));
+        assert!(trimmed.chars().count() <= 600);
     }
 }

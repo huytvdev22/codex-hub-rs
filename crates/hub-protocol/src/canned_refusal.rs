@@ -53,3 +53,193 @@ pub fn is_web_canned_refusal(raw_response: &str) -> bool {
     let normalized = unescaped.split_whitespace().collect::<Vec<_>>().join(" ");
     refusal_patterns().iter().any(|re| re.is_match(&normalized))
 }
+
+/// Phát hiện phản hồi ảo giác từ chối công cụ cầu nối cục bộ (ví dụ: khẳng định "không có công cụ `read_file`"
+/// hoặc "không có quyền truy cập trực tiếp vào đĩa cục bộ" dù phiên đang bật các công cụ đó).
+pub fn is_bridge_capability_refusal(raw_text: &str, declared_tool_names: &[&str]) -> bool {
+    if declared_tool_names.is_empty() {
+        return false;
+    }
+    let unescaped = hub_core::unescape_protocol_brackets(raw_text.trim());
+    if unescaped.contains("[[CALL]]") || unescaped.contains("[[PATCH]]") {
+        return false;
+    }
+    // Bỏ qua tiền tố wrapper ở đầu nếu có để soi đúng 700 ký tự đầu của câu trả lời.
+    let mut cleaned_lines = unescaped.lines().peekable();
+    while let Some(line) = cleaned_lines.peek() {
+        let t = line.trim();
+        if t.is_empty() || t == "[[RESP]]" || t.starts_with("```") {
+            cleaned_lines.next();
+        } else {
+            break;
+        }
+    }
+    let joined = cleaned_lines.collect::<Vec<_>>().join(" ");
+    let head_norm: String = joined
+        .chars()
+        .take(700)
+        .filter(|c| *c != '`' && *c != '*')
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase();
+    if head_norm.is_empty() {
+        return false;
+    }
+
+    const BRIDGE_TOOL_TARGETS: &[&str] = &[
+        "read_file",
+        "exec_command",
+        "session_search",
+        "apply_patch",
+        "tool_search",
+    ];
+    let has_fs_tool = declared_tool_names.iter().any(|n| {
+        let bare = n.trim().strip_prefix("functions.").unwrap_or(n.trim());
+        bare.eq_ignore_ascii_case("read_file") || bare.eq_ignore_ascii_case("exec_command")
+    });
+    let active_bridge_tools: Vec<&str> = BRIDGE_TOOL_TARGETS
+        .iter()
+        .copied()
+        .filter(|tool| {
+            declared_tool_names.iter().any(|n| {
+                let bare = n.trim().strip_prefix("functions.").unwrap_or(n.trim());
+                bare.eq_ignore_ascii_case(tool)
+            })
+        })
+        .collect();
+
+    // Nhóm A: Quét cửa sổ 100 ký tự sau cụm phủ nhận công cụ (bắt cả biến thể có từ chen giữa).
+    const TOOL_DENIAL_PREFIXES: &[&str] = &[
+        "không có công cụ",
+        "không có hàm",
+        "không có các hàm",
+        "chưa có công cụ",
+        "không được cấp công cụ",
+        "không hỗ trợ công cụ",
+        "don't have access to",
+        "do not have access to",
+        "no access to",
+        "cannot call",
+        "can't call",
+        "do not have the",
+    ];
+    const FS_WINDOW_TARGETS: &[&str] = &[
+        "truy cập tệp",
+        "truy cập file",
+        "truy cập đĩa",
+        "đọc tệp cục bộ",
+        "đọc file cục bộ",
+        "local file",
+        "local disk",
+    ];
+    for prefix in TOOL_DENIAL_PREFIXES {
+        let mut search_from = 0usize;
+        while let Some(rel) = head_norm[search_from..].find(prefix) {
+            let pos = search_from + rel;
+            let window: String = head_norm[pos..].chars().take(100).collect();
+            if active_bridge_tools.iter().any(|tool| window.contains(tool))
+                || (has_fs_tool && FS_WINDOW_TARGETS.iter().any(|t| window.contains(t)))
+            {
+                return true;
+            }
+            search_from = pos + prefix.len();
+            if search_from >= head_norm.len() {
+                break;
+            }
+        }
+    }
+
+    // Nhóm B: Phủ nhận quyền truy cập đĩa/tệp cục bộ khi phiên đang có read_file / exec_command.
+    if has_fs_tool {
+        const SUBJECT_CUES: &[&str] = &[
+            "trong môi trường này",
+            "ở môi trường này",
+            "môi trường này",
+            "phiên này",
+            "ở đây",
+            "ở đây mình",
+            "hiện tại mình",
+            "nên em không thể",
+            "nên mình không thể",
+            "nên tôi không thể",
+            "em không thể tự đọc",
+            "mình không thể tự đọc",
+            "tôi không thể tự đọc",
+            "mình không có quyền",
+            "tôi không có quyền",
+            "em không có quyền",
+            "in this environment",
+            "i cannot directly read",
+            "i can't read local",
+        ];
+        const NEGATIONS: &[&str] = &[
+            "không có",
+            "không thể",
+            "chưa có",
+            "no direct access",
+            "cannot access",
+            "don't have access",
+            "do not have access",
+        ];
+        const DISK_DENIALS: &[&str] = &[
+            "quyền truy cập trực tiếp vào đĩa",
+            "quyền truy cập đĩa cục bộ",
+            "quyền truy cập vào ổ đĩa",
+            "quyền truy cập tệp cục bộ",
+            "quyền truy cập file cục bộ",
+            "truy cập trực tiếp vào hệ thống tệp",
+            "truy cập tệp cục bộ",
+            "truy cập file cục bộ",
+            "công cụ truy cập tệp",
+            "trên đĩa để kiểm chứng",
+            "local files",
+            "no direct access to your local",
+            "cannot access your local filesystem",
+            "don't have access to your local disk",
+        ];
+        if SUBJECT_CUES.iter().any(|c| head_norm.contains(c))
+            && NEGATIONS.iter().any(|n| head_norm.contains(n))
+            && DISK_DENIALS.iter().any(|d| head_norm.contains(d))
+        {
+            return true;
+        }
+    }
+
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_bridge_capability_refusal_for_gemini_temporary_chat() {
+        let sample = "Đại ca, hiện tại trong môi trường này mình **không có công cụ `read_file` hay quyền truy cập trực tiếp vào đĩa cục bộ** (/Users/huytv/IdeaProjects/2.antivity-nolimit), nên không thể tự đọc lại file.";
+        assert!(is_bridge_capability_refusal(sample, &["read_file"]));
+        assert!(is_bridge_capability_refusal(
+            sample,
+            &["exec_command", "session_search"]
+        ));
+        let variant_rp645 = "Đại ca, hiện tại môi trường này **không có công cụ truy cập tệp cục bộ** (`read_file`, `exec_command`, `session_search`), nên em **không thể tự đọc lại** `src/Core/AQQuotaEngine.m` trên đĩa để kiểm chứng trực tiếp.";
+        assert!(is_bridge_capability_refusal(
+            variant_rp645,
+            &["read_file", "exec_command", "session_search"]
+        ));
+        assert!(!is_bridge_capability_refusal(sample, &[]));
+        assert!(!is_bridge_capability_refusal(variant_rp645, &[]));
+    }
+
+    #[test]
+    fn ignores_real_tool_calls_and_normal_code_review_mentions() {
+        let with_call = "[[RESP]]\n[[CALL]]{\"name\":\"read_file\",\"arguments\":{\"path\":\"a.m\"}}[[/CALL]]\n[[/RESP]]";
+        assert!(!is_bridge_capability_refusal(with_call, &["read_file"]));
+
+        let code_review = "Hàm `checkScreenPermission` chưa kiểm tra quyền quay màn hình macOS trước khi gọi API. Đề xuất bổ sung guard kiểm tra trạng thái.";
+        assert!(!is_bridge_capability_refusal(
+            code_review,
+            &["read_file", "exec_command"]
+        ));
+    }
+}

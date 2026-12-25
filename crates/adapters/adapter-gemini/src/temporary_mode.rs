@@ -22,6 +22,7 @@ use std::time::{Duration, Instant};
 
 const EPHEMERAL_NONCE_JS_VAR: &str = "window.__codexHubEphemeralNonce";
 const TEMP_ON_TARGET_ATTR: &str = "data-codex-temp-on-target";
+const SIDENAV_TOGGLE_TARGET_ATTR: &str = "data-codex-sidenav-toggle";
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -213,12 +214,135 @@ async fn clear_temp_target_attr(ctx: &GeminiTurnContext<'_>) {
         .await;
 }
 
+async fn try_open_collapsed_sidenav(
+    ctx: &GeminiTurnContext<'_>,
+    driver: &HumanInteractionDriver,
+) -> bool {
+    let attr_json =
+        serde_json::to_string(SIDENAV_TOGGLE_TARGET_ATTR).unwrap_or_else(|_| "\"\"".to_string());
+    let mark_js = format!(
+        r#"(() => {{
+            const attrName = {attr_json};
+            for (const old of document.querySelectorAll('[' + attrName + ']')) {{
+                old.removeAttribute(attrName);
+            }}
+            const isVis = (el) => {{
+                if (!el || !el.isConnected) return false;
+                const r = el.getBoundingClientRect();
+                if (r.width <= 0 || r.height <= 0) return false;
+                const st = window.getComputedStyle(el);
+                return st.visibility !== 'hidden' && st.display !== 'none';
+            }};
+            const selectors = [
+                'button[data-test-id="side-nav-menu-button"]',
+                'button[aria-label="Main menu"]',
+                'button[aria-label="Trình đơn chính"]',
+                'button[aria-label*="Main menu" i]',
+                'button[aria-label*="Trình đơn chính" i]'
+            ];
+            let btn = null;
+            for (const sel of selectors) {{
+                btn = Array.from(document.querySelectorAll(sel)).find(isVis) || null;
+                if (btn) break;
+            }}
+            if (!btn) return false;
+            if (btn.getAttribute('aria-expanded') === 'true') return false;
+            btn.setAttribute(attrName, '1');
+            return true;
+        }})()"#
+    );
+    let can_open = ctx
+        .session
+        .eval_value(&mark_js, Duration::from_secs(2))
+        .await
+        .ok()
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if !can_open {
+        return false;
+    }
+
+    let sel = format!("[{SIDENAV_TOGGLE_TARGET_ATTR}=\"1\"]");
+    let clicked = driver
+        .click_selector(ctx.session, &sel, Duration::from_secs(2))
+        .await
+        .is_ok();
+    if !clicked {
+        let sel_json = serde_json::to_string(&sel).unwrap_or_else(|_| "\"\"".to_string());
+        let _ = ctx
+            .session
+            .eval_value(
+                &format!(
+                    "(() => {{ const el = document.querySelector({sel_json}); if (el) {{ el.click(); return true; }} return false; }})()"
+                ),
+                Duration::from_secs(2),
+            )
+            .await;
+    }
+    let _ = ctx
+        .session
+        .eval_value(
+            &format!(
+                "(() => {{ for (const el of document.querySelectorAll('[' + {attr_json} + ']')) el.removeAttribute({attr_json}); return true; }})()"
+            ),
+            Duration::from_secs(1),
+        )
+        .await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    true
+}
+
+async fn close_sidenav_overlay_if_open(ctx: &GeminiTurnContext<'_>) {
+    let closed_backdrop = ctx
+        .session
+        .eval_value(
+            r#"(() => {
+                const backdrop = document.querySelector('.mat-drawer-backdrop.mat-drawer-shown');
+                if (backdrop) {
+                    backdrop.click();
+                    return true;
+                }
+                return false;
+            })()"#,
+            Duration::from_secs(2),
+        )
+        .await
+        .ok()
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if !closed_backdrop {
+        let _ = ctx
+            .session
+            .dispatch_key_event(
+                "keyDown",
+                "Escape",
+                "Escape",
+                Some(27),
+                None,
+                Duration::from_millis(500),
+            )
+            .await;
+        let _ = ctx
+            .session
+            .dispatch_key_event(
+                "keyUp",
+                "Escape",
+                "Escape",
+                Some(27),
+                None,
+                Duration::from_millis(500),
+            )
+            .await;
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+}
+
 /// Kích hoạt Temporary Chat trên Gemini theo Dual-UI (Angular/Quill cũ + React Base UI mới).
 pub(crate) async fn ensure_gemini_temporary_chat_dual_ui(
     ctx: &GeminiTurnContext<'_>,
     driver: &HumanInteractionDriver,
 ) -> Result<bool, HubError> {
-    let wait_deadline = Instant::now() + Duration::from_secs(3);
+    let wait_deadline = Instant::now() + Duration::from_millis(1_200);
     let mut found = false;
     while Instant::now() < wait_deadline {
         let state = probe_and_mark_temp_toggle(ctx, true).await;
@@ -233,11 +357,36 @@ pub(crate) async fn ensure_gemini_temporary_chat_dual_ui(
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
 
+    let mut opened_sidenav = false;
+    if !found {
+        opened_sidenav = try_open_collapsed_sidenav(ctx, driver).await;
+        let retry_deadline = Instant::now() + Duration::from_millis(1_800);
+        while Instant::now() < retry_deadline {
+            let state = probe_and_mark_temp_toggle(ctx, true).await;
+            if state.temp_active {
+                clear_temp_target_attr(ctx).await;
+                if opened_sidenav {
+                    close_sidenav_overlay_if_open(ctx).await;
+                }
+                return Ok(true);
+            }
+            if state.found_turn_on {
+                found = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+
     if !found {
         clear_temp_target_attr(ctx).await;
+        if opened_sidenav {
+            close_sidenav_overlay_if_open(ctx).await;
+        }
         tracing::warn!(
             profile_id = %ctx.surface.profile_id,
-            "Không tìm thấy nút Temporary Chat trên Gemini sau 3s (có thể tài khoản Workspace khóa tính năng); tiếp tục an toàn"
+            opened_sidenav,
+            "Không tìm thấy nút Temporary Chat trên Gemini sau khi kiểm tra cả sidenav (có thể tài khoản Workspace khóa tính năng); tiếp tục an toàn"
         );
         return Ok(false);
     }
@@ -279,6 +428,10 @@ pub(crate) async fn ensure_gemini_temporary_chat_dual_ui(
             break;
         }
         tokio::time::sleep(Duration::from_millis(180)).await;
+    }
+
+    if opened_sidenav {
+        close_sidenav_overlay_if_open(ctx).await;
     }
 
     if active_after_click {

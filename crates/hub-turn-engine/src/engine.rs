@@ -24,12 +24,13 @@ use hub_core::{
     WebTextTurnProvider,
 };
 use hub_protocol::{
-    build_assistant_format_retry_prompt, build_assistant_repeated_failed_tool_prompt,
-    build_format_retry_prompt_with_mode, count_tokens, describe_tools_payload,
-    format_internal_bridge_followup_prompt, is_hidden_assistant_tool, render_assistant_tool_delta,
-    should_inject_bridge_refresh, synthesize_local_thread_title, AssistantPromptCompileInput,
-    AssistantPromptCompiler, AssistantToolDelta, PromptCompileInput, StrictResponseParser,
-    StrictWebResponseResult, StrictWebToolCall, WebPromptCompiler, ASSISTANT_MCP_TOOL_TURN_ANCHOR,
+    build_assistant_bridge_refusal_retry_prompt, build_assistant_format_retry_prompt,
+    build_assistant_repeated_failed_tool_prompt, build_format_retry_prompt_with_mode, count_tokens,
+    describe_tools_payload, format_internal_bridge_followup_prompt, is_bridge_capability_refusal,
+    is_hidden_assistant_tool, render_assistant_tool_delta, should_inject_bridge_refresh,
+    synthesize_local_thread_title, AssistantPromptCompileInput, AssistantPromptCompiler,
+    AssistantToolDelta, PromptCompileInput, StrictResponseParser, StrictWebResponseResult,
+    StrictWebToolCall, WebPromptCompiler, ASSISTANT_MCP_TOOL_TURN_ANCHOR,
     ASSISTANT_TOOL_TURN_ANCHOR, DEFAULT_ASSISTANT_MAX_PROMPT_CHARS,
     DEFAULT_ASSISTANT_MAX_TOOL_TURN_PROMPT_CHARS,
 };
@@ -2040,6 +2041,13 @@ impl WebTurnEngine {
             };
             let mut describe_rounds_used = 0u8;
             let mut internal_bridge_rounds_used = 0u8;
+            let mut bridge_refusal_nudges_used = 0u8;
+            let declared_tool_names: Vec<&str> = req
+                .normalized
+                .tools
+                .iter()
+                .map(|t| t.identity().name.as_str())
+                .collect();
             let mut did_repeated_failed_tool_nudge = false;
             let mut force_reload_next = false;
             let mut transient_retry_attempt = 0u8;
@@ -2485,6 +2493,60 @@ impl WebTurnEngine {
                         has_envelope,
                         ..
                     } => {
+                        if is_assistant
+                            && has_tool_executor
+                            && !req.normalized.structured_json_output
+                            && bridge_refusal_nudges_used == 0
+                            && proto_attempt < effective_max_retries
+                            && is_bridge_capability_refusal(&content, &declared_tool_names)
+                        {
+                            let elapsed_so_far = turn_start.elapsed().as_millis() as u64;
+                            let msg = "Mô hình phủ nhận nhầm công cụ cầu nối cục bộ đang bật; nhắc gọi [[CALL]] trực tiếp.";
+                            trace_attempts.push(TurnTraceAttempt {
+                                attempt: proto_attempt.saturating_add(1),
+                                profile_id: profile_id.clone(),
+                                outcome: "protocol_error".into(),
+                                error_code: Some(WebProtocolErrorCode::CannedRefusal),
+                                extraction_source: Some(output.extraction_source.clone()),
+                                message: Some(msg.into()),
+                                elapsed_ms: elapsed_so_far,
+                            });
+                            let _ = self
+                                .telemetry
+                                .append_response_parse(&ResponseParseLogRecord {
+                                    id: format!("rp_{}", Uuid::new_v4()),
+                                    timestamp_ms: unix_now_ms(),
+                                    provider,
+                                    profile_id: profile_id.clone(),
+                                    model_slug: model_slug.clone(),
+                                    status: "protocol_error".into(),
+                                    error_code: Some(WebProtocolErrorCode::CannedRefusal),
+                                    raw_response_preview: preview_text(&output.raw_response, 400),
+                                    raw_response_chars: output.raw_response.chars().count(),
+                                    category: Some("canned_refusal".into()),
+                                    trace_id: Some(req.turn_id.clone()),
+                                    raw_response: Some(output.raw_response.clone()),
+                                    extracted_preview: Some(preview_text(&content, 800)),
+                                    extracted_response: Some(content.clone()),
+                                    conversation_id: active_conv_id.clone(),
+                                    total_ms: Some(elapsed_so_far),
+                                    extraction_source: Some(output.extraction_source.clone()),
+                                    has_envelope: Some(has_envelope),
+                                });
+                            bridge_refusal_nudges_used += 1;
+                            proto_attempt += 1;
+                            if let Some(tx) = &status_tx {
+                                let _ = tx
+                                    .send(TurnStatusEvent::ProtocolRetry {
+                                        attempt: proto_attempt,
+                                        code: WebProtocolErrorCode::CannedRefusal,
+                                    })
+                                    .await;
+                            }
+                            current_prompt =
+                                build_assistant_bridge_refusal_retry_prompt(&declared_tool_names);
+                            continue;
+                        }
                         let output_tokens = count_tokens(&content);
                         let usage = TokenUsageEstimate {
                             input_tokens,
@@ -2897,6 +2959,22 @@ impl WebTurnEngine {
                                     tokio::time::sleep(Duration::from_millis(delay_ms)).await;
                                 }
                                 current_prompt = round_prompt.clone();
+                                continue;
+                            }
+                            if is_assistant
+                                && has_tool_executor
+                                && !req.normalized.structured_json_output
+                                && code != WebProtocolErrorCode::CannedRefusal
+                                && bridge_refusal_nudges_used == 0
+                                && is_bridge_capability_refusal(
+                                    &output.raw_response,
+                                    &declared_tool_names,
+                                )
+                            {
+                                bridge_refusal_nudges_used += 1;
+                                current_prompt = build_assistant_bridge_refusal_retry_prompt(
+                                    &declared_tool_names,
+                                );
                                 continue;
                             }
                             if is_assistant {
@@ -4135,6 +4213,75 @@ mod tests {
         assert!(sent[1].force_reload_conversation);
         assert_eq!(sent[0].prompt, sent[1].prompt);
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn assistant_bridge_capability_refusal_nudges_model_into_emitting_read_file_call() {
+        for first_resp in [
+            // Ca 1: Thiếu [[RESP]] (ProtocolError) + phủ nhận read_file (y hệt rp_cdb5e9c6)
+            "Đại ca, hiện tại trong môi trường này mình **không có công cụ `read_file` hay quyền truy cập trực tiếp vào đĩa cục bộ**, nên không thể tự đọc lại file.",
+            // Ca 2: Đã bọc [[RESP]] (FinalAnswer) + phủ nhận read_file (y hệt rp_22c7dc1b)
+            "[[RESP]]\nĐại ca, hiện tại trong môi trường này mình không có công cụ `read_file` hay quyền truy cập trực tiếp vào đĩa cục bộ.\n[[/RESP]]",
+        ] {
+            let tmp = std::env::temp_dir().join(format!("codex-hub-asst-brref-{}", Uuid::new_v4()));
+            let captured = Arc::new(Mutex::new(Vec::new()));
+            let adapter = Arc::new(ScriptedAssistantAdapter {
+                provider: ProviderId::Gemini,
+                responses: Mutex::new(std::collections::VecDeque::from([
+                    Ok(first_resp.into()),
+                    Ok("[[RESP]]\n[[CALL]]{\"name\":\"read_file\",\"arguments\":{\"path\":\"src/Core/AQQuotaEngine.m\"}}[[/CALL]]\n[[/RESP]]".into()),
+                ])),
+                captured: Arc::clone(&captured),
+            });
+            let engine = build_assistant_engine(&tmp, adapter);
+            let payload = json!({
+                "model": "gemini/auto",
+                "metadata": { "thread_id": "assistant:brref-1" },
+                "tools": [
+                    {
+                        "type": "function",
+                        "name": "read_file",
+                        "description": "Đọc tệp văn bản",
+                        "parameters": {
+                            "type": "object",
+                            "required": ["path"],
+                            "properties": { "path": { "type": "string" } }
+                        }
+                    }
+                ],
+                "input": "Tự đọc lại src/Core/AQQuotaEngine.m để kiểm chứng giúp mình"
+            });
+            let normalized =
+                hub_protocol::CodexPayloadNormalizer::normalize(&payload).expect("norm");
+            let out = engine
+                .execute_turn(
+                    TurnExecutionRequest {
+                        turn_id: "t-brref-1".into(),
+                        normalized,
+                        explicit_profile_id: None,
+                        reasoning_effort: None,
+                        retain_surface: true,
+                        raw_passthrough: false,
+                        client_type: TurnClientType::Assistant,
+                    },
+                    None,
+                )
+                .await
+                .expect("should nudge into read_file call");
+            match out {
+                TurnOutcome::ToolCalls { calls, .. } => {
+                    assert_eq!(calls.len(), 1);
+                    assert_eq!(calls[0].name, "read_file");
+                }
+                other => panic!("expected ToolCalls(read_file), got: {other:?}"),
+            }
+            let sent = captured.lock().unwrap().clone();
+            assert_eq!(sent.len(), 2);
+            assert!(sent[1].prompt.contains("ĐANG kết nối trực tiếp với cầu nối Codex Hub"));
+            assert!(sent[1].prompt.contains("read_file"));
+            assert!(!sent[1].force_reload_conversation);
+            let _ = fs::remove_dir_all(&tmp);
+        }
     }
 
     #[tokio::test]

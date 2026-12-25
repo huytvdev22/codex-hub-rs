@@ -546,7 +546,7 @@ impl HumanInteractionDriver {
                     buttons: 0,
                     click_count: 1,
                 },
-                Duration::from_millis(500),
+                timeout.max(Duration::from_millis(1_500)),
             )
             .await;
         press_res?;

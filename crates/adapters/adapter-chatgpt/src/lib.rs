@@ -517,6 +517,8 @@ pub(crate) async fn submit_chatgpt_prompt_verified(
         serde_json::to_string(CHATGPT_COMPOSER).unwrap_or_else(|_| "\"\"".to_string());
 
     let mut click_attempted = false;
+    let mut cdp_click_dispatched_uncertain = false;
+    let mut had_composer_text_before_click = false;
     let mut next_stage = 0u8; // 0 = CDP click, 1 = DOM .click(), 2 = focus + Enter, 3 = chỉ quan sát
     let mut last_dispatch_at: Option<Instant> = None;
     let mut saw_pre_submit_busy = false;
@@ -539,6 +541,19 @@ pub(crate) async fn submit_chatgpt_prompt_verified(
                     message: limit_msg,
                 });
             }
+        }
+
+        if state.composer_text_len > 0 {
+            had_composer_text_before_click = true;
+        }
+        if !click_attempted
+            && cdp_click_dispatched_uncertain
+            && (state.user_count > baseline_user_count
+                || (had_composer_text_before_click
+                    && state.composer_text_len == 0
+                    && state.stop_visible))
+        {
+            click_attempted = true;
         }
 
         if is_chatgpt_submit_confirmed(
@@ -582,6 +597,8 @@ pub(crate) async fn submit_chatgpt_prompt_verified(
                             next_stage = 1;
                         }
                         Err(_) => {
+                            // Ghi nhận đã gọi click thật lên nút Send đang bật (tránh hiểu nhầm busy nếu mouseReleased timeout sau khi React đã submit).
+                            cdp_click_dispatched_uncertain = true;
                             // Không đợi 2.5s khi CDP click trượt — chuyển ngay sang DOM .click().
                             next_stage = 1;
                             continue;

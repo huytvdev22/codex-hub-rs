@@ -91,12 +91,12 @@ pub fn build_assistant_protocol_for_tools(
         };
         let (bridge_intro, cap_note) = if has_read_file {
             (
-                "Mình dùng ứng dụng Trợ lý cục bộ (Desktop/Telegram) làm cầu nối gọi các công cụ cục bộ (bao gồm `read_file` đọc tệp trên máy) và các công cụ MCP đã liệt kê bên dưới:",
+                "Mình dùng ứng dụng Trợ lý cục bộ (Codex Hub) làm cầu nối gọi các công cụ cục bộ (bao gồm `read_file` đọc tệp trên máy) và các công cụ MCP đã liệt kê bên dưới:",
                 "phiên này có sẵn `read_file` để đọc tệp văn bản trên máy nhưng chưa bật chạy shell hay sửa file cục bộ",
             )
         } else {
             (
-                "Mình dùng ứng dụng Trợ lý cục bộ (Telegram) làm cầu nối gọi các công cụ MCP đã liệt kê bên dưới:",
+                "Mình dùng ứng dụng Trợ lý cục bộ (Codex Hub) làm cầu nối gọi các công cụ MCP đã liệt kê bên dưới:",
                 "phiên này không hỗ trợ chạy shell hay sửa file cục bộ",
             )
         };
@@ -138,7 +138,7 @@ pub fn build_assistant_protocol_for_tools(
     };
     format!(
         "Lưu ý:\n\
-Mình dùng ứng dụng Trợ lý cục bộ (Telegram) làm cầu nối thực thi lệnh trên máy của mình:\n\
+Mình dùng ứng dụng Trợ lý cục bộ (Codex Hub) làm cầu nối thực thi lệnh trên máy của mình:\n\
 1. **Mọi câu trả lời** (cả lúc gọi công cụ lẫn lúc trả lời cuối) **BẮT BUỘC** bọc trọn trong ĐÚNG 1 codeblock 4-backtick ````markdown ... ```` (để giao diện web giữ nguyên raw Markdown, link tương đối và không tự render thành HTML/widget), bên trong có đúng 1 cặp `[[RESP]]` và `[[/RESP]]` trên dòng riêng. Không viết bất kỳ ký tự nào bên ngoài codeblock 4-backtick này.\n\
 2. Khi cần thao tác máy, {edit_scope}, truy cập URL/web bị hạn chế, hoặc gọi MCP cục bộ (kể cả `Deferred`): **đừng bảo mình tự chạy tay hay từ chối**, và **ĐỪNG dùng MCP/Connectors của web** (`Automations`, `Plugin_Management`). Gửi ngay lệnh trong `[[RESP]]...[[/RESP]]` (không viết lời dẫn ngoài lề); ứng dụng trên máy mình sẽ chạy hộ và trả `[[RESULT]]` (không giới hạn lượt):\n\
    - Về `[[STEP]]` đặt ngay trên `[[CALL]]`: với **tác vụ nhiều phần hoặc cần sửa từ 2 file trở lên**, **BẮT BUỘC** tạo checklist GFM (3–8 mục) ngay từ lượt đầu hoặc ngay sau khi khảo sát xong: `- [x]` đã xong, `- [ ]` đang làm/chờ (và cập nhật khi chuyển mục bằng cách gửi lại danh sách hoặc `[[STEP]]step: N[[/STEP]]`). Chỉ các tác vụ ngắn 1–2 lệnh mới dùng 1 dòng trần `[[STEP]]Mô tả ngắn đang làm gì[[/STEP]]`.\n\
@@ -225,6 +225,41 @@ pub fn build_assistant_format_retry_prompt(
         .unwrap_or_default();
     format!(
         "Phản hồi vừa rồi chưa đọc được do lỗi định dạng [{code:?}]: {message}{hint_part}\n\nHãy bọc toàn bộ phản hồi trong ĐÚNG 1 codeblock 4-backtick ````markdown chứa đúng 1 cặp `[[RESP]]`...`[[/RESP]]`:\n````markdown\n[[RESP]]\n... gọi [[CALL]] / [[PATCH]], HOẶC câu trả lời Markdown ...\n[[/RESP]]\n````"
+    )
+}
+
+/// Prompt nắn model khi phủ nhận nhầm công cụ cầu nối cục bộ đang bật (ví dụ báo "không có `read_file`").
+pub fn build_assistant_bridge_refusal_retry_prompt(available_bridge_tools: &[&str]) -> String {
+    let preferred = [
+        "read_file",
+        "session_search",
+        "exec_command",
+        "apply_patch",
+        "tool_search",
+    ];
+    let mut picked: Vec<&str> = Vec::new();
+    for p in preferred {
+        if available_bridge_tools.iter().any(|t| {
+            let bare = t.trim().strip_prefix("functions.").unwrap_or(t.trim());
+            bare.eq_ignore_ascii_case(p)
+        }) {
+            picked.push(p);
+        }
+    }
+    if picked.is_empty() {
+        for t in available_bridge_tools.iter().take(5) {
+            picked.push(t.trim());
+        }
+    }
+    let tools_csv = picked.join(", ");
+    format!(
+        "Phiên này ĐANG kết nối trực tiếp với cầu nối Codex Hub trên máy mình và bạn ĐANG CÓ sẵn các công cụ cục bộ: {tools_csv}.\n\
+Bạn không truy cập đĩa trực tiếp từ trình duyệt mà gửi lệnh qua cầu nối: hãy xuất ngay thẻ `[[CALL]]{{\"name\":\"read_file\",\"arguments\":{{\"path\":\"...\"}}}}[[/CALL]]` (hoặc `session_search` nếu cần tra lịch sử) bên trong ĐÚNG 1 codeblock 4-backtick ````markdown chứa cặp `[[RESP]]`...`[[/RESP]]` trên dòng riêng. Ứng dụng trên máy mình sẽ đọc tệp thật và trả `[[RESULT]]` cho bạn ngay:\n\
+````markdown\n\
+[[RESP]]\n\
+[[CALL]]{{\"name\":\"read_file\",\"arguments\":{{\"path\":\"<đường_dẫn_tệp>\"}}}}[[/CALL]]\n\
+[[/RESP]]\n\
+````"
     )
 }
 

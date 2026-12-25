@@ -28,16 +28,16 @@ pub use assistant_prompt::{
     MAX_ASSISTANT_HISTORY_TOOL_OUTPUT_CHARS, MAX_ASSISTANT_PRIOR_HISTORY_CHARS,
 };
 pub use assistant_templates::{
-    build_assistant_format_retry_prompt, build_assistant_protocol,
-    build_assistant_protocol_for_tools, build_assistant_protocol_with_capabilities,
-    build_assistant_repeated_failed_tool_prompt, build_assistant_structured_json_protocol,
-    format_internal_bridge_followup_prompt, ASSISTANT_CONVERSATION_HINT,
-    ASSISTANT_CONVERSATION_NO_PATCH_HINT, ASSISTANT_CONVERSATION_TEXT_ONLY_HINT,
-    ASSISTANT_IMAGE_ATTACHMENT_HINT, ASSISTANT_MCP_TOOL_RESULT_HEADER,
-    ASSISTANT_MCP_TOOL_TURN_ANCHOR, ASSISTANT_TOOL_ERROR_HEADER, ASSISTANT_TOOL_RESULT_HEADER,
-    ASSISTANT_TOOL_TURN_ANCHOR, ASSISTANT_USER_INPUT_HEADER,
+    build_assistant_bridge_refusal_retry_prompt, build_assistant_format_retry_prompt,
+    build_assistant_protocol, build_assistant_protocol_for_tools,
+    build_assistant_protocol_with_capabilities, build_assistant_repeated_failed_tool_prompt,
+    build_assistant_structured_json_protocol, format_internal_bridge_followup_prompt,
+    ASSISTANT_CONVERSATION_HINT, ASSISTANT_CONVERSATION_NO_PATCH_HINT,
+    ASSISTANT_CONVERSATION_TEXT_ONLY_HINT, ASSISTANT_IMAGE_ATTACHMENT_HINT,
+    ASSISTANT_MCP_TOOL_RESULT_HEADER, ASSISTANT_MCP_TOOL_TURN_ANCHOR, ASSISTANT_TOOL_ERROR_HEADER,
+    ASSISTANT_TOOL_RESULT_HEADER, ASSISTANT_TOOL_TURN_ANCHOR, ASSISTANT_USER_INPUT_HEADER,
 };
-pub use canned_refusal::is_web_canned_refusal;
+pub use canned_refusal::{is_bridge_capability_refusal, is_web_canned_refusal};
 pub use markdown::html_to_clean_markdown;
 pub use normalizer::CodexPayloadNormalizer;
 pub use parser::{

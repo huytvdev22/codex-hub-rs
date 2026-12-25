@@ -301,9 +301,54 @@ pub fn summarize_message_tool_activity(
     }
 }
 
+fn compact_tool_target_for_summary(name: &str, raw_target: &str) -> String {
+    let trimmed = raw_target.trim();
+    let is_file_tool = matches!(
+        name.to_ascii_lowercase().as_str(),
+        "read_file" | "apply_patch" | "write_file" | "edit_file" | "view_image"
+    );
+    let looks_like_path = (trimmed.starts_with('/') || trimmed.starts_with("~/"))
+        && !trimmed.contains(char::is_whitespace)
+        && !trimmed.contains('|')
+        && !trimmed.contains(';')
+        && !trimmed.contains("&&");
+
+    let compact = if is_file_tool || looks_like_path {
+        let normalized = trimmed.replace('\\', "/");
+        let without_trailing = normalized.trim_end_matches('/');
+        let parts: Vec<&str> = without_trailing
+            .split('/')
+            .filter(|p| !p.is_empty())
+            .collect();
+        if parts.len() >= 2 {
+            format!("{}/{}", parts[parts.len() - 2], parts[parts.len() - 1])
+        } else if let Some(last) = parts.last() {
+            (*last).to_string()
+        } else {
+            without_trailing.to_string()
+        }
+    } else {
+        trimmed.split_whitespace().collect::<Vec<_>>().join(" ")
+    };
+
+    if compact.chars().count() <= 48 {
+        return compact;
+    }
+    if is_file_tool || looks_like_path {
+        let chars: Vec<char> = compact.chars().collect();
+        let head: String = chars.iter().take(18).collect();
+        let tail: String = chars.iter().skip(chars.len().saturating_sub(27)).collect();
+        format!("{head}…{tail}")
+    } else {
+        let head: String = compact.chars().take(45).collect();
+        format!("{head}...")
+    }
+}
+
 fn format_tool_events_compact(tools: &[Value]) -> Option<String> {
-    let mut items = Vec::new();
-    for ev in tools.iter().take(5) {
+    let mut grouped: Vec<(String, usize)> = Vec::new();
+    let mut total_calls = 0usize;
+    for ev in tools {
         let name = ev
             .get("toolName")
             .or_else(|| ev.get("tool_name"))
@@ -313,34 +358,43 @@ fn format_tool_events_compact(tools: &[Value]) -> Option<String> {
         if name.is_empty() {
             continue;
         }
+        total_calls += 1;
         let ok = ev.get("ok").and_then(Value::as_bool).unwrap_or(true);
         let target = ev
             .get("target")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(|s| {
-                if s.chars().count() > 48 {
-                    let h: String = s.chars().take(45).collect();
-                    format!("{h}...")
-                } else {
-                    s.to_string()
-                }
-            });
-        let label = match target {
+            .map(|s| compact_tool_target_for_summary(name, s));
+        let base_label = match target {
             Some(t) => format!("{name}({t})"),
             None => name.to_string(),
         };
-        if ok {
-            items.push(label);
+        let label = if ok {
+            base_label
         } else {
-            items.push(format!("{label} [ERR]"));
+            format!("{base_label} [ERR]")
+        };
+        if let Some((_, count)) = grouped.iter_mut().find(|(k, _)| k == &label) {
+            *count += 1;
+        } else {
+            grouped.push((label, 1));
         }
     }
-    if items.is_empty() {
+    if grouped.is_empty() {
         return None;
     }
-    let extra = tools.len().saturating_sub(items.len());
+    let mut items = Vec::new();
+    let mut included_calls = 0usize;
+    for (label, count) in grouped.iter().take(5) {
+        included_calls += *count;
+        if *count > 1 {
+            items.push(format!("{label} ×{count}"));
+        } else {
+            items.push(label.clone());
+        }
+    }
+    let extra = total_calls.saturating_sub(included_calls);
     if extra > 0 {
         Some(format!("tools: {}, +{extra}", items.join(", ")))
     } else {
@@ -921,5 +975,68 @@ pub async fn execute_cronjob_manage(
             }
         }
         other => Err(format!("action `{other}` không hợp lệ cho cronjob_manage.")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn compacts_file_paths_and_deduplicates_repeated_tool_events() {
+        let events = vec![
+            json!({
+                "toolName": "read_file",
+                "target": "/Users/huytv/IdeaProjects/6.sync-photo/src/ScreenRecorderService.m",
+                "ok": true
+            }),
+            json!({
+                "toolName": "read_file",
+                "target": "/Users/huytv/IdeaProjects/6.sync-photo/src/ScreenRecorderService.m",
+                "ok": true
+            }),
+            json!({
+                "toolName": "read_file",
+                "target": "/Users/huytv/IdeaProjects/6.sync-photo/src/ScreenRecorderService.m",
+                "ok": true
+            }),
+            json!({
+                "toolName": "read_file",
+                "target": "/Users/huytv/IdeaProjects/6.sync-photo/src/AppDelegate.m",
+                "ok": true
+            }),
+            json!({
+                "toolName": "exec_command",
+                "target": "grep -nE 'stopRecording|isStopping'   src/ScreenRecorderService.m",
+                "ok": true
+            }),
+            json!({
+                "toolName": "read_file",
+                "target": "/Users/huytv/IdeaProjects/6.sync-photo/src/VeryLongComponentSubDirectoryName/ScreenRecorderSessionManagerHelperController.m",
+                "ok": false
+            }),
+        ];
+        let summary = format_tool_events_compact(&events).expect("summary must exist");
+        assert!(
+            summary.contains("read_file(src/ScreenRecorderService.m) ×3"),
+            "got: {summary}"
+        );
+        assert!(
+            summary.contains("read_file(src/AppDelegate.m)"),
+            "got: {summary}"
+        );
+        assert!(
+            summary.contains("VeryLongComponentS…"),
+            "must use middle ellipsis on long path, got: {summary}"
+        );
+        assert!(
+            summary.contains("Controller.m) [ERR]"),
+            "must preserve filename tail on long path, got: {summary}"
+        );
+        assert!(
+            !summary.contains("/Users/huytv/IdeaProjects/6.sync-photo"),
+            "must strip verbose absolute prefix, got: {summary}"
+        );
     }
 }
