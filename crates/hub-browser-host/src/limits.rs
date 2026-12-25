@@ -110,6 +110,24 @@ pub fn is_active_blocked_record(
     true
 }
 
+/// Kiểm tra bản ghi `LimitStatus::SignedOut` trong `limits-state.json` còn hiệu lực hay không:
+/// nếu profile đã được xác nhận `SignedIn` mới hơn (`meta.updated_at_ms > rec.checked_at_ms`),
+/// bản ghi `SignedOut` cũ được coi là lỗi thời (stale) và không đè trạng thái mới.
+pub fn is_active_signed_out_record(
+    rec: &ProfileLimitRecord,
+    meta: &crate::profile::ProfileMeta,
+) -> bool {
+    if rec.status != LimitStatus::SignedOut {
+        return false;
+    }
+    if meta.auth_status == crate::profile::ProfileAuthStatus::SignedIn
+        && meta.updated_at_ms > rec.checked_at_ms
+    {
+        return false;
+    }
+    true
+}
+
 /// Phân loại trạng thái hạn mức kết hợp cả danh sách `buckets` có cấu trúc (ngưỡng cảnh báo 80%).
 pub fn classify_limit_status_with_buckets(
     exhausted: bool,
@@ -848,5 +866,63 @@ mod tests {
             parse_quota_reset_at_ms_with_tz_offset("Resets at 12:50 PM", exact_0527, plus7),
             Some(exact_0527 + 23 * 60_000)
         );
+    }
+
+    #[test]
+    fn detects_active_vs_stale_signed_out_limit_record() {
+        let base_meta = crate::profile::ProfileMeta {
+            id: "main".into(),
+            provider: ProviderId::Gemini,
+            display_name: "Main".into(),
+            disabled: false,
+            auth_status: crate::profile::ProfileAuthStatus::SignedOut,
+            created_at_ms: 0,
+            updated_at_ms: 1_000,
+            last_used_at_ms: None,
+            session_refresh_reminder_at_ms: None,
+            prefer_headed: false,
+        };
+        let signed_out_rec = ProfileLimitRecord {
+            provider: ProviderId::Gemini,
+            profile_id: "main".into(),
+            status: LimitStatus::SignedOut,
+            plan_name: None,
+            reset_at_ms: None,
+            summary: "signed out".into(),
+            checked_at_ms: 2_000,
+            model_cooldowns: BTreeMap::new(),
+            buckets: Vec::new(),
+            source_url: None,
+            source_kind: None,
+            scope_note: None,
+            provider_updated_text: None,
+            last_error: None,
+        };
+
+        // 1. LimitStatus::SignedOut + meta.auth_status == SignedOut -> true.
+        assert!(is_active_signed_out_record(&signed_out_rec, &base_meta));
+
+        // 2. LimitStatus::SignedOut mới hơn (2_000) meta SignedIn (1_000) -> true.
+        let mut older_signed_in = base_meta.clone();
+        older_signed_in.auth_status = crate::profile::ProfileAuthStatus::SignedIn;
+        older_signed_in.updated_at_ms = 1_000;
+        assert!(is_active_signed_out_record(
+            &signed_out_rec,
+            &older_signed_in
+        ));
+
+        // 3. meta SignedIn mới hơn (3_000) LimitStatus::SignedOut cũ (2_000) -> false (stale).
+        let mut newer_signed_in = base_meta;
+        newer_signed_in.auth_status = crate::profile::ProfileAuthStatus::SignedIn;
+        newer_signed_in.updated_at_ms = 3_000;
+        assert!(!is_active_signed_out_record(
+            &signed_out_rec,
+            &newer_signed_in
+        ));
+
+        // 4. LimitStatus::Ok -> false.
+        let mut ok_rec = signed_out_rec;
+        ok_rec.status = LimitStatus::Ok;
+        assert!(!is_active_signed_out_record(&ok_rec, &newer_signed_in));
     }
 }

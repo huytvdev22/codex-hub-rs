@@ -287,8 +287,10 @@ impl GeminiAdapter {
             return Err(HubError::AuthRequired {
                 provider: ProviderId::Gemini,
                 profile_id: surface.profile_id.clone(),
-                message: "Chưa đăng nhập Gemini. Hãy chạy `codex-hub profiles login gemini main`."
-                    .to_string(),
+                message: format!(
+                    "Chưa đăng nhập Gemini. Hãy chạy `codex-hub profiles login gemini {}`.",
+                    surface.profile_id
+                ),
             });
         }
 

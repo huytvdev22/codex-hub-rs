@@ -143,18 +143,26 @@ export function DashboardPage({
     void loadChartHistory();
   }, [loadChartHistory]);
 
-  // Tự làm mới dữ liệu biểu đồ khi cửa sổ lấy lại focus (throttle 5s).
+  // Tự làm mới snapshot tức thì (throttle 400ms) và biểu đồ (throttle 5s) khi cửa sổ lấy lại focus.
   const lastFocusRefreshRef = useRef<number>(0);
+  const lastSnapFocusRefreshRef = useRef<number>(0);
   useEffect(() => {
     const onFocus = () => {
       const now = Date.now();
+      if (!gatewayStartupError && now - lastSnapFocusRefreshRef.current >= 400) {
+        lastSnapFocusRefreshRef.current = now;
+        void hubApi
+          .getDashboardSnapshot()
+          .then((next) => setSnap(next))
+          .catch(() => {});
+      }
       if (now - lastFocusRefreshRef.current < 5000) return;
       lastFocusRefreshRef.current = now;
       void loadChartHistory();
     };
     window.addEventListener("focus", onFocus);
     return () => window.removeEventListener("focus", onFocus);
-  }, [loadChartHistory]);
+  }, [gatewayStartupError, loadChartHistory]);
 
   // Ghi nhận chuỗi RAM/CPU live (ring buffer 45 mẫu gần nhất) mỗi khi nhận SSE snapshot.
   useEffect(() => {

@@ -13,8 +13,8 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use hub_browser_host::{
     default_login_url, detect_available_browsers, download_chrome_for_testing,
-    is_active_blocked_record, CftPlatform, LimitStatus, ProfileAuthStatus, ProfileLimitRecord,
-    ProfileMeta, ProfileStore,
+    is_active_blocked_record, is_active_signed_out_record, CftPlatform, LimitStatus,
+    ProfileAuthStatus, ProfileLimitRecord, ProfileMeta, ProfileStore,
 };
 use hub_core::{BrowserWindowMode, HubConfig, HubError, ProviderId};
 use hub_turn_engine::TurnTraceRecord;
@@ -104,7 +104,7 @@ pub(crate) fn resolve_effective_profile_status(
     } else if is_blocked {
         "blocked"
     } else if meta.auth_status == ProfileAuthStatus::SignedOut
-        || lim.is_some_and(|r| r.status == LimitStatus::SignedOut)
+        || lim.is_some_and(|r| is_active_signed_out_record(r, meta))
     {
         "signed_out"
     } else if is_exhausted {
@@ -332,12 +332,22 @@ pub async fn admin_login_profile(
         });
     };
     let url = default_login_url(provider);
+    let uses_webview = HubConfig::load_or_default(&state.hub_home)
+        .unwrap_or_default()
+        .browser_engine
+        .uses_native_webview(provider);
     match host.start_managed_login(provider, &profile_id, url).await {
         Ok(()) => Json(AdminActionResponse {
             ok: true,
-            message: format!(
-                "Đã mở Chrome đăng nhập cho '{provider}/{profile_id}'. Đăng nhập xong hãy bấm 'Hoàn tất & Đóng Chrome' (hoặc đóng Chrome bằng Cmd+Q)."
-            ),
+            message: if uses_webview {
+                format!(
+                    "Đã mở cửa sổ đăng nhập cho '{provider}/{profile_id}'. Đăng nhập xong chỉ cần đóng cửa sổ, trạng thái sẽ tự động cập nhật."
+                )
+            } else {
+                format!(
+                    "Đã mở Chrome đăng nhập cho '{provider}/{profile_id}'. Đăng nhập xong hãy đóng Chrome (Cmd+Q / X) hoặc bấm 'Hoàn tất'."
+                )
+            },
             count: None,
         })
         .into_response(),
@@ -363,18 +373,17 @@ pub async fn admin_complete_login_profile(
         if let Err(err) = host.complete_managed_login(provider, &profile_id).await {
             return error_response(&err);
         }
-    } else {
-        let store = ProfileStore::new(&state.hub_home);
-        let _ = store.set_auth_status(provider, &profile_id, ProfileAuthStatus::SignedIn);
-        let _ = store.touch_last_used(provider, &profile_id);
     }
+    let store = ProfileStore::new(&state.hub_home);
+    let _ = store.set_auth_status(provider, &profile_id, ProfileAuthStatus::SignedIn);
+    let _ = store.touch_last_used(provider, &profile_id);
     let _ = state
         .engine
         .limits()
         .clear_auth_signed_out(provider, &profile_id, unix_now_ms());
     Json(AdminActionResponse {
         ok: true,
-        message: "Đã đóng cửa sổ Chrome đăng nhập và lưu phiên thành công.".to_string(),
+        message: "Đã đóng cửa sổ đăng nhập và lưu phiên thành công.".to_string(),
         count: None,
     })
     .into_response()
@@ -741,6 +750,39 @@ mod tests {
         assert_eq!(
             resolve_effective_profile_status(&meta, Some(&cd_lim), false, now),
             ("cooldown", Some(now + 30_000), false, true)
+        );
+    }
+
+    #[test]
+    fn resolves_stale_vs_active_signed_out_status() {
+        let now = 10_000;
+        let so_lim = sample_limit(LimitStatus::SignedOut, None, &[]); // checked_at_ms = 1_000
+
+        // 1. meta SignedIn mới hơn (5_000) bản ghi LimitStatus::SignedOut cũ (1_000) -> ready
+        let mut newer_meta = sample_meta();
+        newer_meta.auth_status = ProfileAuthStatus::SignedIn;
+        newer_meta.updated_at_ms = 5_000;
+        assert_eq!(
+            resolve_effective_profile_status(&newer_meta, Some(&so_lim), false, now),
+            ("ready", None, false, false)
+        );
+
+        // 2. meta SignedIn cũ hơn (500) bản ghi LimitStatus::SignedOut mới (1_000) -> signed_out
+        let mut older_meta = sample_meta();
+        older_meta.auth_status = ProfileAuthStatus::SignedIn;
+        older_meta.updated_at_ms = 500;
+        assert_eq!(
+            resolve_effective_profile_status(&older_meta, Some(&so_lim), false, now),
+            ("signed_out", None, false, false)
+        );
+
+        // 3. meta SignedOut + LimitStatus::Ok -> signed_out
+        let mut signed_out_meta = sample_meta();
+        signed_out_meta.auth_status = ProfileAuthStatus::SignedOut;
+        let ok_lim = sample_limit(LimitStatus::Ok, None, &[]);
+        assert_eq!(
+            resolve_effective_profile_status(&signed_out_meta, Some(&ok_lim), false, now),
+            ("signed_out", None, false, false)
         );
     }
 }

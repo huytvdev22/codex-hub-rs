@@ -1143,6 +1143,11 @@ impl WebTurnEngine {
                             &preview_text(&err.to_string(), 240),
                             now_ms,
                         );
+                        let _ = store.set_auth_status(
+                            provider,
+                            &selected_profile,
+                            hub_browser_host::ProfileAuthStatus::SignedOut,
+                        );
                     }
                     return Err(err);
                 }
@@ -1214,6 +1219,11 @@ impl WebTurnEngine {
                             &pid,
                             &preview_text(&err.to_string(), 240),
                             unix_now_ms(),
+                        );
+                        let _ = store.set_auth_status(
+                            provider,
+                            &pid,
+                            hub_browser_host::ProfileAuthStatus::SignedOut,
                         );
                     }
                     tracing::warn!(%provider, profile_id = %pid, %err, "Bỏ qua profile lỗi khi quét models");
@@ -1345,6 +1355,12 @@ impl WebTurnEngine {
                         &selected_profile,
                         &preview_text(&msg, 240),
                         unix_now_ms(),
+                    );
+                    let store = hub_browser_host::ProfileStore::new(self.telemetry.hub_home());
+                    let _ = store.set_auth_status(
+                        provider,
+                        &selected_profile,
+                        hub_browser_host::ProfileAuthStatus::SignedOut,
                     );
                 }
                 return Err(err);

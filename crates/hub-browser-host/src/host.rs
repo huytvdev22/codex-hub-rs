@@ -2,6 +2,7 @@
 //! hỗ trợ chuyển đổi nóng `HeadlessNew` ↔ `Headed`, `FreshSurfacePool` và `RamGuard`.
 
 use crate::bundle::PortableWebviewCookie;
+use crate::limits::LimitStore;
 use crate::locator::select_best_browser;
 use crate::pool::{
     FreshSurfaceEntry, FreshSurfaceIdentity, FreshSurfacePool, DEFAULT_FRESH_POOL_TTL_MS,
@@ -171,6 +172,7 @@ pub trait ManagedBrowserController: BrowserSurfaceHost + Send + Sync {
 pub struct ManagedChromeHost {
     config: ManagedChromeHostConfig,
     profiles: ProfileStore,
+    limits: LimitStore,
     ram_guard: RamGuard,
     state: Mutex<HostState>,
     /// Các cửa sổ Chrome `Headed` đang mở chờ người dùng đăng nhập thủ công.
@@ -182,6 +184,7 @@ pub struct ManagedChromeHost {
 impl ManagedChromeHost {
     pub fn new(config: ManagedChromeHostConfig) -> Self {
         let profiles = ProfileStore::new(&config.hub_home);
+        let limits = LimitStore::new(&config.hub_home);
         let ram_guard = match &config.memory_probe {
             Some(probe) => RamGuard::new(config.hub_config.low_resource.clone(), Arc::clone(probe)),
             None => RamGuard::system_default(config.hub_config.low_resource.clone()),
@@ -191,6 +194,7 @@ impl ManagedChromeHost {
         Self {
             config,
             profiles,
+            limits,
             ram_guard,
             state: Mutex::new(HostState {
                 processes: HashMap::new(),
@@ -341,8 +345,18 @@ impl ManagedChromeHost {
         Ok(())
     }
 
+    fn mark_login_completed(&self, provider: ProviderId, profile_id: &str) {
+        let _ = self
+            .profiles
+            .set_auth_status(provider, profile_id, ProfileAuthStatus::SignedIn);
+        let _ = self.profiles.touch_last_used(provider, profile_id);
+        let _ = self
+            .limits
+            .clear_auth_signed_out(provider, profile_id, unix_now_ms());
+    }
+
     /// Kiểm tra xem cửa sổ Chrome đăng nhập của profile có còn đang mở hay không.
-    /// Nếu user đã tự đóng Chrome (`Cmd+Q`), tự gỡ tiến trình, đánh dấu `Authenticated` và trả về `false`.
+    /// Nếu user đã tự đóng Chrome (`Cmd+Q`), tự gỡ tiến trình, đánh dấu `SignedIn`, xóa cờ `SignedOut` cũ và trả về `false`.
     pub async fn is_login_in_progress(&self, provider: ProviderId, profile_id: &str) -> bool {
         let key = ProfileKey::new(provider, profile_id);
         let exited = {
@@ -359,10 +373,7 @@ impl ManagedChromeHost {
             }
         };
         if exited {
-            let _ =
-                self.profiles
-                    .set_auth_status(provider, profile_id, ProfileAuthStatus::SignedIn);
-            let _ = self.profiles.touch_last_used(provider, profile_id);
+            self.mark_login_completed(provider, profile_id);
             return false;
         }
         true
@@ -379,6 +390,7 @@ impl ManagedChromeHost {
             let mut logins = self.login_processes.lock().await;
             logins.remove(&key)
         };
+        let had_login_process = child_opt.is_some();
         let was_running = if let Some(mut child) = child_opt {
             if matches!(child.try_wait(), Ok(None)) {
                 #[cfg(unix)]
@@ -403,11 +415,8 @@ impl ManagedChromeHost {
             false
         };
 
-        if self.profiles.get_profile(provider, profile_id)?.is_some() {
-            let _ =
-                self.profiles
-                    .set_auth_status(provider, profile_id, ProfileAuthStatus::SignedIn);
-            let _ = self.profiles.touch_last_used(provider, profile_id);
+        if had_login_process && self.profiles.get_profile(provider, profile_id)?.is_some() {
+            self.mark_login_completed(provider, profile_id);
         }
         Ok(was_running)
     }
@@ -1700,12 +1709,49 @@ mod tests {
         host.profiles()
             .create_profile(ProviderId::Gemini, "main", Some("Main"))
             .expect("profile");
+        host.profiles()
+            .set_auth_status(ProviderId::Gemini, "main", ProfileAuthStatus::SignedOut)
+            .expect("signed out meta");
+        host.limits
+            .record_auth_signed_out(ProviderId::Gemini, "main", "expired", 1_000)
+            .expect("signed out limit");
+
         assert!(!host.is_login_in_progress(ProviderId::Gemini, "main").await);
+        // Không có tiến trình login nào đang mở -> trả false và KHÔNG ghi đè SignedOut.
         let was_running = host
             .complete_managed_login(ProviderId::Gemini, "main")
             .await
             .expect("complete");
         assert!(!was_running);
+        assert_eq!(
+            host.profiles()
+                .get_profile(ProviderId::Gemini, "main")
+                .expect("get")
+                .expect("some")
+                .auth_status,
+            ProfileAuthStatus::SignedOut
+        );
+        assert!(host
+            .limits
+            .is_signed_out(ProviderId::Gemini, "main")
+            .expect("still signed out"));
+
+        // Khi hoàn tất đăng nhập -> meta chuyển SignedIn và limits-state xóa SignedOut về Ok.
+        host.mark_login_completed(ProviderId::Gemini, "main");
+        assert_eq!(
+            host.profiles()
+                .get_profile(ProviderId::Gemini, "main")
+                .expect("get")
+                .expect("some")
+                .auth_status,
+            ProfileAuthStatus::SignedIn
+        );
+        let rec = host
+            .limits
+            .get_record(ProviderId::Gemini, "main")
+            .expect("get lim")
+            .expect("some lim");
+        assert_eq!(rec.status, crate::limits::LimitStatus::Ok);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 

@@ -450,7 +450,10 @@ impl ProfileFailoverCoordinator {
             if settings.auto_switch_on_auth
                 && auto_switch_allowed
                 && (profile.auth_status == ProfileAuthStatus::SignedOut
-                    || self.limits.is_signed_out(provider, &profile.id)?)
+                    || self
+                        .limits
+                        .get_record(provider, &profile.id)?
+                        .is_some_and(|r| crate::limits::is_active_signed_out_record(&r, &profile)))
             {
                 continue;
             }
@@ -669,6 +672,48 @@ mod tests {
             .resolve_initial_profile(ProviderId::Gemini, "neon", None, None, 1_000)
             .expect("pick");
         assert_eq!(picked.profile_id.as_deref(), Some("p2"));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn re_enables_profile_when_meta_signed_in_is_newer_than_stale_signed_out_limit() {
+        let tmp = std::env::temp_dir().join(format!("codex-hub-stale-so-{}", Uuid::new_v4()));
+        let profiles = ProfileStore::new(&tmp);
+        let limits = LimitStore::new(&tmp);
+        profiles
+            .create_profile(ProviderId::Gemini, "p1", None)
+            .expect("p1");
+        let coord = ProfileFailoverCoordinator::new(
+            profiles.clone(),
+            limits.clone(),
+            FailoverSettings {
+                auto_switch_on_quota: true,
+                auto_switch_on_auth: true,
+                load_balance: false,
+                auto_switch_providers: Vec::new(),
+                load_balance_providers: Vec::new(),
+            },
+        );
+        coord
+            .handle_auth_failure(
+                ProviderId::Gemini,
+                "p1",
+                "auto",
+                "signed out",
+                &HashSet::new(),
+                1_000,
+            )
+            .expect("auth fail");
+        assert!(limits.is_signed_out(ProviderId::Gemini, "p1").expect("so"));
+
+        // Cập nhật meta thành SignedIn (updated_at_ms = epoch hiện tại > 1_000) dù limits-state chưa xóa.
+        profiles
+            .set_auth_status(ProviderId::Gemini, "p1", ProfileAuthStatus::SignedIn)
+            .expect("signed in");
+        let picked = coord
+            .resolve_initial_profile(ProviderId::Gemini, "auto", None, None, 2_000)
+            .expect("pick");
+        assert_eq!(picked.profile_id.as_deref(), Some("p1"));
         let _ = fs::remove_dir_all(&tmp);
     }
 }

@@ -3,8 +3,8 @@
 
 use async_trait::async_trait;
 use hub_browser_host::{
-    default_login_url, sanitize_portable_cookie, ManagedBrowserController, ManagedChromeHost,
-    PortableWebviewCookie, ProfileAuthStatus, ProfileRuntimeInfo, ProfileStore,
+    default_login_url, sanitize_portable_cookie, LimitStore, ManagedBrowserController,
+    ManagedChromeHost, PortableWebviewCookie, ProfileAuthStatus, ProfileRuntimeInfo, ProfileStore,
 };
 use hub_cdp::{
     build_promise_poll_script, parse_webview_eval_callback, register_webview_page,
@@ -19,7 +19,7 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::webview::cookie::time::OffsetDateTime;
 use tauri::webview::cookie::{Cookie, Expiration, SameSite};
 use tauri::webview::PageLoadEvent;
@@ -40,6 +40,13 @@ const LOGIN_WINDOW_WIDTH: f64 = 960.0;
 const LOGIN_WINDOW_HEIGHT: f64 = 760.0;
 const LOGIN_MIN_WIDTH: f64 = 640.0;
 const LOGIN_MIN_HEIGHT: f64 = 520.0;
+
+fn unix_now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
 
 fn resolve_window_dimensions(hide_on_close: bool) -> ((f64, f64), (f64, f64)) {
     if hide_on_close {
@@ -552,6 +559,7 @@ struct WebviewHostState {
 pub struct TauriWebviewHost {
     app_handle: Mutex<Option<AppHandle>>,
     profiles: ProfileStore,
+    limits_store: LimitStore,
     state: Arc<AsyncMutex<WebviewHostState>>,
     window_modes: Arc<Mutex<HashMap<ProfileKey, BrowserWindowMode>>>,
     limits: Arc<RwLock<WebviewPoolLimits>>,
@@ -563,6 +571,7 @@ impl TauriWebviewHost {
         Self {
             app_handle: Mutex::new(None),
             profiles: ProfileStore::new(hub_home),
+            limits_store: LimitStore::new(hub_home),
             state: Arc::new(AsyncMutex::new(WebviewHostState {
                 surfaces: HashMap::new(),
                 retained_by_conv: HashMap::new(),
@@ -574,6 +583,17 @@ impl TauriWebviewHost {
             ))),
             seq: AtomicU64::new(1),
         }
+    }
+
+    fn mark_login_completed(
+        profiles: &ProfileStore,
+        limits_store: &LimitStore,
+        provider: ProviderId,
+        profile_id: &str,
+    ) {
+        let _ = profiles.set_auth_status(provider, profile_id, ProfileAuthStatus::SignedIn);
+        let _ = profiles.touch_last_used(provider, profile_id);
+        let _ = limits_store.clear_auth_signed_out(provider, profile_id, unix_now_ms());
     }
 
     fn current_limits(&self) -> WebviewPoolLimits {
@@ -956,6 +976,7 @@ impl TauriWebviewHost {
         let window_modes_cb = Arc::clone(&self.window_modes);
         let state_cb = Arc::clone(&self.state);
         let profiles_cb = self.profiles.clone();
+        let limits_store_cb = self.limits_store.clone();
         let key_cb = ProfileKey::new(provider, profile_id);
         let profile_id_cb = profile_id.to_string();
 
@@ -999,6 +1020,7 @@ impl TauriWebviewHost {
                 if !hide_on_close {
                     let state_done = Arc::clone(&state_cb);
                     let profiles_done = profiles_cb.clone();
+                    let limits_done = limits_store_cb.clone();
                     let key_done = key_cb.clone();
                     let label_done = label_owned.clone();
                     let profile_id_done = profile_id_cb.clone();
@@ -1015,10 +1037,11 @@ impl TauriWebviewHost {
                             }
                         };
                         if removed {
-                            let _ = profiles_done.set_auth_status(
+                            Self::mark_login_completed(
+                                &profiles_done,
+                                &limits_done,
                                 provider,
                                 &profile_id_done,
-                                ProfileAuthStatus::SignedIn,
                             );
                         }
                     });
@@ -1393,9 +1416,7 @@ impl ManagedBrowserController for TauriWebviewHost {
                 let _ = win.close();
             }
         }
-        let _ = self
-            .profiles
-            .set_auth_status(provider, profile_id, ProfileAuthStatus::SignedIn);
+        Self::mark_login_completed(&self.profiles, &self.limits_store, provider, profile_id);
         Ok(true)
     }
 
@@ -1417,9 +1438,7 @@ impl ManagedBrowserController for TauriWebviewHost {
         };
         if let Some(label) = closed_label {
             unregister_webview_page(&label);
-            let _ =
-                self.profiles
-                    .set_auth_status(provider, profile_id, ProfileAuthStatus::SignedIn);
+            Self::mark_login_completed(&self.profiles, &self.limits_store, provider, profile_id);
         }
         false
     }
