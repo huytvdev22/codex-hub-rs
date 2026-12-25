@@ -735,13 +735,19 @@ impl ChatGptAdapter {
         Ok(())
     }
 
-    async fn select_model_if_needed(&self, session: &CdpPageSession, model_slug: &str) -> u64 {
+    async fn select_capability_if_needed(
+        &self,
+        session: &CdpPageSession,
+        model_slug: &str,
+        reasoning_effort: Option<&str>,
+    ) -> u64 {
         let slug = model_slug.trim().to_ascii_lowercase();
-        if slug.is_empty() || slug == "auto" {
+        let effort = reasoning_effort.map(str::trim).filter(|s| !s.is_empty());
+        if (slug.is_empty() || slug == "auto") && effort.is_none() {
             return 0;
         }
         let t0 = Instant::now();
-        let _ = model_discovery::select_chatgpt_model_on_session(session, &slug).await;
+        let _ = model_discovery::select_chatgpt_capability_on_session(session, &slug, effort).await;
         t0.elapsed().as_millis() as u64
     }
 }
@@ -849,7 +855,11 @@ impl WebTextTurnProvider for ChatGptAdapter {
         .await;
         notify_phase(TurnExecutionPhase::SelectingModel);
         let model_select_ms = self
-            .select_model_if_needed(&session, &input.model_slug)
+            .select_capability_if_needed(
+                &session,
+                &input.model_slug,
+                input.reasoning_effort.as_deref(),
+            )
             .await;
 
         notify_phase(TurnExecutionPhase::Submitting);

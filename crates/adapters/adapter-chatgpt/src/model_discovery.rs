@@ -3,6 +3,7 @@
 use crate::selectors::{
     CHATGPT_COMPOSER, CHATGPT_MODEL_BADGE_FALLBACK, CHATGPT_MODEL_PICKER_TRIGGER,
     CHATGPT_MODEL_RADIO_ITEM, CHATGPT_MODEL_VIEW_TOGGLE, CHATGPT_OPEN_PICKER_MENU,
+    CHATGPT_POWER_MENU_ITEM, CHATGPT_REASONING_SLIDER_ITEM, CHATGPT_REASONING_SLIDER_THUMB,
     CHATGPT_THINK_TOGGLE_SELECTOR,
 };
 use crate::{
@@ -127,27 +128,90 @@ pub fn is_ignored_chatgpt_menu_label(label: &str) -> bool {
     )
 }
 
-fn default_auto_model() -> DiscoveredModel {
-    DiscoveredModel {
-        provider: ProviderId::ChatGpt,
-        slug: "auto".to_string(),
-        remote_model_id: None,
-        display_name: "ChatGPT Web - Auto".to_string(),
-        supports_reasoning: false,
-        supported_reasoning_levels: Vec::new(),
-        priority: 0,
-    }
-}
-
 fn chatgpt_default_reasoning_levels() -> Vec<String> {
     vec!["low".to_string(), "medium".to_string(), "high".to_string()]
 }
 
-/// Chuẩn hóa danh sách mục đọc từ DOM thành `Vec<DiscoveredModel>` (luôn giữ `chatgpt/auto` ở `priority: 0`).
+fn chatgpt_free_think_levels() -> Vec<String> {
+    vec!["low".to_string(), "high".to_string()]
+}
+
+/// Ánh xạ số nấc của thanh trượt ngang ChatGPT sang danh sách mức reasoning chuẩn.
+pub fn chatgpt_levels_for_slider_steps(step_count: usize) -> Vec<String> {
+    match step_count {
+        0 | 1 => Vec::new(),
+        2 => vec!["low".to_string(), "high".to_string()],
+        3 => vec!["low".to_string(), "medium".to_string(), "high".to_string()],
+        _ => vec![
+            "low".to_string(),
+            "medium".to_string(),
+            "high".to_string(),
+            "xhigh".to_string(),
+        ],
+    }
+}
+
+/// Ánh xạ mức reasoning yêu cầu sang chỉ số nấc trên thanh trượt ngang `[min, max]`.
+pub fn map_chatgpt_effort_to_slider_step(effort: &str, min: i64, max: i64) -> Option<i64> {
+    if max <= min {
+        return None;
+    }
+    let steps = max - min + 1;
+    let key = effort.trim().to_ascii_lowercase();
+    match steps {
+        2 => match key.as_str() {
+            "none" | "minimal" | "low" | "instant" | "off" => Some(min),
+            "medium" | "med" | "high" | "xhigh" | "max" | "extended" | "extra" | "on" => Some(max),
+            _ => None,
+        },
+        3 => match key.as_str() {
+            "none" | "minimal" | "low" | "instant" => Some(min),
+            "medium" | "med" => Some(min + 1),
+            "high" | "xhigh" | "max" | "extended" | "extra" => Some(max),
+            _ => None,
+        },
+        _ => match key.as_str() {
+            "none" | "minimal" | "low" | "instant" => Some(min),
+            "medium" | "med" => Some(min + 1),
+            "high" => Some(min + 2),
+            "xhigh" | "max" | "extended" | "extra" => Some(max),
+            _ => None,
+        },
+    }
+}
+
+/// Ánh xạ mức reasoning yêu cầu sang trạng thái nút pill `Think` trên tài khoản ChatGPT Free.
+pub fn map_chatgpt_effort_to_free_think_pressed(effort: &str) -> Option<bool> {
+    match effort.trim().to_ascii_lowercase().as_str() {
+        "none" | "minimal" | "low" | "instant" | "off" => Some(false),
+        "medium" | "med" | "high" | "xhigh" | "max" | "extended" | "extra" | "on" => Some(true),
+        _ => None,
+    }
+}
+
+/// Chuẩn hóa danh sách mục đọc từ DOM thành `Vec<DiscoveredModel>` (mặc định 3 mức thinking cho Plus/Pro).
 pub fn build_chatgpt_discovered_models(
     raw_items: &[RawChatGptDomModelItem],
 ) -> Vec<DiscoveredModel> {
-    let mut results = vec![default_auto_model()];
+    let default_levels = chatgpt_default_reasoning_levels();
+    build_chatgpt_discovered_models_with_levels(raw_items, &default_levels)
+}
+
+/// Chuẩn hóa danh sách mục đọc từ DOM kèm danh sách mức thinking thực tế của từng tài khoản ChatGPT.
+pub fn build_chatgpt_discovered_models_with_levels(
+    raw_items: &[RawChatGptDomModelItem],
+    reasoning_levels: &[String],
+) -> Vec<DiscoveredModel> {
+    let supports_reasoning = !reasoning_levels.is_empty();
+    let mut results = vec![DiscoveredModel {
+        provider: ProviderId::ChatGpt,
+        slug: "auto".to_string(),
+        remote_model_id: None,
+        display_name: "ChatGPT Web - Auto".to_string(),
+        supports_reasoning,
+        supported_reasoning_levels: reasoning_levels.to_vec(),
+        priority: 0,
+    }];
     let mut seen: HashSet<String> = HashSet::new();
     seen.insert("auto".to_string());
 
@@ -183,8 +247,8 @@ pub fn build_chatgpt_discovered_models(
             slug,
             remote_model_id,
             display_name,
-            supports_reasoning: true,
-            supported_reasoning_levels: chatgpt_default_reasoning_levels(),
+            supports_reasoning,
+            supported_reasoning_levels: reasoning_levels.to_vec(),
             priority: results.len() as u32,
         });
     }
@@ -379,7 +443,10 @@ async fn is_composer_visible(session: &CdpPageSession) -> bool {
         .unwrap_or(false)
 }
 
-async fn read_account_default_fallback(session: &CdpPageSession) -> Vec<DiscoveredModel> {
+async fn read_account_default_fallback(
+    session: &CdpPageSession,
+    reasoning_levels: &[String],
+) -> Vec<DiscoveredModel> {
     let badge_json =
         serde_json::to_string(CHATGPT_MODEL_BADGE_FALLBACK).unwrap_or_else(|_| "\"\"".to_string());
     let hint = session
@@ -393,16 +460,109 @@ async fn read_account_default_fallback(session: &CdpPageSession) -> Vec<Discover
         .await
         .unwrap_or_default();
     if hint.is_empty() || is_ignored_chatgpt_menu_label(&hint) {
-        return vec![default_auto_model()];
+        return vec![DiscoveredModel {
+            provider: ProviderId::ChatGpt,
+            slug: "auto".to_string(),
+            remote_model_id: None,
+            display_name: "ChatGPT Web - Auto".to_string(),
+            supports_reasoning: !reasoning_levels.is_empty(),
+            supported_reasoning_levels: reasoning_levels.to_vec(),
+            priority: 0,
+        }];
     }
-    build_chatgpt_discovered_models(&[RawChatGptDomModelItem {
-        ui_label: hint,
-        description: None,
-        is_checked: true,
-        is_account_default: true,
-        remote_model_id: None,
-        is_disabled: false,
-    }])
+    build_chatgpt_discovered_models_with_levels(
+        &[RawChatGptDomModelItem {
+            ui_label: hint,
+            description: None,
+            is_checked: true,
+            is_account_default: true,
+            remote_model_id: None,
+            is_disabled: false,
+        }],
+        reasoning_levels,
+    )
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ChatGptSliderProbe {
+    found: bool,
+    min: i64,
+    max: i64,
+    now: i64,
+    step_dots: usize,
+}
+
+async fn probe_chatgpt_slider_state(session: &CdpPageSession) -> ChatGptSliderProbe {
+    let menu_json =
+        serde_json::to_string(CHATGPT_OPEN_PICKER_MENU).unwrap_or_else(|_| "\"\"".to_string());
+    let row_json =
+        serde_json::to_string(CHATGPT_REASONING_SLIDER_ITEM).unwrap_or_else(|_| "\"\"".to_string());
+    let thumb_json = serde_json::to_string(CHATGPT_REASONING_SLIDER_THUMB)
+        .unwrap_or_else(|_| "\"\"".to_string());
+    let power_json =
+        serde_json::to_string(CHATGPT_POWER_MENU_ITEM).unwrap_or_else(|_| "\"\"".to_string());
+    let trig_json =
+        serde_json::to_string(CHATGPT_MODEL_PICKER_TRIGGER).unwrap_or_else(|_| "\"\"".to_string());
+
+    let js = format!(
+        r#"(() => {{
+  const isVis = (el) => {{
+    if (!el || !el.isConnected) return false;
+    const r = el.getBoundingClientRect();
+    const st = getComputedStyle(el);
+    return r.width > 0 && r.height > 0 && st.display !== 'none' && st.visibility !== 'hidden';
+  }};
+  const trig = Array.from(document.querySelectorAll({trig_json})).find(isVis) || null;
+  const triggerEffortAttr = trig
+    ? (trig.getAttribute('data-reasoning-effort') || trig.getAttribute('data-effort') || '').trim().toLowerCase()
+    : '';
+  const menus = Array.from(document.querySelectorAll({menu_json})).filter(isVis);
+  const menu = menus[menus.length - 1] || null;
+  if (!menu) {{
+    return {{ found: false, min: 0, max: 0, now: 0, stepDots: 0 }};
+  }}
+  const power = menu.querySelector({power_json});
+  const hasPowerItem = Boolean(power && isVis(power));
+  const row = menu.querySelector({row_json}) || (hasPowerItem ? power : null);
+  const thumb = (row && row.querySelector({thumb_json})) || menu.querySelector({thumb_json}) || menu.querySelector('input[type="range"]');
+  const parseIntOr = (raw, fb) => {{
+    if (raw === null || raw === undefined || String(raw).trim() === '') return fb;
+    const n = Number(raw);
+    return Number.isFinite(n) ? Math.round(n) : fb;
+  }};
+  let min = 0;
+  let max = 0;
+  let now = 0;
+  let found = false;
+  if (thumb) {{
+    found = true;
+    const isRange = thumb.tagName === 'INPUT' && thumb.type === 'range';
+    min = parseIntOr(isRange ? thumb.min : thumb.getAttribute('aria-valuemin'), 0);
+    max = parseIntOr(isRange ? thumb.max : thumb.getAttribute('aria-valuemax'), 0);
+    now = parseIntOr(isRange ? thumb.value : thumb.getAttribute('aria-valuenow'), min);
+  }}
+  // Đếm các chấm tròn đánh dấu nấc bên trong container thanh trượt (phòng khi DOM ẩn aria-valuemax).
+  let stepDots = 0;
+  const trackContainer = row || (thumb ? thumb.closest('div')?.parentElement : null);
+  if (trackContainer) {{
+    const dots = Array.from(trackContainer.querySelectorAll('span, div')).filter((el) => {{
+      if (el.children.length > 0) return false;
+      const r = el.getBoundingClientRect();
+      if (r.width < 2 || r.width > 12 || r.height < 2 || r.height > 12) return false;
+      if (Math.abs(r.width - r.height) > 2) return false;
+      const st = getComputedStyle(el);
+      return st.borderRadius && (st.borderRadius.includes('999') || st.borderRadius.includes('50%') || parseFloat(st.borderRadius) >= r.width / 2 - 1);
+    }});
+    if (dots.length >= 2 && dots.length <= 6) stepDots = dots.length;
+  }}
+  return {{ found, min, max, now, stepDots }};
+}})()"#
+    );
+    session
+        .eval_read_state::<ChatGptSliderProbe>(&js)
+        .await
+        .unwrap_or_default()
 }
 
 async fn is_chatgpt_menu_open(session: &CdpPageSession) -> bool {
@@ -759,7 +919,9 @@ pub async fn discover_chatgpt_models_on_session(
     check_auth_or_cloudflare(session, profile_id).await?;
 
     match wait_for_selector_readiness(session, SELECTOR_READY_TIMEOUT).await {
-        SelectorReadiness::ThinkOnly => return Ok(read_account_default_fallback(session).await),
+        SelectorReadiness::ThinkOnly => {
+            return Ok(read_account_default_fallback(session, &chatgpt_free_think_levels()).await);
+        }
         SelectorReadiness::PickerDisabled => {
             check_auth_or_cloudflare(session, profile_id).await?;
             return Err(HubError::Upstream(format!(
@@ -776,7 +938,7 @@ pub async fn discover_chatgpt_models_on_session(
                     ),
                 });
             }
-            return Ok(read_account_default_fallback(session).await);
+            return Ok(read_account_default_fallback(session, &[]).await);
         }
         SelectorReadiness::PickerReady => {}
     }
@@ -788,6 +950,16 @@ pub async fn discover_chatgpt_models_on_session(
     }
 
     let result = async {
+        // Phải đọc thanh trượt ngang TRƯỚC khi click viewToggle chuyển sang danh sách radio.
+        let slider_probe = probe_chatgpt_slider_state(session).await;
+        let reasoning_levels = if slider_probe.found && slider_probe.max > slider_probe.min {
+            chatgpt_levels_for_slider_steps((slider_probe.max - slider_probe.min + 1) as usize)
+        } else if slider_probe.step_dots >= 2 {
+            chatgpt_levels_for_slider_steps(slider_probe.step_dots)
+        } else {
+            chatgpt_default_reasoning_levels()
+        };
+
         let meta = read_chatgpt_menu_meta(session).await;
         if meta.has_view_toggle {
             click_view_toggle_and_wait_radios(session, RADIO_WAIT_TIMEOUT).await;
@@ -827,7 +999,10 @@ pub async fn discover_chatgpt_models_on_session(
             )));
         }
 
-        Ok(build_chatgpt_discovered_models(&raw_items))
+        Ok(build_chatgpt_discovered_models_with_levels(
+            &raw_items,
+            &reasoning_levels,
+        ))
     }
     .await;
 
@@ -892,38 +1067,326 @@ async fn try_click_matching_chatgpt_radio(session: &CdpPageSession, target_slug:
         .unwrap_or(false)
 }
 
-/// Chọn model trên Radix Model Picker của ChatGPT Web (bất đồng bộ, có mở `viewToggle` và submenu `Legacy`/`More models`).
-pub async fn select_chatgpt_model_on_session(session: &CdpPageSession, model_slug: &str) -> bool {
-    let target = strip_chatgpt_prefix(model_slug).to_ascii_lowercase();
-    if target.is_empty() || target == "auto" {
-        return true;
-    }
-
-    if !matches!(
-        wait_for_selector_readiness(session, SELECTOR_QUICK_TIMEOUT).await,
-        SelectorReadiness::PickerReady
-    ) {
+async fn ensure_chatgpt_free_think_toggle(session: &CdpPageSession, effort: &str) -> bool {
+    let Some(desired_pressed) = map_chatgpt_effort_to_free_think_pressed(effort) else {
         return false;
+    };
+    let think_json =
+        serde_json::to_string(CHATGPT_THINK_TOGGLE_SELECTOR).unwrap_or_else(|_| "\"\"".to_string());
+    let read_pressed_js = format!(
+        r#"(() => {{
+  const isVis = (el) => {{
+    if (!el || !el.isConnected) return false;
+    const r = el.getBoundingClientRect();
+    const st = getComputedStyle(el);
+    return r.width > 0 && r.height > 0 && st.display !== 'none' && st.visibility !== 'hidden';
+  }};
+  const btn = Array.from(document.querySelectorAll({think_json})).find((el) => {{
+    if (!isVis(el) || el.disabled || el.getAttribute('aria-disabled') === 'true') return false;
+    const txt = (el.innerText || el.textContent || '').toLowerCase();
+    const p = el.getAttribute('aria-pressed');
+    return txt.includes('think') && (p === 'true' || p === 'false');
+  }});
+  if (!btn) return null;
+  return btn.getAttribute('aria-pressed') === 'true';
+}})()"#
+    );
+
+    match session
+        .eval_read_state::<Option<bool>>(&read_pressed_js)
+        .await
+        .ok()
+        .flatten()
+    {
+        Some(cur) if cur == desired_pressed => return true,
+        None => return false,
+        _ => {}
     }
 
+    let click_js = format!(
+        r#"(() => {{
+  const isVis = (el) => {{
+    if (!el || !el.isConnected) return false;
+    const r = el.getBoundingClientRect();
+    const st = getComputedStyle(el);
+    return r.width > 0 && r.height > 0 && st.display !== 'none' && st.visibility !== 'hidden';
+  }};
+  const btn = Array.from(document.querySelectorAll({think_json})).find((el) => {{
+    if (!isVis(el) || el.disabled || el.getAttribute('aria-disabled') === 'true') return false;
+    const txt = (el.innerText || el.textContent || '').toLowerCase();
+    const p = el.getAttribute('aria-pressed');
+    return txt.includes('think') && (p === 'true' || p === 'false');
+  }});
+  if (!btn) return false;
+  const r = btn.getBoundingClientRect();
+  const opts = {{ bubbles: true, cancelable: true, view: window, button: 0, clientX: r.left + r.width / 2, clientY: r.top + r.height / 2 }};
+  try {{ btn.dispatchEvent(new PointerEvent('pointerdown', opts)); }} catch {{}}
+  try {{ btn.dispatchEvent(new MouseEvent('mousedown', opts)); }} catch {{}}
+  if (typeof btn.focus === 'function') btn.focus();
+  try {{ btn.dispatchEvent(new PointerEvent('pointerup', opts)); }} catch {{}}
+  try {{ btn.dispatchEvent(new MouseEvent('mouseup', opts)); }} catch {{}}
+  try {{ btn.click(); return true; }} catch {{ return false; }}
+}})()"#
+    );
+    let _ = session
+        .eval_json::<bool>(&click_js, Duration::from_secs(2))
+        .await;
+
+    let deadline = Instant::now() + Duration::from_millis(600);
+    loop {
+        if let Some(updated) = session
+            .eval_read_state::<Option<bool>>(&read_pressed_js)
+            .await
+            .ok()
+            .flatten()
+        {
+            if updated == desired_pressed {
+                return true;
+            }
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+async fn ensure_chatgpt_slider_effort(session: &CdpPageSession, effort: &str) -> bool {
     if !ensure_chatgpt_menu_open(session).await {
         return false;
     }
 
-    let meta = read_chatgpt_menu_meta(session).await;
-    if meta.has_view_toggle {
-        click_view_toggle_and_wait_radios(session, Duration::from_secs(2)).await;
-    }
-
-    let mut selected = try_click_matching_chatgpt_radio(session, &target).await;
-    if !selected && open_legacy_or_more_submenu(session).await {
-        selected = try_click_matching_chatgpt_radio(session, &target).await;
-    }
-
-    if is_chatgpt_menu_open(session).await {
+    let mut probe = probe_chatgpt_slider_state(session).await;
+    if !probe.found || probe.max <= probe.min {
+        // Nếu vẫn đang ở view danh sách radio che mất thanh trượt ngang: đóng rồi mở lại 1 lần.
         close_chatgpt_menus(session).await;
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        if !ensure_chatgpt_menu_open(session).await {
+            return false;
+        }
+        probe = probe_chatgpt_slider_state(session).await;
     }
-    selected
+    if !probe.found || probe.max <= probe.min {
+        return false;
+    }
+
+    let Some(desired_step) = map_chatgpt_effort_to_slider_step(effort, probe.min, probe.max) else {
+        return false;
+    };
+    if probe.now == desired_step {
+        return true;
+    }
+
+    // Cách 1: Click trực tiếp tọa độ nấc trên track thanh trượt ngang (ổn định trên cả Chrome CDP và WKWebView).
+    let menu_json =
+        serde_json::to_string(CHATGPT_OPEN_PICKER_MENU).unwrap_or_else(|_| "\"\"".to_string());
+    let row_json =
+        serde_json::to_string(CHATGPT_REASONING_SLIDER_ITEM).unwrap_or_else(|_| "\"\"".to_string());
+    let thumb_json = serde_json::to_string(CHATGPT_REASONING_SLIDER_THUMB)
+        .unwrap_or_else(|_| "\"\"".to_string());
+    let ratio = (desired_step - probe.min) as f64 / (probe.max - probe.min) as f64;
+    let point_js = format!(
+        r#"(() => {{
+  const isVis = (el) => {{
+    if (!el || !el.isConnected) return false;
+    const r = el.getBoundingClientRect();
+    const st = getComputedStyle(el);
+    return r.width > 0 && r.height > 0 && st.display !== 'none' && st.visibility !== 'hidden';
+  }};
+  const menus = Array.from(document.querySelectorAll({menu_json})).filter(isVis);
+  const menu = menus[menus.length - 1] || null;
+  if (!menu) return null;
+  const row = menu.querySelector({row_json});
+  const thumb = menu.querySelector({thumb_json}) || menu.querySelector('input[type="range"]');
+  let track = row || (thumb ? thumb.closest('[data-orientation="horizontal"]') : null) || (thumb ? thumb.parentElement?.parentElement : null) || (thumb ? thumb.parentElement : null);
+  if (!track) return null;
+  const r = track.getBoundingClientRect();
+  if (r.width <= 10 || r.height <= 0) return null;
+  const inset = Math.min(14, r.width * 0.08);
+  const x = r.left + inset + Math.max(0, r.width - 2 * inset) * {ratio:.6};
+  const y = r.top + r.height / 2;
+  const hit = document.elementFromPoint(x, y) || track;
+  const opts = {{ bubbles: true, cancelable: true, view: window, button: 0, clientX: x, clientY: y }};
+  try {{ hit.dispatchEvent(new PointerEvent('pointerdown', opts)); }} catch {{}}
+  try {{ hit.dispatchEvent(new MouseEvent('mousedown', opts)); }} catch {{}}
+  try {{ hit.dispatchEvent(new PointerEvent('pointerup', opts)); }} catch {{}}
+  try {{ hit.dispatchEvent(new MouseEvent('mouseup', opts)); }} catch {{}}
+  try {{ hit.click(); }} catch {{}}
+  return {{ x, y }};
+}})()"#
+    );
+    let clicked_pt = session
+        .eval_value(&point_js, Duration::from_secs(2))
+        .await
+        .ok()
+        .filter(|v| v.is_object());
+
+    if let Some(pt) = clicked_pt {
+        tokio::time::sleep(Duration::from_millis(160)).await;
+        let after_js = probe_chatgpt_slider_state(session).await;
+        if after_js.now == desired_step {
+            return true;
+        }
+        // Thử thêm 1 lần dispatch_mouse_event thật (CDP / click_at) nếu JS event chưa kéo được thumb.
+        if let (Some(x), Some(y)) = (
+            pt.get("x").and_then(|v| v.as_f64()),
+            pt.get("y").and_then(|v| v.as_f64()),
+        ) {
+            let _ = session
+                .dispatch_mouse_event(
+                    hub_cdp::MouseEventInput {
+                        event_type: "mouseMoved",
+                        x,
+                        y,
+                        button: "none",
+                        buttons: 0,
+                        click_count: 0,
+                    },
+                    Duration::from_secs(1),
+                )
+                .await;
+            let _ = session
+                .dispatch_mouse_event(
+                    hub_cdp::MouseEventInput {
+                        event_type: "mousePressed",
+                        x,
+                        y,
+                        button: "left",
+                        buttons: 1,
+                        click_count: 1,
+                    },
+                    Duration::from_secs(1),
+                )
+                .await;
+            let _ = session
+                .dispatch_mouse_event(
+                    hub_cdp::MouseEventInput {
+                        event_type: "mouseReleased",
+                        x,
+                        y,
+                        button: "left",
+                        buttons: 0,
+                        click_count: 1,
+                    },
+                    Duration::from_secs(1),
+                )
+                .await;
+            tokio::time::sleep(Duration::from_millis(160)).await;
+            if probe_chatgpt_slider_state(session).await.now == desired_step {
+                return true;
+            }
+        }
+    }
+
+    // Cách 2: Fallback bàn phím ArrowLeft / ArrowRight (tương thích aria-hidden slider bên trong Power menu item).
+    let power_json =
+        serde_json::to_string(CHATGPT_POWER_MENU_ITEM).unwrap_or_else(|_| "\"\"".to_string());
+    let focus_js = format!(
+        r#"(() => {{
+  const isVis = (el) => {{
+    if (!el || !el.isConnected) return false;
+    const r = el.getBoundingClientRect();
+    const st = getComputedStyle(el);
+    return r.width > 0 && r.height > 0 && st.display !== 'none' && st.visibility !== 'hidden';
+  }};
+  const menus = Array.from(document.querySelectorAll({menu_json})).filter(isVis);
+  const menu = menus[menus.length - 1] || null;
+  if (!menu) return false;
+  const target = menu.querySelector({power_json}) || menu.querySelector({thumb_json}) || menu.querySelector('input[type="range"]');
+  if (!target || typeof target.focus !== 'function') return false;
+  target.focus();
+  return true;
+}})()"#
+    );
+    let _ = session
+        .eval_json::<bool>(&focus_js, Duration::from_secs(1))
+        .await;
+
+    for _ in 0..5 {
+        let cur = probe_chatgpt_slider_state(session).await;
+        if cur.now == desired_step {
+            return true;
+        }
+        let prev = cur.now;
+        if prev < desired_step {
+            press_key(session, "ArrowRight", "ArrowRight", 39, None).await;
+        } else {
+            press_key(session, "ArrowLeft", "ArrowLeft", 37, None).await;
+        }
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let next = probe_chatgpt_slider_state(session).await.now;
+        if next == desired_step {
+            return true;
+        }
+        if next == prev {
+            break;
+        }
+    }
+    false
+}
+
+/// Chọn đồng bộ cả Model lẫn mức độ Thinking (thanh trượt ngang 3/4 nấc cho Plus/Pro, nút pill `Think` cho Free).
+pub async fn select_chatgpt_capability_on_session(
+    session: &CdpPageSession,
+    model_slug: &str,
+    reasoning_effort: Option<&str>,
+) -> bool {
+    let target = strip_chatgpt_prefix(model_slug).to_ascii_lowercase();
+    let want_model = !target.is_empty() && target != "auto";
+    let want_effort = reasoning_effort.map(str::trim).filter(|s| !s.is_empty());
+
+    if !want_model && want_effort.is_none() {
+        return true;
+    }
+
+    match wait_for_selector_readiness(session, SELECTOR_QUICK_TIMEOUT).await {
+        SelectorReadiness::ThinkOnly => {
+            if let Some(effort) = want_effort {
+                ensure_chatgpt_free_think_toggle(session, effort).await
+            } else {
+                true
+            }
+        }
+        SelectorReadiness::PickerReady => {
+            let mut ok = true;
+            if want_model {
+                if ensure_chatgpt_menu_open(session).await {
+                    let meta = read_chatgpt_menu_meta(session).await;
+                    if meta.has_view_toggle {
+                        click_view_toggle_and_wait_radios(session, Duration::from_secs(2)).await;
+                    }
+                    let mut selected = try_click_matching_chatgpt_radio(session, &target).await;
+                    if !selected && open_legacy_or_more_submenu(session).await {
+                        selected = try_click_matching_chatgpt_radio(session, &target).await;
+                    }
+                    if selected {
+                        tokio::time::sleep(Duration::from_millis(180)).await;
+                    } else {
+                        ok = false;
+                    }
+                } else {
+                    ok = false;
+                }
+            }
+
+            if let Some(effort) = want_effort {
+                if !ensure_chatgpt_slider_effort(session, effort).await {
+                    ok = false;
+                }
+            }
+
+            if is_chatgpt_menu_open(session).await {
+                close_chatgpt_menus(session).await;
+            }
+            ok
+        }
+        _ => false,
+    }
+}
+
+/// Chọn model trên Radix Model Picker của ChatGPT Web (giữ tương thích ngược).
+pub async fn select_chatgpt_model_on_session(session: &CdpPageSession, model_slug: &str) -> bool {
+    select_chatgpt_capability_on_session(session, model_slug, None).await
 }
 
 #[cfg(test)]
@@ -1006,8 +1469,11 @@ mod tests {
         assert_eq!(models.len(), 3);
         assert_eq!(models[0].slug, "auto");
         assert_eq!(models[0].priority, 0);
-        assert!(!models[0].supports_reasoning);
-        assert!(models[0].supported_reasoning_levels.is_empty());
+        assert!(models[0].supports_reasoning);
+        assert_eq!(
+            models[0].supported_reasoning_levels,
+            vec!["low", "medium", "high"]
+        );
 
         assert_eq!(models[1].slug, "gpt-5.4");
         assert_eq!(models[1].priority, 1);
@@ -1059,5 +1525,39 @@ mod tests {
         assert_eq!(normalize_chatgpt_short_version_label("5.4"), "GPT-5.4");
         assert_eq!(normalize_chatgpt_short_version_label("GPT-5.4"), "GPT-5.4");
         assert_eq!(normalize_chatgpt_short_version_label("o3"), "o3");
+    }
+
+    #[test]
+    fn maps_chatgpt_slider_steps_and_free_think_toggle() {
+        assert_eq!(chatgpt_levels_for_slider_steps(1), Vec::<String>::new());
+        assert_eq!(chatgpt_levels_for_slider_steps(2), vec!["low", "high"]);
+        assert_eq!(
+            chatgpt_levels_for_slider_steps(3),
+            vec!["low", "medium", "high"]
+        );
+        assert_eq!(
+            chatgpt_levels_for_slider_steps(4),
+            vec!["low", "medium", "high", "xhigh"]
+        );
+
+        assert_eq!(map_chatgpt_effort_to_slider_step("low", 0, 2), Some(0));
+        assert_eq!(map_chatgpt_effort_to_slider_step("medium", 0, 2), Some(1));
+        assert_eq!(map_chatgpt_effort_to_slider_step("high", 0, 2), Some(2));
+        assert_eq!(map_chatgpt_effort_to_slider_step("low", 0, 3), Some(0));
+        assert_eq!(map_chatgpt_effort_to_slider_step("medium", 0, 3), Some(1));
+        assert_eq!(map_chatgpt_effort_to_slider_step("high", 0, 3), Some(2));
+        assert_eq!(map_chatgpt_effort_to_slider_step("xhigh", 0, 3), Some(3));
+        assert_eq!(map_chatgpt_effort_to_slider_step("low", 0, 0), None);
+
+        assert_eq!(map_chatgpt_effort_to_free_think_pressed("low"), Some(false));
+        assert_eq!(
+            map_chatgpt_effort_to_free_think_pressed("instant"),
+            Some(false)
+        );
+        assert_eq!(map_chatgpt_effort_to_free_think_pressed("high"), Some(true));
+        assert_eq!(
+            map_chatgpt_effort_to_free_think_pressed("medium"),
+            Some(true)
+        );
     }
 }

@@ -121,6 +121,57 @@ function thinkingOptionsForModel(m: ModelItem): ThinkingOption[] {
       return opt;
     });
   }
+  if (pKey === "chatgpt") {
+    const isFreeThinkToggle = allowed.size === 2 && allowed.has("low") && allowed.has("high");
+    return filtered.map((opt) => {
+      if (isFreeThinkToggle) {
+        if (opt.value === "low") {
+          return {
+            ...opt,
+            descVi: "Tắt Think — Trả lời nhanh",
+            descEn: "Think Off — Fast response",
+          };
+        }
+        if (opt.value === "high") {
+          return {
+            ...opt,
+            descVi: "Bật Think — Suy luận sâu",
+            descEn: "Think On — Deeper reasoning",
+          };
+        }
+        return opt;
+      }
+      if (opt.value === "low") {
+        return {
+          ...opt,
+          descVi: "Instant — Trả lời tức thì",
+          descEn: "Instant — Immediate response",
+        };
+      }
+      if (opt.value === "medium") {
+        return {
+          ...opt,
+          descVi: "Cân bằng tốc độ và suy luận",
+          descEn: "Balanced speed and reasoning",
+        };
+      }
+      if (opt.value === "high") {
+        return {
+          ...opt,
+          descVi: "Suy luận sâu, phân tích kỹ",
+          descEn: "Deep step-by-step reasoning",
+        };
+      }
+      if (opt.value === "xhigh") {
+        return {
+          ...opt,
+          descVi: "Mức suy luận cao nhất trên ChatGPT",
+          descEn: "Maximum reasoning effort on ChatGPT",
+        };
+      }
+      return opt;
+    });
+  }
   return filtered;
 }
 

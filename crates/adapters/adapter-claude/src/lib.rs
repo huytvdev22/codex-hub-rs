@@ -658,70 +658,20 @@ impl ClaudeEffortLevel {
 }
 
 /// Khớp nhãn effort theo ranh giới từ (`word-boundary`) để tránh `"higher"` khớp `"high"` hay `"slow"` khớp `"low"`.
+/// Với `ClaudeEffortLevel::Max` (xhigh), chấp nhận cả nhãn `"max"` và `"extra"` trên UI mới của Claude.
 pub fn match_effort_label_word_boundary(label: &str, target: ClaudeEffortLevel) -> bool {
     let want = target.keyword();
     label
         .split(|c: char| !c.is_ascii_alphanumeric())
-        .any(|tok| tok.eq_ignore_ascii_case(want))
+        .any(|tok| {
+            tok.eq_ignore_ascii_case(want)
+                || (target == ClaudeEffortLevel::Max && tok.eq_ignore_ascii_case("extra"))
+        })
 }
 
-/// Mở effort picker và chọn mức `effort` (ưu tiên `VerifiedCdpClick`, fallback click DOM).
+/// Mở `model-selector-dropdown` → submenu `Effort` và chọn mức `effort` thực tế.
 pub async fn select_claude_effort_level(session: &CdpPageSession, effort: &str) -> bool {
-    let Some(level) = ClaudeEffortLevel::from_str_lossy(effort) else {
-        return false;
-    };
-    let trig_json =
-        serde_json::to_string(CLAUDE_EFFORT_PICKER_TRIGGER).unwrap_or_else(|_| "\"\"".to_string());
-    let menu_json = serde_json::to_string(CLAUDE_OPEN_MENU).unwrap_or_else(|_| "\"\"".to_string());
-    let item_json =
-        serde_json::to_string(CLAUDE_EFFORT_MENU_ITEM).unwrap_or_else(|_| "\"\"".to_string());
-    let want_json = serde_json::to_string(level.keyword()).unwrap_or_else(|_| "\"\"".to_string());
-
-    let policy = hub_cdp::VerifiedClickPolicy::default();
-    let _ = hub_cdp::VerifiedCdpClick::click_selector(
-        session,
-        CLAUDE_EFFORT_PICKER_TRIGGER,
-        None,
-        &policy,
-        || {
-            let mj = menu_json.clone();
-            async move {
-                let open: bool = session
-                    .eval_read_state(&format!("(() => Boolean(document.querySelector({mj})))()"))
-                    .await
-                    .unwrap_or(false);
-                Ok(if open {
-                    hub_cdp::VerifiedClickState::Satisfied
-                } else {
-                    hub_cdp::VerifiedClickState::Ready
-                })
-            }
-        },
-    )
-    .await;
-
-    let _ = trig_json;
-    session
-        .eval_value(
-            &format!(
-                r#"(() => {{
-                    const want = {want_json};
-                    const items = Array.from(document.querySelectorAll({item_json}));
-                    const hit = items.find(el => {{
-                        const tokens = (el.innerText || el.textContent || '').toLowerCase().split(/[^a-z0-9]+/);
-                        return tokens.includes(want);
-                    }});
-                    if (!hit) return false;
-                    hit.click();
-                    return true;
-                }})()"#
-            ),
-            Duration::from_secs(3),
-        )
-        .await
-        .ok()
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false)
+    model_discovery::select_claude_effort_on_session(session, effort).await
 }
 
 #[derive(Clone, Default)]
@@ -1293,6 +1243,14 @@ mod tests {
             ClaudeEffortLevel::from_str_lossy("xhigh"),
             Some(ClaudeEffortLevel::Max)
         );
+        assert!(match_effort_label_word_boundary(
+            "Extra effort",
+            ClaudeEffortLevel::Max
+        ));
+        assert!(match_effort_label_word_boundary(
+            "Extra",
+            ClaudeEffortLevel::Max
+        ));
     }
 
     #[test]

@@ -41,6 +41,10 @@ pub const CHATGPT_MODEL_RADIO_ITEM: &str = "[role=\"menuitemradio\"]";
 
 pub const CHATGPT_REASONING_SLIDER_ITEM: &str = "[data-reasoning-slider=\"true\"]";
 
+pub const CHATGPT_REASONING_SLIDER_THUMB: &str = "[role=\"slider\"]";
+
+pub const CHATGPT_POWER_MENU_ITEM: &str = "[role=\"menuitem\"][aria-label=\"Power\"]";
+
 /// Selector thô cho nút Think toggle trên tài khoản Free (cần kiểm tra text "Think" trong JS).
 pub const CHATGPT_THINK_TOGGLE_SELECTOR: &str = "form button[aria-pressed]";
 

@@ -129,30 +129,85 @@ pub fn parse_claude_trigger_model_label(raw: &str) -> Option<String> {
     }
 }
 
-fn claude_default_reasoning_levels() -> Vec<String> {
-    vec![
-        "low".to_string(),
-        "medium".to_string(),
-        "high".to_string(),
-        "xhigh".to_string(),
-    ]
+const CLAUDE_EFFORT_ORDER: &[&str] = &["low", "medium", "high", "xhigh"];
+
+/// Chuẩn hóa nhãn mức độ Effort trên Claude Web (`Low`, `Medium`, `High`, `Extra`/`Max` -> `xhigh`).
+pub fn normalize_claude_effort_label(raw: &str) -> Option<&'static str> {
+    let first_line = raw.lines().next().unwrap_or(raw);
+    let clean = collapse_whitespace(first_line).to_ascii_lowercase();
+    if clean.is_empty() {
+        return None;
+    }
+    if clean.starts_with("xhigh")
+        || clean.starts_with("extra")
+        || clean.starts_with("max")
+        || clean.starts_with("extended")
+    {
+        return Some("xhigh");
+    }
+    if clean.starts_with("low") || clean.starts_with("minimal") {
+        return Some("low");
+    }
+    if clean.starts_with("medium") || clean.starts_with("med") {
+        return Some("medium");
+    }
+    if clean.starts_with("high") {
+        return Some("high");
+    }
+    None
 }
 
-fn default_auto_model() -> DiscoveredModel {
-    DiscoveredModel {
+/// Tách mức Effort hiện tại từ `aria-label` hoặc `innerText` của nút trigger Claude (vd `"Model: Sonnet 4.5 High"` -> `Some("high")`).
+pub fn parse_claude_trigger_effort(raw: &str) -> Option<&'static str> {
+    let cleaned = collapse_whitespace(raw);
+    let last = cleaned.split_whitespace().last()?;
+    normalize_claude_effort_label(last)
+}
+
+/// Lọc và sắp xếp danh sách mức Effort theo thứ tự chuẩn `["low", "medium", "high", "xhigh"]`.
+pub fn normalize_claude_effort_levels(raw: &[String]) -> Vec<String> {
+    let mut found = HashSet::new();
+    for item in raw {
+        if let Some(lvl) = normalize_claude_effort_label(item) {
+            found.insert(lvl);
+        }
+    }
+    CLAUDE_EFFORT_ORDER
+        .iter()
+        .filter(|lvl| found.contains(**lvl))
+        .map(|lvl| (*lvl).to_string())
+        .collect()
+}
+
+fn claude_default_reasoning_levels() -> Vec<String> {
+    CLAUDE_EFFORT_ORDER
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect()
+}
+
+/// Chuẩn hóa danh sách mục đọc từ DOM thành `Vec<DiscoveredModel>` (mặc định 4 mức Effort).
+pub fn build_claude_discovered_models(raw_items: &[RawClaudeDomModelItem]) -> Vec<DiscoveredModel> {
+    let default_levels = claude_default_reasoning_levels();
+    build_claude_discovered_models_with_levels(raw_items, &default_levels)
+}
+
+/// Chuẩn hóa danh sách mục đọc từ DOM kèm danh sách mức Effort thực tế quét được từ từng tài khoản Claude.
+pub fn build_claude_discovered_models_with_levels(
+    raw_items: &[RawClaudeDomModelItem],
+    effort_levels: &[String],
+) -> Vec<DiscoveredModel> {
+    let norm_levels = normalize_claude_effort_levels(effort_levels);
+    let supports_reasoning = !norm_levels.is_empty();
+    let mut results = vec![DiscoveredModel {
         provider: ProviderId::Claude,
         slug: "auto".to_string(),
         remote_model_id: None,
         display_name: "Claude Web - Auto".to_string(),
-        supports_reasoning: true,
-        supported_reasoning_levels: claude_default_reasoning_levels(),
+        supports_reasoning,
+        supported_reasoning_levels: norm_levels.clone(),
         priority: 0,
-    }
-}
-
-/// Chuẩn hóa danh sách mục đọc từ DOM thành `Vec<DiscoveredModel>` (luôn giữ `claude/auto` ở `priority: 0`).
-pub fn build_claude_discovered_models(raw_items: &[RawClaudeDomModelItem]) -> Vec<DiscoveredModel> {
-    let mut results = vec![default_auto_model()];
+    }];
     let mut seen: HashSet<String> = HashSet::new();
     seen.insert("auto".to_string());
 
@@ -188,8 +243,8 @@ pub fn build_claude_discovered_models(raw_items: &[RawClaudeDomModelItem]) -> Ve
             slug,
             remote_model_id,
             display_name,
-            supports_reasoning: true,
-            supported_reasoning_levels: claude_default_reasoning_levels(),
+            supports_reasoning,
+            supported_reasoning_levels: norm_levels.clone(),
             priority: results.len() as u32,
         });
     }
@@ -451,10 +506,10 @@ async fn open_more_models_submenu(session: &CdpPageSession) -> bool {
     clicked
 }
 
-async fn read_trigger_fallback_label(session: &CdpPageSession) -> Option<String> {
+async fn read_trigger_raw_label(session: &CdpPageSession) -> String {
     let trig_json =
         serde_json::to_string(CLAUDE_MODEL_SELECTOR_TRIGGER).unwrap_or_else(|_| "\"\"".to_string());
-    let raw = session
+    session
         .eval_read_state::<String>(&format!(
             r#"(() => {{
   const el = document.querySelector({trig_json});
@@ -463,8 +518,118 @@ async fn read_trigger_fallback_label(session: &CdpPageSession) -> Option<String>
 }})()"#
         ))
         .await
-        .unwrap_or_default();
+        .unwrap_or_default()
+}
+
+async fn read_trigger_fallback_label(session: &CdpPageSession) -> Option<String> {
+    let raw = read_trigger_raw_label(session).await;
     parse_claude_trigger_model_label(&raw)
+}
+
+async fn has_claude_effort_submenu_open(session: &CdpPageSession) -> bool {
+    let menu_json = serde_json::to_string(CLAUDE_OPEN_MENU).unwrap_or_else(|_| "\"\"".to_string());
+    session
+        .eval_read_state::<bool>(&format!(
+            r#"(() => {{
+  const isVis = (el) => {{
+    if (!el || !el.isConnected) return false;
+    const r = el.getBoundingClientRect();
+    const st = getComputedStyle(el);
+    return r.width > 0 && r.height > 0 && st.display !== 'none' && st.visibility !== 'hidden' && st.opacity !== '0';
+  }};
+  const visMenus = Array.from(document.querySelectorAll({menu_json})).filter(isVis);
+  if (visMenus.some((m) => /^effort\b/i.test(m.getAttribute('aria-label') || ''))) return true;
+  if (visMenus.some((m) => m.hasAttribute('data-nested'))) return true;
+  return visMenus.length >= 2;
+}})()"#
+        ))
+        .await
+        .unwrap_or(false)
+}
+
+async fn open_claude_effort_submenu(session: &CdpPageSession) -> bool {
+    if has_claude_effort_submenu_open(session).await {
+        return true;
+    }
+    let menu_json = serde_json::to_string(CLAUDE_OPEN_MENU).unwrap_or_else(|_| "\"\"".to_string());
+    let clicked = session
+        .eval_json::<bool>(
+            &format!(
+                r#"(() => {{
+  const isVis = (el) => {{
+    if (!el || !el.isConnected) return false;
+    const r = el.getBoundingClientRect();
+    const st = getComputedStyle(el);
+    return r.width > 0 && r.height > 0 && st.display !== 'none' && st.visibility !== 'hidden';
+  }};
+  const menus = Array.from(document.querySelectorAll({menu_json})).filter(isVis);
+  const effortRe = /^\s*effort(?:\b|(?=[A-Z]))/i;
+  for (const menu of menus) {{
+    const trigger = Array.from(menu.querySelectorAll('[role="menuitem"][aria-haspopup="menu"]'))
+      .find((el) => {{
+        if (!isVis(el)) return false;
+        const txt = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
+        return effortRe.test(txt);
+      }});
+    if (!trigger) continue;
+    const r = trigger.getBoundingClientRect();
+    const opts = {{ bubbles: true, cancelable: true, view: window, button: 0, clientX: r.left + r.width / 2, clientY: r.top + r.height / 2 }};
+    for (const name of ['pointerover', 'pointerenter', 'mouseover', 'mouseenter', 'pointermove', 'pointerdown', 'mousedown', 'pointerup', 'mouseup']) {{
+      try {{ trigger.dispatchEvent(new (name.startsWith('pointer') ? PointerEvent : MouseEvent)(name, opts)); }} catch {{}}
+    }}
+    if (typeof trigger.focus === 'function') trigger.focus();
+    try {{ trigger.click(); return true; }} catch {{ return false; }}
+  }}
+  return false;
+}})()"#
+            ),
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap_or(false);
+
+    if !clicked {
+        return false;
+    }
+
+    let deadline = Instant::now() + Duration::from_millis(1_200);
+    loop {
+        if has_claude_effort_submenu_open(session).await {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+async fn collect_claude_effort_levels(session: &CdpPageSession) -> Vec<String> {
+    let menu_json = serde_json::to_string(CLAUDE_OPEN_MENU).unwrap_or_else(|_| "\"\"".to_string());
+    let raw: Vec<String> = session
+        .eval_read_state(&format!(
+            r#"(() => {{
+  const isVis = (el) => {{
+    if (!el || !el.isConnected) return false;
+    const r = el.getBoundingClientRect();
+    const st = getComputedStyle(el);
+    return r.width > 0 && r.height > 0 && st.display !== 'none' && st.visibility !== 'hidden' && st.opacity !== '0';
+  }};
+  const visMenus = Array.from(document.querySelectorAll({menu_json})).filter(isVis);
+  const sub = visMenus.find((m) => /^effort\b/i.test(m.getAttribute('aria-label') || ''))
+    || visMenus.find((m) => m.hasAttribute('data-nested'))
+    || (visMenus.length >= 2 ? visMenus[visMenus.length - 1] : null);
+  if (!sub) return [];
+  return Array.from(sub.querySelectorAll('[role="menuitemradio"]'))
+    .filter((el) => isVis(el) && el.getAttribute('aria-disabled') !== 'true' && !el.hasAttribute('disabled'))
+    .map((el) => (el.innerText || el.textContent || '').trim())
+    .filter(Boolean);
+}})()"#
+        ))
+        .await
+        .unwrap_or_default();
+    normalize_claude_effort_levels(&raw)
 }
 
 async fn close_claude_menus(session: &CdpPageSession, opened_submenu: bool) {
@@ -543,7 +708,34 @@ pub async fn discover_claude_models_on_session(
             )));
         }
 
-        Ok(build_claude_discovered_models(&collected))
+        // Quét mức Effort thực tế trong submenu `Effort` của chính tài khoản Claude đang mở.
+        if opened_submenu {
+            press_key(session, "Escape", "Escape", 27, None).await;
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            if !is_claude_menu_open(session).await {
+                let _ = ensure_claude_menu_open(session).await;
+            }
+        }
+        let mut effort_levels = Vec::new();
+        if open_claude_effort_submenu(session).await {
+            opened_submenu = true;
+            effort_levels = collect_claude_effort_levels(session).await;
+        }
+        if effort_levels.is_empty() {
+            let trig_raw = read_trigger_raw_label(session).await;
+            if parse_claude_trigger_effort(&trig_raw).is_some() {
+                effort_levels = vec![
+                    "low".to_string(),
+                    "medium".to_string(),
+                    "high".to_string(),
+                ];
+            }
+        }
+
+        Ok(build_claude_discovered_models_with_levels(
+            &collected,
+            &effort_levels,
+        ))
     }
     .await;
 
@@ -590,6 +782,13 @@ async fn try_click_matching_claude_radio(session: &CdpPageSession, target_slug: 
       return lineLower.includes(target) || lineLower.includes(targetSpaced);
     }});
     if (hit) {{
+      const r = hit.getBoundingClientRect();
+      const opts = {{ bubbles: true, cancelable: true, view: window, button: 0, clientX: r.left + r.width / 2, clientY: r.top + r.height / 2 }};
+      try {{ hit.dispatchEvent(new PointerEvent('pointerdown', opts)); }} catch {{}}
+      try {{ hit.dispatchEvent(new MouseEvent('mousedown', opts)); }} catch {{}}
+      if (typeof hit.focus === 'function') hit.focus();
+      try {{ hit.dispatchEvent(new PointerEvent('pointerup', opts)); }} catch {{}}
+      try {{ hit.dispatchEvent(new MouseEvent('mouseup', opts)); }} catch {{}}
       try {{ hit.click(); return true; }} catch {{ return false; }}
     }}
   }}
@@ -626,6 +825,84 @@ pub async fn select_claude_model_on_session(session: &CdpPageSession, model_slug
         opened_submenu = true;
         selected = try_click_matching_claude_radio(session, &target).await;
     }
+
+    if is_claude_menu_open(session).await {
+        close_claude_menus(session, opened_submenu).await;
+    }
+    selected
+}
+
+/// Chọn mức Effort bên trong submenu `Effort` của `model-selector-dropdown` trên Claude Web.
+/// Có fast-path 0-click nếu `aria-label` nút trigger đã trùng mức đích; hỗ trợ cả `"extra"` và `"max"` cho `"xhigh"`.
+pub async fn select_claude_effort_on_session(session: &CdpPageSession, effort: &str) -> bool {
+    let Some(target) = normalize_claude_effort_label(effort) else {
+        return false;
+    };
+
+    // Fast-path 0-click.
+    let trig_raw = read_trigger_raw_label(session).await;
+    if parse_claude_trigger_effort(&trig_raw) == Some(target) {
+        return true;
+    }
+
+    if !ensure_claude_menu_open(session).await {
+        return false;
+    }
+
+    let mut opened_submenu = false;
+    let selected = if open_claude_effort_submenu(session).await {
+        opened_submenu = true;
+        let menu_json =
+            serde_json::to_string(CLAUDE_OPEN_MENU).unwrap_or_else(|_| "\"\"".to_string());
+        let want_json = serde_json::to_string(target).unwrap_or_else(|_| "\"\"".to_string());
+        let js = format!(
+            r#"(() => {{
+  const isVis = (el) => {{
+    if (!el || !el.isConnected) return false;
+    const r = el.getBoundingClientRect();
+    const st = getComputedStyle(el);
+    return r.width > 0 && r.height > 0 && st.display !== 'none' && st.visibility !== 'hidden' && st.opacity !== '0';
+  }};
+  const want = {want_json};
+  const matchesTarget = (raw) => {{
+    const first = ((raw || '').split(/\r?\n/)[0] || '').trim().toLowerCase();
+    if (want === 'xhigh') return /^(?:xhigh|extra|max|extended)\b/.test(first);
+    if (want === 'low') return /^(?:low|minimal)\b/.test(first);
+    if (want === 'medium') return /^(?:medium|med)\b/.test(first);
+    if (want === 'high') return /^high\b/.test(first);
+    return false;
+  }};
+  const visMenus = Array.from(document.querySelectorAll({menu_json})).filter(isVis);
+  const sub = visMenus.find((m) => /^effort\b/i.test(m.getAttribute('aria-label') || ''))
+    || visMenus.find((m) => m.hasAttribute('data-nested'))
+    || (visMenus.length >= 2 ? visMenus[visMenus.length - 1] : null);
+  if (!sub) return false;
+  const radios = Array.from(sub.querySelectorAll('[role="menuitemradio"]'))
+    .filter((el) => isVis(el) && el.getAttribute('aria-disabled') !== 'true' && !el.hasAttribute('disabled'));
+  const hit = radios.find((el) => matchesTarget(el.innerText || el.textContent || ''));
+  if (!hit) return false;
+  if (hit.getAttribute('aria-checked') === 'true') return true;
+  const r = hit.getBoundingClientRect();
+  const opts = {{ bubbles: true, cancelable: true, view: window, button: 0, clientX: r.left + r.width / 2, clientY: r.top + r.height / 2 }};
+  try {{ hit.dispatchEvent(new PointerEvent('pointerdown', opts)); }} catch {{}}
+  try {{ hit.dispatchEvent(new MouseEvent('mousedown', opts)); }} catch {{}}
+  if (typeof hit.focus === 'function') hit.focus();
+  try {{ hit.dispatchEvent(new PointerEvent('pointerup', opts)); }} catch {{}}
+  try {{ hit.dispatchEvent(new MouseEvent('mouseup', opts)); }} catch {{}}
+  try {{ hit.click(); return true; }} catch {{ return false; }}
+}})()"#
+        );
+        let ok = session
+            .eval_json::<bool>(&js, Duration::from_secs(2))
+            .await
+            .unwrap_or(false);
+        if ok {
+            tokio::time::sleep(Duration::from_millis(180)).await;
+        }
+        ok
+    } else {
+        false
+    };
 
     if is_claude_menu_open(session).await {
         close_claude_menus(session, opened_submenu).await;
@@ -754,5 +1031,42 @@ mod tests {
             "claude-3.7-sonnet"
         ));
         assert!(!match_claude_model_candidate("Haiku 4.5", "sonnet-4.5"));
+    }
+
+    #[test]
+    fn normalizes_claude_effort_labels_and_levels() {
+        assert_eq!(normalize_claude_effort_label("Low\nFast"), Some("low"));
+        assert_eq!(normalize_claude_effort_label("Medium"), Some("medium"));
+        assert_eq!(normalize_claude_effort_label("High effort"), Some("high"));
+        assert_eq!(normalize_claude_effort_label("Extra"), Some("xhigh"));
+        assert_eq!(normalize_claude_effort_label("Max"), Some("xhigh"));
+        assert_eq!(
+            parse_claude_trigger_effort("Model: Sonnet 5.6 Extra"),
+            Some("xhigh")
+        );
+        assert_eq!(
+            normalize_claude_effort_levels(&[
+                "Max".to_string(),
+                "low".to_string(),
+                "Extra".to_string(),
+                "High".to_string(),
+            ]),
+            vec!["low", "high", "xhigh"]
+        );
+
+        let no_effort = build_claude_discovered_models_with_levels(
+            &[RawClaudeDomModelItem {
+                ui_label: "Sonnet 5.5".to_string(),
+                description: None,
+                is_checked: true,
+                is_account_default: true,
+                remote_model_id: None,
+                is_disabled: false,
+            }],
+            &[],
+        );
+        assert!(!no_effort[0].supports_reasoning);
+        assert!(no_effort[0].supported_reasoning_levels.is_empty());
+        assert!(!no_effort[1].supports_reasoning);
     }
 }

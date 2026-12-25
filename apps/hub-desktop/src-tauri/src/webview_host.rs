@@ -484,7 +484,8 @@ impl NativeWebviewPage for TauriWebviewPage {
   const key = {key_json};
   const code = {code_json};
   const txt = {text_json};
-  const keyCode = key === 'Enter' ? 13 : (key === 'Escape' ? 27 : 0);
+  const keyCodeMap = {{ Enter: 13, Escape: 27, ArrowLeft: 37, ArrowUp: 38, ArrowRight: 39, ArrowDown: 40, Home: 36, End: 35 }};
+  const keyCode = keyCodeMap[key] || 0;
   const init = {{ key, code, keyCode, which: keyCode, bubbles: true, cancelable: true }};
   el.dispatchEvent(new KeyboardEvent('keydown', init));
   if (key === 'Enter' && el.tagName === 'TEXTAREA') {{
