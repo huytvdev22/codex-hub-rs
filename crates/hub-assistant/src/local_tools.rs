@@ -969,7 +969,8 @@ mod tests {
             .contains("line 3"));
 
         // 3b. Chặn Add File ghi đè tệp đã tồn tại
-        let overwrite_add = "*** Begin Patch\n*** Add File: sub/hello.txt\n+overwrite\n*** End Patch";
+        let overwrite_add =
+            "*** Begin Patch\n*** Add File: sub/hello.txt\n+overwrite\n*** End Patch";
         let overwrite_err =
             execute_apply_patch(&Value::String(overwrite_add.into()), &tmp).unwrap_err();
         assert!(overwrite_err.contains("đã tồn tại"));

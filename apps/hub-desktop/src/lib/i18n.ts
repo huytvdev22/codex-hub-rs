@@ -100,8 +100,9 @@ const MESSAGES = {
     "setup.removeOrphans": "Xóa Thư Mục Mồ Côi",
     "setup.backupTitle": "Sao lưu & Khôi phục .codexprofiles (AES-256-GCM)",
     "setup.backupDesc":
-      "Đóng gói mã hóa toàn bộ profile (tự bỏ qua Cache/LOCK) hoặc khôi phục sang máy mới.",
+      "Đóng gói nhị phân mã hóa toàn bộ profile (chỉ giữ phiên đăng nhập cần thiết, bỏ rác Chrome) hoặc khôi phục sang máy mới.",
     "setup.backupPassPlaceholder": "Mật khẩu mã hóa (≥ 4 ký tự)",
+    "setup.backupIncludeChrome": "Kèm dữ liệu phiên Chrome CDP (đã lọc rác)",
     "setup.backupOverwrite": "Ghi đè nếu trùng ID",
     "setup.backupExport": "Export .codexprofiles",
     "setup.backupImport": "Import .codexprofiles",
@@ -869,8 +870,9 @@ const MESSAGES = {
     "setup.removeOrphans": "Remove Orphan Directories",
     "setup.backupTitle": "Backup & Restore .codexprofiles (AES-256-GCM)",
     "setup.backupDesc":
-      "Encrypt and pack all profiles (skipping Cache/LOCK) or restore onto another machine.",
+      "Encrypt and pack profiles as binary (keeps only essential session data, skips Chrome bloat) or restore onto another machine.",
     "setup.backupPassPlaceholder": "Encryption password (≥ 4 chars)",
+    "setup.backupIncludeChrome": "Include filtered Chrome CDP session data",
     "setup.backupOverwrite": "Overwrite existing profile IDs",
     "setup.backupExport": "Export .codexprofiles",
     "setup.backupImport": "Import .codexprofiles",

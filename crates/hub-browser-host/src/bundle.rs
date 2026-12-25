@@ -4,7 +4,7 @@
 //! Tự động bỏ qua cache/lock file rác của Chromium và chống Zip-Slip khi giải nén.
 
 use crate::profile::{validate_profile_id, ProfileStore};
-use aes_gcm::aead::{Aead, KeyInit};
+use aes_gcm::aead::{Aead, AeadInPlace, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
 use hub_core::{atomic_write_private_file, ensure_private_dir, HubError, ProviderId};
 use pbkdf2::pbkdf2_hmac;
@@ -28,15 +28,69 @@ const SKIPPED_NAMES: &[&str] = &[
     "Cache",
     "Code Cache",
     "GPUCache",
+    "GPUPersistentCache",
     "GrShaderCache",
     "ShaderCache",
     "DawnCache",
+    "DawnWebGPUCache",
+    "DawnGraphiteCache",
+    "GraphiteDawnCache",
     "Crashpad",
     "SingletonLock",
     "SingletonCookie",
     "SingletonSocket",
     "LOCK",
+    "LOG",
+    "LOG.old",
 ];
+
+/// Giới hạn kích thước tối đa cho một tệp đơn lẻ trong `user-data/` Chrome (16 MiB).
+pub const MAX_CHROME_PROFILE_FILE_BYTES: u64 = 16 * 1024 * 1024;
+
+const CHROME_USER_DATA_ROOT_FILES: &[&str] = &["Local State", "First Run"];
+
+const CHROME_PROFILE_FILES: &[&str] = &[
+    "Cookies",
+    "Cookies-journal",
+    "Preferences",
+    "Secure Preferences",
+    "Login Data",
+    "Login Data-journal",
+    "Login Data For Account",
+    "Login Data For Account-journal",
+    "Web Data",
+    "Web Data-journal",
+    "Network Persistent State",
+    "TransportSecurity",
+    "Account Web Data",
+    "Account Web Data-journal",
+    "Trust Tokens",
+    "Trust Tokens-journal",
+];
+
+const CHROME_PROFILE_DIRS: &[&str] = &[
+    "Network",
+    "Local Storage",
+    "Session Storage",
+    "Accounts",
+    "Sessions",
+    "Sessions_Encrypted",
+];
+
+/// Tùy chọn khi đóng gói `.codexprofiles`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BundleExportOptions {
+    /// Có kèm dữ liệu phiên Chrome CDP (`user-data/`, đã lọc allowlist chống rác) hay không.
+    pub include_chrome_user_data: bool,
+}
+
+impl Default for BundleExportOptions {
+    fn default() -> Self {
+        Self {
+            include_chrome_user_data: true,
+        }
+    }
+}
 
 fn default_cookie_path() -> String {
     "/".to_string()
@@ -158,12 +212,61 @@ fn should_skip_path_component(name: &str) -> bool {
     SKIPPED_NAMES.iter().any(|s| s.eq_ignore_ascii_case(name))
 }
 
+fn matches_ascii_list(name: &str, list: &[&str]) -> bool {
+    list.iter().any(|item| item.eq_ignore_ascii_case(name))
+}
+
+fn is_chrome_profile_subdir_name(name: &str) -> bool {
+    name.eq_ignore_ascii_case("Default")
+        || name
+            .get(..8)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("Profile "))
+}
+
+fn add_file_to_zip<W: Write + std::io::Seek>(
+    zip: &mut ZipWriter<W>,
+    base_dir: &Path,
+    path: &Path,
+    archive_prefix: &str,
+    opts: SimpleFileOptions,
+    max_file_bytes: Option<u64>,
+    file_count: &mut usize,
+) -> Result<(), HubError> {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return Ok(());
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Ok(());
+    }
+    if let Some(limit) = max_file_bytes {
+        if meta.len() > limit {
+            return Ok(());
+        }
+    }
+    let Ok(rel) = path.strip_prefix(base_dir) else {
+        return Ok(());
+    };
+    let rel_posix = rel
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/");
+    let archive_path = format!("{archive_prefix}/{rel_posix}");
+    let mut reader = fs::File::open(path)?;
+    zip.start_file(&archive_path, opts)
+        .map_err(|e| HubError::Internal(format!("Lỗi nén ZIP '{archive_path}': {e}")))?;
+    std::io::copy(&mut reader, zip)?;
+    *file_count += 1;
+    Ok(())
+}
+
 fn add_dir_to_zip<W: Write + std::io::Seek>(
     zip: &mut ZipWriter<W>,
     base_dir: &Path,
     current_dir: &Path,
     archive_prefix: &str,
     opts: SimpleFileOptions,
+    max_file_bytes: Option<u64>,
     file_count: &mut usize,
 ) -> Result<(), HubError> {
     let Ok(entries) = fs::read_dir(current_dir) else {
@@ -183,34 +286,180 @@ fn add_dir_to_zip<W: Write + std::io::Seek>(
             continue;
         }
         if meta.is_dir() {
-            add_dir_to_zip(zip, base_dir, &path, archive_prefix, opts, file_count)?;
+            add_dir_to_zip(
+                zip,
+                base_dir,
+                &path,
+                archive_prefix,
+                opts,
+                max_file_bytes,
+                file_count,
+            )?;
         } else if meta.is_file() {
-            let Ok(rel) = path.strip_prefix(base_dir) else {
-                continue;
-            };
-            let rel_posix = rel
-                .components()
-                .map(|c| c.as_os_str().to_string_lossy())
-                .collect::<Vec<_>>()
-                .join("/");
-            let archive_path = format!("{archive_prefix}/{rel_posix}");
-            let data = fs::read(&path)?;
-            zip.start_file(&archive_path, opts)
-                .map_err(|e| HubError::Internal(format!("Lỗi nén ZIP '{archive_path}': {e}")))?;
-            zip.write_all(&data)?;
-            *file_count += 1;
+            add_file_to_zip(
+                zip,
+                base_dir,
+                &path,
+                archive_prefix,
+                opts,
+                max_file_bytes,
+                file_count,
+            )?;
         }
     }
     Ok(())
 }
 
-/// Đóng gói và mã hóa các profile trong `hub_home` (tùy chọn kèm cookie Native WebView) thành bytes `.codexprofiles`.
-pub fn export_profiles_bundle_with_cookies(
+/// Chỉ đóng gói các tệp/thư mục phiên đăng nhập cốt lõi của Chrome bên trong `user-data/`
+/// (loại bỏ hoàn toàn component/model/extension/service-worker/indexeddb/cache rác).
+fn add_chrome_user_data_to_zip<W: Write + std::io::Seek>(
+    zip: &mut ZipWriter<W>,
+    profile_base_dir: &Path,
+    user_data_dir: &Path,
+    archive_prefix: &str,
+    opts: SimpleFileOptions,
+    file_count: &mut usize,
+) -> Result<(), HubError> {
+    let Ok(entries) = fs::read_dir(user_data_dir) else {
+        return Ok(());
+    };
+    for entry in entries.flatten() {
+        let name_os = entry.file_name();
+        let name = name_os.to_string_lossy();
+        if should_skip_path_component(&name) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_file() && matches_ascii_list(&name, CHROME_USER_DATA_ROOT_FILES) {
+            add_file_to_zip(
+                zip,
+                profile_base_dir,
+                &path,
+                archive_prefix,
+                opts,
+                Some(MAX_CHROME_PROFILE_FILE_BYTES),
+                file_count,
+            )?;
+        } else if meta.is_dir() && is_chrome_profile_subdir_name(&name) {
+            let Ok(sub_entries) = fs::read_dir(&path) else {
+                continue;
+            };
+            for sub in sub_entries.flatten() {
+                let sub_name_os = sub.file_name();
+                let sub_name = sub_name_os.to_string_lossy();
+                if should_skip_path_component(&sub_name) {
+                    continue;
+                }
+                let sub_path = sub.path();
+                let Ok(sub_meta) = fs::symlink_metadata(&sub_path) else {
+                    continue;
+                };
+                if sub_meta.file_type().is_symlink() {
+                    continue;
+                }
+                if sub_meta.is_file() && matches_ascii_list(&sub_name, CHROME_PROFILE_FILES) {
+                    add_file_to_zip(
+                        zip,
+                        profile_base_dir,
+                        &sub_path,
+                        archive_prefix,
+                        opts,
+                        Some(MAX_CHROME_PROFILE_FILE_BYTES),
+                        file_count,
+                    )?;
+                } else if sub_meta.is_dir() && matches_ascii_list(&sub_name, CHROME_PROFILE_DIRS) {
+                    add_dir_to_zip(
+                        zip,
+                        profile_base_dir,
+                        &sub_path,
+                        archive_prefix,
+                        opts,
+                        Some(MAX_CHROME_PROFILE_FILE_BYTES),
+                        file_count,
+                    )?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn add_profile_root_to_zip<W: Write + std::io::Seek>(
+    zip: &mut ZipWriter<W>,
+    profile_dir: &Path,
+    archive_prefix: &str,
+    opts: SimpleFileOptions,
+    options: BundleExportOptions,
+    file_count: &mut usize,
+) -> Result<(), HubError> {
+    let Ok(entries) = fs::read_dir(profile_dir) else {
+        return Ok(());
+    };
+    for entry in entries.flatten() {
+        let name_os = entry.file_name();
+        let name = name_os.to_string_lossy();
+        if should_skip_path_component(&name) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_file() {
+            add_file_to_zip(
+                zip,
+                profile_dir,
+                &path,
+                archive_prefix,
+                opts,
+                None,
+                file_count,
+            )?;
+        } else if meta.is_dir() {
+            if name.eq_ignore_ascii_case("user-data") {
+                if options.include_chrome_user_data {
+                    add_chrome_user_data_to_zip(
+                        zip,
+                        profile_dir,
+                        &path,
+                        archive_prefix,
+                        opts,
+                        file_count,
+                    )?;
+                }
+            } else {
+                add_dir_to_zip(
+                    zip,
+                    profile_dir,
+                    &path,
+                    archive_prefix,
+                    opts,
+                    None,
+                    file_count,
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Đóng gói và mã hóa các profile trong `hub_home` theo `BundleExportOptions` (stream ZIP + encrypt in-place).
+pub fn export_profiles_bundle_with_options(
     hub_home: &Path,
     filter_provider: Option<ProviderId>,
     filter_profile_id: Option<&str>,
     password: &str,
     webview_cookies: &HashMap<(ProviderId, String), Vec<PortableWebviewCookie>>,
+    options: BundleExportOptions,
 ) -> Result<BundleExportResult, HubError> {
     if password.trim().len() < 4 {
         return Err(HubError::InvalidRequest(
@@ -225,7 +474,7 @@ pub fn export_profiles_bundle_with_cookies(
         profiles.retain(|p| p.id.to_ascii_lowercase() == want);
     }
 
-    let mut zip_buf = Cursor::new(Vec::<u8>::new());
+    let mut buf = Vec::<u8>::new();
     let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
     let mut file_count = 0usize;
     let mut webview_cookie_count = 0usize;
@@ -236,7 +485,7 @@ pub fn export_profiles_bundle_with_cookies(
     };
 
     {
-        let mut zip = ZipWriter::new(&mut zip_buf);
+        let mut zip = ZipWriter::new(Cursor::new(&mut buf));
         for p in &profiles {
             let p_dir = store.profile_dir(p.provider, &p.id)?;
             if !p_dir.is_dir() {
@@ -247,7 +496,7 @@ pub fn export_profiles_bundle_with_cookies(
                 profile_id: p.id.clone(),
             });
             let prefix = format!("profiles/{}/{}", p.provider.as_slug(), p.id);
-            add_dir_to_zip(&mut zip, &p_dir, &p_dir, &prefix, opts, &mut file_count)?;
+            add_profile_root_to_zip(&mut zip, &p_dir, &prefix, opts, options, &mut file_count)?;
 
             let raw_cookies = webview_cookies
                 .get(&(p.provider, p.id.clone()))
@@ -288,27 +537,43 @@ pub fn export_profiles_bundle_with_cookies(
     let key = derive_key(password, &salt);
     let cipher = Aes256Gcm::new_from_slice(&key)
         .map_err(|e| HubError::Internal(format!("Không thể khởi tạo AES-256-GCM: {e}")))?;
-    let ciphertext = cipher
-        .encrypt(
-            Nonce::from_slice(&nonce_bytes),
-            zip_buf.get_ref().as_slice(),
-        )
+    let tag = cipher
+        .encrypt_in_place_detached(Nonce::from_slice(&nonce_bytes), b"", &mut buf)
         .map_err(|e| HubError::Internal(format!("Mã hóa `.codexprofiles` thất bại: {e}")))?;
 
-    let mut out = Vec::with_capacity(
-        BUNDLE_MAGIC.len() + BUNDLE_SALT_LEN + BUNDLE_NONCE_LEN + ciphertext.len(),
-    );
-    out.extend_from_slice(BUNDLE_MAGIC);
-    out.extend_from_slice(&salt);
-    out.extend_from_slice(&nonce_bytes);
-    out.extend_from_slice(&ciphertext);
+    let header_len = BUNDLE_MAGIC.len() + BUNDLE_SALT_LEN + BUNDLE_NONCE_LEN;
+    let ct_len = buf.len();
+    buf.resize(header_len + ct_len + tag.len(), 0);
+    buf.copy_within(..ct_len, header_len);
+    buf[..BUNDLE_MAGIC.len()].copy_from_slice(BUNDLE_MAGIC);
+    buf[BUNDLE_MAGIC.len()..BUNDLE_MAGIC.len() + BUNDLE_SALT_LEN].copy_from_slice(&salt);
+    buf[BUNDLE_MAGIC.len() + BUNDLE_SALT_LEN..header_len].copy_from_slice(&nonce_bytes);
+    buf[header_len + ct_len..].copy_from_slice(tag.as_slice());
 
     Ok(BundleExportResult {
         profile_count: manifest.entries.len(),
         file_count,
         webview_cookie_count,
-        encrypted_bytes: out,
+        encrypted_bytes: buf,
     })
+}
+
+/// Đóng gói và mã hóa các profile trong `hub_home` (tùy chọn kèm cookie Native WebView) thành bytes `.codexprofiles`.
+pub fn export_profiles_bundle_with_cookies(
+    hub_home: &Path,
+    filter_provider: Option<ProviderId>,
+    filter_profile_id: Option<&str>,
+    password: &str,
+    webview_cookies: &HashMap<(ProviderId, String), Vec<PortableWebviewCookie>>,
+) -> Result<BundleExportResult, HubError> {
+    export_profiles_bundle_with_options(
+        hub_home,
+        filter_provider,
+        filter_profile_id,
+        password,
+        webview_cookies,
+        BundleExportOptions::default(),
+    )
 }
 
 /// Đóng gói và mã hóa các profile trong `hub_home` thành bytes `.codexprofiles`.
@@ -667,5 +932,140 @@ mod tests {
         let mut no_name = base;
         no_name.name = "  ".to_string();
         assert!(sanitize_portable_cookie(&no_name).is_none());
+    }
+
+    #[test]
+    fn allowlist_skips_chrome_bloat_and_oversized_files() {
+        let src = std::env::temp_dir().join(format!("codex-hub-bloat-src-{}", Uuid::new_v4()));
+        let dst = std::env::temp_dir().join(format!("codex-hub-bloat-dst-{}", Uuid::new_v4()));
+        let store = ProfileStore::new(&src);
+        store
+            .create_profile(ProviderId::Gemini, "main", Some("Main"))
+            .expect("create");
+        let ud = store
+            .profile_dir(ProviderId::Gemini, "main")
+            .expect("dir")
+            .join("user-data");
+        // Các file/thư mục session cần giữ lại
+        fs::create_dir_all(ud.join("Default/Network")).expect("net");
+        fs::create_dir_all(ud.join("Default/Local Storage/leveldb")).expect("ls");
+        fs::write(ud.join("Local State"), b"local-state").expect("ls file");
+        fs::write(ud.join("Default/Cookies"), b"cookies-v1").expect("cookies");
+        fs::write(ud.join("Default/Network/Cookies"), b"cookies-net").expect("net cookies");
+        fs::write(ud.join("Default/Preferences"), b"{}").expect("prefs");
+        fs::write(ud.join("Default/Local Storage/leveldb/000001.ldb"), b"ldb").expect("ldb");
+        // Các component/rác cần bỏ qua
+        for junk_dir in [
+            "optimization_guide_model_store",
+            "WasmTtsEngine",
+            "Safe Browsing",
+            "CertificateRevocation",
+            "OnDeviceHeadSuggestModel",
+            "Default/Extensions",
+            "Default/Service Worker",
+            "Default/IndexedDB",
+            "Default/Storage",
+        ] {
+            fs::create_dir_all(ud.join(junk_dir)).expect("junk dir");
+            fs::write(ud.join(junk_dir).join("blob.bin"), b"junk-data").expect("junk file");
+        }
+        fs::write(ud.join("BrowserMetrics-spare.pma"), b"metrics").expect("metrics");
+        // File vượt ngưỡng 16 MiB trong thư mục allowlist cũng bị bỏ qua
+        let big = fs::File::create(ud.join("Default/Local Storage/leveldb/huge.ldb")).expect("big");
+        big.set_len(MAX_CHROME_PROFILE_FILE_BYTES + 1)
+            .expect("set_len");
+
+        let exported =
+            export_profiles_bundle(&src, None, None, "secret123").expect("export filtered");
+        import_profiles_bundle(&dst, &exported.encrypted_bytes, "secret123", false)
+            .expect("import filtered");
+
+        let dst_ud = dst.join("profiles/gemini/main/user-data");
+        assert!(dst_ud.join("Local State").exists());
+        assert!(dst_ud.join("Default/Cookies").exists());
+        assert!(dst_ud.join("Default/Network/Cookies").exists());
+        assert!(dst_ud.join("Default/Preferences").exists());
+        assert!(dst_ud
+            .join("Default/Local Storage/leveldb/000001.ldb")
+            .exists());
+        assert!(!dst_ud
+            .join("Default/Local Storage/leveldb/huge.ldb")
+            .exists());
+        assert!(!dst_ud.join("BrowserMetrics-spare.pma").exists());
+        for junk_dir in [
+            "optimization_guide_model_store",
+            "WasmTtsEngine",
+            "Safe Browsing",
+            "CertificateRevocation",
+            "OnDeviceHeadSuggestModel",
+            "Default/Extensions",
+            "Default/Service Worker",
+            "Default/IndexedDB",
+            "Default/Storage",
+        ] {
+            assert!(!dst_ud.join(junk_dir).exists(), "không được giữ {junk_dir}");
+        }
+
+        let _ = fs::remove_dir_all(&src);
+        let _ = fs::remove_dir_all(&dst);
+    }
+
+    #[test]
+    fn export_without_chrome_user_data_keeps_meta_and_webview_cookies_only() {
+        let src = std::env::temp_dir().join(format!("codex-hub-nocdp-src-{}", Uuid::new_v4()));
+        let dst = std::env::temp_dir().join(format!("codex-hub-nocdp-dst-{}", Uuid::new_v4()));
+        let store = ProfileStore::new(&src);
+        store
+            .create_profile(ProviderId::Gemini, "main", Some("Main"))
+            .expect("create");
+        let ud = store
+            .profile_dir(ProviderId::Gemini, "main")
+            .expect("dir")
+            .join("user-data");
+        fs::create_dir_all(ud.join("Default")).expect("default");
+        fs::write(ud.join("Default/Cookies"), b"chrome-cookie").expect("cookies");
+
+        let mut cookie_map = HashMap::new();
+        cookie_map.insert(
+            (ProviderId::Gemini, "main".to_string()),
+            vec![PortableWebviewCookie {
+                name: "SID".to_string(),
+                value: "wv-token".to_string(),
+                domain: ".google.com".to_string(),
+                path: "/".to_string(),
+                expires_unix: None,
+                secure: true,
+                http_only: true,
+                same_site: None,
+            }],
+        );
+
+        let exported = export_profiles_bundle_with_options(
+            &src,
+            None,
+            None,
+            "secret123",
+            &cookie_map,
+            BundleExportOptions {
+                include_chrome_user_data: false,
+            },
+        )
+        .expect("export webview only");
+        assert_eq!(exported.webview_cookie_count, 1);
+
+        let (summary, batches) = import_profiles_bundle_with_cookies(
+            &dst,
+            &exported.encrypted_bytes,
+            "secret123",
+            false,
+        )
+        .expect("import webview only");
+        assert_eq!(summary.imported_profiles, vec!["gemini/main"]);
+        assert_eq!(batches.len(), 1);
+        assert!(dst.join("profiles/gemini/main/meta.json").exists());
+        assert!(!dst.join("profiles/gemini/main/user-data").exists());
+
+        let _ = fs::remove_dir_all(&src);
+        let _ = fs::remove_dir_all(&dst);
     }
 }

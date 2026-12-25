@@ -258,6 +258,7 @@ export function ProvidersPage({
   const [backupModalOpen, setBackupModalOpen] = useState(false);
   const [bundlePass, setBundlePass] = useState("");
   const [overwriteImport, setOverwriteImport] = useState(false);
+  const [includeChromeUserData, setIncludeChromeUserData] = useState(true);
 
   const applyCatalogResponse = (res: {
     data: ModelItem[];
@@ -1277,6 +1278,20 @@ export function ProvidersPage({
                 />
 
                 <div className="providers-modal-switch-row">
+                  <span>{t("setup.backupIncludeChrome")}</span>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={includeChromeUserData}
+                    aria-label={t("setup.backupIncludeChrome")}
+                    className={`ui-switch ${includeChromeUserData ? "checked" : ""}`}
+                    onClick={() => setIncludeChromeUserData((prev) => !prev)}
+                  >
+                    <span className="ui-switch-thumb" />
+                  </button>
+                </div>
+
+                <div className="providers-modal-switch-row">
                   <span>{t("setup.backupOverwrite")}</span>
                   <button
                     type="button"
@@ -1298,19 +1313,24 @@ export function ProvidersPage({
                     onClick={async () => {
                       setBusy("export");
                       try {
-                        const res = await hubApi.exportProfiles(bundlePass);
-                        const bin = Uint8Array.from(atob(res.b64Bundle), (c) => c.charCodeAt(0));
-                        const blob = new Blob([bin], { type: "application/octet-stream" });
-                        const url = URL.createObjectURL(blob);
+                        const res = await hubApi.exportProfilesBinary(bundlePass, {
+                          includeChromeUserData,
+                        });
+                        const sizeKb = res.blob.size / 1024;
+                        const sizeLabel =
+                          sizeKb >= 1024
+                            ? `${(sizeKb / 1024).toFixed(2)} MB`
+                            : `${sizeKb.toFixed(1)} KB`;
+                        const url = URL.createObjectURL(res.blob);
                         const a = document.createElement("a");
                         a.href = url;
                         a.download = res.filename;
                         a.click();
-                        URL.revokeObjectURL(url);
+                        window.setTimeout(() => URL.revokeObjectURL(url), 10_000);
                         notify(
-                          (res.webviewCookieCount ?? 0) > 0
-                            ? `Đã xuất ${res.profileCount} profile (${res.fileCount} tệp, ${res.webviewCookieCount} cookie WebView).`
-                            : `Đã xuất ${res.profileCount} profile (${res.fileCount} tệp).`,
+                          res.webviewCookieCount > 0
+                            ? `Đã xuất ${res.profileCount} profile (${res.fileCount} tệp, ${res.webviewCookieCount} cookie WebView, ${sizeLabel}).`
+                            : `Đã xuất ${res.profileCount} profile (${res.fileCount} tệp, ${sizeLabel}).`,
                         );
                       } catch (e) {
                         notify(`Lỗi export: ${(e as Error).message}`);
@@ -1340,14 +1360,9 @@ export function ProvidersPage({
                         }
                         setBusy("import");
                         try {
-                          const buf = new Uint8Array(await file.arrayBuffer());
-                          let bin = "";
-                          for (let i = 0; i < buf.length; i += 1) {
-                            bin += String.fromCharCode(buf[i]);
-                          }
-                          const res = await hubApi.importProfiles(
+                          const res = await hubApi.importProfilesBinary(
                             bundlePass,
-                            btoa(bin),
+                            file,
                             overwriteImport,
                           );
                           notify(

@@ -28,7 +28,7 @@ Không cần quay lại nghiên cứu repo TypeScript/Electron cũ (`../codex-ch
 - Không thực hiện lệnh một cách máy móc. Nếu yêu cầu mơ hồ, mâu thuẫn kiến trúc hoặc có phương án tốt hơn rõ rệt về hiệu năng/độ ổn định/bảo mật, hãy thẳng thắn phản biện kèm lý do và giải pháp đề xuất trước khi sửa code.
 
 ## 5. Kiến trúc Rust thực dụng (Pragmatic Rust Architecture)
-- Tách crate theo ranh giới domain rõ ràng; giữ chung **1 thư mục `target/`** của workspace.
+- Tách crate theo ranh giới domain rõ ràng. Hai workspace gốc và `apps/hub-desktop/src-tauri` giữ `target/` riêng để khớp `.github/workflows/release.yml` (cấm ép `target-dir` toàn cục trong `.cargo/config.toml`).
 - Dùng **Capability Traits** đúng chỗ trong `crates/hub-core`:
   - `WebTextTurnProvider` (mọi web adapter)
   - `ModelDiscoveryProvider` & `UsageLimitProvider`
@@ -49,11 +49,14 @@ Không cần quay lại nghiên cứu repo TypeScript/Electron cũ (`../codex-ch
 
 ## 8. Đồng bộ OpenAPI 3.0.3 (Một nguồn chân lý)
 - Khi triển khai `crates/hub-api` (Chặng 3+), mọi HTTP route và request/response schema bắt buộc khai báo bằng `utoipa::ToSchema` + `#[utoipa::path]`.
+- Với route nhận/trả tệp nhị phân (`axum::body::Bytes` không implement `ToSchema`), bắt buộc khai báo tường minh `request_body(content = Vec<u8>, content_type = "application/octet-stream", ...)` trong `#[utoipa::path]`; mọi metadata header tùy chỉnh cần đọc từ WebView phải thêm vào `CorsLayer::expose_headers`.
 - Bắt buộc có test tự động kiểm tra `/openapi.json` hợp lệ chuẩn OpenAPI 3.0.3 và khớp 100% route đã đăng ký trong Axum router.
 
 ## 9. Tối ưu hiệu năng dựa trên số đo (Measure-First) & Bảo vệ tài nguyên M1 16GB
 - Không kết luận tối ưu thành công chỉ từ unit test. Luôn đo breakdown timing (`acquire_ms`, `cdp_connect_ms`, `model_select_ms`, `time_to_submit_ms`, `total_turn_ms`) vào `performance.jsonl` trước và sau khi sửa.
 - Giữ `.cargo/config.toml` với `jobs = 4` trên máy M1 16GB để tránh tranh chấp RAM/swap.
+- Chống phình `target/debug` trên ổ đĩa: giữ `[profile.dev] debug = "line-tables-only"` và `[profile.dev.package."*"] debug = false` ở cả `Cargo.toml` gốc và `apps/hub-desktop/src-tauri/Cargo.toml` (**cấm** đặt `split-debuginfo = "unpacked"` vì lỗi CI Windows MSVC).
+- Truyền tải & đóng gói tệp nhị phân lớn (`.codexprofiles`, backup, media): **cấm** dùng JSON Base64 kèm `Uint8Array.from(atob(...))` hoặc vòng lặp `String.fromCharCode` trong WebView (gây OOM/Swap). Bắt buộc dùng `application/octet-stream` (`res.blob()` + trì hoãn `revokeObjectURL`, gửi raw `File` body, mật khẩu UTF-8 qua header Base64, nén/giải nén trong `tokio::task::spawn_blocking`), đóng gói `user-data/` Chrome theo **allowlist phiên đăng nhập** (trần kích thước tệp đơn lẻ), stream ZIP bằng `std::io::copy` và mã hóa in-place (`encrypt_in_place_detached`).
 
 ## 10. Cổng kiểm định bắt buộc trước khi commit / đóng chặng
 Mọi lệnh phải thoát exit code `0`:

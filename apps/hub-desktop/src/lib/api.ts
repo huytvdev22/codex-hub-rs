@@ -179,6 +179,15 @@ export async function getApiBaseUrl(): Promise<string> {
   return baseUrl;
 }
 
+function utf8ToBase64(text: string): string {
+  const bytes = new TextEncoder().encode(text);
+  let bin = "";
+  for (let i = 0; i < bytes.length; i += 1) {
+    bin += String.fromCharCode(bytes[i]);
+  }
+  return btoa(bin);
+}
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const { baseUrl: base, controlToken } = await ensureGatewayInfo();
   const authHeaders: Record<string, string> =
@@ -355,6 +364,76 @@ export const hubApi = {
   installBrowser: () => request<DetectedBrowser>("/admin/browsers/install", { method: "POST" }),
   drain: () => request<{ ok: boolean; message: string }>("/admin/drain", { method: "POST" }),
   resume: () => request<{ ok: boolean; message: string }>("/admin/resume", { method: "POST" }),
+  exportProfilesBinary: async (
+    password: string,
+    options?: { provider?: string; includeChromeUserData?: boolean },
+  ) => {
+    const { baseUrl: base, controlToken } = await ensureGatewayInfo();
+    const authHeaders: Record<string, string> = controlToken
+      ? { authorization: `Bearer ${controlToken}` }
+      : {};
+    const res = await fetch(`${base}/admin/profiles/export-binary`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        ...authHeaders,
+      },
+      body: JSON.stringify({
+        password,
+        provider: options?.provider ?? null,
+        profileId: null,
+        includeChromeUserData: options?.includeChromeUserData ?? true,
+      }),
+    });
+    if (!res.ok) {
+      const text = await res.text();
+      let msg = `HTTP ${res.status}`;
+      try {
+        const parsed = text ? JSON.parse(text) : null;
+        if (parsed?.error?.message) msg = parsed.error.message;
+      } catch {
+        if (text) msg = text;
+      }
+      throw new Error(msg);
+    }
+    const blob = await res.blob();
+    return {
+      blob,
+      filename: res.headers.get("x-codex-filename") || "codex-hub-backup.codexprofiles",
+      profileCount: Number(res.headers.get("x-codex-profile-count") || "0"),
+      fileCount: Number(res.headers.get("x-codex-file-count") || "0"),
+      webviewCookieCount: Number(res.headers.get("x-codex-webview-cookie-count") || "0"),
+    };
+  },
+  importProfilesBinary: async (password: string, file: Blob | File, overwrite = false) => {
+    const { baseUrl: base, controlToken } = await ensureGatewayInfo();
+    const authHeaders: Record<string, string> = controlToken
+      ? { authorization: `Bearer ${controlToken}` }
+      : {};
+    const res = await fetch(`${base}/admin/profiles/import-binary`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/octet-stream",
+        "x-codex-bundle-password-b64": utf8ToBase64(password),
+        "x-codex-bundle-overwrite": overwrite ? "true" : "false",
+        ...authHeaders,
+      },
+      body: file,
+    });
+    const text = await res.text();
+    const data = text ? JSON.parse(text) : null;
+    if (!res.ok) {
+      const msg = data?.error?.message ?? `HTTP ${res.status}`;
+      throw new Error(msg);
+    }
+    return data as {
+      ok: boolean;
+      importedProfiles: string[];
+      skippedProfiles: string[];
+      filesWritten: number;
+      webviewCookiesImported?: number;
+    };
+  },
   exportProfiles: (password: string, provider?: string) =>
     request<{
       ok: boolean;

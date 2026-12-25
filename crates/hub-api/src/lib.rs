@@ -73,10 +73,13 @@ pub use monitoring_routes::{
     ROUTE_ADMIN_USAGE, ROUTE_ADMIN_USAGE_CLEAR, ROUTE_ADMIN_USAGE_SETTINGS,
 };
 pub use parity_routes::{
-    ROUTE_ADMIN_ASSISTANT, ROUTE_ADMIN_PROFILES_EXPORT, ROUTE_ADMIN_PROFILES_IMPORT,
-    ROUTE_ADMIN_TELEGRAM, ROUTE_ADMIN_TELEGRAM_START, ROUTE_ADMIN_TELEGRAM_STOP,
-    ROUTE_ASSISTANT_IMAGES_EDIT, ROUTE_ASSISTANT_IMAGES_GEN, ROUTE_ASSISTANT_MODELS,
-    ROUTE_ASSISTANT_RESPONSES, ROUTE_ASSISTANT_RESPONSES_COMPACT,
+    HEADER_BUNDLE_FILENAME, HEADER_BUNDLE_FILE_COUNT, HEADER_BUNDLE_OVERWRITE,
+    HEADER_BUNDLE_PASSWORD, HEADER_BUNDLE_PASSWORD_B64, HEADER_BUNDLE_PROFILE_COUNT,
+    HEADER_BUNDLE_WEBVIEW_COOKIE_COUNT, ROUTE_ADMIN_ASSISTANT, ROUTE_ADMIN_PROFILES_EXPORT,
+    ROUTE_ADMIN_PROFILES_EXPORT_BINARY, ROUTE_ADMIN_PROFILES_IMPORT,
+    ROUTE_ADMIN_PROFILES_IMPORT_BINARY, ROUTE_ADMIN_TELEGRAM, ROUTE_ADMIN_TELEGRAM_START,
+    ROUTE_ADMIN_TELEGRAM_STOP, ROUTE_ASSISTANT_IMAGES_EDIT, ROUTE_ASSISTANT_IMAGES_GEN,
+    ROUTE_ASSISTANT_MODELS, ROUTE_ASSISTANT_RESPONSES, ROUTE_ASSISTANT_RESPONSES_COMPACT,
 };
 pub use polish_routes::{
     ROUTE_ADMIN_DIAG_OPEN_TRACE, ROUTE_ADMIN_OPEN_URL, ROUTE_ADMIN_PROFILE_REFRESH_REMINDER,
@@ -260,7 +263,14 @@ pub fn build_router(state: ApiAppState) -> Router {
     let cors = CorsLayer::new()
         .allow_origin(Any)
         .allow_methods(Any)
-        .allow_headers(Any);
+        .allow_headers(Any)
+        .expose_headers([
+            axum::http::header::CONTENT_DISPOSITION,
+            axum::http::HeaderName::from_static(HEADER_BUNDLE_PROFILE_COUNT),
+            axum::http::HeaderName::from_static(HEADER_BUNDLE_FILE_COUNT),
+            axum::http::HeaderName::from_static(HEADER_BUNDLE_WEBVIEW_COOKIE_COUNT),
+            axum::http::HeaderName::from_static(HEADER_BUNDLE_FILENAME),
+        ]);
 
     let public_routes = Router::new()
         .route(ROUTE_HEALTHZ, get(routes::healthz))
@@ -391,8 +401,16 @@ pub fn build_router(state: ApiAppState) -> Router {
             post(parity_routes::admin_export_profiles),
         )
         .route(
+            ROUTE_ADMIN_PROFILES_EXPORT_BINARY,
+            post(parity_routes::admin_export_profiles_binary),
+        )
+        .route(
             ROUTE_ADMIN_PROFILES_IMPORT,
             post(parity_routes::admin_import_profiles),
+        )
+        .route(
+            ROUTE_ADMIN_PROFILES_IMPORT_BINARY,
+            post(parity_routes::admin_import_profiles_binary),
         )
         .route(
             ROUTE_ADMIN_ASSISTANT,
@@ -972,6 +990,108 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn binary_profile_export_import_round_trip_supports_utf8_password() {
+        use base64::engine::general_purpose::STANDARD as B64;
+        use base64::Engine;
+
+        let src = std::env::temp_dir().join(format!("codex-hub-api-exp-{}", Uuid::new_v4()));
+        let dst = std::env::temp_dir().join(format!("codex-hub-api-imp-{}", Uuid::new_v4()));
+        let app_src = setup_router(&src);
+        let profiles = ProfileStore::new(&src);
+        let ud = profiles
+            .profile_dir(ProviderId::Gemini, "main")
+            .expect("dir")
+            .join("user-data/Default");
+        fs::create_dir_all(&ud).expect("mkdir");
+        fs::write(ud.join("Cookies"), b"bin-cookie").expect("cookie");
+        let password = "mật-khẩu-tiếng-Việt-123";
+        let export_resp = app_src
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(ROUTE_ADMIN_PROFILES_EXPORT_BINARY)
+                    .header("authorization", "Bearer test-control-token-123456")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "password": password,
+                            "includeChromeUserData": true
+                        })
+                        .to_string(),
+                    ))
+                    .expect("req"),
+            )
+            .await
+            .expect("resp");
+        assert_eq!(export_resp.status(), StatusCode::OK);
+        assert_eq!(
+            export_resp
+                .headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok()),
+            Some("application/octet-stream")
+        );
+        assert_eq!(
+            export_resp
+                .headers()
+                .get(HEADER_BUNDLE_PROFILE_COUNT)
+                .and_then(|v| v.to_str().ok()),
+            Some("2")
+        );
+        let bundle_bytes = axum::body::to_bytes(export_resp.into_body(), 10 * 1024 * 1024)
+            .await
+            .expect("bytes");
+        assert!(bundle_bytes.starts_with(hub_browser_host::bundle::BUNDLE_MAGIC));
+
+        let app_dst = setup_router(&dst);
+        let bad_resp = app_dst
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(ROUTE_ADMIN_PROFILES_IMPORT_BINARY)
+                    .header("authorization", "Bearer test-control-token-123456")
+                    .header("content-type", "application/octet-stream")
+                    .header(HEADER_BUNDLE_PASSWORD_B64, B64.encode("sai-mật-khẩu"))
+                    .body(Body::from(bundle_bytes.clone()))
+                    .expect("req"),
+            )
+            .await
+            .expect("resp");
+        assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+
+        let imp_resp = app_dst
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(ROUTE_ADMIN_PROFILES_IMPORT_BINARY)
+                    .header("authorization", "Bearer test-control-token-123456")
+                    .header("content-type", "application/octet-stream")
+                    .header(HEADER_BUNDLE_PASSWORD_B64, B64.encode(password))
+                    .header(HEADER_BUNDLE_OVERWRITE, "true")
+                    .body(Body::from(bundle_bytes))
+                    .expect("req"),
+            )
+            .await
+            .expect("resp");
+        assert_eq!(imp_resp.status(), StatusCode::OK);
+        let body_json: Value =
+            serde_json::from_str(&read_body_string(imp_resp).await).expect("json");
+        assert_eq!(body_json["ok"], true);
+        let imported = body_json["importedProfiles"]
+            .as_array()
+            .expect("imported array");
+        assert!(imported.iter().any(|v| v == "gemini/main"));
+        assert_eq!(
+            fs::read(dst.join("profiles/gemini/main/user-data/Default/Cookies")).expect("cookie"),
+            b"bin-cookie"
+        );
+
+        let _ = fs::remove_dir_all(&src);
+        let _ = fs::remove_dir_all(&dst);
     }
 
     #[tokio::test]

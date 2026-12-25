@@ -8,16 +8,17 @@ use crate::schema::{
     ImagesResponse, ModelsListResponse, OpenAiErrorEnvelope, ResponseObject,
 };
 use crate::ApiAppState;
-use axum::body::Bytes;
+use axum::body::{Body, Bytes};
 use axum::extract::State;
-use axum::http::HeaderMap;
+use axum::http::header::{CONTENT_DISPOSITION, CONTENT_TYPE};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine;
 use hub_assistant::AssistantConfig;
 use hub_browser_host::{
-    export_profiles_bundle_with_cookies, import_profiles_bundle_with_cookies,
+    export_profiles_bundle_with_options, import_profiles_bundle_with_cookies, BundleExportOptions,
     PortableWebviewCookie, ProfileStore,
 };
 use hub_core::{HubError, ProviderId};
@@ -28,6 +29,16 @@ use utoipa::ToSchema;
 
 pub const ROUTE_ADMIN_PROFILES_EXPORT: &str = "/admin/profiles/export";
 pub const ROUTE_ADMIN_PROFILES_IMPORT: &str = "/admin/profiles/import";
+pub const ROUTE_ADMIN_PROFILES_EXPORT_BINARY: &str = "/admin/profiles/export-binary";
+pub const ROUTE_ADMIN_PROFILES_IMPORT_BINARY: &str = "/admin/profiles/import-binary";
+pub const HEADER_BUNDLE_PROFILE_COUNT: &str = "x-codex-profile-count";
+pub const HEADER_BUNDLE_FILE_COUNT: &str = "x-codex-file-count";
+pub const HEADER_BUNDLE_WEBVIEW_COOKIE_COUNT: &str = "x-codex-webview-cookie-count";
+pub const HEADER_BUNDLE_FILENAME: &str = "x-codex-filename";
+pub const HEADER_BUNDLE_PASSWORD_B64: &str = "x-codex-bundle-password-b64";
+pub const HEADER_BUNDLE_PASSWORD: &str = "x-codex-bundle-password";
+pub const HEADER_BUNDLE_OVERWRITE: &str = "x-codex-bundle-overwrite";
+const DEFAULT_BUNDLE_FILENAME: &str = "codex-hub-backup.codexprofiles";
 pub const ROUTE_ASSISTANT_MODELS: &str = "/clients/assistant/v1/models";
 pub const ROUTE_ASSISTANT_RESPONSES: &str = "/clients/assistant/v1/responses";
 pub const ROUTE_ASSISTANT_RESPONSES_COMPACT: &str = "/clients/assistant/v1/responses/compact";
@@ -44,6 +55,8 @@ pub struct ExportProfilesRequest {
     pub password: String,
     pub provider: Option<String>,
     pub profile_id: Option<String>,
+    #[serde(default = "default_asst_true")]
+    pub include_chrome_user_data: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -126,6 +139,152 @@ pub struct TelegramConfigUpdateRequest {
     pub default_model: Option<String>,
 }
 
+async fn collect_export_webview_cookies(
+    state: &ApiAppState,
+    filter_provider: Option<ProviderId>,
+    filter_profile_id: Option<&str>,
+) -> HashMap<(ProviderId, String), Vec<PortableWebviewCookie>> {
+    let mut webview_cookies: HashMap<(ProviderId, String), Vec<PortableWebviewCookie>> =
+        HashMap::new();
+    let Some(ctrl) = state.chrome_host.as_ref() else {
+        return webview_cookies;
+    };
+    let store = ProfileStore::new(&state.hub_home);
+    let Ok(mut profiles) = store.list_profiles(filter_provider) else {
+        return webview_cookies;
+    };
+    if let Some(pid) = filter_profile_id.map(str::trim).filter(|s| !s.is_empty()) {
+        let want = pid.to_ascii_lowercase();
+        profiles.retain(|p| p.id.to_ascii_lowercase() == want);
+    }
+    for p in profiles {
+        match ctrl.export_profile_webview_cookies(p.provider, &p.id).await {
+            Ok(cookies) if !cookies.is_empty() => {
+                webview_cookies.insert((p.provider, p.id), cookies);
+            }
+            Ok(_) => {}
+            Err(err) => {
+                tracing::warn!(
+                    provider = p.provider.as_slug(),
+                    profile_id = %p.id,
+                    %err,
+                    "Bỏ qua cookie WebView khi export profile"
+                );
+            }
+        }
+    }
+    webview_cookies
+}
+
+async fn run_export_bundle(
+    state: &ApiAppState,
+    req: &ExportProfilesRequest,
+) -> Result<hub_browser_host::BundleExportResult, HubError> {
+    let filter_provider = match req.provider.as_deref().filter(|s| !s.trim().is_empty()) {
+        Some(raw) => match ProviderId::parse_slug(raw) {
+            Some(p) => Some(p),
+            None => {
+                return Err(HubError::InvalidRequest(format!(
+                    "Provider '{raw}' không hợp lệ"
+                )))
+            }
+        },
+        None => None,
+    };
+    let webview_cookies =
+        collect_export_webview_cookies(state, filter_provider, req.profile_id.as_deref()).await;
+    let hub_home = state.hub_home.clone();
+    let profile_id = req.profile_id.clone();
+    let password = req.password.clone();
+    let options = BundleExportOptions {
+        include_chrome_user_data: req.include_chrome_user_data,
+    };
+    tokio::task::spawn_blocking(move || {
+        export_profiles_bundle_with_options(
+            &hub_home,
+            filter_provider,
+            profile_id.as_deref(),
+            &password,
+            &webview_cookies,
+            options,
+        )
+    })
+    .await
+    .map_err(|e| HubError::Internal(format!("Lỗi tác vụ nén profile: {e}")))?
+}
+
+async fn run_import_bundle(
+    state: &ApiAppState,
+    bytes: Vec<u8>,
+    password: String,
+    overwrite: bool,
+) -> Result<ImportProfilesResponse, HubError> {
+    let hub_home = state.hub_home.clone();
+    let (s, cookie_batches) = tokio::task::spawn_blocking(move || {
+        import_profiles_bundle_with_cookies(&hub_home, &bytes, &password, overwrite)
+    })
+    .await
+    .map_err(|e| HubError::Internal(format!("Lỗi tác vụ giải nén profile: {e}")))??;
+
+    let mut webview_cookies_imported = 0usize;
+    if let Some(ctrl) = state.chrome_host.as_ref() {
+        for (provider, profile_id, cookies) in cookie_batches {
+            match ctrl
+                .import_profile_webview_cookies(provider, &profile_id, &cookies)
+                .await
+            {
+                Ok(n) => webview_cookies_imported += n,
+                Err(err) => {
+                    tracing::warn!(
+                        provider = provider.as_slug(),
+                        profile_id = %profile_id,
+                        %err,
+                        "Không nạp được cookie WebView cho profile"
+                    );
+                }
+            }
+        }
+    }
+    Ok(ImportProfilesResponse {
+        ok: true,
+        imported_profiles: s.imported_profiles,
+        skipped_profiles: s.skipped_profiles,
+        files_written: s.files_written,
+        webview_cookies_imported,
+    })
+}
+
+fn parse_binary_import_password(headers: &HeaderMap) -> Result<String, HubError> {
+    let raw = if let Some(b64_val) = headers
+        .get(HEADER_BUNDLE_PASSWORD_B64)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let decoded = BASE64_STANDARD.decode(b64_val).map_err(|e| {
+            HubError::InvalidRequest(format!("Header mật khẩu base64 không hợp lệ: {e}"))
+        })?;
+        String::from_utf8(decoded).map_err(|e| {
+            HubError::InvalidRequest(format!("Header mật khẩu UTF-8 không hợp lệ: {e}"))
+        })?
+    } else if let Some(plain) = headers
+        .get(HEADER_BUNDLE_PASSWORD)
+        .and_then(|v| v.to_str().ok())
+    {
+        plain.to_string()
+    } else {
+        return Err(HubError::InvalidRequest(
+            "Thiếu header mật khẩu giải mã `.codexprofiles`.".to_string(),
+        ));
+    };
+    if raw.trim().len() < 4 {
+        return Err(HubError::InvalidRequest(
+            "Mật khẩu giải mã `.codexprofiles` phải có ít nhất 4 ký tự.".to_string(),
+        ));
+    }
+    Ok(raw)
+}
+
 #[utoipa::path(
     post,
     path = "/admin/profiles/export",
@@ -136,65 +295,59 @@ pub async fn admin_export_profiles(
     State(state): State<ApiAppState>,
     Json(req): Json<ExportProfilesRequest>,
 ) -> Response {
-    let filter_provider = match req.provider.as_deref().filter(|s| !s.trim().is_empty()) {
-        Some(raw) => match ProviderId::parse_slug(raw) {
-            Some(p) => Some(p),
-            None => {
-                return err_resp(&HubError::InvalidRequest(format!(
-                    "Provider '{raw}' không hợp lệ"
-                )))
-            }
-        },
-        None => None,
-    };
-    let mut webview_cookies: HashMap<(ProviderId, String), Vec<PortableWebviewCookie>> =
-        HashMap::new();
-    if let Some(ctrl) = state.chrome_host.as_ref() {
-        let store = ProfileStore::new(&state.hub_home);
-        if let Ok(mut profiles) = store.list_profiles(filter_provider) {
-            if let Some(pid) = req
-                .profile_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                let want = pid.to_ascii_lowercase();
-                profiles.retain(|p| p.id.to_ascii_lowercase() == want);
-            }
-            for p in profiles {
-                match ctrl.export_profile_webview_cookies(p.provider, &p.id).await {
-                    Ok(cookies) if !cookies.is_empty() => {
-                        webview_cookies.insert((p.provider, p.id), cookies);
-                    }
-                    Ok(_) => {}
-                    Err(err) => {
-                        tracing::warn!(
-                            provider = p.provider.as_slug(),
-                            profile_id = %p.id,
-                            %err,
-                            "Bỏ qua cookie WebView khi export profile"
-                        );
-                    }
-                }
-            }
-        }
-    }
-    match export_profiles_bundle_with_cookies(
-        &state.hub_home,
-        filter_provider,
-        req.profile_id.as_deref(),
-        &req.password,
-        &webview_cookies,
-    ) {
+    match run_export_bundle(&state, &req).await {
         Ok(res) => Json(ExportProfilesResponse {
             ok: true,
             profile_count: res.profile_count,
             file_count: res.file_count,
             webview_cookie_count: res.webview_cookie_count,
-            filename: "codex-hub-backup.codexprofiles".to_string(),
+            filename: DEFAULT_BUNDLE_FILENAME.to_string(),
             b64_bundle: BASE64_STANDARD.encode(&res.encrypted_bytes),
         })
         .into_response(),
+        Err(err) => err_resp(&err),
+    }
+}
+
+#[utoipa::path(
+    post,
+    path = "/admin/profiles/export-binary",
+    request_body = ExportProfilesRequest,
+    responses(
+        (status = 200, description = "Gói .codexprofiles nhị phân mã hóa AES-256-GCM", content_type = "application/octet-stream"),
+        (status = 400, body = OpenAiErrorEnvelope)
+    )
+)]
+pub async fn admin_export_profiles_binary(
+    State(state): State<ApiAppState>,
+    Json(req): Json<ExportProfilesRequest>,
+) -> Response {
+    match run_export_bundle(&state, &req).await {
+        Ok(res) => {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                CONTENT_TYPE,
+                HeaderValue::from_static("application/octet-stream"),
+            );
+            headers.insert(
+                CONTENT_DISPOSITION,
+                HeaderValue::from_static("attachment; filename=\"codex-hub-backup.codexprofiles\""),
+            );
+            if let Ok(v) = HeaderValue::from_str(&res.profile_count.to_string()) {
+                headers.insert(HEADER_BUNDLE_PROFILE_COUNT, v);
+            }
+            if let Ok(v) = HeaderValue::from_str(&res.file_count.to_string()) {
+                headers.insert(HEADER_BUNDLE_FILE_COUNT, v);
+            }
+            if let Ok(v) = HeaderValue::from_str(&res.webview_cookie_count.to_string()) {
+                headers.insert(HEADER_BUNDLE_WEBVIEW_COOKIE_COUNT, v);
+            }
+            headers.insert(
+                HEADER_BUNDLE_FILENAME,
+                HeaderValue::from_static(DEFAULT_BUNDLE_FILENAME),
+            );
+            (StatusCode::OK, headers, Body::from(res.encrypted_bytes)).into_response()
+        }
         Err(err) => err_resp(&err),
     }
 }
@@ -217,37 +370,41 @@ pub async fn admin_import_profiles(
             )))
         }
     };
-    match import_profiles_bundle_with_cookies(&state.hub_home, &bytes, &req.password, req.overwrite)
-    {
-        Ok((s, cookie_batches)) => {
-            let mut webview_cookies_imported = 0usize;
-            if let Some(ctrl) = state.chrome_host.as_ref() {
-                for (provider, profile_id, cookies) in cookie_batches {
-                    match ctrl
-                        .import_profile_webview_cookies(provider, &profile_id, &cookies)
-                        .await
-                    {
-                        Ok(n) => webview_cookies_imported += n,
-                        Err(err) => {
-                            tracing::warn!(
-                                provider = provider.as_slug(),
-                                profile_id = %profile_id,
-                                %err,
-                                "Không nạp được cookie WebView cho profile"
-                            );
-                        }
-                    }
-                }
-            }
-            Json(ImportProfilesResponse {
-                ok: true,
-                imported_profiles: s.imported_profiles,
-                skipped_profiles: s.skipped_profiles,
-                files_written: s.files_written,
-                webview_cookies_imported,
-            })
-            .into_response()
-        }
+    match run_import_bundle(&state, bytes, req.password, req.overwrite).await {
+        Ok(resp) => Json(resp).into_response(),
+        Err(err) => err_resp(&err),
+    }
+}
+
+#[utoipa::path(
+    post,
+    path = "/admin/profiles/import-binary",
+    request_body(
+        content = Vec<u8>,
+        content_type = "application/octet-stream",
+        description = "Nội dung nhị phân của tệp .codexprofiles đã mã hóa AES-256-GCM"
+    ),
+    responses((status = 200, body = ImportProfilesResponse), (status = 400, body = OpenAiErrorEnvelope))
+)]
+pub async fn admin_import_profiles_binary(
+    State(state): State<ApiAppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let password = match parse_binary_import_password(&headers) {
+        Ok(p) => p,
+        Err(err) => return err_resp(&err),
+    };
+    let overwrite = headers
+        .get(HEADER_BUNDLE_OVERWRITE)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| {
+            let trimmed = s.trim();
+            trimmed.eq_ignore_ascii_case("true") || trimmed == "1"
+        })
+        .unwrap_or(false);
+    match run_import_bundle(&state, body.to_vec(), password, overwrite).await {
+        Ok(resp) => Json(resp).into_response(),
         Err(err) => err_resp(&err),
     }
 }
