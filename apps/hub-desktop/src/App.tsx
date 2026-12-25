@@ -264,12 +264,11 @@ function AppShell() {
     { id: "chat", label: t("nav.chat"), icon: <MessageSquare size={18} /> },
     { id: "monitor", label: t("nav.monitor"), icon: <Activity size={18} /> },
     { id: "assistant", label: t("nav.assistant"), icon: <Bot size={18} /> },
+    { id: "settings", label: t("nav.settings"), icon: <Settings size={18} /> },
   ];
 
   const currentNavLabel =
-    route === "settings"
-      ? t("nav.settings")
-      : navItems.find((item) => item.id === route)?.label ?? "Codex Hub";
+    navItems.find((item) => item.id === route)?.label ?? "Codex Hub";
 
   return (
     <div className={`app-shell ${isMac ? "is-macos" : ""}`}>
@@ -371,17 +370,6 @@ function AppShell() {
               onClick={() => handleLangChange(lang === "vi" ? "en" : "vi")}
             >
               {lang.toUpperCase()}
-            </button>
-
-            <button
-              type="button"
-              className={`rail-btn ${route === "settings" ? "active" : ""}`}
-              title={t("nav.settings")}
-              aria-label={t("nav.settings")}
-              aria-current={route === "settings" ? "page" : undefined}
-              onClick={() => setRoute("settings")}
-            >
-              <Settings size={17} />
             </button>
           </div>
         </aside>
