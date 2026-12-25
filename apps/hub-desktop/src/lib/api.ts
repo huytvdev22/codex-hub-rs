@@ -179,6 +179,24 @@ export async function getApiBaseUrl(): Promise<string> {
   return baseUrl;
 }
 
+export interface InspectProfileItem {
+  provider: string;
+  profileId: string;
+  exists: boolean;
+  fileCount: number;
+  webviewCookieCount: number;
+  hasChromeUserData: boolean;
+}
+
+export interface InspectProfilesResponse {
+  ok: boolean;
+  version: number;
+  hasWebviewCookies: boolean;
+  profiles: InspectProfileItem[];
+  totalFiles: number;
+  totalWebviewCookies: number;
+}
+
 function utf8ToBase64(text: string): string {
   const bytes = new TextEncoder().encode(text);
   let bin = "";
@@ -364,9 +382,58 @@ export const hubApi = {
   installBrowser: () => request<DetectedBrowser>("/admin/browsers/install", { method: "POST" }),
   drain: () => request<{ ok: boolean; message: string }>("/admin/drain", { method: "POST" }),
   resume: () => request<{ ok: boolean; message: string }>("/admin/resume", { method: "POST" }),
+  exportProfilesWithSaveDialog: async (
+    password: string,
+    options?: { includeChromeUserData?: boolean; selectedProfiles?: string[] },
+  ): Promise<
+    | {
+        mode: "native";
+        canceled: boolean;
+        savedPath: string | null;
+        profileCount: number;
+        fileCount: number;
+        webviewCookieCount: number;
+        byteLen: number;
+      }
+    | {
+        mode: "blob";
+        blob: Blob;
+        filename: string;
+        profileCount: number;
+        fileCount: number;
+        webviewCookieCount: number;
+      }
+  > => {
+    const today = new Date().toISOString().slice(0, 10);
+    const defaultFilename = `codex-hub-backup-${today}.codexprofiles`;
+    const isTauriRuntime =
+      typeof window !== "undefined" &&
+      ("__TAURI_INTERNALS__" in window || "__TAURI__" in window);
+    if (isTauriRuntime) {
+      const res = await invoke<{
+        canceled: boolean;
+        savedPath: string | null;
+        profileCount: number;
+        fileCount: number;
+        webviewCookieCount: number;
+        byteLen: number;
+      }>("export_profiles_with_save_dialog", {
+        password,
+        includeChromeUserData: options?.includeChromeUserData ?? true,
+        defaultFilename,
+        selectedProfiles: options?.selectedProfiles ?? null,
+      });
+      return { mode: "native", ...res };
+    }
+    const fallback = await hubApi.exportProfilesBinary(password, {
+      includeChromeUserData: options?.includeChromeUserData ?? true,
+      selectedProfiles: options?.selectedProfiles,
+    });
+    return { mode: "blob", ...fallback };
+  },
   exportProfilesBinary: async (
     password: string,
-    options?: { provider?: string; includeChromeUserData?: boolean },
+    options?: { provider?: string; includeChromeUserData?: boolean; selectedProfiles?: string[] },
   ) => {
     const { baseUrl: base, controlToken } = await ensureGatewayInfo();
     const authHeaders: Record<string, string> = controlToken
@@ -383,6 +450,7 @@ export const hubApi = {
         provider: options?.provider ?? null,
         profileId: null,
         includeChromeUserData: options?.includeChromeUserData ?? true,
+        selectedProfiles: options?.selectedProfiles ?? null,
       }),
     });
     if (!res.ok) {
@@ -405,17 +473,52 @@ export const hubApi = {
       webviewCookieCount: Number(res.headers.get("x-codex-webview-cookie-count") || "0"),
     };
   },
-  importProfilesBinary: async (password: string, file: Blob | File, overwrite = false) => {
+  inspectProfilesBinary: async (
+    password: string,
+    file: Blob | File,
+  ): Promise<InspectProfilesResponse> => {
     const { baseUrl: base, controlToken } = await ensureGatewayInfo();
     const authHeaders: Record<string, string> = controlToken
       ? { authorization: `Bearer ${controlToken}` }
       : {};
+    const res = await fetch(`${base}/admin/profiles/inspect-binary`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/octet-stream",
+        "x-codex-bundle-password-b64": utf8ToBase64(password),
+        ...authHeaders,
+      },
+      body: file,
+    });
+    const text = await res.text();
+    const data = text ? JSON.parse(text) : null;
+    if (!res.ok) {
+      const msg = data?.error?.message ?? `HTTP ${res.status}`;
+      throw new Error(msg);
+    }
+    return data as InspectProfilesResponse;
+  },
+  importProfilesBinary: async (
+    password: string,
+    file: Blob | File,
+    overwrite = false,
+    selectedProfiles?: string[],
+  ) => {
+    const { baseUrl: base, controlToken } = await ensureGatewayInfo();
+    const authHeaders: Record<string, string> = controlToken
+      ? { authorization: `Bearer ${controlToken}` }
+      : {};
+    const selectedHeaders: Record<string, string> =
+      selectedProfiles && selectedProfiles.length > 0
+        ? { "x-codex-bundle-selected-b64": utf8ToBase64(JSON.stringify(selectedProfiles)) }
+        : {};
     const res = await fetch(`${base}/admin/profiles/import-binary`, {
       method: "POST",
       headers: {
         "content-type": "application/octet-stream",
         "x-codex-bundle-password-b64": utf8ToBase64(password),
         "x-codex-bundle-overwrite": overwrite ? "true" : "false",
+        ...selectedHeaders,
         ...authHeaders,
       },
       body: file,

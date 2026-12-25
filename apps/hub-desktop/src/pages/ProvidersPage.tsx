@@ -2,12 +2,12 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { createPortal } from "react-dom";
 import {
   AlertTriangle,
-  Archive,
   Check,
   CheckCircle2,
   Download,
   Eye,
   EyeOff,
+  FileArchive,
   LogIn,
   MoreHorizontal,
   Pause,
@@ -25,6 +25,8 @@ import {
   DetectedBrowser,
   FailoverSettings,
   hubApi,
+  InspectProfileItem,
+  InspectProfilesResponse,
   ModelItem,
   ProfileItem,
 } from "../lib/api";
@@ -255,10 +257,148 @@ export function ProvidersPage({
     rect: DOMRect;
   } | null>(null);
 
-  const [backupModalOpen, setBackupModalOpen] = useState(false);
-  const [bundlePass, setBundlePass] = useState("");
+  const [backupModalMode, setBackupModalMode] = useState<null | "export" | "import">(null);
+  const [exportStep, setExportStep] = useState<"select" | "password">("select");
+  const [importStep, setImportStep] = useState<"file" | "unlock" | "preview">("file");
+  const [exportPass, setExportPass] = useState("");
+  const [exportPassConfirm, setExportPassConfirm] = useState("");
+  const [showExportPass, setShowExportPass] = useState(false);
+  const [showExportPassConfirm, setShowExportPassConfirm] = useState(false);
+  const [importPass, setImportPass] = useState("");
+  const [showImportPass, setShowImportPass] = useState(false);
+  const [importFile, setImportFile] = useState<File | null>(null);
+  const [importDragOver, setImportDragOver] = useState(false);
+  const [importPreview, setImportPreview] = useState<InspectProfilesResponse | null>(null);
+  const [selectedImportKeys, setSelectedImportKeys] = useState<string[]>([]);
+  const [backupInlineError, setBackupInlineError] = useState<string | null>(null);
   const [overwriteImport, setOverwriteImport] = useState(false);
   const [includeChromeUserData, setIncludeChromeUserData] = useState(true);
+  const [selectedExportKeys, setSelectedExportKeys] = useState<string[]>([]);
+
+  const closeBackupModal = useCallback(() => {
+    setBackupModalMode(null);
+    setExportStep("select");
+    setImportStep("file");
+    setExportPass("");
+    setExportPassConfirm("");
+    setShowExportPass(false);
+    setShowExportPassConfirm(false);
+    setImportPass("");
+    setShowImportPass(false);
+    setImportFile(null);
+    setImportDragOver(false);
+    setImportPreview(null);
+    setSelectedImportKeys([]);
+    setBackupInlineError(null);
+    setOverwriteImport(false);
+  }, []);
+
+  const openExportModal = useCallback(() => {
+    setBackupInlineError(null);
+    setExportPass("");
+    setExportPassConfirm("");
+    setShowExportPass(false);
+    setShowExportPassConfirm(false);
+    setExportStep("select");
+    setSelectedExportKeys(profiles.map((p) => `${p.provider}/${p.id}`));
+    setBackupModalMode("export");
+  }, [profiles]);
+
+  const openImportModal = useCallback(() => {
+    setBackupInlineError(null);
+    setImportPass("");
+    setShowImportPass(false);
+    setImportFile(null);
+    setImportDragOver(false);
+    setImportPreview(null);
+    setSelectedImportKeys([]);
+    setOverwriteImport(false);
+    setImportStep("file");
+    setBackupModalMode("import");
+  }, []);
+
+  const formatBytesLabel = (bytes: number) => {
+    const kb = bytes / 1024;
+    return kb >= 1024 ? `${(kb / 1024).toFixed(2)} MB` : `${kb.toFixed(1)} KB`;
+  };
+
+  const backupProfileGroups = useMemo(() => {
+    return PROVIDERS.map((prov) => ({
+      provider: prov,
+      items: profiles.filter((p) => p.provider === prov.id),
+    })).filter((g) => g.items.length > 0);
+  }, [profiles]);
+
+  const importPreviewGroups = useMemo(() => {
+    const list: InspectProfileItem[] = importPreview?.profiles ?? [];
+    return PROVIDERS.map((prov) => ({
+      provider: prov,
+      items: list.filter((p) => p.provider === prov.id),
+    })).filter((g) => g.items.length > 0);
+  }, [importPreview]);
+
+  const selectedImportConflictCount = useMemo(() => {
+    if (!importPreview) return 0;
+    return importPreview.profiles.filter(
+      (p) => p.exists && selectedImportKeys.includes(`${p.provider}/${p.profileId}`),
+    ).length;
+  }, [importPreview, selectedImportKeys]);
+
+  const previewNewCount = useMemo(() => {
+    if (!importPreview) return 0;
+    return importPreview.profiles.filter((p) => !p.exists).length;
+  }, [importPreview]);
+
+  const previewExistsCount = useMemo(() => {
+    if (!importPreview) return 0;
+    return importPreview.profiles.filter((p) => p.exists).length;
+  }, [importPreview]);
+
+  const toggleExportProfileKey = useCallback((key: string) => {
+    setSelectedExportKeys((prev) =>
+      prev.includes(key) ? prev.filter((item) => item !== key) : [...prev, key],
+    );
+  }, []);
+
+  const toggleExportProviderGroup = useCallback((keys: string[]) => {
+    setSelectedExportKeys((prev) => {
+      const allSelected = keys.every((k) => prev.includes(k));
+      if (allSelected) {
+        return prev.filter((k) => !keys.includes(k));
+      }
+      const next = new Set(prev);
+      for (const k of keys) next.add(k);
+      return Array.from(next);
+    });
+  }, []);
+
+  const toggleImportProfileKey = useCallback((key: string) => {
+    setSelectedImportKeys((prev) =>
+      prev.includes(key) ? prev.filter((item) => item !== key) : [...prev, key],
+    );
+  }, []);
+
+  const toggleImportProviderGroup = useCallback((keys: string[]) => {
+    setSelectedImportKeys((prev) => {
+      const allSelected = keys.every((k) => prev.includes(k));
+      if (allSelected) {
+        return prev.filter((k) => !keys.includes(k));
+      }
+      const next = new Set(prev);
+      for (const k of keys) next.add(k);
+      return Array.from(next);
+    });
+  }, []);
+
+  const handleSelectImportFile = useCallback((file: File | null | undefined) => {
+    if (!file) return;
+    setBackupInlineError(null);
+    setImportPreview(null);
+    setSelectedImportKeys([]);
+    setImportPass("");
+    setImportFile(file);
+    setImportStep("unlock");
+  }, []);
 
   const applyCatalogResponse = (res: {
     data: ModelItem[];
@@ -314,13 +454,13 @@ export function ProvidersPage({
   }, [hasLoginInProgress, load]);
 
   useEffect(() => {
-    if (!backupModalOpen) return;
+    if (!backupModalMode) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setBackupModalOpen(false);
+      if (e.key === "Escape") closeBackupModal();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [backupModalOpen]);
+  }, [backupModalMode, closeBackupModal]);
 
   const runAction = async (key: string, fn: () => Promise<unknown>, okMsg: string) => {
     setBusy(key);
@@ -476,13 +616,13 @@ export function ProvidersPage({
     <div className="providers-container">
       {/* Thanh tác vụ gọn đầu trang */}
       <div className="providers-top-actions">
-        <button
-          type="button"
-          className="btn"
-          onClick={() => setBackupModalOpen(true)}
-        >
-          <Archive size={13} />
-          <span>{isVi ? "Sao lưu / Nhập" : "Backup / Import"}</span>
+        <button type="button" className="btn" onClick={openExportModal}>
+          <Download size={13} />
+          <span>{t("setup.backupExportBtn")}</span>
+        </button>
+        <button type="button" className="btn" onClick={openImportModal}>
+          <Upload size={13} />
+          <span>{t("setup.backupImportBtn")}</span>
         </button>
         <button
           type="button"
@@ -1242,128 +1382,605 @@ export function ProvidersPage({
         />
       )}
 
-      {/* Modal Sao lưu / Nhập .codexprofiles */}
-      {backupModalOpen &&
+      {/* Modal Xuất / Nhập .codexprofiles (2 luồng tách bạch) */}
+      {backupModalMode &&
         createPortal(
-          <div className="ws-modal-backdrop" onClick={() => setBackupModalOpen(false)}>
+          <div className="ws-modal-backdrop" onClick={closeBackupModal}>
             <div
               className="providers-modal-card"
               role="dialog"
               aria-modal="true"
-              aria-label={t("setup.backupTitle")}
+              aria-label={
+                backupModalMode === "export"
+                  ? t("setup.backupExportTitle")
+                  : t("setup.backupImportTitle")
+              }
               onClick={(e) => e.stopPropagation()}
             >
               <div className="providers-modal-head">
                 <div>
-                  <h3 className="providers-modal-title">{t("setup.backupTitle")}</h3>
-                  <p className="providers-detail-desc">{t("setup.backupDesc")}</p>
+                  <h3 className="providers-modal-title">
+                    {backupModalMode === "export"
+                      ? t("setup.backupExportTitle")
+                      : t("setup.backupImportTitle")}
+                  </h3>
+                  <p className="providers-detail-desc">
+                    {backupModalMode === "export"
+                      ? exportStep === "select"
+                        ? t("setup.backupExportStep1Desc")
+                        : t("setup.backupExportStep2Desc")
+                      : importStep === "file"
+                        ? t("setup.backupImportStep1Desc")
+                        : importStep === "unlock"
+                          ? t("setup.backupImportStep2Desc")
+                          : t("setup.backupImportStep3Desc")}
+                  </p>
                 </div>
                 <button
                   type="button"
                   className="chat-icon-btn"
                   aria-label="Close"
-                  onClick={() => setBackupModalOpen(false)}
+                  onClick={closeBackupModal}
                 >
                   <X size={15} />
                 </button>
               </div>
 
-              <div className="providers-modal-body">
-                <input
-                  className="input"
-                  type="password"
-                  placeholder={t("setup.backupPassPlaceholder")}
-                  value={bundlePass}
-                  onChange={(e) => setBundlePass(e.target.value)}
-                />
+              {backupModalMode === "export" && exportStep === "select" && (
+                <div className="providers-modal-body">
+                  <div className="providers-backup-picker">
+                    <div className="providers-backup-picker-head">
+                      <span className="providers-backup-picker-title">
+                        {t("setup.backupSelectProfiles")} ({selectedExportKeys.length}/
+                        {profiles.length})
+                      </span>
+                      {profiles.length > 0 && (
+                        <div className="providers-backup-picker-actions">
+                          <button
+                            type="button"
+                            className="providers-backup-link"
+                            onClick={() =>
+                              setSelectedExportKeys(profiles.map((p) => `${p.provider}/${p.id}`))
+                            }
+                          >
+                            {t("setup.backupSelectAll")}
+                          </button>
+                          <button
+                            type="button"
+                            className="providers-backup-link"
+                            onClick={() => setSelectedExportKeys([])}
+                          >
+                            {t("setup.backupClearAll")}
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                    <div className="providers-backup-picker-list">
+                      {backupProfileGroups.length === 0 ? (
+                        <div className="providers-backup-empty">
+                          {t("setup.backupEmptyProfiles")}
+                        </div>
+                      ) : (
+                        backupProfileGroups.map(({ provider, items }) => {
+                          const groupKeys = items.map((p) => `${p.provider}/${p.id}`);
+                          const selectedInGroup = groupKeys.filter((k) =>
+                            selectedExportKeys.includes(k),
+                          ).length;
+                          return (
+                            <div key={provider.id} className="providers-backup-group">
+                              <button
+                                type="button"
+                                className="providers-backup-group-title"
+                                onClick={() => toggleExportProviderGroup(groupKeys)}
+                              >
+                                <span>{provider.shortName}</span>
+                                <span className="providers-backup-group-count">
+                                  {selectedInGroup}/{items.length}
+                                </span>
+                              </button>
+                              <div className="providers-backup-chips">
+                                {items.map((p) => {
+                                  const key = `${p.provider}/${p.id}`;
+                                  const checked = selectedExportKeys.includes(key);
+                                  return (
+                                    <button
+                                      key={key}
+                                      type="button"
+                                      aria-pressed={checked}
+                                      className={`providers-select-chip ${checked ? "is-selected" : ""}`}
+                                      onClick={() => toggleExportProfileKey(key)}
+                                    >
+                                      <span className="providers-select-check" aria-hidden="true">
+                                        {checked && <Check size={9} strokeWidth={3} />}
+                                      </span>
+                                      <span>{p.displayName || p.id}</span>
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            </div>
+                          );
+                        })
+                      )}
+                    </div>
+                  </div>
 
-                <div className="providers-modal-switch-row">
-                  <span>{t("setup.backupIncludeChrome")}</span>
-                  <button
-                    type="button"
-                    role="switch"
-                    aria-checked={includeChromeUserData}
-                    aria-label={t("setup.backupIncludeChrome")}
-                    className={`ui-switch ${includeChromeUserData ? "checked" : ""}`}
-                    onClick={() => setIncludeChromeUserData((prev) => !prev)}
-                  >
-                    <span className="ui-switch-thumb" />
-                  </button>
+                  <div className="providers-modal-switch-row">
+                    <span>{t("setup.backupIncludeChrome")}</span>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={includeChromeUserData}
+                      aria-label={t("setup.backupIncludeChrome")}
+                      className={`ui-switch ${includeChromeUserData ? "checked" : ""}`}
+                      onClick={() => setIncludeChromeUserData((prev) => !prev)}
+                    >
+                      <span className="ui-switch-thumb" />
+                    </button>
+                  </div>
+
+                  <div className="providers-modal-actions">
+                    <button type="button" className="btn" onClick={closeBackupModal}>
+                      {t("setup.backupCancel")}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn primary"
+                      disabled={selectedExportKeys.length === 0}
+                      onClick={() => {
+                        setBackupInlineError(null);
+                        setExportStep("password");
+                      }}
+                    >
+                      <span>
+                        {t("setup.backupNext")} ({selectedExportKeys.length})
+                      </span>
+                    </button>
+                  </div>
                 </div>
+              )}
 
-                <div className="providers-modal-switch-row">
-                  <span>{t("setup.backupOverwrite")}</span>
-                  <button
-                    type="button"
-                    role="switch"
-                    aria-checked={overwriteImport}
-                    aria-label={t("setup.backupOverwrite")}
-                    className={`ui-switch ${overwriteImport ? "checked" : ""}`}
-                    onClick={() => setOverwriteImport((prev) => !prev)}
-                  >
-                    <span className="ui-switch-thumb" />
-                  </button>
-                </div>
-
-                <div className="providers-modal-actions">
-                  <button
-                    type="button"
-                    className="btn primary"
-                    disabled={bundlePass.trim().length < 4 || busy === "export"}
-                    onClick={async () => {
-                      setBusy("export");
-                      try {
-                        const res = await hubApi.exportProfilesBinary(bundlePass, {
-                          includeChromeUserData,
-                        });
-                        const sizeKb = res.blob.size / 1024;
-                        const sizeLabel =
-                          sizeKb >= 1024
-                            ? `${(sizeKb / 1024).toFixed(2)} MB`
-                            : `${sizeKb.toFixed(1)} KB`;
-                        const url = URL.createObjectURL(res.blob);
-                        const a = document.createElement("a");
-                        a.href = url;
-                        a.download = res.filename;
-                        a.click();
-                        window.setTimeout(() => URL.revokeObjectURL(url), 10_000);
+              {backupModalMode === "export" && exportStep === "password" && (
+                <form
+                  className="providers-modal-body"
+                  onSubmit={async (e) => {
+                    e.preventDefault();
+                    if (exportPass.trim().length < 4) {
+                      setBackupInlineError(t("setup.backupPassTooShort"));
+                      return;
+                    }
+                    if (exportPass !== exportPassConfirm) {
+                      setBackupInlineError(t("setup.backupPassMismatch"));
+                      return;
+                    }
+                    setBackupInlineError(null);
+                    setBusy("export");
+                    try {
+                      const res = await hubApi.exportProfilesWithSaveDialog(exportPass, {
+                        includeChromeUserData,
+                        selectedProfiles: selectedExportKeys,
+                      });
+                      if (res.mode === "native") {
+                        if (res.canceled) return;
+                        const sizeLabel = formatBytesLabel(res.byteLen);
+                        const where = res.savedPath ? ` → ${res.savedPath}` : "";
                         notify(
                           res.webviewCookieCount > 0
-                            ? `Đã xuất ${res.profileCount} profile (${res.fileCount} tệp, ${res.webviewCookieCount} cookie WebView, ${sizeLabel}).`
-                            : `Đã xuất ${res.profileCount} profile (${res.fileCount} tệp, ${sizeLabel}).`,
+                            ? `Đã xuất ${res.profileCount} profile (${res.fileCount} tệp, ${res.webviewCookieCount} cookie WebView, ${sizeLabel})${where}`
+                            : `Đã xuất ${res.profileCount} profile (${res.fileCount} tệp, ${sizeLabel})${where}`,
                         );
-                      } catch (e) {
-                        notify(`Lỗi export: ${(e as Error).message}`);
-                      } finally {
-                        setBusy(null);
+                        closeBackupModal();
+                        return;
                       }
+                      const sizeLabel = formatBytesLabel(res.blob.size);
+                      const url = URL.createObjectURL(res.blob);
+                      const a = document.createElement("a");
+                      a.href = url;
+                      a.download = res.filename;
+                      a.click();
+                      window.setTimeout(() => URL.revokeObjectURL(url), 10_000);
+                      notify(
+                        res.webviewCookieCount > 0
+                          ? `Đã xuất ${res.profileCount} profile (${res.fileCount} tệp, ${res.webviewCookieCount} cookie WebView, ${sizeLabel}).`
+                          : `Đã xuất ${res.profileCount} profile (${res.fileCount} tệp, ${sizeLabel}).`,
+                      );
+                      closeBackupModal();
+                    } catch (err) {
+                      setBackupInlineError((err as Error).message);
+                    } finally {
+                      setBusy(null);
+                    }
+                  }}
+                >
+                  <div className="providers-backup-summary">
+                    <div className="providers-backup-summary-meta">
+                      <span className="providers-backup-summary-name">
+                        {selectedExportKeys.length} profile
+                      </span>
+                      <span className="providers-backup-summary-sub">
+                        {includeChromeUserData
+                          ? t("setup.backupSummaryChrome")
+                          : t("setup.backupSummaryWebviewOnly")}
+                      </span>
+                    </div>
+                  </div>
+
+                  <div className="providers-pass-field">
+                    <input
+                      autoFocus
+                      className="input"
+                      type={showExportPass ? "text" : "password"}
+                      placeholder={t("setup.backupPassPlaceholder")}
+                      value={exportPass}
+                      onChange={(e) => {
+                        setExportPass(e.target.value);
+                        if (backupInlineError) setBackupInlineError(null);
+                      }}
+                    />
+                    <button
+                      type="button"
+                      className="providers-pass-toggle"
+                      aria-label={
+                        showExportPass ? t("setup.backupHidePass") : t("setup.backupShowPass")
+                      }
+                      onClick={() => setShowExportPass((prev) => !prev)}
+                    >
+                      {showExportPass ? <EyeOff size={14} /> : <Eye size={14} />}
+                    </button>
+                  </div>
+
+                  <div className="providers-pass-field">
+                    <input
+                      className="input"
+                      type={showExportPassConfirm ? "text" : "password"}
+                      placeholder={t("setup.backupPassConfirmPlaceholder")}
+                      value={exportPassConfirm}
+                      onChange={(e) => {
+                        setExportPassConfirm(e.target.value);
+                        if (backupInlineError) setBackupInlineError(null);
+                      }}
+                    />
+                    <button
+                      type="button"
+                      className="providers-pass-toggle"
+                      aria-label={
+                        showExportPassConfirm
+                          ? t("setup.backupHidePass")
+                          : t("setup.backupShowPass")
+                      }
+                      onClick={() => setShowExportPassConfirm((prev) => !prev)}
+                    >
+                      {showExportPassConfirm ? <EyeOff size={14} /> : <Eye size={14} />}
+                    </button>
+                  </div>
+
+                  {exportPassConfirm.length > 0 && exportPass !== exportPassConfirm && (
+                    <div className="providers-backup-error">{t("setup.backupPassMismatch")}</div>
+                  )}
+                  {backupInlineError && (
+                    <div className="providers-backup-error">{backupInlineError}</div>
+                  )}
+
+                  <div className="providers-modal-actions">
+                    <button
+                      type="button"
+                      className="btn"
+                      disabled={busy === "export"}
+                      onClick={() => {
+                        setBackupInlineError(null);
+                        setExportStep("select");
+                      }}
+                    >
+                      {t("setup.backupBack")}
+                    </button>
+                    <button
+                      type="submit"
+                      className="btn primary"
+                      disabled={
+                        busy === "export" ||
+                        exportPass.trim().length < 4 ||
+                        exportPass !== exportPassConfirm
+                      }
+                    >
+                      <Download size={13} />
+                      <span>
+                        {busy === "export"
+                          ? t("setup.backupExporting")
+                          : t("setup.backupChooseSaveAndExport")}
+                      </span>
+                    </button>
+                  </div>
+                </form>
+              )}
+
+              {backupModalMode === "import" && importStep === "file" && (
+                <div className="providers-modal-body">
+                  <label
+                    className={`providers-dropzone ${importDragOver ? "is-dragover" : ""}`}
+                    onDragOver={(e) => {
+                      e.preventDefault();
+                      setImportDragOver(true);
+                    }}
+                    onDragLeave={() => setImportDragOver(false)}
+                    onDrop={(e) => {
+                      e.preventDefault();
+                      setImportDragOver(false);
+                      const file = e.dataTransfer.files?.[0];
+                      handleSelectImportFile(file);
                     }}
                   >
-                    <Download size={13} />
-                    <span>{t("setup.backupExport")}</span>
-                  </button>
-
-                  <label className="btn" style={{ cursor: "pointer" }}>
-                    <Upload size={13} />
-                    <span>{t("setup.backupImport")}</span>
+                    <FileArchive size={24} />
+                    <span className="providers-dropzone-title">{t("setup.backupDropTitle")}</span>
+                    <span className="providers-dropzone-sub">{t("setup.backupDropSub")}</span>
                     <input
                       type="file"
                       accept=".codexprofiles"
                       style={{ display: "none" }}
-                      onChange={async (e) => {
+                      onChange={(e) => {
                         const file = e.target.files?.[0];
                         e.target.value = "";
-                        if (!file) return;
-                        if (bundlePass.trim().length < 4) {
-                          notify(t("setup.backupNeedPass"));
-                          return;
-                        }
+                        handleSelectImportFile(file);
+                      }}
+                    />
+                  </label>
+
+                  <div className="providers-modal-actions">
+                    <button type="button" className="btn" onClick={closeBackupModal}>
+                      {t("setup.backupCancel")}
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {backupModalMode === "import" && importStep === "unlock" && importFile && (
+                <form
+                  className="providers-modal-body"
+                  onSubmit={async (e) => {
+                    e.preventDefault();
+                    if (importPass.trim().length < 4) {
+                      setBackupInlineError(t("setup.backupPassTooShort"));
+                      return;
+                    }
+                    setBackupInlineError(null);
+                    setBusy("inspect");
+                    try {
+                      const info = await hubApi.inspectProfilesBinary(importPass, importFile);
+                      setImportPreview(info);
+                      setSelectedImportKeys(
+                        info.profiles.map((p) => `${p.provider}/${p.profileId}`),
+                      );
+                      setOverwriteImport(false);
+                      setImportStep("preview");
+                    } catch (err) {
+                      setBackupInlineError((err as Error).message);
+                    } finally {
+                      setBusy(null);
+                    }
+                  }}
+                >
+                  <div className="providers-backup-summary">
+                    <div className="providers-backup-summary-meta">
+                      <span className="providers-backup-summary-name">{importFile.name}</span>
+                      <span className="providers-backup-summary-sub">
+                        {formatBytesLabel(importFile.size)}
+                      </span>
+                    </div>
+                    <label className="providers-backup-link" style={{ cursor: "pointer" }}>
+                      {t("setup.backupChangeFile")}
+                      <input
+                        type="file"
+                        accept=".codexprofiles"
+                        style={{ display: "none" }}
+                        onChange={(e) => {
+                          const file = e.target.files?.[0];
+                          e.target.value = "";
+                          handleSelectImportFile(file);
+                        }}
+                      />
+                    </label>
+                  </div>
+
+                  <div className="providers-pass-field">
+                    <input
+                      autoFocus
+                      className="input"
+                      type={showImportPass ? "text" : "password"}
+                      placeholder={t("setup.backupPassUnlockPlaceholder")}
+                      value={importPass}
+                      onChange={(e) => {
+                        setImportPass(e.target.value);
+                        if (backupInlineError) setBackupInlineError(null);
+                      }}
+                    />
+                    <button
+                      type="button"
+                      className="providers-pass-toggle"
+                      aria-label={
+                        showImportPass ? t("setup.backupHidePass") : t("setup.backupShowPass")
+                      }
+                      onClick={() => setShowImportPass((prev) => !prev)}
+                    >
+                      {showImportPass ? <EyeOff size={14} /> : <Eye size={14} />}
+                    </button>
+                  </div>
+
+                  {backupInlineError && (
+                    <div className="providers-backup-error">{backupInlineError}</div>
+                  )}
+
+                  <div className="providers-modal-actions">
+                    <button
+                      type="button"
+                      className="btn"
+                      disabled={busy === "inspect"}
+                      onClick={() => {
+                        setBackupInlineError(null);
+                        setImportStep("file");
+                      }}
+                    >
+                      {t("setup.backupBack")}
+                    </button>
+                    <button
+                      type="submit"
+                      className="btn primary"
+                      disabled={busy === "inspect" || importPass.trim().length < 4}
+                    >
+                      <span>
+                        {busy === "inspect"
+                          ? t("setup.backupUnlocking")
+                          : t("setup.backupUnlockPreview")}
+                      </span>
+                    </button>
+                  </div>
+                </form>
+              )}
+
+              {backupModalMode === "import" && importStep === "preview" && importPreview && (
+                <div className="providers-modal-body">
+                  <div className="providers-backup-summary">
+                    <div className="providers-backup-summary-meta">
+                      <span className="providers-backup-summary-name">
+                        {importPreview.profiles.length} profile · {previewNewCount}{" "}
+                        {t("setup.backupBadgeNew").toLowerCase()} · {previewExistsCount}{" "}
+                        {t("setup.backupBadgeExists").toLowerCase()}
+                      </span>
+                      <span className="providers-backup-summary-sub">
+                        {importPreview.totalFiles} tệp · {importPreview.totalWebviewCookies} cookie
+                        WebView
+                      </span>
+                    </div>
+                  </div>
+
+                  <div className="providers-backup-picker">
+                    <div className="providers-backup-picker-head">
+                      <span className="providers-backup-picker-title">
+                        {t("setup.backupImportSelectTitle")} ({selectedImportKeys.length}/
+                        {importPreview.profiles.length})
+                      </span>
+                      {importPreview.profiles.length > 0 && (
+                        <div className="providers-backup-picker-actions">
+                          <button
+                            type="button"
+                            className="providers-backup-link"
+                            onClick={() =>
+                              setSelectedImportKeys(
+                                importPreview.profiles.map((p) => `${p.provider}/${p.profileId}`),
+                              )
+                            }
+                          >
+                            {t("setup.backupSelectAll")}
+                          </button>
+                          <button
+                            type="button"
+                            className="providers-backup-link"
+                            onClick={() => setSelectedImportKeys([])}
+                          >
+                            {t("setup.backupClearAll")}
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                    <div className="providers-backup-picker-list">
+                      {importPreviewGroups.map(({ provider, items }) => {
+                        const groupKeys = items.map((p) => `${p.provider}/${p.profileId}`);
+                        const selectedInGroup = groupKeys.filter((k) =>
+                          selectedImportKeys.includes(k),
+                        ).length;
+                        return (
+                          <div key={provider.id} className="providers-backup-group">
+                            <button
+                              type="button"
+                              className="providers-backup-group-title"
+                              onClick={() => toggleImportProviderGroup(groupKeys)}
+                            >
+                              <span>{provider.shortName}</span>
+                              <span className="providers-backup-group-count">
+                                {selectedInGroup}/{items.length}
+                              </span>
+                            </button>
+                            <div className="providers-backup-chips">
+                              {items.map((p) => {
+                                const key = `${p.provider}/${p.profileId}`;
+                                const checked = selectedImportKeys.includes(key);
+                                return (
+                                  <button
+                                    key={key}
+                                    type="button"
+                                    aria-pressed={checked}
+                                    className={`providers-select-chip ${checked ? "is-selected" : ""}`}
+                                    onClick={() => toggleImportProfileKey(key)}
+                                  >
+                                    <span className="providers-select-check" aria-hidden="true">
+                                      {checked && <Check size={9} strokeWidth={3} />}
+                                    </span>
+                                    <span>{p.profileId}</span>
+                                    <span
+                                      className={`providers-backup-chip-tag ${p.exists ? "is-exists" : "is-new"}`}
+                                    >
+                                      {p.exists
+                                        ? t("setup.backupBadgeExists")
+                                        : t("setup.backupBadgeNew")}
+                                    </span>
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  {selectedImportConflictCount > 0 && (
+                    <div className="providers-modal-switch-row">
+                      <span>
+                        {t("setup.backupOverwrite")} ({selectedImportConflictCount})
+                      </span>
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={overwriteImport}
+                        aria-label={t("setup.backupOverwrite")}
+                        className={`ui-switch ${overwriteImport ? "checked" : ""}`}
+                        onClick={() => setOverwriteImport((prev) => !prev)}
+                      >
+                        <span className="ui-switch-thumb" />
+                      </button>
+                    </div>
+                  )}
+
+                  {backupInlineError && (
+                    <div className="providers-backup-error">{backupInlineError}</div>
+                  )}
+
+                  <div className="providers-modal-actions">
+                    <button
+                      type="button"
+                      className="btn"
+                      disabled={busy === "import"}
+                      onClick={() => {
+                        setBackupInlineError(null);
+                        setImportStep("unlock");
+                      }}
+                    >
+                      {t("setup.backupBack")}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn primary"
+                      disabled={
+                        busy === "import" || !importFile || selectedImportKeys.length === 0
+                      }
+                      onClick={async () => {
+                        if (!importFile) return;
+                        setBackupInlineError(null);
                         setBusy("import");
                         try {
                           const res = await hubApi.importProfilesBinary(
-                            bundlePass,
-                            file,
+                            importPass,
+                            importFile,
                             overwriteImport,
+                            selectedImportKeys,
                           );
                           notify(
                             (res.webviewCookiesImported ?? 0) > 0
@@ -1371,17 +1988,24 @@ export function ProvidersPage({
                               : `Đã nhập ${res.importedProfiles.length} profile (${res.skippedProfiles.length} bỏ qua).`,
                           );
                           await load();
-                          setBackupModalOpen(false);
+                          closeBackupModal();
                         } catch (err) {
-                          notify(`Lỗi import: ${(err as Error).message}`);
+                          setBackupInlineError((err as Error).message);
                         } finally {
                           setBusy(null);
                         }
                       }}
-                    />
-                  </label>
+                    >
+                      <Upload size={13} />
+                      <span>
+                        {busy === "import"
+                          ? t("setup.backupImporting")
+                          : `${t("setup.backupImportConfirm")} (${selectedImportKeys.length})`}
+                      </span>
+                    </button>
+                  </div>
                 </div>
-              </div>
+              )}
             </div>
           </div>,
           document.body,

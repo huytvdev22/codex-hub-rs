@@ -78,18 +78,54 @@ const CHROME_PROFILE_DIRS: &[&str] = &[
 ];
 
 /// Tùy chọn khi đóng gói `.codexprofiles`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BundleExportOptions {
     /// Có kèm dữ liệu phiên Chrome CDP (`user-data/`, đã lọc allowlist chống rác) hay không.
     pub include_chrome_user_data: bool,
+    /// Danh sách profile cụ thể cần xuất `(ProviderId, profile_id)`. `None` = không lọc thêm.
+    pub selected_profiles: Option<Vec<(ProviderId, String)>>,
 }
 
 impl Default for BundleExportOptions {
     fn default() -> Self {
         Self {
             include_chrome_user_data: true,
+            selected_profiles: None,
         }
     }
+}
+
+/// Phân tích danh sách chuỗi `"<provider>/<profile_id>"` và khử trùng lặp case-insensitive.
+pub fn parse_selected_profile_keys(raw: &[String]) -> Result<Vec<(ProviderId, String)>, HubError> {
+    if raw.is_empty() {
+        return Err(HubError::InvalidRequest(
+            "Hãy chọn ít nhất 1 profile để xuất.".to_string(),
+        ));
+    }
+    let mut parsed: Vec<(ProviderId, String)> = Vec::with_capacity(raw.len());
+    for entry in raw {
+        let trimmed = entry.trim();
+        let Some((prov_raw, id_raw)) = trimmed.split_once('/') else {
+            return Err(HubError::InvalidRequest(format!(
+                "Mã profile không hợp lệ '{trimmed}' (cần dạng '<provider>/<profile_id>')."
+            )));
+        };
+        let Some(provider) = ProviderId::parse_slug(prov_raw.trim()) else {
+            return Err(HubError::InvalidRequest(format!(
+                "Provider '{}' không hợp lệ trong '{trimmed}'.",
+                prov_raw.trim()
+            )));
+        };
+        let profile_id = id_raw.trim();
+        validate_profile_id(profile_id)?;
+        let already = parsed
+            .iter()
+            .any(|(p, id)| *p == provider && id.eq_ignore_ascii_case(profile_id));
+        if !already {
+            parsed.push((provider, profile_id.to_string()));
+        }
+    }
+    Ok(parsed)
 }
 
 fn default_cookie_path() -> String {
@@ -195,6 +231,27 @@ pub struct BundleImportSummary {
     pub files_written: usize,
     #[serde(default)]
     pub webview_cookies_imported: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct BundleInspectProfile {
+    pub provider: String,
+    pub profile_id: String,
+    pub exists: bool,
+    pub file_count: usize,
+    pub webview_cookie_count: usize,
+    pub has_chrome_user_data: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct BundleInspectResult {
+    pub version: u32,
+    pub has_webview_cookies: bool,
+    pub profiles: Vec<BundleInspectProfile>,
+    pub total_files: usize,
+    pub total_webview_cookies: usize,
 }
 
 fn derive_key(password: &str, salt: &[u8]) -> [u8; 32] {
@@ -395,7 +452,7 @@ fn add_profile_root_to_zip<W: Write + std::io::Seek>(
     profile_dir: &Path,
     archive_prefix: &str,
     opts: SimpleFileOptions,
-    options: BundleExportOptions,
+    options: &BundleExportOptions,
     file_count: &mut usize,
 ) -> Result<(), HubError> {
     let Ok(entries) = fs::read_dir(profile_dir) else {
@@ -473,6 +530,18 @@ pub fn export_profiles_bundle_with_options(
         let want = pid.to_ascii_lowercase();
         profiles.retain(|p| p.id.to_ascii_lowercase() == want);
     }
+    if let Some(ref selected) = options.selected_profiles {
+        if selected.is_empty() {
+            return Err(HubError::InvalidRequest(
+                "Hãy chọn ít nhất 1 profile để xuất.".to_string(),
+            ));
+        }
+        profiles.retain(|p| {
+            selected
+                .iter()
+                .any(|(sp, sid)| *sp == p.provider && sid.eq_ignore_ascii_case(&p.id))
+        });
+    }
 
     let mut buf = Vec::<u8>::new();
     let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
@@ -496,7 +565,7 @@ pub fn export_profiles_bundle_with_options(
                 profile_id: p.id.clone(),
             });
             let prefix = format!("profiles/{}/{}", p.provider.as_slug(), p.id);
-            add_profile_root_to_zip(&mut zip, &p_dir, &prefix, opts, options, &mut file_count)?;
+            add_profile_root_to_zip(&mut zip, &p_dir, &prefix, opts, &options, &mut file_count)?;
 
             let raw_cookies = webview_cookies
                 .get(&(p.provider, p.id.clone()))
@@ -605,13 +674,7 @@ pub fn export_profiles_bundle_to_file(
     Ok((res.profile_count, res.file_count, res.encrypted_bytes.len()))
 }
 
-/// Giải mã và nhập gói `.codexprofiles` vào `hub_home`, tách riêng cookie WebView trong RAM (không ghi plaintext ra đĩa).
-pub fn import_profiles_bundle_with_cookies(
-    hub_home: &Path,
-    encrypted_bytes: &[u8],
-    password: &str,
-    overwrite: bool,
-) -> Result<(BundleImportSummary, ImportedWebviewCookieBatch), HubError> {
+fn decrypt_bundle_zip_bytes(encrypted_bytes: &[u8], password: &str) -> Result<Vec<u8>, HubError> {
     let header_len = BUNDLE_MAGIC.len() + BUNDLE_SALT_LEN + BUNDLE_NONCE_LEN;
     if encrypted_bytes.len() < header_len || &encrypted_bytes[..BUNDLE_MAGIC.len()] != BUNDLE_MAGIC
     {
@@ -629,18 +692,19 @@ pub fn import_profiles_bundle_with_cookies(
     let key = derive_key(password, salt);
     let cipher = Aes256Gcm::new_from_slice(&key)
         .map_err(|e| HubError::Internal(format!("Không thể khởi tạo AES-256-GCM: {e}")))?;
-    let zip_bytes = cipher
+    cipher
         .decrypt(Nonce::from_slice(nonce_bytes), ciphertext)
         .map_err(|_| {
             HubError::InvalidRequest(
                 "Không thể giải mã `.codexprofiles` (sai mật khẩu hoặc tệp đã bị thay đổi)."
                     .to_string(),
             )
-        })?;
+        })
+}
 
-    let mut archive = ZipArchive::new(Cursor::new(zip_bytes))
-        .map_err(|e| HubError::InvalidRequest(format!("Gói ZIP bên trong không hợp lệ: {e}")))?;
-
+fn read_bundle_manifest(
+    archive: &mut ZipArchive<Cursor<Vec<u8>>>,
+) -> Result<BundleManifest, HubError> {
     let manifest_raw = {
         let mut mf = archive.by_name("manifest.json").map_err(|_| {
             HubError::InvalidRequest("Gói `.codexprofiles` thiếu manifest.json".to_string())
@@ -649,8 +713,135 @@ pub fn import_profiles_bundle_with_cookies(
         mf.read_to_string(&mut buf)?;
         buf
     };
-    let manifest: BundleManifest = serde_json::from_str(&manifest_raw)
-        .map_err(|e| HubError::InvalidRequest(format!("manifest.json không hợp lệ: {e}")))?;
+    serde_json::from_str(&manifest_raw)
+        .map_err(|e| HubError::InvalidRequest(format!("manifest.json không hợp lệ: {e}")))
+}
+
+/// Giải mã và xem trước danh sách profile bên trong gói `.codexprofiles` hoàn toàn trong RAM (không ghi ra đĩa).
+pub fn inspect_profiles_bundle(
+    hub_home: &Path,
+    encrypted_bytes: &[u8],
+    password: &str,
+) -> Result<BundleInspectResult, HubError> {
+    let zip_bytes = decrypt_bundle_zip_bytes(encrypted_bytes, password)?;
+    let mut archive = ZipArchive::new(Cursor::new(zip_bytes))
+        .map_err(|e| HubError::InvalidRequest(format!("Gói ZIP bên trong không hợp lệ: {e}")))?;
+    let manifest = read_bundle_manifest(&mut archive)?;
+
+    let store = ProfileStore::new(hub_home);
+    let mut profiles: Vec<BundleInspectProfile> = Vec::with_capacity(manifest.entries.len());
+    let mut prefix_to_idx: HashMap<String, usize> = HashMap::new();
+    let mut cookie_to_idx: HashMap<String, usize> = HashMap::new();
+
+    for entry in &manifest.entries {
+        let Some(provider) = ProviderId::parse_slug(&entry.provider) else {
+            return Err(HubError::InvalidRequest(format!(
+                "Provider không hợp lệ trong bundle: '{}'",
+                entry.provider
+            )));
+        };
+        validate_profile_id(&entry.profile_id)?;
+        let exists = store.profile_dir(provider, &entry.profile_id)?.exists();
+        let idx = profiles.len();
+        prefix_to_idx.insert(
+            format!("profiles/{}/{}/", provider.as_slug(), entry.profile_id),
+            idx,
+        );
+        cookie_to_idx.insert(
+            format!(
+                "webview-cookies/{}/{}.json",
+                provider.as_slug(),
+                entry.profile_id
+            ),
+            idx,
+        );
+        profiles.push(BundleInspectProfile {
+            provider: provider.as_slug().to_string(),
+            profile_id: entry.profile_id.clone(),
+            exists,
+            file_count: 0,
+            webview_cookie_count: 0,
+            has_chrome_user_data: false,
+        });
+    }
+
+    let mut total_files = 0usize;
+    let mut total_webview_cookies = 0usize;
+    for i in 0..archive.len() {
+        let mut file = archive
+            .by_index(i)
+            .map_err(|e| HubError::InvalidRequest(format!("Lỗi đọc entry ZIP #{i}: {e}")))?;
+        if file.is_dir() {
+            continue;
+        }
+        let Some(safe_rel) = file.enclosed_name() else {
+            return Err(HubError::InvalidRequest(
+                "Phát hiện đường dẫn nguy hiểm (Zip-Slip) trong gói `.codexprofiles`.".to_string(),
+            ));
+        };
+        let rel_posix = safe_rel
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy())
+            .collect::<Vec<_>>()
+            .join("/");
+        if rel_posix == "manifest.json" {
+            continue;
+        }
+        if let Some(&idx) = cookie_to_idx.get(&rel_posix) {
+            let mut raw = Vec::new();
+            file.read_to_end(&mut raw)?;
+            if let Ok(parsed) = serde_json::from_slice::<Vec<PortableWebviewCookie>>(&raw) {
+                let valid_count = parsed
+                    .iter()
+                    .filter(|c| sanitize_portable_cookie(c).is_some())
+                    .count();
+                profiles[idx].webview_cookie_count += valid_count;
+                total_webview_cookies += valid_count;
+            }
+            continue;
+        }
+        if let Some((prefix, &idx)) = prefix_to_idx
+            .iter()
+            .find(|(prefix, _)| rel_posix.starts_with(prefix.as_str()))
+        {
+            profiles[idx].file_count += 1;
+            total_files += 1;
+            let rest = &rel_posix[prefix.len()..];
+            if rest.starts_with("user-data/") {
+                profiles[idx].has_chrome_user_data = true;
+            }
+        }
+    }
+
+    Ok(BundleInspectResult {
+        version: manifest.version,
+        has_webview_cookies: manifest.has_webview_cookies || total_webview_cookies > 0,
+        profiles,
+        total_files,
+        total_webview_cookies,
+    })
+}
+
+/// Giải mã và nhập gói `.codexprofiles` vào `hub_home` với tùy chọn chỉ nhập một tập profile cụ thể.
+pub fn import_profiles_bundle_with_options(
+    hub_home: &Path,
+    encrypted_bytes: &[u8],
+    password: &str,
+    overwrite: bool,
+    selected_profiles: Option<&[(ProviderId, String)]>,
+) -> Result<(BundleImportSummary, ImportedWebviewCookieBatch), HubError> {
+    if let Some(selected) = selected_profiles {
+        if selected.is_empty() {
+            return Err(HubError::InvalidRequest(
+                "Hãy chọn ít nhất 1 profile để nhập.".to_string(),
+            ));
+        }
+    }
+
+    let zip_bytes = decrypt_bundle_zip_bytes(encrypted_bytes, password)?;
+    let mut archive = ZipArchive::new(Cursor::new(zip_bytes))
+        .map_err(|e| HubError::InvalidRequest(format!("Gói ZIP bên trong không hợp lệ: {e}")))?;
+    let manifest = read_bundle_manifest(&mut archive)?;
 
     let store = ProfileStore::new(hub_home);
     let mut allowed_profiles = Vec::new();
@@ -666,6 +857,14 @@ pub fn import_profiles_bundle_with_cookies(
             )));
         };
         validate_profile_id(&entry.profile_id)?;
+        if let Some(selected) = selected_profiles {
+            let wanted = selected
+                .iter()
+                .any(|(sp, sid)| *sp == provider && sid.eq_ignore_ascii_case(&entry.profile_id));
+            if !wanted {
+                continue;
+            }
+        }
         let key_str = format!("{}/{}", provider.as_slug(), entry.profile_id);
         let dir = store.profile_dir(provider, &entry.profile_id)?;
         if dir.exists() && !overwrite {
@@ -751,6 +950,16 @@ pub fn import_profiles_bundle_with_cookies(
         },
         cookie_batches,
     ))
+}
+
+/// Giải mã và nhập gói `.codexprofiles` vào `hub_home`, tách riêng cookie WebView trong RAM (không ghi plaintext ra đĩa).
+pub fn import_profiles_bundle_with_cookies(
+    hub_home: &Path,
+    encrypted_bytes: &[u8],
+    password: &str,
+    overwrite: bool,
+) -> Result<(BundleImportSummary, ImportedWebviewCookieBatch), HubError> {
+    import_profiles_bundle_with_options(hub_home, encrypted_bytes, password, overwrite, None)
 }
 
 /// Giải mã và nhập gói `.codexprofiles` vào `hub_home` (chống Zip-Slip, quyền `0700`/`0600`).
@@ -1048,6 +1257,7 @@ mod tests {
             &cookie_map,
             BundleExportOptions {
                 include_chrome_user_data: false,
+                selected_profiles: None,
             },
         )
         .expect("export webview only");
@@ -1064,6 +1274,158 @@ mod tests {
         assert_eq!(batches.len(), 1);
         assert!(dst.join("profiles/gemini/main/meta.json").exists());
         assert!(!dst.join("profiles/gemini/main/user-data").exists());
+
+        let _ = fs::remove_dir_all(&src);
+        let _ = fs::remove_dir_all(&dst);
+    }
+
+    #[test]
+    fn parses_and_exports_only_selected_profiles() {
+        let src = std::env::temp_dir().join(format!("codex-hub-sel-src-{}", Uuid::new_v4()));
+        let dst = std::env::temp_dir().join(format!("codex-hub-sel-dst-{}", Uuid::new_v4()));
+        let store = ProfileStore::new(&src);
+        store
+            .create_profile(ProviderId::Gemini, "main", Some("Main"))
+            .expect("gemini main");
+        store
+            .create_profile(ProviderId::Gemini, "alt", Some("Alt"))
+            .expect("gemini alt");
+        store
+            .create_profile(ProviderId::Claude, "work", Some("Work"))
+            .expect("claude work");
+
+        assert!(parse_selected_profile_keys(&[]).is_err());
+        assert!(parse_selected_profile_keys(&["invalid-key".to_string()]).is_err());
+        assert!(parse_selected_profile_keys(&["unknown/abc".to_string()]).is_err());
+
+        let selected = parse_selected_profile_keys(&[
+            "gemini/main".to_string(),
+            "GEMINI/MAIN".to_string(),
+            "claude/work".to_string(),
+        ])
+        .expect("valid selected keys");
+        assert_eq!(selected.len(), 2);
+
+        let exported = export_profiles_bundle_with_options(
+            &src,
+            None,
+            None,
+            "secret123",
+            &HashMap::new(),
+            BundleExportOptions {
+                include_chrome_user_data: false,
+                selected_profiles: Some(selected),
+            },
+        )
+        .expect("export selected");
+        assert_eq!(exported.profile_count, 2);
+
+        let summary = import_profiles_bundle(&dst, &exported.encrypted_bytes, "secret123", false)
+            .expect("import selected");
+        assert_eq!(summary.imported_profiles.len(), 2);
+        assert!(dst.join("profiles/gemini/main/meta.json").exists());
+        assert!(dst.join("profiles/claude/work/meta.json").exists());
+        assert!(!dst.join("profiles/gemini/alt").exists());
+
+        let empty_res = export_profiles_bundle_with_options(
+            &src,
+            None,
+            None,
+            "secret123",
+            &HashMap::new(),
+            BundleExportOptions {
+                include_chrome_user_data: false,
+                selected_profiles: Some(Vec::new()),
+            },
+        );
+        assert!(empty_res.is_err());
+
+        let _ = fs::remove_dir_all(&src);
+        let _ = fs::remove_dir_all(&dst);
+    }
+
+    #[test]
+    fn inspects_bundle_and_imports_only_selected_profiles() {
+        let src = std::env::temp_dir().join(format!("codex-hub-insp-src-{}", Uuid::new_v4()));
+        let dst = std::env::temp_dir().join(format!("codex-hub-insp-dst-{}", Uuid::new_v4()));
+        let src_store = ProfileStore::new(&src);
+        src_store
+            .create_profile(ProviderId::Gemini, "main", Some("Main"))
+            .expect("gemini main");
+        src_store
+            .create_profile(ProviderId::Claude, "work", Some("Work"))
+            .expect("claude work");
+        let ud = src_store
+            .profile_dir(ProviderId::Gemini, "main")
+            .expect("dir")
+            .join("user-data/Default");
+        fs::create_dir_all(&ud).expect("mkdir");
+        fs::write(ud.join("Cookies"), b"c").expect("cookie");
+
+        let dst_store = ProfileStore::new(&dst);
+        dst_store
+            .create_profile(ProviderId::Gemini, "main", Some("Existing"))
+            .expect("existing");
+
+        let mut cookies = HashMap::new();
+        cookies.insert(
+            (ProviderId::Claude, "work".to_string()),
+            vec![PortableWebviewCookie {
+                name: "sessionKey".to_string(),
+                value: "syn".to_string(),
+                domain: ".claude.ai".to_string(),
+                path: "/".to_string(),
+                expires_unix: None,
+                secure: true,
+                http_only: true,
+                same_site: Some("lax".to_string()),
+            }],
+        );
+        let exported = export_profiles_bundle_with_cookies(&src, None, None, "secret123", &cookies)
+            .expect("export");
+
+        assert!(inspect_profiles_bundle(&dst, &exported.encrypted_bytes, "wrongpass").is_err());
+
+        let preview =
+            inspect_profiles_bundle(&dst, &exported.encrypted_bytes, "secret123").expect("inspect");
+        assert_eq!(preview.profiles.len(), 2);
+        let gem = preview
+            .profiles
+            .iter()
+            .find(|p| p.provider == "gemini" && p.profile_id == "main")
+            .expect("gemini item");
+        assert!(gem.exists);
+        assert!(gem.has_chrome_user_data);
+        let cla = preview
+            .profiles
+            .iter()
+            .find(|p| p.provider == "claude" && p.profile_id == "work")
+            .expect("claude item");
+        assert!(!cla.exists);
+        assert_eq!(cla.webview_cookie_count, 1);
+
+        let selected = vec![(ProviderId::Claude, "work".to_string())];
+        let (summary, batches) = import_profiles_bundle_with_options(
+            &dst,
+            &exported.encrypted_bytes,
+            "secret123",
+            false,
+            Some(&selected),
+        )
+        .expect("selective import");
+        assert_eq!(summary.imported_profiles, vec!["claude/work"]);
+        assert!(summary.skipped_profiles.is_empty());
+        assert_eq!(batches.len(), 1);
+        assert!(dst.join("profiles/claude/work/meta.json").exists());
+
+        assert!(import_profiles_bundle_with_options(
+            &dst,
+            &exported.encrypted_bytes,
+            "secret123",
+            false,
+            Some(&[]),
+        )
+        .is_err());
 
         let _ = fs::remove_dir_all(&src);
         let _ = fs::remove_dir_all(&dst);

@@ -16,9 +16,11 @@ pub mod storage;
 pub use bundle::{
     export_profiles_bundle, export_profiles_bundle_to_file, export_profiles_bundle_with_cookies,
     export_profiles_bundle_with_options, import_profiles_bundle,
-    import_profiles_bundle_with_cookies, sanitize_portable_cookie, BundleExportOptions,
-    BundleExportResult, BundleImportSummary, BundleManifest, BundleManifestEntry,
-    ImportedWebviewCookieBatch, PortableWebviewCookie, MAX_CHROME_PROFILE_FILE_BYTES,
+    import_profiles_bundle_with_cookies, import_profiles_bundle_with_options,
+    inspect_profiles_bundle, parse_selected_profile_keys, sanitize_portable_cookie,
+    BundleExportOptions, BundleExportResult, BundleImportSummary, BundleInspectProfile,
+    BundleInspectResult, BundleManifest, BundleManifestEntry, ImportedWebviewCookieBatch,
+    PortableWebviewCookie, MAX_CHROME_PROFILE_FILE_BYTES,
 };
 
 pub use downloader::{

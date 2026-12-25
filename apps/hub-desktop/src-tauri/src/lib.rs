@@ -13,13 +13,16 @@ use adapter_m365::M365CopilotAdapter;
 use hub_api::{serve_api_with_listener, ApiAppState, ApiServerConfig, HttpTurnCounter};
 use hub_assistant::AssistantService;
 use hub_browser_host::{
+    export_profiles_bundle_with_options, parse_selected_profile_keys, BundleExportOptions,
     LimitStore, ManagedBrowserController, ManagedChromeHost, ManagedChromeHostConfig,
-    ProfileFailoverCoordinator, ProfileStore,
+    PortableWebviewCookie, ProfileFailoverCoordinator, ProfileStore,
 };
 use hub_core::{
-    ensure_private_dir, load_or_create_control_token, resolve_hub_home, BrowserWindowMode,
-    HubConfig, ProviderId,
+    atomic_write_private_file, ensure_private_dir, load_or_create_control_token, resolve_hub_home,
+    BrowserWindowMode, HubConfig, ProviderId,
 };
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use hub_telegram::TelegramBridge;
 use hub_turn_engine::{ModelCatalogStore, TelemetryStore, TurnEngineConfig, WebTurnEngine};
 use serde::Serialize;
@@ -143,6 +146,235 @@ async fn pick_project_folder() -> Result<Option<String>, String> {
     })
     .await
     .map_err(|e| format!("Lỗi tác vụ chọn thư mục: {e}"))?
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopExportProfilesResult {
+    pub canceled: bool,
+    pub saved_path: Option<String>,
+    pub profile_count: usize,
+    pub file_count: usize,
+    pub webview_cookie_count: usize,
+    pub byte_len: usize,
+}
+
+const DEFAULT_BUNDLE_EXPORT_NAME: &str = "codex-hub-backup.codexprofiles";
+const BUNDLE_EXTENSION: &str = ".codexprofiles";
+
+fn sanitize_bundle_default_filename(raw: Option<&str>) -> String {
+    let filtered: String = raw
+        .unwrap_or("")
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        .collect();
+    let trimmed = filtered.trim_start_matches('.').trim();
+    if trimmed.is_empty() {
+        return DEFAULT_BUNDLE_EXPORT_NAME.to_string();
+    }
+    if trimmed.to_ascii_lowercase().ends_with(BUNDLE_EXTENSION) {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed}{BUNDLE_EXTENSION}")
+    }
+}
+
+fn ensure_bundle_extension(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if raw.to_ascii_lowercase().ends_with(BUNDLE_EXTENSION) {
+        path.to_path_buf()
+    } else {
+        PathBuf::from(format!("{raw}{BUNDLE_EXTENSION}"))
+    }
+}
+
+async fn pick_save_bundle_path(default_name: &str) -> Result<Option<PathBuf>, String> {
+    let safe_name = sanitize_bundle_default_filename(Some(default_name));
+    tokio::task::spawn_blocking(move || {
+        #[cfg(target_os = "macos")]
+        {
+            let script = format!(
+                r#"POSIX path of (choose file name with prompt "Chọn nơi lưu bản sao lưu .codexprofiles" default name "{safe_name}")"#
+            );
+            let output = std::process::Command::new("osascript")
+                .args(["-e", &script])
+                .output()
+                .map_err(|e| format!("Không thể mở hộp thoại lưu Finder: {e}"))?;
+            if output.status.success() {
+                let raw = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                if raw.is_empty() {
+                    return Ok(None);
+                }
+                return Ok(Some(ensure_bundle_extension(Path::new(&raw))));
+            }
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            if stderr.contains("-128") || stderr.to_ascii_lowercase().contains("canceled") {
+                return Ok(None);
+            }
+            Err(format!("Không thể chọn nơi lưu tệp: {}", stderr.trim()))
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let script = format!(
+                "Add-Type -AssemblyName System.Windows.Forms; \
+                 $d = New-Object System.Windows.Forms.SaveFileDialog; \
+                 $d.Title = 'Chọn nơi lưu bản sao lưu .codexprofiles'; \
+                 $d.Filter = 'Codex Hub Profiles (*.codexprofiles)|*.codexprofiles|All files (*.*)|*.*'; \
+                 $d.DefaultExt = 'codexprofiles'; \
+                 $d.AddExtension = $true; \
+                 $d.FileName = '{safe_name}'; \
+                 if ($d.ShowDialog() -eq 'OK') {{ Write-Output $d.FileName }}"
+            );
+            let output = hub_core::silent_command("powershell")
+                .args(["-NoProfile", "-STA", "-Command", &script])
+                .output()
+                .map_err(|e| format!("Không thể mở hộp thoại lưu tệp: {e}"))?;
+            if output.status.success() {
+                let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                return Ok((!path.is_empty()).then(|| ensure_bundle_extension(Path::new(&path))));
+            }
+            Ok(None)
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            let try_zenity = std::process::Command::new("zenity")
+                .args([
+                    "--file-selection",
+                    "--save",
+                    "--confirm-overwrite",
+                    "--title=Chọn nơi lưu bản sao lưu .codexprofiles",
+                    &format!("--filename={safe_name}"),
+                ])
+                .output();
+            if let Ok(output) = try_zenity {
+                if output.status.success() {
+                    let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                    return Ok((!path.is_empty()).then(|| ensure_bundle_extension(Path::new(&path))));
+                }
+                if output.status.code() == Some(1) {
+                    return Ok(None);
+                }
+            }
+            let try_kdialog = std::process::Command::new("kdialog")
+                .args([
+                    "--getsavefilename",
+                    &safe_name,
+                    "*.codexprofiles|Codex Hub Profiles",
+                    "--title",
+                    "Chọn nơi lưu bản sao lưu .codexprofiles",
+                ])
+                .output();
+            if let Ok(output) = try_kdialog {
+                if output.status.success() {
+                    let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                    return Ok((!path.is_empty()).then(|| ensure_bundle_extension(Path::new(&path))));
+                }
+                return Ok(None);
+            }
+            Err("Không tìm thấy hộp thoại lưu tệp hệ thống (zenity/kdialog).".to_string())
+        }
+    })
+    .await
+    .map_err(|e| format!("Lỗi tác vụ chọn nơi lưu tệp: {e}"))?
+}
+
+#[tauri::command]
+async fn export_profiles_with_save_dialog(
+    state: State<'_, DesktopRuntimeState>,
+    password: String,
+    include_chrome_user_data: Option<bool>,
+    default_filename: Option<String>,
+    selected_profiles: Option<Vec<String>>,
+) -> Result<DesktopExportProfilesResult, String> {
+    if password.trim().len() < 4 {
+        return Err("Mật khẩu mã hóa `.codexprofiles` phải có ít nhất 4 ký tự.".to_string());
+    }
+    let parsed_selected = match selected_profiles.as_deref() {
+        Some(raw) => Some(parse_selected_profile_keys(raw).map_err(|e| e.to_string())?),
+        None => None,
+    };
+    let default_name = sanitize_bundle_default_filename(default_filename.as_deref());
+    let Some(output_path) = pick_save_bundle_path(&default_name).await? else {
+        return Ok(DesktopExportProfilesResult {
+            canceled: true,
+            saved_path: None,
+            profile_count: 0,
+            file_count: 0,
+            webview_cookie_count: 0,
+            byte_len: 0,
+        });
+    };
+
+    let hub_home = PathBuf::from(&state.info.hub_home);
+    let mut webview_cookies: HashMap<(ProviderId, String), Vec<PortableWebviewCookie>> =
+        HashMap::new();
+    let store = ProfileStore::new(&hub_home);
+    if let Ok(mut profiles) = store.list_profiles(None) {
+        if let Some(ref selected) = parsed_selected {
+            profiles.retain(|p| {
+                selected
+                    .iter()
+                    .any(|(sp, sid)| *sp == p.provider && sid.eq_ignore_ascii_case(&p.id))
+            });
+        }
+        for p in profiles {
+            match state
+                .browser_host
+                .export_profile_webview_cookies(p.provider, &p.id)
+                .await
+            {
+                Ok(cookies) if !cookies.is_empty() => {
+                    webview_cookies.insert((p.provider, p.id), cookies);
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    eprintln!(
+                        "[codex-hub-desktop] Bỏ qua cookie WebView khi export {}/{}: {err}",
+                        p.provider.as_slug(),
+                        p.id
+                    );
+                }
+            }
+        }
+    }
+
+    let options = BundleExportOptions {
+        include_chrome_user_data: include_chrome_user_data.unwrap_or(true),
+        selected_profiles: parsed_selected,
+    };
+    let path_for_write = output_path.clone();
+    let (profile_count, file_count, webview_cookie_count, byte_len) =
+        tokio::task::spawn_blocking(move || -> Result<(usize, usize, usize, usize), String> {
+            let res = export_profiles_bundle_with_options(
+                &hub_home,
+                None,
+                None,
+                &password,
+                &webview_cookies,
+                options,
+            )
+            .map_err(|e| e.to_string())?;
+            atomic_write_private_file(&path_for_write, &res.encrypted_bytes)
+                .map_err(|e| format!("Không thể ghi tệp sao lưu: {e}"))?;
+            Ok((
+                res.profile_count,
+                res.file_count,
+                res.webview_cookie_count,
+                res.encrypted_bytes.len(),
+            ))
+        })
+        .await
+        .map_err(|e| format!("Lỗi tác vụ nén & lưu profile: {e}"))??;
+
+    Ok(DesktopExportProfilesResult {
+        canceled: false,
+        saved_path: Some(output_path.to_string_lossy().to_string()),
+        profile_count,
+        file_count,
+        webview_cookie_count,
+        byte_len,
+    })
 }
 
 fn configure_main_window_chrome(win: &tauri::WebviewWindow) {
@@ -318,7 +550,11 @@ pub fn run() {
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(runtime_state)
-        .invoke_handler(tauri::generate_handler![get_gateway_info, pick_project_folder])
+        .invoke_handler(tauri::generate_handler![
+            get_gateway_info,
+            pick_project_folder,
+            export_profiles_with_save_dialog
+        ])
         .setup(move |app| {
             if let Some((
                 api_cfg,
@@ -498,5 +734,34 @@ pub fn run() {
                 }
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitizes_bundle_filename_and_ensures_extension() {
+        assert_eq!(
+            sanitize_bundle_default_filename(None),
+            "codex-hub-backup.codexprofiles"
+        );
+        assert_eq!(
+            sanitize_bundle_default_filename(Some("  ../my backup\"2026  ")),
+            "mybackup2026.codexprofiles"
+        );
+        assert_eq!(
+            sanitize_bundle_default_filename(Some("codex-hub-backup-2026-12-25.codexprofiles")),
+            "codex-hub-backup-2026-12-25.codexprofiles"
+        );
+        assert_eq!(
+            ensure_bundle_extension(Path::new("/tmp/my-backup")),
+            PathBuf::from("/tmp/my-backup.codexprofiles")
+        );
+        assert_eq!(
+            ensure_bundle_extension(Path::new("/tmp/my-backup.CODEXPROFILES")),
+            PathBuf::from("/tmp/my-backup.CODEXPROFILES")
+        );
     }
 }

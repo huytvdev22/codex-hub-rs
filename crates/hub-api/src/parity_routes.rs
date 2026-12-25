@@ -18,7 +18,8 @@ use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine;
 use hub_assistant::AssistantConfig;
 use hub_browser_host::{
-    export_profiles_bundle_with_options, import_profiles_bundle_with_cookies, BundleExportOptions,
+    export_profiles_bundle_with_options, import_profiles_bundle_with_options,
+    inspect_profiles_bundle, parse_selected_profile_keys, BundleExportOptions,
     PortableWebviewCookie, ProfileStore,
 };
 use hub_core::{HubError, ProviderId};
@@ -31,6 +32,7 @@ pub const ROUTE_ADMIN_PROFILES_EXPORT: &str = "/admin/profiles/export";
 pub const ROUTE_ADMIN_PROFILES_IMPORT: &str = "/admin/profiles/import";
 pub const ROUTE_ADMIN_PROFILES_EXPORT_BINARY: &str = "/admin/profiles/export-binary";
 pub const ROUTE_ADMIN_PROFILES_IMPORT_BINARY: &str = "/admin/profiles/import-binary";
+pub const ROUTE_ADMIN_PROFILES_INSPECT_BINARY: &str = "/admin/profiles/inspect-binary";
 pub const HEADER_BUNDLE_PROFILE_COUNT: &str = "x-codex-profile-count";
 pub const HEADER_BUNDLE_FILE_COUNT: &str = "x-codex-file-count";
 pub const HEADER_BUNDLE_WEBVIEW_COOKIE_COUNT: &str = "x-codex-webview-cookie-count";
@@ -38,6 +40,7 @@ pub const HEADER_BUNDLE_FILENAME: &str = "x-codex-filename";
 pub const HEADER_BUNDLE_PASSWORD_B64: &str = "x-codex-bundle-password-b64";
 pub const HEADER_BUNDLE_PASSWORD: &str = "x-codex-bundle-password";
 pub const HEADER_BUNDLE_OVERWRITE: &str = "x-codex-bundle-overwrite";
+pub const HEADER_BUNDLE_SELECTED_B64: &str = "x-codex-bundle-selected-b64";
 const DEFAULT_BUNDLE_FILENAME: &str = "codex-hub-backup.codexprofiles";
 pub const ROUTE_ASSISTANT_MODELS: &str = "/clients/assistant/v1/models";
 pub const ROUTE_ASSISTANT_RESPONSES: &str = "/clients/assistant/v1/responses";
@@ -57,6 +60,8 @@ pub struct ExportProfilesRequest {
     pub profile_id: Option<String>,
     #[serde(default = "default_asst_true")]
     pub include_chrome_user_data: bool,
+    #[serde(default)]
+    pub selected_profiles: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -78,6 +83,30 @@ pub struct ImportProfilesRequest {
     pub b64_bundle: String,
     #[serde(default)]
     pub overwrite: bool,
+    #[serde(default)]
+    pub selected_profiles: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct InspectProfileItemDto {
+    pub provider: String,
+    pub profile_id: String,
+    pub exists: bool,
+    pub file_count: usize,
+    pub webview_cookie_count: usize,
+    pub has_chrome_user_data: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct InspectProfilesResponse {
+    pub ok: bool,
+    pub version: u32,
+    pub has_webview_cookies: bool,
+    pub profiles: Vec<InspectProfileItemDto>,
+    pub total_files: usize,
+    pub total_webview_cookies: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -143,6 +172,7 @@ async fn collect_export_webview_cookies(
     state: &ApiAppState,
     filter_provider: Option<ProviderId>,
     filter_profile_id: Option<&str>,
+    selected_profiles: Option<&[(ProviderId, String)]>,
 ) -> HashMap<(ProviderId, String), Vec<PortableWebviewCookie>> {
     let mut webview_cookies: HashMap<(ProviderId, String), Vec<PortableWebviewCookie>> =
         HashMap::new();
@@ -156,6 +186,13 @@ async fn collect_export_webview_cookies(
     if let Some(pid) = filter_profile_id.map(str::trim).filter(|s| !s.is_empty()) {
         let want = pid.to_ascii_lowercase();
         profiles.retain(|p| p.id.to_ascii_lowercase() == want);
+    }
+    if let Some(selected) = selected_profiles {
+        profiles.retain(|p| {
+            selected
+                .iter()
+                .any(|(sp, sid)| *sp == p.provider && sid.eq_ignore_ascii_case(&p.id))
+        });
     }
     for p in profiles {
         match ctrl.export_profile_webview_cookies(p.provider, &p.id).await {
@@ -191,13 +228,23 @@ async fn run_export_bundle(
         },
         None => None,
     };
-    let webview_cookies =
-        collect_export_webview_cookies(state, filter_provider, req.profile_id.as_deref()).await;
+    let selected_profiles = match req.selected_profiles.as_deref() {
+        Some(raw) => Some(parse_selected_profile_keys(raw)?),
+        None => None,
+    };
+    let webview_cookies = collect_export_webview_cookies(
+        state,
+        filter_provider,
+        req.profile_id.as_deref(),
+        selected_profiles.as_deref(),
+    )
+    .await;
     let hub_home = state.hub_home.clone();
     let profile_id = req.profile_id.clone();
     let password = req.password.clone();
     let options = BundleExportOptions {
         include_chrome_user_data: req.include_chrome_user_data,
+        selected_profiles,
     };
     tokio::task::spawn_blocking(move || {
         export_profiles_bundle_with_options(
@@ -218,10 +265,17 @@ async fn run_import_bundle(
     bytes: Vec<u8>,
     password: String,
     overwrite: bool,
+    selected_profiles: Option<Vec<(ProviderId, String)>>,
 ) -> Result<ImportProfilesResponse, HubError> {
     let hub_home = state.hub_home.clone();
     let (s, cookie_batches) = tokio::task::spawn_blocking(move || {
-        import_profiles_bundle_with_cookies(&hub_home, &bytes, &password, overwrite)
+        import_profiles_bundle_with_options(
+            &hub_home,
+            &bytes,
+            &password,
+            overwrite,
+            selected_profiles.as_deref(),
+        )
     })
     .await
     .map_err(|e| HubError::Internal(format!("Lỗi tác vụ giải nén profile: {e}")))??;
@@ -352,6 +406,78 @@ pub async fn admin_export_profiles_binary(
     }
 }
 
+fn parse_binary_selected_profiles(
+    headers: &HeaderMap,
+) -> Result<Option<Vec<(ProviderId, String)>>, HubError> {
+    let Some(b64_val) = headers
+        .get(HEADER_BUNDLE_SELECTED_B64)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(None);
+    };
+    let decoded = BASE64_STANDARD.decode(b64_val).map_err(|e| {
+        HubError::InvalidRequest(format!("Header danh sách profile base64 không hợp lệ: {e}"))
+    })?;
+    let list: Vec<String> = serde_json::from_slice(&decoded).map_err(|e| {
+        HubError::InvalidRequest(format!("Header danh sách profile JSON không hợp lệ: {e}"))
+    })?;
+    Ok(Some(parse_selected_profile_keys(&list)?))
+}
+
+#[utoipa::path(
+    post,
+    path = "/admin/profiles/inspect-binary",
+    request_body(
+        content = Vec<u8>,
+        content_type = "application/octet-stream",
+        description = "Nội dung nhị phân của tệp .codexprofiles để giải mã xem trước manifest trong RAM"
+    ),
+    responses((status = 200, body = InspectProfilesResponse), (status = 400, body = OpenAiErrorEnvelope))
+)]
+pub async fn admin_inspect_profiles_binary(
+    State(state): State<ApiAppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let password = match parse_binary_import_password(&headers) {
+        Ok(p) => p,
+        Err(err) => return err_resp(&err),
+    };
+    let hub_home = state.hub_home.clone();
+    let bytes = body.to_vec();
+    let res =
+        tokio::task::spawn_blocking(move || inspect_profiles_bundle(&hub_home, &bytes, &password))
+            .await
+            .map_err(|e| HubError::Internal(format!("Lỗi tác vụ đọc manifest profile: {e}")))
+            .and_then(|r| r);
+
+    match res {
+        Ok(info) => Json(InspectProfilesResponse {
+            ok: true,
+            version: info.version,
+            has_webview_cookies: info.has_webview_cookies,
+            profiles: info
+                .profiles
+                .into_iter()
+                .map(|p| InspectProfileItemDto {
+                    provider: p.provider,
+                    profile_id: p.profile_id,
+                    exists: p.exists,
+                    file_count: p.file_count,
+                    webview_cookie_count: p.webview_cookie_count,
+                    has_chrome_user_data: p.has_chrome_user_data,
+                })
+                .collect(),
+            total_files: info.total_files,
+            total_webview_cookies: info.total_webview_cookies,
+        })
+        .into_response(),
+        Err(err) => err_resp(&err),
+    }
+}
+
 #[utoipa::path(
     post,
     path = "/admin/profiles/import",
@@ -370,7 +496,14 @@ pub async fn admin_import_profiles(
             )))
         }
     };
-    match run_import_bundle(&state, bytes, req.password, req.overwrite).await {
+    let selected = match req.selected_profiles.as_deref() {
+        Some(raw) => match parse_selected_profile_keys(raw) {
+            Ok(v) => Some(v),
+            Err(err) => return err_resp(&err),
+        },
+        None => None,
+    };
+    match run_import_bundle(&state, bytes, req.password, req.overwrite, selected).await {
         Ok(resp) => Json(resp).into_response(),
         Err(err) => err_resp(&err),
     }
@@ -395,6 +528,10 @@ pub async fn admin_import_profiles_binary(
         Ok(p) => p,
         Err(err) => return err_resp(&err),
     };
+    let selected = match parse_binary_selected_profiles(&headers) {
+        Ok(v) => v,
+        Err(err) => return err_resp(&err),
+    };
     let overwrite = headers
         .get(HEADER_BUNDLE_OVERWRITE)
         .and_then(|v| v.to_str().ok())
@@ -403,7 +540,7 @@ pub async fn admin_import_profiles_binary(
             trimmed.eq_ignore_ascii_case("true") || trimmed == "1"
         })
         .unwrap_or(false);
-    match run_import_bundle(&state, body.to_vec(), password, overwrite).await {
+    match run_import_bundle(&state, body.to_vec(), password, overwrite, selected).await {
         Ok(resp) => Json(resp).into_response(),
         Err(err) => err_resp(&err),
     }

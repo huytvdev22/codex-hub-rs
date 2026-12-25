@@ -75,11 +75,12 @@ pub use monitoring_routes::{
 pub use parity_routes::{
     HEADER_BUNDLE_FILENAME, HEADER_BUNDLE_FILE_COUNT, HEADER_BUNDLE_OVERWRITE,
     HEADER_BUNDLE_PASSWORD, HEADER_BUNDLE_PASSWORD_B64, HEADER_BUNDLE_PROFILE_COUNT,
-    HEADER_BUNDLE_WEBVIEW_COOKIE_COUNT, ROUTE_ADMIN_ASSISTANT, ROUTE_ADMIN_PROFILES_EXPORT,
-    ROUTE_ADMIN_PROFILES_EXPORT_BINARY, ROUTE_ADMIN_PROFILES_IMPORT,
-    ROUTE_ADMIN_PROFILES_IMPORT_BINARY, ROUTE_ADMIN_TELEGRAM, ROUTE_ADMIN_TELEGRAM_START,
-    ROUTE_ADMIN_TELEGRAM_STOP, ROUTE_ASSISTANT_IMAGES_EDIT, ROUTE_ASSISTANT_IMAGES_GEN,
-    ROUTE_ASSISTANT_MODELS, ROUTE_ASSISTANT_RESPONSES, ROUTE_ASSISTANT_RESPONSES_COMPACT,
+    HEADER_BUNDLE_SELECTED_B64, HEADER_BUNDLE_WEBVIEW_COOKIE_COUNT, ROUTE_ADMIN_ASSISTANT,
+    ROUTE_ADMIN_PROFILES_EXPORT, ROUTE_ADMIN_PROFILES_EXPORT_BINARY, ROUTE_ADMIN_PROFILES_IMPORT,
+    ROUTE_ADMIN_PROFILES_IMPORT_BINARY, ROUTE_ADMIN_PROFILES_INSPECT_BINARY, ROUTE_ADMIN_TELEGRAM,
+    ROUTE_ADMIN_TELEGRAM_START, ROUTE_ADMIN_TELEGRAM_STOP, ROUTE_ASSISTANT_IMAGES_EDIT,
+    ROUTE_ASSISTANT_IMAGES_GEN, ROUTE_ASSISTANT_MODELS, ROUTE_ASSISTANT_RESPONSES,
+    ROUTE_ASSISTANT_RESPONSES_COMPACT,
 };
 pub use polish_routes::{
     ROUTE_ADMIN_DIAG_OPEN_TRACE, ROUTE_ADMIN_OPEN_URL, ROUTE_ADMIN_PROFILE_REFRESH_REMINDER,
@@ -411,6 +412,10 @@ pub fn build_router(state: ApiAppState) -> Router {
         .route(
             ROUTE_ADMIN_PROFILES_IMPORT_BINARY,
             post(parity_routes::admin_import_profiles_binary),
+        )
+        .route(
+            ROUTE_ADMIN_PROFILES_INSPECT_BINARY,
+            post(parity_routes::admin_inspect_profiles_binary),
         )
         .route(
             ROUTE_ADMIN_ASSISTANT,
@@ -1089,6 +1094,156 @@ mod tests {
             fs::read(dst.join("profiles/gemini/main/user-data/Default/Cookies")).expect("cookie"),
             b"bin-cookie"
         );
+
+        let _ = fs::remove_dir_all(&src);
+        let _ = fs::remove_dir_all(&dst);
+    }
+
+    #[tokio::test]
+    async fn binary_profile_export_filters_selected_profiles() {
+        let src = std::env::temp_dir().join(format!("codex-hub-api-sel-exp-{}", Uuid::new_v4()));
+        let dst = std::env::temp_dir().join(format!("codex-hub-api-sel-imp-{}", Uuid::new_v4()));
+        let app_src = setup_router(&src);
+        let export_resp = app_src
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(ROUTE_ADMIN_PROFILES_EXPORT_BINARY)
+                    .header("authorization", "Bearer test-control-token-123456")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "password": "secret-password",
+                            "includeChromeUserData": false,
+                            "selectedProfiles": ["gemini/main"]
+                        })
+                        .to_string(),
+                    ))
+                    .expect("req"),
+            )
+            .await
+            .expect("resp");
+        assert_eq!(export_resp.status(), StatusCode::OK);
+        assert_eq!(
+            export_resp
+                .headers()
+                .get(HEADER_BUNDLE_PROFILE_COUNT)
+                .and_then(|v| v.to_str().ok()),
+            Some("1")
+        );
+        let bytes = axum::body::to_bytes(export_resp.into_body(), 10 * 1024 * 1024)
+            .await
+            .expect("bytes");
+        let summary =
+            hub_browser_host::import_profiles_bundle(&dst, &bytes, "secret-password", false)
+                .expect("import");
+        assert_eq!(summary.imported_profiles, vec!["gemini/main"]);
+        assert!(!dst.join("profiles/ai-studio/tts").exists());
+
+        let _ = fs::remove_dir_all(&src);
+        let _ = fs::remove_dir_all(&dst);
+    }
+
+    #[tokio::test]
+    async fn binary_profile_inspect_and_selective_import_works() {
+        use base64::engine::general_purpose::STANDARD as B64;
+        use base64::Engine;
+
+        let src = std::env::temp_dir().join(format!("codex-hub-api-ins-src-{}", Uuid::new_v4()));
+        let dst = std::env::temp_dir().join(format!("codex-hub-api-ins-dst-{}", Uuid::new_v4()));
+        let app_src = setup_router(&src);
+        let export_resp = app_src
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(ROUTE_ADMIN_PROFILES_EXPORT_BINARY)
+                    .header("authorization", "Bearer test-control-token-123456")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "password": "secret-password",
+                            "includeChromeUserData": false
+                        })
+                        .to_string(),
+                    ))
+                    .expect("req"),
+            )
+            .await
+            .expect("resp");
+        let bundle = axum::body::to_bytes(export_resp.into_body(), 10 * 1024 * 1024)
+            .await
+            .expect("bytes");
+
+        let app_dst = setup_router(&dst);
+        // Xóa ai-studio/tts ở dst để kiểm tra phân biệt exists=true/false
+        let _ = fs::remove_dir_all(dst.join("profiles/ai-studio/tts"));
+
+        let bad_resp = app_dst
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(ROUTE_ADMIN_PROFILES_INSPECT_BINARY)
+                    .header("authorization", "Bearer test-control-token-123456")
+                    .header("content-type", "application/octet-stream")
+                    .header(HEADER_BUNDLE_PASSWORD_B64, B64.encode("wrong-pass"))
+                    .body(Body::from(bundle.clone()))
+                    .expect("req"),
+            )
+            .await
+            .expect("resp");
+        assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+
+        let inspect_resp = app_dst
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(ROUTE_ADMIN_PROFILES_INSPECT_BINARY)
+                    .header("authorization", "Bearer test-control-token-123456")
+                    .header("content-type", "application/octet-stream")
+                    .header(HEADER_BUNDLE_PASSWORD_B64, B64.encode("secret-password"))
+                    .body(Body::from(bundle.clone()))
+                    .expect("req"),
+            )
+            .await
+            .expect("resp");
+        assert_eq!(inspect_resp.status(), StatusCode::OK);
+        let preview: Value =
+            serde_json::from_str(&read_body_string(inspect_resp).await).expect("json");
+        assert_eq!(preview["ok"], true);
+        let items = preview["profiles"].as_array().expect("profiles");
+        assert_eq!(items.len(), 2);
+        assert!(items
+            .iter()
+            .any(|p| p["provider"] == "gemini" && p["exists"] == true));
+        assert!(items
+            .iter()
+            .any(|p| p["provider"] == "ai-studio" && p["exists"] == false));
+
+        let selected_b64 = B64.encode(serde_json::json!(["ai-studio/tts"]).to_string());
+        let imp_resp = app_dst
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(ROUTE_ADMIN_PROFILES_IMPORT_BINARY)
+                    .header("authorization", "Bearer test-control-token-123456")
+                    .header("content-type", "application/octet-stream")
+                    .header(HEADER_BUNDLE_PASSWORD_B64, B64.encode("secret-password"))
+                    .header(HEADER_BUNDLE_SELECTED_B64, selected_b64)
+                    .body(Body::from(bundle))
+                    .expect("req"),
+            )
+            .await
+            .expect("resp");
+        assert_eq!(imp_resp.status(), StatusCode::OK);
+        let imp_json: Value =
+            serde_json::from_str(&read_body_string(imp_resp).await).expect("json");
+        assert_eq!(
+            imp_json["importedProfiles"],
+            serde_json::json!(["ai-studio/tts"])
+        );
+        assert!(dst.join("profiles/ai-studio/tts/meta.json").exists());
 
         let _ = fs::remove_dir_all(&src);
         let _ = fs::remove_dir_all(&dst);
