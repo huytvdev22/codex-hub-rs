@@ -19,10 +19,10 @@ use crate::prompt::{
     is_user_input_tool_result, package_prior_history, resolve_permission_recovery_hint,
     trim_head_tail, PromptSectionMetrics,
 };
-use crate::sanitizer::sanitize_codex_boilerplate;
+use crate::sanitizer::{sanitize_codex_boilerplate, sanitize_transcript_protocol_tags};
 use hub_core::{
     NormalizedApprovalMechanism, NormalizedCodexRequest, NormalizedDocumentAttachment,
-    NormalizedPermissionContext, NormalizedTool, NormalizedToolResult,
+    NormalizedPermissionContext, NormalizedTool, NormalizedToolResult, NormalizedTurnRole,
 };
 
 pub const DEFAULT_ASSISTANT_MAX_PROMPT_CHARS: usize = 36_000;
@@ -32,6 +32,10 @@ pub const DEFAULT_ASSISTANT_MAX_TOOL_TURN_PROMPT_CHARS: usize = 64_000;
 pub const DEFAULT_ASSISTANT_TOOL_RESULTS_BUDGET_CHARS: usize = 23_500;
 pub const MAX_ASSISTANT_PRIOR_HISTORY_CHARS: usize = 16_000;
 pub const MAX_ASSISTANT_HISTORY_TOOL_OUTPUT_CHARS: usize = 350;
+const MICRO_HANDOFF_MAX_CHARS: usize = 4_200;
+const MICRO_HANDOFF_GOAL_CHARS: usize = 800;
+const MICRO_HANDOFF_TAIL_TURNS: usize = 6;
+const MICRO_HANDOFF_TAIL_BUDGET_CHARS: usize = 2_800;
 
 /// Định dạng các kết quả tool cho luồng Assistant theo thuật toán water-filling:
 /// - Giữ nguyên 100% các kết quả ngắn.
@@ -623,7 +627,16 @@ impl AssistantPromptCompiler {
 
         let mut document_attachments = Vec::new();
         let mut fallback_prompt_without_documents = None;
-        let prior_history_text = if input.is_new_conversation && !req.prior_history.is_empty() {
+        let has_session_search = has_named_tool(&req.tools, "session_search");
+        let handoff_summary_opt = req
+            .handoff_context_summary
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let prior_history_text = if input.is_new_conversation
+            && (!req.prior_history.is_empty() || handoff_summary_opt.is_some())
+        {
+            let is_fork_handoff = handoff_summary_opt.is_some_and(|s| s.contains("FORKED_FROM"));
             let handoff_banner = if let Some(prev) = input
                 .handoff_from_provider
                 .as_deref()
@@ -633,6 +646,11 @@ impl AssistantPromptCompiler {
                 Some(format!(
                     "[CHUYỂN TIẾP PHIÊN LÀM VIỆC]\nMình vừa chuyển cuộc trò chuyện này từ `{prev}` sang bạn. Hãy tiếp nối liền mạch ngữ cảnh các lượt trước dưới đây rồi xử lý yêu cầu mới nhất của mình."
                 ))
+            } else if is_fork_handoff {
+                Some(
+                    "[NHÁNH HỘI THOẠI MỚI (FORK)]\nCuộc trò chuyện này là nhánh tách ra để làm việc tiếp trên đoạn chat mới. Hãy nắm nhanh bối cảnh bên dưới rồi xử lý yêu cầu mới nhất của mình."
+                        .to_string(),
+                )
             } else if input.is_recovery_handoff {
                 Some(
                     "[KHÔI PHỤC PHIÊN LÀM VIỆC]\nMình vừa mở lại cuộc trò chuyện mới để tiếp nối phiên làm việc đang dở. Hãy nắm lại ngữ cảnh các lượt trước dưới đây rồi xử lý yêu cầu mới nhất của mình."
@@ -641,19 +659,32 @@ impl AssistantPromptCompiler {
             } else {
                 None
             };
-            let pkg = package_prior_history(
-                &req.prior_history,
-                input.history_attach_threshold_chars,
-                input.supports_document_attachments,
-                input.force_attach_history_as_document,
-                handoff_banner.as_deref(),
-            );
-            metrics.history = pkg.raw_chars;
-            if let Some(doc) = pkg.document_attachment {
-                document_attachments.push(doc);
+            if has_session_search {
+                let (micro_text, raw_chars) = build_assistant_micro_handoff(
+                    &req.prior_history,
+                    handoff_banner.as_deref(),
+                    handoff_summary_opt,
+                    req.thread_id.as_deref(),
+                );
+                metrics.history = raw_chars;
+                (!micro_text.trim().is_empty()).then_some(micro_text)
+            } else if !req.prior_history.is_empty() {
+                let pkg = package_prior_history(
+                    &req.prior_history,
+                    input.history_attach_threshold_chars,
+                    input.supports_document_attachments,
+                    input.force_attach_history_as_document,
+                    handoff_banner.as_deref(),
+                );
+                metrics.history = pkg.raw_chars;
+                if let Some(doc) = pkg.document_attachment {
+                    document_attachments.push(doc);
+                }
+                fallback_prompt_without_documents = pkg.fallback_text;
+                (!pkg.inline_text.trim().is_empty()).then_some(pkg.inline_text)
+            } else {
+                None
             }
-            fallback_prompt_without_documents = pkg.fallback_text;
-            (!pkg.inline_text.trim().is_empty()).then_some(pkg.inline_text)
         } else {
             None
         };
@@ -862,6 +893,107 @@ impl AssistantPromptCompiler {
     }
 }
 
+fn build_assistant_micro_handoff(
+    turns: &[hub_core::NormalizedTurn],
+    handoff_banner: Option<&str>,
+    handoff_graph_summary: Option<&str>,
+    thread_id: Option<&str>,
+) -> (String, usize) {
+    let mut raw_chars = 0usize;
+    let mut entries = Vec::with_capacity(turns.len());
+    let mut first_user_goal: Option<String> = None;
+
+    for turn in turns {
+        raw_chars = raw_chars.saturating_add(turn.content.chars().count());
+        let mut sanitized = sanitize_transcript_protocol_tags(&turn.content);
+        let max_entry = if turn.role == NormalizedTurnRole::Tool {
+            MAX_ASSISTANT_HISTORY_TOOL_OUTPUT_CHARS
+        } else {
+            1_000
+        };
+        if sanitized.chars().count() > max_entry {
+            sanitized = trim_head_tail(&sanitized, max_entry, 0.65);
+        }
+        if first_user_goal.is_none()
+            && turn.role == NormalizedTurnRole::User
+            && !sanitized.trim().is_empty()
+        {
+            first_user_goal = Some(trim_head_tail(
+                sanitized.trim(),
+                MICRO_HANDOFF_GOAL_CHARS,
+                0.8,
+            ));
+        }
+        let role = match turn.role {
+            NormalizedTurnRole::User => "User",
+            NormalizedTurnRole::Assistant => {
+                if let Some(tn) = &turn.tool_name {
+                    entries.push(format!("[AssistantToolCall:{tn}]\n{sanitized}"));
+                    continue;
+                }
+                "Assistant"
+            }
+            NormalizedTurnRole::Developer => "Note",
+            NormalizedTurnRole::Tool => "ToolResult",
+        };
+        entries.push(format!("[{role}]\n{sanitized}"));
+    }
+
+    let mut sections = Vec::new();
+    if let Some(banner) = handoff_banner.map(str::trim).filter(|s| !s.is_empty()) {
+        sections.push(banner.to_string());
+    }
+    if let Some(summary) = handoff_graph_summary
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        sections.push(summary.to_string());
+    }
+    let tid_hint = thread_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|tid| format!("thread_id=\"{tid}\""))
+        .unwrap_or_else(|| "thread_id=\"...\"".to_string());
+    sections.push(format!(
+        "Bộ nhớ sâu (không đính kèm file .txt): Nếu cần đọc chi tiết các lượt cũ hơn hoặc truy vết tệp/lệnh trước đó, hãy gọi `session_search({tid_hint}, query=\"...\")`, `session_search({tid_hint}, file_path=\"...\")` hoặc `session_search({tid_hint}, before_message_id=...)`."
+    ));
+
+    if let Some(goal) = first_user_goal {
+        let show_goal = entries.len() > MICRO_HANDOFF_TAIL_TURNS || entries.is_empty();
+        if show_goal {
+            sections.push(format!("[Mục tiêu mở đầu]\n{goal}"));
+        }
+    }
+
+    if !entries.is_empty() {
+        let mut tail_rev = Vec::new();
+        let mut used = 0usize;
+        for entry in entries.iter().rev().take(MICRO_HANDOFF_TAIL_TURNS) {
+            let len = entry.chars().count();
+            if !tail_rev.is_empty() && used + len > MICRO_HANDOFF_TAIL_BUDGET_CHARS {
+                break;
+            }
+            tail_rev.push(entry.clone());
+            used += len;
+        }
+        tail_rev.reverse();
+        if !tail_rev.is_empty() {
+            sections.push(format!(
+                "[Diễn biến gần nhất (Hot Tail)]\n{}",
+                tail_rev.join("\n\n")
+            ));
+        }
+    }
+
+    let combined = sections.join("\n\n");
+    let final_text = if combined.chars().count() > MICRO_HANDOFF_MAX_CHARS {
+        trim_head_tail(&combined, MICRO_HANDOFF_MAX_CHARS, 0.45)
+    } else {
+        combined
+    };
+    (final_text, raw_chars)
+}
+
 fn take_tail_chars(text: &str, count: usize) -> String {
     let total = text.chars().count();
     if count >= total {
@@ -928,6 +1060,7 @@ mod tests {
             available_skills: Vec::new(),
             selected_skills: Vec::new(),
             task_anchor: None,
+            handoff_context_summary: None,
         }
     }
 
@@ -1420,5 +1553,52 @@ mod tests {
         let err = AssistantPromptCompiler::compile(&AssistantPromptCompileInput::new(&req, false));
         assert_eq!(err.scenario, AssistantPromptScenario::ToolErrorFeedback);
         assert!(err.final_prompt.contains("[MỤC TIÊU ĐANG LÀM]"));
+    }
+
+    #[test]
+    fn micro_handoff_with_session_search_skips_txt_attachment_and_keeps_hot_tail() {
+        let mut req = base_req();
+        req.tools.push(fn_tool(
+            "session_search",
+            "Search session history",
+            json!({"type": "object", "properties": {"query": {"type": "string"}}}),
+        ));
+        req.handoff_context_summary = Some(
+            "[CHỈ MỤC ĐỒ THỊ HỘI THOẠI]\n- Thread: `assistant:child_1` (30 tin nhắn đã lưu)\n- Phả hệ (FORKED_FROM): tách từ `assistant:parent_1` @ msg #12 từ `chatgpt/auto`\n- File đã sửa: `crates/hub-turn-engine/src/engine.rs`"
+                .into(),
+        );
+        req.prior_history = (0..30)
+            .map(|i| NormalizedTurn {
+                id: Some((i + 1).to_string()),
+                role: if i % 2 == 0 {
+                    NormalizedTurnRole::User
+                } else {
+                    NormalizedTurnRole::Assistant
+                },
+                content: if i == 0 {
+                    "MỤC TIÊU ĐẦU TIÊN: Tối ưu handoff 2 tầng".into()
+                } else {
+                    format!("Lượt {i}: {}", "dữ liệu lịch sử dài ".repeat(65))
+                },
+                tool_name: None,
+                call_id: None,
+                is_user_text: i % 2 == 0,
+            })
+            .collect();
+        req.latest_user_instruction = Some("Tiếp tục phân tích lỗi giúp mình".into());
+
+        let mut input = AssistantPromptCompileInput::new(&req, true);
+        input.supports_document_attachments = true;
+        input.handoff_from_provider = Some("chatgpt".into());
+        let out = AssistantPromptCompiler::compile(&input);
+
+        assert!(out.document_attachments.is_empty());
+        assert!(out.fallback_prompt_without_documents.is_none());
+        assert!(out.final_prompt.contains("[CHUYỂN TIẾP PHIÊN LÀM VIỆC]"));
+        assert!(out.final_prompt.contains("session_search"));
+        assert!(out.final_prompt.contains("MỤC TIÊU ĐẦU TIÊN"));
+        assert!(out.final_prompt.contains("Lượt 29"));
+        assert!(out.final_prompt.contains("FORKED_FROM"));
+        assert!(out.final_prompt.chars().count() < 12_000);
     }
 }

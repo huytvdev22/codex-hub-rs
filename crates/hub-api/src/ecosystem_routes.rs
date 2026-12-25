@@ -463,6 +463,12 @@ pub struct AssistantThreadDto {
     pub message_count: u64,
     #[serde(default)]
     pub project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_thread_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forked_from_message_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forked_from_model: Option<String>,
     #[serde(default)]
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
@@ -1162,6 +1168,9 @@ pub async fn admin_assistant_threads(
             pinned: t.pinned,
             message_count: t.message_count,
             project_id: t.project_id,
+            parent_thread_id: t.parent_thread_id,
+            forked_from_message_id: t.forked_from_message_id,
+            forked_from_model: t.forked_from_model,
             created_at_ms: t.created_at_ms,
             updated_at_ms: t.updated_at_ms,
         })

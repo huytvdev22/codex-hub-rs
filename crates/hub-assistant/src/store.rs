@@ -91,7 +91,27 @@ pub struct SessionSearchHit {
     pub role: String,
     pub source: String,
     pub snippet: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<ChatAttachment>,
     pub created_at_ms: u64,
+}
+
+/// Dữ liệu đầu vào ghi một cạnh vào bảng đồ thị ngữ cảnh `context_edges`.
+#[derive(Debug, Clone)]
+pub struct ContextEdgeInput<'a> {
+    pub edge_type: &'a str,
+    pub target_key: &'a str,
+    pub detail: Option<&'a str>,
+}
+
+/// Tóm tắt gọn đồ thị tệp/lỗi mà một thread (hoặc nhánh cha) đã tác động.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ThreadArtifactGraphSummary {
+    pub modified_files: Vec<String>,
+    pub read_files: Vec<String>,
+    pub recent_errors: Vec<String>,
 }
 
 /// Giao diện trừu tượng tìm kiếm bộ nhớ & hội thoại (mặc định: `SqliteFts5Backend`).
@@ -266,9 +286,24 @@ impl AssistantStore {
                  message_count INTEGER NOT NULL DEFAULT 0,
                  unlocked_tools_json TEXT NOT NULL DEFAULT '[]',
                  project_id TEXT,
+                 parent_thread_id TEXT,
+                 forked_from_message_id INTEGER,
+                 forked_from_model TEXT,
                  created_at_ms INTEGER NOT NULL,
                  updated_at_ms INTEGER NOT NULL
              );
+             CREATE TABLE IF NOT EXISTS context_edges (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 thread_id TEXT NOT NULL,
+                 message_id INTEGER,
+                 edge_type TEXT NOT NULL,
+                 target_key TEXT NOT NULL,
+                 detail TEXT,
+                 created_at_ms INTEGER NOT NULL,
+                 FOREIGN KEY(thread_id) REFERENCES threads(thread_id) ON DELETE CASCADE
+             );
+             CREATE INDEX IF NOT EXISTS idx_context_edges_thread ON context_edges(thread_id, edge_type, id DESC);
+             CREATE INDEX IF NOT EXISTS idx_context_edges_target ON context_edges(edge_type, target_key, created_at_ms DESC);
              CREATE TABLE IF NOT EXISTS messages (
                  id INTEGER PRIMARY KEY AUTOINCREMENT,
                  thread_id TEXT NOT NULL,
@@ -312,24 +347,39 @@ impl AssistantStore {
              );",
         )
         .map_err(map_sqlite_err)?;
-        // Migration an toàn cho DB cũ chưa có cột project_id trên bảng threads.
-        let has_project_id: bool = conn
+        // Migration an toàn cho DB cũ chưa có cột project_id / các cột phả hệ Fork trên bảng threads.
+        let thread_cols: std::collections::HashSet<String> = conn
             .prepare("PRAGMA table_info(threads)")
             .and_then(|mut stmt| {
                 let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
-                let mut found = false;
+                let mut cols = std::collections::HashSet::new();
                 for name in rows.flatten() {
-                    if name == "project_id" {
-                        found = true;
-                        break;
-                    }
+                    cols.insert(name);
                 }
-                Ok(found)
+                Ok(cols)
             })
             .map_err(map_sqlite_err)?;
-        if !has_project_id {
-            conn.execute("ALTER TABLE threads ADD COLUMN project_id TEXT", [])
-                .map_err(map_sqlite_err)?;
+        for (col, ddl) in [
+            (
+                "project_id",
+                "ALTER TABLE threads ADD COLUMN project_id TEXT",
+            ),
+            (
+                "parent_thread_id",
+                "ALTER TABLE threads ADD COLUMN parent_thread_id TEXT",
+            ),
+            (
+                "forked_from_message_id",
+                "ALTER TABLE threads ADD COLUMN forked_from_message_id INTEGER",
+            ),
+            (
+                "forked_from_model",
+                "ALTER TABLE threads ADD COLUMN forked_from_model TEXT",
+            ),
+        ] {
+            if !thread_cols.contains(col) {
+                conn.execute(ddl, []).map_err(map_sqlite_err)?;
+            }
         }
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_threads_project_id ON threads(project_id, updated_at_ms DESC)",
@@ -806,7 +856,7 @@ impl AssistantStore {
             .lock()
             .map_err(|_| HubError::Internal("Khóa assistant.db bị poison.".into()))?;
         conn.query_row(
-            "SELECT thread_id, title, source, last_model, reasoning_effort, pinned, message_count, project_id, created_at_ms, updated_at_ms
+            "SELECT thread_id, title, source, last_model, reasoning_effort, pinned, message_count, project_id, parent_thread_id, forked_from_message_id, forked_from_model, created_at_ms, updated_at_ms
              FROM threads WHERE thread_id = ?1",
             params![thread_id],
             map_thread_row,
@@ -846,7 +896,7 @@ impl AssistantStore {
                 }
             }
             let Ok(mut stmt) = conn.prepare(
-                "SELECT thread_id, title, source, last_model, reasoning_effort, pinned, message_count, project_id, created_at_ms, updated_at_ms
+                "SELECT thread_id, title, source, last_model, reasoning_effort, pinned, message_count, project_id, parent_thread_id, forked_from_message_id, forked_from_model, created_at_ms, updated_at_ms
                  FROM threads
                  ORDER BY pinned DESC, updated_at_ms DESC",
             ) else {
@@ -878,11 +928,11 @@ impl AssistantStore {
         }
 
         let sql = if src.is_some() {
-            "SELECT thread_id, title, source, last_model, reasoning_effort, pinned, message_count, project_id, created_at_ms, updated_at_ms
+            "SELECT thread_id, title, source, last_model, reasoning_effort, pinned, message_count, project_id, parent_thread_id, forked_from_message_id, forked_from_model, created_at_ms, updated_at_ms
              FROM threads WHERE LOWER(source) = LOWER(?1)
              ORDER BY pinned DESC, updated_at_ms DESC LIMIT ?2"
         } else {
-            "SELECT thread_id, title, source, last_model, reasoning_effort, pinned, message_count, project_id, created_at_ms, updated_at_ms
+            "SELECT thread_id, title, source, last_model, reasoning_effort, pinned, message_count, project_id, parent_thread_id, forked_from_message_id, forked_from_model, created_at_ms, updated_at_ms
              FROM threads ORDER BY pinned DESC, updated_at_ms DESC LIMIT ?1"
         };
         let Ok(mut stmt) = conn.prepare(sql) else {
@@ -958,6 +1008,7 @@ impl AssistantStore {
         };
 
         type CopiedMsgRow = (
+            i64,
             String,
             String,
             String,
@@ -973,7 +1024,7 @@ impl AssistantStore {
         if let Some(max_id) = up_to_message_id {
             let mut stmt = tx
                 .prepare(
-                    "SELECT role, source, content_raw, content_folded, tool_summary, attachments_json, model, reasoning_effort, worked_ms, created_at_ms
+                    "SELECT id, role, source, content_raw, content_folded, tool_summary, attachments_json, model, reasoning_effort, worked_ms, created_at_ms
                      FROM messages WHERE thread_id = ?1 AND id <= ?2
                      ORDER BY id ASC",
                 )
@@ -991,6 +1042,7 @@ impl AssistantStore {
                         r.get(7)?,
                         r.get(8)?,
                         r.get(9)?,
+                        r.get(10)?,
                     ))
                 })
                 .map_err(map_sqlite_err)?;
@@ -1000,7 +1052,7 @@ impl AssistantStore {
         } else {
             let mut stmt = tx
                 .prepare(
-                    "SELECT role, source, content_raw, content_folded, tool_summary, attachments_json, model, reasoning_effort, worked_ms, created_at_ms
+                    "SELECT id, role, source, content_raw, content_folded, tool_summary, attachments_json, model, reasoning_effort, worked_ms, created_at_ms
                      FROM messages WHERE thread_id = ?1
                      ORDER BY id ASC",
                 )
@@ -1018,6 +1070,7 @@ impl AssistantStore {
                         r.get(7)?,
                         r.get(8)?,
                         r.get(9)?,
+                        r.get(10)?,
                     ))
                 })
                 .map_err(map_sqlite_err)?;
@@ -1026,6 +1079,18 @@ impl AssistantStore {
             }
         }
 
+        let effective_fork_msg_id: Option<i64> = copied.last().map(|row| row.0);
+        let effective_fork_model: String = copied
+            .iter()
+            .rev()
+            .find_map(|row| {
+                row.7
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+            })
+            .unwrap_or_else(|| last_model.clone());
         let new_thread_id = format!(
             "assistant:desk_{}",
             &uuid::Uuid::new_v4().simple().to_string()[..12]
@@ -1041,22 +1106,28 @@ impl AssistantStore {
         let count = copied.len() as i64;
 
         tx.execute(
-            "INSERT INTO threads (thread_id, title, source, last_model, reasoning_effort, pinned, message_count, unlocked_tools_json, project_id, created_at_ms, updated_at_ms)
-             VALUES (?1, ?2, 'desktop', ?3, ?4, 0, ?5, ?6, ?7, ?8, ?8)",
+            "INSERT INTO threads (thread_id, title, source, last_model, reasoning_effort, pinned, message_count, unlocked_tools_json, project_id, parent_thread_id, forked_from_message_id, forked_from_model, created_at_ms, updated_at_ms)
+             VALUES (?1, ?2, 'desktop', ?3, ?4, 0, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11)",
             params![
                 new_thread_id,
                 new_title,
-                last_model,
+                effective_fork_model,
                 reasoning_effort,
                 count,
                 unlocked_tools_json,
                 project_id,
+                source_thread_id,
+                effective_fork_msg_id,
+                effective_fork_model,
                 now
             ],
         )
         .map_err(map_sqlite_err)?;
 
+        let mut msg_id_map: std::collections::HashMap<i64, i64> = std::collections::HashMap::new();
+        let mut last_new_msg_id: Option<i64> = None;
         for (
+            old_msg_id,
             role,
             source,
             content_raw,
@@ -1088,6 +1159,8 @@ impl AssistantStore {
             )
             .map_err(map_sqlite_err)?;
             let new_msg_id = tx.last_insert_rowid();
+            msg_id_map.insert(old_msg_id, new_msg_id);
+            last_new_msg_id = Some(new_msg_id);
             tx.execute(
                 "INSERT INTO messages_fts (rowid, content_raw, content_folded, thread_id, source)
                  VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -1101,6 +1174,54 @@ impl AssistantStore {
             )
             .map_err(map_sqlite_err)?;
         }
+
+        // Sao chép các cạnh context_edges thuộc phần lịch sử đã fork (bỏ cạnh FORKED_FROM cũ).
+        type CopiedEdgeRow = (Option<i64>, String, String, Option<String>, i64);
+        let mut copied_edges: Vec<CopiedEdgeRow> = Vec::new();
+        {
+            let mut estmt = tx
+                .prepare(
+                    "SELECT message_id, edge_type, target_key, detail, created_at_ms
+                     FROM context_edges
+                     WHERE thread_id = ?1 AND edge_type != 'FORKED_FROM'
+                     ORDER BY id ASC",
+                )
+                .map_err(map_sqlite_err)?;
+            let mapped = estmt
+                .query_map(params![source_thread_id], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                })
+                .map_err(map_sqlite_err)?;
+            for item in mapped.flatten() {
+                let keep = match (item.0, effective_fork_msg_id) {
+                    (None, _) => true,
+                    (Some(mid), Some(max_mid)) => mid <= max_mid,
+                    (Some(_), None) => false,
+                };
+                if keep {
+                    copied_edges.push(item);
+                }
+            }
+        }
+        for (old_mid, edge_type, target_key, detail, created_at_ms) in copied_edges {
+            let mapped_mid = old_mid.and_then(|mid| msg_id_map.get(&mid).copied());
+            if old_mid.is_some() && mapped_mid.is_none() {
+                continue;
+            }
+            tx.execute(
+                "INSERT INTO context_edges (thread_id, message_id, edge_type, target_key, detail, created_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![new_thread_id, mapped_mid, edge_type, target_key, detail, created_at_ms],
+            )
+            .map_err(map_sqlite_err)?;
+        }
+        // Ghi cạnh phả hệ FORKED_FROM trỏ thẳng về thread cha.
+        tx.execute(
+            "INSERT INTO context_edges (thread_id, message_id, edge_type, target_key, detail, created_at_ms)
+             VALUES (?1, ?2, 'FORKED_FROM', ?3, ?4, ?5)",
+            params![new_thread_id, last_new_msg_id, source_thread_id, effective_fork_model, now],
+        )
+        .map_err(map_sqlite_err)?;
 
         let summary = row_to_thread(&tx, &new_thread_id)?;
         tx.commit().map_err(map_sqlite_err)?;
@@ -1258,6 +1379,259 @@ impl AssistantStore {
         Ok(rows_out)
     }
 
+    /// Lấy tin nhắn User đầu tiên của thread (giữ mục tiêu mở đầu cho hội thoại siêu dài > 200 tin).
+    pub fn first_user_message(
+        &self,
+        thread_id: &str,
+    ) -> Result<Option<AssistantMessageRecord>, HubError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| HubError::Internal("Khóa assistant.db bị poison.".into()))?;
+        conn.query_row(
+            "SELECT id, thread_id, role, source, content_raw, tool_summary, attachments_json, model, reasoning_effort, worked_ms, created_at_ms
+             FROM messages WHERE thread_id = ?1 AND role = 'user'
+             ORDER BY id ASC LIMIT 1",
+            params![thread_id],
+            map_message_row,
+        )
+        .optional()
+        .map_err(map_sqlite_err)
+    }
+
+    /// Ghi nhận các cạnh đồ thị xác định (chống trùng theo `(edge_type, target_key)` trong cùng 1 lời gọi).
+    pub fn record_context_edges(
+        &self,
+        thread_id: &str,
+        message_id: Option<i64>,
+        edges: &[ContextEdgeInput<'_>],
+    ) -> Result<(), HubError> {
+        if edges.is_empty() {
+            return Ok(());
+        }
+        let now = unix_now_ms() as i64;
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| HubError::Internal("Khóa assistant.db bị poison.".into()))?;
+        let tx = conn.transaction().map_err(map_sqlite_err)?;
+        let mut seen = std::collections::HashSet::new();
+        for edge in edges {
+            let et = edge.edge_type.trim();
+            let tk = edge.target_key.trim();
+            if et.is_empty() || tk.is_empty() {
+                continue;
+            }
+            if !seen.insert((et.to_string(), tk.to_ascii_lowercase())) {
+                continue;
+            }
+            let target_clipped = truncate_chars(tk, 320);
+            let detail_clipped = edge
+                .detail
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| truncate_chars(s, 300));
+            tx.execute(
+                "INSERT INTO context_edges (thread_id, message_id, edge_type, target_key, detail, created_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![thread_id, message_id, et, target_clipped, detail_clipped, now],
+            )
+            .map_err(map_sqlite_err)?;
+        }
+        tx.commit().map_err(map_sqlite_err)?;
+        Ok(())
+    }
+
+    /// Lần ngược chuỗi phả hệ `parent_thread_id` tối đa `max_depth.min(6)` cấp (chống chu trình).
+    pub fn get_thread_lineage(
+        &self,
+        thread_id: &str,
+        max_depth: usize,
+    ) -> Vec<AssistantThreadSummary> {
+        let cap = max_depth.min(6);
+        let Ok(conn) = self.conn.lock() else {
+            return Vec::new();
+        };
+        let mut visited = std::collections::HashSet::new();
+        let mut cur_id = thread_id.trim().to_string();
+        let mut chain = Vec::new();
+        for _ in 0..=cap {
+            if cur_id.is_empty() || !visited.insert(cur_id.clone()) {
+                break;
+            }
+            let Ok(Some(th)) = conn
+                .query_row(
+                    "SELECT thread_id, title, source, last_model, reasoning_effort, pinned, message_count, project_id, parent_thread_id, forked_from_message_id, forked_from_model, created_at_ms, updated_at_ms
+                     FROM threads WHERE thread_id = ?1",
+                    params![cur_id],
+                    map_thread_row,
+                )
+                .optional()
+            else {
+                break;
+            };
+            let next_parent = th.parent_thread_id.clone();
+            chain.push(th);
+            match next_parent {
+                Some(p) => cur_id = p,
+                None => break,
+            }
+        }
+        chain
+    }
+
+    /// Gom bản đồ tệp đã sửa / đã đọc / lỗi gần đây từ `context_edges` của thread.
+    pub fn summarize_thread_artifact_graph(
+        &self,
+        thread_id: &str,
+        max_items_per_kind: usize,
+    ) -> ThreadArtifactGraphSummary {
+        let mut out = ThreadArtifactGraphSummary::default();
+        let cap = max_items_per_kind.clamp(1, 20);
+        let Ok(conn) = self.conn.lock() else {
+            return out;
+        };
+        let fetch_kind = |edge_type: &str, include_msg: bool| -> Vec<String> {
+            let Ok(mut stmt) = conn.prepare(
+                "SELECT target_key, message_id FROM context_edges
+                 WHERE thread_id = ?1 AND edge_type = ?2
+                 ORDER BY id DESC LIMIT 120",
+            ) else {
+                return Vec::new();
+            };
+            let Ok(rows) = stmt.query_map(params![thread_id, edge_type], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?))
+            }) else {
+                return Vec::new();
+            };
+            let mut seen = std::collections::HashSet::new();
+            let mut items = Vec::new();
+            for (target, mid) in rows.flatten() {
+                if !seen.insert(target.to_ascii_lowercase()) {
+                    continue;
+                }
+                if include_msg {
+                    if let Some(m) = mid {
+                        items.push(format!("{target} (#{m})"));
+                    } else {
+                        items.push(target);
+                    }
+                } else {
+                    items.push(target);
+                }
+                if items.len() >= cap {
+                    break;
+                }
+            }
+            items
+        };
+        out.modified_files = fetch_kind("MODIFIED_FILE", false);
+        out.read_files = fetch_kind("READ_FILE", false);
+        out.recent_errors = fetch_kind("TOOL_ERROR", true);
+        out
+    }
+
+    /// Tìm các tin nhắn chạm tới một tệp/lệnh qua bảng đồ thị `context_edges` (tùy chọn xuyên nhánh cha).
+    pub fn search_messages_by_artifact(
+        &self,
+        target_query: &str,
+        thread_filter: Option<&str>,
+        include_ancestors: bool,
+        limit: usize,
+    ) -> Result<Vec<AssistantMessageRecord>, HubError> {
+        let q = target_query.trim().to_ascii_lowercase();
+        if q.is_empty() {
+            return Ok(Vec::new());
+        }
+        let cap = limit.clamp(1, 20);
+        let scope = self.collect_lineage_scope(thread_filter, include_ancestors);
+        let like_pat = format!("%{q}%");
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| HubError::Internal("Khóa assistant.db bị poison.".into()))?;
+        let mut results: Vec<AssistantMessageRecord> = Vec::new();
+        let mut seen_msg_ids = std::collections::HashSet::new();
+
+        if scope.is_empty() {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT DISTINCT m.id, m.thread_id, m.role, m.source, m.content_raw, m.tool_summary, m.attachments_json, m.model, m.reasoning_effort, m.worked_ms, m.created_at_ms
+                     FROM context_edges e
+                     JOIN messages m ON m.id = e.message_id
+                     WHERE LOWER(e.target_key) LIKE ?1
+                       AND e.edge_type IN ('MODIFIED_FILE', 'READ_FILE', 'RAN_CMD', 'TOOL_ERROR')
+                     ORDER BY m.created_at_ms DESC, m.id DESC
+                     LIMIT ?2",
+                )
+                .map_err(map_sqlite_err)?;
+            let mapped = stmt
+                .query_map(params![like_pat, cap as i64], map_message_row)
+                .map_err(map_sqlite_err)?;
+            for item in mapped.flatten() {
+                if seen_msg_ids.insert(item.id) {
+                    results.push(item);
+                }
+            }
+            return Ok(results);
+        }
+
+        for (tid, max_mid) in scope {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT DISTINCT m.id, m.thread_id, m.role, m.source, m.content_raw, m.tool_summary, m.attachments_json, m.model, m.reasoning_effort, m.worked_ms, m.created_at_ms
+                     FROM context_edges e
+                     JOIN messages m ON m.id = e.message_id
+                     WHERE e.thread_id = ?1
+                       AND (?2 IS NULL OR m.id <= ?2)
+                       AND LOWER(e.target_key) LIKE ?3
+                       AND e.edge_type IN ('MODIFIED_FILE', 'READ_FILE', 'RAN_CMD', 'TOOL_ERROR')
+                     ORDER BY m.created_at_ms DESC, m.id DESC
+                     LIMIT ?4",
+                )
+                .map_err(map_sqlite_err)?;
+            let mapped = stmt
+                .query_map(params![tid, max_mid, like_pat, cap as i64], map_message_row)
+                .map_err(map_sqlite_err)?;
+            for item in mapped.flatten() {
+                if seen_msg_ids.insert(item.id) {
+                    results.push(item);
+                }
+            }
+        }
+        results.sort_by(|a, b| {
+            b.created_at_ms
+                .cmp(&a.created_at_ms)
+                .then_with(|| b.id.cmp(&a.id))
+        });
+        results.truncate(cap);
+        Ok(results)
+    }
+
+    fn collect_lineage_scope(
+        &self,
+        thread_filter: Option<&str>,
+        include_ancestors: bool,
+    ) -> Vec<(String, Option<i64>)> {
+        let Some(tf) = thread_filter.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Vec::new();
+        };
+        if !include_ancestors {
+            return vec![(tf.to_string(), None)];
+        }
+        let chain = self.get_thread_lineage(tf, 6);
+        if chain.is_empty() {
+            return vec![(tf.to_string(), None)];
+        }
+        let mut scope = Vec::with_capacity(chain.len());
+        let mut pending_max_mid: Option<i64> = None;
+        for th in chain {
+            scope.push((th.thread_id, pending_max_mid));
+            pending_max_mid = th.forked_from_message_id;
+        }
+        scope
+    }
+
     /// Đọc cửa sổ ±`radius` tin nhắn quanh `around_message_id` (chế độ L2 của `session_search`).
     pub fn read_message_window(
         &self,
@@ -1386,7 +1760,7 @@ impl AssistantStore {
                  WHERE memory_fts MATCH ?1
                    AND (?2 IS NULL OR m.tab = ?2)
                    AND (?3 IS NULL OR m.tag = ?3)
-                 ORDER BY rank ASC, m.id DESC
+                 ORDER BY CASE WHEN m.status = 'active' THEN 0 ELSE 1 END ASC, rank ASC, m.id DESC
                  LIMIT ?4",
             )
             .map_err(map_sqlite_err)?;
@@ -1415,62 +1789,106 @@ impl AssistantStore {
         thread_filter: Option<&str>,
         limit: usize,
     ) -> Result<Vec<SessionSearchHit>, HubError> {
+        self.search_sessions_with_lineage(query, thread_filter, false, limit)
+    }
+
+    pub fn search_sessions_with_lineage(
+        &self,
+        query: &str,
+        thread_filter: Option<&str>,
+        include_ancestors: bool,
+        limit: usize,
+    ) -> Result<Vec<SessionSearchHit>, HubError> {
         let cap = limit.clamp(1, 20);
-        let tf = thread_filter.map(str::trim).filter(|s| !s.is_empty());
         let Some(fts_q) = build_safe_fts_query(query) else {
             return Ok(Vec::new());
         };
+        let scope = self.collect_lineage_scope(thread_filter, include_ancestors);
         let conn = self
             .conn
             .lock()
             .map_err(|_| HubError::Internal("Khóa assistant.db bị poison.".into()))?;
-        let mut stmt = conn
-            .prepare(
-                "SELECT m.id, m.thread_id, t.title, m.role, m.source, m.content_raw, m.created_at_ms, bm25(messages_fts) AS rank
-                 FROM messages_fts
-                 JOIN messages m ON m.id = messages_fts.rowid
-                 JOIN threads t ON t.thread_id = m.thread_id
-                 WHERE messages_fts MATCH ?1
-                   AND (?2 IS NULL OR m.thread_id = ?2)
-                 LIMIT 80",
-            )
-            .map_err(map_sqlite_err)?;
 
         let now = unix_now_ms() as f64;
         let mut scored: Vec<(f64, SessionSearchHit)> = Vec::new();
-        let rows = stmt
-            .query_map(params![fts_q, tf], |r| {
-                let rank: f64 = r.get(7)?;
-                let created_ms = r.get::<_, i64>(6)?.max(0) as u64;
-                let source: String = r.get(4)?;
-                let raw: String = r.get(5)?;
-                Ok((
-                    rank,
-                    SessionSearchHit {
-                        message_id: r.get(0)?,
-                        thread_id: r.get(1)?,
-                        thread_title: r.get(2)?,
-                        role: r.get(3)?,
-                        source,
-                        snippet: truncate_chars(&raw, MAX_SEARCH_CONTENT_CHARS),
-                        created_at_ms: created_ms,
-                    },
-                ))
-            })
-            .map_err(map_sqlite_err)?;
+        let mut seen_msg_ids = std::collections::HashSet::new();
 
-        for item in rows.flatten() {
-            let (bm25, hit) = item;
-            // BM25 trong SQLite FTS5 càng âm càng liên quan; chuyển sang điểm dương.
-            let mut score = -bm25;
-            // Ưu tiên nhẹ tin nhắn mới hơn (trong vòng 30 ngày).
+        let map_hit = |r: &rusqlite::Row<'_>| -> rusqlite::Result<(f64, SessionSearchHit)> {
+            let rank: f64 = r.get(9)?;
+            let created_ms = r.get::<_, i64>(8)?.max(0) as u64;
+            let source: String = r.get(4)?;
+            let raw: String = r.get(5)?;
+            let atts_raw: String = r.get(7)?;
+            let attachments: Vec<ChatAttachment> =
+                serde_json::from_str(&atts_raw).unwrap_or_default();
+            Ok((
+                rank,
+                SessionSearchHit {
+                    message_id: r.get(0)?,
+                    thread_id: r.get(1)?,
+                    thread_title: r.get(2)?,
+                    role: r.get(3)?,
+                    source,
+                    snippet: truncate_chars(&raw, MAX_SEARCH_CONTENT_CHARS),
+                    tool_summary: r.get(6)?,
+                    attachments,
+                    created_at_ms: created_ms,
+                },
+            ))
+        };
+
+        let mut push_scored = |bm25: f64, hit: SessionSearchHit, lineage_penalty: f64| {
+            if !seen_msg_ids.insert(hit.message_id) {
+                return;
+            }
+            let mut score = -bm25 - lineage_penalty;
             let age_days = ((now - hit.created_at_ms as f64).max(0.0)) / 86_400_000.0;
             score += (1.0 / (1.0 + age_days / 7.0)) * 0.8;
-            // Hạ hạng mạnh nguồn `cron` dưới chat tương tác thật để tránh recall blindness.
             if hit.source.eq_ignore_ascii_case("cron") {
                 score -= 10.0;
             }
             scored.push((score, hit));
+        };
+
+        if scope.is_empty() {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT m.id, m.thread_id, t.title, m.role, m.source, m.content_raw, m.tool_summary, m.attachments_json, m.created_at_ms, bm25(messages_fts) AS rank
+                     FROM messages_fts
+                     JOIN messages m ON m.id = messages_fts.rowid
+                     JOIN threads t ON t.thread_id = m.thread_id
+                     WHERE messages_fts MATCH ?1
+                     LIMIT 80",
+                )
+                .map_err(map_sqlite_err)?;
+            let rows = stmt
+                .query_map(params![fts_q], map_hit)
+                .map_err(map_sqlite_err)?;
+            for (bm25, hit) in rows.flatten() {
+                push_scored(bm25, hit, 0.0);
+            }
+        } else {
+            for (depth, (tid, max_mid)) in scope.into_iter().enumerate() {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT m.id, m.thread_id, t.title, m.role, m.source, m.content_raw, m.tool_summary, m.attachments_json, m.created_at_ms, bm25(messages_fts) AS rank
+                         FROM messages_fts
+                         JOIN messages m ON m.id = messages_fts.rowid
+                         JOIN threads t ON t.thread_id = m.thread_id
+                         WHERE messages_fts MATCH ?1
+                           AND m.thread_id = ?2
+                           AND (?3 IS NULL OR m.id <= ?3)
+                         LIMIT 40",
+                    )
+                    .map_err(map_sqlite_err)?;
+                let rows = stmt
+                    .query_map(params![fts_q, tid, max_mid], map_hit)
+                    .map_err(map_sqlite_err)?;
+                let penalty = (depth as f64) * 0.25;
+                for (bm25, hit) in rows.flatten() {
+                    push_scored(bm25, hit, penalty);
+                }
+            }
         }
 
         scored.sort_by(|a, b| {
@@ -1515,14 +1933,17 @@ fn map_thread_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<AssistantThreadSumm
         pinned: r.get::<_, i64>(5)? != 0,
         message_count: r.get::<_, i64>(6)?.max(0) as u64,
         project_id: r.get(7)?,
-        created_at_ms: r.get::<_, i64>(8)?.max(0) as u64,
-        updated_at_ms: r.get::<_, i64>(9)?.max(0) as u64,
+        parent_thread_id: r.get(8)?,
+        forked_from_message_id: r.get(9)?,
+        forked_from_model: r.get(10)?,
+        created_at_ms: r.get::<_, i64>(11)?.max(0) as u64,
+        updated_at_ms: r.get::<_, i64>(12)?.max(0) as u64,
     })
 }
 
 fn row_to_thread(conn: &Connection, thread_id: &str) -> Result<AssistantThreadSummary, HubError> {
     conn.query_row(
-        "SELECT thread_id, title, source, last_model, reasoning_effort, pinned, message_count, project_id, created_at_ms, updated_at_ms
+        "SELECT thread_id, title, source, last_model, reasoning_effort, pinned, message_count, project_id, parent_thread_id, forked_from_message_id, forked_from_model, created_at_ms, updated_at_ms
          FROM threads WHERE thread_id = ?1",
         params![thread_id],
         map_thread_row,
@@ -2085,6 +2506,143 @@ mod tests {
         assert!(store
             .fork_thread("assistant:khong_ton_tai", None, None)
             .is_err());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn fork_thread_preserves_lineage_and_copies_context_edges() {
+        let tmp = std::env::temp_dir().join(format!("codex-hub-graph-{}", Uuid::new_v4()));
+        let store = AssistantStore::open(&tmp).expect("open store");
+        store
+            .upsert_thread(
+                "assistant:parent_1",
+                "Gốc ChatGPT",
+                "desktop",
+                "chatgpt/auto",
+                None,
+            )
+            .expect("upsert parent");
+        let m1 = store
+            .append_message(NewAssistantMessage {
+                thread_id: "assistant:parent_1",
+                role: "user",
+                source: "desktop",
+                content: "Sửa giúp mình lỗi engine.rs",
+                tool_summary: None,
+                attachments: &[],
+                model: Some("chatgpt/auto"),
+                reasoning_effort: None,
+                worked_ms: None,
+            })
+            .expect("m1");
+        let m2 = store
+            .append_message(NewAssistantMessage {
+                thread_id: "assistant:parent_1",
+                role: "assistant",
+                source: "desktop",
+                content: "Mình đã cập nhật điều phối xong.",
+                tool_summary: Some(
+                    r#"{"version":2,"tools":[{"step":1,"toolName":"apply_patch","ok":true,"summary":"ok","target":"crates/hub-turn-engine/src/engine.rs"}],"changedFiles":["crates/hub-turn-engine/src/engine.rs"]}"#,
+                ),
+                attachments: &[],
+                model: Some("chatgpt/auto"),
+                reasoning_effort: None,
+                worked_ms: Some(1_200),
+            })
+            .expect("m2");
+        store
+            .record_context_edges(
+                "assistant:parent_1",
+                Some(m2.id),
+                &[
+                    ContextEdgeInput {
+                        edge_type: "MODIFIED_FILE",
+                        target_key: "crates/hub-turn-engine/src/engine.rs",
+                        detail: Some("patched"),
+                    },
+                    ContextEdgeInput {
+                        edge_type: "READ_FILE",
+                        target_key: "crates/hub-assistant/src/store.rs",
+                        detail: None,
+                    },
+                ],
+            )
+            .expect("record edges");
+
+        // Thêm tin mới ở parent (với model khác) sau điểm fork để kiểm chứng giới hạn forked_from_message_id và effective_fork_model.
+        let m3 = store
+            .append_message(NewAssistantMessage {
+                thread_id: "assistant:parent_1",
+                role: "assistant",
+                source: "desktop",
+                content: "Tin phát sinh sau fork",
+                tool_summary: None,
+                attachments: &[],
+                model: Some("gemini/auto"),
+                reasoning_effort: None,
+                worked_ms: None,
+            })
+            .expect("m3");
+        store
+            .record_context_edges(
+                "assistant:parent_1",
+                Some(m3.id),
+                &[ContextEdgeInput {
+                    edge_type: "MODIFIED_FILE",
+                    target_key: "crates/after_fork.rs",
+                    detail: None,
+                }],
+            )
+            .expect("record m3 edge");
+
+        let forked = store
+            .fork_thread("assistant:parent_1", Some(m2.id), Some("Nhánh Claude"))
+            .expect("fork");
+        assert_eq!(
+            forked.parent_thread_id.as_deref(),
+            Some("assistant:parent_1")
+        );
+        assert_eq!(forked.forked_from_message_id, Some(m2.id));
+        assert_eq!(forked.forked_from_model.as_deref(), Some("chatgpt/auto"));
+        assert_eq!(forked.last_model, "chatgpt/auto");
+        assert_eq!(forked.message_count, 2);
+
+        let lineage = store.get_thread_lineage(&forked.thread_id, 4);
+        assert_eq!(lineage.len(), 2);
+        assert_eq!(lineage[0].thread_id, forked.thread_id);
+        assert_eq!(lineage[1].thread_id, "assistant:parent_1");
+
+        let art = store.summarize_thread_artifact_graph(&forked.thread_id, 6);
+        assert_eq!(
+            art.modified_files,
+            vec!["crates/hub-turn-engine/src/engine.rs".to_string()]
+        );
+        assert_eq!(
+            art.read_files,
+            vec!["crates/hub-assistant/src/store.rs".to_string()]
+        );
+
+        let hits = store
+            .search_messages_by_artifact("engine.rs", Some(&forked.thread_id), true, 10)
+            .expect("artifact search");
+        assert!(!hits.is_empty());
+        assert!(hits
+            .iter()
+            .all(|h| h.content != "Tin phát sinh sau fork" && h.id != m3.id));
+
+        // Cạnh sau fork không được rò sang nhánh con.
+        let after_hits = store
+            .search_messages_by_artifact("after_fork.rs", Some(&forked.thread_id), true, 10)
+            .expect("after fork search");
+        assert!(after_hits.is_empty());
+
+        // Kiểm tra first_user_message.
+        let first_u = store
+            .first_user_message("assistant:parent_1")
+            .expect("first user")
+            .expect("exists");
+        assert_eq!(first_u.id, m1.id);
 
         let _ = fs::remove_dir_all(&tmp);
     }

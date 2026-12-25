@@ -273,4 +273,7 @@ pub struct NormalizedCodexRequest {
     pub selected_skills: Vec<NormalizedSelectedSkill>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_anchor: Option<String>,
+    /// Khối chỉ mục đồ thị & bộ nhớ sâu gọn nhẹ cho Micro-Handoff 2 tầng (luồng Assistant).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff_context_summary: Option<String>,
 }

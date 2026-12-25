@@ -460,6 +460,7 @@ pub fn run() {
                 BrowserWindowMode::HeadlessNew
             },
             max_concurrent_turns_per_profile: config.max_concurrent_turns_per_profile.clamp(1, 4),
+            fresh_conversation_per_turn: config.experimental_fresh_conversation_per_turn,
             ..TurnEngineConfig::default()
         },
     ));

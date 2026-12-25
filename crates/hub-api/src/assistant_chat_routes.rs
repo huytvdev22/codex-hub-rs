@@ -93,6 +93,12 @@ pub struct DesktopThreadSummaryDto {
     pub message_count: u64,
     #[serde(default)]
     pub project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_thread_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forked_from_message_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forked_from_model: Option<String>,
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
 }
@@ -132,6 +138,8 @@ pub struct ForkAssistantThreadRequest {
     pub title: Option<String>,
     #[serde(default)]
     pub up_to_message_id: Option<i64>,
+    #[serde(default)]
+    pub model: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -805,6 +813,9 @@ pub async fn admin_create_assistant_thread(
                 pinned: t.pinned,
                 message_count: t.message_count,
                 project_id: t.project_id,
+                parent_thread_id: t.parent_thread_id,
+                forked_from_message_id: t.forked_from_message_id,
+                forked_from_model: t.forked_from_model,
                 created_at_ms: t.created_at_ms,
                 updated_at_ms: t.updated_at_ms,
             })
@@ -868,6 +879,9 @@ pub async fn admin_update_assistant_thread(
                 pinned: t.pinned,
                 message_count: t.message_count,
                 project_id: t.project_id,
+                parent_thread_id: t.parent_thread_id,
+                forked_from_message_id: t.forked_from_message_id,
+                forked_from_model: t.forked_from_model,
                 created_at_ms: t.created_at_ms,
                 updated_at_ms: t.updated_at_ms,
             })
@@ -896,20 +910,66 @@ pub async fn admin_fork_assistant_thread(
     let Some(store) = state.assistant.store() else {
         return err_resp(&HubError::Internal("assistant.db chưa sẵn sàng.".into()));
     };
+    let src_last_model = store
+        .get_thread(&thread_id)
+        .ok()
+        .flatten()
+        .map(|t| t.last_model)
+        .unwrap_or_default();
     match store.fork_thread(&thread_id, req.up_to_message_id, req.title.as_deref()) {
-        Ok(t) => Json(DesktopThreadSummaryDto {
-            thread_id: t.thread_id,
-            title: t.title,
-            source: t.source,
-            last_model: t.last_model,
-            reasoning_effort: t.reasoning_effort,
-            pinned: t.pinned,
-            message_count: t.message_count,
-            project_id: t.project_id,
-            created_at_ms: t.created_at_ms,
-            updated_at_ms: t.updated_at_ms,
-        })
-        .into_response(),
+        Ok(mut t) => {
+            // Đăng ký provider nguồn vào thread mới để khi người dùng đổi model ở nhánh fork,
+            // Engine nhận diện chính xác `switched_from_provider` thay vì coi là crash recovery.
+            let effective_src_model = t
+                .forked_from_model
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| src_last_model.clone());
+            let src_provider = if req.up_to_message_id.is_some() {
+                hub_core::ProviderId::from_model_identifier(&effective_src_model).0
+            } else {
+                state
+                    .engine
+                    .thread_providers()
+                    .get(&thread_id)
+                    .unwrap_or_else(|| {
+                        hub_core::ProviderId::from_model_identifier(&effective_src_model).0
+                    })
+            };
+            let _ = state.engine.thread_providers().bind_with_model(
+                &t.thread_id,
+                src_provider,
+                &effective_src_model,
+            );
+            if let Some(target_model) = req
+                .model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if let Ok(Some(updated)) =
+                    store.update_thread_meta(&t.thread_id, None, Some(target_model), None, None)
+                {
+                    t = updated;
+                }
+            }
+            Json(DesktopThreadSummaryDto {
+                thread_id: t.thread_id,
+                title: t.title,
+                source: t.source,
+                last_model: t.last_model,
+                reasoning_effort: t.reasoning_effort,
+                pinned: t.pinned,
+                message_count: t.message_count,
+                project_id: t.project_id,
+                parent_thread_id: t.parent_thread_id,
+                forked_from_message_id: t.forked_from_message_id,
+                forked_from_model: t.forked_from_model,
+                created_at_ms: t.created_at_ms,
+                updated_at_ms: t.updated_at_ms,
+            })
+            .into_response()
+        }
         Err(err) => err_resp(&err),
     }
 }
@@ -1197,6 +1257,32 @@ pub async fn admin_assistant_chat_send(
             &req.referenced_files,
             &req.referenced_threads,
         );
+        if let Some(store) = state.assistant.store() {
+            let mut ref_edges = Vec::new();
+            for tid in &req.referenced_threads {
+                let clean = tid.trim();
+                if !clean.is_empty() && clean != thread_id {
+                    ref_edges.push(("REFERENCED_THREAD", clean));
+                }
+            }
+            for fp in &req.referenced_files {
+                let clean = fp.trim();
+                if !clean.is_empty() {
+                    ref_edges.push(("READ_FILE", clean));
+                }
+            }
+            if !ref_edges.is_empty() {
+                let edge_inputs: Vec<hub_assistant::store::ContextEdgeInput<'_>> = ref_edges
+                    .iter()
+                    .map(|(et, tk)| hub_assistant::store::ContextEdgeInput {
+                        edge_type: et,
+                        target_key: tk,
+                        detail: None,
+                    })
+                    .collect();
+                let _ = store.record_context_edges(&thread_id, None, &edge_inputs);
+            }
+        }
         if !ref_atts.is_empty() {
             user_atts.extend(ref_atts);
             let dto_atts: Vec<ChatAttachmentDto> =

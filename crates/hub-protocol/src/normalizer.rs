@@ -397,6 +397,7 @@ impl CodexPayloadNormalizer {
             available_skills,
             selected_skills,
             task_anchor: None,
+            handoff_context_summary: None,
         })
     }
 }

@@ -71,7 +71,7 @@ flowchart TD
 
 | Mã | Tên bất biến | Lớp chịu trách nhiệm | Hợp đồng bắt buộc |
 | --- | --- | --- | --- |
-| `INV-01` | Giới hạn bước đủ cho tác vụ lớn | `hub-assistant` | `MAX_ASSISTANT_TOOL_STEPS = 40` (thay vì 12). |
+| `INV-01` | Vòng lặp động theo tiến triển | `hub-assistant` | Tách `MAX_CRON_ASSISTANT_TOOL_STEPS = 35` cho cron nền và `MAX_INTERACTIVE_SAFETY_STEPS = 250` cho chat tương tác; cuốn chiếu DOM mỗi `45` bước (`clear_remote_conversation_id`) để tab web luôn nhẹ RAM. |
 | `INV-02` | Checklist bắt buộc cho tác vụ đa phần | `hub-protocol` | `assistant_templates.rs` yêu cầu AI tạo checklist GFM 3–8 mục trong `[[STEP]]` cho yêu cầu nhiều phần hoặc sửa `>= 2` file; nhắc nhẹ cập nhật tiến độ ở `ASSISTANT_TOOL_RESULT_HEADER`. |
 | `INV-03` | Ghim mục tiêu gốc (`task_anchor`) | `hub-core`, `hub-protocol`, `hub-assistant` | `NormalizedCodexRequest.task_anchor` được bơm vào các phase prompt chính (`FirstHandshake`, `Conversation`, `ToolResultContinuation`, `ToolErrorFeedback`, `UserInputAnswer`) khi `step >= 2`, có `active_steps`, tác vụ phức tạp chưa lập checklist, hoặc `consecutive_failed_batches >= 3`. |
 | `INV-04` | Cấp ngân sách tool result chống `.zip` | `hub-protocol` | `format_budgeted_assistant_tool_results` dùng thuật toán water-filling giới hạn tổng `tool_results <= 23_500` ký tự; giữ nguyên 100% kết quả ngắn, cắt giữa (65% đầu / 35% cuối) kết quả quá dài kèm gợi ý `start_line`/`end_line`. |
@@ -80,7 +80,7 @@ flowchart TD
 | `INV-07` | Context Rollover **dự phòng khẩn cấp** | `hub-turn-engine` | **CHỈ dùng làm backup** sau khi cả 2 lần retry cùng URL đều thất bại (tối đa 1 lần/turn, chỉ áp dụng cho assistant có `active_conv_id`). Không tự cắt chat lành mạnh theo số bước hay dung lượng. |
 | `INV-08` | Kiểm chứng trước khi xong & Resume Ground-Truth | `hub-assistant`, `hub-desktop` | Chặn `FinalAnswer` non (nhắc tối đa 1 lần) nếu có sửa code chưa chạy lệnh kiểm chứng pass hoặc còn `>= 2` bước pending; khi Resume tự nạp lại `active_steps`, `originalGoal`, `git status --short` + `git diff --stat` và `lastToolOutput`. Nút `Tiếp tục làm tiếp` hiển thị trên thanh `.chat-checkpoint-bar`. |
 | `INV-09` | Phát hiện dead-stream theo tiến triển DOM | `adapter-gemini` | Không reset `last_activity` vô điều kiện khi `effective_generating || is_thinking`; chỉ cập nhật khi có tiến triển DOM thật (`thought_signature` hoặc `candidate_text`). Ngưỡng stall: text `45s`, thinking `150s` → bấm Stop & trả `BrowserIdleTimeout`. |
-| `INV-10` | Chống lặp vô ích (Anti-Thrashing) | `hub-assistant` | Theo dõi `consecutive_failed_batches`; khi `>= 3` lô lỗi liên tiếp sẽ ghim cảnh báo đổi chiến lược vào `task_anchor`. |
+| `INV-10` | Cầu dao chống lặp (Stagnation Breaker) | `hub-assistant` | Theo dõi `consecutive_failed_batches` & `stagnant_edit_fail_cycles`; cảnh báo trong `task_anchor` từ 3 lô lỗi / 4 chu kỳ dậm chân tại chỗ, tự ngắt an toàn và lưu checkpoint (`interrupted: true`) khi chạm 6 lô lỗi liên tiếp hoặc 6 chu kỳ dậm chân tại chỗ. |
 
 ## 5. An toàn & Tương thích
 

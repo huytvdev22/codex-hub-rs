@@ -907,6 +907,8 @@ impl M365CopilotAdapter {
     }
 }
 
+const M365_SURFACE_CONV_PREFIX: &str = "m365_surface_";
+
 #[async_trait]
 impl WebTextTurnProvider for M365CopilotAdapter {
     fn provider_id(&self) -> ProviderId {
@@ -940,6 +942,24 @@ impl WebTextTurnProvider for M365CopilotAdapter {
                 sink.on_phase(phase);
             }
         };
+        let expected_surface_cid = format!("{M365_SURFACE_CONV_PREFIX}{}", surface.surface_id);
+        if let Some(expected) = input
+            .existing_conversation_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if let Some(prev_sid) = expected.strip_prefix(M365_SURFACE_CONV_PREFIX) {
+                if prev_sid != surface.surface_id {
+                    return Err(HubError::ConversationNotFound {
+                        provider: ProviderId::M365Copilot,
+                        conversation_id: expected.to_string(),
+                        message: "Cửa sổ M365 Copilot cũ đã thay đổi; mở phiên mới kèm ngữ cảnh."
+                            .to_string(),
+                    });
+                }
+            }
+        }
         let turn_start = Instant::now();
         let (session, cdp_connect_ms) = self.get_or_connect_session(surface).await?;
         notify_phase(TurnExecutionPhase::Navigating);
@@ -954,14 +974,16 @@ impl WebTextTurnProvider for M365CopilotAdapter {
                 message: "Phiên M365 Copilot chưa đăng nhập hoặc đã hết hạn.".to_string(),
             });
         }
-        if !cur_url.starts_with(self.base_url()) || !cur_url.to_ascii_lowercase().contains("/chat")
+        let chat_url = self
+            .config
+            .custom_base_url
+            .as_deref()
+            .map(|b| format!("{}/chat", b.trim_end_matches('/')))
+            .unwrap_or_else(|| M365_CHAT_URL.to_string());
+        if input.force_reload_conversation
+            || !cur_url.starts_with(self.base_url())
+            || !cur_url.to_ascii_lowercase().contains("/chat")
         {
-            let chat_url = self
-                .config
-                .custom_base_url
-                .as_deref()
-                .map(|b| format!("{}/chat", b.trim_end_matches('/')))
-                .unwrap_or_else(|| M365_CHAT_URL.to_string());
             session.navigate(&chat_url, Duration::from_secs(25)).await?;
             let after_nav_url: String = session
                 .eval_json("location.href", Duration::from_secs(3))
@@ -983,18 +1005,50 @@ impl WebTextTurnProvider for M365CopilotAdapter {
         )
         .await?;
 
-        let target_mode = resolve_m365_mode(&input.model_slug, input.reasoning_effort.as_deref());
-        let _ = select_m365_mode(&session, target_mode).await;
-
         let content_json =
             serde_json::to_string(M365_COPILOT_CONTENT).unwrap_or_else(|_| "\"\"".to_string());
-        let baseline_count: usize = session
+        let mut baseline_count: usize = session
             .eval_json(
                 &format!("(() => document.querySelectorAll({content_json}).length)()"),
                 Duration::from_secs(3),
             )
             .await
             .unwrap_or(0);
+
+        if input.existing_conversation_id.is_none() && baseline_count > 0 {
+            // Cửa sổ WebView đang đứng sẵn ở đoạn chat cũ -> điều hướng lại `/chat` để bắt đầu cuộc trò chuyện sạch.
+            session.navigate(&chat_url, Duration::from_secs(25)).await?;
+            wait_for_selector(
+                &session,
+                M365_EDITOR,
+                Duration::from_secs(15),
+                "khung nhập M365 Copilot",
+            )
+            .await?;
+            baseline_count = session
+                .eval_json(
+                    &format!("(() => document.querySelectorAll({content_json}).length)()"),
+                    Duration::from_secs(3),
+                )
+                .await
+                .unwrap_or(0);
+        } else if let Some(expected) = input
+            .existing_conversation_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if baseline_count == 0 {
+                return Err(HubError::ConversationNotFound {
+                    provider: ProviderId::M365Copilot,
+                    conversation_id: expected.to_string(),
+                    message: "Trang M365 Copilot đã tải lại trắng mất lịch sử DOM; mở phiên mới kèm ngữ cảnh.".to_string(),
+                });
+            }
+        }
+
+        let target_mode = resolve_m365_mode(&input.model_slug, input.reasoning_effort.as_deref());
+        let _ = select_m365_mode(&session, target_mode).await;
 
         let mut prompt_to_send = input.prompt.clone();
         notify_phase(TurnExecutionPhase::Submitting);
@@ -1148,7 +1202,7 @@ impl WebTextTurnProvider for M365CopilotAdapter {
         notify_phase(TurnExecutionPhase::Extracting);
         Ok(WebTextTurnOutput {
             raw_response: cleaned,
-            conversation_id: None,
+            conversation_id: Some(expected_surface_cid),
             extraction_source: "dom-markdown".to_string(),
             elapsed_ms: turn_start.elapsed().as_millis() as u64,
             timing: TurnTimingBreakdown {

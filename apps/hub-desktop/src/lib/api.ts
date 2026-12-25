@@ -751,7 +751,7 @@ export const hubApi = {
     }),
   forkAssistantThread: (
     threadId: string,
-    payload?: { title?: string; upToMessageId?: number },
+    payload?: { title?: string; upToMessageId?: number; model?: string },
   ) =>
     request<AssistantThread>(`/admin/assistant/threads/${encodeURIComponent(threadId)}/fork`, {
       method: "POST",
@@ -1149,6 +1149,9 @@ export interface AssistantThread {
   pinned?: boolean;
   messageCount: number;
   projectId?: string | null;
+  parentThreadId?: string | null;
+  forkedFromMessageId?: number | null;
+  forkedFromModel?: string | null;
   createdAtMs?: number;
   updatedAtMs: number;
 }

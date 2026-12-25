@@ -236,6 +236,8 @@ pub struct TurnEngineConfig {
     pub local_thread_title_synthesis: bool,
     /// Số turn đồng thời tối đa trên cùng một `(provider, profile_id)` (mặc định `1`).
     pub max_concurrent_turns_per_profile: usize,
+    /// Khi `true`, mỗi lượt sẽ mở đoạn chat web mới kèm ngữ cảnh.
+    pub fresh_conversation_per_turn: bool,
     /// Khoảng thời gian chờ ngẫu nhiên `(min_ms, max_ms)` khi reload tab Gemini sau `CANNED_REFUSAL`.
     pub refusal_reload_backoff_ms: (u64, u64),
 }
@@ -250,6 +252,7 @@ impl Default for TurnEngineConfig {
             is_windows_shell: cfg!(windows),
             local_thread_title_synthesis: true,
             max_concurrent_turns_per_profile: 1,
+            fresh_conversation_per_turn: false,
             refusal_reload_backoff_ms: (1_500, 2_500),
         }
     }
@@ -495,6 +498,7 @@ pub struct WebTurnEngine {
     responses_state: ResponsesStateStore,
     config: TurnEngineConfig,
     default_headed: AtomicBool,
+    fresh_conversation_per_turn: AtomicBool,
     max_concurrent_per_profile: AtomicUsize,
     draining: AtomicBool,
     active_turns: Arc<Mutex<HashMap<String, watch::Sender<bool>>>>,
@@ -567,6 +571,7 @@ impl WebTurnEngine {
     ) -> Self {
         let hub_home = telemetry.hub_home().to_path_buf();
         let default_headed = AtomicBool::new(config.window_mode == BrowserWindowMode::Headed);
+        let fresh_conversation_per_turn = AtomicBool::new(config.fresh_conversation_per_turn);
         let max_concurrent_per_profile =
             AtomicUsize::new(config.max_concurrent_turns_per_profile.clamp(1, 4));
         Self {
@@ -583,6 +588,7 @@ impl WebTurnEngine {
             responses_state: ResponsesStateStore::new(&hub_home),
             config,
             default_headed,
+            fresh_conversation_per_turn,
             max_concurrent_per_profile,
             draining: AtomicBool::new(false),
             active_turns: Arc::new(Mutex::new(HashMap::new())),
@@ -628,6 +634,22 @@ impl WebTurnEngine {
 
     pub fn thread_profiles(&self) -> &ThreadProfileBindingStore {
         &self.thread_profiles
+    }
+
+    pub fn set_fresh_conversation_per_turn(&self, enabled: bool) {
+        self.fresh_conversation_per_turn
+            .store(enabled, Ordering::Relaxed);
+    }
+
+    pub fn fresh_conversation_per_turn(&self) -> bool {
+        self.fresh_conversation_per_turn.load(Ordering::Relaxed)
+    }
+
+    pub fn clear_remote_conversation_id(&self, key: &str) {
+        let trimmed = key.trim();
+        if !trimmed.is_empty() {
+            self.conversations.clear_remote_conversation_id(trimmed);
+        }
     }
 
     pub fn clear_conversation(&self, key: &str) {
@@ -1647,8 +1669,13 @@ impl WebTurnEngine {
             .map(|c| c.provider)
             .or(persisted_provider);
         let switched_from_provider = previous_provider.filter(|prev| *prev != provider);
-        // Chỉ giữ `prev_conv` nếu vẫn cùng provider — tránh rò rỉ profile/refresh khi đổi provider.
-        let prev_conv = raw_prev_conv.filter(|c| c.provider == provider);
+        let fresh_per_turn = self.fresh_conversation_per_turn();
+        // Chỉ giữ `prev_conv` nếu vẫn cùng provider và không bật fresh conversation mỗi lượt.
+        let prev_conv = if fresh_per_turn {
+            None
+        } else {
+            raw_prev_conv.filter(|c| c.provider == provider)
+        };
         let persisted_profile = if prev_conv.is_none() {
             conv_key
                 .as_deref()
@@ -1815,7 +1842,12 @@ impl WebTurnEngine {
             let mut assistant_sel_skills_digest = String::new();
             let mut assistant_has_tool_errors = false;
             let mut recovered_from_lost_conversation = false;
-            let mut forced_new_chat = hop > 0;
+            let mut forced_new_chat = hop > 0 || switched_from_provider.is_some() || fresh_per_turn;
+            if forced_new_chat {
+                if let Some(sk) = assistant_session_key.as_deref() {
+                    self.assistant_sessions.reset(sk);
+                }
+            }
             let supports_docs = adapter.supports_document_attachments();
             let hub_home = self.telemetry.hub_home();
             let compile_turn_prompt =
@@ -4743,6 +4775,185 @@ mod tests {
         assert_eq!(sent[3].existing_conversation_id, None);
         assert!(sent[3].prompt.contains("[KHÔI PHỤC PHIÊN LÀM VIỆC]"));
         assert!(sent[3].prompt.contains("Mục tiêu gốc của tác vụ"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn round_trip_provider_switch_chatgpt_to_claude_to_chatgpt_always_runs_first_handshake() {
+        struct RecordingProvider {
+            id: ProviderId,
+            origin: &'static str,
+            cid_prefix: &'static str,
+            seq: AtomicUsize,
+            captured: Arc<Mutex<Vec<(ProviderId, WebTextTurnInput)>>>,
+        }
+        #[async_trait]
+        impl WebTextTurnProvider for RecordingProvider {
+            fn provider_id(&self) -> ProviderId {
+                self.id
+            }
+            fn origin_url(&self) -> &'static str {
+                self.origin
+            }
+            async fn run_text_turn(
+                &self,
+                _surface: &AcquiredSurfaceDescriptor,
+                input: WebTextTurnInput,
+            ) -> Result<WebTextTurnOutput, HubError> {
+                let n = self.seq.fetch_add(1, Ordering::SeqCst);
+                self.captured.lock().unwrap().push((self.id, input));
+                Ok(WebTextTurnOutput {
+                    raw_response: format!("[[RESP]]OK {} #{n}[[/RESP]]", self.id.as_slug()),
+                    conversation_id: Some(format!("{}_{n}", self.cid_prefix)),
+                    extraction_source: "mock".into(),
+                    elapsed_ms: 5,
+                    timing: Default::default(),
+                })
+            }
+        }
+
+        let tmp = std::env::temp_dir().join(format!(
+            "codex-hub-roundtrip-switch-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let profiles = ProfileStore::new(&tmp);
+        profiles
+            .create_profile(ProviderId::ChatGpt, "p1", None)
+            .expect("gpt");
+        profiles
+            .create_profile(ProviderId::Claude, "p1", None)
+            .expect("claude");
+        let limits = LimitStore::new(&tmp);
+        let failover =
+            ProfileFailoverCoordinator::new(profiles, limits.clone(), FailoverSettings::default());
+        let engine = WebTurnEngine::new(
+            Arc::new(DummyHost),
+            failover,
+            limits,
+            ModelCatalogStore::new(&tmp),
+            TelemetryStore::new(&tmp),
+            TurnEngineConfig::default(),
+        );
+        engine.register_text_provider(Arc::new(RecordingProvider {
+            id: ProviderId::ChatGpt,
+            origin: "https://chatgpt.com",
+            cid_prefix: "gpt",
+            seq: AtomicUsize::new(0),
+            captured: Arc::clone(&captured),
+        }));
+        engine.register_text_provider(Arc::new(RecordingProvider {
+            id: ProviderId::Claude,
+            origin: "https://claude.ai",
+            cid_prefix: "cld",
+            seq: AtomicUsize::new(0),
+            captured: Arc::clone(&captured),
+        }));
+
+        // Lượt 1: ChatGPT
+        let req1 = hub_protocol::CodexPayloadNormalizer::normalize(&json!({
+            "model": "chatgpt/auto",
+            "metadata": { "thread_id": "assistant:thr-rt" },
+            "input": "Khởi tạo dự án Rust"
+        }))
+        .expect("norm1");
+        engine
+            .execute_turn(
+                TurnExecutionRequest {
+                    turn_id: "t-rt-1".into(),
+                    normalized: req1,
+                    explicit_profile_id: None,
+                    reasoning_effort: None,
+                    retain_surface: true,
+                    raw_passthrough: false,
+                    client_type: TurnClientType::Assistant,
+                },
+                None,
+            )
+            .await
+            .expect("turn 1 ok");
+
+        // Lượt 2: Chuyển sang Claude
+        let mut req2 = hub_protocol::CodexPayloadNormalizer::normalize(&json!({
+            "model": "claude/auto",
+            "metadata": { "thread_id": "assistant:thr-rt" },
+            "input": "Phân tích kiến trúc tiếp"
+        }))
+        .expect("norm2");
+        req2.prior_history = vec![hub_core::NormalizedTurn {
+            id: Some("1".into()),
+            role: hub_core::NormalizedTurnRole::User,
+            content: "Khởi tạo dự án Rust".into(),
+            tool_name: None,
+            call_id: None,
+            is_user_text: true,
+        }];
+        engine
+            .execute_turn(
+                TurnExecutionRequest {
+                    turn_id: "t-rt-2".into(),
+                    normalized: req2,
+                    explicit_profile_id: None,
+                    reasoning_effort: None,
+                    retain_surface: true,
+                    raw_passthrough: false,
+                    client_type: TurnClientType::Assistant,
+                },
+                None,
+            )
+            .await
+            .expect("turn 2 ok");
+
+        // Lượt 3: Quay lại ChatGPT -> BẮT BUỘC mở chat mới + FirstHandshake + banner từ `claude`.
+        let mut req3 = hub_protocol::CodexPayloadNormalizer::normalize(&json!({
+            "model": "chatgpt/auto",
+            "metadata": { "thread_id": "assistant:thr-rt" },
+            "input": "Chốt lại hướng triển khai"
+        }))
+        .expect("norm3");
+        req3.prior_history = vec![
+            hub_core::NormalizedTurn {
+                id: Some("1".into()),
+                role: hub_core::NormalizedTurnRole::User,
+                content: "Khởi tạo dự án Rust".into(),
+                tool_name: None,
+                call_id: None,
+                is_user_text: true,
+            },
+            hub_core::NormalizedTurn {
+                id: Some("2".into()),
+                role: hub_core::NormalizedTurnRole::Assistant,
+                content: "Claude vừa chốt kiến trúc A".into(),
+                tool_name: None,
+                call_id: None,
+                is_user_text: false,
+            },
+        ];
+        engine
+            .execute_turn(
+                TurnExecutionRequest {
+                    turn_id: "t-rt-3".into(),
+                    normalized: req3,
+                    explicit_profile_id: None,
+                    reasoning_effort: None,
+                    retain_surface: true,
+                    raw_passthrough: false,
+                    client_type: TurnClientType::Assistant,
+                },
+                None,
+            )
+            .await
+            .expect("turn 3 ok");
+
+        let sent = captured.lock().unwrap().clone();
+        assert_eq!(sent.len(), 3);
+        assert_eq!(sent[2].0, ProviderId::ChatGpt);
+        assert_eq!(sent[2].1.existing_conversation_id, None);
+        assert!(sent[2].1.prompt.contains("[CHUYỂN TIẾP PHIÊN LÀM VIỆC]"));
+        assert!(sent[2].1.prompt.contains("claude"));
+        assert!(sent[2].1.prompt.contains("Claude vừa chốt kiến trúc A"));
+        assert!(sent[2].1.prompt.contains("Chốt lại hướng triển khai"));
 
         let _ = fs::remove_dir_all(&tmp);
     }

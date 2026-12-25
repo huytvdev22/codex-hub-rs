@@ -221,7 +221,7 @@ pub fn compact_short_description(
             "Đọc tìm kiếm hoặc cập nhật bộ nhớ dài hạn (add/patch/remove/search).".to_string()
         }
         "session_search" => {
-            "Tìm kiếm lịch sử hội thoại cũ (FTS5 có dấu & không dấu) hoặc đọc theo thread_id."
+            "Tìm lịch sử hội thoại cũ (FTS5), truy vết tệp/lệnh qua `file_path`, đọc lùi `before_message_id` hoặc theo `thread_id`."
                 .to_string()
         }
         "skill_manage" => {

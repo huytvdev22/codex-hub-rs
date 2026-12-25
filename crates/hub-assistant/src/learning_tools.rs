@@ -4,12 +4,13 @@
 //! - `skill_manage`: create / patch / delete (lưu trữ `.archive/`, chỉ trong `~/.codex-hub/skills/`)
 //! - `cronjob_manage`: list / create / update / pause / resume / run_now / delete
 
+use crate::media_inbox::ChatAttachment;
 use crate::memory::{MemoryFilesStore, MemoryTab};
 use crate::scheduler::{
     execute_schedule_job, NewScheduleInput, ScheduleDeliverySink, ScheduleStore,
 };
 use crate::skills::SkillsManager;
-use crate::store::{AssistantStore, MemorySearchBackend, SqliteFts5Backend};
+use crate::store::{AssistantStore, ContextEdgeInput, MemorySearchBackend, SqliteFts5Backend};
 use crate::AssistantService;
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -63,13 +64,17 @@ pub fn build_learning_tool_schemas(
         tools.push(json!({
             "type": "function",
             "name": TOOL_SESSION_SEARCH,
-            "description": "Tìm kiếm lịch sử hội thoại cũ bằng FTS5 (hỗ trợ Tiếng Việt không dấu) hoặc đọc quanh 1 message_id.",
+            "description": "Tìm kiếm lịch sử hội thoại cũ bằng FTS5 (hỗ trợ Tiếng Việt không dấu), truy vết tệp/lệnh qua đồ thị tác động (`file_path`), đọc lùi (`before_message_id`) hoặc đọc quanh `around_message_id` — kèm tóm tắt tool đã chạy và xuyên lên nhánh cha khi fork.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "query": { "type": "string", "description": "Từ khóa tìm kiếm (bỏ trống để liệt kê các thread gần nhất)." },
+                    "query": { "type": "string", "description": "Từ khóa tìm kiếm (bỏ trống để liệt kê các thread gần nhất hoặc tin mới nhất trong thread_id)." },
                     "thread_id": { "type": "string", "description": "ID thread cần đọc chi tiết hoặc giới hạn tìm kiếm." },
+                    "file_path": { "type": "string", "description": "Đường dẫn hoặc tên tệp/lệnh cần truy vết theo đồ thị tác động (MODIFIED_FILE / READ_FILE / TOOL_ERROR)." },
+                    "before_message_id": { "type": "integer", "description": "Đọc lùi các tin nhắn cũ hơn message_id này trong thread_id." },
                     "around_message_id": { "type": "integer", "description": "Đọc ±5 tin nhắn quanh message_id." },
+                    "include_tools": { "type": "boolean", "description": "Đính kèm tóm tắt công cụ đã chạy và tệp đã sửa của từng lượt (mặc định true)." },
+                    "include_lineage": { "type": "boolean", "description": "Tự động tra cứu xuyên lên nhánh hội thoại cha nếu thread được fork (mặc định true)." },
                     "limit": { "type": "integer", "description": "Số kết quả tối đa (1..15)." }
                 }
             }
@@ -129,6 +134,16 @@ pub fn execute_memory_manage(
     args: &Value,
     allow_write: bool,
 ) -> Result<String, String> {
+    execute_memory_manage_with_thread(memory, store, args, allow_write, None)
+}
+
+pub fn execute_memory_manage_with_thread(
+    memory: &MemoryFilesStore,
+    store: &Arc<AssistantStore>,
+    args: &Value,
+    allow_write: bool,
+    thread_id: Option<&str>,
+) -> Result<String, String> {
     let action = args
         .get("action")
         .and_then(Value::as_str)
@@ -163,7 +178,12 @@ pub fn execute_memory_manage(
                 } else {
                     format!(" [#{}]", h.tag)
                 };
-                format!("- [{}]{tag_part} {}", h.tab, h.content)
+                let status_badge = if h.status.eq_ignore_ascii_case("superseded") {
+                    " [superseded]"
+                } else {
+                    ""
+                };
+                format!("- [{}]{tag_part}{status_badge} {}", h.tab, h.content)
             })
             .collect();
         return Ok(format!(
@@ -186,7 +206,21 @@ pub fn execute_memory_manage(
         "patch" => {
             let old_text = args.get("old_text").and_then(Value::as_str).unwrap_or("");
             let content = args.get("content").and_then(Value::as_str).unwrap_or("");
-            memory.patch_entry(tab, old_text, content)?
+            let out = memory.patch_entry(tab, old_text, content)?;
+            if let Some(tid) = thread_id.map(str::trim).filter(|s| !s.is_empty()) {
+                let target_key = format!("memory:{}:{}", tab.file_name(), content.trim());
+                let detail = format!("replaces: {}", old_text.trim());
+                let _ = store.record_context_edges(
+                    tid,
+                    None,
+                    &[ContextEdgeInput {
+                        edge_type: "SUPERSEDES",
+                        target_key: &target_key,
+                        detail: Some(&detail),
+                    }],
+                );
+            }
+            out
         }
         "remove" => {
             let old_text = args.get("old_text").and_then(Value::as_str).unwrap_or("");
@@ -202,6 +236,155 @@ pub fn execute_memory_manage(
     Ok(result)
 }
 
+/// Rút gọn hoạt động kỹ thuật (`tool_summary` JSON + `attachments`) của 1 tin nhắn Assistant.
+pub fn summarize_message_tool_activity(
+    tool_summary_raw: Option<&str>,
+    attachments: &[ChatAttachment],
+    max_chars: usize,
+) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(raw) = tool_summary_raw.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(val) = serde_json::from_str::<Value>(raw) {
+            if let Some(obj) = val.as_object() {
+                if obj
+                    .get("interrupted")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                {
+                    parts.push("bị gián đoạn (có checkpoint)".to_string());
+                }
+                if let Some(files) = obj.get("changedFiles").and_then(Value::as_array) {
+                    let list: Vec<String> = files
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .take(6)
+                        .map(ToOwned::to_owned)
+                        .collect();
+                    if !list.is_empty() {
+                        parts.push(format!("files đã sửa: {}", list.join(", ")));
+                    }
+                }
+                if let Some(tools) = obj.get("tools").and_then(Value::as_array) {
+                    if let Some(t_note) = format_tool_events_compact(tools) {
+                        parts.push(t_note);
+                    }
+                }
+            } else if let Some(tools) = val.as_array() {
+                if let Some(t_note) = format_tool_events_compact(tools) {
+                    parts.push(t_note);
+                }
+            }
+        }
+    }
+    if !attachments.is_empty() {
+        let names: Vec<String> = attachments
+            .iter()
+            .take(4)
+            .map(|a| a.file_name.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !names.is_empty() {
+            parts.push(format!("đính kèm: {}", names.join(", ")));
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    let joined = parts.join(" | ");
+    if joined.chars().count() <= max_chars {
+        Some(joined)
+    } else {
+        let head: String = joined.chars().take(max_chars.saturating_sub(3)).collect();
+        Some(format!("{head}..."))
+    }
+}
+
+fn format_tool_events_compact(tools: &[Value]) -> Option<String> {
+    let mut items = Vec::new();
+    for ev in tools.iter().take(5) {
+        let name = ev
+            .get("toolName")
+            .or_else(|| ev.get("tool_name"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        if name.is_empty() {
+            continue;
+        }
+        let ok = ev.get("ok").and_then(Value::as_bool).unwrap_or(true);
+        let target = ev
+            .get("target")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| {
+                if s.chars().count() > 48 {
+                    let h: String = s.chars().take(45).collect();
+                    format!("{h}...")
+                } else {
+                    s.to_string()
+                }
+            });
+        let label = match target {
+            Some(t) => format!("{name}({t})"),
+            None => name.to_string(),
+        };
+        if ok {
+            items.push(label);
+        } else {
+            items.push(format!("{label} [ERR]"));
+        }
+    }
+    if items.is_empty() {
+        return None;
+    }
+    let extra = tools.len().saturating_sub(items.len());
+    if extra > 0 {
+        Some(format!("tools: {}, +{extra}", items.join(", ")))
+    } else {
+        Some(format!("tools: {}", items.join(", ")))
+    }
+}
+
+fn format_thread_graph_header(store: &Arc<AssistantStore>, thread_id: &str) -> Option<String> {
+    let chain = store.get_thread_lineage(thread_id, 4);
+    let art = store.summarize_thread_artifact_graph(thread_id, 6);
+    let mut lines = Vec::new();
+    if chain.len() > 1 {
+        let mut hops = Vec::new();
+        for w in chain.windows(2) {
+            let child = &w[0];
+            let parent = &w[1];
+            let msg_mark = child
+                .forked_from_message_id
+                .map(|m| format!(" @ msg #{m}"))
+                .unwrap_or_default();
+            let model_mark = child
+                .forked_from_model
+                .as_deref()
+                .map(|m| format!(" từ `{m}`"))
+                .unwrap_or_default();
+            hops.push(format!(
+                "`{}` → `{}`{msg_mark}{model_mark}",
+                child.thread_id, parent.thread_id
+            ));
+        }
+        lines.push(format!("Phả hệ fork: {}", hops.join(" | ")));
+    }
+    if !art.modified_files.is_empty() {
+        lines.push(format!("File đã sửa: {}", art.modified_files.join(", ")));
+    }
+    if !art.read_files.is_empty() {
+        lines.push(format!("File đã đọc: {}", art.read_files.join(", ")));
+    }
+    if !art.recent_errors.is_empty() {
+        lines.push(format!("Lỗi gần đây: {}", art.recent_errors.join(", ")));
+    }
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
 pub fn execute_session_search(store: &Arc<AssistantStore>, args: &Value) -> Result<String, String> {
     let query = args
         .get("query")
@@ -214,15 +397,69 @@ pub fn execute_session_search(store: &Arc<AssistantStore>, args: &Value) -> Resu
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty());
+    let file_path = args
+        .get("file_path")
+        .or_else(|| args.get("filePath"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let before_id = args
+        .get("before_message_id")
+        .or_else(|| args.get("beforeMessageId"))
+        .and_then(Value::as_i64);
     let around_id = args
         .get("around_message_id")
         .or_else(|| args.get("aroundMessageId"))
         .and_then(Value::as_i64);
+    let include_tools = args
+        .get("include_tools")
+        .or_else(|| args.get("includeTools"))
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let include_lineage = args
+        .get("include_lineage")
+        .or_else(|| args.get("includeLineage"))
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
     let limit = args
         .get("limit")
         .and_then(Value::as_u64)
         .map(|n| (n as usize).clamp(1, 15))
         .unwrap_or(8);
+
+    // Chế độ Đồ thị tác động: tìm mọi lượt chạm tới file/lệnh qua `context_edges`.
+    if let Some(fp) = file_path {
+        let msgs = store
+            .search_messages_by_artifact(fp, thread_id, include_lineage, limit)
+            .map_err(|e| e.to_string())?;
+        if msgs.is_empty() {
+            return Ok(format!(
+                "Không tìm thấy lượt hội thoại nào trong đồ thị tác động khớp `{fp}`."
+            ));
+        }
+        let lines: Vec<String> = msgs
+            .into_iter()
+            .map(|m| {
+                let clipped: String = m.content.chars().take(600).collect();
+                let tool_line = if include_tools {
+                    summarize_message_tool_activity(m.tool_summary.as_deref(), &m.attachments, 320)
+                        .map(|t| format!("\n  ↳ {t}"))
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                format!(
+                    "- [msg #{} | `{}` ({}) | {}] {clipped}{tool_line}",
+                    m.id, m.thread_id, m.source, m.role
+                )
+            })
+            .collect();
+        return Ok(format!(
+            "Kết quả truy vết đồ thị `{fp}` ({} lượt):\n{}",
+            lines.len(),
+            lines.join("\n---\n")
+        ));
+    }
 
     // Chế độ L2: đọc cửa sổ tin nhắn quanh message_id.
     if let (Some(tid), Some(mid)) = (thread_id, around_id) {
@@ -236,10 +473,55 @@ pub fn execute_session_search(store: &Arc<AssistantStore>, args: &Value) -> Resu
         }
         let lines: Vec<String> = msgs
             .into_iter()
-            .map(|m| format!("[#{} {} ({})] {}", m.id, m.role, m.source, m.content))
+            .map(|m| {
+                let tool_line = if include_tools {
+                    summarize_message_tool_activity(m.tool_summary.as_deref(), &m.attachments, 360)
+                        .map(|t| format!("\n[Hoạt động kỹ thuật: {t}]"))
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                format!(
+                    "[#{} {} ({})] {}{tool_line}",
+                    m.id, m.role, m.source, m.content
+                )
+            })
             .collect();
         return Ok(format!(
             "Cửa sổ hội thoại `{tid}`:\n{}",
+            lines.join("\n---\n")
+        ));
+    }
+
+    // Chế độ L2: đọc lùi các tin cũ hơn `before_message_id` trong 1 thread.
+    if let (Some(tid), Some(bid)) = (thread_id, before_id) {
+        let msgs = store
+            .list_messages(tid, Some(bid), limit)
+            .map_err(|e| e.to_string())?;
+        if msgs.is_empty() {
+            return Ok(format!(
+                "Không có tin nhắn nào trước id={bid} trong `{tid}`."
+            ));
+        }
+        let header = format_thread_graph_header(store, tid)
+            .map(|h| format!("{h}\n\n"))
+            .unwrap_or_default();
+        let lines: Vec<String> = msgs
+            .into_iter()
+            .map(|m| {
+                let clipped: String = m.content.chars().take(1_200).collect();
+                let tool_line = if include_tools {
+                    summarize_message_tool_activity(m.tool_summary.as_deref(), &m.attachments, 320)
+                        .map(|t| format!("\n[Hoạt động kỹ thuật: {t}]"))
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                format!("[#{} {} ({})] {clipped}{tool_line}", m.id, m.role, m.source)
+            })
+            .collect();
+        return Ok(format!(
+            "{header}Tin nhắn trước #{bid} trong `{tid}`:\n{}",
             lines.join("\n---\n")
         ));
     }
@@ -252,15 +534,25 @@ pub fn execute_session_search(store: &Arc<AssistantStore>, args: &Value) -> Resu
         if msgs.is_empty() {
             return Ok(format!("Thread `{tid}` chưa có tin nhắn nào."));
         }
+        let header = format_thread_graph_header(store, tid)
+            .map(|h| format!("{h}\n\n"))
+            .unwrap_or_default();
         let lines: Vec<String> = msgs
             .into_iter()
             .map(|m| {
                 let clipped: String = m.content.chars().take(1_200).collect();
-                format!("[#{} {} ({})] {clipped}", m.id, m.role, m.source)
+                let tool_line = if include_tools {
+                    summarize_message_tool_activity(m.tool_summary.as_deref(), &m.attachments, 320)
+                        .map(|t| format!("\n[Hoạt động kỹ thuật: {t}]"))
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                format!("[#{} {} ({})] {clipped}{tool_line}", m.id, m.role, m.source)
             })
             .collect();
         return Ok(format!(
-            "Tin nhắn gần nhất trong `{tid}`:\n{}",
+            "{header}Tin nhắn gần nhất trong `{tid}`:\n{}",
             lines.join("\n---\n")
         ));
     }
@@ -274,8 +566,13 @@ pub fn execute_session_search(store: &Arc<AssistantStore>, args: &Value) -> Resu
         let lines: Vec<String> = threads
             .into_iter()
             .map(|t| {
+                let fork_tag = t
+                    .parent_thread_id
+                    .as_deref()
+                    .map(|p| format!(" [fork từ `{p}`]"))
+                    .unwrap_or_default();
                 format!(
-                    "- `{}` [{}] {} ({} tin)",
+                    "- `{}` [{}] {} ({} tin){fork_tag}",
                     t.thread_id, t.source, t.title, t.message_count
                 )
             })
@@ -286,27 +583,37 @@ pub fn execute_session_search(store: &Arc<AssistantStore>, args: &Value) -> Resu
         ));
     }
 
-    // Chế độ L1: tìm kiếm FTS5 (đã hạ hạng `cron` dưới chat tương tác).
-    let backend = SqliteFts5Backend::new(store.clone());
-    let hits = backend
-        .search_sessions(query, thread_id, limit)
+    // Chế độ L1: tìm kiếm FTS5 (hỗ trợ xuyên phả hệ nhánh cha khi include_lineage=true).
+    let hits = store
+        .search_sessions_with_lineage(query, thread_id, include_lineage, limit)
         .map_err(|e| e.to_string())?;
     if hits.is_empty() {
         return Ok(format!(
             "Không tìm thấy lịch sử hội thoại nào khớp `{query}`."
         ));
     }
+    let header = thread_id
+        .and_then(|tid| format_thread_graph_header(store, tid))
+        .map(|h| format!("{h}\n\n"))
+        .unwrap_or_default();
     let lines: Vec<String> = hits
         .into_iter()
         .map(|h| {
+            let tool_line = if include_tools {
+                summarize_message_tool_activity(h.tool_summary.as_deref(), &h.attachments, 280)
+                    .map(|t| format!("\n  ↳ {t}"))
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
             format!(
-                "- [msg #{} | `{}` ({}) | {}]: {}",
+                "- [msg #{} | `{}` ({}) | {}]: {}{tool_line}",
                 h.message_id, h.thread_id, h.source, h.role, h.snippet
             )
         })
         .collect();
     Ok(format!(
-        "Kết quả tìm lịch sử ({} tin):\n{}",
+        "{header}Kết quả tìm lịch sử ({} tin):\n{}",
         lines.len(),
         lines.join("\n")
     ))

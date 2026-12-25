@@ -247,6 +247,7 @@ mod tests {
             available_skills: Vec::new(),
             selected_skills: Vec::new(),
             task_anchor: None,
+            handoff_context_summary: None,
         }
     }
 

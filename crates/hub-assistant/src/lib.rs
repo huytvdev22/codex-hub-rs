@@ -55,7 +55,7 @@ use mcp_runtime::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -67,7 +67,12 @@ pub const ASSISTANT_CONFIG_FILE: &str = "assistant.json";
 pub const ASSISTANT_THREADS_FILE: &str = "assistant-threads.json";
 pub const ASSISTANT_AUDIT_LOG: &str = "logs/assistant-audit.jsonl";
 const MCP_CACHE_TTL: Duration = Duration::from_secs(180);
-const MAX_ASSISTANT_TOOL_STEPS: usize = 40;
+const MAX_CRON_ASSISTANT_TOOL_STEPS: usize = 35;
+const MAX_INTERACTIVE_SAFETY_STEPS: usize = 250;
+const MAX_CONSECUTIVE_FAILED_BATCHES: u8 = 6;
+const STAGNATION_WARN_CYCLES: u8 = 4;
+const MAX_STAGNANT_EDIT_FAIL_CYCLES: u8 = 6;
+const DOM_COMPACTION_STEP_INTERVAL: usize = 45;
 const ORIGINAL_GOAL_MAX_CHARS: usize = 1_200;
 const LAST_TOOL_OUTPUT_MAX_CHARS: usize = 3_200;
 const GIT_GROUND_TRUTH_MAX_CHARS: usize = 1_600;
@@ -545,22 +550,26 @@ fn extract_latest_interrupted_checkpoint(
     })
 }
 
-fn build_dynamic_task_anchor(
-    original_goal: &str,
-    active_steps: &[StepChecklistItem],
+struct TaskAnchorInput<'a> {
+    original_goal: &'a str,
+    active_steps: &'a [StepChecklistItem],
     is_complex_without_checklist: bool,
     consecutive_failed_batches: u8,
-    resume_git_ground_truth: Option<&str>,
-    resume_last_tool_output: Option<&str>,
-) -> String {
+    stagnant_edit_fail_cycles: u8,
+    last_edit_targets: &'a BTreeSet<String>,
+    resume_git_ground_truth: Option<&'a str>,
+    resume_last_tool_output: Option<&'a str>,
+}
+
+fn build_dynamic_task_anchor(input: TaskAnchorInput<'_>) -> String {
     let mut lines = Vec::new();
     lines.push("[MỤC TIÊU ĐANG LÀM]".to_string());
-    if !original_goal.trim().is_empty() {
-        lines.push(clip_chars(original_goal, ORIGINAL_GOAL_MAX_CHARS));
+    if !input.original_goal.trim().is_empty() {
+        lines.push(clip_chars(input.original_goal, ORIGINAL_GOAL_MAX_CHARS));
     }
-    if !active_steps.is_empty() {
+    if !input.active_steps.is_empty() {
         lines.push("\nTiến độ checklist hiện tại:".to_string());
-        for (i, item) in active_steps.iter().enumerate() {
+        for (i, item) in input.active_steps.iter().enumerate() {
             let mark = match item.status {
                 StepChecklistStatus::Done => "x",
                 StepChecklistStatus::InProgress => ">",
@@ -569,30 +578,124 @@ fn build_dynamic_task_anchor(
             };
             lines.push(format!("{}. [{mark}] {}", i + 1, item.title));
         }
-    } else if is_complex_without_checklist {
+    } else if input.is_complex_without_checklist {
         lines.push(
             "\nNhắc tiến độ: Đây là tác vụ nhiều bước nhưng bạn chưa tạo checklist `[[STEP]]`. Hãy tạo checklist GFM ngắn (3–8 mục) ngay lượt này để giữ mạch xuyên suốt."
                 .to_string(),
         );
     }
-    if consecutive_failed_batches >= 3 {
-        lines.push(
-            "\nCảnh báo lặp lỗi (Anti-Thrashing): Đã có 3 lô lệnh liên tiếp thất bại. Đừng lặp lại cùng hướng — hãy đọc lại file/log gốc, thu hẹp giả thuyết hoặc hỏi rõ người dùng."
-                .to_string(),
-        );
+    if input.consecutive_failed_batches >= 3 {
+        lines.push(format!(
+            "\nCảnh báo lặp lỗi (Anti-Thrashing): Đã có {} lô lệnh liên tiếp thất bại. Đừng lặp lại cùng hướng — hãy đọc lại file/log gốc, thu hẹp giả thuyết hoặc hỏi rõ người dùng (cầu dao sẽ tự tạm dừng ở mốc {MAX_CONSECUTIVE_FAILED_BATCHES}).",
+            input.consecutive_failed_batches
+        ));
     }
-    if let Some(git_gt) = resume_git_ground_truth.filter(|s| !s.trim().is_empty()) {
+    if input.stagnant_edit_fail_cycles >= STAGNATION_WARN_CYCLES {
+        let targets = if input.last_edit_targets.is_empty() {
+            "tập file hiện tại".to_string()
+        } else {
+            input
+                .last_edit_targets
+                .iter()
+                .take(4)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        lines.push(format!(
+            "\nCảnh báo dậm chân tại chỗ: Bạn đang sửa lặp trên {targets} nhưng lỗi vẫn tái diễn ({} chu kỳ). Hãy dừng vá mò, đọc rộng lại mã liên quan hoặc báo rõ vướng mắc (cầu dao sẽ tự tạm dừng ở mốc {MAX_STAGNANT_EDIT_FAIL_CYCLES}).",
+            input.stagnant_edit_fail_cycles
+        ));
+    }
+    if let Some(git_gt) = input
+        .resume_git_ground_truth
+        .filter(|s| !s.trim().is_empty())
+    {
         lines.push(format!(
             "\nTrạng thái Git thực tế (ground-truth):\n{git_gt}"
         ));
     }
-    if let Some(last_out) = resume_last_tool_output.filter(|s| !s.trim().is_empty()) {
+    if let Some(last_out) = input
+        .resume_last_tool_output
+        .filter(|s| !s.trim().is_empty())
+    {
         lines.push(format!(
             "\nKết quả tool cuối trước khi gián đoạn:\n{}",
             clip_chars(last_out, LAST_TOOL_OUTPUT_MAX_CHARS)
         ));
     }
     lines.join("\n")
+}
+
+fn extract_context_edges_from_tool_events(
+    tools: &[ToolExecutionRecord],
+    changed_files: Option<&[String]>,
+) -> Vec<(String, String, Option<String>)> {
+    let mut out: Vec<(String, String, Option<String>)> = Vec::new();
+    if let Some(files) = changed_files {
+        for f in files {
+            let clean = f.trim();
+            if !clean.is_empty() {
+                out.push(("MODIFIED_FILE".to_string(), clean.to_string(), None));
+            }
+        }
+    }
+    for ev in tools {
+        let lower = ev.tool_name.to_ascii_lowercase();
+        let target = ev
+            .target
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(tk) = target {
+            if lower == "read_file" {
+                out.push(("READ_FILE".to_string(), tk.to_string(), None));
+            } else if is_code_edit_tool(&lower) {
+                out.push(("MODIFIED_FILE".to_string(), tk.to_string(), None));
+            } else if lower == "exec_command" || lower == "async_exec" || lower == "shell_command" {
+                out.push((
+                    "RAN_CMD".to_string(),
+                    tk.to_string(),
+                    Some(ev.summary.clone()),
+                ));
+            }
+        }
+        if !ev.ok {
+            let err_key = target.unwrap_or(&ev.tool_name).to_string();
+            out.push((
+                "TOOL_ERROR".to_string(),
+                err_key,
+                Some(format!("{}: {}", ev.tool_name, ev.summary)),
+            ));
+        }
+    }
+    out
+}
+
+fn format_tool_batch_summary_for_history(tools: &[ToolExecutionRecord]) -> String {
+    let parts: Vec<String> = tools
+        .iter()
+        .take(6)
+        .map(|ev| {
+            let tgt = ev
+                .target
+                .as_deref()
+                .map(|t| format!("({t})"))
+                .unwrap_or_default();
+            let flag = if ev.ok { "" } else { " [ERR]" };
+            format!("{}{tgt}{flag}", ev.tool_name)
+        })
+        .collect();
+    if parts.is_empty() {
+        "Đã gọi công cụ nội bộ.".to_string()
+    } else {
+        let extra = tools.len().saturating_sub(parts.len());
+        if extra > 0 {
+            format!("Đã chạy: {}, +{extra}", parts.join(", "))
+        } else {
+            format!("Đã chạy: {}", parts.join(", "))
+        }
+    }
 }
 
 fn local_os_label() -> &'static str {
@@ -857,6 +960,12 @@ pub struct AssistantThreadSummary {
     pub message_count: u64,
     #[serde(default)]
     pub project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_thread_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forked_from_message_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forked_from_model: Option<String>,
     #[serde(default)]
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
@@ -1894,6 +2003,9 @@ impl AssistantService {
                 pinned: false,
                 message_count: 1,
                 project_id: None,
+                parent_thread_id: None,
+                forked_from_message_id: None,
+                forked_from_model: None,
                 created_at_ms: now_ms,
                 updated_at_ms: now_ms,
             });
@@ -1948,35 +2060,108 @@ impl AssistantService {
     }
 
     /// Nạp lịch sử hội thoại đã lưu trong SQLite (chạy trước khi ghi tin nhắn user hiện tại).
+    /// Giữ luôn tin User #1 nếu vượt cửa sổ phân trang và nối kèm tóm tắt kỹ thuật từ `tool_summary`.
+    #[cfg(test)]
     fn load_thread_prior_history(&self, scoped_thread_id: &str) -> Vec<NormalizedTurn> {
+        self.load_thread_prior_history_with_limit(scoped_thread_id, 200)
+    }
+
+    fn load_thread_prior_history_with_limit(
+        &self,
+        scoped_thread_id: &str,
+        recent_limit: usize,
+    ) -> Vec<NormalizedTurn> {
         let Some(store) = self.store.as_ref() else {
             return Vec::new();
         };
-        let Ok(records) = store.list_messages(scoped_thread_id, None, 200) else {
+        let Ok(records) = store.list_messages(scoped_thread_id, None, recent_limit) else {
             return Vec::new();
         };
-        records
+        let mut combined = records;
+        if let Ok(Some(first_user)) = store.first_user_message(scoped_thread_id) {
+            if !first_user.content.trim().is_empty()
+                && !combined.iter().any(|r| r.id == first_user.id)
+            {
+                combined.insert(0, first_user);
+            }
+        }
+        combined
             .into_iter()
             .filter_map(|rec| {
                 let text = rec.content.trim();
-                if text.is_empty() {
-                    return None;
-                }
                 let (role, is_user_text) = match rec.role.as_str() {
                     "user" => (NormalizedTurnRole::User, true),
                     "assistant" => (NormalizedTurnRole::Assistant, false),
                     _ => return None,
                 };
+                let tool_note = if role == NormalizedTurnRole::Assistant {
+                    learning_tools::summarize_message_tool_activity(
+                        rec.tool_summary.as_deref(),
+                        &rec.attachments,
+                        360,
+                    )
+                } else {
+                    None
+                };
+                let content = match (text.is_empty(), tool_note) {
+                    (true, None) => return None,
+                    (true, Some(note)) => format!("[Hoạt động kỹ thuật lượt này: {note}]"),
+                    (false, None) => text.to_string(),
+                    (false, Some(note)) => {
+                        format!("{text}\n[Hoạt động kỹ thuật lượt này: {note}]")
+                    }
+                };
                 Some(NormalizedTurn {
                     id: Some(rec.id.to_string()),
                     role,
-                    content: text.to_string(),
+                    content,
                     tool_name: None,
                     call_id: None,
                     is_user_text,
                 })
             })
             .collect()
+    }
+
+    fn build_thread_handoff_graph_summary(&self, scoped_thread_id: &str) -> Option<String> {
+        let store = self.store.as_ref()?;
+        let thread = store.get_thread(scoped_thread_id).ok().flatten()?;
+        if thread.message_count == 0 && thread.parent_thread_id.is_none() {
+            return None;
+        }
+        let mut lines = Vec::new();
+        lines.push(format!(
+            "[CHỈ MỤC ĐỒ THỊ HỘI THOẠI]\n- Thread: `{}` ({} tin nhắn đã lưu)",
+            thread.thread_id, thread.message_count
+        ));
+        let chain = store.get_thread_lineage(scoped_thread_id, 4);
+        if chain.len() > 1 {
+            let parent = &chain[1];
+            let msg_mark = thread
+                .forked_from_message_id
+                .map(|m| format!(" tại msg #{m}"))
+                .unwrap_or_default();
+            let model_mark = thread
+                .forked_from_model
+                .as_deref()
+                .map(|m| format!(" từ `{m}`"))
+                .unwrap_or_default();
+            lines.push(format!(
+                "- FORKED_FROM: `{}`{msg_mark}{model_mark}",
+                parent.thread_id
+            ));
+        }
+        let art = store.summarize_thread_artifact_graph(scoped_thread_id, 6);
+        if !art.modified_files.is_empty() {
+            lines.push(format!("- File đã sửa: {}", art.modified_files.join(", ")));
+        }
+        if !art.read_files.is_empty() {
+            lines.push(format!("- File đã đọc: {}", art.read_files.join(", ")));
+        }
+        if !art.recent_errors.is_empty() {
+            lines.push(format!("- Lỗi gần đây: {}", art.recent_errors.join(", ")));
+        }
+        Some(clip_chars(&lines.join("\n"), 900))
     }
 
     pub fn list_audit(&self, limit: usize) -> Vec<AssistantAuditEntry> {
@@ -2415,9 +2600,20 @@ impl AssistantService {
         } else {
             None
         };
-        let prior_history = self.load_thread_prior_history(&scoped_thread_id);
+        let has_session_search_tool = normalized.tools.iter().any(|t| {
+            t.identity()
+                .name
+                .eq_ignore_ascii_case(learning_tools::TOOL_SESSION_SEARCH)
+        });
+        let history_recent_limit = if has_session_search_tool { 40 } else { 200 };
+        let prior_history =
+            self.load_thread_prior_history_with_limit(&scoped_thread_id, history_recent_limit);
         if !prior_history.is_empty() && normalized.prior_history.is_empty() {
             normalized.prior_history = prior_history;
+        }
+        if has_session_search_tool {
+            normalized.handoff_context_summary =
+                self.build_thread_handoff_graph_summary(&scoped_thread_id);
         }
         let original_goal = loaded_checkpoint
             .as_ref()
@@ -2495,10 +2691,14 @@ impl AssistantService {
             }
         }
         let started = Instant::now();
+        let is_automated_cron = source_label.eq_ignore_ascii_case("cron")
+            || (opts.silent_user_prompt && !allow_memory_write);
         let max_mcp_steps = if is_text_only {
             1usize
+        } else if is_automated_cron {
+            MAX_CRON_ASSISTANT_TOOL_STEPS
         } else {
-            MAX_ASSISTANT_TOOL_STEPS
+            MAX_INTERACTIVE_SAFETY_STEPS
         };
         let mut current_normalized = normalized;
         let mut last_extraction = "mcp_loop".to_string();
@@ -2508,6 +2708,12 @@ impl AssistantService {
         let mut focus_trail: Vec<String> = Vec::new();
         let mut last_tool_output_raw: Option<String> = None;
         let mut consecutive_failed_batches: u8 = 0;
+        let mut stagnant_edit_fail_cycles: u8 = 0;
+        let mut last_edit_targets: BTreeSet<String> = BTreeSet::new();
+        let mut last_done_step_count: usize = active_steps
+            .iter()
+            .filter(|s| s.status == StepChecklistStatus::Done)
+            .count();
         let mut has_unverified_code_edits = false;
         let mut ever_edited_code = false;
         let mut did_verification_nudge = false;
@@ -2521,28 +2727,31 @@ impl AssistantService {
 
         for step in 0..max_mcp_steps {
             let should_attach_anchor = !is_text_only
-                && (step >= 2
+                && (step >= 1
                     || !active_steps.is_empty()
                     || (is_complex_task && step >= 1 && active_steps.is_empty())
                     || consecutive_failed_batches >= 3
+                    || stagnant_edit_fail_cycles >= STAGNATION_WARN_CYCLES
                     || (step == 0 && loaded_checkpoint.is_some()));
             current_normalized.task_anchor = if should_attach_anchor {
-                Some(build_dynamic_task_anchor(
-                    &original_goal,
-                    &active_steps,
-                    is_complex_task && active_steps.is_empty(),
+                Some(build_dynamic_task_anchor(TaskAnchorInput {
+                    original_goal: &original_goal,
+                    active_steps: &active_steps,
+                    is_complex_without_checklist: is_complex_task && active_steps.is_empty(),
                     consecutive_failed_batches,
-                    if step <= 1 {
+                    stagnant_edit_fail_cycles,
+                    last_edit_targets: &last_edit_targets,
+                    resume_git_ground_truth: if step <= 1 {
                         resume_git_ground_truth.as_deref()
                     } else {
                         None
                     },
-                    if step <= 1 {
+                    resume_last_tool_output: if step <= 1 {
                         resume_last_tool_output.as_deref()
                     } else {
                         None
                     },
-                ))
+                }))
             } else {
                 None
             };
@@ -2637,17 +2846,38 @@ impl AssistantService {
                         };
                         let used_effort = effort_opt.unwrap_or_else(|| "default".to_string());
                         if let Some(s) = self.store.as_ref() {
-                            let _ = s.append_message(NewAssistantMessage {
-                                thread_id: &scoped_thread_id,
-                                role: "assistant",
-                                source: source_label,
-                                content: &partial_text,
-                                tool_summary: summary_json.as_deref(),
-                                attachments: &collected_assistant_atts,
-                                model: Some(&model),
-                                reasoning_effort: Some(&used_effort),
-                                worked_ms: Some(started.elapsed().as_millis() as u64),
-                            });
+                            let saved_msg = s
+                                .append_message(NewAssistantMessage {
+                                    thread_id: &scoped_thread_id,
+                                    role: "assistant",
+                                    source: source_label,
+                                    content: &partial_text,
+                                    tool_summary: summary_json.as_deref(),
+                                    attachments: &collected_assistant_atts,
+                                    model: Some(&model),
+                                    reasoning_effort: Some(&used_effort),
+                                    worked_ms: Some(started.elapsed().as_millis() as u64),
+                                })
+                                .ok();
+                            let raw_edges = extract_context_edges_from_tool_events(
+                                &tool_events,
+                                partial_changed_files.as_deref(),
+                            );
+                            if !raw_edges.is_empty() {
+                                let edge_refs: Vec<store::ContextEdgeInput<'_>> = raw_edges
+                                    .iter()
+                                    .map(|(et, tk, dt)| store::ContextEdgeInput {
+                                        edge_type: et.as_str(),
+                                        target_key: tk.as_str(),
+                                        detail: dt.as_deref(),
+                                    })
+                                    .collect();
+                                let _ = s.record_context_edges(
+                                    &scoped_thread_id,
+                                    saved_msg.as_ref().map(|r| r.id),
+                                    &edge_refs,
+                                );
+                            }
                         }
                     }
                     return Err(err);
@@ -2858,11 +3088,12 @@ impl AssistantService {
                                 (true, msg)
                             } else if bare_name.eq_ignore_ascii_case("memory_manage") {
                                 if let Some(st) = &self.store {
-                                    match learning_tools::execute_memory_manage(
+                                    match learning_tools::execute_memory_manage_with_thread(
                                         &self.memory(),
                                         st,
                                         &call.arguments,
                                         allow_memory_write,
+                                        Some(&scoped_thread_id),
                                     ) {
                                         Ok(out) => (true, out),
                                         Err(err) => (false, format!("Error: {err}")),
@@ -3109,12 +3340,135 @@ impl AssistantService {
                                 output,
                             });
                         }
+                        if step == 0 && !prompt.trim().is_empty() {
+                            current_normalized.prior_history.push(NormalizedTurn {
+                                id: user_message_id.map(|id| id.to_string()),
+                                role: NormalizedTurnRole::User,
+                                content: clip_chars(prompt, ORIGINAL_GOAL_MAX_CHARS),
+                                tool_name: None,
+                                call_id: None,
+                                is_user_text: true,
+                            });
+                        }
+                        let batch_start_idx = tool_events.len().saturating_sub(results.len());
+                        let batch_records = &tool_events[batch_start_idx..];
+                        current_normalized.prior_history.push(NormalizedTurn {
+                            id: None,
+                            role: NormalizedTurnRole::Assistant,
+                            content: format_tool_batch_summary_for_history(batch_records),
+                            tool_name: None,
+                            call_id: None,
+                            is_user_text: false,
+                        });
+                        for r in results.iter().take(4) {
+                            current_normalized.prior_history.push(NormalizedTurn {
+                                id: None,
+                                role: NormalizedTurnRole::Tool,
+                                content: clip_chars(&r.output, 500),
+                                tool_name: r.tool_name.clone(),
+                                call_id: Some(r.call_id.clone()),
+                                is_user_text: false,
+                            });
+                        }
+                        if current_normalized.prior_history.len() > 60 {
+                            let drop_n = current_normalized.prior_history.len().saturating_sub(50);
+                            current_normalized.prior_history.drain(1..=drop_n);
+                        }
+
                         if batch_any_ok {
                             consecutive_failed_batches = 0;
                         } else if batch_any_fail {
                             consecutive_failed_batches =
                                 consecutive_failed_batches.saturating_add(1);
                         }
+
+                        let done_step_count = active_steps
+                            .iter()
+                            .filter(|s| s.status == StepChecklistStatus::Done)
+                            .count();
+                        let made_checklist_progress = done_step_count > last_done_step_count;
+                        last_done_step_count = done_step_count;
+                        let mut batch_edit_targets: BTreeSet<String> = BTreeSet::new();
+                        let mut batch_read_or_search_ok = false;
+                        let mut batch_verify_ok = false;
+                        for (ev, call) in batch_records.iter().zip(calls.iter()) {
+                            let lower = ev.tool_name.to_ascii_lowercase();
+                            if is_code_edit_tool(&lower) {
+                                if let Some(t) = ev
+                                    .target
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                {
+                                    batch_edit_targets.insert(t.to_string());
+                                }
+                            } else if ev.ok
+                                && matches!(lower.as_str(), "read_file" | "session_search")
+                            {
+                                batch_read_or_search_ok = true;
+                            } else if ev.ok && is_verification_command(&lower, &call.arguments) {
+                                batch_verify_ok = true;
+                            }
+                        }
+                        if made_checklist_progress || batch_verify_ok {
+                            stagnant_edit_fail_cycles = 0;
+                            last_edit_targets.clear();
+                        } else if !batch_edit_targets.is_empty() {
+                            if !last_edit_targets.is_empty()
+                                && batch_edit_targets.is_subset(&last_edit_targets)
+                                && !batch_read_or_search_ok
+                            {
+                                stagnant_edit_fail_cycles =
+                                    stagnant_edit_fail_cycles.saturating_add(1);
+                            } else {
+                                stagnant_edit_fail_cycles = 0;
+                            }
+                            last_edit_targets = batch_edit_targets;
+                        } else if batch_any_fail && !batch_read_or_search_ok {
+                            stagnant_edit_fail_cycles = stagnant_edit_fail_cycles.saturating_add(1);
+                        }
+
+                        if consecutive_failed_batches >= MAX_CONSECUTIVE_FAILED_BATCHES
+                            || stagnant_edit_fail_cycles >= MAX_STAGNANT_EDIT_FAIL_CYCLES
+                        {
+                            hit_step_cap = true;
+                            let reason = if consecutive_failed_batches
+                                >= MAX_CONSECUTIVE_FAILED_BATCHES
+                            {
+                                format!(
+                                    "phát hiện {consecutive_failed_batches} lô gọi công cụ liên tiếp thất bại"
+                                )
+                            } else {
+                                let tgt_desc = if last_edit_targets.is_empty() {
+                                    "cùng một bước xử lý".to_string()
+                                } else {
+                                    last_edit_targets
+                                        .iter()
+                                        .take(3)
+                                        .cloned()
+                                        .collect::<Vec<_>>()
+                                        .join(", ")
+                                };
+                                format!(
+                                    "phát hiện vòng lặp dậm chân tại chỗ ({stagnant_edit_fail_cycles} chu kỳ trên {tgt_desc})"
+                                )
+                            };
+                            let err_preview = last_tool_output_raw
+                                .as_deref()
+                                .map(|s| format!("\n\nLỗi gần nhất:\n{}", clip_chars(s, 360)))
+                                .unwrap_or_default();
+                            final_content = Some(format!(
+                                "Cầu dao chống lặp đã tự tạm dừng an toàn sau {} bước ({reason}).{err_preview}\n\nBạn kiểm tra giúp hoặc bấm \"Tiếp tục làm tiếp\" để AI đổi hướng từ checkpoint này nhé.",
+                                step + 1
+                            ));
+                            break;
+                        }
+
+                        if !is_text_only && (step + 1) % DOM_COMPACTION_STEP_INTERVAL == 0 {
+                            // Cuốn chiếu DOM để giữ nhẹ RAM tab web khi tác vụ chạy dài.
+                            self.engine.clear_remote_conversation_id(&scoped_thread_id);
+                        }
+
                         if did_unlock {
                             let refreshed_tools = build_turn_tools_json(&mcp_catalog);
                             let temp_payload = json!({ "tools": refreshed_tools });
@@ -3230,18 +3584,35 @@ impl AssistantService {
             }),
         );
         let assistant_message_record = self.store.as_ref().and_then(|s| {
-            s.append_message(NewAssistantMessage {
-                thread_id: &scoped_thread_id,
-                role: "assistant",
-                source: source_label,
-                content: &content,
-                tool_summary: tool_summary_json.as_deref(),
-                attachments: &collected_assistant_atts,
-                model: Some(&model),
-                reasoning_effort: Some(&used_effort),
-                worked_ms: Some(worked_ms),
-            })
-            .ok()
+            let rec = s
+                .append_message(NewAssistantMessage {
+                    thread_id: &scoped_thread_id,
+                    role: "assistant",
+                    source: source_label,
+                    content: &content,
+                    tool_summary: tool_summary_json.as_deref(),
+                    attachments: &collected_assistant_atts,
+                    model: Some(&model),
+                    reasoning_effort: Some(&used_effort),
+                    worked_ms: Some(worked_ms),
+                })
+                .ok()?;
+            let raw_edges = extract_context_edges_from_tool_events(
+                &tool_events,
+                session_changed_files.as_deref(),
+            );
+            if !raw_edges.is_empty() {
+                let edge_refs: Vec<store::ContextEdgeInput<'_>> = raw_edges
+                    .iter()
+                    .map(|(et, tk, dt)| store::ContextEdgeInput {
+                        edge_type: et.as_str(),
+                        target_key: tk.as_str(),
+                        detail: dt.as_deref(),
+                    })
+                    .collect();
+                let _ = s.record_context_edges(&scoped_thread_id, Some(rec.id), &edge_refs);
+            }
+            Some(rec)
         });
         let assistant_message_id = assistant_message_record.as_ref().map(|r| r.id);
         turn_guard.finish_ok(assistant_message_record);
@@ -5188,5 +5559,249 @@ mod tests {
         assert_eq!(step2[2].elapsed_ms, Some(5_000));
         assert!(step2.iter().all(|s| s.status == StepChecklistStatus::Done));
         assert!(step2.iter().all(|s| s.started_at_ms.is_none()));
+    }
+
+    #[tokio::test]
+    async fn dynamic_tool_loop_exceeds_40_steps_and_trips_stagnation_breaker() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Mutex;
+        // 1. Chạy 45 bước tool thành công -> vượt mốc 40 cũ, cuốn chiếu DOM tại mốc 45, xong ở bước 46.
+        struct ProgressAdapter {
+            step: AtomicUsize,
+            existing_cids: Arc<Mutex<Vec<Option<String>>>>,
+        }
+        #[async_trait::async_trait]
+        impl WebTextTurnProvider for ProgressAdapter {
+            fn provider_id(&self) -> ProviderId {
+                ProviderId::Gemini
+            }
+            fn origin_url(&self) -> &'static str {
+                "https://gemini.google.com"
+            }
+            async fn run_text_turn(
+                &self,
+                _s: &AcquiredSurfaceDescriptor,
+                input: WebTextTurnInput,
+            ) -> Result<WebTextTurnOutput, HubError> {
+                let n = self.step.fetch_add(1, Ordering::SeqCst);
+                self.existing_cids
+                    .lock()
+                    .unwrap()
+                    .push(input.existing_conversation_id);
+                let raw = if n < 45 {
+                    format!(
+                        "[[RESP]]\n[[CALL]]{{\"name\":\"session_search\",\"arguments\":{{\"query\":\"step_{n}\"}}}}[[/CALL]]\n[[/RESP]]"
+                    )
+                } else {
+                    "[[RESP]]Đã hoàn tất tác vụ dài 45 bước![[/RESP]]".to_string()
+                };
+                Ok(WebTextTurnOutput {
+                    raw_response: raw,
+                    conversation_id: Some(format!("gem_dyn_{}", n / 45)),
+                    extraction_source: "mock".into(),
+                    elapsed_ms: 1,
+                    timing: Default::default(),
+                })
+            }
+        }
+
+        let tmp = std::env::temp_dir().join(format!("codex-hub-dynloop-{}", Uuid::new_v4()));
+        let profiles = ProfileStore::new(&tmp);
+        profiles
+            .create_profile(ProviderId::Gemini, "main", Some("Main"))
+            .expect("profile");
+        let limits = LimitStore::new(&tmp);
+        let failover =
+            ProfileFailoverCoordinator::new(profiles, limits.clone(), FailoverSettings::default());
+        let engine = Arc::new(WebTurnEngine::new(
+            Arc::new(MockHost),
+            failover,
+            limits,
+            ModelCatalogStore::new(&tmp),
+            TelemetryStore::new(&tmp),
+            TurnEngineConfig::default(),
+        ));
+        let seen_cids = Arc::new(Mutex::new(Vec::new()));
+        engine.register_text_provider(Arc::new(ProgressAdapter {
+            step: AtomicUsize::new(0),
+            existing_cids: Arc::clone(&seen_cids),
+        }));
+        let svc = AssistantService::new(&tmp, engine);
+        let res = svc
+            .run_text_chat_with_options(
+                "dyn-thread-1",
+                "Làm tác vụ dài 45 bước",
+                AssistantChatOptions {
+                    source: Some("desktop"),
+                    ..AssistantChatOptions::default()
+                },
+            )
+            .await
+            .expect("45 steps should finish cleanly");
+        assert!(res.content.contains("45 bước"));
+        assert_eq!(res.tool_events.len(), 45);
+        // Sau bước 45 (index 44), DOM compaction gọi clear_remote_conversation_id -> bước 46 (index 45) mở chat mới (None).
+        let cids = seen_cids.lock().unwrap().clone();
+        assert_eq!(cids.len(), 46);
+        assert_eq!(cids[45], None);
+
+        // 2. Cầu dao chống lặp ngắt an toàn khi 6 lô lệnh lỗi liên tiếp (dù tham số khác nhau mỗi lần).
+        struct FailingLoopAdapter {
+            step: AtomicUsize,
+        }
+        #[async_trait::async_trait]
+        impl WebTextTurnProvider for FailingLoopAdapter {
+            fn provider_id(&self) -> ProviderId {
+                ProviderId::Gemini
+            }
+            fn origin_url(&self) -> &'static str {
+                "https://gemini.google.com"
+            }
+            async fn run_text_turn(
+                &self,
+                _s: &AcquiredSurfaceDescriptor,
+                _input: WebTextTurnInput,
+            ) -> Result<WebTextTurnOutput, HubError> {
+                let n = self.step.fetch_add(1, Ordering::SeqCst);
+                Ok(WebTextTurnOutput {
+                    raw_response: format!(
+                        "[[RESP]]\n[[CALL]]{{\"name\":\"read_file\",\"arguments\":{{\"path\":\"khong_ton_tai_{n}.rs\"}}}}[[/CALL]]\n[[/RESP]]"
+                    ),
+                    conversation_id: Some("gem_fail_loop".into()),
+                    extraction_source: "mock".into(),
+                    elapsed_ms: 1,
+                    timing: Default::default(),
+                })
+            }
+        }
+
+        let tmp2 = std::env::temp_dir().join(format!("codex-hub-breaker-{}", Uuid::new_v4()));
+        let profiles2 = ProfileStore::new(&tmp2);
+        profiles2
+            .create_profile(ProviderId::Gemini, "main", Some("Main"))
+            .expect("profile2");
+        let limits2 = LimitStore::new(&tmp2);
+        let failover2 = ProfileFailoverCoordinator::new(
+            profiles2,
+            limits2.clone(),
+            FailoverSettings::default(),
+        );
+        let engine2 = Arc::new(WebTurnEngine::new(
+            Arc::new(MockHost),
+            failover2,
+            limits2,
+            ModelCatalogStore::new(&tmp2),
+            TelemetryStore::new(&tmp2),
+            TurnEngineConfig::default(),
+        ));
+        engine2.register_text_provider(Arc::new(FailingLoopAdapter {
+            step: AtomicUsize::new(0),
+        }));
+        let svc2 = AssistantService::new(&tmp2, engine2);
+        let res2 = svc2
+            .run_text_chat_with_options(
+                "breaker-thread-1",
+                "Đọc các file không tồn tại",
+                AssistantChatOptions {
+                    source: Some("desktop"),
+                    ..AssistantChatOptions::default()
+                },
+            )
+            .await
+            .expect("breaker returns checkpoint message");
+        assert!(res2.content.contains("Cầu dao chống lặp"));
+        assert_eq!(res2.tool_events.len(), 6);
+        let msgs = svc2
+            .store()
+            .expect("store")
+            .list_messages("assistant:breaker-thread-1", None, 10)
+            .expect("msgs");
+        let last_asst = msgs
+            .iter()
+            .rev()
+            .find(|m| m.role == "assistant")
+            .expect("asst");
+        let summary: Value =
+            serde_json::from_str(last_asst.tool_summary.as_deref().expect("summary"))
+                .expect("json");
+        assert_eq!(
+            summary.get("interrupted").and_then(Value::as_bool),
+            Some(true)
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+        let _ = fs::remove_dir_all(&tmp2);
+    }
+
+    #[test]
+    fn session_search_reads_tool_summary_artifact_graph_and_before_cursor() {
+        let tmp = std::env::temp_dir().join(format!("codex-hub-search-graph-{}", Uuid::new_v4()));
+        let store = Arc::new(AssistantStore::open(&tmp).expect("open"));
+        store
+            .upsert_thread(
+                "assistant:sg1",
+                "Đồ thị test",
+                "desktop",
+                "claude/auto",
+                None,
+            )
+            .expect("upsert");
+        let m1 = store
+            .append_message(NewAssistantMessage {
+                thread_id: "assistant:sg1",
+                role: "user",
+                source: "desktop",
+                content: "Kiểm tra engine.rs",
+                tool_summary: None,
+                attachments: &[],
+                model: Some("claude/auto"),
+                reasoning_effort: None,
+                worked_ms: None,
+            })
+            .expect("m1");
+        let m2 = store
+            .append_message(NewAssistantMessage {
+                thread_id: "assistant:sg1",
+                role: "assistant",
+                source: "desktop",
+                content: "Đã cập nhật điều phối xong",
+                tool_summary: Some(
+                    r#"{"version":2,"tools":[{"step":1,"toolName":"apply_patch","ok":true,"summary":"patched","target":"src/engine.rs"}],"changedFiles":["src/engine.rs"]}"#,
+                ),
+                attachments: &[],
+                model: Some("claude/auto"),
+                reasoning_effort: None,
+                worked_ms: Some(900),
+            })
+            .expect("m2");
+        store
+            .record_context_edges(
+                "assistant:sg1",
+                Some(m2.id),
+                &[store::ContextEdgeInput {
+                    edge_type: "MODIFIED_FILE",
+                    target_key: "src/engine.rs",
+                    detail: Some("patched"),
+                }],
+            )
+            .expect("edges");
+
+        let by_file = learning_tools::execute_session_search(
+            &store,
+            &json!({ "thread_id": "assistant:sg1", "file_path": "engine.rs" }),
+        )
+        .expect("file_path search");
+        assert!(by_file.contains("Đã cập nhật điều phối xong"));
+        assert!(by_file.contains("src/engine.rs"));
+
+        let by_before = learning_tools::execute_session_search(
+            &store,
+            &json!({ "thread_id": "assistant:sg1", "before_message_id": m2.id, "limit": 5 }),
+        )
+        .expect("before search");
+        assert!(by_before.contains(&format!("#{} user", m1.id)));
+        assert!(by_before.contains("Kiểm tra engine.rs"));
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }
