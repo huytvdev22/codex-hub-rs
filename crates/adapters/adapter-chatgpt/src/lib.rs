@@ -155,7 +155,8 @@ fn extract_alnum_tokens(text: &str) -> HashSet<String> {
     out
 }
 
-/// Chọn nguồn tốt nhất giữa clipboard salvage và DOM Markdown, chống stale clipboard từ lượt trước.
+/// Chọn nguồn tốt nhất giữa clipboard salvage và DOM Markdown, chống stale clipboard từ lượt trước
+/// và chống trường hợp clipboard bị gộp mất xuống dòng so với DOM Markdown.
 pub fn select_preferred_chatgpt_response(
     copied: Option<&str>,
     dom_markdown: &str,
@@ -165,7 +166,12 @@ pub fn select_preferred_chatgpt_response(
     if clean_copied.is_empty() {
         return (clean_dom.to_string(), "dom-markdown");
     }
-    if has_complete_resp_envelope(clean_dom) && !has_complete_resp_envelope(clean_copied) {
+    let dom_has_resp = has_complete_resp_envelope(clean_dom);
+    let clip_has_resp = has_complete_resp_envelope(clean_copied);
+    if dom_has_resp && !clip_has_resp {
+        return (clean_dom.to_string(), "dom-markdown");
+    }
+    if dom_has_resp && clean_dom.contains('\n') && !clean_copied.contains('\n') {
         return (clean_dom.to_string(), "dom-markdown");
     }
     if (clean_dom.contains(CALL_OPEN) && !clean_copied.contains(CALL_OPEN))
@@ -189,15 +195,19 @@ pub(crate) async fn wait_for_existing_conversation_hydrated(
     session: &CdpPageSession,
     timeout: Duration,
 ) {
+    let role_sel_json = serde_json::to_string(CHATGPT_ASSISTANT_ROLE_MESSAGE)
+        .unwrap_or_else(|_| "\"\"".to_string());
     let msg_sel_json =
         serde_json::to_string(CHATGPT_ASSISTANT_MESSAGE).unwrap_or_else(|_| "\"\"".to_string());
+    let query_assistant =
+        turn_steps::js_query_chatgpt_assistant_messages(&role_sel_json, &msg_sel_json);
     let deadline = Instant::now() + timeout;
     let mut prev_count = 0usize;
     let mut stable_cycles = 0u8;
     while Instant::now() < deadline {
         let count: usize = session
             .eval_json(
-                &format!("(() => document.querySelectorAll({msg_sel_json}).length)()"),
+                &format!("(() => {{ {query_assistant} return __codexChatGptAssistantMessages().length; }})()"),
                 Duration::from_secs(2),
             )
             .await
@@ -408,14 +418,19 @@ async fn read_chatgpt_submit_state(session: &CdpPageSession) -> ChatGptSubmitPro
         serde_json::to_string(CHATGPT_SEND_BUTTON).unwrap_or_else(|_| "\"\"".to_string());
     let stop_json =
         serde_json::to_string(CHATGPT_STOP_BUTTON).unwrap_or_else(|_| "\"\"".to_string());
+    let role_assistant_json = serde_json::to_string(CHATGPT_ASSISTANT_ROLE_MESSAGE)
+        .unwrap_or_else(|_| "\"\"".to_string());
     let assistant_json =
         serde_json::to_string(CHATGPT_ASSISTANT_MESSAGE).unwrap_or_else(|_| "\"\"".to_string());
+    let query_assistant =
+        turn_steps::js_query_chatgpt_assistant_messages(&role_assistant_json, &assistant_json);
     let user_json =
         serde_json::to_string(CHATGPT_USER_MESSAGE).unwrap_or_else(|_| "\"\"".to_string());
     let err_json =
         serde_json::to_string(CHATGPT_ERROR_BANNER).unwrap_or_else(|_| "\"\"".to_string());
     let js = format!(
         r#"(() => {{
+            {query_assistant}
             const isVis = (el) => {{
                 if (!el || !el.isConnected) return false;
                 const r = el.getBoundingClientRect();
@@ -424,7 +439,12 @@ async fn read_chatgpt_submit_state(session: &CdpPageSession) -> ChatGptSubmitPro
             }};
             const comp = Array.from(document.querySelectorAll({composer_json})).find(isVis)
                 || document.querySelector({composer_json});
-            const compText = comp ? (comp.innerText || comp.textContent || '').trim() : '';
+            const compTextLen = comp
+                ? Math.max(
+                    (comp.innerText || '').trim().length,
+                    (comp.textContent || '').trim().length
+                )
+                : 0;
             const sendBtn = Array.from(document.querySelectorAll({send_json})).find(isVis);
             const sendEnabled = Boolean(
                 sendBtn && !sendBtn.disabled && sendBtn.getAttribute('aria-disabled') !== 'true'
@@ -437,11 +457,11 @@ async fn read_chatgpt_submit_state(session: &CdpPageSession) -> ChatGptSubmitPro
             const errEl = Array.from(document.querySelectorAll({err_json})).find(isVis);
             const errText = errEl ? (errEl.innerText || errEl.textContent || '').trim().slice(0, 300) : '';
             return {{
-                composerTextLen: compText.length,
+                composerTextLen: compTextLen,
                 stopVisible,
                 stopDebug,
                 sendVisibleEnabled: sendEnabled,
-                assistantCount: document.querySelectorAll({assistant_json}).length,
+                assistantCount: __codexChatGptAssistantMessages().length,
                 userCount: document.querySelectorAll({user_json}).length,
                 errText
             }};
@@ -1561,6 +1581,14 @@ mod tests {
         let (picked2, src2) = select_preferred_chatgpt_response(Some(matching_clip), matching_dom);
         assert_eq!(src2, "clipboard-copy");
         assert_eq!(picked2, matching_clip);
+
+        // Clipboard bị gộp mất xuống dòng còn DOM Markdown giữ nguyên nhiều dòng -> ưu tiên DOM.
+        let flattened_clip = "[[RESP]] [[CALL]]{\"name\":\"exec_command\",\"arguments\":{\"cmd\":\"pwd\"}}[[/CALL]] [[/RESP]]";
+        let multiline_dom = "````markdown\n[[RESP]]\n[[CALL]]{\"name\":\"exec_command\",\"arguments\":{\"cmd\":\"pwd\"}}[[/CALL]]\n[[/RESP]]\n````";
+        let (picked3, src3) =
+            select_preferred_chatgpt_response(Some(flattened_clip), multiline_dom);
+        assert_eq!(src3, "dom-markdown");
+        assert_eq!(picked3, multiline_dom);
     }
 
     #[test]

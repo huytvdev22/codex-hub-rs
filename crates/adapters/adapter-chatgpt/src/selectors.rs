@@ -53,6 +53,8 @@ pub const CHATGPT_MODEL_BADGE_FALLBACK: &str = "button[aria-haspopup=\"menu\"][d
 
 pub const CHATGPT_USER_MESSAGE: &str = "[data-message-author-role=\"user\"]";
 
+pub const CHATGPT_ASSISTANT_ROLE_MESSAGE: &str = "[data-message-author-role=\"assistant\"]";
+
 pub const CHATGPT_ASSISTANT_MESSAGE: &str = "[data-markdown-text-style=\"assistant-message\"]";
 
 pub const CHATGPT_COPY_ASSISTANT_BUTTON: &str = concat!(

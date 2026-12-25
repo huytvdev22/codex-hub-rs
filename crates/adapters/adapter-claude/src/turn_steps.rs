@@ -234,8 +234,15 @@ pub(crate) async fn poll_and_extract_step(
         }
         let poll_js = format!(
             r#"(() => {{
+                const isVis = (el) => {{
+                    if (!el || !el.isConnected) return false;
+                    const r = el.getBoundingClientRect();
+                    const st = getComputedStyle(el);
+                    return r.width > 0 && r.height > 0 && st.display !== 'none' && st.visibility !== 'hidden';
+                }};
                 const msgs = Array.from(document.querySelectorAll({msg_sel_json}));
-                const streaming = Boolean(document.querySelector({stream_sel_json}) || document.querySelector({stop_sel_json}));
+                const stopVisible = Array.from(document.querySelectorAll({stop_sel_json})).some(isVis);
+                const streaming = Boolean(document.querySelector({stream_sel_json}) || stopVisible);
                 const notice = document.querySelector({notice_sel_json});
                 const noticeText = notice ? (notice.innerText || notice.textContent || '').trim() : '';
                 if (msgs.length <= {baseline_count}) {{
@@ -244,8 +251,11 @@ pub(crate) async fn poll_and_extract_step(
                 const last = msgs[msgs.length - 1];
                 {JS_SCROLL_ELEMENT_TO_BOTTOM}
                 __codexScrollToBottom(last);
-                const txt = last.innerText || last.textContent || '';
-                return {{ count: msgs.length, streaming, html: last.innerHTML || '', len: txt.length, noticeText }};
+                const len = Math.max(
+                    (last.innerText || '').trim().length,
+                    (last.textContent || '').trim().length
+                );
+                return {{ count: msgs.length, streaming, html: last.innerHTML || '', len, noticeText }};
             }})()"#,
             baseline_count = baselines.assistant_count,
         );

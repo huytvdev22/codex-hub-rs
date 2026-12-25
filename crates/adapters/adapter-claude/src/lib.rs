@@ -335,7 +335,12 @@ async fn read_claude_submit_state(session: &CdpPageSession) -> ClaudeSubmitProbe
             }};
             const comp = Array.from(document.querySelectorAll({composer_json})).find(isVis)
                 || document.querySelector({composer_json});
-            const compText = comp ? (comp.innerText || comp.textContent || '').trim() : '';
+            const compTextLen = comp
+                ? Math.max(
+                    (comp.innerText || '').trim().length,
+                    (comp.textContent || '').trim().length
+                )
+                : 0;
             const hasPastedChip = Array.from(document.querySelectorAll({chip_json})).some(
                 (el) => isVis(el) && !el.closest('[data-testid="user-message"], [data-testid="assistant-message"]')
             );
@@ -359,7 +364,7 @@ async fn read_claude_submit_state(session: &CdpPageSession) -> ClaudeSubmitProbe
                 limitText = (matched || noticeTexts[0] || '').slice(0, 300);
             }}
             return {{
-                composerTextLen: compText.length,
+                composerTextLen: compTextLen,
                 hasPastedChip,
                 stopVisible,
                 streamingVisible,

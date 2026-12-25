@@ -261,7 +261,7 @@ pub fn build_chatgpt_discovered_models_with_levels(
 }
 
 /// Kiểm tra một ứng viên model trong menu ChatGPT có khớp `target_slug` hay không
-/// (hỗ trợ cả slug mới có dấu `.` như `gpt-5.4` lẫn slug cũ `gpt-5-4`).
+/// (hỗ trợ cả slug mới có dấu `.` như `gpt-5.4`, slug cũ `gpt-5-4`, và nhãn ngắn kiểu `6.2 Sol`).
 pub fn match_chatgpt_model_candidate(
     candidate_text: &str,
     remote_attr: Option<&str>,
@@ -271,12 +271,25 @@ pub fn match_chatgpt_model_candidate(
     if target.is_empty() {
         return false;
     }
+    let target_no_gpt = target.strip_prefix("gpt-").unwrap_or(&target);
+    let matches_slug = |cand: &str| -> bool {
+        if cand.is_empty() {
+            return false;
+        }
+        let cand_no_gpt = cand.strip_prefix("gpt-").unwrap_or(cand);
+        let cand_dash = cand.replace('.', "-");
+        let cand_no_gpt_dash = cand_no_gpt.replace('.', "-");
+        let target_dash = target.replace('.', "-");
+        let target_no_gpt_dash = target_no_gpt.replace('.', "-");
+        cand == target
+            || cand_dash == target_dash
+            || (!target_no_gpt.is_empty()
+                && (cand_no_gpt == target_no_gpt || cand_no_gpt_dash == target_no_gpt_dash))
+    };
 
     if let Some(remote) = remote_attr.map(strip_chatgpt_prefix) {
         let remote_lower = remote.to_ascii_lowercase();
-        if !remote_lower.is_empty()
-            && (remote_lower == target || remote_lower.replace('.', "-") == target)
-        {
+        if matches_slug(&remote_lower) {
             return true;
         }
     }
@@ -287,13 +300,24 @@ pub fn match_chatgpt_model_candidate(
         .unwrap_or(candidate_text)
         .trim();
     let norm = normalize_chatgpt_model_slug(first_line);
-    if !norm.is_empty() && (norm == target || norm.replace('.', "-") == target) {
+    if matches_slug(&norm) {
+        return true;
+    }
+    let short_norm =
+        normalize_chatgpt_model_slug(&normalize_chatgpt_short_version_label(first_line));
+    if matches_slug(&short_norm) {
         return true;
     }
 
     let line_lower = collapse_whitespace(first_line).to_ascii_lowercase();
     let target_spaced = target.replace('-', " ");
-    !line_lower.is_empty() && (line_lower.contains(&target) || line_lower.contains(&target_spaced))
+    let target_no_gpt_spaced = target_no_gpt.replace('-', " ");
+    !line_lower.is_empty()
+        && (line_lower.contains(&target)
+            || line_lower.contains(&target_spaced)
+            || (!target_no_gpt.is_empty()
+                && (line_lower.contains(target_no_gpt)
+                    || line_lower.contains(&target_no_gpt_spaced))))
 }
 
 async fn check_auth_or_cloudflare(
@@ -680,13 +704,18 @@ async fn read_chatgpt_menu_meta(session: &CdpPageSession) -> ChatGptMenuMeta {
         })
 }
 
-/// Chuẩn hóa nhãn phiên bản ngắn từ simple view của ChatGPT (ví dụ `"6"` -> `"GPT-6"`, `"5.4"` -> `"GPT-5.4"`).
+/// Chuẩn hóa nhãn phiên bản ngắn từ simple view của ChatGPT
+/// (ví dụ `"6"` -> `"GPT-6"`, `"5.4"` -> `"GPT-5.4"`, `"6.2 Sol"` -> `"GPT-6.2 Sol"`).
 pub fn normalize_chatgpt_short_version_label(raw: &str) -> String {
     let clean = collapse_whitespace(raw);
-    if !clean.is_empty()
-        && clean.chars().all(|c| c.is_ascii_digit() || c == '.')
-        && clean.chars().any(|c| c.is_ascii_digit())
-    {
+    if clean.is_empty() {
+        return clean;
+    }
+    let lower = clean.to_ascii_lowercase();
+    if lower.starts_with("gpt") || lower.starts_with("chatgpt") {
+        return clean;
+    }
+    if clean.as_bytes().first().is_some_and(u8::is_ascii_digit) {
         format!("GPT-{clean}")
     } else {
         clean
@@ -893,11 +922,85 @@ async fn open_legacy_or_more_submenu(session: &CdpPageSession) -> bool {
 }
 
 async fn close_chatgpt_menus(session: &CdpPageSession) {
-    press_key(session, "Escape", "Escape", 27, None).await;
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    if is_chatgpt_menu_open(session).await {
+    let menu_json =
+        serde_json::to_string(CHATGPT_OPEN_PICKER_MENU).unwrap_or_else(|_| "\"\"".to_string());
+    for attempt in 0..3 {
+        if !is_chatgpt_menu_open(session).await {
+            return;
+        }
+        let esc_js = format!(
+            r#"(() => {{
+  const isVis = (el) => {{
+    if (!el || !el.isConnected) return false;
+    const r = el.getBoundingClientRect();
+    const st = getComputedStyle(el);
+    return r.width > 0 && r.height > 0 && st.display !== 'none' && st.visibility !== 'hidden';
+  }};
+  const menus = Array.from(document.querySelectorAll({menu_json})).filter(isVis);
+  const menu = menus[menus.length - 1] || null;
+  const target = menu || document.activeElement || document.body;
+  const init = {{ key: 'Escape', code: 'Escape', keyCode: 27, which: 27, bubbles: true, cancelable: true }};
+  try {{ target.dispatchEvent(new KeyboardEvent('keydown', init)); }} catch {{}}
+  try {{ target.dispatchEvent(new KeyboardEvent('keyup', init)); }} catch {{}}
+  return Boolean(menu);
+}})()"#
+        );
+        let _ = session
+            .eval_json::<bool>(&esc_js, Duration::from_secs(1))
+            .await;
         press_key(session, "Escape", "Escape", 27, None).await;
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        if attempt == 2 && is_chatgpt_menu_open(session).await {
+            let dismiss_js = format!(
+                r#"(() => {{
+  const isVis = (el) => {{
+    if (!el || !el.isConnected) return false;
+    const r = el.getBoundingClientRect();
+    const st = getComputedStyle(el);
+    return r.width > 0 && r.height > 0 && st.display !== 'none' && st.visibility !== 'hidden';
+  }};
+  const menus = Array.from(document.querySelectorAll({menu_json})).filter(isVis);
+  const menu = menus[menus.length - 1] || null;
+  const x = menu ? (menu.getBoundingClientRect().left > 24 ? 12 : Math.min(window.innerWidth - 12, menu.getBoundingClientRect().right + 24)) : 12;
+  const y = 12;
+  const hit = document.elementFromPoint(x, y) || document.body;
+  const opts = {{ bubbles: true, cancelable: true, view: window, button: 0, pointerId: 1, isPrimary: true, clientX: x, clientY: y }};
+  try {{ hit.dispatchEvent(new PointerEvent('pointerdown', opts)); }} catch {{}}
+  try {{ hit.dispatchEvent(new MouseEvent('mousedown', opts)); }} catch {{}}
+  try {{ hit.dispatchEvent(new PointerEvent('pointerup', opts)); }} catch {{}}
+  try {{ hit.dispatchEvent(new MouseEvent('mouseup', opts)); }} catch {{}}
+  try {{ hit.click(); }} catch {{}}
+  return true;
+}})()"#
+            );
+            let _ = session
+                .eval_json::<bool>(&dismiss_js, Duration::from_secs(1))
+                .await;
+            tokio::time::sleep(Duration::from_millis(120)).await;
+        }
     }
+}
+
+async fn read_chatgpt_trigger_summary(session: &CdpPageSession) -> String {
+    let trig_json =
+        serde_json::to_string(CHATGPT_MODEL_PICKER_TRIGGER).unwrap_or_else(|_| "\"\"".to_string());
+    let js = format!(
+        r#"(() => {{
+  const isVis = (el) => {{
+    if (!el || !el.isConnected) return false;
+    const r = el.getBoundingClientRect();
+    const st = getComputedStyle(el);
+    return r.width > 0 && r.height > 0 && st.display !== 'none' && st.visibility !== 'hidden';
+  }};
+  const el = Array.from(document.querySelectorAll({trig_json})).find(isVis);
+  if (!el) return '';
+  return String(el.innerText || el.textContent || el.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
+}})()"#
+    );
+    session
+        .eval_read_state::<String>(&js)
+        .await
+        .unwrap_or_default()
 }
 
 /// Quét danh sách model thực tế trên giao diện ChatGPT Web qua `CdpPageSession`.
@@ -1032,7 +1135,18 @@ async fn try_click_matching_chatgpt_radio(session: &CdpPageSession, target_slug:
     .replace(/^[-.]+|[-.]+$/g, '');
   const target = ({target_json} || '').toLowerCase().trim();
   if (!target) return false;
+  const targetNoGpt = target.replace(/^gpt-/, '');
+  const targetDash = target.replace(/\./g, '-');
+  const targetNoGptDash = targetNoGpt.replace(/\./g, '-');
   const targetSpaced = target.replace(/-/g, ' ');
+  const targetNoGptSpaced = targetNoGpt.replace(/-/g, ' ');
+  const matchSlug = (cand) => {{
+    if (!cand) return false;
+    const candNoGpt = cand.replace(/^gpt-/, '');
+    return cand === target
+      || cand.replace(/\./g, '-') === targetDash
+      || (targetNoGpt && (candNoGpt === targetNoGpt || candNoGpt.replace(/\./g, '-') === targetNoGptDash));
+  }};
   const menus = Array.from(document.querySelectorAll({menu_json})).filter(isVis);
   const root = menus[menus.length - 1] || null;
   if (!root) return false;
@@ -1043,12 +1157,14 @@ async fn try_click_matching_chatgpt_radio(session: &CdpPageSession, target_slug:
       .toLowerCase()
       .replace(/^chatgpt\//, '')
       .trim();
-    if (remote && (remote === target || remote.replace(/\./g, '-') === target)) return true;
+    if (matchSlug(remote)) return true;
     const firstLine = ((el.innerText || el.textContent || '').split(/\r?\n/)[0] || '').trim();
     const slug = normSlug(firstLine);
-    if (slug && (slug === target || slug.replace(/\./g, '-') === target)) return true;
+    if (matchSlug(slug)) return true;
     const lineLower = firstLine.replace(/\s+/g, ' ').toLowerCase();
-    return lineLower.includes(target) || lineLower.includes(targetSpaced);
+    return lineLower.includes(target)
+      || lineLower.includes(targetSpaced)
+      || (targetNoGpt && (lineLower.includes(targetNoGpt) || lineLower.includes(targetNoGptSpaced)));
   }});
   if (!hit) return false;
   const r = hit.getBoundingClientRect();
@@ -1173,18 +1289,107 @@ async fn ensure_chatgpt_slider_effort(session: &CdpPageSession, effort: &str) ->
     let Some(desired_step) = map_chatgpt_effort_to_slider_step(effort, probe.min, probe.max) else {
         return false;
     };
+    let slider_before = probe.now;
     if probe.now == desired_step {
         return true;
     }
 
-    // Cách 1: Click trực tiếp tọa độ nấc trên track thanh trượt ngang (ổn định trên cả Chrome CDP và WKWebView).
     let menu_json =
         serde_json::to_string(CHATGPT_OPEN_PICKER_MENU).unwrap_or_else(|_| "\"\"".to_string());
     let row_json =
         serde_json::to_string(CHATGPT_REASONING_SLIDER_ITEM).unwrap_or_else(|_| "\"\"".to_string());
     let thumb_json = serde_json::to_string(CHATGPT_REASONING_SLIDER_THUMB)
         .unwrap_or_else(|_| "\"\"".to_string());
+    let power_json =
+        serde_json::to_string(CHATGPT_POWER_MENU_ITEM).unwrap_or_else(|_| "\"\"".to_string());
+
+    // Cách 1 (Ưu tiên): Điều khiển bàn phím trực tiếp trên `[role="slider"]` — không đóng menu Radix.
+    for _ in 0..5 {
+        if !ensure_chatgpt_menu_open(session).await {
+            break;
+        }
+        let cur = probe_chatgpt_slider_state(session).await;
+        if cur.now == desired_step {
+            tracing::info!(
+                effort,
+                slider_before,
+                desired_step,
+                slider_after = cur.now,
+                "Đã chọn mức Thinking ChatGPT qua phím mũi tên trên slider"
+            );
+            return true;
+        }
+        let (key_name, key_code) = if cur.now < desired_step {
+            ("ArrowRight", 39u32)
+        } else {
+            ("ArrowLeft", 37u32)
+        };
+        let key_json = serde_json::to_string(key_name).unwrap_or_else(|_| "\"\"".to_string());
+        let step_js = format!(
+            r#"(() => {{
+  const isVis = (el) => {{
+    if (!el || !el.isConnected) return false;
+    const r = el.getBoundingClientRect();
+    const st = getComputedStyle(el);
+    return r.width > 0 && r.height > 0 && st.display !== 'none' && st.visibility !== 'hidden';
+  }};
+  const menus = Array.from(document.querySelectorAll({menu_json})).filter(isVis);
+  const menu = menus[menus.length - 1] || null;
+  if (!menu) return false;
+  const target = menu.querySelector({thumb_json})
+    || menu.querySelector('input[type="range"]')
+    || menu.querySelector({power_json});
+  if (!target) return false;
+  if (typeof target.focus === 'function') target.focus();
+  const init = {{ key: {key_json}, code: {key_json}, keyCode: {key_code}, which: {key_code}, bubbles: true, cancelable: true }};
+  try {{ target.dispatchEvent(new KeyboardEvent('keydown', init)); }} catch {{}}
+  try {{ target.dispatchEvent(new KeyboardEvent('keyup', init)); }} catch {{}}
+  return true;
+}})()"#
+        );
+        let _ = session
+            .eval_json::<bool>(&step_js, Duration::from_secs(1))
+            .await;
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let after = probe_chatgpt_slider_state(session).await;
+        if after.now == desired_step {
+            tracing::info!(
+                effort,
+                slider_before,
+                desired_step,
+                slider_after = after.now,
+                "Đã chọn mức Thinking ChatGPT qua KeyboardEvent trực tiếp trên slider"
+            );
+            return true;
+        }
+        if after.now == cur.now {
+            // Thử gửi thêm press_key cấp trang (CDP/WebView) khi sự kiện JS trực tiếp chưa đổi nấc.
+            press_key(session, key_name, key_name, key_code, None).await;
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            let after_page = probe_chatgpt_slider_state(session).await;
+            if after_page.now == desired_step {
+                tracing::info!(
+                    effort,
+                    slider_before,
+                    desired_step,
+                    slider_after = after_page.now,
+                    "Đã chọn mức Thinking ChatGPT qua press_key trên slider"
+                );
+                return true;
+            }
+            if after_page.now == cur.now {
+                break;
+            }
+        }
+    }
+
+    // Cách 2 (Fallback): Click chính xác trên thanh track con (hoặc dot nấc), KHÔNG click `[role="menuitem"]`.
+    if !ensure_chatgpt_menu_open(session).await {
+        return false;
+    }
     let ratio = (desired_step - probe.min) as f64 / (probe.max - probe.min) as f64;
+    let step_idx = (desired_step - probe.min).max(0);
+    let expected_steps = (probe.max - probe.min + 1).max(0);
     let point_js = format!(
         r#"(() => {{
   const isVis = (el) => {{
@@ -1197,22 +1402,45 @@ async fn ensure_chatgpt_slider_effort(session: &CdpPageSession, effort: &str) ->
   const menu = menus[menus.length - 1] || null;
   if (!menu) return null;
   const row = menu.querySelector({row_json});
-  const thumb = menu.querySelector({thumb_json}) || menu.querySelector('input[type="range"]');
-  let track = row || (thumb ? thumb.closest('[data-orientation="horizontal"]') : null) || (thumb ? thumb.parentElement?.parentElement : null) || (thumb ? thumb.parentElement : null);
+  const thumb = (row && row.querySelector({thumb_json}))
+    || menu.querySelector({thumb_json})
+    || menu.querySelector('input[type="range"]');
+  const track = (thumb && thumb.closest('[data-orientation="horizontal"]'))
+    || (thumb && thumb.parentElement)
+    || row;
   if (!track) return null;
-  const r = track.getBoundingClientRect();
-  if (r.width <= 10 || r.height <= 0) return null;
-  const inset = Math.min(14, r.width * 0.08);
-  const x = r.left + inset + Math.max(0, r.width - 2 * inset) * {ratio:.6};
-  const y = r.top + r.height / 2;
-  const hit = document.elementFromPoint(x, y) || track;
-  const opts = {{ bubbles: true, cancelable: true, view: window, button: 0, clientX: x, clientY: y }};
-  try {{ hit.dispatchEvent(new PointerEvent('pointerdown', opts)); }} catch {{}}
-  try {{ hit.dispatchEvent(new MouseEvent('mousedown', opts)); }} catch {{}}
-  try {{ hit.dispatchEvent(new PointerEvent('pointerup', opts)); }} catch {{}}
-  try {{ hit.dispatchEvent(new MouseEvent('mouseup', opts)); }} catch {{}}
-  try {{ hit.click(); }} catch {{}}
-  return {{ x, y }};
+  let x = 0;
+  let y = 0;
+  let usedDot = false;
+  const dotScope = track.parentElement || track;
+  const dots = Array.from(dotScope.querySelectorAll('span, div')).filter((el) => {{
+    if (el.children.length > 0) return false;
+    const r = el.getBoundingClientRect();
+    if (r.width < 2 || r.width > 12 || r.height < 2 || r.height > 12) return false;
+    if (Math.abs(r.width - r.height) > 2) return false;
+    const st = getComputedStyle(el);
+    return st.borderRadius && (st.borderRadius.includes('999') || st.borderRadius.includes('50%') || parseFloat(st.borderRadius) >= r.width / 2 - 1);
+  }}).sort((a, b) => a.getBoundingClientRect().left - b.getBoundingClientRect().left);
+  if (dots.length === {expected_steps} && {step_idx} < dots.length) {{
+    const dr = dots[{step_idx}].getBoundingClientRect();
+    x = dr.left + dr.width / 2;
+    y = dr.top + dr.height / 2;
+    usedDot = true;
+  }} else {{
+    const r = track.getBoundingClientRect();
+    if (r.width <= 10 || r.height <= 0) return null;
+    const inset = Math.min(8, r.width * 0.05);
+    x = r.left + inset + Math.max(0, r.width - 2 * inset) * {ratio:.6};
+    y = r.top + r.height / 2;
+  }}
+  const hit = (thumb && thumb.contains(document.elementFromPoint(x, y))) ? thumb : track;
+  const baseOpts = {{ bubbles: true, cancelable: true, view: window, button: 0, pointerId: 1, isPrimary: true, clientX: x, clientY: y }};
+  try {{ hit.dispatchEvent(new PointerEvent('pointerdown', {{ ...baseOpts, buttons: 1 }})); }} catch {{}}
+  try {{ hit.dispatchEvent(new MouseEvent('mousedown', {{ ...baseOpts, buttons: 1 }})); }} catch {{}}
+  try {{ hit.dispatchEvent(new PointerEvent('pointermove', {{ ...baseOpts, buttons: 1 }})); }} catch {{}}
+  try {{ hit.dispatchEvent(new PointerEvent('pointerup', {{ ...baseOpts, buttons: 0 }})); }} catch {{}}
+  try {{ hit.dispatchEvent(new MouseEvent('mouseup', {{ ...baseOpts, buttons: 0 }})); }} catch {{}}
+  return {{ x, y, usedDot }};
 }})()"#
     );
     let clicked_pt = session
@@ -1225,9 +1453,15 @@ async fn ensure_chatgpt_slider_effort(session: &CdpPageSession, effort: &str) ->
         tokio::time::sleep(Duration::from_millis(160)).await;
         let after_js = probe_chatgpt_slider_state(session).await;
         if after_js.now == desired_step {
+            tracing::info!(
+                effort,
+                slider_before,
+                desired_step,
+                slider_after = after_js.now,
+                "Đã chọn mức Thinking ChatGPT qua pointer events trên track"
+            );
             return true;
         }
-        // Thử thêm 1 lần dispatch_mouse_event thật (CDP / click_at) nếu JS event chưa kéo được thumb.
         if let (Some(x), Some(y)) = (
             pt.get("x").and_then(|v| v.as_f64()),
             pt.get("y").and_then(|v| v.as_f64()),
@@ -1272,54 +1506,24 @@ async fn ensure_chatgpt_slider_effort(session: &CdpPageSession, effort: &str) ->
                 )
                 .await;
             tokio::time::sleep(Duration::from_millis(160)).await;
-            if probe_chatgpt_slider_state(session).await.now == desired_step {
+            let after_mouse = probe_chatgpt_slider_state(session).await;
+            if after_mouse.now == desired_step {
+                tracing::info!(
+                    effort,
+                    slider_before,
+                    desired_step,
+                    slider_after = after_mouse.now,
+                    "Đã chọn mức Thinking ChatGPT qua mouse click trên track"
+                );
                 return true;
             }
-        }
-    }
-
-    // Cách 2: Fallback bàn phím ArrowLeft / ArrowRight (tương thích aria-hidden slider bên trong Power menu item).
-    let power_json =
-        serde_json::to_string(CHATGPT_POWER_MENU_ITEM).unwrap_or_else(|_| "\"\"".to_string());
-    let focus_js = format!(
-        r#"(() => {{
-  const isVis = (el) => {{
-    if (!el || !el.isConnected) return false;
-    const r = el.getBoundingClientRect();
-    const st = getComputedStyle(el);
-    return r.width > 0 && r.height > 0 && st.display !== 'none' && st.visibility !== 'hidden';
-  }};
-  const menus = Array.from(document.querySelectorAll({menu_json})).filter(isVis);
-  const menu = menus[menus.length - 1] || null;
-  if (!menu) return false;
-  const target = menu.querySelector({power_json}) || menu.querySelector({thumb_json}) || menu.querySelector('input[type="range"]');
-  if (!target || typeof target.focus !== 'function') return false;
-  target.focus();
-  return true;
-}})()"#
-    );
-    let _ = session
-        .eval_json::<bool>(&focus_js, Duration::from_secs(1))
-        .await;
-
-    for _ in 0..5 {
-        let cur = probe_chatgpt_slider_state(session).await;
-        if cur.now == desired_step {
-            return true;
-        }
-        let prev = cur.now;
-        if prev < desired_step {
-            press_key(session, "ArrowRight", "ArrowRight", 39, None).await;
-        } else {
-            press_key(session, "ArrowLeft", "ArrowLeft", 37, None).await;
-        }
-        tokio::time::sleep(Duration::from_millis(120)).await;
-        let next = probe_chatgpt_slider_state(session).await.now;
-        if next == desired_step {
-            return true;
-        }
-        if next == prev {
-            break;
+            tracing::warn!(
+                effort,
+                slider_before,
+                desired_step,
+                slider_after = after_mouse.now,
+                "Không đổi được nấc thanh trượt Thinking ChatGPT"
+            );
         }
     }
     false
@@ -1352,17 +1556,39 @@ pub async fn select_chatgpt_capability_on_session(
             if want_model {
                 if ensure_chatgpt_menu_open(session).await {
                     let meta = read_chatgpt_menu_meta(session).await;
-                    if meta.has_view_toggle {
-                        click_view_toggle_and_wait_radios(session, Duration::from_secs(2)).await;
-                    }
-                    let mut selected = try_click_matching_chatgpt_radio(session, &target).await;
-                    if !selected && open_legacy_or_more_submenu(session).await {
-                        selected = try_click_matching_chatgpt_radio(session, &target).await;
-                    }
-                    if selected {
-                        tokio::time::sleep(Duration::from_millis(180)).await;
+                    let trigger_before = read_chatgpt_trigger_summary(session).await;
+                    let simple_label =
+                        normalize_chatgpt_short_version_label(&meta.toggle_first_line);
+                    let already_matching = (!meta.toggle_first_line.is_empty()
+                        && match_chatgpt_model_candidate(&simple_label, None, &target))
+                        || (!trigger_before.is_empty()
+                            && match_chatgpt_model_candidate(&trigger_before, None, &target));
+                    if already_matching {
+                        tracing::info!(
+                            target_model = %target,
+                            simple_label = %simple_label,
+                            trigger_before = %trigger_before,
+                            "Model ChatGPT hiện tại đã khớp; giữ nguyên Simple View"
+                        );
                     } else {
-                        ok = false;
+                        if meta.has_view_toggle {
+                            click_view_toggle_and_wait_radios(session, Duration::from_secs(2))
+                                .await;
+                        }
+                        let mut selected = try_click_matching_chatgpt_radio(session, &target).await;
+                        if !selected && open_legacy_or_more_submenu(session).await {
+                            selected = try_click_matching_chatgpt_radio(session, &target).await;
+                        }
+                        if selected {
+                            tokio::time::sleep(Duration::from_millis(180)).await;
+                        } else {
+                            tracing::warn!(
+                                target_model = %target,
+                                trigger_before = %trigger_before,
+                                "Không khớp được model yêu cầu trong Model Picker ChatGPT"
+                            );
+                            ok = false;
+                        }
                     }
                 } else {
                     ok = false;
@@ -1378,6 +1604,14 @@ pub async fn select_chatgpt_capability_on_session(
             if is_chatgpt_menu_open(session).await {
                 close_chatgpt_menus(session).await;
             }
+            let trigger_after = read_chatgpt_trigger_summary(session).await;
+            tracing::info!(
+                target_model = %target,
+                effort = ?want_effort,
+                ok,
+                trigger_after = %trigger_after,
+                "Hoàn tất chọn capability ChatGPT"
+            );
             ok
         }
         _ => false,
@@ -1523,8 +1757,31 @@ mod tests {
     fn normalizes_short_version_labels_to_gpt_prefix() {
         assert_eq!(normalize_chatgpt_short_version_label("6"), "GPT-6");
         assert_eq!(normalize_chatgpt_short_version_label("5.4"), "GPT-5.4");
+        assert_eq!(
+            normalize_chatgpt_short_version_label("6.2 Sol"),
+            "GPT-6.2 Sol"
+        );
+        assert_eq!(
+            normalize_chatgpt_short_version_label("6.1 Terra"),
+            "GPT-6.1 Terra"
+        );
         assert_eq!(normalize_chatgpt_short_version_label("GPT-5.4"), "GPT-5.4");
         assert_eq!(normalize_chatgpt_short_version_label("o3"), "o3");
+        assert!(match_chatgpt_model_candidate(
+            "6.2 Sol",
+            None,
+            "chatgpt/gpt-6.2-sol"
+        ));
+        assert!(match_chatgpt_model_candidate(
+            "6.2 Sol Instant",
+            None,
+            "chatgpt/gpt-6.2-sol"
+        ));
+        assert!(match_chatgpt_model_candidate(
+            "6 Luna",
+            None,
+            "chatgpt/gpt-6-luna"
+        ));
     }
 
     #[test]

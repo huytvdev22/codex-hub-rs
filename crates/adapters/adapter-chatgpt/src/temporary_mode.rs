@@ -2,11 +2,14 @@
 //! Tách biệt hoàn toàn khỏi `saved_mode.rs`: dùng `window.__codexHubEphemeralNonce` và tiền tố
 //! `ephemeral:chatgpt:<surface_id>:<nonce>` để giữ mạch multi-turn & vòng lặp Tool trên cùng tab.
 
-use crate::selectors::{CHATGPT_ASSISTANT_MESSAGE, CHATGPT_USER_MESSAGE};
+use crate::selectors::{
+    CHATGPT_ASSISTANT_MESSAGE, CHATGPT_ASSISTANT_ROLE_MESSAGE, CHATGPT_USER_MESSAGE,
+};
 use crate::turn_steps::{
     attach_documents_step, build_turn_output, compose_and_submit_step, install_salvage_step,
-    poll_and_extract_step, read_current_url_and_verify_not_auth, read_dom_baselines,
-    select_capability_step, verify_cloudflare_and_wait_composer, ChatGptTurnContext,
+    js_query_chatgpt_assistant_messages, poll_and_extract_step,
+    read_current_url_and_verify_not_auth, read_dom_baselines, select_capability_step,
+    verify_cloudflare_and_wait_composer, ChatGptTurnContext,
 };
 use crate::{parse_chatgpt_conversation_id, ChatGptAdapter};
 use hub_core::{
@@ -64,7 +67,27 @@ async fn ensure_chatgpt_temporary_active(ctx: &ChatGptTurnContext<'_>) {
             return r.width > 0 && r.height > 0;
         };
         const btns = Array.from(document.querySelectorAll('button[aria-label*="Temporary chat" i], button[aria-label*="trò chuyện tạm thời" i]')).filter(isVis);
-        const btn = btns.find((el) => el.getAttribute('aria-pressed') !== 'true');
+        const alreadyActiveBtn = btns.find((el) => {
+            const label = (el.getAttribute('aria-label') || '').toLowerCase();
+            return el.getAttribute('aria-pressed') === 'true'
+                || label.includes('turn off')
+                || label.includes('exit')
+                || label.includes('tắt');
+        });
+        if (alreadyActiveBtn) return 'already-active';
+        const bodyText = ((document.body && document.body.innerText) || '').toLowerCase();
+        if (bodyText.includes("won't appear in your history")
+            || bodyText.includes('không xuất hiện trong lịch sử')
+            || bodyText.includes('for safety, we may keep a copy of this chat')) {
+            return 'already-banner';
+        }
+        const btn = btns.find((el) => {
+            const label = (el.getAttribute('aria-label') || '').toLowerCase();
+            return el.getAttribute('aria-pressed') !== 'true'
+                && !label.includes('turn off')
+                && !label.includes('exit')
+                && !label.includes('tắt');
+        });
         if (btn) {
             btn.click();
             return 'clicked';
@@ -85,16 +108,22 @@ async fn ensure_chatgpt_temporary_active(ctx: &ChatGptTurnContext<'_>) {
 }
 
 async fn probe_temp_dom(ctx: &ChatGptTurnContext<'_>) -> ChatGptTempDomProbe {
+    let role_sel_json = serde_json::to_string(CHATGPT_ASSISTANT_ROLE_MESSAGE)
+        .unwrap_or_else(|_| "\"\"".to_string());
     let msg_sel_json =
         serde_json::to_string(CHATGPT_ASSISTANT_MESSAGE).unwrap_or_else(|_| "\"\"".to_string());
     let user_sel_json =
         serde_json::to_string(CHATGPT_USER_MESSAGE).unwrap_or_else(|_| "\"\"".to_string());
+    let query_assistant = js_query_chatgpt_assistant_messages(&role_sel_json, &msg_sel_json);
     let js = format!(
-        r#"(() => ({{
-            nonce: typeof {EPHEMERAL_NONCE_JS_VAR} === 'string' ? {EPHEMERAL_NONCE_JS_VAR} : '',
-            assistantCount: document.querySelectorAll({msg_sel_json}).length,
-            userCount: document.querySelectorAll({user_sel_json}).length
-        }}))()"#
+        r#"(() => {{
+            {query_assistant}
+            return {{
+                nonce: typeof {EPHEMERAL_NONCE_JS_VAR} === 'string' ? {EPHEMERAL_NONCE_JS_VAR} : '',
+                assistantCount: __codexChatGptAssistantMessages().length,
+                userCount: document.querySelectorAll({user_sel_json}).length
+            }};
+        }})()"#
     );
     ctx.session
         .eval_json(&js, Duration::from_secs(3))
@@ -213,8 +242,8 @@ pub(crate) async fn run_temporary_turn(
     let model_select_ms = select_capability_step(&ctx, &input).await;
     let prompt_to_send = attach_documents_step(&ctx, &input, Some(&ephemeral_cid)).await;
     let baselines = read_dom_baselines(&ctx).await;
-    let time_to_submit_ms = compose_and_submit_step(&ctx, &prompt_to_send, baselines).await?;
-    let extracted = poll_and_extract_step(&ctx, baselines).await?;
+    let time_to_submit_ms = compose_and_submit_step(&ctx, &prompt_to_send, &baselines).await?;
+    let extracted = poll_and_extract_step(&ctx, &baselines).await?;
 
     if let Some((_, nonce)) = parse_ephemeral_conversation_id(&ephemeral_cid, ProviderId::ChatGpt) {
         let nonce_json = serde_json::to_string(nonce).unwrap_or_else(|_| "\"\"".to_string());

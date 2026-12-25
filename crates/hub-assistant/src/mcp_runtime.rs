@@ -381,16 +381,36 @@ impl McpToolCatalog {
         out
     }
 
-    /// Trả khối tóm tắt siêu gọn (không lặp lại toàn bộ 64 tool vì `WebPromptCompiler` đã xuất `[CÔNG CỤ KHẢ DỤNG]`).
-    pub fn build_instruction_block(&self) -> Option<String> {
+    /// Trả khối tóm tắt siêu gọn theo đúng năng lực thực tế của phiên (không lặp lại danh sách tool).
+    pub fn build_instruction_block_for_mode(
+        &self,
+        allow_exec: bool,
+        has_read_file: bool,
+    ) -> Option<String> {
         if self.is_empty() {
             return None;
         }
-        Some(format!(
-            "[MCP KHẢ DỤNG]\nĐã kết nối trực tiếp {} công cụ MCP từ: {}. Chỉ gọi đúng tên công cụ đã liệt kê trong mục `[CÔNG CỤ KHẢ DỤNG]` (phiên này không bật công cụ chạy shell hay sửa file cục bộ).",
-            self.tools_json.len(),
-            self.active_servers.join(", ")
-        ))
+        let servers = self.active_servers.join(", ");
+        let count = self.tools_json.len();
+        let text = if allow_exec {
+            format!(
+                "[MCP KHẢ DỤNG]\nĐã kết nối trực tiếp {count} công cụ MCP từ: {servers}. Bên cạnh các công cụ cục bộ (`exec_command`, `read_file`, `apply_patch`), bạn chỉ gọi đúng tên công cụ MCP đã liệt kê trong mục `[CÔNG CỤ KHẢ DỤNG]`."
+            )
+        } else if has_read_file {
+            format!(
+                "[MCP KHẢ DỤNG]\nĐã kết nối trực tiếp {count} công cụ MCP từ: {servers}. Chỉ gọi đúng tên công cụ đã liệt kê trong mục `[CÔNG CỤ KHẢ DỤNG]` (phiên này hỗ trợ `read_file` và MCP, chưa bật chạy shell hay sửa file cục bộ)."
+            )
+        } else {
+            format!(
+                "[MCP KHẢ DỤNG]\nĐã kết nối trực tiếp {count} công cụ MCP từ: {servers}. Chỉ gọi đúng tên công cụ đã liệt kê trong mục `[CÔNG CỤ KHẢ DỤNG]` (phiên này không bật công cụ chạy shell hay sửa file cục bộ)."
+            )
+        };
+        Some(text)
+    }
+
+    /// Trả khối tóm tắt siêu gọn (giữ tương thích ngược cho chế độ chỉ có MCP).
+    pub fn build_instruction_block(&self) -> Option<String> {
+        self.build_instruction_block_for_mode(false, false)
     }
 }
 
@@ -650,8 +670,23 @@ mod tests {
         let block = ask_catalog.build_instruction_block().expect("block");
         assert!(block.contains("demo"));
         assert!(block.contains("1 công cụ MCP"));
+        assert!(block.contains("không bật công cụ chạy shell hay sửa file cục bộ"));
         // Không lặp lại danh sách tool dài trong instruction block.
         assert!(!block.contains("mcp__demo__ping"));
+
+        let full_access_block = ask_catalog
+            .build_instruction_block_for_mode(true, true)
+            .expect("full access block");
+        assert!(full_access_block.contains("exec_command"));
+        assert!(full_access_block.contains("apply_patch"));
+        assert!(full_access_block.contains("demo"));
+        assert!(!full_access_block.contains("không bật công cụ chạy shell"));
+
+        let read_only_block = ask_catalog
+            .build_instruction_block_for_mode(false, true)
+            .expect("read only block");
+        assert!(read_only_block.contains("hỗ trợ `read_file` và MCP"));
+        assert!(!read_only_block.contains("không bật công cụ chạy shell"));
 
         // Thiếu tool -> Err
         let missing = execute_mcp_tool(&ask_catalog, "mcp__demo__nope", json!({}), true).await;

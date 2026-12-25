@@ -102,8 +102,8 @@ pub(crate) async fn run_saved_turn(
     let prompt_to_send =
         attach_documents_step(&ctx, &input, input.existing_conversation_id.as_deref()).await;
     let baselines = read_dom_baselines(&ctx).await;
-    let time_to_submit_ms = compose_and_submit_step(&ctx, &prompt_to_send, baselines).await?;
-    let extracted = poll_and_extract_step(&ctx, baselines).await?;
+    let time_to_submit_ms = compose_and_submit_step(&ctx, &prompt_to_send, &baselines).await?;
+    let extracted = poll_and_extract_step(&ctx, &baselines).await?;
     let conversation_id = resolve_saved_conversation_id(&ctx).await;
 
     Ok(build_turn_output(

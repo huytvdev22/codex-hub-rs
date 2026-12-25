@@ -2511,7 +2511,9 @@ impl AssistantService {
                 ));
             }
             if mcp_catalog.has_active_or_deferred() {
-                if let Some(mcp_block) = mcp_catalog.build_instruction_block() {
+                if let Some(mcp_block) = mcp_catalog
+                    .build_instruction_block_for_mode(effective_allow_exec, enable_tools_mode)
+                {
                     extra_sys_parts.push(mcp_block);
                 }
             }

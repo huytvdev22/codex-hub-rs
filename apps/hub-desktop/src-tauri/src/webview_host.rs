@@ -447,17 +447,22 @@ impl NativeWebviewPage for TauriWebviewPage {
             r#"(() => {{
   const rawEl = document.elementFromPoint({x}, {y});
   if (!rawEl) return false;
-  const el = (typeof rawEl.closest === 'function' && rawEl.closest('button, a, [role="button"], [role="option"], [role="menuitem"], [role="menuitemradio"], input, textarea, [contenteditable="true"]')) || rawEl;
+  const inSlider = Boolean(typeof rawEl.closest === 'function' && rawEl.closest('[role="slider"], [data-reasoning-slider="true"]'));
+  const el = inSlider
+    ? ((typeof rawEl.closest === 'function' && rawEl.closest('[role="slider"], [data-orientation="horizontal"], input')) || rawEl)
+    : ((typeof rawEl.closest === 'function' && rawEl.closest('button, a, [role="button"], [role="option"], [role="menuitem"], [role="menuitemradio"], input, textarea, [contenteditable="true"]')) || rawEl);
   if (el.disabled || (typeof el.getAttribute === 'function' && el.getAttribute('aria-disabled') === 'true')) return false;
   if (typeof el.scrollIntoView === 'function') el.scrollIntoView({{ block: 'nearest', inline: 'nearest' }});
-  const opts = {{ bubbles: true, cancelable: true, view: window, button: 0, clientX: {x}, clientY: {y} }};
-  try {{ el.dispatchEvent(new PointerEvent('pointerdown', opts)); }} catch {{}}
-  el.dispatchEvent(new MouseEvent('mousedown', opts));
+  const opts = {{ bubbles: true, cancelable: true, view: window, button: 0, pointerId: 1, isPrimary: true, clientX: {x}, clientY: {y} }};
+  try {{ el.dispatchEvent(new PointerEvent('pointerdown', {{ ...opts, buttons: 1 }})); }} catch {{}}
+  el.dispatchEvent(new MouseEvent('mousedown', {{ ...opts, buttons: 1 }}));
   if (typeof el.focus === 'function') el.focus();
-  try {{ el.dispatchEvent(new PointerEvent('pointerup', opts)); }} catch {{}}
-  el.dispatchEvent(new MouseEvent('mouseup', opts));
-  if (typeof el.click === 'function') el.click();
-  else el.dispatchEvent(new MouseEvent('click', opts));
+  try {{ el.dispatchEvent(new PointerEvent('pointerup', {{ ...opts, buttons: 0 }})); }} catch {{}}
+  el.dispatchEvent(new MouseEvent('mouseup', {{ ...opts, buttons: 0 }}));
+  if (!inSlider) {{
+    if (typeof el.click === 'function') el.click();
+    else el.dispatchEvent(new MouseEvent('click', opts));
+  }}
   return true;
 }})()"#
         );
@@ -996,7 +1001,11 @@ impl TauriWebviewHost {
                 }
             });
         if hide_on_close {
-            builder = builder.initialization_script(WEBVIEW_BG_KEEPALIVE_INIT_SCRIPT);
+            let init_script = format!(
+                "{WEBVIEW_BG_KEEPALIVE_INIT_SCRIPT}\n{}",
+                hub_cdp::build_clipboard_salvage_script(true)
+            );
+            builder = builder.initialization_script(&init_script);
         }
         let win = builder
             .build()

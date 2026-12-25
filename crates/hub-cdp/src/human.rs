@@ -238,6 +238,8 @@ struct SelectorReadState {
     editor_kind: String,
     data_test_id: String,
     value: String,
+    #[serde(default)]
+    text_content: String,
     inner_text_len: usize,
     text_content_len: usize,
 }
@@ -683,12 +685,12 @@ impl HumanInteractionDriver {
 
         if options.verify_value {
             let state = self.read_selector_state(session, selector, timeout).await?;
-            if !composer_text_matches(&state.value, text) {
+            if !composer_candidates_match(&state.value, &state.text_content, text) {
                 // Fallback an toàn cho contenteditable / textarea đặc biệt (Quill / Lexical / React).
                 self.assign_value_fallback(session, selector, text, timeout)
                     .await?;
                 let retried = self.read_selector_state(session, selector, timeout).await?;
-                if !composer_text_matches(&retried.value, text) {
+                if !composer_candidates_match(&retried.value, &retried.text_content, text) {
                     return Err(HubError::Upstream(format!(
                         "Nội dung sau khi nhập vào {selector} không khớp (độ dài thực {} / kỳ vọng {}, editorKind={}, tag={}, dataTestId={}, found={}, innerTextLen={}, textContentLen={})",
                         retried.value.chars().count(),
@@ -793,7 +795,7 @@ impl HumanInteractionDriver {
         timeout: Duration,
     ) -> Result<(), HubError> {
         let state = self.read_selector_state(session, selector, timeout).await?;
-        if !state.found || state.value.trim().is_empty() {
+        if !state.found || (state.value.trim().is_empty() && state.text_content.trim().is_empty()) {
             return Ok(());
         }
 
@@ -820,7 +822,7 @@ impl HumanInteractionDriver {
             session.select_all_and_delete(timeout).await?;
             tokio::time::sleep(Duration::from_millis(30)).await;
             let after = self.read_selector_state(session, selector, timeout).await?;
-            if after.value.trim().is_empty() {
+            if after.value.trim().is_empty() && after.text_content.trim().is_empty() {
                 return Ok(());
             }
 
@@ -851,8 +853,8 @@ impl HumanInteractionDriver {
   try {{
     document.execCommand('delete', false, undefined);
   }} catch {{}}
-  const remaining = String(el.innerText ?? el.textContent ?? '').trim();
-  if (remaining.length > 0) {{
+  const remaining = Math.max(String(el.innerText ?? '').trim().length, String(el.textContent ?? '').trim().length);
+  if (remaining > 0) {{
     el.replaceChildren();
     el.dispatchEvent(new InputEvent('input', {{ bubbles: true, inputType: 'deleteContentBackward' }}));
   }}
@@ -916,6 +918,7 @@ impl HumanInteractionDriver {
       editorKind: 'none',
       dataTestId: '',
       value: '',
+      textContent: '',
       innerTextLen: 0,
       textContentLen: 0,
     }};
@@ -931,6 +934,7 @@ impl HumanInteractionDriver {
       editorKind: kind,
       dataTestId,
       value: val,
+      textContent: val,
       innerTextLen: val.length,
       textContentLen: val.length,
     }};
@@ -943,6 +947,7 @@ impl HumanInteractionDriver {
     editorKind: kind,
     dataTestId,
     value: inner.length > 0 ? inner : text,
+    textContent: text,
     innerTextLen: inner.length,
     textContentLen: text.length,
   }};
@@ -1087,7 +1092,7 @@ impl HumanInteractionDriver {
                 let wait_ms = contenteditable_settle_wait_ms(*base_wait_ms, char_count);
                 tokio::time::sleep(Duration::from_millis(wait_ms)).await;
                 let check = self.read_selector_state(session, selector, timeout).await?;
-                if composer_text_matches(&check.value, text) {
+                if composer_candidates_match(&check.value, &check.text_content, text) {
                     return Ok(());
                 }
             }
@@ -1165,6 +1170,13 @@ fn strip_whitespace_and_zero_width(text: &str) -> String {
     text.chars()
         .filter(|c| !c.is_whitespace() && !matches!(c, '\u{200B}' | '\u{FEFF}'))
         .collect()
+}
+
+/// Chấp nhận khớp qua `innerText` hoặc `textContent` để không báo lỗi giả khi
+/// ProseMirror/Chromium bật `content-visibility: auto` khiến `innerText` bị cắt ở phần ngoài khung nhìn.
+fn composer_candidates_match(inner_value: &str, text_content: &str, expected: &str) -> bool {
+    composer_text_matches(inner_value, expected)
+        || (!text_content.is_empty() && composer_text_matches(text_content, expected))
 }
 
 /// Khớp với chuẩn kiểm tra của `codex-chatgpt-web/src/adapters/gemini/composer-input.ts`:
@@ -1285,6 +1297,36 @@ mod tests {
         assert!(!composer_text_matches(
             &"x".repeat(10351),
             &"x".repeat(5177)
+        ));
+    }
+
+    #[test]
+    fn composer_candidates_match_handles_virtualized_inner_text_truncation() {
+        let lines: Vec<String> = (0..120)
+            .map(|i| format!(".\\library\\msp-library\\MSP-Module-{i:03}\\build.gradle"))
+            .collect();
+        let expected = format!("[[RESULT]]\n{}\n[[/RESULT]]", lines.join("\n"));
+        // Mô phỏng ProseMirror/Chromium chỉ render ~5KB cuối trong `innerText` nhưng `textContent` đủ nội dung
+        // (không có `\n` giữa các thẻ `<p>`).
+        let truncated_inner = format!("{}\n[[/RESULT]]", lines[lines.len() - 18..].join("\n"));
+        let full_text_content = format!("[[RESULT]]{}[[/RESULT]]", lines.join(""));
+        assert!(!composer_text_matches(&truncated_inner, &expected));
+        assert!(composer_candidates_match(
+            &truncated_inner,
+            &full_text_content,
+            &expected
+        ));
+        // Cả hai đều bị cắt cụt hoặc nhân đôi 2x -> vẫn phải từ chối.
+        assert!(!composer_candidates_match(
+            &truncated_inner,
+            &truncated_inner,
+            &expected
+        ));
+        let doubled = format!("{full_text_content}{full_text_content}");
+        assert!(!composer_candidates_match(
+            &truncated_inner,
+            &doubled,
+            &expected
         ));
     }
 
