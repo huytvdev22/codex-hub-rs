@@ -238,6 +238,8 @@ pub struct TurnEngineConfig {
     pub max_concurrent_turns_per_profile: usize,
     /// Khi `true`, mỗi lượt sẽ mở đoạn chat web mới kèm ngữ cảnh.
     pub fresh_conversation_per_turn: bool,
+    /// Khi `false`, tự động dùng chế độ Cuộc trò chuyện tạm thời / Ẩn danh trên ChatGPT, Claude, Gemini.
+    pub use_saved_chats: bool,
     /// Khoảng thời gian chờ ngẫu nhiên `(min_ms, max_ms)` khi reload tab Gemini sau `CANNED_REFUSAL`.
     pub refusal_reload_backoff_ms: (u64, u64),
 }
@@ -253,6 +255,7 @@ impl Default for TurnEngineConfig {
             local_thread_title_synthesis: true,
             max_concurrent_turns_per_profile: 1,
             fresh_conversation_per_turn: false,
+            use_saved_chats: true,
             refusal_reload_backoff_ms: (1_500, 2_500),
         }
     }
@@ -499,6 +502,7 @@ pub struct WebTurnEngine {
     config: TurnEngineConfig,
     default_headed: AtomicBool,
     fresh_conversation_per_turn: AtomicBool,
+    use_saved_chats: AtomicBool,
     max_concurrent_per_profile: AtomicUsize,
     draining: AtomicBool,
     active_turns: Arc<Mutex<HashMap<String, watch::Sender<bool>>>>,
@@ -572,6 +576,7 @@ impl WebTurnEngine {
         let hub_home = telemetry.hub_home().to_path_buf();
         let default_headed = AtomicBool::new(config.window_mode == BrowserWindowMode::Headed);
         let fresh_conversation_per_turn = AtomicBool::new(config.fresh_conversation_per_turn);
+        let use_saved_chats = AtomicBool::new(config.use_saved_chats);
         let max_concurrent_per_profile =
             AtomicUsize::new(config.max_concurrent_turns_per_profile.clamp(1, 4));
         Self {
@@ -589,6 +594,7 @@ impl WebTurnEngine {
             config,
             default_headed,
             fresh_conversation_per_turn,
+            use_saved_chats,
             max_concurrent_per_profile,
             draining: AtomicBool::new(false),
             active_turns: Arc::new(Mutex::new(HashMap::new())),
@@ -643,6 +649,14 @@ impl WebTurnEngine {
 
     pub fn fresh_conversation_per_turn(&self) -> bool {
         self.fresh_conversation_per_turn.load(Ordering::Relaxed)
+    }
+
+    pub fn set_use_saved_chats(&self, enabled: bool) {
+        self.use_saved_chats.store(enabled, Ordering::Relaxed);
+    }
+
+    pub fn use_saved_chats(&self) -> bool {
+        self.use_saved_chats.load(Ordering::Relaxed)
     }
 
     pub fn clear_remote_conversation_id(&self, key: &str) {
@@ -1800,10 +1814,26 @@ impl WebTurnEngine {
                     .await;
             }
 
-            let existing_conv_id = prev_conv
+            let effective_use_saved_chats =
+                self.use_saved_chats() || !hub_core::provider_supports_ephemeral_web_chat(provider);
+            let raw_existing_conv_id = prev_conv
                 .as_ref()
                 .filter(|c| c.provider == provider && c.profile_id == profile_id)
                 .and_then(|c| c.remote_conversation_id.clone());
+            let mode_switched_new_chat = raw_existing_conv_id.as_deref().is_some_and(|cid| {
+                let is_eph = hub_core::is_ephemeral_conversation_id(cid);
+                (effective_use_saved_chats && is_eph) || (!effective_use_saved_chats && !is_eph)
+            });
+            if mode_switched_new_chat {
+                if let Some(k) = &conv_key {
+                    self.conversations.clear_remote_conversation_id(k);
+                }
+            }
+            let existing_conv_id = if mode_switched_new_chat {
+                None
+            } else {
+                raw_existing_conv_id
+            };
 
             let mut surface = match self
                 .host
@@ -1858,7 +1888,10 @@ impl WebTurnEngine {
             let mut assistant_sel_skills_digest = String::new();
             let mut assistant_has_tool_errors = false;
             let mut recovered_from_lost_conversation = false;
-            let mut forced_new_chat = hop > 0 || switched_from_provider.is_some() || fresh_per_turn;
+            let mut forced_new_chat = hop > 0
+                || switched_from_provider.is_some()
+                || fresh_per_turn
+                || mode_switched_new_chat;
             if forced_new_chat {
                 if let Some(sk) = assistant_session_key.as_deref() {
                     self.assistant_sessions.reset(sk);
@@ -2035,6 +2068,7 @@ impl WebTurnEngine {
                     },
                     force_reload_conversation: force_reload_next,
                     assistant_mode: is_assistant,
+                    use_saved_chats: effective_use_saved_chats,
                 };
                 force_reload_next = false;
 
@@ -4970,6 +5004,210 @@ mod tests {
         assert!(sent[2].1.prompt.contains("claude"));
         assert!(sent[2].1.prompt.contains("Claude vừa chốt kiến trúc A"));
         assert!(sent[2].1.prompt.contains("Chốt lại hướng triển khai"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn toggling_use_saved_chats_switches_between_saved_and_ephemeral_with_handoff() {
+        struct ModeCaptureProvider {
+            id: ProviderId,
+            origin: &'static str,
+            seq: AtomicUsize,
+            captured: Arc<Mutex<Vec<(ProviderId, WebTextTurnInput)>>>,
+        }
+        #[async_trait]
+        impl WebTextTurnProvider for ModeCaptureProvider {
+            fn provider_id(&self) -> ProviderId {
+                self.id
+            }
+            fn origin_url(&self) -> &'static str {
+                self.origin
+            }
+            async fn run_text_turn(
+                &self,
+                surface: &AcquiredSurfaceDescriptor,
+                input: WebTextTurnInput,
+            ) -> Result<WebTextTurnOutput, HubError> {
+                let n = self.seq.fetch_add(1, Ordering::SeqCst);
+                let out_cid = if input.use_saved_chats {
+                    format!("saved_{}_{n}", self.id.as_slug())
+                } else {
+                    input.existing_conversation_id.clone().unwrap_or_else(|| {
+                        hub_core::format_ephemeral_conversation_id(
+                            self.id,
+                            &surface.surface_id,
+                            &format!("nonce{n}"),
+                        )
+                    })
+                };
+                self.captured.lock().unwrap().push((self.id, input));
+                Ok(WebTextTurnOutput {
+                    raw_response: format!("[[RESP]]OK #{n}[[/RESP]]"),
+                    conversation_id: Some(out_cid),
+                    extraction_source: "mock".into(),
+                    elapsed_ms: 5,
+                    timing: Default::default(),
+                })
+            }
+        }
+
+        let tmp = std::env::temp_dir().join(format!(
+            "codex-hub-temp-mode-switch-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let profiles = ProfileStore::new(&tmp);
+        profiles
+            .create_profile(ProviderId::ChatGpt, "p1", None)
+            .expect("gpt");
+        profiles
+            .create_profile(ProviderId::M365Copilot, "p1", None)
+            .expect("m365");
+        let limits = LimitStore::new(&tmp);
+        let failover =
+            ProfileFailoverCoordinator::new(profiles, limits.clone(), FailoverSettings::default());
+        let engine = WebTurnEngine::new(
+            Arc::new(DummyHost),
+            failover,
+            limits,
+            ModelCatalogStore::new(&tmp),
+            TelemetryStore::new(&tmp),
+            TurnEngineConfig {
+                use_saved_chats: false,
+                ..TurnEngineConfig::default()
+            },
+        );
+        engine.register_text_provider(Arc::new(ModeCaptureProvider {
+            id: ProviderId::ChatGpt,
+            origin: "https://chatgpt.com",
+            seq: AtomicUsize::new(0),
+            captured: Arc::clone(&captured),
+        }));
+        engine.register_text_provider(Arc::new(ModeCaptureProvider {
+            id: ProviderId::M365Copilot,
+            origin: "https://m365.cloud.microsoft",
+            seq: AtomicUsize::new(0),
+            captured: Arc::clone(&captured),
+        }));
+
+        // Lượt 1: ChatGPT ephemeral (use_saved_chats = false).
+        let req1 = hub_protocol::CodexPayloadNormalizer::normalize(&json!({
+            "model": "chatgpt/auto",
+            "metadata": { "thread_id": "assistant:thr-eph" },
+            "input": "Nhớ mã EPH-123"
+        }))
+        .expect("norm1");
+        engine
+            .execute_turn(
+                TurnExecutionRequest {
+                    turn_id: "t-eph-1".into(),
+                    normalized: req1,
+                    explicit_profile_id: None,
+                    reasoning_effort: None,
+                    retain_surface: true,
+                    raw_passthrough: false,
+                    client_type: TurnClientType::Assistant,
+                },
+                None,
+            )
+            .await
+            .expect("turn 1 ok");
+
+        // Lượt 2: ChatGPT ephemeral tiếp theo -> giữ nguyên ID ephemeral từ lượt 1.
+        let req2 = hub_protocol::CodexPayloadNormalizer::normalize(&json!({
+            "model": "chatgpt/auto",
+            "metadata": { "thread_id": "assistant:thr-eph" },
+            "input": "Mã vừa rồi là gì?"
+        }))
+        .expect("norm2");
+        engine
+            .execute_turn(
+                TurnExecutionRequest {
+                    turn_id: "t-eph-2".into(),
+                    normalized: req2,
+                    explicit_profile_id: None,
+                    reasoning_effort: None,
+                    retain_surface: true,
+                    raw_passthrough: false,
+                    client_type: TurnClientType::Assistant,
+                },
+                None,
+            )
+            .await
+            .expect("turn 2 ok");
+
+        // Lượt 3: Gạt nóng use_saved_chats = true -> tự xóa ID ephemeral và bơm handoff.
+        engine.set_use_saved_chats(true);
+        let mut req3 = hub_protocol::CodexPayloadNormalizer::normalize(&json!({
+            "model": "chatgpt/auto",
+            "metadata": { "thread_id": "assistant:thr-eph" },
+            "input": "Chuyển sang saved mode"
+        }))
+        .expect("norm3");
+        req3.prior_history = vec![hub_core::NormalizedTurn {
+            id: Some("1".into()),
+            role: hub_core::NormalizedTurnRole::User,
+            content: "Nhớ mã EPH-123".into(),
+            tool_name: None,
+            call_id: None,
+            is_user_text: true,
+        }];
+        engine
+            .execute_turn(
+                TurnExecutionRequest {
+                    turn_id: "t-eph-3".into(),
+                    normalized: req3,
+                    explicit_profile_id: None,
+                    reasoning_effort: None,
+                    retain_surface: true,
+                    raw_passthrough: false,
+                    client_type: TurnClientType::Assistant,
+                },
+                None,
+            )
+            .await
+            .expect("turn 3 ok");
+
+        // Lượt 4: Tắt lại use_saved_chats = false nhưng gọi M365Copilot -> vẫn effective use_saved_chats = true.
+        engine.set_use_saved_chats(false);
+        let req4 = hub_protocol::CodexPayloadNormalizer::normalize(&json!({
+            "model": "m365/auto",
+            "metadata": { "thread_id": "assistant:thr-m365" },
+            "input": "Xin chào M365"
+        }))
+        .expect("norm4");
+        engine
+            .execute_turn(
+                TurnExecutionRequest {
+                    turn_id: "t-eph-4".into(),
+                    normalized: req4,
+                    explicit_profile_id: None,
+                    reasoning_effort: None,
+                    retain_surface: true,
+                    raw_passthrough: false,
+                    client_type: TurnClientType::Assistant,
+                },
+                None,
+            )
+            .await
+            .expect("turn 4 ok");
+
+        let sent = captured.lock().unwrap().clone();
+        assert_eq!(sent.len(), 4);
+        assert!(!sent[0].1.use_saved_chats);
+        assert_eq!(sent[0].1.existing_conversation_id, None);
+        assert!(!sent[1].1.use_saved_chats);
+        assert!(sent[1]
+            .1
+            .existing_conversation_id
+            .as_deref()
+            .is_some_and(|cid| cid.starts_with("ephemeral:chatgpt:")));
+        assert!(sent[2].1.use_saved_chats);
+        assert_eq!(sent[2].1.existing_conversation_id, None);
+        assert!(sent[2].1.prompt.contains("Nhớ mã EPH-123"));
+        assert_eq!(sent[3].0, ProviderId::M365Copilot);
+        assert!(sent[3].1.use_saved_chats);
 
         let _ = fs::remove_dir_all(&tmp);
     }

@@ -612,6 +612,8 @@ const MESSAGES = {
     "settings.maxConcurrentTurnsOpt4": "4 — Tối đa 4 lượt (rủi ro cao)",
     "settings.showBrowserDuringTurns": "Hiện cửa sổ trình duyệt khi đang chạy lượt",
     "settings.useSavedChats": "Lưu lịch sử hội thoại trên nền tảng web",
+    "settings.useSavedChatsDesc":
+      "Khi tắt, tự động dùng Cuộc trò chuyện tạm thời / Ẩn danh trên ChatGPT, Claude và Gemini (không lưu vào lịch sử web, vẫn lưu đầy đủ trong Codex Hub).",
     "settings.expBiggerContext": "Mở rộng giới hạn ngữ cảnh (thử nghiệm)",
     "settings.expSkillAttachments": "Đính kèm kỹ năng dạng tệp (thử nghiệm)",
     "settings.expFreshConversation": "Mở hội thoại web mới cho mỗi lượt (thử nghiệm)",
@@ -1418,6 +1420,8 @@ const MESSAGES = {
     "settings.maxConcurrentTurnsOpt4": "4 — Max 4 turns (high risk)",
     "settings.showBrowserDuringTurns": "Show browser window while running turns",
     "settings.useSavedChats": "Keep chat history on web platforms",
+    "settings.useSavedChatsDesc":
+      "When off, automatically uses Temporary / Incognito Chat on ChatGPT, Claude, and Gemini (keeps your web sidebar clean while saving history locally in Codex Hub).",
     "settings.expBiggerContext": "Bigger context window (experimental)",
     "settings.expSkillAttachments": "Attach skills as files (experimental)",
     "settings.expFreshConversation": "Fresh web conversation per turn (experimental)",

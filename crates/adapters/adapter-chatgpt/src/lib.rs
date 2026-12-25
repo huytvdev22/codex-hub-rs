@@ -4,6 +4,7 @@
 pub mod model_discovery;
 pub(crate) mod saved_mode;
 pub mod selectors;
+pub(crate) mod temporary_mode;
 pub(crate) mod turn_steps;
 
 pub use model_discovery::{
@@ -781,7 +782,11 @@ impl WebTextTurnProvider for ChatGptAdapter {
         input: WebTextTurnInput,
         phase_sink: Option<Arc<dyn TurnPhaseSink>>,
     ) -> Result<WebTextTurnOutput, HubError> {
-        saved_mode::run_saved_turn(self, surface, input, phase_sink.as_deref()).await
+        if input.use_saved_chats {
+            saved_mode::run_saved_turn(self, surface, input, phase_sink.as_deref()).await
+        } else {
+            temporary_mode::run_temporary_turn(self, surface, input, phase_sink.as_deref()).await
+        }
     }
 }
 

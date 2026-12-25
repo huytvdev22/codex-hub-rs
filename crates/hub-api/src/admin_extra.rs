@@ -579,6 +579,7 @@ pub async fn admin_update_settings(
             state
                 .engine
                 .set_fresh_conversation_per_turn(cfg.experimental_fresh_conversation_per_turn);
+            state.engine.set_use_saved_chats(cfg.use_saved_chats);
             if let Some(host) = &state.chrome_host {
                 host.set_browser_engine(cfg.browser_engine).await;
                 host.update_low_resource(cfg.low_resource.clone()).await;

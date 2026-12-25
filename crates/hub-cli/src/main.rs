@@ -468,6 +468,7 @@ fn build_gemini_runtime(
     let max_per_profile = hub_config.max_concurrent_turns_per_profile.clamp(1, 4);
     let effective_headed = headed || hub_config.show_browser_during_turns;
     let fresh_per_turn = hub_config.experimental_fresh_conversation_per_turn;
+    let use_saved_chats = hub_config.use_saved_chats;
     let host = Arc::new(ManagedChromeHost::new(ManagedChromeHostConfig::new(
         hub_home, hub_config,
     )));
@@ -488,6 +489,7 @@ fn build_gemini_runtime(
             },
             max_concurrent_turns_per_profile: max_per_profile,
             fresh_conversation_per_turn: fresh_per_turn,
+            use_saved_chats,
             ..TurnEngineConfig::default()
         },
     ));

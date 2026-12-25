@@ -225,7 +225,7 @@ const SEARCH_INDEX: SearchIndexEntry[] = [
     titleEn: "Show browser & Saved web chats",
     descVi: "Hiển thị cửa sổ khi chạy lượt, lưu chat trên web",
     descEn: "Show browser window during turns, keep web history",
-    keywords: "show browser saved chats lich su web",
+    keywords: "show browser saved chats lich su web temporary incognito chat tam thoi an danh",
   },
   {
     section: "browser",
@@ -1321,7 +1321,10 @@ export function SettingsPage({
                     />
                   </SettingRow>
 
-                  <SettingRow title={t("settings.useSavedChats")}>
+                  <SettingRow
+                    title={t("settings.useSavedChats")}
+                    desc={t("settings.useSavedChatsDesc")}
+                  >
                     <ToggleSwitch
                       checked={settings.useSavedChats ?? true}
                       label={t("settings.useSavedChats")}

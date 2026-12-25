@@ -41,6 +41,60 @@ pub struct AcquiredSurfaceDescriptor {
     pub acquire_ms: u64,
 }
 
+fn default_true() -> bool {
+    true
+}
+
+/// Tiền tố định danh phiên Temporary / Incognito Chat gắn với một surface WebView/tab cụ thể.
+pub const EPHEMERAL_CONVERSATION_ID_PREFIX: &str = "ephemeral:";
+
+/// Kiểm tra provider có hỗ trợ chế độ Cuộc trò chuyện tạm thời / Ẩn danh chính thức trên web hay không.
+pub fn provider_supports_ephemeral_web_chat(provider: ProviderId) -> bool {
+    matches!(
+        provider,
+        ProviderId::ChatGpt | ProviderId::Claude | ProviderId::Gemini
+    )
+}
+
+/// Kiểm tra `id` có phải định danh phiên Temporary / Incognito Chat hay không.
+pub fn is_ephemeral_conversation_id(id: &str) -> bool {
+    id.trim().starts_with(EPHEMERAL_CONVERSATION_ID_PREFIX)
+}
+
+/// Sinh mã nonce ngẫu nhiên gắn lên `window.__codexHubEphemeralNonce` của DOM phiên tạm.
+pub fn generate_ephemeral_dom_nonce() -> String {
+    uuid::Uuid::new_v4().simple().to_string()
+}
+
+/// Tạo định danh phiên tạm tách biệt hoàn toàn với UUID/slug lịch sử thật của nền tảng web.
+pub fn format_ephemeral_conversation_id(
+    provider: ProviderId,
+    surface_id: &str,
+    dom_nonce: &str,
+) -> String {
+    format!(
+        "{EPHEMERAL_CONVERSATION_ID_PREFIX}{}:{}:{}",
+        provider.as_slug(),
+        surface_id.trim(),
+        dom_nonce.trim()
+    )
+}
+
+/// Phân tách `(surface_id, dom_nonce)` từ định danh phiên tạm nếu đúng tiền tố & `expected_provider`.
+pub fn parse_ephemeral_conversation_id(
+    id: &str,
+    expected_provider: ProviderId,
+) -> Option<(&str, &str)> {
+    let rest = id.trim().strip_prefix(EPHEMERAL_CONVERSATION_ID_PREFIX)?;
+    let prefix = format!("{}:", expected_provider.as_slug());
+    let after_provider = rest.strip_prefix(&prefix)?;
+    let (surface_id, nonce) = after_provider.rsplit_once(':')?;
+    if surface_id.is_empty() || nonce.is_empty() {
+        return None;
+    }
+    Some((surface_id, nonce))
+}
+
 /// Yêu cầu gửi một prompt text xuống Web AI provider.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -56,6 +110,8 @@ pub struct WebTextTurnInput {
     pub force_reload_conversation: bool,
     #[serde(default)]
     pub assistant_mode: bool,
+    #[serde(default = "default_true")]
+    pub use_saved_chats: bool,
 }
 
 /// Phân rã thời gian đo thật bên trong từng adapter khi thực thi một turn.
@@ -315,4 +371,42 @@ pub trait SpeechSynthesisProvider: Send + Sync {
         surface: &AcquiredSurfaceDescriptor,
         input: SpeechTurnInput,
     ) -> Result<SpeechTurnOutput, HubError>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_and_parses_ephemeral_conversation_ids_safely() {
+        assert!(provider_supports_ephemeral_web_chat(ProviderId::ChatGpt));
+        assert!(provider_supports_ephemeral_web_chat(ProviderId::Claude));
+        assert!(provider_supports_ephemeral_web_chat(ProviderId::Gemini));
+        assert!(!provider_supports_ephemeral_web_chat(
+            ProviderId::M365Copilot
+        ));
+        assert!(!provider_supports_ephemeral_web_chat(ProviderId::AiStudio));
+        assert!(!provider_supports_ephemeral_web_chat(ProviderId::DuckAi));
+
+        let cid = format_ephemeral_conversation_id(ProviderId::ChatGpt, "wv:tab:1", "abc123def");
+        assert_eq!(cid, "ephemeral:chatgpt:wv:tab:1:abc123def");
+        assert!(is_ephemeral_conversation_id(&cid));
+        assert_eq!(
+            parse_ephemeral_conversation_id(&cid, ProviderId::ChatGpt),
+            Some(("wv:tab:1", "abc123def"))
+        );
+        assert_eq!(
+            parse_ephemeral_conversation_id(&cid, ProviderId::Claude),
+            None
+        );
+        assert_eq!(
+            parse_ephemeral_conversation_id("ephemeral:chatgpt::abc", ProviderId::ChatGpt),
+            None
+        );
+        assert_eq!(
+            parse_ephemeral_conversation_id("ephemeral:chatgpt:sid:", ProviderId::ChatGpt),
+            None
+        );
+        assert!(!is_ephemeral_conversation_id("67f8a9b0-saved-uuid"));
+    }
 }

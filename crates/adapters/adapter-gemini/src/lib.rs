@@ -9,6 +9,7 @@ pub mod model_discovery;
 pub mod observer;
 pub(crate) mod saved_mode;
 pub mod selectors;
+pub(crate) mod temporary_mode;
 pub(crate) mod turn_steps;
 pub mod url;
 pub mod usage_limit;
@@ -197,16 +198,29 @@ impl WebTextTurnProvider for GeminiAdapter {
         let turn_start = Instant::now();
         let (session, cdp_connect_ms) = self.get_or_connect_session(surface).await?;
 
-        let result = saved_mode::run_saved_turn_on_session(
-            self,
-            &session,
-            turn_start,
-            cdp_connect_ms,
-            surface,
-            input,
-            phase_sink.as_deref(),
-        )
-        .await;
+        let result = if input.use_saved_chats {
+            saved_mode::run_saved_turn_on_session(
+                self,
+                &session,
+                turn_start,
+                cdp_connect_ms,
+                surface,
+                input,
+                phase_sink.as_deref(),
+            )
+            .await
+        } else {
+            temporary_mode::run_temporary_turn_on_session(
+                self,
+                &session,
+                turn_start,
+                cdp_connect_ms,
+                surface,
+                input,
+                phase_sink.as_deref(),
+            )
+            .await
+        };
         if let Err(err) = &result {
             if matches!(
                 err,
@@ -1045,6 +1059,7 @@ mod tests {
                     fallback_prompt_without_documents: None,
                     force_reload_conversation: false,
                     assistant_mode: false,
+                    use_saved_chats: true,
                 },
             )
             .await
@@ -1732,6 +1747,7 @@ mod tests {
                     fallback_prompt_without_documents: None,
                     force_reload_conversation: false,
                     assistant_mode: false,
+                    use_saved_chats: true,
                 },
             )
             .await
@@ -1752,6 +1768,7 @@ mod tests {
                     fallback_prompt_without_documents: None,
                     force_reload_conversation: false,
                     assistant_mode: false,
+                    use_saved_chats: true,
                 },
             )
             .await
@@ -1917,6 +1934,7 @@ mod tests {
                     fallback_prompt_without_documents: None,
                     force_reload_conversation: false,
                     assistant_mode: false,
+                    use_saved_chats: true,
                 },
             )
             .await
@@ -2081,6 +2099,7 @@ mod tests {
                     fallback_prompt_without_documents: None,
                     force_reload_conversation: false,
                     assistant_mode: false,
+                    use_saved_chats: true,
                 },
             )
             .await
