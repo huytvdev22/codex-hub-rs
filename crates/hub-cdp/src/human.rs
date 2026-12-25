@@ -258,6 +258,11 @@ const __detectEditorKind = (el) => {
     if (el.classList && (el.classList.contains('ql-editor') || Boolean(el.closest && el.closest('rich-textarea')))) {
       return 'quill';
     }
+    if ((el.classList && el.classList.contains('ProseMirror'))
+      || (el.getAttribute && el.getAttribute('data-testid') === 'chat-input')
+      || Boolean(el.closest && el.closest('.ProseMirror'))) {
+      return 'prosemirror';
+    }
     return 'contenteditable';
   }
   return 'other';
@@ -796,7 +801,10 @@ impl HumanInteractionDriver {
             .map_err(|e| HubError::Internal(format!("Serialize selector lỗi: {e}")))?;
         let helper = js_resolve_visible_element_helper();
 
-        if state.editor_kind == "contenteditable" {
+        if matches!(
+            state.editor_kind.as_str(),
+            "contenteditable" | "prosemirror"
+        ) {
             // Focus phần tử hiển thị rồi dùng trusted CDP `selectAll` + chờ `selectionchange` + `Backspace`
             // để React Lexical xóa đúng `EditorState` nội bộ (tránh cộng dồn +10 chars hoặc nhân đôi 2x).
             let focus_js = format!(
@@ -1063,24 +1071,12 @@ impl HumanInteractionDriver {
             return Ok(());
         }
 
-        if state.editor_kind == "quill" || state.editor_kind == "contenteditable" {
+        if matches!(
+            state.editor_kind.as_str(),
+            "quill" | "prosemirror" | "contenteditable"
+        ) {
             let char_count = text.chars().count();
-            let strategies: &[(&str, u64)] = if state.editor_kind == "quill" {
-                &[
-                    ("quill_fragment", 60),
-                    ("exec_command_insert", 60),
-                    ("paste_event", 80),
-                    ("raw_text_content", 30),
-                ]
-            } else {
-                // Trên non-Quill contenteditable (vd React Lexical của Gemini mới), ưu tiên `paste_event`
-                // trước `execCommand('insertText')` để không bị mất ký tự cuối khi dán văn bản dài.
-                &[
-                    ("paste_event", 100),
-                    ("exec_command_insert", 80),
-                    ("raw_text_content", 40),
-                ]
-            };
+            let strategies = contenteditable_fallback_strategies(&state.editor_kind);
 
             for (strat, base_wait_ms) in strategies {
                 // Luôn xóa sạch trước mỗi lớp fallback để tuyệt đối không nối đuôi `head+tail` hay nhân đôi `2x`.
@@ -1098,6 +1094,31 @@ impl HumanInteractionDriver {
         }
 
         Ok(())
+    }
+}
+
+fn contenteditable_fallback_strategies(editor_kind: &str) -> &'static [(&'static str, u64)] {
+    match editor_kind {
+        "quill" => &[
+            ("quill_fragment", 60),
+            ("exec_command_insert", 60),
+            ("paste_event", 80),
+            ("raw_text_content", 30),
+        ],
+        // ProseMirror (Claude / ChatGPT): tránh bắn `paste` trước vì Claude tự biến paste dài thành chip `Pasted · N lines`
+        // khiến composer rỗng và gây lặp gửi 2–3 bản prompt.
+        "prosemirror" => &[
+            ("exec_command_insert", 80),
+            ("raw_text_content", 40),
+            ("paste_event", 100),
+        ],
+        // Trên non-Quill/non-ProseMirror contenteditable (vd React Lexical của Gemini mới), ưu tiên `paste_event`
+        // trước `execCommand('insertText')` để không bị mất ký tự cuối khi dán văn bản dài.
+        _ => &[
+            ("paste_event", 100),
+            ("exec_command_insert", 80),
+            ("raw_text_content", 40),
+        ],
     }
 }
 
@@ -1274,5 +1295,27 @@ mod tests {
         assert_eq!(contenteditable_settle_wait_ms(80, 2_001), 200);
         assert_eq!(contenteditable_settle_wait_ms(100, 10_000), 220);
         assert_eq!(contenteditable_settle_wait_ms(100, 17_943), 360);
+    }
+
+    #[test]
+    fn prioritizes_exec_command_for_prosemirror_and_paste_for_lexical() {
+        assert_eq!(
+            contenteditable_fallback_strategies("prosemirror")
+                .first()
+                .map(|s| s.0),
+            Some("exec_command_insert")
+        );
+        assert_eq!(
+            contenteditable_fallback_strategies("contenteditable")
+                .first()
+                .map(|s| s.0),
+            Some("paste_event")
+        );
+        assert_eq!(
+            contenteditable_fallback_strategies("quill")
+                .first()
+                .map(|s| s.0),
+            Some("quill_fragment")
+        );
     }
 }

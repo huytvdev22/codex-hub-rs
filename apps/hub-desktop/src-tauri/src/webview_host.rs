@@ -1849,9 +1849,12 @@ fn build_webview_insert_text_js(text_json: &str) -> String {
   const expectedVisGain = normVisible(text).length;
   const minGain = expectedVisGain > 0 ? Math.min(expectedVisGain, 16) : 0;
   const isQuill = Boolean(el.classList && el.classList.contains('ql-editor')) || Boolean(el.closest && el.closest('rich-textarea'));
-  // Với React Lexical (non-Quill) khi chèn văn bản dài / nhiều dòng, ưu tiên `paste` trước `execCommand`
-  // để tránh rơi ký tự khi editor reconcile. Chuỗi ngắn / Quill giữ nguyên thứ tự Fix 085.
-  const preferPasteFirst = !isQuill && (expectedVisGain >= 500 || (text.includes('\n') && expectedVisGain >= 120));
+  const isProseMirror = Boolean(el.classList && el.classList.contains('ProseMirror'))
+    || (el.getAttribute && el.getAttribute('data-testid') === 'chat-input')
+    || Boolean(el.closest && el.closest('.ProseMirror'));
+  // Với React Lexical (non-Quill, non-ProseMirror) khi chèn văn bản dài / nhiều dòng, ưu tiên `paste` trước `execCommand`
+  // để tránh rơi ký tự khi editor reconcile. ProseMirror (Claude/ChatGPT) dùng `execCommand` trước để tránh biến thành thẻ Pasted.
+  const preferPasteFirst = !isQuill && !isProseMirror && (expectedVisGain >= 500 || (text.includes('\n') && expectedVisGain >= 120));
   const tryExec = () => {{
     let execOk = false;
     try {{ execOk = Boolean(document.execCommand('insertText', false, text)); }} catch {{}}
@@ -2002,7 +2005,8 @@ mod tests {
         assert!(js.contains(
             "const isQuill = Boolean(el.classList && el.classList.contains('ql-editor'))"
         ));
-        assert!(js.contains("const preferPasteFirst = !isQuill && (expectedVisGain >= 500 || (text.includes('\\n') && expectedVisGain >= 120));"));
+        assert!(js.contains("const isProseMirror ="));
+        assert!(js.contains("const preferPasteFirst = !isQuill && !isProseMirror && (expectedVisGain >= 500 || (text.includes('\\n') && expectedVisGain >= 120));"));
         assert!(js.contains("range.collapse(false);"));
     }
 }
