@@ -6,6 +6,7 @@ pub mod downloads;
 pub mod files;
 pub mod human;
 pub mod network;
+pub mod response_poll;
 pub mod session;
 pub mod verified_click;
 pub mod webview_bridge;
@@ -25,6 +26,11 @@ pub use human::{
     InsertTextOptions, PromptInsertMode, SplitMix64,
 };
 pub use network::{GenerationNetworkTracker, NetworkTrackerSnapshot};
+pub use response_poll::{
+    eval_poll_json_object, is_new_assistant_response, poll_dom_response, DomPollConfig,
+    DomPollDecision, DomPollLoopHints, DomPollProbeOutcome, DomPollStateMachine, DomPollStep,
+    DomTurnBaseline, DomTurnProgress, EvalPollError,
+};
 pub use session::{CdpPageSession, MouseEventInput};
 pub use verified_click::{
     build_click_point_probe_js, ClickPoint, VerifiedCdpClick, VerifiedClickOutcome,

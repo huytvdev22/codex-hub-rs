@@ -2,6 +2,63 @@
 
 use htmd::convert;
 
+fn is_valid_code_open_after(lower: &str, after_tag: usize) -> bool {
+    lower
+        .as_bytes()
+        .get(after_tag)
+        .is_some_and(|b| matches!(b, b'>' | b' ' | b'\t' | b'\n' | b'\r'))
+}
+
+fn count_exact_code_open_tags(lower: &str) -> usize {
+    let mut count = 0usize;
+    let mut idx = 0usize;
+    while let Some(rel) = lower[idx..].find("<code") {
+        let pos = idx + rel;
+        let after = pos + 5;
+        if is_valid_code_open_after(lower, after) {
+            count += 1;
+        }
+        idx = after;
+    }
+    count
+}
+
+fn find_next_exact_code_open(lower: &str, start: usize) -> Option<usize> {
+    let mut idx = start;
+    while let Some(rel) = lower[idx..].find("<code") {
+        let pos = idx + rel;
+        let after = pos + 5;
+        if is_valid_code_open_after(lower, after) {
+            return Some(pos);
+        }
+        idx = after;
+    }
+    None
+}
+
+fn compute_safe_code_fence(code_text: &str) -> String {
+    let mut max_run = 0usize;
+    let mut cur_run = 0usize;
+    for b in code_text.bytes() {
+        if b == b'`' {
+            cur_run += 1;
+            if cur_run > max_run {
+                max_run = cur_run;
+            }
+        } else {
+            cur_run = 0;
+        }
+    }
+    let mut fence_len = 3usize.max(max_run + 1);
+    if code_text.contains("```")
+        || code_text.contains("[[RESP]]")
+        || code_text.contains("[[/RESP]]")
+    {
+        fence_len = fence_len.max(4);
+    }
+    "`".repeat(fence_len)
+}
+
 /// Tiền xử lý các khối `<pre>...</pre>` có bọc header/div quanh `<code>` (mẫu ChatGPT Web `</> Markdown`)
 /// để `htmd` không đánh rơi dấu xuống dòng `\n` hoặc biến codeblock thành 1 dòng inline code.
 fn normalize_pre_code_blocks_for_htmd(html: &str) -> String {
@@ -37,12 +94,12 @@ fn normalize_pre_code_blocks_for_htmd(html: &str) -> String {
         out.push_str(&html[cursor..pre_start]);
         cursor = pre_end;
 
-        // Nếu bên trong có nhiều hơn 1 khối `<code` (ví dụ `<pre>` phức tạp chứa nhiều snippet), giữ nguyên cho `htmd`.
-        if pre_inner_lower.matches("<code").count() != 1 {
+        // Chỉ đếm đúng thẻ `<code>` (loại trừ `<code-block>`, `<code-block-header>`...).
+        if count_exact_code_open_tags(pre_inner_lower) != 1 {
             out.push_str(&html[pre_start..pre_end]);
             continue;
         }
-        let Some(code_rel) = pre_inner_lower.find("<code") else {
+        let Some(code_rel) = find_next_exact_code_open(pre_inner_lower, 0) else {
             out.push_str(&html[pre_start..pre_end]);
             continue;
         };
@@ -66,21 +123,77 @@ fn normalize_pre_code_blocks_for_htmd(html: &str) -> String {
                 String::new()
             }
         });
-        let fence = if code_text.contains("```") || code_text.contains("[[RESP]]") {
-            "````"
-        } else {
-            "```"
-        };
+        let fence = compute_safe_code_fence(&code_text);
         // Đặt marker tạm để giữ nguyên 100% newline và tránh `htmd` escape dấu backtick.
         out.push_str("<p>");
-        out.push_str(fence);
+        out.push_str(&fence);
         out.push_str(&lang);
         out.push('\n');
         out.push_str(&escape_html_for_htmd_literal(&code_text));
         if !code_text.ends_with('\n') {
             out.push('\n');
         }
-        out.push_str(fence);
+        out.push_str(&fence);
+        out.push_str("</p>");
+    }
+
+    out.push_str(&html[cursor..]);
+    out
+}
+
+/// Chuẩn hóa các khối `<code>...</code>` nhiều dòng không nằm trong `<pre>` (ví dụ khung
+/// `div.contain-inline-size > ... > code.whitespace-pre!.language-markdown` của ChatGPT Web).
+fn normalize_multiline_code_blocks_for_htmd(html: &str) -> String {
+    if !html.contains("<code") && !html.contains("<CODE") {
+        return html.to_string();
+    }
+    let lower = html.to_ascii_lowercase();
+    let mut out = String::with_capacity(html.len());
+    let mut cursor = 0usize;
+
+    while let Some(code_start) = find_next_exact_code_open(&lower, cursor) {
+        let code_after = code_start + 5;
+        let Some(gt_rel) = lower[code_after..].find('>') else {
+            break;
+        };
+        let open_end = code_after + gt_rel + 1;
+        let Some(close_rel) = lower[open_end..].find("</code>") else {
+            break;
+        };
+        let code_end = open_end + close_rel + 7;
+        let open_tag = &html[code_start..open_end];
+        let open_tag_lower = &lower[code_start..open_end];
+        let code_raw_html = &html[open_end..open_end + close_rel];
+        let code_text = strip_html_tags_and_decode_entities(code_raw_html);
+        let has_code_hint =
+            open_tag_lower.contains("language-") || open_tag_lower.contains("whitespace-pre");
+        let has_resp = code_text.contains("[[RESP]]") || code_text.contains("[[/RESP]]");
+        let should_promote = code_text.contains('\n') || (has_code_hint && has_resp);
+
+        out.push_str(&html[cursor..code_start]);
+        cursor = code_end;
+
+        if !should_promote {
+            out.push_str(&html[code_start..code_end]);
+            continue;
+        }
+        let lang = extract_code_lang_from_open_tag(open_tag).unwrap_or_else(|| {
+            if has_resp {
+                "markdown".to_string()
+            } else {
+                String::new()
+            }
+        });
+        let fence = compute_safe_code_fence(&code_text);
+        out.push_str("<p>");
+        out.push_str(&fence);
+        out.push_str(&lang);
+        out.push('\n');
+        out.push_str(&escape_html_for_htmd_literal(&code_text));
+        if !code_text.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str(&fence);
         out.push_str("</p>");
     }
 
@@ -178,7 +291,8 @@ fn escape_html_for_htmd_literal(text: &str) -> String {
 
 /// Bọc trực tiếp các khối codeblock `<pre>...</pre>` bằng placeholder để `htmd` không escape ký tự đặc biệt.
 fn convert_html_preserving_pre_blocks(html: &str) -> String {
-    let normalized = normalize_pre_code_blocks_for_htmd(html);
+    let pre_normalized = normalize_pre_code_blocks_for_htmd(html);
+    let normalized = normalize_multiline_code_blocks_for_htmd(&pre_normalized);
     let mut placeholders: Vec<(String, String)> = Vec::new();
     let mut out = String::with_capacity(normalized.len());
     let mut cursor = 0usize;
@@ -190,17 +304,30 @@ fn convert_html_preserving_pre_blocks(html: &str) -> String {
             .bytes()
             .take_while(|&b| b == b'`')
             .count();
-        if !(3..=4).contains(&ticks) {
+        if ticks < 3 {
             out.push_str(&normalized[cursor..open_end]);
             cursor = open_end;
             continue;
         }
-        let close_needle = format!("{}</p>", "`".repeat(ticks));
-        let Some(close_rel) = normalized[open_end..].find(&close_needle) else {
+        let fence_close = format!("{}</p>", "`".repeat(ticks));
+        let close_nl = format!("\n{fence_close}");
+        let (close_rel, has_leading_nl) = if let Some(pos) = normalized[open_end..].find(&close_nl)
+        {
+            (pos, true)
+        } else if let Some(pos) = normalized[open_end..].find(&fence_close) {
+            (pos, false)
+        } else {
             break;
         };
-        let end = open_end + close_rel + close_needle.len();
-        let raw_block_escaped = &normalized[open_end..open_end + close_rel + ticks];
+        let end = open_end
+            + close_rel
+            + if has_leading_nl {
+                close_nl.len()
+            } else {
+                fence_close.len()
+            };
+        let raw_end = open_end + close_rel + if has_leading_nl { 1 } else { 0 } + ticks;
+        let raw_block_escaped = &normalized[open_end..raw_end];
         let raw_block = strip_html_tags_and_decode_entities(raw_block_escaped);
         let token = format!("CODEXHUBPREBLOCKTOKEN{}END", placeholders.len());
         placeholders.push((token.clone(), raw_block));
@@ -305,5 +432,26 @@ Bạn vừa gửi (`mcp_1_0`).
         assert!(md.starts_with("````markdown\n[[RESP]]\n"), "md={md}");
         assert!(md.contains("\n- [ ] 1. A\n- [ ] 2. B\n"), "md={md}");
         assert!(md.ends_with("[[/RESP]]\n````"), "md={md}");
+    }
+
+    #[test]
+    fn preserves_newlines_for_non_pre_multiline_code_and_ignores_code_header_tags() {
+        let div_wrapped = concat!(
+            "<div class=\"contain-inline-size\"><div>Markdown</div>",
+            "<code class=\"whitespace-pre! language-markdown\">",
+            "[[RESP]]\n- `AGENTS.md`: A\n```js\nconsole.log(1);\n```\n[[/RESP]]",
+            "</code></div>"
+        );
+        let md = html_to_clean_markdown(div_wrapped);
+        assert!(md.contains("````markdown\n[[RESP]]\n"), "md={md}");
+        assert!(md.contains("\n- `AGENTS.md`: A\n"), "md={md}");
+        assert!(md.contains("\n```js\nconsole.log(1);\n```\n"), "md={md}");
+        assert!(md.ends_with("[[/RESP]]\n````"), "md={md}");
+
+        let header_tag = "<pre><code-block-header>Markdown</code-block-header><code class=\"language-markdown\">[[RESP]]\nDòng 1\nDòng 2\n[[/RESP]]</code></pre>";
+        let md2 = html_to_clean_markdown(header_tag);
+        assert!(md2.starts_with("````markdown\n[[RESP]]\n"), "md2={md2}");
+        assert!(md2.contains("\nDòng 1\nDòng 2\n"), "md2={md2}");
+        assert!(md2.ends_with("[[/RESP]]\n````"), "md2={md2}");
     }
 }

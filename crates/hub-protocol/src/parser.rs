@@ -602,7 +602,7 @@ fn try_unwrap_outer_fence(s: &str) -> Option<String> {
     let first_nl = s.find('\n')?;
     let first_line = s[..first_nl].trim();
     let fence_len = first_line.bytes().take_while(|&b| b == b'`').count();
-    if !(3..=4).contains(&fence_len) {
+    if fence_len < 3 {
         return None;
     }
     let lang = first_line[fence_len..].trim();
@@ -737,7 +737,7 @@ fn strip_leading_fence_before_root_open(s: &str) -> Option<String> {
     let last_line = prefix.lines().last().unwrap_or(prefix).trim();
     if last_line.starts_with('`') {
         let ticks = last_line.bytes().take_while(|&b| b == b'`').count();
-        if (1..=4).contains(&ticks) {
+        if ticks >= 1 {
             let lang = last_line[ticks..].trim();
             if lang.is_empty()
                 || lang
@@ -761,13 +761,14 @@ fn strip_leading_fence_before_root_open(s: &str) -> Option<String> {
 /// Quét cặp `[[RESP]]...[[/RESP]]` ở ngoài cùng, bỏ qua thẻ nằm trong codeblock con hoặc `apply_patch` (#228).
 fn extract_top_level_envelopes(s: &str) -> Result<Vec<String>, (WebProtocolErrorCode, String)> {
     let mut envelopes = Vec::new();
-    let lines = s.lines();
+    let lines: Vec<&str> = s.lines().collect();
     let mut active_fence: Option<(char, usize)> = None;
     let mut in_patch = false;
     let mut in_root = false;
     let mut current_root: Vec<String> = Vec::new();
 
-    for line in lines {
+    for (idx, line) in lines.iter().enumerate() {
+        let line = *line;
         let trimmed = line.trim();
 
         // Đang trong `[[RESP]]`
@@ -824,6 +825,16 @@ fn extract_top_level_envelopes(s: &str) -> Result<Vec<String>, (WebProtocolError
             continue;
         }
         if let Some(opened) = detect_opening_fence(trimmed) {
+            let next_non_empty = lines[idx + 1..]
+                .iter()
+                .map(|l| l.trim())
+                .find(|l| !l.is_empty());
+            // Nếu dòng không rỗng kế tiếp bắt đầu bằng `[[RESP]]`, đây là transport fence
+            // bọc một khối `[[RESP]]` độc lập (như trường hợp `rp_5519c2db`), không phải
+            // codeblock ví dụ thông thường — bỏ qua dòng mở để tiếp tục bắt đủ envelope.
+            if next_non_empty.is_some_and(|l| l.starts_with(RESP_OPEN)) {
+                continue;
+            }
             active_fence = Some(opened);
             continue;
         }
@@ -2496,6 +2507,69 @@ mod tests {
         assert!(matches!(
             StrictResponseParser::parse(doc_example),
             StrictWebResponseResult::FinalAnswer { .. }
+        ));
+    }
+
+    #[test]
+    fn detects_multiple_resp_envelopes_separated_by_nested_fences_rp_5519c2db() {
+        let payload = concat!(
+            "`````````markdown\n",
+            "[[RESP]]\n",
+            "Đã xác định cấu trúc dự án.\n",
+            "[[/RESP]]\n",
+            "````````markdown\n",
+            "[[RESP]]\n",
+            "[[CALL]]{\"name\":\"exec_command\",\"arguments\":{\"cmd\":\"git diff\"}}[[/CALL]]\n",
+            "[[/RESP]]\n",
+            "````````markdown\n",
+            "[[RESP]]\n",
+            "Sau khi nhận kết quả, mình sẽ review tiếp.\n",
+            "[[/RESP]]\n",
+            "`````````"
+        );
+        assert!(matches!(
+            StrictResponseParser::parse(payload),
+            StrictWebResponseResult::ProtocolError {
+                code: WebProtocolErrorCode::MultipleResponseEnvelopes,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn unwraps_single_resp_in_long_outer_fence_and_ignores_example_inside_resp() {
+        let long_fence_ok =
+            "`````````markdown\n[[RESP]]\nXin chào từ GPT-6.3 Astra!\n[[/RESP]]\n`````````";
+        match StrictResponseParser::parse(long_fence_ok) {
+            StrictWebResponseResult::FinalAnswer {
+                content,
+                has_envelope,
+                ..
+            } => {
+                assert!(has_envelope);
+                assert_eq!(content.trim(), "Xin chào từ GPT-6.3 Astra!");
+            }
+            other => panic!("Kỳ vọng FinalAnswer cho fence 9 backticks, nhận: {other:?}"),
+        }
+
+        let example_inside = concat!(
+            "````markdown\n",
+            "[[RESP]]\n",
+            "Ví dụ định dạng:\n",
+            "```markdown\n",
+            "[[RESP]]\n",
+            "Nội dung minh họa\n",
+            "[[/RESP]]\n",
+            "```\n",
+            "[[/RESP]]\n",
+            "````"
+        );
+        assert!(matches!(
+            StrictResponseParser::parse(example_inside),
+            StrictWebResponseResult::FinalAnswer {
+                has_envelope: true,
+                ..
+            }
         ));
     }
 }

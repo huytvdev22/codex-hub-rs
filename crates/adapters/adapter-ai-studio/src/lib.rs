@@ -7,7 +7,9 @@ pub mod speech;
 
 use async_trait::async_trait;
 use hub_cdp::{
-    block_downloads, CdpPageSession, CdpSessionConfig, HumanInteractionDriver,
+    block_downloads, eval_poll_json_object, is_new_assistant_response, poll_dom_response,
+    CdpPageSession, CdpSessionConfig, DomPollConfig, DomPollProbeOutcome, DomPollStep,
+    DomTurnBaseline, DomTurnProgress, EvalPollError, HumanInteractionDriver,
     HumanInteractionProfileName, InsertTextOptions, JS_SCROLL_ELEMENT_TO_BOTTOM,
 };
 use hub_core::{
@@ -607,15 +609,46 @@ impl WebTextTurnProvider for AiStudioAdapter {
         let live_sel_json =
             serde_json::to_string(AI_STUDIO_LIVE_STATUS).unwrap_or_else(|_| "\"\"".to_string());
 
-        let baseline_count: usize = session
-            .eval_json(
+        let baseline_val = session
+            .eval_value(
                 &format!(
-                    "(() => Array.from(document.querySelectorAll({turn_sel_json})).filter(el => !el.querySelector({thought_sel_json})).length)()"
+                    r#"(() => {{
+                        const turns = Array.from(document.querySelectorAll({turn_sel_json})).filter(el => !el.querySelector({thought_sel_json}));
+                        const nonEmpty = turns.filter(el => ((el.textContent || '').trim().length) > 0);
+                        const last = nonEmpty.length ? nonEmpty[nonEmpty.length - 1] : (turns.length ? turns[turns.length - 1] : null);
+                        const lastText = last ? String(last.textContent || '').trim() : '';
+                        const lastTurnId = last ? String(last.getAttribute('id') || last.getAttribute('data-turn-id') || '').trim() : '';
+                        const lastTextSig = lastText ? `${{lastText.length}}:${{lastText.slice(0, 64)}}:${{lastText.slice(-64)}}` : '';
+                        return {{ count: turns.length, nonEmptyCount: nonEmpty.length, lastTurnId, lastTextSig }};
+                    }})()"#
                 ),
                 Duration::from_secs(3),
             )
             .await
-            .unwrap_or(0);
+            .unwrap_or(serde_json::Value::Null);
+        let baseline = DomTurnBaseline {
+            assistant_count: baseline_val
+                .get("count")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as usize,
+            non_empty_assistant_count: baseline_val
+                .get("nonEmptyCount")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as usize,
+            assistant_turn_count: 0,
+            user_count: 0,
+            last_assistant_message_id: String::new(),
+            last_turn_id: baseline_val
+                .get("lastTurnId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            last_assistant_text_sig: baseline_val
+                .get("lastTextSig")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+        };
 
         let driver = HumanInteractionDriver::new(self.config.interaction_profile);
         if should_use_fast_dom_insert(&input.prompt) {
@@ -675,226 +708,259 @@ impl WebTextTurnProvider for AiStudioAdapter {
         let time_to_submit_ms = turn_start.elapsed().as_millis() as u64;
         notify_phase(TurnExecutionPhase::Generating);
 
-        let hard_timeout = Duration::from_millis(self.config.hard_timeout_ms);
-        let idle_timeout = Duration::from_millis(self.config.idle_timeout_ms);
-        let mut last_activity = Instant::now();
-        let mut last_len = 0usize;
-        let mut last_thought_len = 0usize;
-        let mut stable_cycles = 0u32;
-        let mut consecutive_eval_errors = 0u32;
+        let poll_config = DomPollConfig::new(
+            "AI Studio",
+            surface.profile_id.clone(),
+            turn_start,
+            Duration::from_millis(self.config.hard_timeout_ms),
+            Duration::from_millis(self.config.idle_timeout_ms),
+        );
+        let (raw_html, single_code_text) = poll_dom_response(&session, poll_config, |hints| {
+            let session = &session;
+            let baseline = &baseline;
+            let profile_id = surface.profile_id.as_str();
+            let run_sel_json = run_sel_json.as_str();
+            let stop_sel_json = stop_sel_json.as_str();
+            let live_sel_json = live_sel_json.as_str();
+            let turn_sel_json = turn_sel_json.as_str();
+            let thought_sel_json = thought_sel_json.as_str();
+            let footer_sel_json = footer_sel_json.as_str();
+            async move {
+                let should_scroll =
+                    hints.last_len == 0 || hints.last_was_generating || hints.last_len_changed;
+                let poll_js = format!(
+                    r#"(() => {{
+                        const btnCandidates = [
+                            ...Array.from(document.querySelectorAll({run_sel_json})),
+                            ...Array.from(document.querySelectorAll({stop_sel_json})),
+                            ...Array.from(document.querySelectorAll('button[aria-label*="Cancel" i]'))
+                        ];
+                        const isStopVisible = btnCandidates.some((el) => {{
+                            const r = el.getBoundingClientRect();
+                            if (r.width <= 0 && r.height <= 0) return false;
+                            const label = (
+                                el.getAttribute('aria-label') ||
+                                el.getAttribute('mattooltip') ||
+                                el.textContent ||
+                                ''
+                            ).trim().toLowerCase();
+                            return label.includes('stop') || label.includes('cancel');
+                        }});
+                        const liveText = Array.from(document.querySelectorAll({live_sel_json}))
+                            .map(el => (el.textContent || el.getAttribute('aria-label') || '').trim())
+                            .join(' ');
+                        const isLiveRunning = /running/i.test(liveText);
 
-        let (raw_html, single_code_text) = loop {
-            if turn_start.elapsed() >= hard_timeout {
-                return Err(HubError::BrowserHardTimeout {
-                    elapsed_ms: turn_start.elapsed().as_millis() as u64,
-                    message: "Quá thời gian tối đa chờ AI Studio phản hồi.".to_string(),
-                });
-            }
-            if last_activity.elapsed() >= idle_timeout {
-                return Err(HubError::BrowserIdleTimeout {
-                    elapsed_ms: last_activity.elapsed().as_millis() as u64,
-                    message: "AI Studio ngừng cập nhật quá thời gian chờ.".to_string(),
-                });
-            }
-            if session.is_closed() {
-                return Err(HubError::Upstream(
-                    "Cửa sổ/phiên trình duyệt AI Studio đã bị đóng giữa chừng.".to_string(),
-                ));
-            }
-            let poll_js = format!(
-                r#"(() => {{
-                    const btnCandidates = [
-                        ...Array.from(document.querySelectorAll({run_sel_json})),
-                        ...Array.from(document.querySelectorAll({stop_sel_json})),
-                        ...Array.from(document.querySelectorAll('button[aria-label*="Cancel" i]'))
-                    ];
-                    const isStopVisible = btnCandidates.some((el) => {{
-                        const r = el.getBoundingClientRect();
-                        if (r.width <= 0 && r.height <= 0) return false;
-                        const label = (
-                            el.getAttribute('aria-label') ||
-                            el.getAttribute('mattooltip') ||
-                            el.textContent ||
-                            ''
-                        ).trim().toLowerCase();
-                        return label.includes('stop') || label.includes('cancel');
-                    }});
-                    const liveText = Array.from(document.querySelectorAll({live_sel_json}))
-                        .map(el => (el.textContent || el.getAttribute('aria-label') || '').trim())
-                        .join(' ');
-                    const isLiveRunning = /running/i.test(liveText);
-
-                    let detectedWebError = '';
-                    const errRe = /Failed to generate content|permission denied|quota exceeded|daily limit|rate limit|service unavailable|unauthenticated|session has expired/i;
-                    for (const alertEl of document.querySelectorAll('[role="alert"], mat-snack-bar-container, simple-snack-bar')) {{
-                        const t = (alertEl.textContent || '').replace(/\s+/g, ' ').trim();
-                        if (t && errRe.test(t)) {{
-                            detectedWebError = t.slice(0, 300);
-                            break;
+                        let detectedWebError = '';
+                        const errRe = /Failed to generate content|permission denied|quota exceeded|daily limit|rate limit|service unavailable|unauthenticated|session has expired/i;
+                        for (const alertEl of document.querySelectorAll('[role="alert"], mat-snack-bar-container, simple-snack-bar')) {{
+                            const t = (alertEl.textContent || '').replace(/\s+/g, ' ').trim();
+                            if (t && errRe.test(t)) {{
+                                detectedWebError = t.slice(0, 300);
+                                break;
+                            }}
                         }}
-                    }}
 
-                    const allTurns = Array.from(document.querySelectorAll({turn_sel_json}));
-                    const thoughtTurns = allTurns.filter(el => Boolean(el.querySelector({thought_sel_json})));
-                    const thoughtLen = thoughtTurns.reduce((sum, el) => sum + ((el.textContent || '').trim().length), 0);
-                    const turns = allTurns.filter(el => !el.querySelector({thought_sel_json}));
-                    if (turns.length <= {baseline_count}) {{
-                        return {{
-                            count: turns.length,
-                            generating: isStopVisible || isLiveRunning,
-                            hasFooter: false,
-                            thoughtLen,
-                            len: 0,
-                            html: '',
-                            singleCodeText: '',
-                            detectedWebError
-                        }};
-                    }}
-                    const last = turns[turns.length - 1];
-                    {JS_SCROLL_ELEMENT_TO_BOTTOM}
-                    __codexScrollToBottom(last);
-                    const hasFooter = Boolean(last.querySelector({footer_sel_json}));
-                    const hasLoading = Boolean(last.querySelector('ms-chat-loading-indicator, [class*="loading-indicator" i]'));
-                    const clone = last.cloneNode(true);
-                    const noiseSel = [
-                        '.author-label',
-                        'h3.author-label',
-                        'ms-chat-loading-indicator',
-                        '[class*="loading-indicator" i]',
-                        'ms-thought-chunk',
-                        'mat-expansion-panel.thought-panel',
-                        '.actions',
-                        '.actions-container',
-                        '[class*="actions-container" i]',
-                        '.turn-footer',
-                        'ms-turn-footer',
-                        '[class*="turn-footer" i]',
-                        '.turn-information',
-                        '.turn-actions',
-                        'ms-chat-turn-options',
-                        'ms-code-block mat-expansion-panel-header',
-                        '.code-block-header',
-                        '[class*="code-block-decoration" i]',
-                        'button',
-                        'mat-icon',
-                        '.material-symbols-outlined',
-                        '.material-symbols-rounded',
-                        '.google-symbols',
-                        '[aria-hidden="true"]',
-                        '[role="status"]'
-                    ].join(', ');
-                    for (const noise of clone.querySelectorAll(noiseSel)) noise.remove();
+                        const allTurns = Array.from(document.querySelectorAll({turn_sel_json}));
+                        const thoughtTurns = allTurns.filter(el => Boolean(el.querySelector({thought_sel_json})));
+                        const thoughtLen = thoughtTurns.reduce((sum, el) => sum + ((el.textContent || '').trim().length), 0);
+                        const turns = allTurns.filter(el => !el.querySelector({thought_sel_json}));
+                        const nonEmpty = turns.filter(el => ((el.textContent || '').trim().length) > 0);
+                        const last = nonEmpty.length > 0 ? nonEmpty[nonEmpty.length - 1] : (turns.length > 0 ? turns[turns.length - 1] : null);
+                        if (!last) {{
+                            return {{
+                                count: turns.length,
+                                nonEmptyCount: nonEmpty.length,
+                                lastTurnId: '',
+                                lastTextSig: '',
+                                generating: isStopVisible || isLiveRunning,
+                                hasFooter: false,
+                                thoughtLen,
+                                len: 0,
+                                html: '',
+                                singleCodeText: '',
+                                detectedWebError
+                            }};
+                        }}
+                        const lastTurnId = String(last.getAttribute('id') || last.getAttribute('data-turn-id') || '').trim();
+                        const rawTurnText = String(last.textContent || '').trim();
+                        const lastTextSig = rawTurnText ? `${{rawTurnText.length}}:${{rawTurnText.slice(0, 64)}}:${{rawTurnText.slice(-64)}}` : '';
+                        if ({should_scroll}) {{
+                            {JS_SCROLL_ELEMENT_TO_BOTTOM}
+                            __codexScrollToBottom(last);
+                        }}
+                        const hasFooter = Boolean(last.querySelector({footer_sel_json}));
+                        const hasLoading = Boolean(last.querySelector('ms-chat-loading-indicator, [class*="loading-indicator" i]'));
+                        const clone = last.cloneNode(true);
+                        const noiseSel = [
+                            '.author-label',
+                            'h3.author-label',
+                            'ms-chat-loading-indicator',
+                            '[class*="loading-indicator" i]',
+                            'ms-thought-chunk',
+                            'mat-expansion-panel.thought-panel',
+                            '.actions',
+                            '.actions-container',
+                            '[class*="actions-container" i]',
+                            '.turn-footer',
+                            'ms-turn-footer',
+                            '[class*="turn-footer" i]',
+                            '.turn-information',
+                            '.turn-actions',
+                            'ms-chat-turn-options',
+                            'ms-code-block mat-expansion-panel-header',
+                            '.code-block-header',
+                            '[class*="code-block-decoration" i]',
+                            'button',
+                            'mat-icon',
+                            '.material-symbols-outlined',
+                            '.material-symbols-rounded',
+                            '.google-symbols',
+                            '[aria-hidden="true"]',
+                            '[role="status"]'
+                        ].join(', ');
+                        for (const noise of clone.querySelectorAll(noiseSel)) noise.remove();
 
-                    let singleCodeText = '';
-                    const origBlocks = Array.from(last.querySelectorAll('ms-code-block'));
-                    if (origBlocks.length === 1) {{
-                        const preCode = clone.querySelector('ms-code-block pre code, ms-code-block code, pre code')
-                            || clone.querySelector('ms-code-block pre, pre');
-                        const checkClone = clone.cloneNode(true);
-                        for (const b of checkClone.querySelectorAll('ms-code-block, pre')) b.remove();
-                        const outside = (checkClone.innerText || checkClone.textContent || '')
+                        let singleCodeText = '';
+                        const origBlocks = Array.from(last.querySelectorAll('ms-code-block'));
+                        if (origBlocks.length === 1) {{
+                            const preCode = clone.querySelector('ms-code-block pre code, ms-code-block code, pre code')
+                                || clone.querySelector('ms-code-block pre, pre');
+                            const checkClone = clone.cloneNode(true);
+                            for (const b of checkClone.querySelectorAll('ms-code-block, pre')) b.remove();
+                            const outside = (checkClone.innerText || checkClone.textContent || '')
+                                .replace(/\b\d{{1,2}}:\d{{2}}\s*(?:AM|PM)\s*[·•.-]?\s*[\d.]+s?\b/gi, '')
+                                .trim();
+                            if (!outside && preCode) {{
+                                singleCodeText = (preCode.textContent || '').trim();
+                            }}
+                        }}
+
+                        const cleanText = (clone.textContent || '')
                             .replace(/\b\d{{1,2}}:\d{{2}}\s*(?:AM|PM)\s*[·•.-]?\s*[\d.]+s?\b/gi, '')
                             .trim();
-                        if (!outside && preCode) {{
-                            singleCodeText = (preCode.textContent || '').trim();
-                        }}
-                    }}
-
-                    const cleanText = (clone.innerText || clone.textContent || '')
-                        .replace(/\b\d{{1,2}}:\d{{2}}\s*(?:AM|PM)\s*[·•.-]?\s*[\d.]+s?\b/gi, '')
-                        .trim();
-                    const isThinkingOnly = /^(?:thinking(?:\.{{1,3}}|…)?|model\s*thinking(?:\.{{1,3}}|…)?)$/i.test(cleanText);
-                    const generating = isStopVisible || isLiveRunning || hasLoading || isThinkingOnly;
-                    const len = isThinkingOnly ? 0 : Math.max(cleanText.length, singleCodeText.length);
-                    return {{
-                        count: turns.length,
-                        generating,
-                        hasFooter,
-                        thoughtLen,
-                        len,
-                        html: clone.innerHTML || '',
-                        singleCodeText,
-                        detectedWebError
-                    }};
-                }})()"#
-            );
-            let val = match session.eval_value(&poll_js, Duration::from_secs(5)).await {
-                Ok(v) => {
-                    consecutive_eval_errors = 0;
-                    v
-                }
-                Err(err) => {
-                    if session.is_closed() {
-                        return Err(HubError::Upstream(
-                            "Cửa sổ/phiên trình duyệt AI Studio đã bị đóng giữa chừng.".to_string(),
-                        ));
-                    }
-                    consecutive_eval_errors += 1;
-                    if consecutive_eval_errors >= 3 {
-                        return Err(err);
-                    }
-                    serde_json::Value::Null
-                }
-            };
-            let web_err = val
-                .get("detectedWebError")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .trim();
-            if !web_err.is_empty() {
-                let lower = web_err.to_ascii_lowercase();
-                if lower.contains("quota")
-                    || lower.contains("daily limit")
-                    || lower.contains("rate limit")
+                        const isThinkingOnly = /^(?:thinking(?:\.{{1,3}}|…)?|model\s*thinking(?:\.{{1,3}}|…)?)$/i.test(cleanText);
+                        const generating = isStopVisible || isLiveRunning || hasLoading || isThinkingOnly;
+                        const len = isThinkingOnly ? 0 : Math.max(cleanText.length, singleCodeText.length);
+                        return {{
+                            count: turns.length,
+                            nonEmptyCount: nonEmpty.length,
+                            lastTurnId,
+                            lastTextSig,
+                            generating,
+                            hasFooter,
+                            thoughtLen,
+                            len,
+                            html: clone.innerHTML || '',
+                            singleCodeText,
+                            detectedWebError
+                        }};
+                    }})()"#
+                );
+                let val = match eval_poll_json_object(
+                    session,
+                    &poll_js,
+                    Duration::from_secs(5),
+                    "AI Studio",
+                )
+                .await
                 {
-                    return Err(HubError::QuotaExhausted {
-                        provider: ProviderId::AiStudio,
-                        profile_id: surface.profile_id.clone(),
-                        reset_at: None,
-                        message: web_err.to_string(),
-                    });
+                    Ok(v) => v,
+                    Err(EvalPollError::Closed(err)) => {
+                        return DomPollProbeOutcome::FatalError(err);
+                    }
+                    Err(EvalPollError::Transient(err)) => {
+                        return DomPollProbeOutcome::TransientError(err);
+                    }
+                };
+                let web_err = val
+                    .get("detectedWebError")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
+                if !web_err.is_empty() {
+                    let lower = web_err.to_ascii_lowercase();
+                    if lower.contains("quota")
+                        || lower.contains("daily limit")
+                        || lower.contains("rate limit")
+                    {
+                        return DomPollProbeOutcome::FatalError(HubError::QuotaExhausted {
+                            provider: ProviderId::AiStudio,
+                            profile_id: profile_id.to_string(),
+                            reset_at: None,
+                            message: web_err.to_string(),
+                        });
+                    }
+                    return DomPollProbeOutcome::FatalError(HubError::Upstream(format!(
+                        "[AI Studio Web Error] {web_err}"
+                    )));
                 }
-                return Err(HubError::Upstream(format!(
-                    "[AI Studio Web Error] {web_err}"
-                )));
+                let count = val.get("count").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                let non_empty_count = val
+                    .get("nonEmptyCount")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0) as usize;
+                let last_turn_id = val.get("lastTurnId").and_then(|v| v.as_str()).unwrap_or("");
+                let last_text_sig = val
+                    .get("lastTextSig")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let generating = val
+                    .get("generating")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let has_footer = val
+                    .get("hasFooter")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let thought_len =
+                    val.get("thoughtLen").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                let len = val.get("len").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                let cur_code = val
+                    .get("singleCodeText")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let cur_html = val.get("html").and_then(|v| v.as_str()).unwrap_or("");
+                let probe = if !cur_code.is_empty() {
+                    cur_code
+                } else {
+                    cur_html
+                };
+                let probe_unescaped = hub_core::unescape_protocol_brackets(probe);
+                let has_unclosed_envelope = probe_unescaped.contains(hub_core::RESP_OPEN)
+                    && !probe_unescaped.contains(hub_core::RESP_CLOSE);
+                let is_new = is_new_assistant_response(
+                    &DomTurnProgress {
+                        count,
+                        non_empty_count,
+                        turn_count: 0,
+                        user_count: 0,
+                        last_msg_id: "",
+                        last_turn_id,
+                        last_text_sig,
+                    },
+                    baseline,
+                );
+                let diag = format!(
+                    "count={count}/{}, nonEmpty={non_empty_count}/{}, isNew={is_new}, len={len}, lastLen={}, thoughtLen={thought_len}, gen={generating}, footer={has_footer}, unclosed={has_unclosed_envelope}",
+                    baseline.assistant_count,
+                    baseline.non_empty_assistant_count,
+                    hints.last_len,
+                );
+                DomPollProbeOutcome::Sample(DomPollStep {
+                    is_new,
+                    generating,
+                    text_len: len,
+                    extra_activity_metric: thought_len,
+                    has_copy_action: false,
+                    can_finalize: !has_unclosed_envelope,
+                    required_stable_cycles: if has_footer { 3 } else { 6 },
+                    payload: (cur_html.to_string(), cur_code.to_string()),
+                    diag,
+                })
             }
-            let count = val.get("count").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-            let generating = val
-                .get("generating")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            let has_footer = val
-                .get("hasFooter")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            let thought_len = val.get("thoughtLen").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-            let len = val.get("len").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-            let cur_code = val
-                .get("singleCodeText")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            let cur_html = val.get("html").and_then(|v| v.as_str()).unwrap_or("");
-            let probe = if !cur_code.is_empty() {
-                cur_code
-            } else {
-                cur_html
-            };
-            let probe_unescaped = hub_core::unescape_protocol_brackets(probe);
-            let has_unclosed_envelope = probe_unescaped.contains(hub_core::RESP_OPEN)
-                && !probe_unescaped.contains(hub_core::RESP_CLOSE);
-            if generating || len != last_len || thought_len != last_thought_len {
-                last_activity = Instant::now();
-                last_len = len;
-                last_thought_len = thought_len;
-                stable_cycles = 0;
-            } else if count > baseline_count && len > 0 && !has_unclosed_envelope {
-                stable_cycles += 1;
-                if (has_footer && stable_cycles >= 3) || stable_cycles >= 6 {
-                    break (cur_html.to_string(), cur_code.to_string());
-                }
-            }
-            tokio::time::sleep(Duration::from_millis(250)).await;
-        };
+        })
+        .await?;
 
         notify_phase(TurnExecutionPhase::Extracting);
         let raw_response = format_ai_studio_extracted_response(&raw_html, &single_code_text);

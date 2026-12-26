@@ -10,9 +10,11 @@ use crate::{
     submit_chatgpt_prompt_verified, wait_for_composer, ChatGptAdapter,
 };
 use hub_cdp::{
-    attach_in_memory_files, clear_salvaged_clipboard, install_clipboard_salvage,
-    poll_salvaged_clipboard, CdpPageSession, FileAttachMode, HumanInteractionDriver, InMemoryFile,
-    InsertTextOptions, JS_SCROLL_ELEMENT_TO_BOTTOM,
+    attach_in_memory_files, clear_salvaged_clipboard, eval_poll_json_object,
+    install_clipboard_salvage, is_new_assistant_response, poll_dom_response,
+    poll_salvaged_clipboard, CdpPageSession, DomPollConfig, DomPollProbeOutcome, DomPollStep,
+    DomTurnBaseline, DomTurnProgress, EvalPollError, FileAttachMode, HumanInteractionDriver,
+    InMemoryFile, InsertTextOptions, JS_SCROLL_ELEMENT_TO_BOTTOM,
 };
 use hub_core::{
     AcquiredSurfaceDescriptor, HubError, ProviderId, TurnExecutionPhase, TurnPhaseSink,
@@ -38,13 +40,8 @@ impl ChatGptTurnContext<'_> {
     }
 }
 
-#[derive(Debug, Clone, Default)]
-pub(crate) struct ChatGptDomBaselines {
-    pub assistant_count: usize,
-    pub user_count: usize,
-    pub last_assistant_message_id: String,
-    pub last_assistant_text_sig: String,
-}
+pub type ChatGptDomBaselines = DomTurnBaseline;
+pub type ChatGptDomProgress<'a> = DomTurnProgress<'a>;
 
 pub(crate) fn js_query_chatgpt_assistant_messages(
     role_sel_json: &str,
@@ -59,27 +56,145 @@ pub(crate) fn js_query_chatgpt_assistant_messages(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(crate) fn js_chatgpt_assistant_dom_helpers(
+    role_sel_json: &str,
+    fallback_sel_json: &str,
+) -> String {
+    let query_msgs = js_query_chatgpt_assistant_messages(role_sel_json, fallback_sel_json);
+    format!(
+        r#"{query_msgs}
+        const __codexChatGptFindTurnContainer = (node) => {{
+            if (!node) return document;
+            const direct = node.closest('article, [data-testid^="conversation-turn-"]');
+            if (direct) return direct;
+            let cur = node.parentElement;
+            for (let i = 0; i < 6 && cur && cur !== document.body; i++) {{
+                if (cur.querySelector('button[data-testid="copy-turn-action-button"]')) return cur;
+                cur = cur.parentElement;
+            }}
+            return node.parentElement || node;
+        }};
+        const __codexChatGptNodeTextExcludingThoughts = (node) => {{
+            if (!node) return '';
+            const cmNodes = Array.from(node.querySelectorAll('.cm-content'));
+            if (cmNodes.length > 0) {{
+                const clone = node.cloneNode(true);
+                Array.from(clone.querySelectorAll('[data-testid*="thought" i], [data-testid*="reasoning" i]')).forEach((el) => el.remove());
+                Array.from(clone.querySelectorAll('.cm-content')).forEach((cm) => {{
+                    const lines = Array.from(cm.querySelectorAll('.cm-line')).map((l) => l.textContent || '');
+                    const codeText = lines.length ? lines.join('\n') : (cm.textContent || '');
+                    const host = cm.closest('pre') || cm.closest('.cm-editor') || cm;
+                    host.replaceWith(document.createTextNode(codeText));
+                }});
+                return String(clone.textContent || '').trim();
+            }}
+            const hasThought = Boolean(node.querySelector('[data-testid*="thought" i], [data-testid*="reasoning" i]'));
+            if (!hasThought) {{
+                const inner = String(node.innerText || '').trim();
+                const text = String(node.textContent || '').trim();
+                return text.length > inner.length ? text : inner;
+            }}
+            const clone = node.cloneNode(true);
+            Array.from(clone.querySelectorAll('[data-testid*="thought" i], [data-testid*="reasoning" i]')).forEach((el) => el.remove());
+            return String(clone.textContent || '').trim();
+        }};
+        const __codexChatGptExtractCleanText = (root) => {{
+            if (!root) return '';
+            const mdSelector = '[data-markdown-text-style="assistant-message"], .markdown';
+            const mdNodes = Array.from(root.querySelectorAll(mdSelector))
+                .filter((el) => {{
+                    if (el.closest('[data-testid*="thought" i], [data-testid*="reasoning" i]')) return false;
+                    const parentMd = el.parentElement && el.parentElement.closest(mdSelector);
+                    return !parentMd || !root.contains(parentMd);
+                }});
+            if (mdNodes.length > 0) {{
+                return mdNodes
+                    .map((n) => __codexChatGptNodeTextExcludingThoughts(n))
+                    .filter(Boolean)
+                    .join('\n\n')
+                    .trim();
+            }}
+            return __codexChatGptNodeTextExcludingThoughts(root);
+        }};
+        const __codexChatGptHasContent = (node) => {{
+            if (!node) return false;
+            if (__codexChatGptExtractCleanText(node).length > 0) return true;
+            if (Math.max(String(node.innerText || '').trim().length, String(node.textContent || '').trim().length) > 0) {{
+                return true;
+            }}
+            const cm = node.querySelector('.cm-content');
+            return Boolean(cm && String(cm.textContent || '').trim().length > 0);
+        }};
+        const __codexChatGptAnalyzeAssistantDom = (msgs) => {{
+            const nonEmptyMsgs = msgs.filter(__codexChatGptHasContent);
+            const turnSet = new Set();
+            for (const m of msgs) {{
+                turnSet.add(__codexChatGptFindTurnContainer(m));
+            }}
+            const last = nonEmptyMsgs.length > 0
+                ? nonEmptyMsgs[nonEmptyMsgs.length - 1]
+                : (msgs.length > 0 ? msgs[msgs.length - 1] : null);
+            if (!last) {{
+                return {{
+                    count: msgs.length,
+                    nonEmptyCount: nonEmptyMsgs.length,
+                    turnCount: turnSet.size,
+                    last: null,
+                    turnContainer: document,
+                    turnAssistantNodes: [],
+                    lastMsgId: '',
+                    lastTurnId: '',
+                    lastTextSig: '',
+                    len: 0
+                }};
+            }}
+            const turnContainer = __codexChatGptFindTurnContainer(last);
+            const lastTurnId = turnContainer && typeof turnContainer.getAttribute === 'function'
+                ? String(turnContainer.getAttribute('data-testid') || turnContainer.getAttribute('data-turn-id') || '').trim()
+                : '';
+            const msgHolder = last.closest('[data-message-id]');
+            const lastMsgId = String(
+                last.getAttribute('data-message-id')
+                || (msgHolder && msgHolder.getAttribute('data-message-id'))
+                || ''
+            ).trim();
+            const sameTurnNodes = nonEmptyMsgs.filter((m) => __codexChatGptFindTurnContainer(m) === turnContainer);
+            const turnAssistantNodes = sameTurnNodes.length > 0 ? sameTurnNodes : [last];
+            const cleanBest = turnAssistantNodes
+                .map((n) => __codexChatGptExtractCleanText(n))
+                .filter(Boolean)
+                .join('\n\n')
+                .trim();
+            let rawInnerLen = 0;
+            let rawTextLen = 0;
+            for (const n of turnAssistantNodes) {{
+                rawInnerLen += String(n.innerText || '').trim().length;
+                rawTextLen += String(n.textContent || '').trim().length;
+            }}
+            const lastTextSig = cleanBest.length > 0
+                ? `${{cleanBest.length}}:${{cleanBest.slice(0, 64)}}:${{cleanBest.slice(-64)}}`
+                : '';
+            return {{
+                count: msgs.length,
+                nonEmptyCount: nonEmptyMsgs.length,
+                turnCount: turnSet.size,
+                last,
+                turnContainer,
+                turnAssistantNodes,
+                lastMsgId,
+                lastTurnId,
+                lastTextSig,
+                len: Math.max(cleanBest.length, rawInnerLen, rawTextLen)
+            }};
+        }};"#
+    )
+}
+
 pub fn is_chatgpt_new_assistant_message(
-    count: usize,
-    user_count: usize,
-    last_msg_id: &str,
-    last_text_sig: &str,
-    baseline_assistant_count: usize,
-    baseline_user_count: usize,
-    baseline_msg_id: &str,
-    baseline_text_sig: &str,
+    cur: &ChatGptDomProgress<'_>,
+    baseline: &ChatGptDomBaselines,
 ) -> bool {
-    if count > baseline_assistant_count {
-        return true;
-    }
-    if !last_msg_id.is_empty() && last_msg_id != baseline_msg_id {
-        return true;
-    }
-    count > 0
-        && user_count > baseline_user_count
-        && !last_text_sig.is_empty()
-        && last_text_sig != baseline_text_sig
+    is_new_assistant_response(cur, baseline)
 }
 
 pub fn is_chatgpt_poll_generating(
@@ -191,29 +306,22 @@ pub(crate) async fn read_dom_baselines(ctx: &ChatGptTurnContext<'_>) -> ChatGptD
         serde_json::to_string(CHATGPT_ASSISTANT_MESSAGE).unwrap_or_else(|_| "\"\"".to_string());
     let user_msg_sel_json =
         serde_json::to_string(CHATGPT_USER_MESSAGE).unwrap_or_else(|_| "\"\"".to_string());
-    let query_assistant = js_query_chatgpt_assistant_messages(&role_sel_json, &msg_sel_json);
+    let dom_helpers = js_chatgpt_assistant_dom_helpers(&role_sel_json, &msg_sel_json);
     let js = format!(
         r#"(() => {{
-            {query_assistant}
+            {dom_helpers}
             const msgs = __codexChatGptAssistantMessages();
             const userCount = document.querySelectorAll({user_msg_sel_json}).length;
-            if (!msgs.length) {{
-                return {{ assistantCount: 0, userCount, lastMsgId: '', lastTextSig: '' }};
-            }}
-            const last = msgs[msgs.length - 1];
-            const msgHolder = last.closest('[data-message-id]');
-            const lastMsgId = String(
-                last.getAttribute('data-message-id')
-                || (msgHolder && msgHolder.getAttribute('data-message-id'))
-                || ''
-            ).trim();
-            const inner = String(last.innerText || '').trim();
-            const text = String(last.textContent || '').trim();
-            const best = text.length > inner.length ? text : inner;
-            const lastTextSig = best.length > 0
-                ? `${{best.length}}:${{best.slice(0, 64)}}:${{best.slice(-64)}}`
-                : '';
-            return {{ assistantCount: msgs.length, userCount, lastMsgId, lastTextSig }};
+            const analyzed = __codexChatGptAnalyzeAssistantDom(msgs);
+            return {{
+                assistantCount: analyzed.count,
+                nonEmptyCount: analyzed.nonEmptyCount,
+                turnCount: analyzed.turnCount,
+                userCount,
+                lastMsgId: analyzed.lastMsgId,
+                lastTurnId: analyzed.lastTurnId,
+                lastTextSig: analyzed.lastTextSig
+            }};
         }})()"#
     );
     let val = ctx
@@ -226,9 +334,19 @@ pub(crate) async fn read_dom_baselines(ctx: &ChatGptTurnContext<'_>) -> ChatGptD
             .get("assistantCount")
             .and_then(|v| v.as_u64())
             .unwrap_or(0) as usize,
+        non_empty_assistant_count: val
+            .get("nonEmptyCount")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as usize,
+        assistant_turn_count: val.get("turnCount").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
         user_count: val.get("userCount").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
         last_assistant_message_id: val
             .get("lastMsgId")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
+        last_turn_id: val
+            .get("lastTurnId")
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string(),
@@ -287,38 +405,31 @@ pub(crate) async fn poll_and_extract_step(
         serde_json::to_string(CHATGPT_COPY_ASSISTANT_BUTTON).unwrap_or_else(|_| "\"\"".to_string());
     let err_sel_json =
         serde_json::to_string(CHATGPT_ERROR_BANNER).unwrap_or_else(|_| "\"\"".to_string());
-    let query_assistant = js_query_chatgpt_assistant_messages(&role_sel_json, &msg_sel_json);
-    let hard_timeout = Duration::from_millis(ctx.adapter.config.hard_timeout_ms);
-    let idle_timeout = Duration::from_millis(ctx.adapter.config.idle_timeout_ms);
-    let mut last_activity = Instant::now();
-    let mut last_len = 0usize;
-    let mut last_was_generating = true;
-    let mut last_len_changed = true;
-    let mut stable_cycles = 0u32;
-    let mut consecutive_eval_errors = 0u32;
-
-    let raw_html = loop {
-        if ctx.turn_start.elapsed() >= hard_timeout {
-            return Err(HubError::BrowserHardTimeout {
-                elapsed_ms: ctx.turn_start.elapsed().as_millis() as u64,
-                message: "Quá thời gian tối đa chờ ChatGPT phản hồi.".to_string(),
-            });
-        }
-        if last_activity.elapsed() >= idle_timeout {
-            return Err(HubError::BrowserIdleTimeout {
-                elapsed_ms: last_activity.elapsed().as_millis() as u64,
-                message: "ChatGPT ngừng cập nhật quá thời gian chờ.".to_string(),
-            });
-        }
-        if ctx.session.is_closed() {
-            return Err(HubError::Upstream(
-                "Cửa sổ/phiên trình duyệt ChatGPT đã bị đóng giữa chừng.".to_string(),
-            ));
-        }
-        let should_scroll = last_len == 0 || last_was_generating || last_len_changed;
-        let poll_js = format!(
-            r#"(() => {{
-                {query_assistant}
+    let dom_helpers = js_chatgpt_assistant_dom_helpers(&role_sel_json, &msg_sel_json);
+    let poll_config = {
+        let mut cfg = DomPollConfig::new(
+            "ChatGPT",
+            ctx.surface.profile_id.clone(),
+            ctx.turn_start,
+            Duration::from_millis(ctx.adapter.config.hard_timeout_ms),
+            Duration::from_millis(ctx.adapter.config.idle_timeout_ms),
+        );
+        cfg.stale_generating_with_copy_timeout = Some(Duration::from_secs(6));
+        cfg
+    };
+    let raw_html = poll_dom_response(ctx.session, poll_config, |hints| {
+        let dom_helpers = dom_helpers.as_str();
+        let user_sel_json = user_sel_json.as_str();
+        let stop_sel_json = stop_sel_json.as_str();
+        let send_sel_json = send_sel_json.as_str();
+        let copy_sel_json = copy_sel_json.as_str();
+        let err_sel_json = err_sel_json.as_str();
+        async move {
+            let should_scroll =
+                hints.last_len == 0 || hints.last_was_generating || hints.last_len_changed;
+            let poll_js = format!(
+                r#"(() => {{
+                {dom_helpers}
                 const isVis = (el) => {{
                     if (!el || !el.isConnected) return false;
                     const r = el.getBoundingClientRect();
@@ -334,11 +445,15 @@ pub(crate) async fn poll_and_extract_step(
                 );
                 const errEl = Array.from(document.querySelectorAll({err_sel_json})).find(isVis);
                 const errText = errEl ? (errEl.innerText || errEl.textContent || '').trim() : '';
-                if (!msgs.length) {{
+                const analyzed = __codexChatGptAnalyzeAssistantDom(msgs);
+                if (!analyzed.last) {{
                     return {{
-                        count: 0,
+                        count: analyzed.count,
+                        nonEmptyCount: analyzed.nonEmptyCount,
+                        turnCount: analyzed.turnCount,
                         userCount,
                         lastMsgId: '',
+                        lastTurnId: '',
                         lastTextSig: '',
                         stopVisible,
                         sendVisibleEnabled,
@@ -348,24 +463,8 @@ pub(crate) async fn poll_and_extract_step(
                         errText
                     }};
                 }}
-                const last = msgs[msgs.length - 1];
-                const msgHolder = last.closest('[data-message-id]');
-                const lastMsgId = String(
-                    last.getAttribute('data-message-id')
-                    || (msgHolder && msgHolder.getAttribute('data-message-id'))
-                    || ''
-                ).trim();
-                const findTurnContainer = (node) => {{
-                    const direct = node.closest('article, [data-testid^="conversation-turn-"]');
-                    if (direct) return direct;
-                    let cur = node.parentElement;
-                    for (let i = 0; i < 6 && cur && cur !== document.body; i++) {{
-                        if (cur.querySelector('button[data-testid="copy-turn-action-button"]')) return cur;
-                        cur = cur.parentElement;
-                    }}
-                    return node.parentElement || node;
-                }};
-                const turnContainer = findTurnContainer(last);
+                const last = analyzed.last;
+                const turnContainer = analyzed.turnContainer;
                 const isTurnCopyBtn = (el) => isVis(el)
                     && !el.closest('[data-message-author-role="user"], pre, code-block, .cm-editor, .contain-inline-size');
                 const hasCopyPrimary = Array.from(turnContainer.querySelectorAll('button[data-testid="copy-turn-action-button"]'))
@@ -377,13 +476,16 @@ pub(crate) async fn poll_and_extract_step(
                     {JS_SCROLL_ELEMENT_TO_BOTTOM}
                     __codexScrollToBottom(last);
                 }}
-                const serializeHtmlPreservingCodeMirror = (root) => {{
-                    const cmNodes = Array.from(root.querySelectorAll('.cm-content'));
-                    if (!cmNodes.length) return root.innerHTML || '';
+                const extractCodeTextWithNewlines = (codeEl) => {{
+                    const codeClone = codeEl.cloneNode(true);
+                    Array.from(codeClone.querySelectorAll('br')).forEach((br) => br.replaceWith(document.createTextNode('\n')));
+                    return String(codeClone.textContent || '');
+                }};
+                const serializeHtmlPreservingCodeBlocks = (root) => {{
                     const clone = root.cloneNode(true);
                     Array.from(clone.querySelectorAll('.cm-content')).forEach((cm) => {{
                         const lines = Array.from(cm.querySelectorAll('.cm-line')).map((l) => l.textContent || '');
-                        const codeText = lines.length ? lines.join('\n') : (cm.textContent || '');
+                        const codeText = lines.length ? lines.join('\n') : extractCodeTextWithNewlines(cm);
                         const pre = document.createElement('pre');
                         const code = document.createElement('code');
                         code.className = 'language-markdown';
@@ -392,192 +494,226 @@ pub(crate) async fn poll_and_extract_step(
                         const host = cm.closest('pre') || cm.closest('.cm-editor') || cm;
                         host.replaceWith(pre);
                     }});
+                    const codeCandidates = Array.from(clone.querySelectorAll('pre code, .contain-inline-size code, code[class*="language-"], code[class*="whitespace-pre"]'));
+                    for (const codeEl of codeCandidates) {{
+                        if (!codeEl.isConnected) continue;
+                        const parent = codeEl.parentElement;
+                        if (parent && parent.tagName === 'PRE' && parent.children.length === 1 && !(parent.textContent && parent.textContent.trim() !== (codeEl.textContent || '').trim())) {{
+                            continue;
+                        }}
+                        const codeText = extractCodeTextWithNewlines(codeEl);
+                        const cls = String(codeEl.className || '');
+                        const langMatch = cls.match(/language-([a-z0-9_+-]+)/i);
+                        const lang = langMatch
+                            ? langMatch[1].toLowerCase()
+                            : (codeText.includes('[[RESP]]') || codeText.includes('[[/RESP]]') ? 'markdown' : '');
+                        const inWrappedBlock = Boolean(codeEl.closest('pre, .contain-inline-size'));
+                        if (!codeText.includes('\n') && !codeText.includes('[[RESP]]') && !inWrappedBlock) {{
+                            continue;
+                        }}
+                        const pre = document.createElement('pre');
+                        const nextCode = document.createElement('code');
+                        if (lang) nextCode.className = `language-${{lang}}`;
+                        nextCode.textContent = codeText;
+                        pre.appendChild(nextCode);
+                        const host = codeEl.closest('pre') || codeEl.closest('.contain-inline-size') || codeEl;
+                        host.replaceWith(pre);
+                    }}
                     return clone.innerHTML || '';
                 }};
                 const mdSelector = '[data-markdown-text-style="assistant-message"], .markdown';
-                const mdNodes = Array.from(last.querySelectorAll(mdSelector))
-                    .filter((el) => {{
-                        if (el.closest('[data-testid*="thought" i], [data-testid*="reasoning" i]')) return false;
-                        const parentMd = el.parentElement && el.parentElement.closest(mdSelector);
-                        return !parentMd || !last.contains(parentMd);
-                    }});
-                const html = mdNodes.length > 0
-                    ? mdNodes.map((n) => serializeHtmlPreservingCodeMirror(n)).join('\n\n')
-                    : serializeHtmlPreservingCodeMirror(last);
-                const inner = String(last.innerText || '').trim();
-                const text = String(last.textContent || '').trim();
-                const best = text.length > inner.length ? text : inner;
-                const lastTextSig = best.length > 0
-                    ? `${{best.length}}:${{best.slice(0, 64)}}:${{best.slice(-64)}}`
-                    : '';
+                const htmlParts = [];
+                for (const node of analyzed.turnAssistantNodes) {{
+                    const mdNodes = Array.from(node.querySelectorAll(mdSelector))
+                        .filter((el) => {{
+                            if (el.closest('[data-testid*="thought" i], [data-testid*="reasoning" i]')) return false;
+                            const parentMd = el.parentElement && el.parentElement.closest(mdSelector);
+                            return !parentMd || !node.contains(parentMd);
+                        }});
+                    if (mdNodes.length > 0) {{
+                        for (const n of mdNodes) htmlParts.push(serializeHtmlPreservingCodeBlocks(n));
+                    }} else {{
+                        htmlParts.push(serializeHtmlPreservingCodeBlocks(node));
+                    }}
+                }}
                 return {{
-                    count: msgs.length,
+                    count: analyzed.count,
+                    nonEmptyCount: analyzed.nonEmptyCount,
+                    turnCount: analyzed.turnCount,
                     userCount,
-                    lastMsgId,
-                    lastTextSig,
+                    lastMsgId: analyzed.lastMsgId,
+                    lastTurnId: analyzed.lastTurnId,
+                    lastTextSig: analyzed.lastTextSig,
                     stopVisible,
                     sendVisibleEnabled,
                     lastTurnHasCopyAction,
-                    html,
-                    len: Math.max(inner.length, text.length),
+                    html: htmlParts.join('\n\n'),
+                    len: analyzed.len,
                     errText
                 }};
             }})()"#
-        );
-        let val = match ctx
-            .session
-            .eval_value(&poll_js, Duration::from_secs(5))
+            );
+            let val = match eval_poll_json_object(
+                ctx.session,
+                &poll_js,
+                Duration::from_secs(5),
+                "ChatGPT",
+            )
             .await
-        {
-            Ok(v) => {
-                consecutive_eval_errors = 0;
-                v
-            }
-            Err(err) => {
-                if ctx.session.is_closed() {
-                    return Err(HubError::Upstream(
-                        "Cửa sổ/phiên trình duyệt ChatGPT đã bị đóng giữa chừng.".to_string(),
-                    ));
+            {
+                Ok(v) => v,
+                Err(EvalPollError::Closed(err)) => return DomPollProbeOutcome::FatalError(err),
+                Err(EvalPollError::Transient(err)) => {
+                    return DomPollProbeOutcome::TransientError(err);
                 }
-                consecutive_eval_errors += 1;
-                if consecutive_eval_errors >= 3 {
-                    return Err(err);
-                }
-                serde_json::Value::Null
+            };
+            let err_text = val.get("errText").and_then(|v| v.as_str()).unwrap_or("");
+            if let Some(limit_msg) = detect_chatgpt_limit_message(err_text) {
+                return DomPollProbeOutcome::FatalError(HubError::QuotaExhausted {
+                    provider: ProviderId::ChatGpt,
+                    profile_id: ctx.surface.profile_id.clone(),
+                    reset_at: None,
+                    message: limit_msg,
+                });
             }
-        };
-        let err_text = val.get("errText").and_then(|v| v.as_str()).unwrap_or("");
-        if let Some(limit_msg) = detect_chatgpt_limit_message(err_text) {
-            return Err(HubError::QuotaExhausted {
-                provider: ProviderId::ChatGpt,
-                profile_id: ctx.surface.profile_id.clone(),
-                reset_at: None,
-                message: limit_msg,
-            });
+            let count = val.get("count").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            let non_empty_count = val
+                .get("nonEmptyCount")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as usize;
+            let turn_count = val.get("turnCount").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            let user_count = val.get("userCount").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            let last_msg_id = val.get("lastMsgId").and_then(|v| v.as_str()).unwrap_or("");
+            let last_turn_id = val.get("lastTurnId").and_then(|v| v.as_str()).unwrap_or("");
+            let last_text_sig = val
+                .get("lastTextSig")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let stop_visible = val
+                .get("stopVisible")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let send_visible_enabled = val
+                .get("sendVisibleEnabled")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let last_turn_has_copy_action = val
+                .get("lastTurnHasCopyAction")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let generating = is_chatgpt_poll_generating(
+                stop_visible,
+                send_visible_enabled,
+                last_turn_has_copy_action,
+            );
+            let progress = ChatGptDomProgress {
+                count,
+                non_empty_count,
+                turn_count,
+                user_count,
+                last_msg_id,
+                last_turn_id,
+                last_text_sig,
+            };
+            let is_new = is_chatgpt_new_assistant_message(&progress, baselines);
+            let msg_id_chg =
+                !last_msg_id.is_empty() && last_msg_id != baselines.last_assistant_message_id;
+            let turn_id_chg = !last_turn_id.is_empty() && last_turn_id != baselines.last_turn_id;
+            let sig_chg =
+                !last_text_sig.is_empty() && last_text_sig != baselines.last_assistant_text_sig;
+            let len = val.get("len").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            let html = val
+                .get("html")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let diag = format!(
+                "count={count}/{}, nonEmpty={non_empty_count}/{}, turns={turn_count}/{}, user={user_count}/{}, msgIdChg={msg_id_chg}, turnIdChg={turn_id_chg}, sigChg={sig_chg}, isNew={is_new}, len={len}, lastLen={}, stopVis={stop_visible}, sendEn={send_visible_enabled}, hasCopy={last_turn_has_copy_action}, gen={generating}",
+                baselines.assistant_count,
+                baselines.non_empty_assistant_count,
+                baselines.assistant_turn_count,
+                baselines.user_count,
+                hints.last_len,
+            );
+            DomPollProbeOutcome::Sample(DomPollStep {
+                is_new,
+                generating,
+                text_len: len,
+                extra_activity_metric: 0,
+                has_copy_action: last_turn_has_copy_action,
+                can_finalize: true,
+                required_stable_cycles: if last_turn_has_copy_action { 2 } else { 3 },
+                payload: html,
+                diag,
+            })
         }
-        let count = val.get("count").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-        let user_count = val.get("userCount").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-        let last_msg_id = val.get("lastMsgId").and_then(|v| v.as_str()).unwrap_or("");
-        let last_text_sig = val
-            .get("lastTextSig")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        let stop_visible = val
-            .get("stopVisible")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let send_visible_enabled = val
-            .get("sendVisibleEnabled")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let last_turn_has_copy_action = val
-            .get("lastTurnHasCopyAction")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let generating = is_chatgpt_poll_generating(
-            stop_visible,
-            send_visible_enabled,
-            last_turn_has_copy_action,
-        );
-        let is_new = is_chatgpt_new_assistant_message(
-            count,
-            user_count,
-            last_msg_id,
-            last_text_sig,
-            baselines.assistant_count,
-            baselines.user_count,
-            &baselines.last_assistant_message_id,
-            &baselines.last_assistant_text_sig,
-        );
-        let len = val.get("len").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-        let len_changed = len != last_len;
-        last_was_generating = generating;
-        last_len_changed = len_changed;
-        if generating || len_changed {
-            last_activity = Instant::now();
-            last_len = len;
-            stable_cycles = 0;
-        } else if is_new && len > 0 {
-            stable_cycles += 1;
-            let required_cycles = if last_turn_has_copy_action { 2 } else { 3 };
-            if stable_cycles >= required_cycles {
-                break val
-                    .get("html")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-            }
-        }
-        tokio::time::sleep(Duration::from_millis(250)).await;
-    };
+    })
+    .await?;
 
     ctx.notify_phase(TurnExecutionPhase::Extracting);
     install_salvage_step(ctx).await;
     let _ = clear_salvaged_clipboard(ctx.session, Duration::from_millis(500)).await;
+    let copy_click_js = format!(
+        r#"(() => {{
+            {dom_helpers}
+            const isVis = (el) => {{
+                if (!el || !el.isConnected) return false;
+                const r = el.getBoundingClientRect();
+                return r.width > 0 && r.height > 0;
+            }};
+            const msgs = __codexChatGptAssistantMessages();
+            const analyzed = __codexChatGptAnalyzeAssistantDom(msgs);
+            const turnContainer = analyzed.turnContainer || document;
+            const isTurnCopyBtn = (el) => isVis(el)
+                && !el.closest('[data-message-author-role="user"], pre, code-block, .cm-editor, .contain-inline-size');
+            const scopedPrimary = Array.from(turnContainer.querySelectorAll('button[data-testid="copy-turn-action-button"]'))
+                .filter(isTurnCopyBtn);
+            const scopedFallback = Array.from(turnContainer.querySelectorAll({copy_sel_json}))
+                .filter(isTurnCopyBtn);
+            const primary = scopedPrimary.length
+                ? scopedPrimary
+                : Array.from(document.querySelectorAll('button[data-testid="copy-turn-action-button"]'))
+                    .filter(isTurnCopyBtn);
+            const fallback = scopedFallback.length
+                ? scopedFallback
+                : Array.from(document.querySelectorAll({copy_sel_json}))
+                    .filter(isTurnCopyBtn);
+            const btns = primary.length ? primary : fallback;
+            if (!btns.length) return false;
+            const btn = btns[btns.length - 1];
+            try {{ btn.scrollIntoView({{ block: 'center', behavior: 'instant' }}); }} catch {{}}
+            const r = btn.getBoundingClientRect();
+            const opts = {{ bubbles: true, cancelable: true, view: window, button: 0, pointerId: 1, isPrimary: true, clientX: r.left + r.width / 2, clientY: r.top + r.height / 2 }};
+            try {{ btn.dispatchEvent(new PointerEvent('pointerdown', {{ ...opts, buttons: 1 }})); }} catch {{}}
+            try {{ btn.dispatchEvent(new MouseEvent('mousedown', {{ ...opts, buttons: 1 }})); }} catch {{}}
+            try {{ btn.dispatchEvent(new PointerEvent('pointerup', {{ ...opts, buttons: 0 }})); }} catch {{}}
+            try {{ btn.dispatchEvent(new MouseEvent('mouseup', {{ ...opts, buttons: 0 }})); }} catch {{}}
+            btn.click();
+            return true;
+        }})()"#
+    );
+    let dom_markdown = html_to_clean_markdown(&raw_html);
     let clicked_copy: bool = ctx
         .session
-        .eval_json(
-            &format!(
-                r#"(() => {{
-                    {query_assistant}
-                    const isVis = (el) => {{
-                        if (!el || !el.isConnected) return false;
-                        const r = el.getBoundingClientRect();
-                        return r.width > 0 && r.height > 0;
-                    }};
-                    const msgs = __codexChatGptAssistantMessages();
-                    const last = msgs.length ? msgs[msgs.length - 1] : null;
-                    const findTurnContainer = (node) => {{
-                        if (!node) return document;
-                        const direct = node.closest('article, [data-testid^="conversation-turn-"]');
-                        if (direct) return direct;
-                        let cur = node.parentElement;
-                        for (let i = 0; i < 6 && cur && cur !== document.body; i++) {{
-                            if (cur.querySelector('button[data-testid="copy-turn-action-button"]')) return cur;
-                            cur = cur.parentElement;
-                        }}
-                        return node.parentElement || document;
-                    }};
-                    const turnContainer = findTurnContainer(last);
-                    const isTurnCopyBtn = (el) => isVis(el)
-                        && !el.closest('[data-message-author-role="user"], pre, code-block, .cm-editor, .contain-inline-size');
-                    const scopedPrimary = Array.from(turnContainer.querySelectorAll('button[data-testid="copy-turn-action-button"]'))
-                        .filter(isTurnCopyBtn);
-                    const scopedFallback = Array.from(turnContainer.querySelectorAll({copy_sel_json}))
-                        .filter(isTurnCopyBtn);
-                    const primary = scopedPrimary.length
-                        ? scopedPrimary
-                        : Array.from(document.querySelectorAll('button[data-testid="copy-turn-action-button"]'))
-                            .filter(isTurnCopyBtn);
-                    const fallback = scopedFallback.length
-                        ? scopedFallback
-                        : Array.from(document.querySelectorAll({copy_sel_json}))
-                            .filter(isTurnCopyBtn);
-                    const btns = primary.length ? primary : fallback;
-                    if (!btns.length) return false;
-                    const btn = btns[btns.length - 1];
-                    try {{ btn.scrollIntoView({{ block: 'center', behavior: 'instant' }}); }} catch {{}}
-                    const r = btn.getBoundingClientRect();
-                    const opts = {{ bubbles: true, cancelable: true, view: window, button: 0, pointerId: 1, isPrimary: true, clientX: r.left + r.width / 2, clientY: r.top + r.height / 2 }};
-                    try {{ btn.dispatchEvent(new PointerEvent('pointerdown', {{ ...opts, buttons: 1 }})); }} catch {{}}
-                    try {{ btn.dispatchEvent(new MouseEvent('mousedown', {{ ...opts, buttons: 1 }})); }} catch {{}}
-                    try {{ btn.dispatchEvent(new PointerEvent('pointerup', {{ ...opts, buttons: 0 }})); }} catch {{}}
-                    try {{ btn.dispatchEvent(new MouseEvent('mouseup', {{ ...opts, buttons: 0 }})); }} catch {{}}
-                    btn.click();
-                    return true;
-                }})()"#
-            ),
-            Duration::from_secs(2),
-        )
+        .eval_json(&copy_click_js, Duration::from_secs(2))
         .await
         .unwrap_or(false);
-
-    let dom_markdown = html_to_clean_markdown(&raw_html);
-    let copied = if clicked_copy {
-        poll_salvaged_clipboard(ctx.session, Duration::from_millis(1_500)).await
+    let mut copied = if clicked_copy {
+        poll_salvaged_clipboard(ctx.session, Duration::from_millis(1_200)).await
     } else {
         None
     };
+    if copied.is_none() {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let retry_clicked: bool = ctx
+            .session
+            .eval_json(&copy_click_js, Duration::from_secs(2))
+            .await
+            .unwrap_or(false);
+        if retry_clicked {
+            copied = poll_salvaged_clipboard(ctx.session, Duration::from_millis(800)).await;
+        }
+    }
     let (raw_response, extraction_source) =
         select_preferred_chatgpt_response(copied.as_deref(), &dom_markdown);
 
@@ -612,32 +748,136 @@ mod tests {
     use super::*;
 
     #[test]
-    fn detects_new_chatgpt_assistant_message_via_count_id_or_sig() {
+    fn detects_new_chatgpt_assistant_message_via_multi_signals() {
+        let base = ChatGptDomBaselines {
+            assistant_count: 1,
+            non_empty_assistant_count: 1,
+            assistant_turn_count: 1,
+            user_count: 1,
+            last_assistant_message_id: "id-1".to_string(),
+            last_turn_id: "conversation-turn-1".to_string(),
+            last_assistant_text_sig: "10:old:text".to_string(),
+        };
+
         // Tăng số lượng assistant message
         assert!(is_chatgpt_new_assistant_message(
-            2, 2, "id-1", "sig-1", 1, 1, "id-1", "sig-1"
+            &ChatGptDomProgress {
+                count: 2,
+                non_empty_count: 1,
+                turn_count: 1,
+                user_count: 1,
+                last_msg_id: "id-1",
+                last_turn_id: "conversation-turn-1",
+                last_text_sig: "10:old:text",
+            },
+            &base
         ));
-        // Số lượng giữ nguyên nhưng đổi data-message-id (Thinking gập lại / DOM virtualized)
+        // Node rỗng cũ được thay/bổ sung node có chữ (count bằng base nhưng non_empty tăng)
         assert!(is_chatgpt_new_assistant_message(
-            1, 2, "id-2", "sig-1", 1, 1, "id-1", "sig-1"
+            &ChatGptDomProgress {
+                count: 1,
+                non_empty_count: 1,
+                turn_count: 1,
+                user_count: 1,
+                last_msg_id: "",
+                last_turn_id: "",
+                last_text_sig: "12:new:reply",
+            },
+            &ChatGptDomBaselines {
+                assistant_count: 1,
+                non_empty_assistant_count: 0,
+                assistant_turn_count: 1,
+                user_count: 1,
+                last_assistant_message_id: String::new(),
+                last_turn_id: String::new(),
+                last_assistant_text_sig: String::new(),
+            }
         ));
-        // Số lượng & id giữ nguyên/trống nhưng user tăng + chữ ký text đổi
+        // Tăng turn_count
         assert!(is_chatgpt_new_assistant_message(
-            1,
-            2,
-            "",
-            "20:hello:world",
-            1,
-            1,
-            "",
-            "10:old:text"
+            &ChatGptDomProgress {
+                count: 1,
+                non_empty_count: 1,
+                turn_count: 2,
+                user_count: 1,
+                last_msg_id: "id-1",
+                last_turn_id: "conversation-turn-1",
+                last_text_sig: "10:old:text",
+            },
+            &base
         ));
-        // Không có tín hiệu mới
+        // Đổi data-message-id
+        assert!(is_chatgpt_new_assistant_message(
+            &ChatGptDomProgress {
+                count: 1,
+                non_empty_count: 1,
+                turn_count: 1,
+                user_count: 1,
+                last_msg_id: "id-2",
+                last_turn_id: "conversation-turn-1",
+                last_text_sig: "10:old:text",
+            },
+            &base
+        ));
+        // Đổi data-testid / data-turn-id của turn container
+        assert!(is_chatgpt_new_assistant_message(
+            &ChatGptDomProgress {
+                count: 1,
+                non_empty_count: 1,
+                turn_count: 1,
+                user_count: 1,
+                last_msg_id: "id-1",
+                last_turn_id: "conversation-turn-2",
+                last_text_sig: "10:old:text",
+            },
+            &base
+        ));
+        // DOM ảo hóa / gộp node: count == base, user_count == base, id/turn_id trống,
+        // nhưng chữ ký sạch đổi rõ rệt so với baseline không rỗng
+        assert!(is_chatgpt_new_assistant_message(
+            &ChatGptDomProgress {
+                count: 1,
+                non_empty_count: 1,
+                turn_count: 1,
+                user_count: 1,
+                last_msg_id: "",
+                last_turn_id: "",
+                last_text_sig: "20:hello:world",
+            },
+            &ChatGptDomBaselines {
+                assistant_count: 1,
+                non_empty_assistant_count: 1,
+                assistant_turn_count: 1,
+                user_count: 1,
+                last_assistant_message_id: String::new(),
+                last_turn_id: String::new(),
+                last_assistant_text_sig: "10:old:text".to_string(),
+            }
+        ));
+        // Tin nhắn cũ không đổi (chống đọc lặp lượt trước)
         assert!(!is_chatgpt_new_assistant_message(
-            1, 1, "id-1", "sig-1", 1, 1, "id-1", "sig-1"
+            &ChatGptDomProgress {
+                count: 1,
+                non_empty_count: 1,
+                turn_count: 1,
+                user_count: 1,
+                last_msg_id: "id-1",
+                last_turn_id: "conversation-turn-1",
+                last_text_sig: "10:old:text",
+            },
+            &base
         ));
         assert!(!is_chatgpt_new_assistant_message(
-            0, 1, "", "", 0, 0, "", ""
+            &ChatGptDomProgress {
+                count: 0,
+                non_empty_count: 0,
+                turn_count: 0,
+                user_count: 1,
+                last_msg_id: "",
+                last_turn_id: "",
+                last_text_sig: "",
+            },
+            &ChatGptDomBaselines::default()
         ));
     }
 

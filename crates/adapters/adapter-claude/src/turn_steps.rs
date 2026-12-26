@@ -10,9 +10,11 @@ use crate::{
     submit_claude_prompt_verified, wait_for_composer, ClaudeAdapter,
 };
 use hub_cdp::{
-    attach_in_memory_files, clear_salvaged_clipboard, install_clipboard_salvage,
-    poll_salvaged_clipboard, CdpPageSession, FileAttachMode, HumanInteractionDriver, InMemoryFile,
-    InsertTextOptions, JS_SCROLL_ELEMENT_TO_BOTTOM,
+    attach_in_memory_files, clear_salvaged_clipboard, eval_poll_json_object,
+    install_clipboard_salvage, is_new_assistant_response, poll_dom_response,
+    poll_salvaged_clipboard, CdpPageSession, DomPollConfig, DomPollProbeOutcome, DomPollStep,
+    DomTurnBaseline, DomTurnProgress, EvalPollError, FileAttachMode, HumanInteractionDriver,
+    InMemoryFile, InsertTextOptions, JS_SCROLL_ELEMENT_TO_BOTTOM,
 };
 use hub_core::{
     AcquiredSurfaceDescriptor, HubError, ProviderId, TurnExecutionPhase, TurnPhaseSink,
@@ -38,10 +40,73 @@ impl ClaudeTurnContext<'_> {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct ClaudeDomBaselines {
-    pub assistant_count: usize,
-    pub user_count: usize,
+pub(crate) type ClaudeDomBaselines = DomTurnBaseline;
+
+fn js_claude_assistant_dom_helpers(msg_sel_json: &str) -> String {
+    format!(
+        r#"const __codexClaudeNodeText = (node) => {{
+            if (!node) return '';
+            const inner = String(node.innerText || '').trim();
+            const text = String(node.textContent || '').trim();
+            return text.length > inner.length ? text : inner;
+        }};
+        const __codexClaudeFindTurnContainer = (node) => {{
+            if (!node) return document;
+            return node.closest('[data-testid^="conversation-turn"], [data-test-render-count], article')
+                || node.parentElement
+                || node;
+        }};
+        const __codexClaudeAnalyzeDom = () => {{
+            const msgs = Array.from(document.querySelectorAll({msg_sel_json}));
+            const nonEmpty = msgs.filter((m) => __codexClaudeNodeText(m).length > 0);
+            const turnSet = new Set(msgs.map((m) => __codexClaudeFindTurnContainer(m)));
+            const last = nonEmpty.length > 0
+                ? nonEmpty[nonEmpty.length - 1]
+                : (msgs.length > 0 ? msgs[msgs.length - 1] : null);
+            if (!last) {{
+                return {{
+                    count: msgs.length,
+                    nonEmptyCount: nonEmpty.length,
+                    turnCount: turnSet.size,
+                    last: null,
+                    turnContainer: document,
+                    lastMsgId: '',
+                    lastTurnId: '',
+                    lastTextSig: '',
+                    len: 0
+                }};
+            }}
+            const turnContainer = __codexClaudeFindTurnContainer(last);
+            const lastMsgId = String(
+                last.getAttribute('data-message-id')
+                || last.getAttribute('data-uuid')
+                || ''
+            ).trim();
+            const lastTurnId = turnContainer && typeof turnContainer.getAttribute === 'function'
+                ? String(
+                    turnContainer.getAttribute('data-testid')
+                    || turnContainer.getAttribute('data-test-render-count')
+                    || turnContainer.getAttribute('data-turn-id')
+                    || ''
+                ).trim()
+                : '';
+            const best = __codexClaudeNodeText(last);
+            const lastTextSig = best.length > 0
+                ? `${{best.length}}:${{best.slice(0, 64)}}:${{best.slice(-64)}}`
+                : '';
+            return {{
+                count: msgs.length,
+                nonEmptyCount: nonEmpty.length,
+                turnCount: turnSet.size,
+                last,
+                turnContainer,
+                lastMsgId,
+                lastTurnId,
+                lastTextSig,
+                len: best.length
+            }};
+        }};"#
+    )
 }
 
 pub(crate) struct ClaudeExtractedResponse {
@@ -144,32 +209,60 @@ pub(crate) async fn read_dom_baselines(ctx: &ClaudeTurnContext<'_>) -> ClaudeDom
         serde_json::to_string(CLAUDE_ASSISTANT_MESSAGE).unwrap_or_else(|_| "\"\"".to_string());
     let user_msg_sel_json =
         serde_json::to_string(CLAUDE_USER_MESSAGE).unwrap_or_else(|_| "\"\"".to_string());
-    let assistant_count: usize = ctx
+    let helpers = js_claude_assistant_dom_helpers(&msg_sel_json);
+    let js = format!(
+        r#"(() => {{
+            {helpers}
+            const a = __codexClaudeAnalyzeDom();
+            return {{
+                assistantCount: a.count,
+                nonEmptyCount: a.nonEmptyCount,
+                turnCount: a.turnCount,
+                userCount: document.querySelectorAll({user_msg_sel_json}).length,
+                lastMsgId: a.lastMsgId,
+                lastTurnId: a.lastTurnId,
+                lastTextSig: a.lastTextSig
+            }};
+        }})()"#
+    );
+    let val = ctx
         .session
-        .eval_json(
-            &format!("(() => document.querySelectorAll({msg_sel_json}).length)()"),
-            Duration::from_secs(3),
-        )
+        .eval_value(&js, Duration::from_secs(3))
         .await
-        .unwrap_or(0);
-    let user_count: usize = ctx
-        .session
-        .eval_json(
-            &format!("(() => document.querySelectorAll({user_msg_sel_json}).length)()"),
-            Duration::from_secs(3),
-        )
-        .await
-        .unwrap_or(0);
+        .unwrap_or(serde_json::Value::Null);
     ClaudeDomBaselines {
-        assistant_count,
-        user_count,
+        assistant_count: val
+            .get("assistantCount")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as usize,
+        non_empty_assistant_count: val
+            .get("nonEmptyCount")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as usize,
+        assistant_turn_count: val.get("turnCount").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
+        user_count: val.get("userCount").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
+        last_assistant_message_id: val
+            .get("lastMsgId")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
+        last_turn_id: val
+            .get("lastTurnId")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
+        last_assistant_text_sig: val
+            .get("lastTextSig")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
     }
 }
 
 pub(crate) async fn compose_and_submit_step(
     ctx: &ClaudeTurnContext<'_>,
     prompt_to_send: &str,
-    baselines: ClaudeDomBaselines,
+    baselines: &ClaudeDomBaselines,
 ) -> Result<u64, HubError> {
     let driver = HumanInteractionDriver::new(ctx.adapter.config.interaction_profile);
     driver
@@ -195,123 +288,178 @@ pub(crate) async fn compose_and_submit_step(
 
 pub(crate) async fn poll_and_extract_step(
     ctx: &ClaudeTurnContext<'_>,
-    baselines: ClaudeDomBaselines,
+    baselines: &ClaudeDomBaselines,
 ) -> Result<ClaudeExtractedResponse, HubError> {
     ctx.notify_phase(TurnExecutionPhase::Generating);
 
     let msg_sel_json =
         serde_json::to_string(CLAUDE_ASSISTANT_MESSAGE).unwrap_or_else(|_| "\"\"".to_string());
+    let user_sel_json =
+        serde_json::to_string(CLAUDE_USER_MESSAGE).unwrap_or_else(|_| "\"\"".to_string());
     let stream_sel_json =
         serde_json::to_string(CLAUDE_ASSISTANT_STREAMING).unwrap_or_else(|_| "\"\"".to_string());
     let stop_sel_json =
         serde_json::to_string(CLAUDE_STOP_BUTTON).unwrap_or_else(|_| "\"\"".to_string());
     let notice_sel_json =
         serde_json::to_string(CLAUDE_NOTICES).unwrap_or_else(|_| "\"\"".to_string());
-    let hard_timeout = Duration::from_millis(ctx.adapter.config.hard_timeout_ms);
-    let idle_timeout = Duration::from_millis(ctx.adapter.config.idle_timeout_ms);
-    let mut last_activity = Instant::now();
-    let mut last_len = 0usize;
-    let mut stable_cycles = 0u32;
-    let mut consecutive_eval_errors = 0u32;
-
-    let raw_html = loop {
-        if ctx.turn_start.elapsed() >= hard_timeout {
-            return Err(HubError::BrowserHardTimeout {
-                elapsed_ms: ctx.turn_start.elapsed().as_millis() as u64,
-                message: "Quá thời gian tối đa chờ Claude phản hồi.".to_string(),
-            });
-        }
-        if last_activity.elapsed() >= idle_timeout {
-            return Err(HubError::BrowserIdleTimeout {
-                elapsed_ms: last_activity.elapsed().as_millis() as u64,
-                message: "Claude ngừng cập nhật quá thời gian chờ.".to_string(),
-            });
-        }
-        if ctx.session.is_closed() {
-            return Err(HubError::Upstream(
-                "Cửa sổ/phiên trình duyệt Claude đã bị đóng giữa chừng.".to_string(),
-            ));
-        }
-        let poll_js = format!(
-            r#"(() => {{
-                const isVis = (el) => {{
-                    if (!el || !el.isConnected) return false;
-                    const r = el.getBoundingClientRect();
-                    const st = getComputedStyle(el);
-                    return r.width > 0 && r.height > 0 && st.display !== 'none' && st.visibility !== 'hidden';
-                }};
-                const msgs = Array.from(document.querySelectorAll({msg_sel_json}));
-                const stopVisible = Array.from(document.querySelectorAll({stop_sel_json})).some(isVis);
-                const streaming = Boolean(document.querySelector({stream_sel_json}) || stopVisible);
-                const notice = document.querySelector({notice_sel_json});
-                const noticeText = notice ? (notice.innerText || notice.textContent || '').trim() : '';
-                if (msgs.length <= {baseline_count}) {{
-                    return {{ count: msgs.length, streaming, html: '', len: 0, noticeText }};
-                }}
-                const last = msgs[msgs.length - 1];
-                {JS_SCROLL_ELEMENT_TO_BOTTOM}
-                __codexScrollToBottom(last);
-                const len = Math.max(
-                    (last.innerText || '').trim().length,
-                    (last.textContent || '').trim().length
-                );
-                return {{ count: msgs.length, streaming, html: last.innerHTML || '', len, noticeText }};
-            }})()"#,
-            baseline_count = baselines.assistant_count,
+    let copy_sel_json =
+        serde_json::to_string(CLAUDE_ACTION_BAR_COPY).unwrap_or_else(|_| "\"\"".to_string());
+    let helpers = js_claude_assistant_dom_helpers(&msg_sel_json);
+    let poll_config = {
+        let mut cfg = DomPollConfig::new(
+            "Claude",
+            ctx.surface.profile_id.clone(),
+            ctx.turn_start,
+            Duration::from_millis(ctx.adapter.config.hard_timeout_ms),
+            Duration::from_millis(ctx.adapter.config.idle_timeout_ms),
         );
-        let val = match ctx
-            .session
-            .eval_value(&poll_js, Duration::from_secs(5))
-            .await
-        {
-            Ok(v) => {
-                consecutive_eval_errors = 0;
-                v
-            }
-            Err(err) => {
-                if ctx.session.is_closed() {
-                    return Err(HubError::Upstream(
-                        "Cửa sổ/phiên trình duyệt Claude đã bị đóng giữa chừng.".to_string(),
-                    ));
-                }
-                consecutive_eval_errors += 1;
-                if consecutive_eval_errors >= 3 {
-                    return Err(err);
-                }
-                serde_json::Value::Null
-            }
-        };
-        let notice_text = val.get("noticeText").and_then(|v| v.as_str()).unwrap_or("");
-        if let Some(limit_msg) = detect_claude_limit_notice(notice_text) {
-            return Err(HubError::QuotaExhausted {
-                provider: ProviderId::Claude,
-                profile_id: ctx.surface.profile_id.clone(),
-                reset_at: None,
-                message: limit_msg,
-            });
-        }
-        let count = val.get("count").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-        let streaming = val
-            .get("streaming")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let len = val.get("len").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-        if streaming || len != last_len {
-            last_activity = Instant::now();
-            last_len = len;
-            stable_cycles = 0;
-        } else if count > baselines.assistant_count && len > 0 {
-            stable_cycles += 1;
-            if stable_cycles >= 3 {
-                break val
-                    .get("html")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-            }
-        }
-        tokio::time::sleep(Duration::from_millis(250)).await;
+        cfg.stale_generating_with_copy_timeout = Some(Duration::from_secs(6));
+        cfg
     };
+
+    let raw_html = poll_dom_response(ctx.session, poll_config, |hints| {
+        let helpers = helpers.as_str();
+        let user_sel_json = user_sel_json.as_str();
+        let stream_sel_json = stream_sel_json.as_str();
+        let stop_sel_json = stop_sel_json.as_str();
+        let notice_sel_json = notice_sel_json.as_str();
+        let copy_sel_json = copy_sel_json.as_str();
+        async move {
+            let should_scroll =
+                hints.last_len == 0 || hints.last_was_generating || hints.last_len_changed;
+            let poll_js = format!(
+                r#"(() => {{
+                    {helpers}
+                    const isVis = (el) => {{
+                        if (!el || !el.isConnected) return false;
+                        const r = el.getBoundingClientRect();
+                        const st = getComputedStyle(el);
+                        return r.width > 0 && r.height > 0 && st.display !== 'none' && st.visibility !== 'hidden';
+                    }};
+                    const a = __codexClaudeAnalyzeDom();
+                    const userCount = document.querySelectorAll({user_sel_json}).length;
+                    const stopVisible = Array.from(document.querySelectorAll({stop_sel_json})).some(isVis);
+                    const streamVisible = Array.from(document.querySelectorAll({stream_sel_json})).some(isVis);
+                    const streaming = stopVisible || streamVisible;
+                    const notice = document.querySelector({notice_sel_json});
+                    const noticeText = notice ? (notice.innerText || notice.textContent || '').trim() : '';
+                    if (!a.last) {{
+                        return {{
+                            count: a.count,
+                            nonEmptyCount: a.nonEmptyCount,
+                            turnCount: a.turnCount,
+                            userCount,
+                            lastMsgId: '',
+                            lastTurnId: '',
+                            lastTextSig: '',
+                            streaming,
+                            hasCopy: false,
+                            html: '',
+                            len: 0,
+                            noticeText
+                        }};
+                    }}
+                    const hasCopy = Array.from((a.turnContainer || document).querySelectorAll({copy_sel_json})).some(isVis);
+                    if ({should_scroll}) {{
+                        {JS_SCROLL_ELEMENT_TO_BOTTOM}
+                        __codexScrollToBottom(a.last);
+                    }}
+                    return {{
+                        count: a.count,
+                        nonEmptyCount: a.nonEmptyCount,
+                        turnCount: a.turnCount,
+                        userCount,
+                        lastMsgId: a.lastMsgId,
+                        lastTurnId: a.lastTurnId,
+                        lastTextSig: a.lastTextSig,
+                        streaming,
+                        hasCopy,
+                        html: a.last.innerHTML || '',
+                        len: a.len,
+                        noticeText
+                    }};
+                }})()"#
+            );
+            let val =
+                match eval_poll_json_object(ctx.session, &poll_js, Duration::from_secs(5), "Claude")
+                    .await
+                {
+                    Ok(v) => v,
+                    Err(EvalPollError::Closed(err)) => return DomPollProbeOutcome::FatalError(err),
+                    Err(EvalPollError::Transient(err)) => {
+                        return DomPollProbeOutcome::TransientError(err);
+                    }
+                };
+            let notice_text = val.get("noticeText").and_then(|v| v.as_str()).unwrap_or("");
+            if let Some(limit_msg) = detect_claude_limit_notice(notice_text) {
+                return DomPollProbeOutcome::FatalError(HubError::QuotaExhausted {
+                    provider: ProviderId::Claude,
+                    profile_id: ctx.surface.profile_id.clone(),
+                    reset_at: None,
+                    message: limit_msg,
+                });
+            }
+            let count = val.get("count").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            let non_empty_count = val
+                .get("nonEmptyCount")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as usize;
+            let turn_count = val.get("turnCount").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            let user_count = val.get("userCount").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            let last_msg_id = val.get("lastMsgId").and_then(|v| v.as_str()).unwrap_or("");
+            let last_turn_id = val.get("lastTurnId").and_then(|v| v.as_str()).unwrap_or("");
+            let last_text_sig = val
+                .get("lastTextSig")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let streaming = val
+                .get("streaming")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let has_copy = val
+                .get("hasCopy")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let len = val.get("len").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            let html = val
+                .get("html")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let is_new = is_new_assistant_response(
+                &DomTurnProgress {
+                    count,
+                    non_empty_count,
+                    turn_count,
+                    user_count,
+                    last_msg_id,
+                    last_turn_id,
+                    last_text_sig,
+                },
+                baselines,
+            );
+            let diag = format!(
+                "count={count}/{}, nonEmpty={non_empty_count}/{}, turns={turn_count}/{}, user={user_count}/{}, isNew={is_new}, len={len}, lastLen={}, streaming={streaming}, hasCopy={has_copy}",
+                baselines.assistant_count,
+                baselines.non_empty_assistant_count,
+                baselines.assistant_turn_count,
+                baselines.user_count,
+                hints.last_len,
+            );
+            DomPollProbeOutcome::Sample(DomPollStep {
+                is_new,
+                generating: streaming,
+                text_len: len,
+                extra_activity_metric: 0,
+                has_copy_action: has_copy,
+                can_finalize: true,
+                required_stable_cycles: if has_copy { 2 } else { 3 },
+                payload: html,
+                diag,
+            })
+        }
+    })
+    .await?;
 
     let copy_sel_json =
         serde_json::to_string(CLAUDE_ACTION_BAR_COPY).unwrap_or_else(|_| "\"\"".to_string());

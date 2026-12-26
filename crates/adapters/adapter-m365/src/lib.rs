@@ -4,7 +4,9 @@
 
 use async_trait::async_trait;
 use hub_cdp::{
-    attach_in_memory_files, block_downloads, CdpPageSession, CdpSessionConfig, FileAttachMode,
+    attach_in_memory_files, block_downloads, eval_poll_json_object, is_new_assistant_response,
+    poll_dom_response, CdpPageSession, CdpSessionConfig, DomPollConfig, DomPollProbeOutcome,
+    DomPollStep, DomTurnBaseline, DomTurnProgress, EvalPollError, FileAttachMode,
     HumanInteractionDriver, HumanInteractionProfileName, InMemoryFile, InsertTextOptions,
     JS_SCROLL_ELEMENT_TO_BOTTOM,
 };
@@ -1007,13 +1009,61 @@ impl WebTextTurnProvider for M365CopilotAdapter {
 
         let content_json =
             serde_json::to_string(M365_COPILOT_CONTENT).unwrap_or_else(|_| "\"\"".to_string());
-        let mut baseline_count: usize = session
-            .eval_json(
-                &format!("(() => document.querySelectorAll({content_json}).length)()"),
-                Duration::from_secs(3),
-            )
-            .await
-            .unwrap_or(0);
+        let m365_dom_helpers = format!(
+            r#"const __codexM365AnalyzeDom = () => {{
+                const msgs = Array.from(document.querySelectorAll({content_json}));
+                const textOf = (el) => {{
+                    const inner = String(el.innerText || '').trim();
+                    const text = String(el.textContent || '').trim();
+                    return text.length > inner.length ? text : inner;
+                }};
+                const nonEmpty = msgs.filter((m) => textOf(m).length > 0);
+                const last = nonEmpty.length > 0
+                    ? nonEmpty[nonEmpty.length - 1]
+                    : (msgs.length > 0 ? msgs[msgs.length - 1] : null);
+                if (!last) {{
+                    return {{ count: msgs.length, nonEmptyCount: nonEmpty.length, last: null, lastTurnId: '', lastTextSig: '', txt: '', len: 0 }};
+                }}
+                const holder = last.closest('[data-testid], [data-message-id], article');
+                const lastTurnId = holder
+                    ? String(holder.getAttribute('data-message-id') || holder.getAttribute('data-testid') || holder.id || '').trim()
+                    : '';
+                const txt = textOf(last);
+                const lastTextSig = txt.length > 0 ? `${{txt.length}}:${{txt.slice(0, 64)}}:${{txt.slice(-64)}}` : '';
+                return {{ count: msgs.length, nonEmptyCount: nonEmpty.length, last, lastTurnId, lastTextSig, txt, len: txt.length }};
+            }};"#
+        );
+        async fn read_m365_baseline(session: &CdpPageSession, helpers: &str) -> DomTurnBaseline {
+            let js = format!(
+                r#"(() => {{ {helpers} const a = __codexM365AnalyzeDom(); return {{ count: a.count, nonEmptyCount: a.nonEmptyCount, lastTurnId: a.lastTurnId, lastTextSig: a.lastTextSig }}; }})()"#
+            );
+            let val = session
+                .eval_value(&js, Duration::from_secs(3))
+                .await
+                .unwrap_or(serde_json::Value::Null);
+            DomTurnBaseline {
+                assistant_count: val.get("count").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
+                non_empty_assistant_count: val
+                    .get("nonEmptyCount")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0) as usize,
+                assistant_turn_count: 0,
+                user_count: 0,
+                last_assistant_message_id: String::new(),
+                last_turn_id: val
+                    .get("lastTurnId")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                last_assistant_text_sig: val
+                    .get("lastTextSig")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+            }
+        }
+        let mut baseline = read_m365_baseline(&session, &m365_dom_helpers).await;
+        let mut baseline_count = baseline.assistant_count;
 
         if input.existing_conversation_id.is_none() && baseline_count > 0 {
             // Cửa sổ WebView đang đứng sẵn ở đoạn chat cũ -> điều hướng lại `/chat` để bắt đầu cuộc trò chuyện sạch.
@@ -1025,13 +1075,8 @@ impl WebTextTurnProvider for M365CopilotAdapter {
                 "khung nhập M365 Copilot",
             )
             .await?;
-            baseline_count = session
-                .eval_json(
-                    &format!("(() => document.querySelectorAll({content_json}).length)()"),
-                    Duration::from_secs(3),
-                )
-                .await
-                .unwrap_or(0);
+            baseline = read_m365_baseline(&session, &m365_dom_helpers).await;
+            baseline_count = baseline.assistant_count;
         } else if let Some(expected) = input
             .existing_conversation_id
             .as_deref()
@@ -1108,95 +1153,129 @@ impl WebTextTurnProvider for M365CopilotAdapter {
 
         let stop_json =
             serde_json::to_string(M365_STOP_BUTTON).unwrap_or_else(|_| "\"\"".to_string());
-        let hard_timeout = Duration::from_millis(self.config.hard_timeout_ms);
-        let idle_timeout = Duration::from_millis(self.config.idle_timeout_ms);
-        let mut last_activity = Instant::now();
-        let mut last_len = 0usize;
-        let mut stable_cycles = 0u32;
-        let mut consecutive_eval_errors = 0u32;
-
-        let raw_html = loop {
-            if turn_start.elapsed() >= hard_timeout {
-                return Err(HubError::BrowserHardTimeout {
-                    elapsed_ms: turn_start.elapsed().as_millis() as u64,
-                    message: "Quá thời gian tối đa chờ M365 Copilot phản hồi.".to_string(),
-                });
-            }
-            if last_activity.elapsed() >= idle_timeout {
-                return Err(HubError::BrowserIdleTimeout {
-                    elapsed_ms: last_activity.elapsed().as_millis() as u64,
-                    message: "M365 Copilot ngừng cập nhật quá thời gian chờ.".to_string(),
-                });
-            }
-            if session.is_closed() {
-                return Err(HubError::Upstream(
-                    "Cửa sổ/phiên trình duyệt M365 Copilot đã bị đóng giữa chừng.".to_string(),
-                ));
-            }
-            let poll_js = format!(
-                r#"(() => {{
-                    const msgs = Array.from(document.querySelectorAll({content_json}));
-                    const generating = Boolean(document.querySelector({stop_json}));
-                    if (msgs.length <= {baseline_count}) {{
-                        return {{ count: msgs.length, generating, html: '', txt: '', len: 0 }};
-                    }}
-                    const last = msgs[msgs.length - 1];
-                    {JS_SCROLL_ELEMENT_TO_BOTTOM}
-                    __codexScrollToBottom(last);
-                    const txt = last.innerText || last.textContent || '';
-                    return {{ count: msgs.length, generating, html: last.innerHTML || '', txt, len: txt.length }};
-                }})()"#
-            );
-            let val = match session.eval_value(&poll_js, Duration::from_secs(5)).await {
-                Ok(v) => {
-                    consecutive_eval_errors = 0;
-                    v
-                }
-                Err(err) => {
-                    if session.is_closed() {
-                        return Err(HubError::Upstream(
-                            "Cửa sổ/phiên trình duyệt M365 Copilot đã bị đóng giữa chừng."
-                                .to_string(),
-                        ));
+        let poll_config = DomPollConfig::new(
+            "M365 Copilot",
+            surface.profile_id.clone(),
+            turn_start,
+            Duration::from_millis(self.config.hard_timeout_ms),
+            Duration::from_millis(self.config.idle_timeout_ms),
+        );
+        let raw_html = poll_dom_response(&session, poll_config, |hints| {
+            let helpers = m365_dom_helpers.as_str();
+            let stop_json = stop_json.as_str();
+            let session = &session;
+            let baseline = &baseline;
+            let profile_id = surface.profile_id.as_str();
+            async move {
+                let should_scroll =
+                    hints.last_len == 0 || hints.last_was_generating || hints.last_len_changed;
+                let poll_js = format!(
+                    r#"(() => {{
+                        {helpers}
+                        const isVis = (el) => {{
+                            if (!el || !el.isConnected) return false;
+                            const r = el.getBoundingClientRect();
+                            const st = getComputedStyle(el);
+                            return r.width > 0 && r.height > 0 && st.display !== 'none' && st.visibility !== 'hidden';
+                        }};
+                        const a = __codexM365AnalyzeDom();
+                        const generating = Array.from(document.querySelectorAll({stop_json})).some(isVis);
+                        if (!a.last) {{
+                            return {{ count: a.count, nonEmptyCount: a.nonEmptyCount, lastTurnId: '', lastTextSig: '', generating, html: '', txt: '', len: 0 }};
+                        }}
+                        if ({should_scroll}) {{
+                            {JS_SCROLL_ELEMENT_TO_BOTTOM}
+                            __codexScrollToBottom(a.last);
+                        }}
+                        return {{
+                            count: a.count,
+                            nonEmptyCount: a.nonEmptyCount,
+                            lastTurnId: a.lastTurnId,
+                            lastTextSig: a.lastTextSig,
+                            generating,
+                            html: a.last.innerHTML || '',
+                            txt: a.txt,
+                            len: a.len
+                        }};
+                    }})()"#
+                );
+                let val = match eval_poll_json_object(
+                    session,
+                    &poll_js,
+                    Duration::from_secs(5),
+                    "M365 Copilot",
+                )
+                .await
+                {
+                    Ok(v) => v,
+                    Err(EvalPollError::Closed(err)) => {
+                        return DomPollProbeOutcome::FatalError(err);
                     }
-                    consecutive_eval_errors += 1;
-                    if consecutive_eval_errors >= 3 {
-                        return Err(err);
+                    Err(EvalPollError::Transient(err)) => {
+                        return DomPollProbeOutcome::TransientError(err);
                     }
-                    serde_json::Value::Null
+                };
+                let txt = val.get("txt").and_then(|v| v.as_str()).unwrap_or("");
+                if let Some(quota_msg) = detect_m365_message_quota_error(txt) {
+                    return DomPollProbeOutcome::FatalError(HubError::QuotaExhausted {
+                        provider: ProviderId::M365Copilot,
+                        profile_id: profile_id.to_string(),
+                        reset_at: None,
+                        message: quota_msg,
+                    });
                 }
-            };
-            let txt = val.get("txt").and_then(|v| v.as_str()).unwrap_or("");
-            if let Some(quota_msg) = detect_m365_message_quota_error(txt) {
-                return Err(HubError::QuotaExhausted {
-                    provider: ProviderId::M365Copilot,
-                    profile_id: surface.profile_id.clone(),
-                    reset_at: None,
-                    message: quota_msg,
-                });
+                let count = val.get("count").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                let non_empty_count = val
+                    .get("nonEmptyCount")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0) as usize;
+                let last_turn_id = val.get("lastTurnId").and_then(|v| v.as_str()).unwrap_or("");
+                let last_text_sig = val
+                    .get("lastTextSig")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let generating = val
+                    .get("generating")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let len = val.get("len").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                let html = val
+                    .get("html")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let is_new = is_new_assistant_response(
+                    &DomTurnProgress {
+                        count,
+                        non_empty_count,
+                        turn_count: 0,
+                        user_count: 0,
+                        last_msg_id: "",
+                        last_turn_id,
+                        last_text_sig,
+                    },
+                    baseline,
+                );
+                let diag = format!(
+                    "count={count}/{}, nonEmpty={non_empty_count}/{}, isNew={is_new}, len={len}, lastLen={}, gen={generating}",
+                    baseline.assistant_count,
+                    baseline.non_empty_assistant_count,
+                    hints.last_len,
+                );
+                DomPollProbeOutcome::Sample(DomPollStep {
+                    is_new,
+                    generating,
+                    text_len: len,
+                    extra_activity_metric: 0,
+                    has_copy_action: false,
+                    can_finalize: true,
+                    required_stable_cycles: 3,
+                    payload: html,
+                    diag,
+                })
             }
-            let count = val.get("count").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-            let generating = val
-                .get("generating")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            let len = val.get("len").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-            if generating || len != last_len {
-                last_activity = Instant::now();
-                last_len = len;
-                stable_cycles = 0;
-            } else if count > baseline_count && len > 0 {
-                stable_cycles += 1;
-                if stable_cycles >= 3 {
-                    break val
-                        .get("html")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string();
-                }
-            }
-            tokio::time::sleep(Duration::from_millis(250)).await;
-        };
+        })
+        .await?;
 
         let cleaned = strip_copilot_leading_prefix(&html_to_clean_markdown(&raw_html));
         notify_phase(TurnExecutionPhase::Extracting);

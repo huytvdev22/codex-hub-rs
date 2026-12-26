@@ -5,9 +5,10 @@ pub mod selectors;
 
 use async_trait::async_trait;
 use hub_cdp::{
-    block_downloads, clear_salvaged_clipboard, install_clipboard_salvage, poll_salvaged_clipboard,
-    CdpPageSession, CdpSessionConfig, HumanInteractionDriver, HumanInteractionProfileName,
-    InsertTextOptions, JS_SCROLL_ELEMENT_TO_BOTTOM,
+    block_downloads, clear_salvaged_clipboard, eval_poll_json_object, install_clipboard_salvage,
+    poll_dom_response, poll_salvaged_clipboard, CdpPageSession, CdpSessionConfig, DomPollConfig,
+    DomPollProbeOutcome, DomPollStep, EvalPollError, HumanInteractionDriver,
+    HumanInteractionProfileName, InsertTextOptions, JS_SCROLL_ELEMENT_TO_BOTTOM,
 };
 use hub_core::{
     AcquiredSurfaceDescriptor, DiscoveredModel, HubError, ModelDiscoveryProvider, ProviderId,
@@ -490,189 +491,187 @@ impl WebTextTurnProvider for DuckAiAdapter {
         let time_to_submit_ms = turn_start.elapsed().as_millis() as u64;
         notify_phase(TurnExecutionPhase::Generating);
 
-        let hard_timeout = Duration::from_millis(self.config.hard_timeout_ms);
-        let idle_timeout = Duration::from_millis(self.config.idle_timeout_ms);
-        let no_start_timeout = Duration::from_secs(45);
-        let mut last_activity = Instant::now();
-        let mut first_response_seen = false;
-        let mut consecutive_eval_errors = 0u32;
-        let mut last_len = 0usize;
-        let mut stable_cycles = 0u32;
-        let poll_started = Instant::now();
-
-        let raw_html = loop {
-            if turn_start.elapsed() >= hard_timeout {
-                return Err(HubError::BrowserHardTimeout {
-                    elapsed_ms: turn_start.elapsed().as_millis() as u64,
-                    message: "Quá thời gian tối đa chờ Duck.ai phản hồi.".to_string(),
-                });
-            }
-            if !first_response_seen && poll_started.elapsed() >= no_start_timeout {
-                return Err(HubError::BrowserIdleTimeout {
-                    elapsed_ms: poll_started.elapsed().as_millis() as u64,
-                    message: "Duck.ai không bắt đầu sinh phản hồi sau 45 giây (kiểm tra Show Browser hoặc selector Send/limit).".to_string(),
-                });
-            }
-            if last_activity.elapsed() >= idle_timeout {
-                return Err(HubError::BrowserIdleTimeout {
-                    elapsed_ms: last_activity.elapsed().as_millis() as u64,
-                    message: "Duck.ai ngừng cập nhật quá thời gian chờ.".to_string(),
-                });
-            }
-            if session.is_closed() {
-                return Err(HubError::Upstream(
-                    "Cửa sổ/phiên trình duyệt Duck.ai đã bị đóng giữa chừng.".to_string(),
-                ));
-            }
-            let poll_js = format!(
-                r#"(() => {{
-                    const isVisible = (el) => {{
-                        if (!el) return false;
-                        const r = el.getBoundingClientRect();
-                        if (r.width <= 0 || r.height <= 0) return false;
-                        const s = window.getComputedStyle(el);
-                        return s.display !== 'none' && s.visibility !== 'hidden';
-                    }};
-                    const generating = Array.from(document.querySelectorAll({stop_json})).some(isVisible);
-                    const liveText = Array.from(document.querySelectorAll({live_json}))
-                        .map(el => (el.textContent || '').trim()).join(' ');
-                    const announcedDone = /response complete/i.test(liveText);
-                    let limitText = '';
-                    for (const el of document.querySelectorAll({limit_json} + ', ' + {err_json})) {{
-                        if (!isVisible(el)) continue;
-                        const t = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
-                        if (t && t.length <= 320 && !/\[\[RESP\]\]|\[\[CALL\]\]|\[\[PATCH\]\]|```/i.test(t) &&
-                            /daily\s+(?:usage\s+)?limit|rate\s+limit|too\s+many\s+requests|please\s+try\s+a\s+shorter\s+message/i.test(t)) {{
-                            limitText = t;
-                            break;
-                        }}
-                    }}
-                    const findTurnContainer = (heading) => {{
-                        let current = heading.parentElement;
-                        let best = current || heading;
-                        while (current && current !== document.body && current.tagName !== 'MAIN') {{
-                            const allH3 = Array.from(current.querySelectorAll('h3'));
-                            const hasUser = allH3.some(h => (h.textContent || '').trim() === 'You said');
-                            const aiCount = allH3.filter(h => (h.textContent || '').trim() === 'Duck.ai said').length;
-                            if (hasUser || aiCount !== 1) break;
-                            best = current;
-                            if (current.querySelector('button[aria-label="Copy to clipboard"]')) break;
-                            current = current.parentElement;
-                        }}
-                        return best;
-                    }};
-                    const h3s = Array.from(document.querySelectorAll('h3')).filter(el => (el.textContent || '').trim() === 'Duck.ai said');
-                    const acts = Array.from(document.querySelectorAll({actions_json}));
-                    let container = null;
-                    let hasNew = false;
-                    if (h3s.length > {baseline_h3_count}) {{
-                        container = findTurnContainer(h3s[h3s.length - 1]);
-                        hasNew = true;
-                    }} else if (acts.length > {baseline_act_count}) {{
-                        container = acts[acts.length - 1].parentElement || document.body;
-                        hasNew = true;
-                    }}
-                    if (!hasNew || !container) {{
-                        return {{ hasNew: false, generating, announcedDone, hasCopy: false, html: '', len: 0, limitText }};
-                    }}
-                    {JS_SCROLL_ELEMENT_TO_BOTTOM}
-                    __codexScrollToBottom(container);
-                    const hasCopy = Boolean(container.querySelector({copy_json}));
-                    const rawLen = (container.textContent || '').trim().length;
-                    if (generating) {{
-                        return {{ hasNew: true, generating: true, announcedDone, hasCopy, html: '', len: rawLen, limitText }};
-                    }}
-                    const clone = container.cloneNode(true);
-                    for (const h3 of Array.from(clone.querySelectorAll('h3'))) {{
-                        if ((h3.textContent || '').trim() === 'Duck.ai said') {{
-                            const next = h3.nextElementSibling;
-                            if (next && !['P','PRE','UL','OL'].includes(next.tagName) && (next.textContent || '').trim().length <= 40 && !next.querySelector('p, pre, code')) {{
-                                next.remove();
-                            }}
-                            h3.remove();
-                        }}
-                    }}
-                    for (const btn of Array.from(clone.querySelectorAll('button'))) {{
-                        const label = (btn.getAttribute('aria-label') || btn.textContent || '').trim();
-                        if (/^(?:show|hide)\s+reasoning\b/i.test(label)) {{
-                            const pid = btn.getAttribute('aria-controls');
-                            if (pid) clone.querySelector('#' + CSS.escape(pid))?.remove();
-                        }}
-                        btn.remove();
-                    }}
-                    for (const bar of Array.from(clone.querySelectorAll({actions_json}))) bar.remove();
-                    for (const hid of Array.from(clone.querySelectorAll('[aria-hidden="true"]'))) hid.remove();
-                    const cleanedLen = (clone.textContent || '').trim().length;
-                    return {{ hasNew: true, generating: false, announcedDone, hasCopy, html: clone.innerHTML || '', len: cleanedLen, limitText }};
-                }})()"#
+        let poll_config = {
+            let mut cfg = DomPollConfig::new(
+                "Duck.ai",
+                surface.profile_id.clone(),
+                turn_start,
+                Duration::from_millis(self.config.hard_timeout_ms),
+                Duration::from_millis(self.config.idle_timeout_ms),
             );
-            let val = match session.eval_value(&poll_js, Duration::from_secs(5)).await {
-                Ok(v) => {
-                    consecutive_eval_errors = 0;
-                    v
-                }
-                Err(err) => {
-                    if session.is_closed() {
-                        return Err(HubError::Upstream(
-                            "Cửa sổ/phiên trình duyệt Duck.ai đã bị đóng giữa chừng.".to_string(),
-                        ));
-                    }
-                    consecutive_eval_errors += 1;
-                    if consecutive_eval_errors >= 3 {
-                        return Err(err);
-                    }
-                    serde_json::Value::Null
-                }
-            };
-            let limit_text = val.get("limitText").and_then(|v| v.as_str()).unwrap_or("");
-            if !limit_text.is_empty() {
-                if limit_text.to_ascii_lowercase().contains("shorter message") {
-                    return Err(HubError::InvalidRequest(format!(
-                        "Duck.ai từ chối tin nhắn quá dài: {limit_text}"
-                    )));
-                }
-                if let Some(msg) = detect_duck_limit_text(limit_text) {
-                    return Err(HubError::QuotaExhausted {
-                        provider: ProviderId::DuckAi,
-                        profile_id: surface.profile_id.clone(),
-                        reset_at: None,
-                        message: msg,
-                    });
-                }
-            }
-            let has_new = val.get("hasNew").and_then(|v| v.as_bool()).unwrap_or(false);
-            let generating = val
-                .get("generating")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            let announced_done = val
-                .get("announcedDone")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            let has_copy = val
-                .get("hasCopy")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            let len = val.get("len").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-            if has_new && len > 0 {
-                first_response_seen = true;
-            }
-            if len != last_len {
-                last_activity = Instant::now();
-                last_len = len;
-                stable_cycles = 0;
-            } else if has_new && len > 0 && !generating {
-                stable_cycles += 1;
-                if stable_cycles >= 3 || (announced_done && has_copy && stable_cycles >= 1) {
-                    break val
-                        .get("html")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string();
-                }
-            }
-            tokio::time::sleep(Duration::from_millis(250)).await;
+            cfg.no_start_timeout = Some(Duration::from_secs(45));
+            cfg.no_start_message = Some(
+                "Duck.ai không bắt đầu sinh phản hồi sau 45 giây (kiểm tra Show Browser hoặc selector Send/limit)."
+                    .to_string(),
+            );
+            cfg.stale_generating_with_copy_timeout = Some(Duration::from_secs(6));
+            cfg
         };
+        let raw_html = poll_dom_response(&session, poll_config, |hints| {
+            let session = &session;
+            let profile_id = surface.profile_id.as_str();
+            let stop_json = stop_json.as_str();
+            let live_json = live_json.as_str();
+            let limit_json = limit_json.as_str();
+            let err_json = err_json.as_str();
+            let actions_json = actions_json.as_str();
+            let copy_json = copy_json.as_str();
+            async move {
+                let should_scroll =
+                    hints.last_len == 0 || hints.last_was_generating || hints.last_len_changed;
+                let poll_js = format!(
+                    r#"(() => {{
+                        const isVisible = (el) => {{
+                            if (!el) return false;
+                            const r = el.getBoundingClientRect();
+                            if (r.width <= 0 || r.height <= 0) return false;
+                            const s = window.getComputedStyle(el);
+                            return s.display !== 'none' && s.visibility !== 'hidden';
+                        }};
+                        const generating = Array.from(document.querySelectorAll({stop_json})).some(isVisible);
+                        const liveText = Array.from(document.querySelectorAll({live_json}))
+                            .map(el => (el.textContent || '').trim()).join(' ');
+                        const announcedDone = /response complete/i.test(liveText);
+                        let limitText = '';
+                        for (const el of document.querySelectorAll({limit_json} + ', ' + {err_json})) {{
+                            if (!isVisible(el)) continue;
+                            const t = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
+                            if (t && t.length <= 320 && !/\[\[RESP\]\]|\[\[CALL\]\]|\[\[PATCH\]\]|```/i.test(t) &&
+                                /daily\s+(?:usage\s+)?limit|rate\s+limit|too\s+many\s+requests|please\s+try\s+a\s+shorter\s+message/i.test(t)) {{
+                                limitText = t;
+                                break;
+                            }}
+                        }}
+                        const findTurnContainer = (heading) => {{
+                            let current = heading.parentElement;
+                            let best = current || heading;
+                            while (current && current !== document.body && current.tagName !== 'MAIN') {{
+                                const allH3 = Array.from(current.querySelectorAll('h3'));
+                                const hasUser = allH3.some(h => (h.textContent || '').trim() === 'You said');
+                                const aiCount = allH3.filter(h => (h.textContent || '').trim() === 'Duck.ai said').length;
+                                if (hasUser || aiCount !== 1) break;
+                                best = current;
+                                if (current.querySelector('button[aria-label="Copy to clipboard"]')) break;
+                                current = current.parentElement;
+                            }}
+                            return best;
+                        }};
+                        const h3s = Array.from(document.querySelectorAll('h3')).filter(el => (el.textContent || '').trim() === 'Duck.ai said');
+                        const acts = Array.from(document.querySelectorAll({actions_json}));
+                        let container = null;
+                        let hasNew = false;
+                        if (h3s.length > {baseline_h3_count}) {{
+                            container = findTurnContainer(h3s[h3s.length - 1]);
+                            hasNew = true;
+                        }} else if (acts.length > {baseline_act_count}) {{
+                            container = acts[acts.length - 1].parentElement || document.body;
+                            hasNew = true;
+                        }}
+                        if (!hasNew || !container) {{
+                            return {{ hasNew: false, generating, announcedDone, hasCopy: false, html: '', len: 0, limitText }};
+                        }}
+                        if ({should_scroll}) {{
+                            {JS_SCROLL_ELEMENT_TO_BOTTOM}
+                            __codexScrollToBottom(container);
+                        }}
+                        const hasCopy = Boolean(container.querySelector({copy_json}));
+                        const rawLen = (container.textContent || '').trim().length;
+                        if (generating) {{
+                            return {{ hasNew: true, generating: true, announcedDone, hasCopy, html: '', len: rawLen, limitText }};
+                        }}
+                        const clone = container.cloneNode(true);
+                        for (const h3 of Array.from(clone.querySelectorAll('h3'))) {{
+                            if ((h3.textContent || '').trim() === 'Duck.ai said') {{
+                                const next = h3.nextElementSibling;
+                                if (next && !['P','PRE','UL','OL'].includes(next.tagName) && (next.textContent || '').trim().length <= 40 && !next.querySelector('p, pre, code')) {{
+                                    next.remove();
+                                }}
+                                h3.remove();
+                            }}
+                        }}
+                        for (const btn of Array.from(clone.querySelectorAll('button'))) {{
+                            const label = (btn.getAttribute('aria-label') || btn.textContent || '').trim();
+                            if (/^(?:show|hide)\s+reasoning\b/i.test(label)) {{
+                                const pid = btn.getAttribute('aria-controls');
+                                if (pid) clone.querySelector('#' + CSS.escape(pid))?.remove();
+                            }}
+                            btn.remove();
+                        }}
+                        for (const bar of Array.from(clone.querySelectorAll({actions_json}))) bar.remove();
+                        for (const hid of Array.from(clone.querySelectorAll('[aria-hidden="true"]'))) hid.remove();
+                        const cleanedLen = (clone.textContent || '').trim().length;
+                        return {{ hasNew: true, generating: false, announcedDone, hasCopy, html: clone.innerHTML || '', len: cleanedLen, limitText }};
+                    }})()"#
+                );
+                let val = match eval_poll_json_object(
+                    session,
+                    &poll_js,
+                    Duration::from_secs(5),
+                    "Duck.ai",
+                )
+                .await
+                {
+                    Ok(v) => v,
+                    Err(EvalPollError::Closed(err)) => {
+                        return DomPollProbeOutcome::FatalError(err);
+                    }
+                    Err(EvalPollError::Transient(err)) => {
+                        return DomPollProbeOutcome::TransientError(err);
+                    }
+                };
+                let limit_text = val.get("limitText").and_then(|v| v.as_str()).unwrap_or("");
+                if !limit_text.is_empty() {
+                    if limit_text.to_ascii_lowercase().contains("shorter message") {
+                        return DomPollProbeOutcome::FatalError(HubError::InvalidRequest(format!(
+                            "Duck.ai từ chối tin nhắn quá dài: {limit_text}"
+                        )));
+                    }
+                    if let Some(msg) = detect_duck_limit_text(limit_text) {
+                        return DomPollProbeOutcome::FatalError(HubError::QuotaExhausted {
+                            provider: ProviderId::DuckAi,
+                            profile_id: profile_id.to_string(),
+                            reset_at: None,
+                            message: msg,
+                        });
+                    }
+                }
+                let has_new = val.get("hasNew").and_then(|v| v.as_bool()).unwrap_or(false);
+                let generating = val
+                    .get("generating")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let announced_done = val
+                    .get("announcedDone")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let has_copy = val
+                    .get("hasCopy")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let len = val.get("len").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                let html = val
+                    .get("html")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let diag = format!(
+                    "hasNew={has_new}, len={len}, lastLen={}, gen={generating}, done={announced_done}, hasCopy={has_copy}",
+                    hints.last_len,
+                );
+                DomPollProbeOutcome::Sample(DomPollStep {
+                    is_new: has_new,
+                    generating,
+                    text_len: len,
+                    extra_activity_metric: 0,
+                    has_copy_action: has_copy,
+                    can_finalize: true,
+                    required_stable_cycles: if announced_done && has_copy { 1 } else { 3 },
+                    payload: html,
+                    diag,
+                })
+            }
+        })
+        .await?;
 
         notify_phase(TurnExecutionPhase::Extracting);
         let _ = clear_salvaged_clipboard(&session, Duration::from_millis(500)).await;

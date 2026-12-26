@@ -118,7 +118,13 @@ pub fn build_promise_poll_script(promise_id: &str) -> String {
 /// (macOS `NSJSONSerialization`) lẫn object JSON trực tiếp (Windows `WebView2`).
 pub fn parse_webview_eval_callback(raw: &str) -> Result<WebviewEvalOutcome, HubError> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed == "null" {
+    if trimmed.is_empty() {
+        return Err(HubError::Upstream(
+            "NativeWebview trả về phản hồi rỗng (lỗi thực thi JS hoặc WebView đang tải lại)."
+                .to_string(),
+        ));
+    }
+    if trimmed == "null" {
         return Ok(WebviewEvalOutcome::Ready(Value::Null));
     }
     let parsed: Value = serde_json::from_str(trimmed).map_err(|e| {
@@ -179,6 +185,20 @@ mod tests {
         let err = parse_webview_eval_callback(r#"{"ok":false,"error":"boom"}"#)
             .expect_err("should fail on ok=false");
         assert!(err.to_string().contains("boom"));
+    }
+
+    #[test]
+    fn rejects_empty_webview_eval_callback_as_error() {
+        let empty = parse_webview_eval_callback("").expect_err("empty must error");
+        assert!(empty.to_string().contains("rỗng"));
+
+        let ws = parse_webview_eval_callback("   \n\t  ").expect_err("whitespace must error");
+        assert!(ws.to_string().contains("rỗng"));
+
+        assert_eq!(
+            parse_webview_eval_callback("null").expect("literal null ok"),
+            WebviewEvalOutcome::Ready(Value::Null)
+        );
     }
 
     #[test]
