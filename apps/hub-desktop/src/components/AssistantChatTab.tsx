@@ -69,6 +69,7 @@ import {
   streamAssistantChat,
   subscribeAssistantEvents,
   ToolExecutionEventItem,
+  UsageFooterSettings,
 } from "../lib/api";
 import { useI18n } from "../lib/i18n";
 import { parseFileRefSpec } from "../lib/fileRef";
@@ -414,6 +415,7 @@ const MessageRow = memo(function MessageRow({
   isLastAssistant,
   isHighlighted = false,
   sending,
+  showTokenSpeed = true,
   projectGitStats,
   projectGitFiles,
   mentionSkillMap,
@@ -433,6 +435,7 @@ const MessageRow = memo(function MessageRow({
   isLastAssistant: boolean;
   isHighlighted?: boolean;
   sending: boolean;
+  showTokenSpeed?: boolean;
   projectGitStats: {
     isGitRepo: boolean;
     dirtyCount: number;
@@ -500,6 +503,58 @@ const MessageRow = memo(function MessageRow({
         ? `Đã làm trong ${formatDurationHuman(m.workedMs, { isVi })}`
         : `Worked ${formatDurationHuman(m.workedMs, { isVi })}`
       : null;
+  const outputTps = useMemo(() => {
+    if (
+      typeof m.outputTokensPerSec === "number" &&
+      Number.isFinite(m.outputTokensPerSec) &&
+      m.outputTokensPerSec > 0
+    ) {
+      return m.outputTokensPerSec;
+    }
+    if (
+      typeof m.outputTokens === "number" &&
+      m.outputTokens > 0 &&
+      typeof m.generationMs === "number" &&
+      m.generationMs > 0
+    ) {
+      return Math.round((m.outputTokens / (m.generationMs / 1000)) * 10) / 10;
+    }
+    return null;
+  }, [m.outputTokensPerSec, m.outputTokens, m.generationMs]);
+  const outputTpsTooltip = useMemo(() => {
+    if (outputTps == null) return undefined;
+    const parts: string[] = [
+      isVi ? `Tốc độ sinh: ${outputTps.toFixed(1)} tok/s` : `Output speed: ${outputTps.toFixed(1)} tok/s`,
+    ];
+    if (typeof m.inputTokens === "number" || typeof m.outputTokens === "number") {
+      parts.push(
+        isVi
+          ? `Token: ${(m.inputTokens ?? 0).toLocaleString()} vào / ${(m.outputTokens ?? 0).toLocaleString()} ra`
+          : `Tokens: ${(m.inputTokens ?? 0).toLocaleString()} in / ${(m.outputTokens ?? 0).toLocaleString()} out`,
+      );
+    }
+    if (typeof m.generationMs === "number" && m.generationMs > 0) {
+      parts.push(
+        isVi
+          ? `Thời gian sinh LLM: ${formatDurationHuman(m.generationMs, { isVi })}`
+          : `LLM generation: ${formatDurationHuman(m.generationMs, { isVi })}`,
+      );
+    }
+    if (
+      typeof m.workedMs === "number" &&
+      m.workedMs > 0 &&
+      typeof m.outputTokens === "number" &&
+      m.outputTokens > 0
+    ) {
+      const e2e = (m.outputTokens / (m.workedMs / 1000)).toFixed(1);
+      parts.push(
+        isVi
+          ? `End-to-end (${formatDurationHuman(m.workedMs, { isVi })}): ${e2e} tok/s`
+          : `End-to-end (${formatDurationHuman(m.workedMs, { isVi })}): ${e2e} tok/s`,
+      );
+    }
+    return parts.join(" · ");
+  }, [outputTps, m.inputTokens, m.outputTokens, m.generationMs, m.workedMs, isVi]);
   const clockText = useMemo(() => {
     try {
       return new Date(m.createdAtMs).toLocaleTimeString([], {
@@ -837,6 +892,13 @@ const MessageRow = memo(function MessageRow({
               {m.reasoningEffort && <span>{m.reasoningEffort}</span>}
               {workedLabel && (
                 <span>{m.reasoningEffort ? `· ${workedLabel}` : workedLabel}</span>
+              )}
+              {showTokenSpeed && outputTps != null && outputTps > 0 && (
+                <span className="chat-tps-text" title={outputTpsTooltip}>
+                  {m.reasoningEffort || workedLabel
+                    ? `· ${outputTps.toFixed(1)} tok/s`
+                    : `${outputTps.toFixed(1)} tok/s`}
+                </span>
               )}
             </div>
 
@@ -1227,6 +1289,39 @@ export function AssistantChatTab({
 
   const [selectedModel, setSelectedModel] = useState(defaultModel || "gemini/auto");
   const [selectedEffort, setSelectedEffort] = useState(defaultReasoningEffort || "");
+  const [usageFooterSettings, setUsageFooterSettings] = useState<UsageFooterSettings>({
+    showUsageFooter: true,
+    showProvider: true,
+    showTokens: true,
+  });
+  useEffect(() => {
+    let active = true;
+    const syncUsageSettings = () => {
+      hubApi
+        .getUsage()
+        .then((res) => {
+          if (active && res?.settings) setUsageFooterSettings(res.settings);
+        })
+        .catch(() => undefined);
+    };
+    syncUsageSettings();
+    const onSettingsChanged = (ev: Event) => {
+      const detail = (ev as CustomEvent<UsageFooterSettings>).detail;
+      if (detail && typeof detail.showTokens === "boolean") {
+        setUsageFooterSettings(detail);
+      } else {
+        syncUsageSettings();
+      }
+    };
+    window.addEventListener("focus", syncUsageSettings);
+    window.addEventListener("codex-hub:usage-settings-changed", onSettingsChanged);
+    return () => {
+      active = false;
+      window.removeEventListener("focus", syncUsageSettings);
+      window.removeEventListener("codex-hub:usage-settings-changed", onSettingsChanged);
+    };
+  }, []);
+  const showTokenSpeed = usageFooterSettings.showUsageFooter && usageFooterSettings.showTokens;
   const [skillsSnap, setSkillsSnap] = useState<SkillsSnapshot | null>(null);
   const [mcpServers, setMcpServers] = useState<McpServer[]>([]);
   const [selectedSkills, setSelectedSkills] = useState<string[]>([]);
@@ -4572,6 +4667,7 @@ export function AssistantChatTab({
                   isLastAssistant={m.id === lastAssistantMessageId}
                   isHighlighted={m.id === highlightedMsgId}
                   sending={isActiveThreadRunning}
+                  showTokenSpeed={showTokenSpeed}
                   projectGitStats={activeProject ? gitStats : null}
                   projectGitFiles={activeProject ? projectGitFiles : []}
                   mentionSkillMap={mentionSkillMap}

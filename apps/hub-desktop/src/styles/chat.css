@@ -517,8 +517,14 @@
   font-size: 11px;
   color: var(--text-tertiary);
   display: flex;
+  align-items: center;
   gap: 6px;
   flex-wrap: wrap;
+}
+
+.chat-tps-text {
+  font-variant-numeric: tabular-nums;
+  cursor: default;
 }
 
 .chat-msg-actions {

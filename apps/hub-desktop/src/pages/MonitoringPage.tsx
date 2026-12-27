@@ -18,6 +18,7 @@ import {
 import {
   PhaseBreakdownBar,
   RecentLatencyChart,
+  RecentThroughputChart,
   UsageDistributionBars,
 } from "../components/MonitorCharts";
 import { PaginationBar } from "../components/PaginationBar";
@@ -155,6 +156,7 @@ export function MonitoringPage({
   const [perfModelFilter, setPerfModelFilter] = useState("all");
   const [perfPage, setPerfPage] = useState(1);
   const [perfPageSize, setPerfPageSize] = useState(15);
+  const [perfChartMode, setPerfChartMode] = useState<"tps" | "latency">("tps");
   const [perfStatus, setPerfStatus] = useState<PerformanceStatusResponse | null>(null);
   const [sessions, setSessions] = useState<PerformanceSession[]>([]);
   const [sessionName, setSessionName] = useState("");
@@ -457,6 +459,37 @@ export function MonitoringPage({
   const avgModel = avg((x) => x.modelSelectMs);
   const avgSubmit = avg((x) => x.timeToSubmitMs);
   const avgTotal = avg((x) => x.totalTurnMs);
+  const entryGenMs = (item: PerformanceEntry) =>
+    typeof item.generationMs === "number" && item.generationMs > 0
+      ? item.generationMs
+      : Math.max(0, item.totalTurnMs - item.timeToSubmitMs);
+  const entryTps = (item: PerformanceEntry): number | null => {
+    if (
+      typeof item.outputTokensPerSec === "number" &&
+      Number.isFinite(item.outputTokensPerSec) &&
+      item.outputTokensPerSec > 0
+    ) {
+      return item.outputTokensPerSec;
+    }
+    const genMs = entryGenMs(item);
+    if (typeof item.outputTokens === "number" && item.outputTokens > 0 && genMs > 0) {
+      return Math.round((item.outputTokens / (genMs / 1000)) * 10) / 10;
+    }
+    return null;
+  };
+  const avgOutputTps = useMemo(() => {
+    let sumOut = 0;
+    let sumGenMs = 0;
+    for (const item of perf) {
+      const genMs = entryGenMs(item);
+      if (typeof item.outputTokens === "number" && item.outputTokens > 0 && genMs > 0) {
+        sumOut += item.outputTokens;
+        sumGenMs += genMs;
+      }
+    }
+    if (sumOut === 0 || sumGenMs === 0) return null;
+    return Math.round((sumOut / (sumGenMs / 1000)) * 10) / 10;
+  }, [perf]);
 
   return (
     <div className={embedded ? "monitor-embedded-body" : "page-container"}>
@@ -864,6 +897,9 @@ export function MonitoringPage({
                             const next = { ...usage.settings, showUsageFooter: checked };
                             await hubApi.saveUsageSettings(next);
                             setUsage({ ...usage, settings: next });
+                            window.dispatchEvent(
+                              new CustomEvent("codex-hub:usage-settings-changed", { detail: next }),
+                            );
                           }}
                         />
                       </div>
@@ -883,6 +919,9 @@ export function MonitoringPage({
                             const next = { ...usage.settings, showProvider: checked };
                             await hubApi.saveUsageSettings(next);
                             setUsage({ ...usage, settings: next });
+                            window.dispatchEvent(
+                              new CustomEvent("codex-hub:usage-settings-changed", { detail: next }),
+                            );
                           }}
                         />
                       </div>
@@ -902,6 +941,9 @@ export function MonitoringPage({
                             const next = { ...usage.settings, showTokens: checked };
                             await hubApi.saveUsageSettings(next);
                             setUsage({ ...usage, settings: next });
+                            window.dispatchEvent(
+                              new CustomEvent("codex-hub:usage-settings-changed", { detail: next }),
+                            );
                           }}
                         />
                       </div>
@@ -978,15 +1020,18 @@ export function MonitoringPage({
           <div className="card mon-latency-summary">
             <div className="between" style={{ gap: 8, flexWrap: "wrap" }}>
               <strong>
-                {isVi ? "Phân rã độ trễ trung bình" : "Average latency breakdown"}
+                {isVi ? "Phân rã độ trễ & tốc độ sinh trung bình" : "Average latency & output speed"}
               </strong>
               <span className="mono mon-footnote">
                 {perf.length} {isVi ? "lượt" : "turns"} · {isVi ? "TB tổng" : "avg total"}{" "}
                 {formatDurationMs(avgTotal)}
+                {avgOutputTps != null
+                  ? ` · ${isVi ? "TB tốc độ" : "avg speed"} ${avgOutputTps.toFixed(1)} tok/s`
+                  : ""}
               </span>
             </div>
             <PhaseBreakdownBar entries={perf} isVi={isVi} />
-            <div className="mon-kpi-strip-5">
+            <div className="mon-kpi-strip-6">
               <div className="mon-kpi-accent" style={{ borderLeftColor: "var(--text-primary)" }}>
                 <div className="stat-label">{isVi ? "TB Acquire" : "Avg Acquire"}</div>
                 <div className="mon-kpi-num">{formatDurationMs(avgAcquire)}</div>
@@ -1007,16 +1052,52 @@ export function MonitoringPage({
                 <div className="stat-label">{isVi ? "TB Tổng lượt" : "Avg Total"}</div>
                 <div className="mon-kpi-num">{formatDurationMs(avgTotal)}</div>
               </div>
+              <div className="mon-kpi-accent mon-kpi-accent-primary">
+                <div className="stat-label">{isVi ? "TB Tốc độ Out" : "Avg Output Speed"}</div>
+                <div className="mon-kpi-num mon-kpi-num-primary">
+                  {avgOutputTps != null ? `${avgOutputTps.toFixed(1)} tok/s` : "—"}
+                </div>
+              </div>
             </div>
           </div>
 
           <div className="chart-card">
             <div className="chart-card-header">
               <span className="chart-card-title">
-                {isVi ? "Độ trễ 20 lượt gần nhất" : "Recent 20 turns latency"}
+                {perfChartMode === "tps"
+                  ? isVi
+                    ? "Tốc độ sinh 20 lượt gần nhất (tok/s)"
+                    : "Recent 20 turns throughput (tok/s)"
+                  : isVi
+                    ? "Độ trễ 20 lượt gần nhất"
+                    : "Recent 20 turns latency"}
               </span>
+              <div className="chart-seg" role="tablist">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={perfChartMode === "tps"}
+                  className={`chart-seg-btn ${perfChartMode === "tps" ? "active" : ""}`}
+                  onClick={() => setPerfChartMode("tps")}
+                >
+                  {isVi ? "Tốc độ (tok/s)" : "Speed (tok/s)"}
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={perfChartMode === "latency"}
+                  className={`chart-seg-btn ${perfChartMode === "latency" ? "active" : ""}`}
+                  onClick={() => setPerfChartMode("latency")}
+                >
+                  {isVi ? "Độ trễ (s)" : "Latency (s)"}
+                </button>
+              </div>
             </div>
-            <RecentLatencyChart entries={perf} isVi={isVi} />
+            {perfChartMode === "tps" ? (
+              <RecentThroughputChart entries={perf} isVi={isVi} />
+            ) : (
+              <RecentLatencyChart entries={perf} isVi={isVi} />
+            )}
           </div>
 
           <div className="card mon-section-card">
@@ -1088,6 +1169,7 @@ export function MonitoringPage({
                       <th>{isVi ? "Trạng thái" : "Status"}</th>
                       <th className="mon-num-col">{isVi ? "Số lượt" : "Turns"}</th>
                       <th className="mon-num-col">{isVi ? "TB Tổng" : "Avg Total"}</th>
+                      <th className="mon-num-col">{isVi ? "TB Tok/s" : "Avg Tok/s"}</th>
                       <th className="mon-num-col">{isVi ? "RAM đầu → cuối" : "RAM start → end"}</th>
                     </tr>
                   </thead>
@@ -1103,6 +1185,11 @@ export function MonitoringPage({
                         <td className="mono mon-num-col">{s.turnCount}</td>
                         <td className="mono mon-num-col" title={`${s.avgTotalTurnMs}ms`}>
                           {formatDurationMs(s.avgTotalTurnMs)}
+                        </td>
+                        <td className="mono mon-num-col mon-tps-val" style={{ fontWeight: 600 }}>
+                          {typeof s.avgOutputTokensPerSec === "number" && s.avgOutputTokensPerSec > 0
+                            ? `${s.avgOutputTokensPerSec.toFixed(1)}`
+                            : "—"}
                         </td>
                         <td className="mono mon-num-col">
                           {s.startSample.processRssMb.toFixed(1)} MB →{" "}
@@ -1185,14 +1272,17 @@ export function MonitoringPage({
                     <th className="mon-num-col">CDP</th>
                     <th className="mon-num-col">Model</th>
                     <th className="mon-num-col">{isVi ? "Gửi" : "Submit"}</th>
+                    <th className="mon-num-col">{isVi ? "Sinh" : "Gen"}</th>
                     <th className="mon-num-col">{isVi ? "Tổng" : "Total"}</th>
+                    <th className="mon-num-col">{isVi ? "Out tok" : "Out tok"}</th>
+                    <th className="mon-num-col mon-tps-val">Tok/s</th>
                     <th className="mon-num-col">{isVi ? "Nguồn" : "Source"}</th>
                   </tr>
                 </thead>
                 <tbody>
                   {pagedPerf.length === 0 ? (
                     <tr>
-                      <td colSpan={9} className="table-empty-cell">
+                      <td colSpan={12} className="table-empty-cell">
                         {perf.length === 0
                           ? isVi
                             ? "Chưa có dữ liệu trace hiệu năng."
@@ -1205,6 +1295,32 @@ export function MonitoringPage({
                   ) : (
                     pagedPerf.map((item) => {
                       const slow = item.totalTurnMs >= 30_000;
+                      const genMs = entryGenMs(item);
+                      const tps = entryTps(item);
+                      const e2eTps =
+                        typeof item.outputTokens === "number" &&
+                        item.outputTokens > 0 &&
+                        item.totalTurnMs > 0
+                          ? (item.outputTokens / (item.totalTurnMs / 1000)).toFixed(1)
+                          : null;
+                      const tpsTitle =
+                        tps != null
+                          ? [
+                              isVi
+                                ? `Tốc độ sinh: ${tps.toFixed(1)} tok/s`
+                                : `Generation: ${tps.toFixed(1)} tok/s`,
+                              e2eTps
+                                ? isVi
+                                  ? `End-to-end: ${e2eTps} tok/s`
+                                  : `End-to-end: ${e2eTps} tok/s`
+                                : null,
+                              typeof item.inputTokens === "number"
+                                ? `In: ${item.inputTokens.toLocaleString()} tok`
+                                : null,
+                            ]
+                              .filter(Boolean)
+                              .join(" · ")
+                          : undefined;
                       return (
                         <tr key={item.traceId} className={slow ? "mon-slow-row" : undefined}>
                           <td className="mono">{item.traceId.slice(0, 18)}</td>
@@ -1222,12 +1338,27 @@ export function MonitoringPage({
                           <td className="mono mon-num-col" title={`${item.timeToSubmitMs}ms`}>
                             {formatDurationMs(item.timeToSubmitMs)}
                           </td>
+                          <td className="mono mon-num-col" title={`${genMs.toLocaleString()}ms`}>
+                            {formatDurationMs(genMs)}
+                          </td>
                           <td
                             className={`mono mon-num-col ${slow ? "mon-slow-val" : ""}`}
                             style={{ fontWeight: 600 }}
                             title={`${item.totalTurnMs.toLocaleString()}ms`}
                           >
                             {formatDurationMs(item.totalTurnMs)}
+                          </td>
+                          <td className="mono mon-num-col asst-cell-muted">
+                            {typeof item.outputTokens === "number" && item.outputTokens > 0
+                              ? item.outputTokens.toLocaleString()
+                              : "—"}
+                          </td>
+                          <td
+                            className="mono mon-num-col mon-tps-val"
+                            style={{ fontWeight: 600 }}
+                            title={tpsTitle}
+                          >
+                            {tps != null ? tps.toFixed(1) : "—"}
                           </td>
                           <td className="mono mon-num-col asst-cell-muted">
                             {item.extractionSource ?? "—"}

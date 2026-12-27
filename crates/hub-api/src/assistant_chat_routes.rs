@@ -155,6 +155,14 @@ pub struct AssistantMessageDto {
     pub model: Option<String>,
     pub reasoning_effort: Option<String>,
     pub worked_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_tokens_per_sec: Option<f64>,
     pub created_at_ms: u64,
 }
 
@@ -995,22 +1003,7 @@ pub async fn admin_get_assistant_messages(
     };
     match store.list_messages(&thread_id, q.before_id, q.limit.unwrap_or(60)) {
         Ok(items) => {
-            let data = items
-                .into_iter()
-                .map(|m| AssistantMessageDto {
-                    id: m.id,
-                    thread_id: m.thread_id,
-                    role: m.role,
-                    source: m.source,
-                    content: m.content,
-                    tool_summary: m.tool_summary,
-                    attachments: m.attachments.into_iter().map(Into::into).collect(),
-                    model: m.model,
-                    reasoning_effort: m.reasoning_effort,
-                    worked_ms: m.worked_ms,
-                    created_at_ms: m.created_at_ms,
-                })
-                .collect();
+            let data = items.into_iter().map(msg_record_to_dto).collect();
             Json(AssistantMessagesResponse {
                 object: "list".to_string(),
                 data,
@@ -1338,6 +1331,8 @@ pub async fn admin_assistant_chat_send(
                     .map(|g| g.iter().cloned().map(Into::into).collect())
                     .unwrap_or_default();
                 let tools: Vec<ToolExecutionRecord> = res.tool_events;
+                let output_tokens_per_sec =
+                    hub_turn_engine::compute_tokens_per_sec(res.output_tokens, res.generation_ms);
                 let _ = sse_tx.send(
                     Event::default().event("final").data(
                         json!({
@@ -1349,6 +1344,10 @@ pub async fn admin_assistant_chat_send(
                             "model": res.model,
                             "reasoningEffort": res.reasoning_effort,
                             "workedMs": res.worked_ms,
+                            "inputTokens": (res.input_tokens > 0).then_some(res.input_tokens),
+                            "outputTokens": (res.output_tokens > 0).then_some(res.output_tokens),
+                            "generationMs": (res.generation_ms > 0).then_some(res.generation_ms),
+                            "outputTokensPerSec": output_tokens_per_sec,
                             "attachments": atts,
                             "toolEvents": tools,
                             "steps": res.steps,
@@ -1688,6 +1687,10 @@ pub async fn admin_run_schedule_now(
 }
 
 fn msg_record_to_dto(rec: hub_assistant::AssistantMessageRecord) -> AssistantMessageDto {
+    let output_tokens_per_sec = match (rec.output_tokens, rec.generation_ms) {
+        (Some(out), Some(gen_ms)) => hub_turn_engine::compute_tokens_per_sec(out, gen_ms),
+        _ => None,
+    };
     AssistantMessageDto {
         id: rec.id,
         thread_id: rec.thread_id,
@@ -1703,6 +1706,10 @@ fn msg_record_to_dto(rec: hub_assistant::AssistantMessageRecord) -> AssistantMes
         model: rec.model,
         reasoning_effort: rec.reasoning_effort,
         worked_ms: rec.worked_ms,
+        input_tokens: rec.input_tokens,
+        output_tokens: rec.output_tokens,
+        generation_ms: rec.generation_ms,
+        output_tokens_per_sec,
         created_at_ms: rec.created_at_ms,
     }
 }
@@ -2076,6 +2083,9 @@ mod tests {
                 model: Some("gemini/auto"),
                 reasoning_effort: None,
                 worked_ms: None,
+                input_tokens: None,
+                output_tokens: None,
+                generation_ms: None,
             })
             .expect("append user");
         store
@@ -2089,6 +2099,9 @@ mod tests {
                 model: Some("gemini/auto"),
                 reasoning_effort: None,
                 worked_ms: Some(500),
+                input_tokens: None,
+                output_tokens: None,
+                generation_ms: None,
             })
             .expect("append assistant");
 

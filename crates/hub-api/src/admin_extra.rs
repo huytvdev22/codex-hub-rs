@@ -441,6 +441,10 @@ pub async fn admin_get_performance(State(state): State<ApiAppState>) -> Response
     let mut data = Vec::new();
     for line in lines.into_iter().rev() {
         if let Ok(rec) = serde_json::from_str::<TurnTraceRecord>(&line) {
+            let generation_ms = rec.breakdown.effective_generation_ms();
+            let output_tokens_per_sec = rec
+                .output_tokens
+                .and_then(|out| hub_turn_engine::compute_tokens_per_sec(out, generation_ms));
             data.push(PerformanceEntryDto {
                 trace_id: rec.trace_id,
                 provider: rec.provider.as_slug().to_string(),
@@ -450,7 +454,11 @@ pub async fn admin_get_performance(State(state): State<ApiAppState>) -> Response
                 cdp_connect_ms: rec.breakdown.cdp_connect_ms,
                 model_select_ms: rec.breakdown.model_select_ms,
                 time_to_submit_ms: rec.breakdown.time_to_submit_ms,
+                generation_ms,
                 total_turn_ms: rec.breakdown.total_turn_ms,
+                input_tokens: rec.input_tokens,
+                output_tokens: rec.output_tokens,
+                output_tokens_per_sec,
                 extraction_source: rec.extraction_source,
             });
         }

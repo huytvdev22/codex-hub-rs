@@ -13,6 +13,24 @@ function fmtShortMs(ms: number): string {
   return `${(ms / 1000).toFixed(1)}s`;
 }
 
+function getEffectiveGenMs(item: PerformanceEntry): number {
+  if (typeof item.generationMs === "number" && item.generationMs > 0) {
+    return item.generationMs;
+  }
+  return Math.max(0, item.totalTurnMs - item.timeToSubmitMs);
+}
+
+function getEffectiveTps(item: PerformanceEntry): number | null {
+  if (typeof item.outputTokensPerSec === "number" && Number.isFinite(item.outputTokensPerSec) && item.outputTokensPerSec > 0) {
+    return item.outputTokensPerSec;
+  }
+  const genMs = getEffectiveGenMs(item);
+  if (typeof item.outputTokens === "number" && item.outputTokens > 0 && genMs > 0) {
+    return Math.round((item.outputTokens / (genMs / 1000)) * 10) / 10;
+  }
+  return null;
+}
+
 function clampPct(value: number): number {
   if (!Number.isFinite(value) || value < 0) return 0;
   return Math.min(100, value);
@@ -326,7 +344,16 @@ export function RecentLatencyChart({
           <div className="chart-tooltip-sub">
             {activeItem.provider}/{activeItem.profileId} · Submit{" "}
             {fmtShortMs(activeItem.timeToSubmitMs)} · Gen{" "}
-            {fmtShortMs(Math.max(0, activeItem.totalTurnMs - activeItem.timeToSubmitMs))}
+            {fmtShortMs(getEffectiveGenMs(activeItem))}
+            {(() => {
+              const tps = getEffectiveTps(activeItem);
+              if (tps == null) return null;
+              const outLabel =
+                typeof activeItem.outputTokens === "number"
+                  ? ` · ${activeItem.outputTokens.toLocaleString()} tok`
+                  : "";
+              return `${outLabel} · ${tps.toFixed(1)} tok/s`;
+            })()}
           </div>
         </div>
       )}
@@ -407,6 +434,174 @@ export function RecentLatencyChart({
                   fill="var(--info)"
                   rx={2}
                   opacity={hoverIdx === null || isHover ? 0.78 : 0.35}
+                />
+              )}
+              {(idx === 0 || idx === Math.floor(items.length / 2) || idx === items.length - 1) && (
+                <text
+                  x={padL + idx * slotW + slotW / 2}
+                  y={h - 7}
+                  textAnchor="middle"
+                  fontSize="10"
+                  fill="var(--text-tertiary)"
+                  style={{ fontFamily: "var(--font-mono)" }}
+                >
+                  #{idx + 1}
+                </text>
+              )}
+            </g>
+          );
+        })}
+      </svg>
+    </div>
+  );
+}
+
+/** Biểu đồ tốc độ sinh token đầu ra (tok/s) của 20 lượt gần nhất có đo token */
+export function RecentThroughputChart({
+  entries,
+  isVi,
+}: {
+  entries: PerformanceEntry[];
+  isVi: boolean;
+}) {
+  const [hoverIdx, setHoverIdx] = useState<number | null>(null);
+
+  const items = useMemo(() => {
+    const withTps: Array<{ entry: PerformanceEntry; tps: number; genMs: number }> = [];
+    for (let i = entries.length - 1; i >= 0 && withTps.length < 20; i -= 1) {
+      const entry = entries[i];
+      const tps = getEffectiveTps(entry);
+      if (tps != null && tps > 0) {
+        withTps.push({ entry, tps, genMs: getEffectiveGenMs(entry) });
+      }
+    }
+    return withTps.reverse();
+  }, [entries]);
+
+  if (items.length === 0) {
+    return (
+      <div className="chart-empty">
+        {isVi
+          ? "Chưa có lượt chạy nào ghi nhận token đầu ra (hãy chạy 1 lượt mới để bắt đầu đo tok/s)."
+          : "No turns with output token measurements yet (run a new turn to start measuring tok/s)."}
+      </div>
+    );
+  }
+
+  const maxTps = Math.max(10, ...items.map((x) => x.tps));
+  let sumOut = 0;
+  let sumGenMs = 0;
+  for (const x of items) {
+    if (typeof x.entry.outputTokens === "number" && x.entry.outputTokens > 0 && x.genMs > 0) {
+      sumOut += x.entry.outputTokens;
+      sumGenMs += x.genMs;
+    }
+  }
+  const avgTps =
+    sumOut > 0 && sumGenMs > 0
+      ? Math.round((sumOut / (sumGenMs / 1000)) * 10) / 10
+      : Math.round((items.reduce((s, x) => s + x.tps, 0) / items.length) * 10) / 10;
+
+  const w = 620;
+  const h = 196;
+  const padL = 8;
+  const padR = 8;
+  const padT = 18;
+  const padB = 26;
+  const plotW = w - padL - padR;
+  const plotH = h - padT - padB;
+  const slotW = plotW / Math.max(items.length, 1);
+  const barW = Math.min(22, Math.max(8, slotW - 6));
+  const avgY = padT + plotH * (1 - avgTps / maxTps);
+
+  const activeItem = hoverIdx !== null ? items[hoverIdx] : null;
+  const tooltipLeftPct =
+    hoverIdx !== null
+      ? Math.min(82, Math.max(18, ((hoverIdx + 0.5) / items.length) * 100))
+      : 50;
+
+  return (
+    <div className="chart-svg-wrap" onMouseLeave={() => setHoverIdx(null)}>
+      {activeItem && (
+        <div className="chart-tooltip" style={{ left: `${tooltipLeftPct}%` }}>
+          <div>
+            <strong>{activeItem.entry.modelSlug}</strong> · {activeItem.tps.toFixed(1)} tok/s
+          </div>
+          <div className="chart-tooltip-sub">
+            {activeItem.entry.provider}/{activeItem.entry.profileId} ·{" "}
+            {(activeItem.entry.outputTokens ?? 0).toLocaleString()} tok /{" "}
+            {fmtShortMs(activeItem.genMs)}
+            {activeItem.entry.totalTurnMs > 0 &&
+            typeof activeItem.entry.outputTokens === "number" &&
+            activeItem.entry.outputTokens > 0
+              ? ` · e2e ${(activeItem.entry.outputTokens / (activeItem.entry.totalTurnMs / 1000)).toFixed(1)} tok/s`
+              : ""}
+          </div>
+        </div>
+      )}
+      <svg className="chart-svg" viewBox={`0 0 ${w} ${h}`} role="img" aria-label="Recent throughput chart">
+        {[0.25, 0.5, 0.75, 1].map((t) => {
+          const y = padT + plotH * (1 - t);
+          return (
+            <line
+              key={t}
+              x1={padL}
+              x2={w - padR}
+              y1={y}
+              y2={y}
+              stroke="var(--border-light)"
+              strokeDasharray="3 3"
+            />
+          );
+        })}
+        <line
+          x1={padL}
+          x2={w - padR}
+          y1={avgY}
+          y2={avgY}
+          stroke="var(--warning)"
+          strokeDasharray="4 4"
+          strokeWidth={1.2}
+          opacity={0.75}
+        />
+        <text
+          x={w - padR}
+          y={Math.max(11, avgY - 4)}
+          textAnchor="end"
+          fontSize="9.5"
+          fill="var(--warning)"
+          style={{ fontFamily: "var(--font-mono)" }}
+        >
+          avg {avgTps.toFixed(1)} tok/s
+        </text>
+        {items.map((item, idx) => {
+          const x = padL + idx * slotW + (slotW - barW) / 2;
+          const barH = (item.tps / maxTps) * plotH;
+          const baseY = padT + plotH;
+          const isHover = hoverIdx === idx;
+          return (
+            <g
+              key={`${item.entry.traceId}-${idx}`}
+              onMouseEnter={() => setHoverIdx(idx)}
+              style={{ cursor: "pointer" }}
+            >
+              <rect
+                x={padL + idx * slotW}
+                y={padT}
+                width={slotW}
+                height={plotH}
+                fill={isHover ? "var(--bg-control-hover)" : "transparent"}
+                rx={3}
+              />
+              {barH > 0 && (
+                <rect
+                  x={x}
+                  y={baseY - barH}
+                  width={barW}
+                  height={Math.max(2, barH)}
+                  fill="var(--primary)"
+                  rx={2}
+                  opacity={hoverIdx === null || isHover ? 0.92 : 0.42}
                 />
               )}
               {(idx === 0 || idx === Math.floor(items.length / 2) || idx === items.length - 1) && (

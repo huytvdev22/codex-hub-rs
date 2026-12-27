@@ -26,8 +26,8 @@ pub use state_stores::{
     V2ConversationRecord, V2ConversationStore,
 };
 pub use telemetry::{
-    sample_system_resources, DashboardRecentEvent, DashboardTodayStats, DiagnosticDetailRecord,
-    DiagnosticsRetentionSettings, PerformanceMetricsBreakdown, PerformanceSessionRecord,
-    ResourceSample, ResponseParseLogRecord, TelemetryStore, TurnTraceAttempt, TurnTraceRecord,
-    UsageBucketStats, UsageFooterSettings, UsageStatsSnapshot,
+    compute_tokens_per_sec, sample_system_resources, DashboardRecentEvent, DashboardTodayStats,
+    DiagnosticDetailRecord, DiagnosticsRetentionSettings, PerformanceMetricsBreakdown,
+    PerformanceSessionRecord, ResourceSample, ResponseParseLogRecord, TelemetryStore,
+    TurnTraceAttempt, TurnTraceRecord, UsageBucketStats, UsageFooterSettings, UsageStatsSnapshot,
 };

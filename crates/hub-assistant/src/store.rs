@@ -55,6 +55,12 @@ pub struct AssistantMessageRecord {
     pub reasoning_effort: Option<String>,
     #[serde(default)]
     pub worked_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation_ms: Option<u64>,
     pub created_at_ms: u64,
 }
 
@@ -69,6 +75,9 @@ pub struct NewAssistantMessage<'a> {
     pub model: Option<&'a str>,
     pub reasoning_effort: Option<&'a str>,
     pub worked_ms: Option<u64>,
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub generation_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -316,6 +325,9 @@ impl AssistantStore {
                  model TEXT,
                  reasoning_effort TEXT,
                  worked_ms INTEGER,
+                 input_tokens INTEGER,
+                 output_tokens INTEGER,
+                 generation_ms INTEGER,
                  created_at_ms INTEGER NOT NULL,
                  FOREIGN KEY(thread_id) REFERENCES threads(thread_id) ON DELETE CASCADE
              );
@@ -386,6 +398,36 @@ impl AssistantStore {
             [],
         )
         .map_err(map_sqlite_err)?;
+        // Migration an toàn cho DB cũ chưa có cột token/generation_ms trên bảng messages.
+        let message_cols: std::collections::HashSet<String> = conn
+            .prepare("PRAGMA table_info(messages)")
+            .and_then(|mut stmt| {
+                let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+                let mut cols = std::collections::HashSet::new();
+                for name in rows.flatten() {
+                    cols.insert(name);
+                }
+                Ok(cols)
+            })
+            .map_err(map_sqlite_err)?;
+        for (col, ddl) in [
+            (
+                "input_tokens",
+                "ALTER TABLE messages ADD COLUMN input_tokens INTEGER",
+            ),
+            (
+                "output_tokens",
+                "ALTER TABLE messages ADD COLUMN output_tokens INTEGER",
+            ),
+            (
+                "generation_ms",
+                "ALTER TABLE messages ADD COLUMN generation_ms INTEGER",
+            ),
+        ] {
+            if !message_cols.contains(col) {
+                conn.execute(ddl, []).map_err(map_sqlite_err)?;
+            }
+        }
         let _ = backfill_default_thread_titles(&conn);
         set_private_file_perm(&db_path);
 
@@ -1007,44 +1049,51 @@ impl AssistantStore {
             ));
         };
 
-        type CopiedMsgRow = (
-            i64,
-            String,
-            String,
-            String,
-            String,
-            Option<String>,
-            String,
-            Option<String>,
-            Option<String>,
-            Option<i64>,
-            i64,
-        );
-        let mut copied: Vec<CopiedMsgRow> = Vec::new();
+        struct CopiedForkMessageRow {
+            id: i64,
+            role: String,
+            source: String,
+            content_raw: String,
+            content_folded: String,
+            tool_summary: Option<String>,
+            attachments_json: String,
+            model: Option<String>,
+            reasoning_effort: Option<String>,
+            worked_ms: Option<i64>,
+            input_tokens: Option<i64>,
+            output_tokens: Option<i64>,
+            generation_ms: Option<i64>,
+            created_at_ms: i64,
+        }
+        let map_copied_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<CopiedForkMessageRow> {
+            Ok(CopiedForkMessageRow {
+                id: r.get(0)?,
+                role: r.get(1)?,
+                source: r.get(2)?,
+                content_raw: r.get(3)?,
+                content_folded: r.get(4)?,
+                tool_summary: r.get(5)?,
+                attachments_json: r.get(6)?,
+                model: r.get(7)?,
+                reasoning_effort: r.get(8)?,
+                worked_ms: r.get(9)?,
+                input_tokens: r.get(10)?,
+                output_tokens: r.get(11)?,
+                generation_ms: r.get(12)?,
+                created_at_ms: r.get(13)?,
+            })
+        };
+        let mut copied: Vec<CopiedForkMessageRow> = Vec::new();
         if let Some(max_id) = up_to_message_id {
             let mut stmt = tx
                 .prepare(
-                    "SELECT id, role, source, content_raw, content_folded, tool_summary, attachments_json, model, reasoning_effort, worked_ms, created_at_ms
+                    "SELECT id, role, source, content_raw, content_folded, tool_summary, attachments_json, model, reasoning_effort, worked_ms, input_tokens, output_tokens, generation_ms, created_at_ms
                      FROM messages WHERE thread_id = ?1 AND id <= ?2
                      ORDER BY id ASC",
                 )
                 .map_err(map_sqlite_err)?;
             let mapped = stmt
-                .query_map(params![source_thread_id, max_id], |r| {
-                    Ok((
-                        r.get(0)?,
-                        r.get(1)?,
-                        r.get(2)?,
-                        r.get(3)?,
-                        r.get(4)?,
-                        r.get(5)?,
-                        r.get(6)?,
-                        r.get(7)?,
-                        r.get(8)?,
-                        r.get(9)?,
-                        r.get(10)?,
-                    ))
-                })
+                .query_map(params![source_thread_id, max_id], map_copied_row)
                 .map_err(map_sqlite_err)?;
             for item in mapped.flatten() {
                 copied.push(item);
@@ -1052,39 +1101,25 @@ impl AssistantStore {
         } else {
             let mut stmt = tx
                 .prepare(
-                    "SELECT id, role, source, content_raw, content_folded, tool_summary, attachments_json, model, reasoning_effort, worked_ms, created_at_ms
+                    "SELECT id, role, source, content_raw, content_folded, tool_summary, attachments_json, model, reasoning_effort, worked_ms, input_tokens, output_tokens, generation_ms, created_at_ms
                      FROM messages WHERE thread_id = ?1
                      ORDER BY id ASC",
                 )
                 .map_err(map_sqlite_err)?;
             let mapped = stmt
-                .query_map(params![source_thread_id], |r| {
-                    Ok((
-                        r.get(0)?,
-                        r.get(1)?,
-                        r.get(2)?,
-                        r.get(3)?,
-                        r.get(4)?,
-                        r.get(5)?,
-                        r.get(6)?,
-                        r.get(7)?,
-                        r.get(8)?,
-                        r.get(9)?,
-                        r.get(10)?,
-                    ))
-                })
+                .query_map(params![source_thread_id], map_copied_row)
                 .map_err(map_sqlite_err)?;
             for item in mapped.flatten() {
                 copied.push(item);
             }
         }
 
-        let effective_fork_msg_id: Option<i64> = copied.last().map(|row| row.0);
+        let effective_fork_msg_id: Option<i64> = copied.last().map(|row| row.id);
         let effective_fork_model: String = copied
             .iter()
             .rev()
             .find_map(|row| {
-                row.7
+                row.model
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
@@ -1126,35 +1161,29 @@ impl AssistantStore {
 
         let mut msg_id_map: std::collections::HashMap<i64, i64> = std::collections::HashMap::new();
         let mut last_new_msg_id: Option<i64> = None;
-        for (
-            old_msg_id,
-            role,
-            source,
-            content_raw,
-            content_folded,
-            tool_summary,
-            attachments_json,
-            model,
-            msg_effort,
-            worked_ms,
-            created_at_ms,
-        ) in copied
-        {
+        for row in copied {
+            let old_msg_id = row.id;
+            let content_raw = row.content_raw;
+            let content_folded = row.content_folded;
+            let source = row.source;
             tx.execute(
-                "INSERT INTO messages (thread_id, role, source, content_raw, content_folded, tool_summary, attachments_json, model, reasoning_effort, worked_ms, created_at_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                "INSERT INTO messages (thread_id, role, source, content_raw, content_folded, tool_summary, attachments_json, model, reasoning_effort, worked_ms, input_tokens, output_tokens, generation_ms, created_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
                 params![
                     new_thread_id,
-                    role,
+                    row.role,
                     source,
                     content_raw,
                     content_folded,
-                    tool_summary,
-                    attachments_json,
-                    model,
-                    msg_effort,
-                    worked_ms,
-                    created_at_ms,
+                    row.tool_summary,
+                    row.attachments_json,
+                    row.model,
+                    row.reasoning_effort,
+                    row.worked_ms,
+                    row.input_tokens,
+                    row.output_tokens,
+                    row.generation_ms,
+                    row.created_at_ms,
                 ],
             )
             .map_err(map_sqlite_err)?;
@@ -1283,8 +1312,8 @@ impl AssistantStore {
         }
 
         tx.execute(
-            "INSERT INTO messages (thread_id, role, source, content_raw, content_folded, tool_summary, attachments_json, model, reasoning_effort, worked_ms, created_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            "INSERT INTO messages (thread_id, role, source, content_raw, content_folded, tool_summary, attachments_json, model, reasoning_effort, worked_ms, input_tokens, output_tokens, generation_ms, created_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
             params![
                 msg.thread_id,
                 msg.role,
@@ -1296,6 +1325,9 @@ impl AssistantStore {
                 msg.model,
                 msg.reasoning_effort,
                 msg.worked_ms.map(|v| v as i64),
+                msg.input_tokens.map(|v| v as i64),
+                msg.output_tokens.map(|v| v as i64),
+                msg.generation_ms.map(|v| v as i64),
                 now,
             ],
         )
@@ -1329,6 +1361,9 @@ impl AssistantStore {
             model: msg.model.map(str::to_string),
             reasoning_effort: msg.reasoning_effort.map(str::to_string),
             worked_ms: msg.worked_ms,
+            input_tokens: msg.input_tokens,
+            output_tokens: msg.output_tokens,
+            generation_ms: msg.generation_ms,
             created_at_ms: now as u64,
         })
     }
@@ -1349,7 +1384,7 @@ impl AssistantStore {
         if let Some(before) = before_id {
             let mut stmt = conn
                 .prepare(
-                    "SELECT id, thread_id, role, source, content_raw, tool_summary, attachments_json, model, reasoning_effort, worked_ms, created_at_ms
+                    "SELECT id, thread_id, role, source, content_raw, tool_summary, attachments_json, model, reasoning_effort, worked_ms, input_tokens, output_tokens, generation_ms, created_at_ms
                      FROM messages WHERE thread_id = ?1 AND id < ?2
                      ORDER BY id DESC LIMIT ?3",
                 )
@@ -1363,7 +1398,7 @@ impl AssistantStore {
         } else {
             let mut stmt = conn
                 .prepare(
-                    "SELECT id, thread_id, role, source, content_raw, tool_summary, attachments_json, model, reasoning_effort, worked_ms, created_at_ms
+                    "SELECT id, thread_id, role, source, content_raw, tool_summary, attachments_json, model, reasoning_effort, worked_ms, input_tokens, output_tokens, generation_ms, created_at_ms
                      FROM messages WHERE thread_id = ?1
                      ORDER BY id DESC LIMIT ?2",
                 )
@@ -1389,7 +1424,7 @@ impl AssistantStore {
             .lock()
             .map_err(|_| HubError::Internal("Khóa assistant.db bị poison.".into()))?;
         conn.query_row(
-            "SELECT id, thread_id, role, source, content_raw, tool_summary, attachments_json, model, reasoning_effort, worked_ms, created_at_ms
+            "SELECT id, thread_id, role, source, content_raw, tool_summary, attachments_json, model, reasoning_effort, worked_ms, input_tokens, output_tokens, generation_ms, created_at_ms
              FROM messages WHERE thread_id = ?1 AND role = 'user'
              ORDER BY id ASC LIMIT 1",
             params![thread_id],
@@ -1556,7 +1591,7 @@ impl AssistantStore {
         if scope.is_empty() {
             let mut stmt = conn
                 .prepare(
-                    "SELECT DISTINCT m.id, m.thread_id, m.role, m.source, m.content_raw, m.tool_summary, m.attachments_json, m.model, m.reasoning_effort, m.worked_ms, m.created_at_ms
+                    "SELECT DISTINCT m.id, m.thread_id, m.role, m.source, m.content_raw, m.tool_summary, m.attachments_json, m.model, m.reasoning_effort, m.worked_ms, m.input_tokens, m.output_tokens, m.generation_ms, m.created_at_ms
                      FROM context_edges e
                      JOIN messages m ON m.id = e.message_id
                      WHERE LOWER(e.target_key) LIKE ?1
@@ -1579,7 +1614,7 @@ impl AssistantStore {
         for (tid, max_mid) in scope {
             let mut stmt = conn
                 .prepare(
-                    "SELECT DISTINCT m.id, m.thread_id, m.role, m.source, m.content_raw, m.tool_summary, m.attachments_json, m.model, m.reasoning_effort, m.worked_ms, m.created_at_ms
+                    "SELECT DISTINCT m.id, m.thread_id, m.role, m.source, m.content_raw, m.tool_summary, m.attachments_json, m.model, m.reasoning_effort, m.worked_ms, m.input_tokens, m.output_tokens, m.generation_ms, m.created_at_ms
                      FROM context_edges e
                      JOIN messages m ON m.id = e.message_id
                      WHERE e.thread_id = ?1
@@ -1646,7 +1681,7 @@ impl AssistantStore {
             .map_err(|_| HubError::Internal("Khóa assistant.db bị poison.".into()))?;
         let mut stmt = conn
             .prepare(
-                "SELECT id, thread_id, role, source, content_raw, tool_summary, attachments_json, model, reasoning_effort, worked_ms, created_at_ms
+                "SELECT id, thread_id, role, source, content_raw, tool_summary, attachments_json, model, reasoning_effort, worked_ms, input_tokens, output_tokens, generation_ms, created_at_ms
                  FROM messages
                  WHERE thread_id = ?1 AND id BETWEEN ?2 AND ?3
                  ORDER BY id ASC",
@@ -1965,7 +2000,10 @@ fn map_message_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<AssistantMessageRe
         model: r.get(7)?,
         reasoning_effort: r.get(8)?,
         worked_ms: r.get::<_, Option<i64>>(9)?.map(|v| v.max(0) as u64),
-        created_at_ms: r.get::<_, i64>(10)?.max(0) as u64,
+        input_tokens: r.get::<_, Option<i64>>(10)?.map(|v| v.max(0) as u64),
+        output_tokens: r.get::<_, Option<i64>>(11)?.map(|v| v.max(0) as u64),
+        generation_ms: r.get::<_, Option<i64>>(12)?.map(|v| v.max(0) as u64),
+        created_at_ms: r.get::<_, i64>(13)?.max(0) as u64,
     })
 }
 
@@ -2090,6 +2128,9 @@ mod tests {
                 model: Some("gemini/auto"),
                 reasoning_effort: None,
                 worked_ms: Some(1200),
+                input_tokens: None,
+                output_tokens: None,
+                generation_ms: None,
             })
             .expect("append cron");
 
@@ -2104,6 +2145,9 @@ mod tests {
                 model: Some("gemini/auto"),
                 reasoning_effort: None,
                 worked_ms: None,
+                input_tokens: None,
+                output_tokens: None,
+                generation_ms: None,
             })
             .expect("append tg");
 
@@ -2277,6 +2321,9 @@ mod tests {
                     model: Some("gemini/auto"),
                     reasoning_effort: None,
                     worked_ms: None,
+                    input_tokens: None,
+                    output_tokens: None,
+                    generation_ms: None,
                 })
                 .expect("append turn 1");
             let t1 = store
@@ -2300,6 +2347,9 @@ mod tests {
                     model: Some("gemini/auto"),
                     reasoning_effort: None,
                     worked_ms: None,
+                    input_tokens: None,
+                    output_tokens: None,
+                    generation_ms: None,
                 })
                 .expect("append turn 2");
             let t1_after = store
@@ -2329,6 +2379,9 @@ mod tests {
                     model: Some("gemini/auto"),
                     reasoning_effort: None,
                     worked_ms: None,
+                    input_tokens: None,
+                    output_tokens: None,
+                    generation_ms: None,
                 })
                 .expect("append cron msg");
             let t2 = store
@@ -2417,6 +2470,9 @@ mod tests {
                 model: Some("gemini/helium"),
                 reasoning_effort: Some("high"),
                 worked_ms: None,
+                input_tokens: None,
+                output_tokens: None,
+                generation_ms: None,
             })
             .expect("m1");
         let m2 = store
@@ -2430,6 +2486,9 @@ mod tests {
                 model: Some("gemini/helium"),
                 reasoning_effort: Some("high"),
                 worked_ms: Some(1200),
+                input_tokens: Some(120),
+                output_tokens: Some(312),
+                generation_ms: Some(4200),
             })
             .expect("m2");
         let _m3 = store
@@ -2443,6 +2502,9 @@ mod tests {
                 model: Some("gemini/helium"),
                 reasoning_effort: Some("high"),
                 worked_ms: None,
+                input_tokens: None,
+                output_tokens: None,
+                generation_ms: None,
             })
             .expect("m3");
 
@@ -2477,6 +2539,9 @@ mod tests {
         assert_eq!(partial_msgs.len(), 2);
         assert_eq!(partial_msgs[0].content, m1.content);
         assert_eq!(partial_msgs[1].content, m2.content);
+        assert_eq!(partial_msgs[1].input_tokens, Some(120));
+        assert_eq!(partial_msgs[1].output_tokens, Some(312));
+        assert_eq!(partial_msgs[1].generation_ms, Some(4200));
 
         // FTS phải tìm được nội dung trong nhánh đã fork.
         let hits = store.list_threads(None, Some("ownership"), 20);
@@ -2494,6 +2559,9 @@ mod tests {
                 model: Some("gemini/helium"),
                 reasoning_effort: None,
                 worked_ms: None,
+                input_tokens: None,
+                output_tokens: None,
+                generation_ms: None,
             })
             .expect("append fork");
         let src_after = store
@@ -2534,6 +2602,9 @@ mod tests {
                 model: Some("chatgpt/auto"),
                 reasoning_effort: None,
                 worked_ms: None,
+                input_tokens: None,
+                output_tokens: None,
+                generation_ms: None,
             })
             .expect("m1");
         let m2 = store
@@ -2549,6 +2620,9 @@ mod tests {
                 model: Some("chatgpt/auto"),
                 reasoning_effort: None,
                 worked_ms: Some(1_200),
+                input_tokens: None,
+                output_tokens: None,
+                generation_ms: None,
             })
             .expect("m2");
         store
@@ -2582,6 +2656,9 @@ mod tests {
                 model: Some("gemini/auto"),
                 reasoning_effort: None,
                 worked_ms: None,
+                input_tokens: None,
+                output_tokens: None,
+                generation_ms: None,
             })
             .expect("m3");
         store
@@ -2643,6 +2720,51 @@ mod tests {
             .expect("first user")
             .expect("exists");
         assert_eq!(first_u.id, m1.id);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn migrates_legacy_messages_table_without_token_columns() {
+        let tmp = std::env::temp_dir().join(format!("codex-hub-msg-mig-{}", Uuid::new_v4()));
+        fs::create_dir_all(&tmp).expect("mkdir");
+        let db_path = tmp.join(ASSISTANT_DB_FILE);
+        {
+            let conn = Connection::open(&db_path).expect("open legacy db");
+            conn.execute_batch(
+                "CREATE TABLE messages (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    thread_id TEXT NOT NULL,
+                    role TEXT NOT NULL,
+                    source TEXT NOT NULL,
+                    content_raw TEXT NOT NULL,
+                    content_folded TEXT NOT NULL,
+                    tool_summary TEXT,
+                    attachments_json TEXT NOT NULL DEFAULT '[]',
+                    model TEXT,
+                    reasoning_effort TEXT,
+                    worked_ms INTEGER,
+                    created_at_ms INTEGER NOT NULL
+                );",
+            )
+            .expect("create legacy messages");
+            conn.execute(
+                "INSERT INTO messages (thread_id, role, source, content_raw, content_folded, tool_summary, attachments_json, model, reasoning_effort, worked_ms, created_at_ms)
+                 VALUES ('assistant:old', 'assistant', 'desktop', 'Xin chào', 'xin chao', NULL, '[]', 'gemini/auto', 'medium', 1200, 1700000000000)",
+                [],
+            )
+            .expect("insert legacy row");
+        }
+
+        let store = AssistantStore::open(&tmp).expect("open migrated store");
+        let msgs = store
+            .list_messages("assistant:old", None, 10)
+            .expect("list migrated messages");
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].worked_ms, Some(1200));
+        assert_eq!(msgs[0].input_tokens, None);
+        assert_eq!(msgs[0].output_tokens, None);
+        assert_eq!(msgs[0].generation_ms, None);
 
         let _ = fs::remove_dir_all(&tmp);
     }

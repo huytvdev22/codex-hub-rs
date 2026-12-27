@@ -228,6 +228,8 @@ pub struct PerformanceSessionDto {
     pub avg_model_select_ms: u64,
     pub avg_time_to_submit_ms: u64,
     pub avg_total_turn_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avg_output_tokens_per_sec: Option<f64>,
 }
 
 impl From<PerformanceSessionRecord> for PerformanceSessionDto {
@@ -246,6 +248,7 @@ impl From<PerformanceSessionRecord> for PerformanceSessionDto {
             avg_model_select_ms: s.avg_model_select_ms,
             avg_time_to_submit_ms: s.avg_time_to_submit_ms,
             avg_total_turn_ms: s.avg_total_turn_ms,
+            avg_output_tokens_per_sec: s.avg_output_tokens_per_sec,
         }
     }
 }

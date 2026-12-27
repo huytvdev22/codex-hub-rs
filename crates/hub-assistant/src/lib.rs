@@ -1425,6 +1425,9 @@ pub struct AssistantChatResult {
     pub model: String,
     pub reasoning_effort: String,
     pub worked_ms: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub generation_ms: u64,
     pub extraction_source: String,
     pub user_message_id: Option<i64>,
     pub assistant_message_id: Option<i64>,
@@ -2657,6 +2660,9 @@ impl AssistantService {
                     model: Some(&model),
                     reasoning_effort: effort_opt.as_deref(),
                     worked_ms: None,
+                    input_tokens: None,
+                    output_tokens: None,
+                    generation_ms: None,
                 })
                 .ok()
             })
@@ -2705,6 +2711,9 @@ impl AssistantService {
         let mut current_normalized = normalized;
         let mut last_extraction = "mcp_loop".to_string();
         let mut final_content: Option<String> = None;
+        let mut total_input_tokens: u64 = 0;
+        let mut total_output_tokens: u64 = 0;
+        let mut total_generation_ms: u64 = 0;
         let mut tool_call_counts: HashMap<String, usize> = HashMap::new();
         let mut tool_events: Vec<ToolExecutionRecord> = Vec::new();
         let mut focus_trail: Vec<String> = Vec::new();
@@ -2859,6 +2868,12 @@ impl AssistantService {
                                     model: Some(&model),
                                     reasoning_effort: Some(&used_effort),
                                     worked_ms: Some(started.elapsed().as_millis() as u64),
+                                    input_tokens: (total_input_tokens > 0)
+                                        .then_some(total_input_tokens),
+                                    output_tokens: (total_output_tokens > 0)
+                                        .then_some(total_output_tokens),
+                                    generation_ms: (total_generation_ms > 0)
+                                        .then_some(total_generation_ms),
                                 })
                                 .ok();
                             let raw_edges = extract_context_edges_from_tool_events(
@@ -2890,8 +2905,16 @@ impl AssistantService {
                 TurnOutcome::FinalAnswer {
                     content,
                     extraction_source,
+                    usage,
+                    breakdown,
                     ..
                 } => {
+                    total_input_tokens =
+                        total_input_tokens.saturating_add(usage.input_tokens as u64);
+                    total_output_tokens =
+                        total_output_tokens.saturating_add(usage.output_tokens as u64);
+                    total_generation_ms =
+                        total_generation_ms.saturating_add(breakdown.effective_generation_ms());
                     if !is_text_only && !did_verification_nudge && step + 1 < max_mcp_steps {
                         let unfinished_steps: Vec<&StepChecklistItem> = active_steps
                             .iter()
@@ -2948,8 +2971,16 @@ impl AssistantService {
                     step_note,
                     calls,
                     extraction_source,
+                    usage,
+                    breakdown,
                     ..
                 } => {
+                    total_input_tokens =
+                        total_input_tokens.saturating_add(usage.input_tokens as u64);
+                    total_output_tokens =
+                        total_output_tokens.saturating_add(usage.output_tokens as u64);
+                    total_generation_ms =
+                        total_generation_ms.saturating_add(breakdown.effective_generation_ms());
                     last_extraction = extraction_source;
                     let mut emitted_focus = false;
                     if let Some(raw_note) = step_note.as_deref() {
@@ -3526,9 +3557,17 @@ impl AssistantService {
                     if let Some(TurnOutcome::FinalAnswer {
                         content,
                         extraction_source: retry_source,
+                        usage: retry_usage,
+                        breakdown: retry_breakdown,
                         ..
                     }) = retry_outcome
                     {
+                        total_input_tokens =
+                            total_input_tokens.saturating_add(retry_usage.input_tokens as u64);
+                        total_output_tokens =
+                            total_output_tokens.saturating_add(retry_usage.output_tokens as u64);
+                        total_generation_ms = total_generation_ms
+                            .saturating_add(retry_breakdown.effective_generation_ms());
                         final_content = Some(content);
                         last_extraction = retry_source;
                     } else if let Some(c) = commentary.filter(|s| !s.trim().is_empty()) {
@@ -3597,6 +3636,9 @@ impl AssistantService {
                     model: Some(&model),
                     reasoning_effort: Some(&used_effort),
                     worked_ms: Some(worked_ms),
+                    input_tokens: (total_input_tokens > 0).then_some(total_input_tokens),
+                    output_tokens: (total_output_tokens > 0).then_some(total_output_tokens),
+                    generation_ms: (total_generation_ms > 0).then_some(total_generation_ms),
                 })
                 .ok()?;
             let raw_edges = extract_context_edges_from_tool_events(
@@ -3625,6 +3667,9 @@ impl AssistantService {
             model,
             reasoning_effort: used_effort,
             worked_ms,
+            input_tokens: total_input_tokens,
+            output_tokens: total_output_tokens,
+            generation_ms: total_generation_ms,
             extraction_source,
             user_message_id,
             assistant_message_id,
@@ -5090,6 +5135,9 @@ mod tests {
                 model: Some("gemini/auto"),
                 reasoning_effort: None,
                 worked_ms: None,
+                input_tokens: None,
+                output_tokens: None,
+                generation_ms: None,
             })
             .expect("m1");
         store
@@ -5103,6 +5151,9 @@ mod tests {
                 model: Some("gemini/auto"),
                 reasoning_effort: None,
                 worked_ms: None,
+                input_tokens: None,
+                output_tokens: None,
+                generation_ms: None,
             })
             .expect("m2");
         store
@@ -5116,6 +5167,9 @@ mod tests {
                 model: None,
                 reasoning_effort: None,
                 worked_ms: None,
+                input_tokens: None,
+                output_tokens: None,
+                generation_ms: None,
             })
             .expect("m3");
         store
@@ -5129,6 +5183,9 @@ mod tests {
                 model: None,
                 reasoning_effort: None,
                 worked_ms: None,
+                input_tokens: None,
+                output_tokens: None,
+                generation_ms: None,
             })
             .expect("m4");
 
@@ -5273,6 +5330,9 @@ mod tests {
             model: None,
             reasoning_effort: None,
             worked_ms: None,
+            input_tokens: None,
+            output_tokens: None,
+            generation_ms: None,
             created_at_ms: 1,
         }];
         let loaded = extract_latest_interrupted_checkpoint(&msgs).expect("loaded");
@@ -5759,6 +5819,9 @@ mod tests {
                 model: Some("claude/auto"),
                 reasoning_effort: None,
                 worked_ms: None,
+                input_tokens: None,
+                output_tokens: None,
+                generation_ms: None,
             })
             .expect("m1");
         let m2 = store
@@ -5774,6 +5837,9 @@ mod tests {
                 model: Some("claude/auto"),
                 reasoning_effort: None,
                 worked_ms: Some(900),
+                input_tokens: None,
+                output_tokens: None,
+                generation_ms: None,
             })
             .expect("m2");
         store

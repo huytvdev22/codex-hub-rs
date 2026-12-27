@@ -405,7 +405,15 @@ pub struct PerformanceEntryDto {
     pub cdp_connect_ms: u64,
     pub model_select_ms: u64,
     pub time_to_submit_ms: u64,
+    #[serde(default)]
+    pub generation_ms: u64,
     pub total_turn_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_tokens_per_sec: Option<f64>,
     pub extraction_source: Option<String>,
 }
 

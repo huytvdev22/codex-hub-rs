@@ -726,11 +726,16 @@
   gap: 14px;
 }
 
-.mon-kpi-strip-5 {
+.mon-kpi-strip-5,
+.mon-kpi-strip-6 {
   display: grid;
   grid-template-columns: repeat(5, minmax(0, 1fr));
   gap: 12px;
   padding-top: 2px;
+}
+
+.mon-kpi-strip-6 {
+  grid-template-columns: repeat(6, minmax(0, 1fr));
 }
 
 .mon-kpi-accent {
@@ -739,6 +744,18 @@
   display: flex;
   flex-direction: column;
   gap: 2px;
+}
+
+.mon-kpi-accent-primary {
+  border-left-color: var(--primary);
+  background: var(--bg-elevated);
+  border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
+  padding: 4px 8px 4px 12px;
+}
+
+.mon-kpi-num-primary,
+.mon-tps-val {
+  color: var(--primary);
 }
 
 .mon-kpi-num {
@@ -851,13 +868,20 @@
   overscroll-behavior: contain;
 }
 
+@media (max-width: 1180px) {
+  .mon-kpi-strip-6 {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
 @media (max-width: 960px) {
   .mon-overview-bottom,
   .mon-summary-grid-3,
   .mon-diag-modal-grid {
     grid-template-columns: 1fr;
   }
-  .mon-kpi-strip-5 {
+  .mon-kpi-strip-5,
+  .mon-kpi-strip-6 {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
   .mon-diag-pane + .mon-diag-pane {

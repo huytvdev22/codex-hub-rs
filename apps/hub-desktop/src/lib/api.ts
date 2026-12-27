@@ -118,7 +118,11 @@ export interface PerformanceEntry {
   cdpConnectMs: number;
   modelSelectMs: number;
   timeToSubmitMs: number;
+  generationMs?: number;
   totalTurnMs: number;
+  inputTokens?: number | null;
+  outputTokens?: number | null;
+  outputTokensPerSec?: number | null;
   extractionSource: string | null;
 }
 
@@ -1298,6 +1302,10 @@ export interface AssistantMessageItem {
   model?: string | null;
   reasoningEffort?: string | null;
   workedMs?: number | null;
+  inputTokens?: number | null;
+  outputTokens?: number | null;
+  generationMs?: number | null;
+  outputTokensPerSec?: number | null;
   createdAtMs: number;
   /** Trạng thái gửi cục bộ chỉ dùng ở client cho tin nhắn lạc quan. */
   sendStatus?: "sending" | "error";
@@ -1338,6 +1346,10 @@ export interface DesktopChatFinalEvent {
   model: string;
   reasoningEffort: string;
   workedMs: number;
+  inputTokens?: number | null;
+  outputTokens?: number | null;
+  generationMs?: number | null;
+  outputTokensPerSec?: number | null;
   attachments: ChatAttachmentItem[];
   toolEvents: ToolExecutionEventItem[];
   steps?: StepChecklistItem[];
@@ -1595,6 +1607,7 @@ export interface PerformanceSession {
   avgModelSelectMs: number;
   avgTimeToSubmitMs: number;
   avgTotalTurnMs: number;
+  avgOutputTokensPerSec?: number | null;
 }
 
 export interface PerformanceStatusResponse {

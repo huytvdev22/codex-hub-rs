@@ -2749,6 +2749,9 @@ impl WebTurnEngine {
                             cdp_connect_ms: output.timing.cdp_connect_ms,
                             model_select_ms: output.timing.model_select_ms,
                             time_to_submit_ms: output.timing.time_to_submit_ms,
+                            generation_ms: output
+                                .elapsed_ms
+                                .saturating_sub(output.timing.time_to_submit_ms),
                             total_turn_ms: turn_start.elapsed().as_millis() as u64,
                         };
                         trace_attempts.push(TurnTraceAttempt {
@@ -2766,6 +2769,7 @@ impl WebTurnEngine {
                             &profile_id,
                             &model_slug,
                             &breakdown,
+                            usage,
                             &output.extraction_source,
                             &output.raw_response,
                             &content,
@@ -3003,6 +3007,9 @@ impl WebTurnEngine {
                             cdp_connect_ms: output.timing.cdp_connect_ms,
                             model_select_ms: output.timing.model_select_ms,
                             time_to_submit_ms: output.timing.time_to_submit_ms,
+                            generation_ms: output
+                                .elapsed_ms
+                                .saturating_sub(output.timing.time_to_submit_ms),
                             total_turn_ms: turn_start.elapsed().as_millis() as u64,
                         };
                         let extracted_label = format!("tool_calls:{}", calls.len());
@@ -3021,6 +3028,7 @@ impl WebTurnEngine {
                             &profile_id,
                             &model_slug,
                             &breakdown,
+                            usage,
                             &output.extraction_source,
                             &output.raw_response,
                             &extracted_label,
@@ -3213,6 +3221,9 @@ impl WebTurnEngine {
                                 cdp_connect_ms: output.timing.cdp_connect_ms,
                                 model_select_ms: output.timing.model_select_ms,
                                 time_to_submit_ms: output.timing.time_to_submit_ms,
+                                generation_ms: output
+                                    .elapsed_ms
+                                    .saturating_sub(output.timing.time_to_submit_ms),
                                 total_turn_ms: elapsed_so_far,
                             },
                             extraction_source: Some(output.extraction_source.clone()),
@@ -3220,6 +3231,8 @@ impl WebTurnEngine {
                             conversation_id: active_conv_id.clone(),
                             status: Some("protocol_error".into()),
                             has_envelope: Some(false),
+                            input_tokens: Some(input_tokens as u64),
+                            output_tokens: None,
                             prompt_preview: prompt_preview_for_trace.clone(),
                             raw_web_response: Some(output.raw_response.clone()),
                             extracted_response: Some(message.clone()),
@@ -3331,6 +3344,7 @@ impl WebTurnEngine {
         profile_id: &str,
         model_slug: &str,
         breakdown: &PerformanceMetricsBreakdown,
+        usage: TokenUsageEstimate,
         extraction_source: &str,
         raw_response: &str,
         extracted: &str,
@@ -3351,6 +3365,8 @@ impl WebTurnEngine {
             conversation_id: conversation_id.map(ToOwned::to_owned),
             status: Some("ok".into()),
             has_envelope: Some(has_envelope),
+            input_tokens: Some(usage.input_tokens as u64),
+            output_tokens: Some(usage.output_tokens as u64),
             prompt_preview: prompt_preview.map(ToOwned::to_owned),
             raw_web_response: Some(raw_response.to_string()),
             extracted_response: Some(extracted.to_string()),
@@ -3422,6 +3438,8 @@ impl WebTurnEngine {
             conversation_id: None,
             status: Some(status.into()),
             has_envelope: Some(false),
+            input_tokens: None,
+            output_tokens: None,
             prompt_preview: None,
             raw_web_response: Some(msg.clone()),
             extracted_response: Some(msg.clone()),

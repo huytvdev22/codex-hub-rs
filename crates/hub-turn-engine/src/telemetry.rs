@@ -58,6 +58,19 @@ const MAX_TRACE_RESPONSE_CHARS: usize = 16_384;
 const MAX_PERFORMANCE_SESSIONS: usize = 50;
 const MAX_SESSION_TRACES: usize = 200;
 
+/// Tính tốc độ sinh token đầu ra (`tok/s`), làm tròn 1 chữ số thập phân.
+/// Trả về `None` nếu thiếu token đầu ra hoặc thời gian sinh bằng 0.
+pub fn compute_tokens_per_sec(output_tokens: u64, duration_ms: u64) -> Option<f64> {
+    if output_tokens == 0 || duration_ms == 0 {
+        return None;
+    }
+    let rate = output_tokens as f64 / (duration_ms as f64 / 1000.0);
+    if !rate.is_finite() || rate <= 0.0 {
+        return None;
+    }
+    Some((rate * 10.0).round() / 10.0)
+}
+
 /// Phân rã thời gian từng pha của một turn để ghi vào `performance.jsonl`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -66,7 +79,20 @@ pub struct PerformanceMetricsBreakdown {
     pub cdp_connect_ms: u64,
     pub model_select_ms: u64,
     pub time_to_submit_ms: u64,
+    #[serde(default)]
+    pub generation_ms: u64,
     pub total_turn_ms: u64,
+}
+
+impl PerformanceMetricsBreakdown {
+    /// Thời gian sinh LLM hiệu dụng (ưu tiên `generation_ms` đo thật; fallback cho bản ghi cũ).
+    pub fn effective_generation_ms(&self) -> u64 {
+        if self.generation_ms > 0 {
+            self.generation_ms
+        } else {
+            self.total_turn_ms.saturating_sub(self.time_to_submit_ms)
+        }
+    }
 }
 
 /// Chi tiết một lần thử trong cùng một turn (failover hoặc protocol retry).
@@ -103,6 +129,10 @@ pub struct TurnTraceRecord {
     pub status: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub has_envelope: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_preview: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -277,6 +307,8 @@ pub struct PerformanceSessionRecord {
     pub avg_model_select_ms: u64,
     pub avg_time_to_submit_ms: u64,
     pub avg_total_turn_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avg_output_tokens_per_sec: Option<f64>,
     pub traces: Vec<TurnTraceRecord>,
 }
 
@@ -342,6 +374,8 @@ impl TelemetryStore {
             conversation_id: record.conversation_id.clone(),
             status: record.status.clone(),
             has_envelope: record.has_envelope,
+            input_tokens: record.input_tokens,
+            output_tokens: record.output_tokens,
             prompt_preview: None,
             raw_web_response: None,
             extracted_response: None,
@@ -536,6 +570,7 @@ impl TelemetryStore {
             avg_model_select_ms: 0,
             avg_time_to_submit_ms: 0,
             avg_total_turn_ms: 0,
+            avg_output_tokens_per_sec: None,
             traces: Vec::new(),
         };
         sessions.insert(0, session.clone());
@@ -969,6 +1004,7 @@ fn recompute_session_avgs(session: &mut PerformanceSessionRecord) {
         session.avg_model_select_ms = 0;
         session.avg_time_to_submit_ms = 0;
         session.avg_total_turn_ms = 0;
+        session.avg_output_tokens_per_sec = None;
         return;
     }
     let denom = n as u64;
@@ -1002,6 +1038,18 @@ fn recompute_session_avgs(session: &mut PerformanceSessionRecord) {
         .map(|t| t.breakdown.total_turn_ms)
         .sum::<u64>()
         / denom;
+    let mut sum_out_tokens = 0u64;
+    let mut sum_gen_ms = 0u64;
+    for t in &session.traces {
+        if let Some(out) = t.output_tokens.filter(|&v| v > 0) {
+            let gen_ms = t.breakdown.effective_generation_ms();
+            if gen_ms > 0 {
+                sum_out_tokens = sum_out_tokens.saturating_add(out);
+                sum_gen_ms = sum_gen_ms.saturating_add(gen_ms);
+            }
+        }
+    }
+    session.avg_output_tokens_per_sec = compute_tokens_per_sec(sum_out_tokens, sum_gen_ms);
 }
 
 fn sanitize_trace_filename(trace_id: &str) -> String {
@@ -1096,6 +1144,7 @@ mod tests {
                 cdp_connect_ms: 20,
                 model_select_ms: 30,
                 time_to_submit_ms: 50,
+                generation_ms: 400,
                 total_turn_ms: 500,
             },
             extraction_source: Some("dom-markdown".into()),
@@ -1103,6 +1152,8 @@ mod tests {
             conversation_id: Some("conv-tr-1".into()),
             status: Some("ok".into()),
             has_envelope: Some(true),
+            input_tokens: Some(120),
+            output_tokens: Some(40),
             prompt_preview: Some("Prompt mẫu".into()),
             raw_web_response: Some("[[RESP]]Xin chào[[/RESP]]".into()),
             extracted_response: Some("Xin chào".into()),
@@ -1125,6 +1176,15 @@ mod tests {
         assert!(!stopped.active);
         assert_eq!(stopped.turn_count, 1);
         assert_eq!(stopped.avg_total_turn_ms, 500);
+        assert_eq!(stopped.avg_output_tokens_per_sec, Some(100.0));
+        let perf_line =
+            fs::read_to_string(store.performance_log_path()).expect("read performance.jsonl");
+        let compact_json: serde_json::Value =
+            serde_json::from_str(perf_line.lines().last().expect("last line"))
+                .expect("parse compact");
+        assert_eq!(compact_json["inputTokens"], 120);
+        assert_eq!(compact_json["outputTokens"], 40);
+        assert_eq!(compact_json["breakdown"]["generationMs"], 400);
         assert!(store
             .get_performance_session(&started.id)
             .expect("get session")
@@ -1277,5 +1337,33 @@ mod tests {
         assert!(!recent[1].has_envelope);
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn computes_tokens_per_sec_and_legacy_json_compat() {
+        assert_eq!(compute_tokens_per_sec(0, 1000), None);
+        assert_eq!(compute_tokens_per_sec(100, 0), None);
+        assert_eq!(compute_tokens_per_sec(312, 4200), Some(74.3));
+
+        // Đọc JSON cũ chưa có generationMs / inputTokens / outputTokens
+        let legacy = r#"{
+            "traceId": "tr_old",
+            "provider": "gemini",
+            "profileId": "main",
+            "modelSlug": "auto",
+            "breakdown": {
+                "acquireMs": 100,
+                "cdpConnectMs": 20,
+                "modelSelectMs": 30,
+                "timeToSubmitMs": 1000,
+                "totalTurnMs": 5000
+            },
+            "extractionSource": "clipboard"
+        }"#;
+        let rec: TurnTraceRecord = serde_json::from_str(legacy).expect("parse legacy trace");
+        assert_eq!(rec.breakdown.generation_ms, 0);
+        assert_eq!(rec.breakdown.effective_generation_ms(), 4000);
+        assert_eq!(rec.input_tokens, None);
+        assert_eq!(rec.output_tokens, None);
     }
 }
