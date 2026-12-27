@@ -7,9 +7,10 @@ use hub_browser_host::{
     ManagedChromeHost, PortableWebviewCookie, ProfileAuthStatus, ProfileRuntimeInfo, ProfileStore,
 };
 use hub_cdp::{
-    build_promise_poll_script, parse_webview_eval_callback, register_webview_page,
-    unregister_webview_page, wrap_eval_script_for_envelope, NativeWebviewPage, WebviewEvalOutcome,
-    WEBVIEW_URL_PREFIX,
+    build_nav_ready_expr, build_nav_sentinel_script, build_promise_poll_script,
+    generate_nav_sentinel_token, is_same_document_hash_navigation, parse_webview_eval_callback,
+    register_webview_page, unregister_webview_page, urls_match_for_reload,
+    wrap_eval_script_for_envelope, NativeWebviewPage, WebviewEvalOutcome, WEBVIEW_URL_PREFIX,
 };
 use hub_core::{
     AcquiredSurfaceDescriptor, BrowserEngineMode, BrowserSurfaceHost, BrowserWindowMode, HubError,
@@ -373,17 +374,44 @@ impl NativeWebviewPage for TauriWebviewPage {
         let parsed = tauri::Url::parse(url)
             .map_err(|e| HubError::InvalidRequest(format!("URL không hợp lệ '{url}': {e}")))?;
 
+        let expecting_non_blank = !url.trim().eq_ignore_ascii_case("about:blank");
+        let mut cur_href = String::new();
+        let mut sentinel: Option<String> = None;
+        if expecting_non_blank {
+            let token = generate_nav_sentinel_token();
+            let sentinel_script = build_nav_sentinel_script(&token);
+            if let Ok(val) = self
+                .eval_value(&sentinel_script, Duration::from_millis(1_200))
+                .await
+            {
+                cur_href = val.as_str().unwrap_or("").to_string();
+                if !is_same_document_hash_navigation(&cur_href, url) {
+                    sentinel = Some(token);
+                }
+            }
+        }
+        let is_same_url = sentinel.is_some() && urls_match_for_reload(&cur_href, url);
+
         self.loaded.store(false, Ordering::Release);
-        win.navigate(parsed)
-            .map_err(|e| HubError::Upstream(format!("Điều hướng WebView tới '{url}' lỗi: {e}")))?;
+        if is_same_url {
+            if let Err(reload_err) = win.reload() {
+                eprintln!(
+                    "[webview_host] win.reload() lỗi cho '{}', fallback sang win.navigate: {}",
+                    url, reload_err
+                );
+                win.navigate(parsed).map_err(|e| {
+                    HubError::Upstream(format!("Điều hướng WebView tới '{url}' lỗi: {e}"))
+                })?;
+            }
+        } else {
+            win.navigate(parsed).map_err(|e| {
+                HubError::Upstream(format!("Điều hướng WebView tới '{url}' lỗi: {e}"))
+            })?;
+        }
 
         let start = Instant::now();
-        let expecting_non_blank = !url.trim().eq_ignore_ascii_case("about:blank");
-        let ready_expr = if expecting_non_blank {
-            "(location.href !== 'about:blank' && document.readyState !== 'loading') ? document.readyState : null"
-        } else {
-            "document.readyState === 'loading' ? null : document.readyState"
-        };
+        let ready_expr = build_nav_ready_expr(expecting_non_blank, sentinel.as_deref());
+        let mut did_stall_fallback = false;
 
         loop {
             let elapsed = start.elapsed();
@@ -399,9 +427,25 @@ impl NativeWebviewPage for TauriWebviewPage {
                     self.label
                 )));
             }
+            if !did_stall_fallback && sentinel.is_some() && elapsed >= Duration::from_millis(3_500)
+            {
+                did_stall_fallback = true;
+                if is_same_url {
+                    let _ = win.reload();
+                } else {
+                    let url_json =
+                        serde_json::to_string(url).unwrap_or_else(|_| "\"\"".to_string());
+                    let fallback_js = format!(
+                        "(() => {{ try {{ window.onbeforeunload = null; }} catch {{}} location.replace({url_json}); return true; }})()"
+                    );
+                    let _ = self
+                        .eval_value(&fallback_js, Duration::from_millis(1_200))
+                        .await;
+                }
+            }
             let remaining = timeout.saturating_sub(elapsed);
             let step = remaining.min(Duration::from_millis(1_500));
-            if let Ok(val) = self.eval_value(ready_expr, step).await {
+            if let Ok(val) = self.eval_value(&ready_expr, step).await {
                 if val.is_string() {
                     return Ok(());
                 }

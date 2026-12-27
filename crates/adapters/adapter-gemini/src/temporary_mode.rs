@@ -33,6 +33,18 @@ struct GeminiTempDomProbe {
     nonce: String,
     #[serde(default)]
     resp_count: usize,
+    #[serde(default)]
+    user_count: usize,
+}
+
+impl GeminiTempDomProbe {
+    fn has_messages(&self) -> bool {
+        self.resp_count > 0 || self.user_count > 0
+    }
+
+    fn is_dirty(&self) -> bool {
+        self.has_messages() || !self.nonce.is_empty()
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -81,7 +93,8 @@ async fn probe_temp_dom(ctx: &GeminiTurnContext<'_>) -> GeminiTempDomProbe {
         r#"(() => ({{
             href: location.href || '',
             nonce: typeof {EPHEMERAL_NONCE_JS_VAR} === 'string' ? {EPHEMERAL_NONCE_JS_VAR} : '',
-            respCount: document.querySelectorAll({resp_sel_json}).length
+            respCount: document.querySelectorAll({resp_sel_json}).length,
+            userCount: document.querySelectorAll('user-query, .user-query-container, [data-test-id="user-query"]').length
         }}))()"#
     );
     ctx.session
@@ -482,13 +495,12 @@ pub(crate) async fn prepare_temporary_navigation(
         return Ok((expected_cid.to_string(), true));
     }
 
+    let home_url = ctx.adapter.home_url();
     let need_nav = input.force_reload_conversation
         || !probe.href.starts_with(&ctx.adapter.base_origin())
         || parse_gemini_conversation_id(&probe.href).is_some()
-        || probe.resp_count > 0
-        || !probe.nonce.is_empty();
+        || probe.is_dirty();
     if need_nav {
-        let home_url = ctx.adapter.home_url();
         ctx.session
             .navigate(&home_url, Duration::from_secs(20))
             .await?;
@@ -496,6 +508,33 @@ pub(crate) async fn prepare_temporary_navigation(
 
     install_salvage_and_verify_ready(ctx).await?;
     let _ = ensure_gemini_temporary_chat_dual_ui(ctx, driver).await?;
+
+    let post_probe = probe_temp_dom(ctx).await;
+    if post_probe.is_dirty() {
+        tracing::warn!(
+            profile_id = %ctx.surface.profile_id,
+            resp_count = post_probe.resp_count,
+            user_count = post_probe.user_count,
+            nonce_present = !post_probe.nonce.is_empty(),
+            "Phát hiện DOM Gemini Temporary Chat cũ còn sót sau navigate; thực hiện hard clean reset"
+        );
+        let _ = ctx
+            .session
+            .navigate("about:blank", Duration::from_secs(5))
+            .await;
+        ctx.session
+            .navigate(&home_url, Duration::from_secs(20))
+            .await?;
+        install_salvage_and_verify_ready(ctx).await?;
+        let _ = ensure_gemini_temporary_chat_dual_ui(ctx, driver).await?;
+        let final_probe = probe_temp_dom(ctx).await;
+        if final_probe.has_messages() {
+            return Err(HubError::Upstream(
+                "Không thể xóa sạch phiên Gemini Temporary Chat cũ để mở cuộc trò chuyện mới."
+                    .to_string(),
+            ));
+        }
+    }
 
     let new_nonce = generate_ephemeral_dom_nonce();
     let nonce_json = serde_json::to_string(&new_nonce).unwrap_or_else(|_| "\"\"".to_string());

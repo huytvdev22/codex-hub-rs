@@ -33,6 +33,16 @@ struct ChatGptTempDomProbe {
     user_count: usize,
 }
 
+impl ChatGptTempDomProbe {
+    fn has_messages(&self) -> bool {
+        self.assistant_count > 0 || self.user_count > 0
+    }
+
+    fn is_dirty(&self) -> bool {
+        self.has_messages() || !self.nonce.is_empty()
+    }
+}
+
 pub fn build_chatgpt_temporary_url(base_url: &str) -> String {
     format!("{}/?temporary-chat=true", base_url.trim_end_matches('/'))
 }
@@ -178,15 +188,14 @@ pub(crate) async fn prepare_temporary_navigation(
         return Ok(expected_cid.to_string());
     }
 
+    let base_url = ctx.adapter.base_url().trim_end_matches('/');
+    let target_url = build_chatgpt_temporary_url(base_url);
     let is_clean_fresh_temp = !input.force_reload_conversation
-        && cur_url.starts_with(ctx.adapter.base_url())
+        && cur_url.starts_with(base_url)
         && cur_url.contains("temporary-chat=true")
         && parse_chatgpt_conversation_id(&cur_url).is_none()
-        && probe.nonce.is_empty()
-        && probe.assistant_count == 0
-        && probe.user_count == 0;
+        && !probe.is_dirty();
     if !is_clean_fresh_temp {
-        let target_url = build_chatgpt_temporary_url(ctx.adapter.base_url());
         ctx.session
             .navigate(&target_url, Duration::from_secs(25))
             .await?;
@@ -194,6 +203,32 @@ pub(crate) async fn prepare_temporary_navigation(
 
     verify_cloudflare_and_wait_composer(ctx).await?;
     ensure_chatgpt_temporary_active(ctx).await;
+
+    let post_probe = probe_temp_dom(ctx).await;
+    if post_probe.is_dirty() {
+        tracing::warn!(
+            profile_id = %ctx.surface.profile_id,
+            assistant_count = post_probe.assistant_count,
+            user_count = post_probe.user_count,
+            nonce_present = !post_probe.nonce.is_empty(),
+            "Phát hiện DOM ChatGPT Temporary Chat cũ còn sót sau navigate; thực hiện hard clean reset"
+        );
+        ctx.session
+            .navigate(base_url, Duration::from_secs(20))
+            .await?;
+        ctx.session
+            .navigate(&target_url, Duration::from_secs(25))
+            .await?;
+        verify_cloudflare_and_wait_composer(ctx).await?;
+        ensure_chatgpt_temporary_active(ctx).await;
+        let final_probe = probe_temp_dom(ctx).await;
+        if final_probe.has_messages() {
+            return Err(HubError::Upstream(
+                "Không thể xóa sạch phiên ChatGPT Temporary Chat cũ để mở cuộc trò chuyện mới."
+                    .to_string(),
+            ));
+        }
+    }
     let _ = read_current_url_and_verify_not_auth(ctx).await?;
 
     let new_nonce = generate_ephemeral_dom_nonce();

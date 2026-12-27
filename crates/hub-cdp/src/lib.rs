@@ -31,7 +31,11 @@ pub use response_poll::{
     DomPollDecision, DomPollLoopHints, DomPollProbeOutcome, DomPollStateMachine, DomPollStep,
     DomTurnBaseline, DomTurnProgress, EvalPollError,
 };
-pub use session::{CdpPageSession, MouseEventInput};
+pub use session::{
+    build_nav_ready_expr, build_nav_sentinel_script, generate_nav_sentinel_token,
+    is_same_document_hash_navigation, urls_match_for_reload, CdpPageSession, MouseEventInput,
+    NAV_SENTINEL_JS_VAR,
+};
 pub use verified_click::{
     build_click_point_probe_js, ClickPoint, VerifiedCdpClick, VerifiedClickOutcome,
     VerifiedClickState,

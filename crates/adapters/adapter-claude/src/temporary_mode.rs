@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 
 const EPHEMERAL_NONCE_JS_VAR: &str = "window.__codexHubEphemeralNonce";
 const INCOGNITO_TARGET_ATTR: &str = "data-codex-claude-incog-target";
+const INCOGNITO_EXIT_ATTR: &str = "data-codex-claude-incog-exit";
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -31,7 +32,19 @@ struct ClaudeTempDomProbe {
     #[serde(default)]
     user_count: usize,
     #[serde(default)]
+    turn_group_count: usize,
+    #[serde(default)]
     incognito_active: bool,
+}
+
+impl ClaudeTempDomProbe {
+    fn has_messages(&self) -> bool {
+        self.assistant_count > 0 || self.user_count > 0 || self.turn_group_count > 0
+    }
+
+    fn is_dirty(&self) -> bool {
+        self.has_messages() || !self.nonce.is_empty()
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -106,6 +119,7 @@ async fn probe_temp_dom(ctx: &ClaudeTurnContext<'_>) -> ClaudeTempDomProbe {
                 nonce: typeof {EPHEMERAL_NONCE_JS_VAR} === 'string' ? {EPHEMERAL_NONCE_JS_VAR} : '',
                 assistantCount: document.querySelectorAll({msg_sel_json}).length,
                 userCount: document.querySelectorAll({user_sel_json}).length,
+                turnGroupCount: document.querySelectorAll('[aria-label^="Message " i], [data-testid^="conversation-turn"]').length,
                 incognitoActive: Boolean(incognitoActive)
             }};
         }})()"#
@@ -318,6 +332,84 @@ pub(crate) async fn ensure_claude_incognito_active(
     Ok(false)
 }
 
+async fn click_exit_incognito_if_present(
+    ctx: &ClaudeTurnContext<'_>,
+    driver: &HumanInteractionDriver,
+) -> bool {
+    let attr_json =
+        serde_json::to_string(INCOGNITO_EXIT_ATTR).unwrap_or_else(|_| "\"\"".to_string());
+    let mark_js = format!(
+        r#"(() => {{
+            const attrName = {attr_json};
+            for (const old of document.querySelectorAll('[' + attrName + ']')) {{
+                old.removeAttribute(attrName);
+            }}
+            const isVis = (el) => {{
+                if (!el || !el.isConnected) return false;
+                const r = el.getBoundingClientRect();
+                if (r.width <= 0 || r.height <= 0) return false;
+                const st = window.getComputedStyle(el);
+                return st.visibility !== 'hidden' && st.display !== 'none';
+            }};
+            const exitBtn = Array.from(document.querySelectorAll('button, a, [role="button"]'))
+                .filter(isVis)
+                .find((el) => {{
+                    const lbl = [
+                        el.getAttribute('aria-label') || '',
+                        el.getAttribute('title') || '',
+                        el.getAttribute('data-testid') || '',
+                    ].join(' ').trim().toLowerCase();
+                    return lbl.includes('exit incognito')
+                        || lbl.includes('close incognito')
+                        || lbl.includes('leave incognito')
+                        || lbl.includes('turn off incognito');
+                }});
+            if (!exitBtn) return false;
+            exitBtn.setAttribute(attrName, '1');
+            return true;
+        }})()"#
+    );
+    let found = ctx
+        .session
+        .eval_value(&mark_js, Duration::from_secs(2))
+        .await
+        .ok()
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if !found {
+        return false;
+    }
+
+    let sel = format!("[{INCOGNITO_EXIT_ATTR}=\"1\"]");
+    let clicked_cdp = driver
+        .click_selector(ctx.session, &sel, Duration::from_secs(2))
+        .await
+        .is_ok();
+    if !clicked_cdp {
+        let sel_json = serde_json::to_string(&sel).unwrap_or_else(|_| "\"\"".to_string());
+        let _ = ctx
+            .session
+            .eval_value(
+                &format!(
+                    "(() => {{ const el = document.querySelector({sel_json}); if (el) {{ el.click(); return true; }} return false; }})()"
+                ),
+                Duration::from_secs(2),
+            )
+            .await;
+    }
+    let _ = ctx
+        .session
+        .eval_value(
+            &format!(
+                "(() => {{ for (const el of document.querySelectorAll('[' + {attr_json} + ']')) el.removeAttribute({attr_json}); return true; }})()"
+            ),
+            Duration::from_secs(1),
+        )
+        .await;
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    true
+}
+
 pub(crate) async fn prepare_temporary_navigation(
     ctx: &ClaudeTurnContext<'_>,
     input: &WebTextTurnInput,
@@ -351,22 +443,49 @@ pub(crate) async fn prepare_temporary_navigation(
         return Ok(expected_cid.to_string());
     }
 
+    let base_url = ctx.adapter.base_url().trim_end_matches('/');
+    let incog_url = build_claude_incognito_url(base_url);
     let is_clean_fresh_incognito = !input.force_reload_conversation
-        && cur_url.starts_with(ctx.adapter.base_url())
+        && cur_url.starts_with(base_url)
         && probe.incognito_active
         && parse_claude_conversation_id(&cur_url).is_none()
-        && probe.nonce.is_empty()
-        && probe.assistant_count == 0
-        && probe.user_count == 0;
+        && !probe.is_dirty();
     if !is_clean_fresh_incognito {
-        let target_url = build_claude_incognito_url(ctx.adapter.base_url());
+        if probe.incognito_active && probe.is_dirty() {
+            let _ = click_exit_incognito_if_present(ctx, driver).await;
+        }
         ctx.session
-            .navigate(&target_url, Duration::from_secs(25))
+            .navigate(&incog_url, Duration::from_secs(25))
             .await?;
     }
 
     verify_cloudflare_and_wait_composer(ctx).await?;
     let _ = ensure_claude_incognito_active(ctx, driver).await?;
+
+    let post_probe = probe_temp_dom(ctx).await;
+    if post_probe.is_dirty() {
+        tracing::warn!(
+            profile_id = %ctx.surface.profile_id,
+            assistant_count = post_probe.assistant_count,
+            user_count = post_probe.user_count,
+            turn_group_count = post_probe.turn_group_count,
+            nonce_present = !post_probe.nonce.is_empty(),
+            "Phát hiện DOM Claude Incognito cũ còn sót sau navigate; thực hiện hard clean reset"
+        );
+        let _ = click_exit_incognito_if_present(ctx, driver).await;
+        ctx.session
+            .navigate(&format!("{base_url}/new"), Duration::from_secs(20))
+            .await?;
+        verify_cloudflare_and_wait_composer(ctx).await?;
+        let _ = ensure_claude_incognito_active(ctx, driver).await?;
+        let final_probe = probe_temp_dom(ctx).await;
+        if final_probe.has_messages() {
+            return Err(HubError::Upstream(
+                "Không thể xóa sạch phiên Claude Incognito cũ để mở cuộc trò chuyện mới."
+                    .to_string(),
+            ));
+        }
+    }
     let _ = read_current_url_and_verify_not_auth(ctx).await?;
 
     let new_nonce = generate_ephemeral_dom_nonce();
@@ -477,5 +596,30 @@ mod tests {
         assert!(!can_reuse_claude_ephemeral_dom(
             &cid, "wv-c1", "n999", 0, 0, false
         ));
+    }
+
+    #[test]
+    fn detects_dirty_claude_temp_dom_probe() {
+        assert!(!ClaudeTempDomProbe::default().is_dirty());
+        assert!(ClaudeTempDomProbe {
+            nonce: "abc".into(),
+            ..Default::default()
+        }
+        .is_dirty());
+        assert!(ClaudeTempDomProbe {
+            assistant_count: 1,
+            ..Default::default()
+        }
+        .is_dirty());
+        assert!(ClaudeTempDomProbe {
+            user_count: 1,
+            ..Default::default()
+        }
+        .is_dirty());
+        assert!(ClaudeTempDomProbe {
+            turn_group_count: 2,
+            ..Default::default()
+        }
+        .is_dirty());
     }
 }

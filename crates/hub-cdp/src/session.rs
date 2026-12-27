@@ -9,6 +9,60 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
+use uuid::Uuid;
+
+/// Biến toàn cục đánh dấu tài liệu cũ để `navigate()` không trả `Ok(())` sớm trên DOM trước khi reload.
+pub const NAV_SENTINEL_JS_VAR: &str = "window.__codexHubNavToken";
+const NAV_STALL_FALLBACK_AFTER: Duration = Duration::from_millis(3_500);
+
+/// Sinh token sentinel duy nhất cho mỗi lần gọi `navigate()`.
+pub fn generate_nav_sentinel_token() -> String {
+    Uuid::new_v4().simple().to_string()
+}
+
+/// Kiểm tra điều hướng chỉ đổi `#hash` trên cùng một tài liệu (không tải lại trang).
+pub fn is_same_document_hash_navigation(cur_href: &str, target_url: &str) -> bool {
+    let Some((target_base, _)) = target_url.trim().split_once('#') else {
+        return false;
+    };
+    let cur_base = cur_href
+        .trim()
+        .split_once('#')
+        .map_or(cur_href.trim(), |(b, _)| b);
+    !target_base.is_empty() && target_base.trim_end_matches('/') == cur_base.trim_end_matches('/')
+}
+
+/// Kiểm tra `cur_href` và `target_url` trỏ tới cùng một URL (bỏ qua dấu `/` cuối, không gồm `#hash`).
+pub fn urls_match_for_reload(cur_href: &str, target_url: &str) -> bool {
+    let cur = cur_href.trim();
+    let target = target_url.trim();
+    if cur.is_empty() || target.is_empty() || cur.contains('#') || target.contains('#') {
+        return false;
+    }
+    cur.trim_end_matches('/') == target.trim_end_matches('/')
+}
+
+/// Tạo script gắn sentinel vào DOM hiện tại, tắt `onbeforeunload` và trả về `location.href`.
+pub fn build_nav_sentinel_script(token: &str) -> String {
+    let token_json = serde_json::to_string(token).unwrap_or_else(|_| "\"\"".to_string());
+    format!(
+        "(() => {{ try {{ window.onbeforeunload = null; }} catch {{}} {NAV_SENTINEL_JS_VAR} = {token_json}; return location.href || ''; }})()"
+    )
+}
+
+/// Tạo biểu thức JS chờ trang mới tải xong (chỉ trả `readyState` khi sentinel cũ đã bị xóa).
+pub fn build_nav_ready_expr(expecting_non_blank: bool, sentinel_token: Option<&str>) -> String {
+    let mut conds = Vec::new();
+    if expecting_non_blank {
+        conds.push("location.href !== 'about:blank'".to_string());
+    }
+    conds.push("document.readyState !== 'loading'".to_string());
+    if let Some(token) = sentinel_token.filter(|s| !s.is_empty()) {
+        let token_json = serde_json::to_string(token).unwrap_or_else(|_| "\"\"".to_string());
+        conds.push(format!("{NAV_SENTINEL_JS_VAR} !== {token_json}"));
+    }
+    format!("({}) ? document.readyState : null", conds.join(" && "))
+}
 
 /// Tham số gửi sự kiện chuột thô qua CDP `Input.dispatchMouseEvent`.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -204,9 +258,43 @@ impl CdpPageSession {
         }
 
         let start = Instant::now();
-        let res = self
-            .send_with_timeout("Page.navigate", json!({ "url": url }), timeout)
-            .await?;
+        let expecting_non_blank = !url.trim().eq_ignore_ascii_case("about:blank");
+        let mut cur_href = String::new();
+        let mut sentinel: Option<String> = None;
+        if expecting_non_blank {
+            let token = generate_nav_sentinel_token();
+            let sentinel_script = build_nav_sentinel_script(&token);
+            if let Ok(href) = self
+                .eval_json::<String>(&sentinel_script, Duration::from_millis(1_200))
+                .await
+            {
+                cur_href = href;
+                if !is_same_document_hash_navigation(&cur_href, url) {
+                    sentinel = Some(token);
+                }
+            }
+        }
+        let is_same_url = sentinel.is_some() && urls_match_for_reload(&cur_href, url);
+        let res = if is_same_url {
+            self.send_with_timeout("Page.reload", json!({ "ignoreCache": true }), timeout)
+                .await
+        } else {
+            self.send_with_timeout("Page.navigate", json!({ "url": url }), timeout)
+                .await
+        };
+        let res = match res {
+            Ok(v) => v,
+            Err(err) if is_same_url => {
+                tracing::warn!(
+                    url = %url,
+                    error = %err,
+                    "Page.reload lỗi, fallback sang Page.navigate"
+                );
+                self.send_with_timeout("Page.navigate", json!({ "url": url }), timeout)
+                    .await?
+            }
+            Err(err) => return Err(err),
+        };
         if let Some(err_text) = res.get("errorText").and_then(Value::as_str) {
             if !err_text.is_empty() {
                 return Err(HubError::Upstream(format!(
@@ -215,12 +303,8 @@ impl CdpPageSession {
             }
         }
 
-        let expecting_non_blank = !url.trim().eq_ignore_ascii_case("about:blank");
-        let ready_expr = if expecting_non_blank {
-            "(location.href !== 'about:blank' && document.readyState !== 'loading') ? document.readyState : null"
-        } else {
-            "document.readyState === 'loading' ? null : document.readyState"
-        };
+        let ready_expr = build_nav_ready_expr(expecting_non_blank, sentinel.as_deref());
+        let mut did_stall_fallback = false;
 
         loop {
             let elapsed = start.elapsed();
@@ -230,11 +314,29 @@ impl CdpPageSession {
                     message: format!("Quá thời gian chờ tải trang {url}"),
                 });
             }
+            if !did_stall_fallback && sentinel.is_some() && elapsed >= NAV_STALL_FALLBACK_AFTER {
+                did_stall_fallback = true;
+                let fallback_js = if is_same_url {
+                    "(() => { try { window.onbeforeunload = null; } catch {} location.reload(); return true; })()".to_string()
+                } else {
+                    let url_json =
+                        serde_json::to_string(url).unwrap_or_else(|_| "\"\"".to_string());
+                    format!("(() => {{ try {{ window.onbeforeunload = null; }} catch {{}} location.replace({url_json}); return true; }})()")
+                };
+                tracing::warn!(
+                    url = %url,
+                    is_same_url,
+                    "Sentinel chuyển trang chưa bị xóa sau 3.5s trên CDP; ép tải lại bằng JS fallback"
+                );
+                let _ = self
+                    .eval_value(&fallback_js, Duration::from_millis(1_200))
+                    .await;
+            }
             let remaining = timeout.saturating_sub(elapsed);
             let step_timeout =
                 remaining.min(self.read_state_timeout().max(Duration::from_millis(500)));
             let ready: Option<String> = self
-                .eval_json(ready_expr, step_timeout)
+                .eval_json(&ready_expr, step_timeout)
                 .await
                 .unwrap_or(None);
             if ready.is_some() {
@@ -464,5 +566,66 @@ impl CdpPageSession {
                 )
                 .await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_same_document_hash_navigation_accurately() {
+        assert!(is_same_document_hash_navigation(
+            "https://claude.ai/new?incognito=true",
+            "https://claude.ai/new?incognito=true#section"
+        ));
+        assert!(is_same_document_hash_navigation(
+            "https://gemini.google.com/app/",
+            "https://gemini.google.com/app#top"
+        ));
+        assert!(!is_same_document_hash_navigation(
+            "https://claude.ai/new?incognito=true",
+            "https://claude.ai/new?incognito=true"
+        ));
+        assert!(!is_same_document_hash_navigation(
+            "https://claude.ai/new",
+            "https://claude.ai/new?incognito=true#x"
+        ));
+    }
+
+    #[test]
+    fn matches_urls_for_same_url_reload() {
+        assert!(urls_match_for_reload(
+            "https://claude.ai/new?incognito=true",
+            "https://claude.ai/new?incognito=true"
+        ));
+        assert!(urls_match_for_reload(
+            "https://gemini.google.com/app/",
+            "https://gemini.google.com/app"
+        ));
+        assert!(!urls_match_for_reload(
+            "https://claude.ai/new",
+            "https://claude.ai/new?incognito=true"
+        ));
+        assert!(!urls_match_for_reload(
+            "https://claude.ai/new#a",
+            "https://claude.ai/new#a"
+        ));
+        assert!(!urls_match_for_reload("", "https://claude.ai/new"));
+    }
+
+    #[test]
+    fn builds_nav_ready_expr_with_and_without_sentinel() {
+        let plain = build_nav_ready_expr(true, None);
+        assert!(plain.contains("location.href !== 'about:blank'"));
+        assert!(plain.contains("document.readyState !== 'loading'"));
+        assert!(!plain.contains("__codexHubNavToken"));
+
+        let guarded = build_nav_ready_expr(true, Some("tok123"));
+        assert!(guarded.contains("window.__codexHubNavToken !== \"tok123\""));
+
+        let blank = build_nav_ready_expr(false, None);
+        assert!(!blank.contains("about:blank"));
+        assert!(blank.contains("document.readyState !== 'loading'"));
     }
 }
