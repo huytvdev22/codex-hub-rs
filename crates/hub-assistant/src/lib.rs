@@ -1680,6 +1680,44 @@ pub fn apply_parsed_step_note(
     }
 }
 
+/// Áp dụng `[[STEP]]` kèm cơ chế cứu hộ khi model đặt checklist GFM trần ngay bên ngoài
+/// `[[STEP]]...[[/STEP]]` (nằm trong `commentary` phía trước `[[STEP]]step: N[[/STEP]]` / `[[CALL]]`).
+pub fn apply_step_note_with_commentary_fallback(
+    active_steps: &mut Vec<StepChecklistItem>,
+    step_note: Option<&str>,
+    commentary: Option<&str>,
+) -> (bool, Option<String>) {
+    let parsed_note = step_note.and_then(parse_step_note_content);
+    let note_is_checklist = matches!(parsed_note, Some(ParsedStepNote::Checklist { .. }));
+    let commentary_checklist = if !note_is_checklist {
+        commentary
+            .and_then(parse_step_note_content)
+            .filter(|p| matches!(p, ParsedStepNote::Checklist { .. }))
+    } else {
+        None
+    };
+
+    let mut steps_changed = false;
+    let mut focus_out: Option<String> = None;
+
+    if let Some(cl) = commentary_checklist {
+        let (changed, focus) = apply_parsed_step_note(active_steps, cl);
+        steps_changed |= changed;
+        if focus.is_some() {
+            focus_out = focus;
+        }
+    }
+    if let Some(parsed) = parsed_note {
+        let (changed, focus) = apply_parsed_step_note(active_steps, parsed);
+        steps_changed |= changed;
+        if focus.is_some() {
+            focus_out = focus;
+        }
+    }
+
+    (steps_changed, focus_out)
+}
+
 /// Dịch vụ Assistant dùng chung cho `/clients/assistant/v1/*`, Desktop Chat, `hub-telegram` và Cron.
 #[derive(Clone)]
 pub struct AssistantService {
@@ -3047,46 +3085,45 @@ impl AssistantService {
                         total_generation_ms.saturating_add(breakdown.effective_generation_ms());
                     last_extraction = extraction_source;
                     let mut emitted_focus = false;
-                    if let Some(raw_note) = step_note.as_deref() {
-                        if let Some(parsed) = parse_step_note_content(raw_note) {
-                            let prev_steps = active_steps.clone();
-                            let (steps_changed, focus_opt) =
-                                apply_parsed_step_note(&mut active_steps, parsed);
-                            if steps_changed {
-                                reconcile_step_timings(
-                                    &prev_steps,
-                                    &mut active_steps,
-                                    &mut step_phase_started_ms,
-                                    unix_now_ms(),
-                                );
-                                if prev_steps.is_empty() && !active_steps.is_empty() {
-                                    for ev in &mut tool_events {
-                                        if ev.checklist_step_index.is_none() {
-                                            ev.checklist_step_index = Some(0);
-                                        }
-                                    }
-                                }
-                                turn_guard.update_steps(active_steps.clone());
-                            }
-                            if let Some(text) = focus_opt {
-                                emitted_focus = true;
-                                if focus_trail.len() < 20
-                                    && !focus_trail.iter().any(|existing| existing == &text)
-                                {
-                                    focus_trail.push(text.clone());
-                                }
-                                turn_guard.update_focus(&text);
-                                if let Some(tx) = &opts.progress_tx {
-                                    let _ = tx.send(AssistantTurnEvent::FocusUpdated { text });
+                    let prev_steps = active_steps.clone();
+                    let (steps_changed, focus_opt) = apply_step_note_with_commentary_fallback(
+                        &mut active_steps,
+                        step_note.as_deref(),
+                        commentary.as_deref(),
+                    );
+                    if steps_changed {
+                        reconcile_step_timings(
+                            &prev_steps,
+                            &mut active_steps,
+                            &mut step_phase_started_ms,
+                            unix_now_ms(),
+                        );
+                        if prev_steps.is_empty() && !active_steps.is_empty() {
+                            for ev in &mut tool_events {
+                                if ev.checklist_step_index.is_none() {
+                                    ev.checklist_step_index = Some(0);
                                 }
                             }
-                            if steps_changed {
-                                if let Some(tx) = &opts.progress_tx {
-                                    let _ = tx.send(AssistantTurnEvent::StepsUpdated {
-                                        steps: active_steps.clone(),
-                                    });
-                                }
-                            }
+                        }
+                        turn_guard.update_steps(active_steps.clone());
+                    }
+                    if let Some(text) = focus_opt {
+                        emitted_focus = true;
+                        if focus_trail.len() < 20
+                            && !focus_trail.iter().any(|existing| existing == &text)
+                        {
+                            focus_trail.push(text.clone());
+                        }
+                        turn_guard.update_focus(&text);
+                        if let Some(tx) = &opts.progress_tx {
+                            let _ = tx.send(AssistantTurnEvent::FocusUpdated { text });
+                        }
+                    }
+                    if steps_changed {
+                        if let Some(tx) = &opts.progress_tx {
+                            let _ = tx.send(AssistantTurnEvent::StepsUpdated {
+                                steps: active_steps.clone(),
+                            });
                         }
                     }
                     if !emitted_focus {
@@ -4798,6 +4835,110 @@ mod tests {
         assert_eq!(steps[1].status, StepChecklistStatus::Done);
         assert_eq!(steps[2].status, StepChecklistStatus::InProgress);
         assert_eq!(focus.as_deref(), Some("Hoàn thiện UI"));
+    }
+
+    #[test]
+    fn rescues_gfm_checklist_from_commentary_with_advance_step_note() {
+        use hub_protocol::{StrictResponseParser, StrictWebResponseResult};
+
+        // Mô phỏng đúng mẫu phản hồi thực tế rp_de9f3563 (checklist nằm ngoài [[STEP]] + [[STEP]]step: 2[[/STEP]]).
+        let rp1 = r#"[[RESP]]
+- [x] Khảo sát cấu trúc thư mục `X-collections`
+- [ ] Đọc `nano-banana-parallax/SKILL.md` và `qa_report.json`
+- [ ] Kiểm tra mã nguồn `doi-may-parallax` (`index.html`, `styles.css`, `app.js`, scripts)
+- [ ] Tổng hợp báo cáo review
+
+[[STEP]]step: 2[[/STEP]]
+[[CALL]]{"name":"read_file","arguments":{"path":"/Users/huytv/Downloads/X-collections/nano-banana-parallax/SKILL.md","start_line":1,"end_line":200}}[[/CALL]]
+[[/RESP]]"#;
+        // Mô phỏng rp_881e3c28 (cập nhật checklist ngoài [[STEP]] + [[STEP]]step: 3[[/STEP]]).
+        let rp2 = r#"[[RESP]]
+- [x] Khảo sát cấu trúc thư mục `X-collections`
+- [x] Đọc `nano-banana-parallax/SKILL.md` và `qa_report.json`
+- [ ] Kiểm tra mã nguồn `doi-may-parallax` (`styles.css`, phần còn lại của `app.js`, `gemini_web_pipeline.mjs`)
+- [ ] Tổng hợp báo cáo review
+
+[[STEP]]step: 3[[/STEP]]
+[[CALL]]{"name":"read_file","arguments":{"path":"/Users/huytv/Downloads/X-collections/doi-may-parallax/site/styles.css","start_line":1,"end_line":250}}[[/CALL]]
+[[/RESP]]"#;
+
+        let mut steps = Vec::new();
+        match StrictResponseParser::parse(rp1) {
+            StrictWebResponseResult::ToolCalls {
+                commentary,
+                step_note,
+                ..
+            } => {
+                let (changed, focus) = apply_step_note_with_commentary_fallback(
+                    &mut steps,
+                    step_note.as_deref(),
+                    commentary.as_deref(),
+                );
+                assert!(changed);
+                assert_eq!(steps.len(), 4);
+                assert_eq!(steps[0].status, StepChecklistStatus::Done);
+                assert_eq!(steps[1].status, StepChecklistStatus::InProgress);
+                assert_eq!(steps[2].status, StepChecklistStatus::Pending);
+                assert_eq!(
+                    focus.as_deref(),
+                    Some("Đọc `nano-banana-parallax/SKILL.md` và `qa_report.json`")
+                );
+            }
+            other => panic!("Kỳ vọng ToolCalls ở rp1, nhận: {other:?}"),
+        }
+
+        match StrictResponseParser::parse(rp2) {
+            StrictWebResponseResult::ToolCalls {
+                commentary,
+                step_note,
+                ..
+            } => {
+                let (changed, focus) = apply_step_note_with_commentary_fallback(
+                    &mut steps,
+                    step_note.as_deref(),
+                    commentary.as_deref(),
+                );
+                assert!(changed);
+                assert_eq!(steps.len(), 4);
+                assert_eq!(steps[0].status, StepChecklistStatus::Done);
+                assert_eq!(steps[1].status, StepChecklistStatus::Done);
+                assert_eq!(steps[2].status, StepChecklistStatus::InProgress);
+                assert!(focus.is_some());
+            }
+            other => panic!("Kỳ vọng ToolCalls ở rp2, nhận: {other:?}"),
+        }
+
+        // Checklist trần trong commentary không có [[STEP]] vẫn nạp đủ checklist.
+        let mut bare_steps = Vec::new();
+        let (changed, _) = apply_step_note_with_commentary_fallback(
+            &mut bare_steps,
+            None,
+            Some("- [x] Bước A\n- [ ] Bước B"),
+        );
+        assert!(changed);
+        assert_eq!(bare_steps.len(), 2);
+
+        // Lời dẫn bình thường trong commentary KHÔNG được tạo checklist giả.
+        let mut prose_steps = Vec::new();
+        let (changed, focus) = apply_step_note_with_commentary_fallback(
+            &mut prose_steps,
+            None,
+            Some("Để mình kiểm tra file này."),
+        );
+        assert!(!changed);
+        assert!(prose_steps.is_empty());
+        assert!(focus.is_none());
+
+        // Khi [[STEP]] đã có checklist thì KHÔNG bị commentary ghi đè.
+        let mut existing_steps = Vec::new();
+        let (changed, _) = apply_step_note_with_commentary_fallback(
+            &mut existing_steps,
+            Some("- [x] Ưu tiên 1\n- [ ] Ưu tiên 2"),
+            Some("- [ ] Phụ 1\n- [ ] Phụ 2\n- [ ] Phụ 3"),
+        );
+        assert!(changed);
+        assert_eq!(existing_steps.len(), 2);
+        assert_eq!(existing_steps[0].title, "Ưu tiên 1");
     }
 
     #[test]
