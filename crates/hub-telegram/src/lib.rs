@@ -233,10 +233,13 @@ struct ApprovalFullConfirmation {
 #[derive(Debug, Clone)]
 struct ActiveTelegramTurn {
     turn_id: String,
+    #[allow(dead_code)]
+    epoch: u64,
     status_line: String,
     model: String,
     #[allow(dead_code)]
     started_at_ms: u64,
+    cancel_tx: watch::Sender<bool>,
 }
 
 struct BridgeInner {
@@ -852,13 +855,9 @@ async fn handle_slash_command(
             true
         }
         "/new" | "/reset" => {
-            let updated = inner
-                .state_store
-                .lock()
-                .ok()
-                .and_then(|mut s| s.reset_session(&thread.thread_key))
-                .unwrap_or(thread);
-            let html = build_new_session_html(cfg, &updated);
+            let (updated_opt, stopped) = reset_session_and_cancel_active(inner, &thread.thread_key);
+            let updated = updated_opt.unwrap_or(thread);
+            let html = build_new_session_html(cfg, &updated, stopped);
             let kb = InlineKeyboardMarkup {
                 inline_keyboard: vec![vec![menu_back_button()]],
             };
@@ -899,14 +898,19 @@ async fn handle_slash_command(
                 } else {
                     Some(rest)
                 };
-                apply_model_override(inner, cfg, &thread, model_id);
+                let switched = apply_model_override(inner, cfg, &thread, model_id);
+                let note = if switched {
+                    "\n<i>(Đã tạo phiên mới do đổi sang provider khác)</i>"
+                } else {
+                    ""
+                };
                 let _ = api
                     .send_message(
                         token,
                         chat_id,
                         topic_id,
                         &format!(
-                            "🧠 Đã đặt model cho luồng này: <b>{}</b>",
+                            "🧠 Đã đặt model cho luồng này: <b>{}</b>{note}",
                             escape_telegram_html(model_id.unwrap_or("Mặc định hệ thống"))
                         ),
                         Some(TelegramParseMode::Html),
@@ -1313,12 +1317,8 @@ async fn handle_menu_command_callback(
             .await;
         }
         "new" => {
-            let updated = inner
-                .state_store
-                .lock()
-                .ok()
-                .and_then(|mut s| s.reset_session(&thread.thread_key))
-                .unwrap_or_else(|| thread.clone());
+            let (updated_opt, stopped) = reset_session_and_cancel_active(inner, &thread.thread_key);
+            let updated = updated_opt.unwrap_or_else(|| thread.clone());
             let _ = api
                 .answer_callback_query(
                     token,
@@ -1336,7 +1336,7 @@ async fn handle_menu_command_callback(
                 chat_id,
                 topic_id,
                 message_id,
-                &build_new_session_html(cfg, &updated),
+                &build_new_session_html(cfg, &updated, stopped),
                 &kb,
             )
             .await;
@@ -1488,14 +1488,24 @@ async fn send_menu_view(
     }
 }
 
-fn build_new_session_html(cfg: &TelegramConfig, thread: &TelegramThreadRecord) -> String {
+fn build_new_session_html(
+    cfg: &TelegramConfig,
+    thread: &TelegramThreadRecord,
+    cancelled_previous: bool,
+) -> String {
     let model = resolve_thread_model(cfg, thread);
     let effort = resolve_thread_effort(cfg, thread);
+    let cancel_note = if cancelled_previous {
+        "\n<i>(Đã hủy lượt đang chạy của phiên trước)</i>"
+    } else {
+        ""
+    };
     format!(
-        "🆕 Đã tạo phiên hội thoại mới cho luồng này.\n• Model: <code>{}</code>\n• Thinking: <code>{}</code>\n• Phiên: #{}",
+        "🆕 Đã tạo phiên hội thoại mới cho luồng này.\n• Model: <code>{}</code>\n• Thinking: <code>{}</code>\n• Phiên: #{}{}",
         escape_telegram_html(&model),
         escape_telegram_html(effort.as_deref().unwrap_or("default")),
-        thread.epoch
+        thread.epoch,
+        cancel_note
     )
 }
 
@@ -2373,9 +2383,31 @@ async fn run_assistant_turn(
     let thread_lock = get_thread_lock(&inner, &thread.thread_key);
     let _guard = thread_lock.lock().await;
 
+    // Gate 1: Nếu người dùng đã /new hoặc đổi provider trong lúc lượt này chờ lock,
+    // thoát ngay lập tức — không gửi placeholder, không ghi SQLite, không gọi AI.
+    if is_thread_epoch_stale(&inner, &thread.thread_key, thread.epoch) {
+        return;
+    }
+
     let turn_id = format!("tg_{}", Uuid::new_v4().simple());
     let started_at = Instant::now();
     let started_at_ms = unix_now_ms();
+    let (cancel_tx, cancel_rx) = watch::channel(false);
+
+    // Đăng ký active turn TRƯỚC khi gửi placeholder ⏳ để /new hoặc /stop đến sớm vẫn hủy được ngay.
+    if let Ok(mut act) = inner.active_turns_by_thread.lock() {
+        act.insert(
+            thread.thread_key.clone(),
+            ActiveTelegramTurn {
+                turn_id: turn_id.clone(),
+                epoch: thread.epoch,
+                status_line: "Đang xếp hàng...".into(),
+                model: model.clone(),
+                started_at_ms,
+                cancel_tx,
+            },
+        );
+    }
 
     let stop_kb = InlineKeyboardMarkup {
         inline_keyboard: vec![vec![InlineButton {
@@ -2408,16 +2440,50 @@ async fn run_assistant_turn(
         }
     }
 
+    // Gate 2: Kiểm tra lại epoch & tín hiệu /stop sau khi send_message placeholder hoàn tất.
+    if is_thread_epoch_stale(&inner, &thread.thread_key, thread.epoch) {
+        clear_active_turn_if_match(&inner, &thread.thread_key, &turn_id);
+        dismiss_stale_placeholder(
+            &inner,
+            &api,
+            &token,
+            chat_id,
+            &thread.thread_key,
+            placeholder_id,
+        )
+        .await;
+        return;
+    }
+    if *cancel_rx.borrow() {
+        clear_active_turn_if_match(&inner, &thread.thread_key, &turn_id);
+        let empty_kb = InlineKeyboardMarkup::empty();
+        if let Some(pid) = placeholder_id {
+            if let Ok(mut m) = inner.active_placeholder_by_thread.lock() {
+                if m.get(&thread.thread_key).is_some_and(|(id, _)| *id == pid) {
+                    m.remove(&thread.thread_key);
+                }
+            }
+            let _ = api
+                .edit_message_text(
+                    &token,
+                    chat_id,
+                    pid,
+                    "Bạn đã dừng câu trả lời.",
+                    Some(TelegramParseMode::Html),
+                    Some("Bạn đã dừng câu trả lời."),
+                    Some(&empty_kb),
+                )
+                .await;
+        }
+        return;
+    }
+
     if let Ok(mut act) = inner.active_turns_by_thread.lock() {
-        act.insert(
-            thread.thread_key.clone(),
-            ActiveTelegramTurn {
-                turn_id: turn_id.clone(),
-                status_line: "Đang khởi chạy...".into(),
-                model: model.clone(),
-                started_at_ms,
-            },
-        );
+        if let Some(a) = act.get_mut(&thread.thread_key) {
+            if a.turn_id == turn_id {
+                a.status_line = "Đang khởi chạy...".into();
+            }
+        }
     }
 
     // Bật typing indicator mỗi 4.5s.
@@ -2447,6 +2513,7 @@ async fn run_assistant_turn(
         let inner_p = inner.clone();
         let turn_id_p = turn_id.clone();
         let thread_key_p = thread.thread_key.clone();
+        let epoch_p = thread.epoch;
         let model_p = model.clone();
         let effort_label = effort.clone().unwrap_or_else(|| "default".into());
         let stop_kb_p = stop_kb.clone();
@@ -2496,6 +2563,9 @@ async fn run_assistant_turn(
                         .and_then(|m| m.get(&thread_key_p).map(|(_, d)| *d))
                         .unwrap_or(true);
                     if let (Some(pid), false) = (placeholder_id, is_dirty) {
+                        if is_thread_epoch_stale(&inner_p, &thread_key_p, epoch_p) {
+                            break;
+                        }
                         let html = format_live_progress_html(
                             &model_p,
                             &effort_label,
@@ -2549,6 +2619,7 @@ async fn run_assistant_turn(
                 progress_tx: Some(tool_tx),
                 default_delivery_chat_id: Some(chat_id),
                 default_delivery_topic_id: topic_id,
+                cancel_rx: Some(cancel_rx),
                 ..AssistantChatOptions::default()
             },
         )
@@ -2558,9 +2629,23 @@ async fn run_assistant_turn(
     let _ = typing_task.await;
     let _ = progress_task.await;
 
-    if let Ok(mut act) = inner.active_turns_by_thread.lock() {
-        act.remove(&thread.thread_key);
+    clear_active_turn_if_match(&inner, &thread.thread_key, &turn_id);
+
+    // Gate 3: Nếu phiên đã đổi sang epoch mới trong lúc lượt này chạy, dọn placeholder và im lặng thoát.
+    // Tuyệt đối không đẩy phản hồi của phiên cũ xuống dưới thông báo "Đã tạo phiên hội thoại mới".
+    if is_thread_epoch_stale(&inner, &thread.thread_key, thread.epoch) {
+        dismiss_stale_placeholder(
+            &inner,
+            &api,
+            &token,
+            chat_id,
+            &thread.thread_key,
+            placeholder_id,
+        )
+        .await;
+        return;
     }
+
     inner.processed_messages.fetch_add(1, Ordering::Relaxed);
 
     let (final_body, used_effort, worked_ms) = match outcome {
@@ -3053,6 +3138,9 @@ fn apply_model_override(
             s.reset_session(&thread.thread_key);
         }
     }
+    if switched_provider {
+        let _ = stop_active_turn_for_thread(inner, &thread.thread_key);
+    }
     switched_provider
 }
 
@@ -3082,15 +3170,81 @@ fn resolve_thread_effort(cfg: &TelegramConfig, thread: &TelegramThreadRecord) ->
         })
 }
 
-fn stop_active_turn_for_thread(inner: &BridgeInner, thread_key: &str) -> bool {
-    let turn_id = inner
-        .active_turns_by_thread
+fn is_thread_epoch_stale(inner: &BridgeInner, thread_key: &str, expected_epoch: u64) -> bool {
+    inner
+        .state_store
         .lock()
         .ok()
-        .and_then(|m| m.get(thread_key).map(|a| a.turn_id.clone()));
-    match turn_id {
-        Some(id) => inner.assistant.engine().cancel_turn(&id),
+        .and_then(|s| s.get_thread(thread_key))
+        .is_some_and(|rec| rec.epoch != expected_epoch)
+}
+
+fn clear_active_turn_if_match(inner: &BridgeInner, thread_key: &str, turn_id: &str) {
+    if let Ok(mut act) = inner.active_turns_by_thread.lock() {
+        if act.get(thread_key).is_some_and(|a| a.turn_id == turn_id) {
+            act.remove(thread_key);
+        }
+    }
+}
+
+fn stop_active_turn_for_thread(inner: &BridgeInner, thread_key: &str) -> bool {
+    let active = inner.active_turns_by_thread.lock().ok().and_then(|m| {
+        m.get(thread_key)
+            .map(|a| (a.turn_id.clone(), a.cancel_tx.clone()))
+    });
+    match active {
+        Some((id, tx)) => {
+            let _ = tx.send(true);
+            let _ = inner.assistant.engine().cancel_turn(&id);
+            true
+        }
         None => false,
+    }
+}
+
+fn reset_session_and_cancel_active(
+    inner: &BridgeInner,
+    thread_key: &str,
+) -> (Option<TelegramThreadRecord>, bool) {
+    let updated = inner
+        .state_store
+        .lock()
+        .ok()
+        .and_then(|mut s| s.reset_session(thread_key));
+    // Luôn nhả lock `state_store` trước khi lấy lock `active_turns_by_thread` để tránh deadlock.
+    let stopped = stop_active_turn_for_thread(inner, thread_key);
+    (updated, stopped)
+}
+
+async fn dismiss_stale_placeholder(
+    inner: &BridgeInner,
+    api: &TelegramApiClient,
+    token: &str,
+    chat_id: i64,
+    thread_key: &str,
+    placeholder_id: Option<i64>,
+) {
+    if let Some(pid) = placeholder_id {
+        if let Ok(mut m) = inner.active_placeholder_by_thread.lock() {
+            if m.get(thread_key).is_some_and(|(id, _)| *id == pid) {
+                m.remove(thread_key);
+            }
+        }
+        let del = api.delete_message(token, chat_id, pid).await;
+        if !del.ok {
+            let empty = InlineKeyboardMarkup::empty();
+            let _ = api
+                .edit_message_text(
+                    token,
+                    chat_id,
+                    pid,
+                    "⏹ <i>Đã hủy lượt của phiên trước do chuyển sang phiên mới.</i>",
+                    Some(TelegramParseMode::Html),
+                    None,
+                    Some(&empty),
+                )
+                .await;
+        }
     }
 }
 
@@ -3952,6 +4106,213 @@ mod tests {
         assert_eq!(loaded[0].mime_type, "image/png");
         assert!(loaded[0].data_url.starts_with("data:image/png;base64,"));
 
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn stale_epoch_turn_aborts_before_running_and_delivers_nothing() {
+        let tmp = std::env::temp_dir().join(format!("codex-hub-tg-stale-{}", Uuid::new_v4()));
+        let bridge = setup_bridge(&tmp);
+        let (port, calls, srv) = spawn_mock_telegram(vec![]).await;
+        let api = Arc::new(TelegramApiClient::new(
+            format!("http://127.0.0.1:{port}"),
+            10,
+        ));
+
+        let old_thread = get_or_create_thread(&bridge.inner, 777, None, Some("DM"));
+        assert_eq!(old_thread.epoch, 0);
+
+        let (updated, stopped) =
+            reset_session_and_cancel_active(&bridge.inner, &old_thread.thread_key);
+        assert_eq!(updated.expect("updated").epoch, 1);
+        assert!(!stopped);
+
+        run_assistant_turn(
+            bridge.inner.clone(),
+            api,
+            "tok".into(),
+            777,
+            None,
+            Some(1),
+            old_thread,
+            "gemini/auto".into(),
+            None,
+            "hi".into(),
+            None,
+            vec![],
+        )
+        .await;
+
+        srv.abort();
+        let log = calls.lock().unwrap().clone();
+        assert!(
+            log.is_empty(),
+            "lượt của epoch cũ không được gửi bất kỳ request Telegram nào: {log:?}"
+        );
+        let msgs = bridge
+            .inner
+            .assistant
+            .store()
+            .expect("store")
+            .list_messages("assistant:tg:777:0:0", None, 10)
+            .expect("list");
+        assert!(
+            msgs.is_empty(),
+            "lượt của epoch cũ không được ghi tin nhắn vào SQLite"
+        );
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn reset_session_cancels_active_turn_and_suppresses_stale_reply() {
+        struct SlowAdapter {
+            started: Arc<tokio::sync::Notify>,
+            release: Arc<tokio::sync::Notify>,
+        }
+        #[async_trait::async_trait]
+        impl WebTextTurnProvider for SlowAdapter {
+            fn provider_id(&self) -> ProviderId {
+                ProviderId::Gemini
+            }
+            fn origin_url(&self) -> &'static str {
+                "https://gemini.google.com"
+            }
+            async fn run_text_turn(
+                &self,
+                _s: &AcquiredSurfaceDescriptor,
+                _i: WebTextTurnInput,
+            ) -> Result<WebTextTurnOutput, HubError> {
+                self.started.notify_one();
+                let _ = tokio::time::timeout(Duration::from_secs(3), self.release.notified()).await;
+                Ok(WebTextTurnOutput {
+                    raw_response: "[[RESP]]\nPHAN_HOI_PHIEN_CU\n[[/RESP]]".into(),
+                    extraction_source: "mock".into(),
+                    conversation_id: Some("conv-old".into()),
+                    elapsed_ms: 50,
+                    timing: Default::default(),
+                })
+            }
+        }
+
+        let tmp = std::env::temp_dir().join(format!("codex-hub-tg-cancel-{}", Uuid::new_v4()));
+        fs::create_dir_all(&tmp).expect("mkdir");
+        let profiles = ProfileStore::new(&tmp);
+        profiles
+            .create_profile(ProviderId::Gemini, "main", Some("Main"))
+            .expect("profile");
+        let limits = LimitStore::new(&tmp);
+        let failover =
+            ProfileFailoverCoordinator::new(profiles, limits.clone(), FailoverSettings::default());
+        let engine = Arc::new(WebTurnEngine::new(
+            Arc::new(DummyHost),
+            failover,
+            limits,
+            ModelCatalogStore::new(&tmp),
+            TelemetryStore::new(&tmp),
+            TurnEngineConfig::default(),
+        ));
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        engine.register_text_provider(Arc::new(SlowAdapter {
+            started: started.clone(),
+            release: release.clone(),
+        }));
+        let asst = Arc::new(AssistantService::new(&tmp, engine));
+        let bridge = TelegramBridge::new(&tmp, asst);
+
+        let (port, calls, srv) = spawn_mock_telegram(vec![]).await;
+        let api = Arc::new(TelegramApiClient::new(
+            format!("http://127.0.0.1:{port}"),
+            10,
+        ));
+        let thread = get_or_create_thread(&bridge.inner, 888, None, Some("DM"));
+        let thread_key = thread.thread_key.clone();
+
+        let inner_run = bridge.inner.clone();
+        let api_run = api.clone();
+        let handle = tokio::spawn(async move {
+            run_assistant_turn(
+                inner_run,
+                api_run,
+                "tok".into(),
+                888,
+                None,
+                Some(2),
+                thread,
+                "gemini/auto".into(),
+                None,
+                "chụp ảnh màn hình".into(),
+                None,
+                vec![],
+            )
+            .await;
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), started.notified())
+            .await
+            .expect("adapter phải bắt đầu chạy");
+
+        let (updated, stopped) = reset_session_and_cancel_active(&bridge.inner, &thread_key);
+        assert!(stopped, "phải báo đã hủy lượt đang chạy của phiên trước");
+        assert_eq!(updated.expect("updated").epoch, 1);
+
+        release.notify_one();
+        tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("task phải thoát nhanh")
+            .expect("join ok");
+
+        srv.abort();
+        let log = calls.lock().unwrap().clone();
+        assert!(
+            log.iter().any(|(m, _)| m == "deleteMessage"),
+            "phải xóa placeholder của lượt phiên cũ: {log:?}"
+        );
+        assert!(
+            !log.iter()
+                .any(|(m, b)| (m == "sendMessage" || m == "editMessageText")
+                    && (b.contains("PHAN_HOI_PHIEN_CU") || b.contains("Lỗi xử lý"))),
+            "tuyệt đối không được gửi phản hồi/lỗi của phiên cũ xuống Telegram: {log:?}"
+        );
+        assert_eq!(bridge.inner.processed_messages.load(Ordering::Relaxed), 0);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn provider_switch_reset_cancels_active_turn() {
+        let tmp = std::env::temp_dir().join(format!("codex-hub-tg-switch-{}", Uuid::new_v4()));
+        let bridge = setup_bridge(&tmp);
+        let cfg = TelegramConfig::default();
+        let thread = get_or_create_thread(&bridge.inner, 999, None, Some("DM"));
+        assert_eq!(thread.epoch, 0);
+
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        bridge.inner.active_turns_by_thread.lock().unwrap().insert(
+            thread.thread_key.clone(),
+            ActiveTelegramTurn {
+                turn_id: "tg_old".into(),
+                epoch: thread.epoch,
+                status_line: "Đang chạy...".into(),
+                model: "gemini/helium".into(),
+                started_at_ms: unix_now_ms(),
+                cancel_tx,
+            },
+        );
+
+        let switched = apply_model_override(&bridge.inner, &cfg, &thread, Some("claude/auto"));
+        assert!(switched);
+        assert!(
+            *cancel_rx.borrow(),
+            "đổi provider phải gửi tín hiệu hủy lượt cũ"
+        );
+        let after = bridge
+            .inner
+            .state_store
+            .lock()
+            .unwrap()
+            .get_thread(&thread.thread_key)
+            .expect("thread");
+        assert_eq!(after.epoch, 1);
         let _ = fs::remove_dir_all(&tmp);
     }
 }

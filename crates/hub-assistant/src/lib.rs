@@ -1080,6 +1080,8 @@ pub struct AssistantChatOptions<'a> {
     pub thread_title_override: Option<&'a str>,
     /// Nhãn focus ban đầu để UI hiển thị ngay lý do đang xử lý ngầm.
     pub initial_focus: Option<&'a str>,
+    /// Tín hiệu hủy sớm (ví dụ từ Telegram `/new` hoặc `/stop`) để ngắt cả trước khi vào `execute_turn`.
+    pub cancel_rx: Option<tokio::sync::watch::Receiver<bool>>,
 }
 
 impl std::fmt::Debug for AssistantChatOptions<'_> {
@@ -1104,6 +1106,7 @@ impl std::fmt::Debug for AssistantChatOptions<'_> {
                 "builtin_server",
                 &self.builtin_tools.as_ref().map(|b| b.server_name()),
             )
+            .field("has_cancel_rx", &self.cancel_rx.is_some())
             .finish()
     }
 }
@@ -2366,6 +2369,14 @@ impl AssistantService {
             .turn_id
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| format!("asst_{}", Uuid::new_v4()));
+        let mut cancel_rx = opts.cancel_rx.clone();
+        let is_pre_cancelled = |rx: &Option<tokio::sync::watch::Receiver<bool>>| -> bool {
+            rx.as_ref().is_some_and(|r| *r.borrow())
+        };
+        let cancel_err = || HubError::Internal("Turn đã bị hủy bởi người dùng.".to_string());
+        if is_pre_cancelled(&cancel_rx) {
+            return Err(cancel_err());
+        }
 
         let extra_skill_block = opts
             .extra_instructions
@@ -2387,7 +2398,30 @@ impl AssistantService {
         }
 
         let base_catalog = if cfg.codex_mcp_enabled {
-            self.get_or_discover_mcp_tools().await
+            if let Some(rx) = cancel_rx.as_mut() {
+                if *rx.borrow() {
+                    return Err(cancel_err());
+                }
+                let wait_cancel = async {
+                    while rx.changed().await.is_ok() {
+                        if *rx.borrow() {
+                            return true;
+                        }
+                    }
+                    false
+                };
+                tokio::select! {
+                    cancelled = wait_cancel => {
+                        if cancelled {
+                            return Err(cancel_err());
+                        }
+                        self.get_or_discover_mcp_tools().await
+                    }
+                    cat = self.get_or_discover_mcp_tools() => cat,
+                }
+            } else {
+                self.get_or_discover_mcp_tools().await
+            }
         } else {
             McpToolCatalog::default()
         };
@@ -2590,6 +2624,9 @@ impl AssistantService {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or(if opts.silent_user_prompt { "" } else { prompt });
+        if is_pre_cancelled(&cancel_rx) {
+            return Err(cancel_err());
+        }
         self.record_thread_with_source(
             &scoped_thread_id,
             thread_title,
@@ -2645,6 +2682,9 @@ impl AssistantService {
             } else {
                 item.started_at_ms = None;
             }
+        }
+        if is_pre_cancelled(&cancel_rx) {
+            return Err(cancel_err());
         }
         let user_message_record = if opts.silent_user_prompt {
             None
@@ -2767,21 +2807,45 @@ impl AssistantService {
                 None
             };
             // Giữ nguyên `turn_id` xuyên suốt vòng lặp để Telegram /stop, nút ⏹ Dừng và live progress hoạt động liền mạch.
-            let out = self
-                .engine
-                .execute_turn(
-                    TurnExecutionRequest {
-                        turn_id: turn_id.clone(),
-                        normalized: current_normalized.clone(),
-                        explicit_profile_id: None,
-                        reasoning_effort: effort_opt.clone(),
-                        retain_surface: true,
-                        raw_passthrough: false,
-                        client_type: TurnClientType::Assistant,
-                    },
-                    None,
-                )
-                .await;
+            let out = if is_pre_cancelled(&cancel_rx) {
+                Err(cancel_err())
+            } else {
+                let cancel_watcher = cancel_rx.clone().map(|mut rx| {
+                    let engine_c = self.engine.clone();
+                    let turn_id_c = turn_id.clone();
+                    tokio::spawn(async move {
+                        if *rx.borrow() {
+                            let _ = engine_c.cancel_turn(&turn_id_c);
+                            return;
+                        }
+                        while rx.changed().await.is_ok() {
+                            if *rx.borrow() {
+                                let _ = engine_c.cancel_turn(&turn_id_c);
+                                break;
+                            }
+                        }
+                    })
+                });
+                let res = self
+                    .engine
+                    .execute_turn(
+                        TurnExecutionRequest {
+                            turn_id: turn_id.clone(),
+                            normalized: current_normalized.clone(),
+                            explicit_profile_id: None,
+                            reasoning_effort: effort_opt.clone(),
+                            retain_surface: true,
+                            raw_passthrough: false,
+                            client_type: TurnClientType::Assistant,
+                        },
+                        None,
+                    )
+                    .await;
+                if let Some(handle) = cancel_watcher {
+                    handle.abort();
+                }
+                res
+            };
             if step == 0 {
                 self.append_audit(
                     source_label,
@@ -5870,6 +5934,57 @@ mod tests {
         assert!(by_before.contains(&format!("#{} user", m1.id)));
         assert!(by_before.contains("Kiểm tra engine.rs"));
 
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn run_text_chat_with_pre_cancelled_rx_aborts_before_writing_sqlite() {
+        let tmp = std::env::temp_dir().join(format!("codex-hub-precancel-{}", Uuid::new_v4()));
+        let profiles = ProfileStore::new(&tmp);
+        profiles
+            .create_profile(ProviderId::Gemini, "main", Some("Main"))
+            .expect("profile");
+        let limits = LimitStore::new(&tmp);
+        let failover =
+            ProfileFailoverCoordinator::new(profiles, limits.clone(), FailoverSettings::default());
+        let engine = Arc::new(WebTurnEngine::new(
+            Arc::new(MockHost),
+            failover,
+            limits,
+            ModelCatalogStore::new(&tmp),
+            TelemetryStore::new(&tmp),
+            TurnEngineConfig::default(),
+        ));
+        let svc = AssistantService::new(&tmp, engine);
+        let (_tx, rx) = tokio::sync::watch::channel(true);
+
+        let res = svc
+            .run_text_chat_with_options(
+                "precancel-test",
+                "Không được ghi vào SQLite",
+                AssistantChatOptions {
+                    model_override: Some("gemini/auto"),
+                    source: Some("telegram"),
+                    cancel_rx: Some(rx),
+                    ..AssistantChatOptions::default()
+                },
+            )
+            .await;
+
+        let err = res.expect_err("phải trả lỗi hủy sớm").to_string();
+        assert!(
+            err.to_lowercase().contains("đã bị hủy"),
+            "thông báo lỗi không khớp: {err}"
+        );
+        let msgs = svc
+            .store()
+            .expect("store")
+            .list_messages("assistant:precancel-test", None, 10)
+            .expect("list");
+        assert!(
+            msgs.is_empty(),
+            "không được ghi tin nhắn rác vào SQLite khi cancel_rx đã bật"
+        );
         let _ = fs::remove_dir_all(&tmp);
     }
 }

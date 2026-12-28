@@ -231,6 +231,10 @@ impl TelegramStateStore {
         Some(out)
     }
 
+    pub fn get_thread(&self, thread_key: &str) -> Option<TelegramThreadRecord> {
+        self.data.threads.get(thread_key).cloned()
+    }
+
     pub fn list_threads(&self) -> Vec<TelegramThreadRecord> {
         let mut items: Vec<TelegramThreadRecord> = self.data.threads.values().cloned().collect();
         items.sort_by_key(|t| std::cmp::Reverse(t.updated_at_ms));
