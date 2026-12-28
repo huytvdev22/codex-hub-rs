@@ -138,6 +138,15 @@ jobs:
           includeDebug: false
           includeUpdaterJson: false
 
+      - name: Verify macOS app bundle signature
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          APP_PATH="apps/hub-desktop/src-tauri/target/${{ matrix.target }}/release/bundle/macos/Codex Hub.app"
+          test -d "$APP_PATH"
+          codesign --verify --deep --strict --verbose=2 "$APP_PATH"
+          codesign -dvvv "$APP_PATH"
+
       - name: Tag macOS updater archives with target architecture
         if: runner.os == 'macOS'
         shell: bash

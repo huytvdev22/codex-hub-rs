@@ -70,6 +70,18 @@ Phiên bản **Rust thế hệ mới** của **Codex Hub** — cổng chuyển t
 - [docs/guides/windows-build.md](./docs/guides/windows-build.md) — Hướng dẫn cài đặt, build & phát triển trên Windows (lưu dữ liệu ổ `D:`, không cần quyền Admin).
 - [docs/troubleshooting/README.md](./docs/troubleshooting/README.md) — Tra cứu lỗi nhanh.
 
+## Cài đặt Desktop trên macOS (GitHub Releases)
+- **Chọn đúng bộ cài theo kiến trúc chip:**
+  - Apple Silicon (`M1`/`M2`/`M3`/`M4`): tải `Codex.Hub_<version>_aarch64.dmg`.
+  - Mac Intel: tải `Codex.Hub_<version>_x64.dmg`.
+- **Lưu ý chữ ký & lần mở đầu tiên:** Bản phát hành mã nguồn mở được ký ad-hoc (`-`, chưa có Apple Developer ID / Notarization), nên lần đầu mở bản tải từ trình duyệt trên macOS (đặc biệt macOS 15 Sequoia), Gatekeeper có thể chặn ứng dụng chưa công chứng.
+  1. Kéo `Codex Hub.app` vào `/Applications` và mở thử 1 lần rồi đóng hộp thoại cảnh báo.
+  2. Vào **System Settings → Privacy & Security → Security** và bấm **Open Anyway** ở dòng của `Codex Hub`.
+  3. Nếu macOS vẫn chặn do thuộc tính quarantine của trình duyệt, chạy lệnh sau trong Terminal:
+     ```sh
+     xattr -rd com.apple.quarantine "/Applications/Codex Hub.app"
+     ```
+
 ## Bắt đầu nhanh
 
 ```sh
