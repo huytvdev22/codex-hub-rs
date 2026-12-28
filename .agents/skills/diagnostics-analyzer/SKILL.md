@@ -37,11 +37,16 @@ node .agents/skills/diagnostics-analyzer/scripts/inspect-diagnostics.mjs --recen
 # Kiểm tra trạng thái limits, cooldowns, quota cycles & failover settings
 node .agents/skills/diagnostics-analyzer/scripts/inspect-diagnostics.mjs --limits --provider gemini
 
+# Phân tích phiên Temporary/Ephemeral (mở mới / chat tiếp / reset theo provider & thread)
+node .agents/skills/diagnostics-analyzer/scripts/inspect-diagnostics.mjs --ephemeral
+node .agents/skills/diagnostics-analyzer/scripts/inspect-diagnostics.mjs --ephemeral --provider claude --recent 20
+node .agents/skills/diagnostics-analyzer/scripts/inspect-diagnostics.mjs --thread assistant:desk_xxx --full
+
 # Thống kê tổng hợp theo provider, category, status, errorCode
 node .agents/skills/diagnostics-analyzer/scripts/inspect-diagnostics.mjs --summary
 ```
 
-Tùy chọn thêm: `--dir <path>`, `--limit <N>`, `--profile <id>`, `--full`, `--json`.
+Tùy chọn thêm: `--dir <path>`, `--limit <N>`, `--profile <id>`, `--thread <threadId>`, `--ephemeral`, `--full`, `--json`.
 
 ## 3. Soi Turn Trace & Breakdown (`inspect-turn-trace.mjs`)
 

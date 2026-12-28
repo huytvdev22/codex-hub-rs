@@ -674,6 +674,76 @@ fn is_transient_retryable_turn_error(err: &HubError, cancelled: bool) -> bool {
     }
 }
 
+/// Quyết định có bật `force_reload_conversation` khi gặp lỗi tạm thời ở lượt chạy web hay không.
+/// - Với Saved Chat: luôn giữ nguyên hành vi cũ (`true` ngay từ `transient_retry_1`).
+/// - Với Temporary Chat (`ephemeral:...`): lần thử lại 1 (`retry_attempt == 1`) giữ nguyên DOM nếu
+///   đây chỉ là lỗi submit/upstream/JS bridge timeout ngắn để tránh phá phiên Incognito đang sống;
+///   chỉ buộc reload ngay khi tab đã đóng, mất kết nối hoặc model ngừng cập nhật (generation stall).
+fn should_force_reload_on_transient_retry(
+    active_conv_id: Option<&str>,
+    err: &HubError,
+    retry_attempt: u8,
+) -> bool {
+    let is_ephemeral = active_conv_id.is_some_and(hub_core::is_ephemeral_conversation_id);
+    if !is_ephemeral || retry_attempt >= 2 {
+        return true;
+    }
+    let msg_lower = err.to_string().to_lowercase();
+    if msg_lower.contains("đã bị đóng")
+        || msg_lower.contains("session closed")
+        || msg_lower.contains("target closed")
+        || msg_lower.contains("websocket")
+    {
+        return true;
+    }
+    matches!(err, HubError::BrowserIdleTimeout { .. })
+        && (msg_lower.contains("ngừng cập nhật")
+            || msg_lower.contains("quá hạn")
+            || msg_lower.contains("generation"))
+}
+
+/// Trích lý do ngắn gọn từ thông điệp chẩn đoán `ConversationNotFound`.
+fn classify_conversation_not_found_reason(msg: &str) -> String {
+    if msg.contains("force_reload=true") {
+        "conversation_not_found:force_reload".to_string()
+    } else if msg.contains("sid_match=false") {
+        "conversation_not_found:surface_changed".to_string()
+    } else if msg.contains("nonce_present=false") {
+        "conversation_not_found:nonce_missing".to_string()
+    } else if msg.contains("nonce_match=false") {
+        "conversation_not_found:nonce_mismatch".to_string()
+    } else if msg.contains("assistant_count=0, user_count=0") || msg.contains("resp_count=0") {
+        "conversation_not_found:empty_dom".to_string()
+    } else {
+        "conversation_not_found".to_string()
+    }
+}
+
+/// Xác định nhãn hành động phiên (`new` | `reused` | `reset_recovered`) và lý do tương ứng.
+fn resolve_session_action_and_reason(
+    initial_existing_conv_id: Option<&str>,
+    active_conv_id: Option<&str>,
+    recovered_from_lost_conversation: bool,
+    used_emergency_rollover: bool,
+    raw_reason: Option<&str>,
+) -> (&'static str, Option<String>) {
+    if recovered_from_lost_conversation || used_emergency_rollover {
+        let reason = raw_reason
+            .map(ToOwned::to_owned)
+            .or_else(|| Some("conversation_not_found".to_string()));
+        return ("reset_recovered", reason);
+    }
+    if initial_existing_conv_id.is_some() && active_conv_id == initial_existing_conv_id {
+        return ("reused", None);
+    }
+    (
+        "new",
+        raw_reason
+            .map(ToOwned::to_owned)
+            .or_else(|| Some("first_turn".to_string())),
+    )
+}
+
 async fn sleep_cancel_aware(delay_ms: u64, cancel_rx: &mut watch::Receiver<bool>) -> bool {
     if *cancel_rx.borrow() {
         return true;
@@ -2040,6 +2110,17 @@ impl WebTurnEngine {
             {
                 Ok(s) => s,
                 Err(err) => {
+                    let fail_reason = if hop > 0 {
+                        Some("profile_failover")
+                    } else if switched_from_provider.is_some() {
+                        Some("switched_provider")
+                    } else if mode_switched_new_chat {
+                        Some("mode_switched")
+                    } else if fresh_per_turn {
+                        Some("fresh_per_turn")
+                    } else {
+                        None
+                    };
                     self.record_failure(
                         &req.turn_id,
                         provider,
@@ -2047,6 +2128,10 @@ impl WebTurnEngine {
                         &model_slug,
                         turn_start.elapsed().as_millis() as u64,
                         &err,
+                        conv_key.as_deref(),
+                        existing_conv_id.as_deref(),
+                        None,
+                        fail_reason,
                     );
                     return Err(err);
                 }
@@ -2210,6 +2295,19 @@ impl WebTurnEngine {
             } else {
                 existing_conv_id.clone()
             };
+            let mut session_reset_reason: Option<String> = if hop > 0 {
+                Some("profile_failover".into())
+            } else if switched_from_provider.is_some() {
+                Some("switched_provider".into())
+            } else if mode_switched_new_chat {
+                Some("mode_switched".into())
+            } else if fresh_per_turn {
+                Some("fresh_per_turn".into())
+            } else if initial_existing_conv_id.is_none() {
+                Some("first_turn".into())
+            } else {
+                None
+            };
             let (mut current_prompt, mut docs, mut fallback_prompt) = compile_turn_prompt(
                 initial_existing_conv_id.as_deref(),
                 forced_new_chat,
@@ -2223,6 +2321,7 @@ impl WebTurnEngine {
             if prompt_preview_for_trace.is_none() {
                 prompt_preview_for_trace = Some(preview_text(&current_prompt, 2_000));
             }
+            let initial_existing_conv_id_ref = initial_existing_conv_id.clone();
             let mut active_conv_id = initial_existing_conv_id;
             let mut proto_attempt = 0u8;
             let effective_max_retries = if is_assistant {
@@ -2342,6 +2441,13 @@ impl WebTurnEngine {
                             failover_next = Some(next_id);
                             break;
                         }
+                        let (s_action, s_reason) = resolve_session_action_and_reason(
+                            initial_existing_conv_id_ref.as_deref(),
+                            active_conv_id.as_deref(),
+                            recovered_from_lost_conversation,
+                            used_emergency_rollover,
+                            session_reset_reason.as_deref(),
+                        );
                         self.record_failure(
                             &req.turn_id,
                             provider,
@@ -2349,6 +2455,10 @@ impl WebTurnEngine {
                             &model_slug,
                             turn_start.elapsed().as_millis() as u64,
                             &err,
+                            conv_key.as_deref(),
+                            active_conv_id.as_deref(),
+                            Some(s_action),
+                            s_reason.as_deref(),
                         );
                         return Err(err);
                     }
@@ -2377,6 +2487,13 @@ impl WebTurnEngine {
                             failover_next = Some(next_id);
                             break;
                         }
+                        let (s_action, s_reason) = resolve_session_action_and_reason(
+                            initial_existing_conv_id_ref.as_deref(),
+                            active_conv_id.as_deref(),
+                            recovered_from_lost_conversation,
+                            used_emergency_rollover,
+                            session_reset_reason.as_deref(),
+                        );
                         self.record_failure(
                             &req.turn_id,
                             provider,
@@ -2384,6 +2501,10 @@ impl WebTurnEngine {
                             &model_slug,
                             turn_start.elapsed().as_millis() as u64,
                             &err,
+                            conv_key.as_deref(),
+                            active_conv_id.as_deref(),
+                            Some(s_action),
+                            s_reason.as_deref(),
                         );
                         return Err(err);
                     }
@@ -2402,6 +2523,13 @@ impl WebTurnEngine {
                                 .set_window_mode(provider, &profile_id, BrowserWindowMode::Headed)
                                 .await;
                         }
+                        let (s_action, s_reason) = resolve_session_action_and_reason(
+                            initial_existing_conv_id_ref.as_deref(),
+                            active_conv_id.as_deref(),
+                            recovered_from_lost_conversation,
+                            used_emergency_rollover,
+                            session_reset_reason.as_deref(),
+                        );
                         self.record_failure(
                             &req.turn_id,
                             provider,
@@ -2409,14 +2537,24 @@ impl WebTurnEngine {
                             &model_slug,
                             turn_start.elapsed().as_millis() as u64,
                             &err,
+                            conv_key.as_deref(),
+                            active_conv_id.as_deref(),
+                            Some(s_action),
+                            s_reason.as_deref(),
                         );
                         return Err(err);
                     }
                     Err(err @ HubError::ConversationNotFound { .. }) => {
                         if !recovered_from_lost_conversation {
+                            let cnf_msg = match &err {
+                                HubError::ConversationNotFound { message, .. } => message.as_str(),
+                                _ => "",
+                            };
+                            let cnf_reason = classify_conversation_not_found_reason(cnf_msg);
                             tracing::warn!(
                                 provider = %provider,
                                 profile_id = %profile_id,
+                                reason = %cnf_reason,
                                 error = %err,
                                 "Cuộc trò chuyện cũ trên web không còn tồn tại; tự mở đoạn chat mới kèm ngữ cảnh"
                             );
@@ -2426,6 +2564,7 @@ impl WebTurnEngine {
                             if let Some(sk) = assistant_session_key.as_deref() {
                                 self.assistant_sessions.reset(sk);
                             }
+                            session_reset_reason = Some(cnf_reason);
                             recovered_from_lost_conversation = true;
                             forced_new_chat = true;
                             active_conv_id = None;
@@ -2447,6 +2586,13 @@ impl WebTurnEngine {
                         }
                         surface_guard.disarm();
                         let _ = self.host.release_surface(&surface.surface_id, false).await;
+                        let (s_action, s_reason) = resolve_session_action_and_reason(
+                            initial_existing_conv_id_ref.as_deref(),
+                            active_conv_id.as_deref(),
+                            recovered_from_lost_conversation,
+                            used_emergency_rollover,
+                            session_reset_reason.as_deref(),
+                        );
                         self.record_failure(
                             &req.turn_id,
                             provider,
@@ -2454,6 +2600,10 @@ impl WebTurnEngine {
                             &model_slug,
                             turn_start.elapsed().as_millis() as u64,
                             &err,
+                            conv_key.as_deref(),
+                            active_conv_id.as_deref(),
+                            Some(s_action),
+                            s_reason.as_deref(),
                         );
                         return Err(err);
                     }
@@ -2463,6 +2613,11 @@ impl WebTurnEngine {
                             let use_zero_backoff = self.config.refusal_reload_backoff_ms == (0, 0);
                             if transient_retry_attempt == 0 {
                                 transient_retry_attempt = 1;
+                                let should_force_reload = should_force_reload_on_transient_retry(
+                                    active_conv_id.as_deref(),
+                                    &err,
+                                    1,
+                                );
                                 trace_attempts.push(TurnTraceAttempt {
                                     attempt: trace_attempts.len().saturating_add(1) as u8,
                                     profile_id: profile_id.clone(),
@@ -2475,8 +2630,9 @@ impl WebTurnEngine {
                                 tracing::warn!(
                                     provider = %provider,
                                     profile_id = %profile_id,
+                                    force_reload = should_force_reload,
                                     error = %err,
-                                    "Lỗi tạm thời ở lượt web; thử lại lần 1/2 với force_reload trên cùng URL"
+                                    "Lỗi tạm thời ở lượt web; thử lại lần 1/2"
                                 );
                                 let delay_ms = if use_zero_backoff { 0 } else { 1_500 };
                                 if sleep_cancel_aware(delay_ms, &mut cancel_rx).await {
@@ -2487,13 +2643,18 @@ impl WebTurnEngine {
                                         "Lượt chạy đã bị hủy theo yêu cầu".into(),
                                     ));
                                 }
-                                force_reload_next = true;
+                                force_reload_next = should_force_reload;
                                 proto_attempt = 0;
                                 internal_bridge_rounds_used = 0;
                                 current_prompt = round_prompt.clone();
                                 continue;
                             } else if transient_retry_attempt == 1 {
                                 transient_retry_attempt = 2;
+                                let should_force_reload = should_force_reload_on_transient_retry(
+                                    active_conv_id.as_deref(),
+                                    &err,
+                                    2,
+                                );
                                 trace_attempts.push(TurnTraceAttempt {
                                     attempt: trace_attempts.len().saturating_add(1) as u8,
                                     profile_id: profile_id.clone(),
@@ -2506,6 +2667,7 @@ impl WebTurnEngine {
                                 tracing::warn!(
                                     provider = %provider,
                                     profile_id = %profile_id,
+                                    force_reload = should_force_reload,
                                     error = %err,
                                     "Lỗi tạm thời tái diễn; thử lại lần 2/2 bằng cách nhả & acquire lại cùng URL"
                                 );
@@ -2534,13 +2696,21 @@ impl WebTurnEngine {
                                             Arc::clone(&self.host),
                                             surface.surface_id.clone(),
                                         );
-                                        force_reload_next = true;
+                                        force_reload_next = should_force_reload;
                                         proto_attempt = 0;
                                         internal_bridge_rounds_used = 0;
                                         current_prompt = round_prompt.clone();
                                         continue;
                                     }
                                     Err(acquire_err) => {
+                                        let (s_action, s_reason) =
+                                            resolve_session_action_and_reason(
+                                                initial_existing_conv_id_ref.as_deref(),
+                                                active_conv_id.as_deref(),
+                                                recovered_from_lost_conversation,
+                                                used_emergency_rollover,
+                                                session_reset_reason.as_deref(),
+                                            );
                                         self.record_failure(
                                             &req.turn_id,
                                             provider,
@@ -2548,6 +2718,10 @@ impl WebTurnEngine {
                                             &model_slug,
                                             turn_start.elapsed().as_millis() as u64,
                                             &acquire_err,
+                                            conv_key.as_deref(),
+                                            active_conv_id.as_deref(),
+                                            Some(s_action),
+                                            s_reason.as_deref(),
                                         );
                                         return Err(acquire_err);
                                     }
@@ -2558,6 +2732,7 @@ impl WebTurnEngine {
                             {
                                 // INV-07 (Backup/Emergency Fallback): CHỈ kích hoạt sau khi cả 2 lần retry cùng URL thất bại.
                                 used_emergency_rollover = true;
+                                session_reset_reason = Some("emergency_rollover".into());
                                 trace_attempts.push(TurnTraceAttempt {
                                     attempt: trace_attempts.len().saturating_add(1) as u8,
                                     profile_id: profile_id.clone(),
@@ -2624,6 +2799,14 @@ impl WebTurnEngine {
                                         continue;
                                     }
                                     Err(acquire_err) => {
+                                        let (s_action, s_reason) =
+                                            resolve_session_action_and_reason(
+                                                initial_existing_conv_id_ref.as_deref(),
+                                                active_conv_id.as_deref(),
+                                                recovered_from_lost_conversation,
+                                                used_emergency_rollover,
+                                                session_reset_reason.as_deref(),
+                                            );
                                         self.record_failure(
                                             &req.turn_id,
                                             provider,
@@ -2631,6 +2814,10 @@ impl WebTurnEngine {
                                             &model_slug,
                                             turn_start.elapsed().as_millis() as u64,
                                             &acquire_err,
+                                            conv_key.as_deref(),
+                                            active_conv_id.as_deref(),
+                                            Some(s_action),
+                                            s_reason.as_deref(),
                                         );
                                         return Err(acquire_err);
                                     }
@@ -2640,6 +2827,13 @@ impl WebTurnEngine {
 
                         surface_guard.disarm();
                         let _ = self.host.release_surface(&surface.surface_id, false).await;
+                        let (s_action, s_reason) = resolve_session_action_and_reason(
+                            initial_existing_conv_id_ref.as_deref(),
+                            active_conv_id.as_deref(),
+                            recovered_from_lost_conversation,
+                            used_emergency_rollover,
+                            session_reset_reason.as_deref(),
+                        );
                         self.record_failure(
                             &req.turn_id,
                             provider,
@@ -2647,6 +2841,10 @@ impl WebTurnEngine {
                             &model_slug,
                             turn_start.elapsed().as_millis() as u64,
                             &err,
+                            conv_key.as_deref(),
+                            active_conv_id.as_deref(),
+                            Some(s_action),
+                            s_reason.as_deref(),
                         );
                         return Err(err);
                     }
@@ -2702,6 +2900,13 @@ impl WebTurnEngine {
                                 message: Some(msg.into()),
                                 elapsed_ms: elapsed_so_far,
                             });
+                            let (s_action, s_reason) = resolve_session_action_and_reason(
+                                initial_existing_conv_id_ref.as_deref(),
+                                active_conv_id.as_deref(),
+                                recovered_from_lost_conversation,
+                                used_emergency_rollover,
+                                session_reset_reason.as_deref(),
+                            );
                             let _ = self
                                 .telemetry
                                 .append_response_parse(&ResponseParseLogRecord {
@@ -2720,6 +2925,9 @@ impl WebTurnEngine {
                                     extracted_preview: Some(preview_text(&content, 800)),
                                     extracted_response: Some(content.clone()),
                                     conversation_id: active_conv_id.clone(),
+                                    thread_id: conv_key.clone(),
+                                    session_action: Some(s_action.to_string()),
+                                    session_reset_reason: s_reason,
                                     total_ms: Some(elapsed_so_far),
                                     extraction_source: Some(output.extraction_source.clone()),
                                     has_envelope: Some(has_envelope),
@@ -2763,6 +2971,13 @@ impl WebTurnEngine {
                             message: None,
                             elapsed_ms: breakdown.total_turn_ms,
                         });
+                        let (s_action, s_reason) = resolve_session_action_and_reason(
+                            initial_existing_conv_id_ref.as_deref(),
+                            active_conv_id.as_deref(),
+                            recovered_from_lost_conversation,
+                            used_emergency_rollover,
+                            session_reset_reason.as_deref(),
+                        );
                         self.record_success(
                             &req.turn_id,
                             provider,
@@ -2775,6 +2990,9 @@ impl WebTurnEngine {
                             &content,
                             has_envelope,
                             active_conv_id.as_deref(),
+                            conv_key.as_deref(),
+                            Some(s_action),
+                            s_reason.as_deref(),
                             prompt_preview_for_trace.as_deref(),
                             &trace_attempts,
                         );
@@ -3022,6 +3240,13 @@ impl WebTurnEngine {
                             message: Some(extracted_label.clone()),
                             elapsed_ms: breakdown.total_turn_ms,
                         });
+                        let (s_action, s_reason) = resolve_session_action_and_reason(
+                            initial_existing_conv_id_ref.as_deref(),
+                            active_conv_id.as_deref(),
+                            recovered_from_lost_conversation,
+                            used_emergency_rollover,
+                            session_reset_reason.as_deref(),
+                        );
                         self.record_success(
                             &req.turn_id,
                             provider,
@@ -3034,6 +3259,9 @@ impl WebTurnEngine {
                             &extracted_label,
                             true,
                             active_conv_id.as_deref(),
+                            conv_key.as_deref(),
+                            Some(s_action),
+                            s_reason.as_deref(),
                             prompt_preview_for_trace.as_deref(),
                             &trace_attempts,
                         );
@@ -3102,6 +3330,13 @@ impl WebTurnEngine {
                             message: Some(preview_text(&message, 400)),
                             elapsed_ms: elapsed_so_far,
                         });
+                        let (s_action, s_reason) = resolve_session_action_and_reason(
+                            initial_existing_conv_id_ref.as_deref(),
+                            active_conv_id.as_deref(),
+                            recovered_from_lost_conversation,
+                            used_emergency_rollover,
+                            session_reset_reason.as_deref(),
+                        );
                         let _ = self
                             .telemetry
                             .append_response_parse(&ResponseParseLogRecord {
@@ -3126,6 +3361,9 @@ impl WebTurnEngine {
                                 extracted_preview: Some(preview_text(&message, 800)),
                                 extracted_response: Some(message.clone()),
                                 conversation_id: active_conv_id.clone(),
+                                thread_id: conv_key.clone(),
+                                session_action: Some(s_action.to_string()),
+                                session_reset_reason: s_reason.clone(),
                                 total_ms: Some(elapsed_so_far),
                                 extraction_source: Some(output.extraction_source.clone()),
                                 has_envelope: Some(false),
@@ -3229,6 +3467,9 @@ impl WebTurnEngine {
                             extraction_source: Some(output.extraction_source.clone()),
                             timestamp_ms: unix_now_ms(),
                             conversation_id: active_conv_id.clone(),
+                            thread_id: conv_key.clone(),
+                            session_action: Some(s_action.to_string()),
+                            session_reset_reason: s_reason,
                             status: Some("protocol_error".into()),
                             has_envelope: Some(false),
                             input_tokens: Some(input_tokens as u64),
@@ -3237,6 +3478,7 @@ impl WebTurnEngine {
                             raw_web_response: Some(output.raw_response.clone()),
                             extracted_response: Some(message.clone()),
                             attempts: trace_attempts.clone(),
+                            steps: Vec::new(),
                         });
                         if let (Some(k), Some(cid)) = (&conv_key, active_conv_id.clone()) {
                             self.conversations.record_turn(RecordConversationTurn {
@@ -3350,6 +3592,9 @@ impl WebTurnEngine {
         extracted: &str,
         has_envelope: bool,
         conversation_id: Option<&str>,
+        thread_id: Option<&str>,
+        session_action: Option<&str>,
+        session_reset_reason: Option<&str>,
         prompt_preview: Option<&str>,
         attempts: &[TurnTraceAttempt],
     ) {
@@ -3363,6 +3608,9 @@ impl WebTurnEngine {
             extraction_source: Some(extraction_source.to_string()),
             timestamp_ms: now_ms,
             conversation_id: conversation_id.map(ToOwned::to_owned),
+            thread_id: thread_id.map(ToOwned::to_owned),
+            session_action: session_action.map(ToOwned::to_owned),
+            session_reset_reason: session_reset_reason.map(ToOwned::to_owned),
             status: Some("ok".into()),
             has_envelope: Some(has_envelope),
             input_tokens: Some(usage.input_tokens as u64),
@@ -3371,6 +3619,7 @@ impl WebTurnEngine {
             raw_web_response: Some(raw_response.to_string()),
             extracted_response: Some(extracted.to_string()),
             attempts: attempts.to_vec(),
+            steps: Vec::new(),
         };
         let _ = self.telemetry.append_performance(&trace);
         let _ = self.telemetry.write_turn_trace(&trace);
@@ -3395,12 +3644,16 @@ impl WebTurnEngine {
                 extracted_preview: Some(preview_text(extracted, 800)),
                 extracted_response: Some(extracted.to_string()),
                 conversation_id: conversation_id.map(ToOwned::to_owned),
+                thread_id: thread_id.map(ToOwned::to_owned),
+                session_action: session_action.map(ToOwned::to_owned),
+                session_reset_reason: session_reset_reason.map(ToOwned::to_owned),
                 total_ms: Some(breakdown.total_turn_ms),
                 extraction_source: Some(extraction_source.to_string()),
                 has_envelope: Some(has_envelope),
             });
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn record_failure(
         &self,
         trace_id: &str,
@@ -3409,6 +3662,10 @@ impl WebTurnEngine {
         model_slug: &str,
         total_ms: u64,
         err: &HubError,
+        thread_id: Option<&str>,
+        conversation_id: Option<&str>,
+        session_action: Option<&str>,
+        session_reset_reason: Option<&str>,
     ) {
         let msg = err.to_string();
         let (status, category) = match err {
@@ -3435,7 +3692,10 @@ impl WebTurnEngine {
             },
             extraction_source: None,
             timestamp_ms: now_ms,
-            conversation_id: None,
+            conversation_id: conversation_id.map(ToOwned::to_owned),
+            thread_id: thread_id.map(ToOwned::to_owned),
+            session_action: session_action.map(ToOwned::to_owned),
+            session_reset_reason: session_reset_reason.map(ToOwned::to_owned),
             status: Some(status.into()),
             has_envelope: Some(false),
             input_tokens: None,
@@ -3452,6 +3712,7 @@ impl WebTurnEngine {
                 message: Some(preview_text(&msg, 400)),
                 elapsed_ms: total_ms,
             }],
+            steps: Vec::new(),
         });
         let _ = self
             .telemetry
@@ -3470,7 +3731,10 @@ impl WebTurnEngine {
                 raw_response: Some(msg.clone()),
                 extracted_preview: Some(preview_text(&msg, 800)),
                 extracted_response: Some(msg),
-                conversation_id: None,
+                conversation_id: conversation_id.map(ToOwned::to_owned),
+                thread_id: thread_id.map(ToOwned::to_owned),
+                session_action: session_action.map(ToOwned::to_owned),
+                session_reset_reason: session_reset_reason.map(ToOwned::to_owned),
                 total_ms: Some(total_ms),
                 extraction_source: None,
                 has_envelope: Some(false),
@@ -5635,5 +5899,322 @@ mod tests {
             .warnings
             .iter()
             .any(|w| w.contains("Lệch khả năng Thinking") && w.contains("helium")));
+    }
+
+    #[test]
+    fn evaluates_transient_retry_reload_policy_and_cnf_reason() {
+        let eph = Some("ephemeral:claude:wv-1:n1");
+        let saved = Some("saved-conv-1");
+        let submit_err = HubError::Upstream(
+            "Không gửi được tin nhắn trên Claude Web (composer vẫn giữ nội dung).".into(),
+        );
+        let js_timeout = HubError::BrowserIdleTimeout {
+            elapsed_ms: 10_000,
+            message: "Quá thời gian chờ phản hồi JS từ Native WebView 'wv-chatgpt-hieupro-3'"
+                .into(),
+        };
+        let stall_timeout = HubError::BrowserIdleTimeout {
+            elapsed_ms: 180_000,
+            message: "ChatGPT ngừng cập nhật quá thời gian chờ.".into(),
+        };
+        let closed_err =
+            HubError::Upstream("Cửa sổ/phiên trình duyệt Claude đã bị đóng khi gửi tin.".into());
+
+        // Saved chat: luôn force_reload ngay từ lần 1.
+        assert!(should_force_reload_on_transient_retry(
+            saved,
+            &submit_err,
+            1
+        ));
+        assert!(should_force_reload_on_transient_retry(None, &submit_err, 1));
+
+        // Ephemeral chat: giữ nguyên DOM ở retry 1 cho lỗi submit / JS bridge timeout ngắn.
+        assert!(!should_force_reload_on_transient_retry(eph, &submit_err, 1));
+        assert!(!should_force_reload_on_transient_retry(eph, &js_timeout, 1));
+
+        // Ephemeral chat: ngoại lệ buộc reload ngay ở retry 1 khi stall sinh dài hoặc đóng tab.
+        assert!(should_force_reload_on_transient_retry(
+            eph,
+            &stall_timeout,
+            1
+        ));
+        assert!(should_force_reload_on_transient_retry(eph, &closed_err, 1));
+
+        // Ephemeral chat: retry 2 luôn buộc reload để fallback sạch.
+        assert!(should_force_reload_on_transient_retry(eph, &submit_err, 2));
+
+        assert_eq!(
+            classify_conversation_not_found_reason("(... force_reload=true ...)"),
+            "conversation_not_found:force_reload"
+        );
+        assert_eq!(
+            classify_conversation_not_found_reason("(sid_match=false, nonce_present=true)"),
+            "conversation_not_found:surface_changed"
+        );
+        assert_eq!(
+            classify_conversation_not_found_reason("(sid_match=true, nonce_present=false)"),
+            "conversation_not_found:nonce_missing"
+        );
+        assert_eq!(
+            classify_conversation_not_found_reason(
+                "(sid_match=true, nonce_present=true, nonce_match=false)"
+            ),
+            "conversation_not_found:nonce_mismatch"
+        );
+        assert_eq!(
+            classify_conversation_not_found_reason(
+                "(sid_match=true, nonce_present=true, nonce_match=true, assistant_count=0, user_count=0, force_reload=false)"
+            ),
+            "conversation_not_found:empty_dom"
+        );
+    }
+
+    #[tokio::test]
+    async fn ephemeral_transient_retry_1_preserves_dom_without_force_reload() {
+        struct EphemeralSubmitFlakeAdapter {
+            calls: AtomicUsize,
+            captured: Arc<Mutex<Vec<WebTextTurnInput>>>,
+        }
+        #[async_trait]
+        impl WebTextTurnProvider for EphemeralSubmitFlakeAdapter {
+            fn provider_id(&self) -> ProviderId {
+                ProviderId::Claude
+            }
+            fn origin_url(&self) -> &'static str {
+                "https://claude.ai"
+            }
+            async fn run_text_turn(
+                &self,
+                _surface: &AcquiredSurfaceDescriptor,
+                input: WebTextTurnInput,
+            ) -> Result<WebTextTurnOutput, HubError> {
+                let n = self.calls.fetch_add(1, Ordering::SeqCst);
+                self.captured.lock().unwrap().push(input.clone());
+                if n == 0 {
+                    return Err(HubError::Upstream(
+                        "Không gửi được tin nhắn trên Claude Web (composer vẫn giữ nội dung)."
+                            .into(),
+                    ));
+                }
+                Ok(WebTextTurnOutput {
+                    raw_response: "[[RESP]]Giữ nguyên phiên Incognito![[/RESP]]".into(),
+                    conversation_id: Some("ephemeral:claude:surf-p1:nonce1".into()),
+                    extraction_source: "clipboard-copy".into(),
+                    elapsed_ms: 15,
+                    timing: Default::default(),
+                })
+            }
+        }
+
+        let tmp = std::env::temp_dir().join(format!("codex-hub-eph-r1-{}", Uuid::new_v4()));
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let profiles = ProfileStore::new(&tmp);
+        profiles
+            .create_profile(ProviderId::Claude, "p1", None)
+            .expect("p1");
+        let limits = LimitStore::new(&tmp);
+        let failover =
+            ProfileFailoverCoordinator::new(profiles, limits.clone(), FailoverSettings::default());
+        let engine = WebTurnEngine::new(
+            Arc::new(DummyHost),
+            failover,
+            limits,
+            ModelCatalogStore::new(&tmp),
+            TelemetryStore::new(&tmp),
+            TurnEngineConfig {
+                heartbeat_interval_ms: 200,
+                refusal_reload_backoff_ms: (0, 0),
+                use_saved_chats: false,
+                ..TurnEngineConfig::default()
+            },
+        );
+        engine.register_text_provider(Arc::new(EphemeralSubmitFlakeAdapter {
+            calls: AtomicUsize::new(0),
+            captured: Arc::clone(&captured),
+        }));
+        engine.conversations.record_turn(RecordConversationTurn {
+            key: "assistant:thr-eph-1",
+            provider: ProviderId::Claude,
+            profile_id: "p1",
+            remote_conversation_id: Some("ephemeral:claude:surf-p1:nonce1".into()),
+            injected_refresh: false,
+            turn_tokens: 10,
+            had_protocol_warning: false,
+        });
+
+        let req = hub_protocol::CodexPayloadNormalizer::normalize(&json!({
+            "model": "claude/claude-sonnet-5-6",
+            "metadata": { "thread_id": "assistant:thr-eph-1" },
+            "input": "Tiếp tục"
+        }))
+        .expect("norm");
+        let out = engine
+            .execute_turn(
+                TurnExecutionRequest {
+                    turn_id: "t-eph-r1".into(),
+                    normalized: req,
+                    explicit_profile_id: None,
+                    reasoning_effort: None,
+                    retain_surface: true,
+                    raw_passthrough: false,
+                    client_type: TurnClientType::Assistant,
+                },
+                None,
+            )
+            .await
+            .expect("ok");
+        assert!(matches!(out, TurnOutcome::FinalAnswer { .. }));
+
+        let sent = captured.lock().unwrap().clone();
+        assert_eq!(sent.len(), 2);
+        assert_eq!(
+            sent[0].existing_conversation_id.as_deref(),
+            Some("ephemeral:claude:surf-p1:nonce1")
+        );
+        assert!(!sent[0].force_reload_conversation);
+        assert_eq!(
+            sent[1].existing_conversation_id.as_deref(),
+            Some("ephemeral:claude:surf-p1:nonce1")
+        );
+        assert!(!sent[1].force_reload_conversation);
+
+        let perf_raw =
+            fs::read_to_string(engine.telemetry().performance_log_path()).expect("read perf");
+        let perf_json: serde_json::Value =
+            serde_json::from_str(perf_raw.lines().last().expect("line")).expect("json");
+        assert_eq!(perf_json["sessionAction"], "reused");
+        assert_eq!(perf_json["threadId"], "assistant:thr-eph-1");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn ephemeral_transient_retry_2_falls_back_to_recovery_new_session() {
+        struct EphemeralFailTwiceAdapter {
+            calls: AtomicUsize,
+            captured: Arc<Mutex<Vec<WebTextTurnInput>>>,
+        }
+        #[async_trait]
+        impl WebTextTurnProvider for EphemeralFailTwiceAdapter {
+            fn provider_id(&self) -> ProviderId {
+                ProviderId::Claude
+            }
+            fn origin_url(&self) -> &'static str {
+                "https://claude.ai"
+            }
+            async fn run_text_turn(
+                &self,
+                _surface: &AcquiredSurfaceDescriptor,
+                input: WebTextTurnInput,
+            ) -> Result<WebTextTurnOutput, HubError> {
+                let n = self.calls.fetch_add(1, Ordering::SeqCst);
+                self.captured.lock().unwrap().push(input.clone());
+                match n {
+                    0 | 1 => Err(HubError::Upstream("Lỗi submit tạm thời".into())),
+                    2 => {
+                        if input.force_reload_conversation {
+                            Err(HubError::ConversationNotFound {
+                                provider: ProviderId::Claude,
+                                conversation_id: input
+                                    .existing_conversation_id
+                                    .unwrap_or_default(),
+                                message: "Phiên Incognito không còn (url=https://claude.ai/new, sid_match=true, nonce_present=true, nonce_match=true, assistant_count=1, user_count=1, force_reload=true)".into(),
+                            })
+                        } else {
+                            panic!("retry 2 phải bật force_reload_conversation=true");
+                        }
+                    }
+                    _ => Ok(WebTextTurnOutput {
+                        raw_response: "[[RESP]]Phiên tạm mới sau recovery![[/RESP]]".into(),
+                        conversation_id: Some("ephemeral:claude:surf-p1:nonce2".into()),
+                        extraction_source: "clipboard-copy".into(),
+                        elapsed_ms: 15,
+                        timing: Default::default(),
+                    }),
+                }
+            }
+        }
+
+        let tmp = std::env::temp_dir().join(format!("codex-hub-eph-r2-{}", Uuid::new_v4()));
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let profiles = ProfileStore::new(&tmp);
+        profiles
+            .create_profile(ProviderId::Claude, "p1", None)
+            .expect("p1");
+        let limits = LimitStore::new(&tmp);
+        let failover =
+            ProfileFailoverCoordinator::new(profiles, limits.clone(), FailoverSettings::default());
+        let engine = WebTurnEngine::new(
+            Arc::new(DummyHost),
+            failover,
+            limits,
+            ModelCatalogStore::new(&tmp),
+            TelemetryStore::new(&tmp),
+            TurnEngineConfig {
+                heartbeat_interval_ms: 200,
+                refusal_reload_backoff_ms: (0, 0),
+                use_saved_chats: false,
+                ..TurnEngineConfig::default()
+            },
+        );
+        engine.register_text_provider(Arc::new(EphemeralFailTwiceAdapter {
+            calls: AtomicUsize::new(0),
+            captured: Arc::clone(&captured),
+        }));
+        engine.conversations.record_turn(RecordConversationTurn {
+            key: "assistant:thr-eph-2",
+            provider: ProviderId::Claude,
+            profile_id: "p1",
+            remote_conversation_id: Some("ephemeral:claude:surf-p1:nonce1".into()),
+            injected_refresh: false,
+            turn_tokens: 10,
+            had_protocol_warning: false,
+        });
+
+        let req = hub_protocol::CodexPayloadNormalizer::normalize(&json!({
+            "model": "claude/claude-sonnet-5-6",
+            "metadata": { "thread_id": "assistant:thr-eph-2" },
+            "input": "Tiếp tục"
+        }))
+        .expect("norm");
+        let out = engine
+            .execute_turn(
+                TurnExecutionRequest {
+                    turn_id: "t-eph-r2".into(),
+                    normalized: req,
+                    explicit_profile_id: None,
+                    reasoning_effort: None,
+                    retain_surface: true,
+                    raw_passthrough: false,
+                    client_type: TurnClientType::Assistant,
+                },
+                None,
+            )
+            .await
+            .expect("ok");
+        assert!(matches!(out, TurnOutcome::FinalAnswer { .. }));
+
+        let sent = captured.lock().unwrap().clone();
+        assert_eq!(sent.len(), 4);
+        assert!(!sent[0].force_reload_conversation);
+        assert!(!sent[1].force_reload_conversation);
+        assert!(sent[2].force_reload_conversation);
+        assert_eq!(sent[3].existing_conversation_id, None);
+
+        let perf_raw =
+            fs::read_to_string(engine.telemetry().performance_log_path()).expect("read perf");
+        let perf_json: serde_json::Value =
+            serde_json::from_str(perf_raw.lines().last().expect("line")).expect("json");
+        assert_eq!(perf_json["sessionAction"], "reset_recovered");
+        assert_eq!(
+            perf_json["sessionResetReason"],
+            "conversation_not_found:force_reload"
+        );
+        assert_eq!(
+            perf_json["conversationId"],
+            "ephemeral:claude:surf-p1:nonce2"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

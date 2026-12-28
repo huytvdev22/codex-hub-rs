@@ -116,9 +116,13 @@ function printTrace(filePath, data, showPrompt) {
   console.log(`CapturedAt:       ${fmtIso(data?.timestampMs)} | Status: ${data?.status || "-"} | HasEnvelope: ${data?.hasEnvelope ?? "-"}`);
   console.log(`Provider/Profile: ${data?.provider || "-"} / ${data?.profileId || "-"} (${data?.modelSlug || "-"})`);
   console.log(`TraceId:          ${data?.traceId || "-"} | ConversationId: ${data?.conversationId || "-"}`);
+  console.log(`ThreadId:         ${data?.threadId || "-"}`);
+  console.log(
+    `SessionAction:    ${data?.sessionAction || "-"}${data?.sessionResetReason ? ` (reason=${data.sessionResetReason})` : ""}`,
+  );
   console.log(`ExtractionSource: ${data?.extractionSource || "-"}`);
   console.log(
-    `Breakdown (ms):   acquire=${b.acquireMs ?? 0} | cdpConnect=${b.cdpConnectMs ?? 0} | modelSelect=${b.modelSelectMs ?? 0} | timeToSubmit=${b.timeToSubmitMs ?? 0} | total=${b.totalTurnMs ?? 0}`,
+    `Breakdown (ms):   acquire=${b.acquireMs ?? 0} | cdpConnect=${b.cdpConnectMs ?? 0} | modelSelect=${b.modelSelectMs ?? 0} | timeToSubmit=${b.timeToSubmitMs ?? 0} | generation=${b.generationMs ?? 0} | total=${b.totalTurnMs ?? 0}`,
   );
 
   if (showPrompt && data?.promptPreview) {
@@ -134,8 +138,27 @@ function printTrace(filePath, data, showPrompt) {
     console.log(`\n--- extractedResponse (${String(data.extractedResponse).length} chars) ---\n${data.extractedResponse}`);
   }
 
+  const steps = Array.isArray(data?.steps) ? data.steps : [];
+  if (steps.length > 0) {
+    console.log(`\nSteps (${steps.length}):`);
+    for (const st of steps) {
+      const sb = st.breakdown || {};
+      const reason = st.sessionResetReason ? ` reason=${st.sessionResetReason}` : "";
+      console.log(
+        `  [Step ${st.stepIndex}] ${fmtIso(st.timestampMs)} action=${st.sessionAction || "-"}${reason} conv=${st.conversationId || "-"} sub=${sb.timeToSubmitMs ?? 0}ms gen=${sb.generationMs ?? 0}ms tot=${sb.totalTurnMs ?? 0}ms inTok=${st.inputTokens ?? "-"} outTok=${st.outputTokens ?? "-"}`,
+      );
+      const stAttempts = Array.isArray(st.attempts) ? st.attempts : [];
+      for (const att of stAttempts) {
+        const code = att.errorCode ? ` errorCode=${att.errorCode}` : "";
+        console.log(
+          `    - Attempt ${att.attempt}: outcome=${att.outcome || "-"} elapsedMs=${att.elapsedMs ?? "-"}${code}${att.message ? ` | ${att.message}` : ""}`,
+        );
+      }
+    }
+  }
+
   const attempts = Array.isArray(data?.attempts) ? data.attempts : [];
-  console.log(`\nAttempts (${attempts.length}):`);
+  console.log(`\nAttempts (latest step: ${attempts.length}):`);
   for (const att of attempts) {
     const code = att.errorCode ? ` errorCode=${att.errorCode}` : "";
     const src = att.extractionSource ? ` src=${att.extractionSource}` : "";

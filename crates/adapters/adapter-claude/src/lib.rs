@@ -459,6 +459,77 @@ async fn dismiss_claude_blocking_dialogs(session: &CdpPageSession) -> bool {
         .unwrap_or(false)
 }
 
+/// Kiểm tra có nên chủ động thử kích sự kiện `input` + `Enter` khi nút Send trên Claude bị kẹt `disabled`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn should_trigger_claude_disabled_send_fallback(
+    disabled_elapsed: Duration,
+    already_tried: bool,
+    composer_text_len: usize,
+    has_pasted_chip: bool,
+    stop_visible: bool,
+    streaming_visible: bool,
+    user_count: usize,
+    baseline_user_count: usize,
+    assistant_count: usize,
+    baseline_assistant_count: usize,
+) -> bool {
+    !already_tried
+        && disabled_elapsed >= Duration::from_millis(2_500)
+        && !stop_visible
+        && !streaming_visible
+        && (composer_text_len > 0 || has_pasted_chip)
+        && user_count == baseline_user_count
+        && assistant_count == baseline_assistant_count
+}
+
+async fn focus_composer_and_dispatch_input(session: &CdpPageSession, composer_json: &str) {
+    let _ = session
+        .eval_value(
+            &format!(
+                r#"(() => {{
+                    const isVis = (el) => {{
+                        if (!el || !el.isConnected) return false;
+                        const r = el.getBoundingClientRect();
+                        const st = getComputedStyle(el);
+                        return r.width > 0 && r.height > 0 && st.display !== 'none' && st.visibility !== 'hidden';
+                    }};
+                    const el = Array.from(document.querySelectorAll({composer_json})).find(isVis)
+                        || document.querySelector({composer_json});
+                    if (!el) return false;
+                    if (typeof el.focus === 'function') el.focus();
+                    try {{
+                        el.dispatchEvent(new Event('input', {{ bubbles: true }}));
+                    }} catch (_) {{}}
+                    return true;
+                }})()"#
+            ),
+            Duration::from_secs(1),
+        )
+        .await;
+}
+
+async fn focus_composer_only(session: &CdpPageSession, composer_json: &str) {
+    let _ = session
+        .eval_value(
+            &format!(
+                r#"(() => {{
+                    const isVis = (el) => {{
+                        if (!el || !el.isConnected) return false;
+                        const r = el.getBoundingClientRect();
+                        const st = getComputedStyle(el);
+                        return r.width > 0 && r.height > 0 && st.display !== 'none' && st.visibility !== 'hidden';
+                    }};
+                    const el = Array.from(document.querySelectorAll({composer_json})).find(isVis)
+                        || document.querySelector({composer_json});
+                    if (el && typeof el.focus === 'function') el.focus();
+                    return Boolean(el);
+                }})()"#
+            ),
+            Duration::from_secs(1),
+        )
+        .await;
+}
+
 pub(crate) async fn submit_claude_prompt_verified(
     session: &CdpPageSession,
     driver: &HumanInteractionDriver,
@@ -466,7 +537,7 @@ pub(crate) async fn submit_claude_prompt_verified(
     baseline_assistant_count: usize,
     baseline_user_count: usize,
 ) -> Result<(), HubError> {
-    const OBSERVE_WINDOW: Duration = Duration::from_millis(2_500);
+    const OBSERVE_WINDOW: Duration = Duration::from_millis(1_400);
     let deadline = Instant::now() + Duration::from_secs(15);
     let send_json =
         serde_json::to_string(CLAUDE_SEND_BUTTON).unwrap_or_else(|_| "\"\"".to_string());
@@ -474,10 +545,13 @@ pub(crate) async fn submit_claude_prompt_verified(
         serde_json::to_string(CLAUDE_COMPOSER).unwrap_or_else(|_| "\"\"".to_string());
 
     let mut click_attempted = false;
-    let mut next_stage = 0u8; // 0 = CDP click, 1 = DOM .click(), 2 = focus + Enter, 3 = chỉ quan sát
+    // 0 = CDP click, 1 = focus + Enter, 2 = dismiss + DOM .click(), 3 = dispatch input + focus + Enter, 4 = chỉ quan sát
+    let mut next_stage = 0u8;
     let mut last_dispatch_at: Option<Instant> = None;
     let mut saw_pre_submit_busy = false;
     let mut tried_dismiss_when_disabled = false;
+    let mut send_disabled_since: Option<Instant> = None;
+    let mut tried_disabled_enter_fallback = false;
 
     while Instant::now() < deadline {
         if session.is_closed() {
@@ -522,6 +596,7 @@ pub(crate) async fn submit_claude_prompt_verified(
         }
 
         if state.send_visible_enabled {
+            send_disabled_since = None;
             match next_stage {
                 0 => match driver
                     .click_selector(session, CLAUDE_SEND_BUTTON, Duration::from_secs(2))
@@ -539,6 +614,16 @@ pub(crate) async fn submit_claude_prompt_verified(
                     }
                 },
                 1 => {
+                    if state.composer_text_len > 0 || state.has_pasted_chip {
+                        focus_composer_only(session, &composer_json).await;
+                        press_key(session, "Enter", "Enter", 13, Some("\r")).await;
+                        click_attempted = true;
+                        last_dispatch_at = Some(Instant::now());
+                    }
+                    next_stage = 2;
+                }
+                2 => {
+                    let _ = dismiss_claude_blocking_dialogs(session).await;
                     let clicked = session
                         .eval_json::<bool>(
                             &format!(
@@ -564,39 +649,26 @@ pub(crate) async fn submit_claude_prompt_verified(
                     if clicked {
                         click_attempted = true;
                         last_dispatch_at = Some(Instant::now());
-                        next_stage = 2;
+                        next_stage = 3;
                     } else {
-                        let _ = dismiss_claude_blocking_dialogs(session).await;
-                        next_stage = 2;
+                        next_stage = 3;
                         continue;
                     }
                 }
-                2 => {
-                    if state.composer_text_len > 0 || state.has_pasted_chip {
-                        let _ = session
-                            .eval_value(
-                                &format!(
-                                    r#"(() => {{
-                                        const isVis = (el) => {{
-                                            if (!el || !el.isConnected) return false;
-                                            const r = el.getBoundingClientRect();
-                                            const st = getComputedStyle(el);
-                                            return r.width > 0 && r.height > 0 && st.display !== 'none' && st.visibility !== 'hidden';
-                                        }};
-                                        const el = Array.from(document.querySelectorAll({composer_json})).find(isVis)
-                                            || document.querySelector({composer_json});
-                                        if (el && typeof el.focus === 'function') el.focus();
-                                        return Boolean(el);
-                                    }})()"#
-                                ),
-                                Duration::from_secs(1),
-                            )
-                            .await;
+                3 => {
+                    if (state.composer_text_len > 0 || state.has_pasted_chip)
+                        && !state.stop_visible
+                        && !state.streaming_visible
+                        && state.user_count == baseline_user_count
+                        && state.assistant_count == baseline_assistant_count
+                    {
+                        focus_composer_and_dispatch_input(session, &composer_json).await;
+                        tokio::time::sleep(Duration::from_millis(120)).await;
                         press_key(session, "Enter", "Enter", 13, Some("\r")).await;
                         click_attempted = true;
                         last_dispatch_at = Some(Instant::now());
                     }
-                    next_stage = 3;
+                    next_stage = 4;
                 }
                 _ => {}
             }
@@ -605,6 +677,27 @@ pub(crate) async fn submit_claude_prompt_verified(
             if next_stage < 2 && !tried_dismiss_when_disabled {
                 tried_dismiss_when_disabled = true;
                 let _ = dismiss_claude_blocking_dialogs(session).await;
+            }
+            let disabled_since = *send_disabled_since.get_or_insert_with(Instant::now);
+            if should_trigger_claude_disabled_send_fallback(
+                disabled_since.elapsed(),
+                tried_disabled_enter_fallback,
+                state.composer_text_len,
+                state.has_pasted_chip,
+                state.stop_visible,
+                state.streaming_visible,
+                state.user_count,
+                baseline_user_count,
+                state.assistant_count,
+                baseline_assistant_count,
+            ) {
+                tried_disabled_enter_fallback = true;
+                let _ = dismiss_claude_blocking_dialogs(session).await;
+                focus_composer_and_dispatch_input(session, &composer_json).await;
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                press_key(session, "Enter", "Enter", 13, Some("\r")).await;
+                click_attempted = true;
+                last_dispatch_at = Some(Instant::now());
             }
             tokio::time::sleep(Duration::from_millis(180)).await;
         }
@@ -629,10 +722,18 @@ pub(crate) async fn submit_claude_prompt_verified(
             "Claude đang bận sinh câu trả lời trước đó nên chưa thể gửi tin nhắn mới.".to_string(),
         ));
     }
-    Err(HubError::Upstream(
-        "Không gửi được tin nhắn trên Claude Web (composer vẫn giữ nội dung sau khi bấm gửi)."
-            .to_string(),
-    ))
+    Err(HubError::Upstream(format!(
+        "Không gửi được tin nhắn trên Claude Web (composer vẫn giữ nội dung sau khi bấm gửi; click_attempted={click_attempted}, stage={next_stage}, comp_len={}, chip={}, send_en={}, stop={}, stream={}, user={}/{}, asst={}/{}).",
+        final_state.composer_text_len,
+        final_state.has_pasted_chip,
+        final_state.send_visible_enabled,
+        final_state.stop_visible,
+        final_state.streaming_visible,
+        final_state.user_count,
+        baseline_user_count,
+        final_state.assistant_count,
+        baseline_assistant_count
+    )))
 }
 
 /// Mức suy luận (Effort level) trên Claude Web.
@@ -1098,6 +1199,54 @@ mod tests {
             base,
             Some("778ff25b-b58a-3a4e-a036-a4ac20691526"),
             true
+        ));
+    }
+
+    #[test]
+    fn triggers_disabled_send_fallback_only_when_safe() {
+        let ready = Duration::from_millis(2_500);
+        // Kích fallback khi nút Send disabled >= 2.5s, composer có text hoặc chip, tab rảnh và chưa tăng count.
+        assert!(should_trigger_claude_disabled_send_fallback(
+            ready, false, 42, false, false, false, 1, 1, 1, 1
+        ));
+        assert!(should_trigger_claude_disabled_send_fallback(
+            ready, false, 0, true, false, false, 1, 1, 1, 1
+        ));
+
+        // Chưa đủ 2.5s hoặc đã thử rồi -> không kích.
+        assert!(!should_trigger_claude_disabled_send_fallback(
+            Duration::from_millis(2_499),
+            false,
+            42,
+            false,
+            false,
+            false,
+            1,
+            1,
+            1,
+            1
+        ));
+        assert!(!should_trigger_claude_disabled_send_fallback(
+            ready, true, 42, false, false, false, 1, 1, 1, 1
+        ));
+
+        // Composer rỗng (không text, không chip) -> không kích.
+        assert!(!should_trigger_claude_disabled_send_fallback(
+            ready, false, 0, false, false, false, 1, 1, 1, 1
+        ));
+
+        // Đang busy hoặc đã tăng số message -> tuyệt đối không kích để tránh gửi đúp.
+        assert!(!should_trigger_claude_disabled_send_fallback(
+            ready, false, 42, false, true, false, 1, 1, 1, 1
+        ));
+        assert!(!should_trigger_claude_disabled_send_fallback(
+            ready, false, 42, false, false, true, 1, 1, 1, 1
+        ));
+        assert!(!should_trigger_claude_disabled_send_fallback(
+            ready, false, 42, false, false, false, 2, 1, 1, 1
+        ));
+        assert!(!should_trigger_claude_disabled_send_fallback(
+            ready, false, 42, false, false, false, 1, 1, 2, 1
         ));
     }
 }

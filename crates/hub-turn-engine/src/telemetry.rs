@@ -57,6 +57,7 @@ const MAX_TRACE_PROMPT_PREVIEW_CHARS: usize = 2_000;
 const MAX_TRACE_RESPONSE_CHARS: usize = 16_384;
 const MAX_PERFORMANCE_SESSIONS: usize = 50;
 const MAX_SESSION_TRACES: usize = 200;
+const MAX_TRACE_STEPS: usize = 64;
 
 /// Tính tốc độ sinh token đầu ra (`tok/s`), làm tròn 1 chữ số thập phân.
 /// Trả về `None` nếu thiếu token đầu ra hoặc thời gian sinh bằng 0.
@@ -111,6 +112,35 @@ pub struct TurnTraceAttempt {
     pub elapsed_ms: u64,
 }
 
+/// Tóm tắt một bước thực thi trong vòng lặp tool của cùng một `trace_id`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TurnTraceStepRecord {
+    pub step_index: u32,
+    #[serde(default)]
+    pub timestamp_ms: u64,
+    pub provider: ProviderId,
+    pub profile_id: String,
+    pub model_slug: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_action: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_reset_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    pub breakdown: PerformanceMetricsBreakdown,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_response_preview: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attempts: Vec<TurnTraceAttempt>,
+}
+
 /// Bản ghi truy vết cho từng lượt chạy (`turn-traces/<trace_id>.json`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -125,6 +155,12 @@ pub struct TurnTraceRecord {
     pub timestamp_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conversation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_action: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_reset_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -141,6 +177,8 @@ pub struct TurnTraceRecord {
     pub extracted_response: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attempts: Vec<TurnTraceAttempt>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub steps: Vec<TurnTraceStepRecord>,
 }
 
 /// Bản ghi chẩn đoán parse (`response-parse.jsonl`).
@@ -168,6 +206,12 @@ pub struct ResponseParseLogRecord {
     pub extracted_response: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conversation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_action: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_reset_reason: Option<String>,
     #[serde(default)]
     pub total_ms: Option<u64>,
     #[serde(default)]
@@ -372,6 +416,9 @@ impl TelemetryStore {
             extraction_source: record.extraction_source.clone(),
             timestamp_ms: record.timestamp_ms,
             conversation_id: record.conversation_id.clone(),
+            thread_id: record.thread_id.clone(),
+            session_action: record.session_action.clone(),
+            session_reset_reason: record.session_reset_reason.clone(),
             status: record.status.clone(),
             has_envelope: record.has_envelope,
             input_tokens: record.input_tokens,
@@ -380,6 +427,7 @@ impl TelemetryStore {
             raw_web_response: None,
             extracted_response: None,
             attempts: Vec::new(),
+            steps: Vec::new(),
         };
         let line = serde_json::to_string(&compact)
             .map_err(|e| HubError::Internal(format!("Serialize performance log lỗi: {e}")))?;
@@ -424,6 +472,72 @@ impl TelemetryStore {
         }
         let file_name = sanitize_trace_filename(&stored.trace_id);
         let path = self.turn_traces_dir().join(file_name);
+
+        // Chống ghi đè mất lịch sử các bước trước trong vòng lặp tool dùng chung `trace_id`.
+        let mut steps = if path.is_file() {
+            fs::read_to_string(&path)
+                .ok()
+                .and_then(|raw| serde_json::from_str::<TurnTraceRecord>(&raw).ok())
+                .filter(|prev| prev.trace_id == stored.trace_id)
+                .map(|prev| {
+                    if !prev.steps.is_empty() {
+                        prev.steps
+                    } else {
+                        vec![TurnTraceStepRecord {
+                            step_index: 1,
+                            timestamp_ms: prev.timestamp_ms,
+                            provider: prev.provider,
+                            profile_id: prev.profile_id,
+                            model_slug: prev.model_slug,
+                            conversation_id: prev.conversation_id,
+                            session_action: prev.session_action,
+                            session_reset_reason: prev.session_reset_reason,
+                            status: prev.status,
+                            breakdown: prev.breakdown,
+                            input_tokens: prev.input_tokens,
+                            output_tokens: prev.output_tokens,
+                            raw_response_preview: prev
+                                .raw_web_response
+                                .as_deref()
+                                .map(|s| preview_text(s, 400)),
+                            attempts: prev.attempts,
+                        }]
+                    }
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
+        let next_index = steps
+            .last()
+            .map(|s| s.step_index.saturating_add(1))
+            .unwrap_or(1);
+        steps.push(TurnTraceStepRecord {
+            step_index: next_index,
+            timestamp_ms: stored.timestamp_ms,
+            provider: stored.provider,
+            profile_id: stored.profile_id.clone(),
+            model_slug: stored.model_slug.clone(),
+            conversation_id: stored.conversation_id.clone(),
+            session_action: stored.session_action.clone(),
+            session_reset_reason: stored.session_reset_reason.clone(),
+            status: stored.status.clone(),
+            breakdown: stored.breakdown.clone(),
+            input_tokens: stored.input_tokens,
+            output_tokens: stored.output_tokens,
+            raw_response_preview: stored
+                .raw_web_response
+                .as_deref()
+                .map(|s| preview_text(s, 400)),
+            attempts: stored.attempts.clone(),
+        });
+        if steps.len() > MAX_TRACE_STEPS {
+            let drop_n = steps.len().saturating_sub(MAX_TRACE_STEPS);
+            steps.drain(0..drop_n);
+        }
+        stored.steps = steps;
+
         let bytes = serde_json::to_vec_pretty(&stored)
             .map_err(|e| HubError::Internal(format!("Serialize turn trace lỗi: {e}")))?;
         atomic_write_private_file(&path, &bytes)?;
@@ -1150,6 +1264,9 @@ mod tests {
             extraction_source: Some("dom-markdown".into()),
             timestamp_ms: unix_now_ms(),
             conversation_id: Some("conv-tr-1".into()),
+            thread_id: Some("assistant:thr_1".into()),
+            session_action: Some("new".into()),
+            session_reset_reason: Some("first_turn".into()),
             status: Some("ok".into()),
             has_envelope: Some(true),
             input_tokens: Some(120),
@@ -1166,6 +1283,7 @@ mod tests {
                 message: None,
                 elapsed_ms: 500,
             }],
+            steps: Vec::new(),
         };
         store.append_performance(&trace).expect("append perf");
         store.write_turn_trace(&trace).expect("write trace");
@@ -1208,6 +1326,9 @@ mod tests {
                 extracted_preview: Some("Xin chào".into()),
                 extracted_response: Some("Xin chào".into()),
                 conversation_id: Some("conv-tr-1".into()),
+                thread_id: Some("assistant:thr_1".into()),
+                session_action: Some("new".into()),
+                session_reset_reason: Some("first_turn".into()),
                 total_ms: Some(500),
                 extraction_source: Some("dom-markdown".into()),
                 has_envelope: Some(true),
@@ -1271,6 +1392,9 @@ mod tests {
                     extracted_preview: None,
                     extracted_response: None,
                     conversation_id: None,
+                    thread_id: None,
+                    session_action: None,
+                    session_reset_reason: None,
                     total_ms: ms,
                     extraction_source: Some("clipboard-copy".into()),
                     has_envelope: env,
@@ -1365,5 +1489,132 @@ mod tests {
         assert_eq!(rec.breakdown.effective_generation_ms(), 4000);
         assert_eq!(rec.input_tokens, None);
         assert_eq!(rec.output_tokens, None);
+        assert_eq!(rec.thread_id, None);
+        assert_eq!(rec.session_action, None);
+        assert_eq!(rec.session_reset_reason, None);
+        assert!(rec.steps.is_empty());
+    }
+
+    #[test]
+    fn preserves_all_tool_loop_steps_and_attempts_in_turn_trace() {
+        let tmp = std::env::temp_dir().join(format!("codex-hub-tel-steps-{}", Uuid::new_v4()));
+        let store = TelemetryStore::new(&tmp);
+
+        let mk_step = |conv: &str,
+                       action: &str,
+                       reason: Option<&str>,
+                       raw: &str,
+                       attempts: Vec<TurnTraceAttempt>| TurnTraceRecord {
+            trace_id: "desk_multi_1".into(),
+            provider: ProviderId::Claude,
+            profile_id: "hieuclaudpro".into(),
+            model_slug: "claude-opus-5-6".into(),
+            breakdown: PerformanceMetricsBreakdown {
+                acquire_ms: 4,
+                cdp_connect_ms: 0,
+                model_select_ms: 100,
+                time_to_submit_ms: 500,
+                generation_ms: 2000,
+                total_turn_ms: 2510,
+            },
+            extraction_source: Some("clipboard-copy".into()),
+            timestamp_ms: unix_now_ms(),
+            conversation_id: Some(conv.into()),
+            thread_id: Some("assistant:desk_t1".into()),
+            session_action: Some(action.into()),
+            session_reset_reason: reason.map(ToOwned::to_owned),
+            status: Some("ok".into()),
+            has_envelope: Some(true),
+            input_tokens: Some(120),
+            output_tokens: Some(80),
+            prompt_preview: None,
+            raw_web_response: Some(raw.into()),
+            extracted_response: Some("ok".into()),
+            attempts,
+            steps: Vec::new(),
+        };
+
+        store
+            .write_turn_trace(&mk_step(
+                "ephemeral:claude:wv-1:n1",
+                "new",
+                Some("first_turn"),
+                "step 1",
+                vec![TurnTraceAttempt {
+                    attempt: 1,
+                    profile_id: "hieuclaudpro".into(),
+                    outcome: "tool_calls".into(),
+                    error_code: None,
+                    extraction_source: Some("clipboard-copy".into()),
+                    message: None,
+                    elapsed_ms: 2510,
+                }],
+            ))
+            .expect("step 1");
+        store
+            .write_turn_trace(&mk_step(
+                "ephemeral:claude:wv-1:n2",
+                "reset_recovered",
+                Some("conversation_not_found:force_reload"),
+                "step 2",
+                vec![
+                    TurnTraceAttempt {
+                        attempt: 1,
+                        profile_id: "hieuclaudpro".into(),
+                        outcome: "transient_retry_1".into(),
+                        error_code: None,
+                        extraction_source: None,
+                        message: Some("submit failed".into()),
+                        elapsed_ms: 15_000,
+                    },
+                    TurnTraceAttempt {
+                        attempt: 2,
+                        profile_id: "hieuclaudpro".into(),
+                        outcome: "tool_calls".into(),
+                        error_code: None,
+                        extraction_source: Some("clipboard-copy".into()),
+                        message: None,
+                        elapsed_ms: 29_000,
+                    },
+                ],
+            ))
+            .expect("step 2");
+        let trace_path = store
+            .write_turn_trace(&mk_step(
+                "ephemeral:claude:wv-1:n2",
+                "reused",
+                None,
+                "step 3",
+                vec![TurnTraceAttempt {
+                    attempt: 1,
+                    profile_id: "hieuclaudpro".into(),
+                    outcome: "ok".into(),
+                    error_code: None,
+                    extraction_source: Some("clipboard-copy".into()),
+                    message: None,
+                    elapsed_ms: 2510,
+                }],
+            ))
+            .expect("step 3");
+
+        let saved: TurnTraceRecord =
+            serde_json::from_str(&fs::read_to_string(trace_path).expect("read")).expect("parse");
+        assert_eq!(saved.steps.len(), 3);
+        assert_eq!(saved.steps[0].step_index, 1);
+        assert_eq!(saved.steps[1].step_index, 2);
+        assert_eq!(
+            saved.steps[1].session_action.as_deref(),
+            Some("reset_recovered")
+        );
+        assert_eq!(saved.steps[1].attempts.len(), 2);
+        assert_eq!(saved.steps[1].attempts[0].outcome, "transient_retry_1");
+        assert_eq!(saved.steps[2].step_index, 3);
+        assert_eq!(
+            saved.conversation_id.as_deref(),
+            Some("ephemeral:claude:wv-1:n2")
+        );
+        assert_eq!(saved.session_action.as_deref(), Some("reused"));
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

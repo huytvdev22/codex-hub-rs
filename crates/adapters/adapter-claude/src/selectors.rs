@@ -3,7 +3,7 @@
 pub const CLAUDE_COMPOSER: &str =
     "div[data-testid=\"chat-input\"][contenteditable=\"true\"], [data-testid=\"chat-input\"][role=\"textbox\"]";
 pub const CLAUDE_SEND_BUTTON: &str =
-    "button[data-testid=\"chat-input-send\"], button[aria-label=\"Send message\"], button[aria-label*=\"Send message\" i]";
+    "button[data-testid=\"chat-input-send\"], button[aria-label=\"Send message\"], button[aria-label*=\"Send message\" i], button[aria-label=\"Send\" i], form button[type=\"submit\"]:not([aria-label*=\"Stop\" i])";
 pub const CLAUDE_STOP_BUTTON: &str =
     "button[aria-label=\"Stop response\"], button[aria-label=\"Stop generating\"], button[data-testid=\"stop-button\"], button[aria-label*=\"Stop\" i][type=\"button\"]";
 pub const CLAUDE_FILE_INPUT: &str =

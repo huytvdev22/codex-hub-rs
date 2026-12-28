@@ -29,5 +29,6 @@ pub use telemetry::{
     compute_tokens_per_sec, sample_system_resources, DashboardRecentEvent, DashboardTodayStats,
     DiagnosticDetailRecord, DiagnosticsRetentionSettings, PerformanceMetricsBreakdown,
     PerformanceSessionRecord, ResourceSample, ResponseParseLogRecord, TelemetryStore,
-    TurnTraceAttempt, TurnTraceRecord, UsageBucketStats, UsageFooterSettings, UsageStatsSnapshot,
+    TurnTraceAttempt, TurnTraceRecord, TurnTraceStepRecord, UsageBucketStats, UsageFooterSettings,
+    UsageStatsSnapshot,
 };

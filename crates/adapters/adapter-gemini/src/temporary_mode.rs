@@ -478,6 +478,10 @@ pub(crate) async fn prepare_temporary_navigation(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
+        let parsed = parse_ephemeral_conversation_id(expected_cid, ProviderId::Gemini);
+        let sid_match = parsed.is_some_and(|(sid, _)| sid == ctx.surface.surface_id);
+        let nonce_present = !probe.nonce.is_empty();
+        let nonce_match = parsed.is_some_and(|(_, expected_nonce)| expected_nonce == probe.nonce);
         if !can_reuse_gemini_ephemeral_dom(
             expected_cid,
             &ctx.surface.surface_id,
@@ -485,10 +489,22 @@ pub(crate) async fn prepare_temporary_navigation(
             probe.resp_count,
             input.force_reload_conversation,
         ) {
+            let diag = format!(
+                "url={}, sid_match={sid_match}, nonce_present={nonce_present}, nonce_match={nonce_match}, resp_count={}, force_reload={}",
+                probe.href, probe.resp_count, input.force_reload_conversation
+            );
+            tracing::info!(
+                profile_id = %ctx.surface.profile_id,
+                expected_cid,
+                %diag,
+                "Gemini ephemeral DOM không tái sử dụng được; trả ConversationNotFound"
+            );
             return Err(HubError::ConversationNotFound {
                 provider: ProviderId::Gemini,
                 conversation_id: expected_cid.to_string(),
-                message: "Phiên Temporary Chat trên Gemini không còn trên tab hiện tại; tự mở phiên tạm mới kèm ngữ cảnh.".to_string(),
+                message: format!(
+                    "Phiên Temporary Chat trên Gemini không còn trên tab hiện tại ({diag}); tự mở phiên tạm mới kèm ngữ cảnh."
+                ),
             });
         }
         install_salvage_and_verify_ready(ctx).await?;

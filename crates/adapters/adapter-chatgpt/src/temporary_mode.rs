@@ -158,6 +158,7 @@ pub(crate) async fn prepare_temporary_navigation(
         let parsed = parse_ephemeral_conversation_id(expected_cid, ProviderId::ChatGpt);
         let sid_match = parsed.is_some_and(|(sid, _)| sid == ctx.surface.surface_id);
         let nonce_present = !probe.nonce.is_empty();
+        let nonce_match = parsed.is_some_and(|(_, expected_nonce)| expected_nonce == probe.nonce);
         if !can_reuse_chatgpt_ephemeral_dom(
             expected_cid,
             &ctx.surface.surface_id,
@@ -167,7 +168,7 @@ pub(crate) async fn prepare_temporary_navigation(
             input.force_reload_conversation,
         ) {
             let diag = format!(
-                "url={cur_url}, sid_match={sid_match}, nonce_present={nonce_present}, assistant_count={}, user_count={}, force_reload={}",
+                "url={cur_url}, sid_match={sid_match}, nonce_present={nonce_present}, nonce_match={nonce_match}, assistant_count={}, user_count={}, force_reload={}",
                 probe.assistant_count, probe.user_count, input.force_reload_conversation
             );
             tracing::info!(
