@@ -24,25 +24,25 @@ const INCOGNITO_EXIT_ATTR: &str = "data-codex-claude-incog-exit";
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct ClaudeTempDomProbe {
+pub(crate) struct ClaudeTempDomProbe {
     #[serde(default)]
-    nonce: String,
+    pub(crate) nonce: String,
     #[serde(default)]
-    assistant_count: usize,
+    pub(crate) assistant_count: usize,
     #[serde(default)]
-    user_count: usize,
+    pub(crate) user_count: usize,
     #[serde(default)]
-    turn_group_count: usize,
+    pub(crate) turn_group_count: usize,
     #[serde(default)]
-    incognito_active: bool,
+    pub(crate) incognito_active: bool,
 }
 
 impl ClaudeTempDomProbe {
-    fn has_messages(&self) -> bool {
+    pub(crate) fn has_messages(&self) -> bool {
         self.assistant_count > 0 || self.user_count > 0 || self.turn_group_count > 0
     }
 
-    fn is_dirty(&self) -> bool {
+    pub(crate) fn is_dirty(&self) -> bool {
         self.has_messages() || !self.nonce.is_empty()
     }
 }
@@ -96,7 +96,7 @@ pub(crate) fn can_reuse_claude_ephemeral_dom(
         && (assistant_count > 0 || user_count > 0)
 }
 
-async fn probe_temp_dom(ctx: &ClaudeTurnContext<'_>) -> ClaudeTempDomProbe {
+pub(crate) async fn probe_temp_dom(ctx: &ClaudeTurnContext<'_>) -> ClaudeTempDomProbe {
     let msg_sel_json =
         serde_json::to_string(CLAUDE_ASSISTANT_MESSAGE).unwrap_or_else(|_| "\"\"".to_string());
     let user_sel_json =
@@ -110,24 +110,60 @@ async fn probe_temp_dom(ctx: &ClaudeTurnContext<'_>) -> ClaudeTempDomProbe {
                 const st = window.getComputedStyle(el);
                 return st.visibility !== 'hidden' && st.display !== 'none';
             }};
+            const hrefLower = (location.href || '').toLowerCase();
             const exitBtns = Array.from(document.querySelectorAll(
                 'button[aria-label*="Exit incognito" i], button[aria-label*="Close incognito" i], button[aria-label*="Leave incognito" i], button[aria-label*="Turn off incognito" i]'
             ));
             const incogComposer = document.querySelector('[aria-label*="Incognito chat" i]');
-            const incognitoActive = exitBtns.some(isVis) || (incogComposer && isVis(incogComposer));
+            const bannerText = Array.from(document.querySelectorAll('h1, h2, h3, footer, [role="banner"], main p, main span'))
+                .filter(isVis)
+                .map((el) => (el.innerText || el.textContent || '').trim())
+                .filter(Boolean)
+                .slice(0, 40)
+                .join('\n')
+                .slice(0, 1200);
+            const incognitoActive = hrefLower.includes('incognito=true')
+                || exitBtns.some(isVis)
+                || Boolean(incogComposer && isVis(incogComposer));
             return {{
                 nonce: typeof {EPHEMERAL_NONCE_JS_VAR} === 'string' ? {EPHEMERAL_NONCE_JS_VAR} : '',
                 assistantCount: document.querySelectorAll({msg_sel_json}).length,
                 userCount: document.querySelectorAll({user_sel_json}).length,
                 turnGroupCount: document.querySelectorAll('[aria-label^="Message " i], [data-testid^="conversation-turn"]').length,
-                incognitoActive: Boolean(incognitoActive)
+                incognitoActive: Boolean(incognitoActive),
+                bannerText
             }};
         }})()"#
     );
-    ctx.session
+    #[derive(Debug, Default, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct RawProbe {
+        #[serde(default)]
+        nonce: String,
+        #[serde(default)]
+        assistant_count: usize,
+        #[serde(default)]
+        user_count: usize,
+        #[serde(default)]
+        turn_group_count: usize,
+        #[serde(default)]
+        incognito_active: bool,
+        #[serde(default)]
+        banner_text: String,
+    }
+    let raw: RawProbe = ctx
+        .session
         .eval_json(&js, Duration::from_secs(3))
         .await
-        .unwrap_or_default()
+        .unwrap_or_default();
+    let incognito_active = raw.incognito_active || is_claude_incognito_dom_text(&raw.banner_text);
+    ClaudeTempDomProbe {
+        nonce: raw.nonce,
+        assistant_count: raw.assistant_count,
+        user_count: raw.user_count,
+        turn_group_count: raw.turn_group_count,
+        incognito_active,
+    }
 }
 
 async fn probe_and_mark_incognito_toggle(

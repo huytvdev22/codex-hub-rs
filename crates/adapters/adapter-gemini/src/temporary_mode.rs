@@ -26,38 +26,38 @@ const SIDENAV_TOGGLE_TARGET_ATTR: &str = "data-codex-sidenav-toggle";
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct GeminiTempDomProbe {
+pub(crate) struct GeminiTempDomProbe {
     #[serde(default)]
-    href: String,
+    pub(crate) href: String,
     #[serde(default)]
-    nonce: String,
+    pub(crate) nonce: String,
     #[serde(default)]
-    resp_count: usize,
+    pub(crate) resp_count: usize,
     #[serde(default)]
-    user_count: usize,
+    pub(crate) user_count: usize,
 }
 
 impl GeminiTempDomProbe {
-    fn has_messages(&self) -> bool {
+    pub(crate) fn has_messages(&self) -> bool {
         self.resp_count > 0 || self.user_count > 0
     }
 
-    fn is_dirty(&self) -> bool {
+    pub(crate) fn is_dirty(&self) -> bool {
         self.has_messages() || !self.nonce.is_empty()
     }
 }
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct GeminiTempToggleProbe {
+pub(crate) struct GeminiTempToggleProbe {
     #[serde(default)]
-    temp_active: bool,
+    pub(crate) temp_active: bool,
     #[serde(default)]
-    found_turn_on: bool,
+    pub(crate) found_turn_on: bool,
     #[serde(default)]
-    banner_text: String,
+    pub(crate) banner_text: String,
     #[serde(default)]
-    resp_count: usize,
+    pub(crate) resp_count: usize,
 }
 
 pub(crate) fn is_gemini_temp_banner_text(text: &str) -> bool {
@@ -86,7 +86,7 @@ pub(crate) fn can_reuse_gemini_ephemeral_dom(
     sid == current_surface_id && expected_nonce == dom_nonce && resp_count > 0
 }
 
-async fn probe_temp_dom(ctx: &GeminiTurnContext<'_>) -> GeminiTempDomProbe {
+pub(crate) async fn probe_temp_dom(ctx: &GeminiTurnContext<'_>) -> GeminiTempDomProbe {
     let resp_sel_json =
         serde_json::to_string(GEMINI_ASSISTANT_RESPONSE).unwrap_or_else(|_| "\"\"".to_string());
     let js = format!(
@@ -103,7 +103,7 @@ async fn probe_temp_dom(ctx: &GeminiTurnContext<'_>) -> GeminiTempDomProbe {
         .unwrap_or_default()
 }
 
-async fn probe_and_mark_temp_toggle(
+pub(crate) async fn probe_and_mark_temp_toggle(
     ctx: &GeminiTurnContext<'_>,
     mark_target: bool,
 ) -> GeminiTempToggleProbe {

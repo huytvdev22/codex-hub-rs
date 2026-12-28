@@ -30,20 +30,39 @@ pub(crate) async fn prepare_saved_navigation(
     };
 
     let cur_url = read_current_url(ctx.session).await.unwrap_or_default();
-    let should_nav = input.force_reload_conversation
-        || should_navigate_to_gemini_target(
-            &cur_url,
-            &ctx.adapter.base_origin(),
-            input.existing_conversation_id.as_deref(),
-        );
+    let is_new_saved_chat = input
+        .existing_conversation_id
+        .as_deref()
+        .is_none_or(|s| s.trim().is_empty());
+    let (pre_dom, pre_toggle) = if is_new_saved_chat {
+        (
+            crate::temporary_mode::probe_temp_dom(ctx).await,
+            crate::temporary_mode::probe_and_mark_temp_toggle(ctx, false).await,
+        )
+    } else {
+        (
+            crate::temporary_mode::GeminiTempDomProbe::default(),
+            crate::temporary_mode::GeminiTempToggleProbe::default(),
+        )
+    };
+    let temp_or_dirty = pre_dom.is_dirty() || pre_toggle.temp_active;
+    let url_needs_nav = should_navigate_to_gemini_target(
+        &cur_url,
+        &ctx.adapter.base_origin(),
+        input.existing_conversation_id.as_deref(),
+    );
+    let should_nav = input.force_reload_conversation || url_needs_nav || temp_or_dirty;
     if should_nav {
-        if input.force_reload_conversation
-            && !should_navigate_to_gemini_target(
-                &cur_url,
-                &ctx.adapter.base_origin(),
-                input.existing_conversation_id.as_deref(),
-            )
-        {
+        if is_new_saved_chat && !url_needs_nav {
+            // Tránh same-URL no-op trên WKWebView/SPA khi thoát Temporary Chat ở `/app`.
+            let _ = ctx
+                .session
+                .navigate("about:blank", Duration::from_secs(5))
+                .await;
+            ctx.session
+                .navigate(&target_url, Duration::from_secs(20))
+                .await?;
+        } else if input.force_reload_conversation && !url_needs_nav {
             let _ = ctx
                 .session
                 .eval_value("location.reload(); true", Duration::from_secs(3))
@@ -57,6 +76,45 @@ pub(crate) async fn prepare_saved_navigation(
     }
 
     install_salvage_and_verify_ready(ctx).await?;
+    if is_new_saved_chat && should_nav {
+        let post_toggle = crate::temporary_mode::probe_and_mark_temp_toggle(ctx, false).await;
+        let post_dom = crate::temporary_mode::probe_temp_dom(ctx).await;
+        if post_toggle.temp_active || post_dom.has_messages() {
+            tracing::warn!(
+                profile_id = %ctx.surface.profile_id,
+                temp_active = post_toggle.temp_active,
+                resp_count = post_dom.resp_count,
+                "Gemini vẫn còn trạng thái Temporary/bẩn sau khi chuyển sang saved mode; thực hiện thoát & làm sạch"
+            );
+            let off_sel_json = serde_json::to_string(crate::selectors::GEMINI_TEMP_CHAT_OFF)
+                .unwrap_or_else(|_| "\"\"".to_string());
+            let clicked_off: bool = if post_toggle.temp_active {
+                ctx.session
+                    .eval_json(
+                        &format!(
+                            "(() => {{ const el = document.querySelector({off_sel_json}); if (el) {{ el.click(); return true; }} return false; }})()"
+                        ),
+                        Duration::from_secs(2),
+                    )
+                    .await
+                    .unwrap_or(false)
+            } else {
+                false
+            };
+            if clicked_off {
+                tokio::time::sleep(Duration::from_millis(450)).await;
+            } else {
+                let _ = ctx
+                    .session
+                    .navigate("about:blank", Duration::from_secs(5))
+                    .await;
+                ctx.session
+                    .navigate(&target_url, Duration::from_secs(20))
+                    .await?;
+            }
+            install_salvage_and_verify_ready(ctx).await?;
+        }
+    }
     if should_nav && input.existing_conversation_id.is_some() {
         wait_for_existing_conversation_hydrated(ctx.session, Duration::from_secs(4)).await;
         if let Some(expected) = input

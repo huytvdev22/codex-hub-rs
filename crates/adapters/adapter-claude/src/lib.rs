@@ -83,7 +83,9 @@ pub fn should_navigate_claude_url(
     {
         !cur_url.starts_with(base) || cur_id.as_deref() != Some(expected)
     } else {
-        !cur_url.starts_with(base) || cur_id.is_some()
+        !cur_url.starts_with(base)
+            || cur_id.is_some()
+            || cur_url.to_ascii_lowercase().contains("incognito=true")
     }
 }
 
@@ -1190,6 +1192,12 @@ mod tests {
         ));
         assert!(!should_navigate_claude_url(
             "https://claude.ai/new",
+            base,
+            None,
+            false
+        ));
+        assert!(should_navigate_claude_url(
+            "https://claude.ai/new?incognito=true",
             base,
             None,
             false

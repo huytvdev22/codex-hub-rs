@@ -129,7 +129,9 @@ pub fn should_navigate_chatgpt_url(
     {
         !cur_url.starts_with(base) || cur_id.as_deref() != Some(expected)
     } else {
-        !cur_url.starts_with(base) || cur_id.is_some()
+        !cur_url.starts_with(base)
+            || cur_id.is_some()
+            || cur_url.to_ascii_lowercase().contains("temporary-chat=true")
     }
 }
 
@@ -1572,6 +1574,12 @@ mod tests {
         ));
         assert!(!should_navigate_chatgpt_url(
             "https://chatgpt.com/",
+            base,
+            None,
+            false
+        ));
+        assert!(should_navigate_chatgpt_url(
+            "https://chatgpt.com/?temporary-chat=true",
             base,
             None,
             false

@@ -24,21 +24,23 @@ const EPHEMERAL_NONCE_JS_VAR: &str = "window.__codexHubEphemeralNonce";
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct ChatGptTempDomProbe {
+pub(crate) struct ChatGptTempDomProbe {
     #[serde(default)]
-    nonce: String,
+    pub(crate) nonce: String,
     #[serde(default)]
-    assistant_count: usize,
+    pub(crate) assistant_count: usize,
     #[serde(default)]
-    user_count: usize,
+    pub(crate) user_count: usize,
+    #[serde(default)]
+    pub(crate) temporary_active: bool,
 }
 
 impl ChatGptTempDomProbe {
-    fn has_messages(&self) -> bool {
+    pub(crate) fn has_messages(&self) -> bool {
         self.assistant_count > 0 || self.user_count > 0
     }
 
-    fn is_dirty(&self) -> bool {
+    pub(crate) fn is_dirty(&self) -> bool {
         self.has_messages() || !self.nonce.is_empty()
     }
 }
@@ -117,7 +119,7 @@ async fn ensure_chatgpt_temporary_active(ctx: &ChatGptTurnContext<'_>) {
     }
 }
 
-async fn probe_temp_dom(ctx: &ChatGptTurnContext<'_>) -> ChatGptTempDomProbe {
+pub(crate) async fn probe_temp_dom(ctx: &ChatGptTurnContext<'_>) -> ChatGptTempDomProbe {
     let role_sel_json = serde_json::to_string(CHATGPT_ASSISTANT_ROLE_MESSAGE)
         .unwrap_or_else(|_| "\"\"".to_string());
     let msg_sel_json =
@@ -128,10 +130,29 @@ async fn probe_temp_dom(ctx: &ChatGptTurnContext<'_>) -> ChatGptTempDomProbe {
     let js = format!(
         r#"(() => {{
             {query_assistant}
+            const isVis = (el) => {{
+                if (!el || !el.isConnected) return false;
+                const r = el.getBoundingClientRect();
+                return r.width > 0 && r.height > 0;
+            }};
+            const hrefLower = (location.href || '').toLowerCase();
+            const btns = Array.from(document.querySelectorAll('button[aria-label*="Temporary chat" i], button[aria-label*="trò chuyện tạm thời" i]')).filter(isVis);
+            const hasActiveBtn = btns.some((el) => {{
+                const label = (el.getAttribute('aria-label') || '').toLowerCase();
+                return el.getAttribute('aria-pressed') === 'true'
+                    || label.includes('turn off')
+                    || label.includes('exit')
+                    || label.includes('tắt');
+            }});
+            const bodyText = ((document.body && document.body.innerText) || '').toLowerCase();
+            const hasBanner = bodyText.includes("won't appear in your history")
+                || bodyText.includes('không xuất hiện trong lịch sử')
+                || bodyText.includes('for safety, we may keep a copy of this chat');
             return {{
                 nonce: typeof {EPHEMERAL_NONCE_JS_VAR} === 'string' ? {EPHEMERAL_NONCE_JS_VAR} : '',
                 assistantCount: __codexChatGptAssistantMessages().length,
-                userCount: document.querySelectorAll({user_sel_json}).length
+                userCount: document.querySelectorAll({user_sel_json}).length,
+                temporaryActive: hrefLower.includes('temporary-chat=true') || hasActiveBtn || hasBanner
             }};
         }})()"#
     );

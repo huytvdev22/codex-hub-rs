@@ -28,18 +28,54 @@ pub(crate) async fn prepare_saved_navigation(
         .unwrap_or_else(|| ctx.adapter.base_url().to_string());
 
     let cur_url = read_current_url_and_verify_not_auth(ctx).await?;
+    let is_new_saved_chat = input
+        .existing_conversation_id
+        .as_deref()
+        .is_none_or(|s| s.trim().is_empty());
+    let pre_probe = if is_new_saved_chat {
+        crate::temporary_mode::probe_temp_dom(ctx).await
+    } else {
+        crate::temporary_mode::ChatGptTempDomProbe::default()
+    };
     let did_navigate = should_navigate_chatgpt_url(
         &cur_url,
         ctx.adapter.base_url(),
         input.existing_conversation_id.as_deref(),
         input.force_reload_conversation,
-    );
+    ) || (is_new_saved_chat
+        && (pre_probe.is_dirty() || pre_probe.temporary_active));
     if did_navigate {
+        if is_new_saved_chat && cur_url.trim_end_matches('/') == target_url.trim_end_matches('/') {
+            let _ = ctx
+                .session
+                .navigate("about:blank", Duration::from_secs(5))
+                .await;
+        }
         ctx.session
             .navigate(&target_url, Duration::from_secs(25))
             .await?;
     }
     verify_cloudflare_and_wait_composer(ctx).await?;
+    if is_new_saved_chat && did_navigate {
+        let post_probe = crate::temporary_mode::probe_temp_dom(ctx).await;
+        if post_probe.temporary_active || post_probe.is_dirty() {
+            tracing::warn!(
+                profile_id = %ctx.surface.profile_id,
+                temporary_active = post_probe.temporary_active,
+                assistant_count = post_probe.assistant_count,
+                user_count = post_probe.user_count,
+                "ChatGPT vẫn còn trạng thái Temporary/bẩn sau khi chuyển sang saved mode; thực hiện hard clean reset"
+            );
+            let _ = ctx
+                .session
+                .navigate("about:blank", Duration::from_secs(5))
+                .await;
+            ctx.session
+                .navigate(&target_url, Duration::from_secs(25))
+                .await?;
+            verify_cloudflare_and_wait_composer(ctx).await?;
+        }
+    }
     if did_navigate
         && input
             .existing_conversation_id

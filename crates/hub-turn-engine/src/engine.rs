@@ -2339,7 +2339,7 @@ impl WebTurnEngine {
                 .map(|t| t.identity().name.as_str())
                 .collect();
             let mut did_repeated_failed_tool_nudge = false;
-            let mut force_reload_next = false;
+            let mut force_reload_next = mode_switched_new_chat;
             let mut transient_retry_attempt = 0u8;
             let mut used_emergency_rollover = false;
             let mut round_prompt = current_prompt.clone();
@@ -5816,14 +5816,17 @@ mod tests {
         let sent = captured.lock().unwrap().clone();
         assert_eq!(sent.len(), 4);
         assert!(!sent[0].1.use_saved_chats);
+        assert!(!sent[0].1.force_reload_conversation);
         assert_eq!(sent[0].1.existing_conversation_id, None);
         assert!(!sent[1].1.use_saved_chats);
+        assert!(!sent[1].1.force_reload_conversation);
         assert!(sent[1]
             .1
             .existing_conversation_id
             .as_deref()
             .is_some_and(|cid| cid.starts_with("ephemeral:chatgpt:")));
         assert!(sent[2].1.use_saved_chats);
+        assert!(sent[2].1.force_reload_conversation);
         assert_eq!(sent[2].1.existing_conversation_id, None);
         assert!(sent[2].1.prompt.contains("Nhớ mã EPH-123"));
         assert_eq!(sent[3].0, ProviderId::M365Copilot);
