@@ -1,4 +1,4 @@
-# codex-hub-rs (v1.8.14 — Chặn phản hồi lệch phiên Telegram khi /new hoặc đổi provider)
+# codex-hub-rs (v1.8.15 — Sửa Thinking Gemini, thoát phiên Temporary, cứu hộ checklist & đóng palette mention)
 
 Phiên bản **Rust thế hệ mới** của **Codex Hub** — cổng chuyển tiếp OpenAI Responses API cục bộ điều khiển **6 Web AI adapters**, **Image API**, **AI Studio Parallel TTS**, **Desktop Tauri v2 Control Center**, và **Assistant / Telegram in-process** thông qua **Rust CDP** và **Managed Chrome/Edge Multi-Profile**.
 
@@ -33,6 +33,7 @@ Phiên bản **Rust thế hệ mới** của **Codex Hub** — cổng chuyển t
 - [ARCHITECTURE.md](./ARCHITECTURE.md) — Kiến trúc tổng thể, sơ đồ Mermaid, HTTP API contract.
 - [DESIGN.md](./DESIGN.md) — Design Tokens, bố cục Desktop Tauri v2, CLI UX.
 - [docs/plans/ROADMAP.md](./docs/plans/ROADMAP.md) — Lộ trình 6 chặng (6/6 hoàn tất).
+- [docs/releases/v1.8.15.md](./docs/releases/v1.8.15.md) — Release Notes v1.8.15.
 - [docs/releases/v1.8.14.md](./docs/releases/v1.8.14.md) — Release Notes v1.8.14.
 - [docs/releases/v1.8.13.md](./docs/releases/v1.8.13.md) — Release Notes v1.8.13.
 - [docs/releases/v1.8.12.md](./docs/releases/v1.8.12.md) — Release Notes v1.8.12.
