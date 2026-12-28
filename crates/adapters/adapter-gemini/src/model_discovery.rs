@@ -617,18 +617,23 @@ pub async fn discover_models_on_session(
         )
         .await;
 
-    if is_legacy_only {
-        return Ok(build_gemini_discovered_models_with_levels(
+    let models = if is_legacy_only {
+        build_gemini_discovered_models_with_levels(
             &initial_probe.items,
             initial_probe.has_thinking_submenu,
             &initial_probe.thinking_levels,
-        ));
+        )
+    } else {
+        build_gemini_discovered_models_per_model(&initial_probe.items, &per_model_levels)
+    };
+
+    for m in &models {
+        if m.supports_reasoning || !m.supported_reasoning_levels.is_empty() {
+            crate::capability::clear_known_without_thinking_level(profile_id, &m.slug);
+        }
     }
 
-    Ok(build_gemini_discovered_models_per_model(
-        &initial_probe.items,
-        &per_model_levels,
-    ))
+    Ok(models)
 }
 
 async fn probe_thinking_flyout_levels(session: &CdpPageSession) -> Result<Vec<String>, HubError> {

@@ -53,7 +53,7 @@ fn mark_known_without_thinking_level(profile_id: &str, clean_slug: &str) {
     }
 }
 
-fn clear_known_without_thinking_level(profile_id: &str, clean_slug: &str) {
+pub(crate) fn clear_known_without_thinking_level(profile_id: &str, clean_slug: &str) {
     let key = no_thinking_cache_key(profile_id, clean_slug);
     if let Ok(mut map) = no_thinking_cache().lock() {
         map.remove(&key);
@@ -161,8 +161,10 @@ pub fn is_auto_mode_label(raw: &str) -> bool {
 }
 
 /// Rút trích effort hiện tại từ nhãn nút trigger (EN/VI).
+/// Trả về `None` nếu chuỗi chứa từ 2 mức khác nhau (ví dụ container gộp `Low / Medium / High`).
 pub fn parse_effort_from_ui_text(raw: &str) -> Option<GeminiThinkingEffort> {
     let cleaned = strip_gemini_ui_icon_tokens(raw).to_lowercase();
+    let mut found: Option<GeminiThinkingEffort> = None;
     for token in [
         "trung bình",
         "low",
@@ -174,10 +176,16 @@ pub fn parse_effort_from_ui_text(raw: &str) -> Option<GeminiThinkingEffort> {
         "cao",
     ] {
         if cleaned.contains(token) {
-            return GeminiThinkingEffort::parse(Some(token));
+            if let Some(eff) = GeminiThinkingEffort::parse(Some(token)) {
+                match found {
+                    None => found = Some(eff),
+                    Some(prev) if prev == eff => {}
+                    Some(_) => return None,
+                }
+            }
         }
     }
-    None
+    found
 }
 
 /// Bộ điều khiển Mode Picker trên Gemini Web.
@@ -582,16 +590,37 @@ const JS_EFFORT_ITEM_SEL: &str =
     "[role=\"menuitemradio\"], [role=\"radio\"], [role=\"menuitem\"], gem-menu-item";
 
 const JS_INLINE_EFFORT_HELPER: &str = r#"
-  const iconTokRe = /\b(?:check_small|check|done|keyboard_arrow_down|keyboard_arrow_up|keyboard_arrow_right|expand_more|expand_less)\b/gi;
-  const cleanFirstLine = (el) => {
+  const iconTokRe = /\b(?:check_small|check_circle|check|done|radio_button_checked|radio_button_unchecked|keyboard_arrow_down|keyboard_arrow_up|keyboard_arrow_right|chevron_right|arrow_drop_down|expand_more|expand_less)\b/gi;
+  const stripIcons = (s) => (s || '').replace(iconTokRe, ' ').replace(/\s+/g, ' ').trim();
+  const ownFirstLine = (el) => {
     const raw = (el.innerText || el.textContent || '')
       .split(/\r?\n/)
-      .map((l) => l.replace(iconTokRe, ' ').replace(/\s+/g, ' ').trim())
+      .map((l) => stripIcons(l))
       .find(Boolean);
     return (raw || '').toLowerCase();
   };
+  const cleanFirstLine = (el) => {
+    const labelEl = el.querySelector && el.querySelector('.label, .mode-title, .gds-label-l, [data-test-id*="label" i]');
+    if (labelEl) {
+      const fromLabel = stripIcons(labelEl.innerText || labelEl.textContent || '').toLowerCase();
+      if (fromLabel) return fromLabel;
+    }
+    return ownFirstLine(el);
+  };
   const strictEffortRe = /^(?:minimal|low|medium|high|xhigh|extra\s*high|tối\s*thiểu|thấp|trung\s*bình|cao|rất\s*cao)$/i;
+  const effortWithDescRe = /^(?:minimal|low|medium|high|xhigh|extra\s*high|tối\s*thiểu|thấp|trung\s*bình|cao|rất\s*cao)\s+(?:fast\s+and\s+efficient|balanced\s+depth|extra\s+thorough|nhanh\s+và\s+hiệu\s+quả|độ\s+sâu\s+cân\s+bằng|cực\s+kỳ\s+kỹ\s+lưỡng)\b/i;
+  const isEffortLabel = (s) => strictEffortRe.test(s) || effortWithDescRe.test(s);
+  const effortBucket = (s) => {
+    if (/^(?:minimal|low|tối\s*thiểu|thấp)\b/i.test(s)) return 'low';
+    if (/^(?:medium|trung\s*bình)\b/i.test(s)) return 'medium';
+    if (/^(?:high|xhigh|extra\s*high|cao|rất\s*cao)\b/i.test(s)) return 'high';
+    return '';
+  };
   const isModelModeId = (mid) => Boolean(mid && !/^(?:minimal|low|medium|high|xhigh|thinking_level|effort)/i.test(mid));
+  const isSubmenuTriggerAttr = (el) => {
+    const hp = (el.getAttribute('aria-haspopup') || '').toLowerCase();
+    return hp === 'menu' || hp === 'true' || hp === 'listbox' || el.hasAttribute('aria-expanded');
+  };
 "#;
 
 fn js_has_inline_effort_radios_expr(menu_var: &str) -> String {
@@ -609,16 +638,21 @@ fn js_has_inline_effort_radios_expr(menu_var: &str) -> String {
   }};
   const thinkLabelRe = {GEMINI_THINKING_LABEL_JS_REGEX};
   {JS_INLINE_EFFORT_HELPER}
-  const cands = Array.from(root.querySelectorAll({effort_sel})).filter((el) => {{
-    if (!isVis(el) || el.closest('.submenu-container, [data-nested]')) return false;
-    if (el.matches({think_trig_sel}) || el.hasAttribute('aria-haspopup') || el.hasAttribute('aria-expanded')) return false;
-    const txt = (el.innerText || el.textContent || '').trim();
-    if (txt.length <= 80 && thinkLabelRe.test(txt)) return false;
+  const matched = new Set();
+  for (const el of root.querySelectorAll({effort_sel})) {{
+    if (!isVis(el)) continue;
+    if (el.matches({think_trig_sel}) || isSubmenuTriggerAttr(el)) continue;
+    const hdr = ownFirstLine(el);
+    if (hdr.length > 0 && hdr.length <= 80 && thinkLabelRe.test(hdr)) continue;
     const modeId = (el.getAttribute('data-mode-id') || '').toLowerCase();
-    if (isModelModeId(modeId)) return false;
-    return strictEffortRe.test(cleanFirstLine(el));
-  }});
-  return cands.length >= 2;
+    if (isModelModeId(modeId)) continue;
+    const first = cleanFirstLine(el);
+    if (isEffortLabel(first)) {{
+      const b = effortBucket(first);
+      if (b) matched.add(b);
+    }}
+  }}
+  return matched.size >= 2;
 }})()"#
     )
 }
@@ -641,7 +675,7 @@ async fn read_menu_item_labels(session: &CdpPageSession) -> Vec<String> {
       if (el.closest('.submenu-container, [data-nested]')) return false;
       if (!hasThinkingTrigger) return true;
       const modeId = (el.getAttribute('data-mode-id') || '').toLowerCase();
-      if (strictEffortRe.test(cleanFirstLine(el)) && !isModelModeId(modeId)) return false;
+      if (isEffortLabel(cleanFirstLine(el)) && !isModelModeId(modeId)) return false;
       return true;
     }})
     .map((el) => (el.innerText || el.textContent || '').trim().replace(/\s+/g, ' ').slice(0, 60))
@@ -664,7 +698,7 @@ fn js_filter_model_items_expr(visible_menu_expr: &str, radio_json: &str) -> Stri
     if (el.closest('.submenu-container, [data-nested]')) return false;
     if (!hasThinkingTrigger) return true;
     const modeId = (el.getAttribute('data-mode-id') || '').toLowerCase();
-    if (strictEffortRe.test(cleanFirstLine(el)) && !isModelModeId(modeId)) return false;
+    if (isEffortLabel(cleanFirstLine(el)) && !isModelModeId(modeId)) return false;
     return true;
   }});
 }})()"#
@@ -802,25 +836,27 @@ fn js_find_thinking_trigger_expr(visible_menu_expr: &str) -> String {
     return r.width > 0 && r.height > 0 && st.display !== 'none' && st.visibility !== 'hidden';
   }};
   const thinkLabelRe = {GEMINI_THINKING_LABEL_JS_REGEX};
+  {JS_INLINE_EFFORT_HELPER}
   const preferred = Array.from(menu.querySelectorAll({trigger_json})).filter((el) => isVis(el) && !el.closest('.submenu-container, [data-nested]'));
   if (preferred.length > 0) {{
-    const byText = preferred.find((el) => thinkLabelRe.test(el.innerText || el.textContent || ''));
+    const byText = preferred.find((el) => thinkLabelRe.test(ownFirstLine(el)) || thinkLabelRe.test(el.innerText || el.textContent || ''));
     return byText || preferred[0];
   }}
   const candidates = Array.from(menu.querySelectorAll('[role="menuitem"], gem-menu-item, button, [aria-expanded], [role="button"], summary, .thinking-level, [data-test-id*="thinking" i]')).filter((el) => isVis(el) && !el.closest('.submenu-container, [data-nested]'));
   return candidates.find((el) => {{
-    const txt = (el.innerText || el.textContent || '').trim();
-    return txt.length > 0 && txt.length <= 80 && thinkLabelRe.test(txt);
+    const hdr = ownFirstLine(el);
+    return hdr.length > 0 && hdr.length <= 80 && thinkLabelRe.test(hdr);
   }}) || null;
 }})()"#
     )
 }
 
-/// Dựng biểu thức JS tìm submenu Thinking level (hỗ trợ `[data-nested]`, menu thứ 2 đang mở, inline accordion và menu mobile thay thế tại chỗ).
+/// Dựng biểu thức JS tìm submenu Thinking level (hỗ trợ `[data-nested]`, `.submenu-container`, menu thứ 2, trigger bọc trực tiếp item con dạng `huytvdev27`, và inline accordion trong `mainMenu`).
 fn js_find_thinking_submenu_expr(visible_menu_expr: &str) -> String {
     let submenu_json = serde_json::to_string(GEMINI_SUBMENU_FALLBACK).unwrap_or_default();
     let effort_sel_json = serde_json::to_string(JS_EFFORT_ITEM_SEL).unwrap_or_default();
     let trigger_json = serde_json::to_string(GEMINI_THINKING_LEVEL_TRIGGER).unwrap_or_default();
+    let trigger_in_main_expr = js_find_thinking_trigger_expr("mainMenu");
     format!(
         r#"(() => {{
   const mainMenu = ({visible_menu_expr});
@@ -832,18 +868,29 @@ fn js_find_thinking_submenu_expr(visible_menu_expr: &str) -> String {
   }};
   const thinkLabelRe = {GEMINI_THINKING_LABEL_JS_REGEX};
   {JS_INLINE_EFFORT_HELPER}
-  const effortRe = /^(?:minimal|low|fast|medium|thinking|high|xhigh|extra\s*high|pro|tối\s*thiểu|thấp|nhanh|trung\s*bình|cao|rất\s*cao)\b/i;
   const isTriggerEl = (el) => {{
-    if (el.matches({trigger_json}) || el.hasAttribute('aria-haspopup') || el.hasAttribute('aria-expanded')) return true;
-    const raw = (el.innerText || el.textContent || '').trim();
-    return raw.length <= 80 && thinkLabelRe.test(raw);
+    if (el.matches({trigger_json}) || isSubmenuTriggerAttr(el)) return true;
+    const hdr = ownFirstLine(el);
+    return hdr.length > 0 && hdr.length <= 80 && thinkLabelRe.test(hdr);
   }};
-  const hasEffortItems = (container) => Array.from(container.querySelectorAll({effort_sel_json}))
-    .some((it) => isVis(it) && !isTriggerEl(it) && effortRe.test(cleanFirstLine(it)));
+  const hasEffortItems = (container) => {{
+    const matched = new Set();
+    for (const it of container.querySelectorAll({effort_sel_json})) {{
+      if (it === container || !isVis(it) || isTriggerEl(it)) continue;
+      const modeId = (it.getAttribute('data-mode-id') || '').toLowerCase();
+      if (isModelModeId(modeId)) continue;
+      const first = cleanFirstLine(it);
+      if (isEffortLabel(first)) {{
+        const b = effortBucket(first);
+        if (b) matched.add(b);
+      }}
+    }}
+    return matched.size >= 2;
+  }};
 
-  // 1. Ưu tiên selector submenu chuẩn đang visible
-  const direct = Array.from(document.querySelectorAll({submenu_json} + ', [role="menu"][data-nested]')).filter(isVis);
-  const directMatch = direct.find(hasEffortItems) || direct[0];
+  // 1. Ưu tiên selector submenu chuẩn đang visible (kể cả `.submenu-container` / `[data-nested]` không bọc thêm `[role="menu"]`)
+  const direct = Array.from(document.querySelectorAll({submenu_json} + ', [role="menu"][data-nested], .submenu-container, [data-nested]')).filter(isVis);
+  const directMatch = direct.find(hasEffortItems);
   if (directMatch) return directMatch;
 
   // 2. Fallback tìm mọi menu thứ 2 đang visible khác mainMenu và chứa mục Low/Medium/High
@@ -851,15 +898,26 @@ fn js_find_thinking_submenu_expr(visible_menu_expr: &str) -> String {
   const secondMenu = allMenus.find(hasEffortItems);
   if (secondMenu) return secondMenu;
 
-  // 3. Fallback inline accordion / mobile thay thế nội dung tại chỗ bên trong mainMenu
+  // 3. Fallback trigger bọc trực tiếp các item Low/Medium/High (như `AXMenuItem "Thinking level"` trên `huytvdev27`)
   if (mainMenu && isVis(mainMenu)) {{
-    const radios = Array.from(mainMenu.querySelectorAll({effort_sel_json})).filter((el) => {{
-      if (!isVis(el) || el.closest('.submenu-container, [data-nested]') || isTriggerEl(el)) return false;
+    const trig = ({trigger_in_main_expr});
+    if (trig && isVis(trig) && hasEffortItems(trig)) return trig;
+  }}
+
+  // 4. Fallback inline accordion / mobile thay thế nội dung tại chỗ bên trong mainMenu
+  if (mainMenu && isVis(mainMenu)) {{
+    const matchingRadios = new Set();
+    for (const el of mainMenu.querySelectorAll({effort_sel_json})) {{
+      if (!isVis(el) || isTriggerEl(el)) continue;
       const modeId = (el.getAttribute('data-mode-id') || '').toLowerCase();
-      return !isModelModeId(modeId);
-    }});
-    const matchingRadios = radios.filter((it) => strictEffortRe.test(cleanFirstLine(it)));
-    if (matchingRadios.length >= 2) return mainMenu;
+      if (isModelModeId(modeId)) continue;
+      const first = cleanFirstLine(el);
+      if (isEffortLabel(first)) {{
+        const b = effortBucket(first);
+        if (b) matchingRadios.add(b);
+      }}
+    }}
+    if (matchingRadios.size >= 2) return mainMenu;
   }}
   return null;
 }})()"#
@@ -894,7 +952,18 @@ async fn try_select_thinking_level(
         r#"(() => {{
   const el = ({thinking_trig_expr});
   if (!el) return {{ found: false, text: '' }};
-  return {{ found: true, text: (el.innerText || el.textContent || '').trim() }};
+  let headerText = '';
+  try {{
+    const clone = el.cloneNode(true);
+    for (const child of clone.querySelectorAll('.submenu-container, [data-nested], [role="menuitemradio"], [role="radio"], [role="menuitem"], gem-menu-item')) {{
+      child.remove();
+    }}
+    headerText = (clone.innerText || clone.textContent || '').replace(/\s+/g, ' ').trim();
+  }} catch {{}}
+  if (!headerText) {{
+    headerText = (el.innerText || el.textContent || '').split(/\r?\n/).map((l) => l.trim()).find(Boolean) || '';
+  }}
+  return {{ found: true, text: headerText }};
 }})()"#
     );
     #[derive(Deserialize)]
@@ -927,35 +996,29 @@ async fn try_select_thinking_level(
   const thinkLabelRe = {GEMINI_THINKING_LABEL_JS_REGEX};
   {JS_INLINE_EFFORT_HELPER}
   const items = Array.from(sub.querySelectorAll({effort_sel_json}));
-  const strictPatterns = {{
-    low: /^(?:low|minimal|thấp|tối\s*thiểu)$/i,
-    medium: /^(?:medium|trung\s*bình)$/i,
-    high: /^(?:high|xhigh|extra\s*high|cao|rất\s*cao)$/i,
-  }};
   const widePatterns = {{
     low: /^(?:low|fast|minimal|thấp|nhanh|tối\s*thiểu)\b/i,
     medium: /^(?:medium|thinking|trung\s*bình)\b/i,
     high: /^(?:high|xhigh|pro|cao|rất\s*cao)\b/i,
   }};
-  const re = (isInlineMain ? strictPatterns : widePatterns)['{eff_key}'];
+  const re = widePatterns['{eff_key}'];
   for (let i = 0; i < items.length; i += 1) {{
     const el = items[i];
-    if (!isVis(el)) continue;
-    if (el.matches({trigger_json}) || el.hasAttribute('aria-haspopup') || el.hasAttribute('aria-expanded')) continue;
-    const raw = (el.innerText || el.textContent || '').trim();
-    if (raw.length <= 80 && thinkLabelRe.test(raw)) continue;
-    if (isInlineMain) {{
-      if (el.closest('.submenu-container, [data-nested]')) continue;
-      const modeId = (el.getAttribute('data-mode-id') || '').toLowerCase();
-      if (isModelModeId(modeId)) continue;
-    }}
+    if (el === sub || !isVis(el)) continue;
+    if (el.matches({trigger_json}) || isSubmenuTriggerAttr(el)) continue;
+    const hdr = ownFirstLine(el);
+    if (hdr.length > 0 && hdr.length <= 80 && thinkLabelRe.test(hdr)) continue;
+    const modeId = (el.getAttribute('data-mode-id') || '').toLowerCase();
+    if (isInlineMain && isModelModeId(modeId)) continue;
     const first = cleanFirstLine(el);
+    if (isInlineMain && !isEffortLabel(first)) continue;
     if (re.test(first)) {{
       const checked = el.getAttribute('aria-checked') === 'true'
         || el.getAttribute('aria-selected') === 'true'
         || el.hasAttribute('data-selected')
         || el.hasAttribute('data-checked')
-        || el.getAttribute('data-state') === 'checked';
+        || el.getAttribute('data-state') === 'checked'
+        || Boolean(el.querySelector && el.querySelector('[aria-checked="true"], [aria-selected="true"]'));
       return {{ subOpen: true, idx: i, checked }};
     }}
   }}
@@ -1021,8 +1084,16 @@ async fn try_select_thinking_level(
         return ThinkingSelectOutcome::TriggerMissing;
     }
 
-    // 2c. Fast-path bên trong menu: nếu mức hiện tại đã khớp thì trả Selected luôn (0 click thừa).
-    if trig_probe.found && parse_effort_from_ui_text(&trig_probe.text) == Some(effort) {
+    // 2c. Fast-path bên trong menu:
+    // Nếu submenu/inline đang mở sẵn thì chỉ tin trạng thái `checked` trên đúng radio mục tiêu.
+    // Chỉ tin text trên header trigger khi submenu chưa mở (và text đã được lọc bỏ node con).
+    if sub_probe.sub_open && sub_probe.idx >= 0 && sub_probe.checked {
+        return ThinkingSelectOutcome::Selected;
+    }
+    if !sub_probe.sub_open
+        && trig_probe.found
+        && parse_effort_from_ui_text(&trig_probe.text) == Some(effort)
+    {
         return ThinkingSelectOutcome::Selected;
     }
 
@@ -1097,13 +1168,17 @@ async fn try_select_thinking_level(
         )
         .await;
         if click_open.is_err() {
+            // Chỉ fallback DOM click nếu accordion chưa mở (aria-expanded !== 'true'), tránh double-toggle đóng sập lại.
             let dom_click_open_js = format!(
                 r#"(() => {{
   const el = ({thinking_trig_expr});
   if (!el) return false;
+  if (el.getAttribute('aria-expanded') === 'true') return true;
   try {{ el.focus(); }} catch {{}}
   try {{ el.click(); }} catch {{}}
-  try {{ el.dispatchEvent(new KeyboardEvent('keydown', {{ key: 'ArrowRight', code: 'ArrowRight', bubbles: true }})); }} catch {{}}
+  if (el.getAttribute('aria-expanded') !== 'true') {{
+    try {{ el.dispatchEvent(new KeyboardEvent('keydown', {{ key: 'ArrowRight', code: 'ArrowRight', bubbles: true }})); }} catch {{}}
+  }}
   return true;
 }})()"#
             );
@@ -1144,8 +1219,41 @@ async fn try_select_thinking_level(
     }
 
     // 2f. Click chọn effort + post-condition tương thích cửa sổ hẹp (không chỉ đòi chữ trên header).
+    // TUYỆT ĐỐI không fallback sang `document` nếu submenu biến mất giữa 2 lần eval, và kiểm chứng lại
+    // đúng nhãn effort trước khi trả về phần tử (ngăn bấm nhầm `Auto` / `Helium` / `Neon` / `Thinking level`).
     let item_expr = format!(
-        "(() => {{ const el = Array.from((({submenu_expr}) || document).querySelectorAll({effort_sel_json}))[{}]; if (el && typeof el.scrollIntoView === 'function') {{ try {{ el.scrollIntoView({{ block: 'nearest', inline: 'nearest', behavior: 'instant' }}); }} catch {{}} }} return el || null; }})()",
+        r#"(() => {{
+  const mainMenu = ({visible_menu_expr});
+  const sub = ({submenu_expr});
+  if (!sub) return null;
+  const thinkLabelRe = {GEMINI_THINKING_LABEL_JS_REGEX};
+  {JS_INLINE_EFFORT_HELPER}
+  const widePatterns = {{
+    low: /^(?:low|fast|minimal|thấp|nhanh|tối\s*thiểu)\b/i,
+    medium: /^(?:medium|thinking|trung\s*bình)\b/i,
+    high: /^(?:high|xhigh|pro|cao|rất\s*cao)\b/i,
+  }};
+  const isValidEffortItem = (el) => {{
+    if (!el || el === sub) return false;
+    if (el.matches({trigger_json}) || isSubmenuTriggerAttr(el)) return false;
+    const hdr = ownFirstLine(el);
+    if (hdr.length > 0 && hdr.length <= 80 && thinkLabelRe.test(hdr)) return false;
+    const modeId = (el.getAttribute('data-mode-id') || '').toLowerCase();
+    if (isModelModeId(modeId)) return false;
+    const first = cleanFirstLine(el);
+    if (mainMenu && sub === mainMenu && !isEffortLabel(first)) return false;
+    return widePatterns['{eff_key}'].test(first);
+  }};
+  const items = Array.from(sub.querySelectorAll({effort_sel_json}));
+  let el = items[{}] || null;
+  if (!isValidEffortItem(el)) {{
+    el = items.find(isValidEffortItem) || null;
+  }}
+  if (el && typeof el.scrollIntoView === 'function') {{
+    try {{ el.scrollIntoView({{ block: 'nearest', inline: 'nearest', behavior: 'instant' }}); }} catch {{}}
+  }}
+  return el || null;
+}})()"#,
         sub_probe.idx
     );
     let verify_effort_applied = || async {
@@ -1393,15 +1501,63 @@ mod tests {
         assert!(trig_js.contains("cấp|mức"));
         assert!(trig_js.contains("tư\\s*duy"));
         assert!(trig_js.contains("suy\\s*(?:luận|nghĩ)"));
-        assert!(trig_js.contains("txt.length <= 80"));
+        assert!(trig_js.contains("hdr.length <= 80"));
         assert!(trig_js.contains("visible") || trig_js.contains("isVis"));
 
         let sub_js = js_find_thinking_submenu_expr("document.body");
         assert!(sub_js.contains("[role=\"menu\"][data-nested]"));
+        assert!(sub_js.contains(".submenu-container, [data-nested]"));
         assert!(sub_js.contains("m !== mainMenu"));
-        assert!(sub_js.contains("matchingRadios.length >= 2"));
+        assert!(sub_js.contains("hasEffortItems(trig)"));
+        assert!(sub_js.contains("matchingRadios.size >= 2"));
         assert!(sub_js.contains("check_small"));
         assert!(sub_js.contains("isTriggerEl"));
+        assert!(sub_js.contains("isEffortLabel"));
+        assert!(!sub_js.contains("|| direct[0]"));
+    }
+
+    #[test]
+    fn parse_effort_from_ui_text_rejects_multi_effort_container_text() {
+        assert_eq!(
+            parse_effort_from_ui_text(
+                "Thinking level\nLow\nFast and efficient\nMedium\nBalanced depth\nHigh\nExtra thorough"
+            ),
+            None
+        );
+        assert_eq!(
+            parse_effort_from_ui_text("Cấp độ tư duy Thấp Trung bình Cao"),
+            None
+        );
+        assert_eq!(
+            parse_effort_from_ui_text("Thinking level · High"),
+            Some(GeminiThinkingEffort::High)
+        );
+        assert_eq!(
+            parse_effort_from_ui_text("Low Fast and efficient"),
+            Some(GeminiThinkingEffort::Low)
+        );
+        assert_eq!(
+            parse_effort_from_ui_text("Cấp độ tư duy: Trung bình"),
+            Some(GeminiThinkingEffort::Medium)
+        );
+    }
+
+    #[test]
+    fn inline_effort_radios_expr_allows_nested_submenu_container() {
+        let js = js_has_inline_effort_radios_expr("menu");
+        assert!(js.contains("isEffortLabel"));
+        assert!(js.contains("matched.size >= 2"));
+        assert!(!js.contains("el.closest('.submenu-container, [data-nested]')"));
+    }
+
+    #[test]
+    fn ignores_aria_haspopup_false_on_gemini_effort_items() {
+        let inline_js = js_has_inline_effort_radios_expr("menu");
+        let sub_js = js_find_thinking_submenu_expr("document.body");
+        assert!(inline_js.contains("isSubmenuTriggerAttr"));
+        assert!(sub_js.contains("isSubmenuTriggerAttr"));
+        assert!(!inline_js.contains("hasAttribute('aria-haspopup')"));
+        assert!(!sub_js.contains("hasAttribute('aria-haspopup')"));
     }
 
     #[test]

@@ -494,7 +494,7 @@ impl NativeWebviewPage for TauriWebviewPage {
   const inSlider = Boolean(typeof rawEl.closest === 'function' && rawEl.closest('[role="slider"], [data-reasoning-slider="true"]'));
   const el = inSlider
     ? ((typeof rawEl.closest === 'function' && rawEl.closest('[role="slider"], [data-orientation="horizontal"], input')) || rawEl)
-    : ((typeof rawEl.closest === 'function' && rawEl.closest('button, a, [role="button"], [role="option"], [role="menuitem"], [role="menuitemradio"], input, textarea, [contenteditable="true"]')) || rawEl);
+    : ((typeof rawEl.closest === 'function' && rawEl.closest('button, a, [role="button"], [role="option"], [role="menuitem"], [role="menuitemradio"], [role="radio"], gem-menu-item, input, textarea, [contenteditable="true"]')) || rawEl);
   if (el.disabled || (typeof el.getAttribute === 'function' && el.getAttribute('aria-disabled') === 'true')) return false;
   if (typeof el.scrollIntoView === 'function') el.scrollIntoView({{ block: 'nearest', inline: 'nearest' }});
   const opts = {{ bubbles: true, cancelable: true, view: window, button: 0, pointerId: 1, isPrimary: true, clientX: {x}, clientY: {y} }};
