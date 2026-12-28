@@ -267,7 +267,9 @@ textarea.input {
 .table-wrap {
   width: 100%;
   overflow-x: auto;
-  overscroll-behavior: contain;
+  overflow-y: hidden;
+  overscroll-behavior-x: contain;
+  overscroll-behavior-y: auto;
 }
 
 .table {

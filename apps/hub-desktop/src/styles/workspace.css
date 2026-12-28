@@ -515,7 +515,9 @@
   align-items: center;
   gap: 3px;
   overflow-x: auto;
-  overscroll-behavior: contain;
+  overflow-y: hidden;
+  overscroll-behavior-x: contain;
+  overscroll-behavior-y: auto;
   min-width: 0;
   flex: 1;
   scrollbar-width: none;
@@ -1525,8 +1527,9 @@
 
 .ws-diff-body {
   overflow-x: auto;
-  overflow-y: visible;
-  overscroll-behavior: contain;
+  overflow-y: hidden;
+  overscroll-behavior-x: contain;
+  overscroll-behavior-y: auto;
   background: var(--bg-code);
   font-size: 11.5px;
   line-height: 1.5;
