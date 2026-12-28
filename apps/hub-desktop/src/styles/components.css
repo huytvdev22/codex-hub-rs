@@ -461,7 +461,7 @@ textarea.input {
   border-radius: var(--radius-md);
   box-shadow: var(--shadow-popover);
   padding: 8px;
-  z-index: 60;
+  z-index: 80;
   display: flex;
   flex-direction: column;
   gap: 6px;
@@ -702,7 +702,7 @@ textarea.input {
   display: flex;
   flex-direction: column;
   gap: 1px;
-  z-index: 65;
+  z-index: 85;
 }
 
 /* Cầu vô hình phủ khe 6px để di chuột sang submenu không bị chớp tắt */

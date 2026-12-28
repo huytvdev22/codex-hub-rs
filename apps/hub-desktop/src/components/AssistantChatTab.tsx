@@ -1462,6 +1462,15 @@ export function AssistantChatTab({
     };
   }, [activePopover]);
 
+  // Khi mở bất kỳ popover toolbar nào (Model/Thinking/+/Safety/Project), tự đóng palette gợi ý /, @, $.
+  useEffect(() => {
+    if (activePopover !== null) {
+      setSlashDismissed(true);
+      setSkillMentionDismissed(true);
+      setContextMentionDismissed(true);
+    }
+  }, [activePopover]);
+
   // Tự co giãn chiều cao textarea theo nội dung (28px – 180px).
   useLayoutEffect(() => {
     const el = textareaRef.current;
@@ -4866,14 +4875,16 @@ export function AssistantChatTab({
 
         {/* Khung nhập liệu kiểu Chatbot 2 tầng */}
         <footer className="chat-composer-wrap">
-          <ChatCommandPalette
-            commands={slashSuggestions}
-            activeIndex={slashIndex}
-            isVi={isVi}
-            onHover={setSlashIndex}
-            onSelect={handleSelectSlashItem}
-          />
-          {activeContextMention && slashSuggestions.length === 0 && (
+          {!activePopover && (
+            <ChatCommandPalette
+              commands={slashSuggestions}
+              activeIndex={slashIndex}
+              isVi={isVi}
+              onHover={setSlashIndex}
+              onSelect={handleSelectSlashItem}
+            />
+          )}
+          {!activePopover && activeContextMention && slashSuggestions.length === 0 && (
             <ContextMentionPalette
               tab={contextMentionTab}
               onTabChange={setContextMentionTab}
@@ -4889,16 +4900,19 @@ export function AssistantChatTab({
               onSelect={handleSelectContextMention}
             />
           )}
-          {activeSkillMention && !activeContextMention && slashSuggestions.length === 0 && (
-            <SkillMentionPalette
-              entries={skillSuggestions}
-              activeIndex={skillMentionIndex}
-              query={activeSkillMention.query}
-              isVi={isVi}
-              onHover={setSkillMentionIndex}
-              onSelect={handleSelectSkillMention}
-            />
-          )}
+          {!activePopover &&
+            activeSkillMention &&
+            !activeContextMention &&
+            slashSuggestions.length === 0 && (
+              <SkillMentionPalette
+                entries={skillSuggestions}
+                activeIndex={skillMentionIndex}
+                query={activeSkillMention.query}
+                isVi={isVi}
+                onHover={setSkillMentionIndex}
+                onSelect={handleSelectSkillMention}
+              />
+            )}
 
           <div className="chat-composer-stack">
             {activeThreadId && activeQueueItems.length > 0 && (
@@ -5203,6 +5217,7 @@ export function AssistantChatTab({
                 onChange={(e) => {
                   setComposerText(e.target.value);
                   setComposerCaret(e.target.selectionStart ?? e.target.value.length);
+                  if (activePopover !== null) setActivePopover(null);
                   setSlashDismissed(false);
                   setSkillMentionDismissed(false);
                   setContextMentionDismissed(false);
