@@ -14,16 +14,28 @@ pub const GEMINI_COMPOSER: &str = concat!(
     "[role=\"textbox\"][contenteditable=\"true\"]"
 );
 
-/// Nút gửi tin nhắn (Send).
+/// Nút gửi tin nhắn (Send) — hỗ trợ Dual-UI (Angular cũ, React Base UI & Image Studio mới, EN/VI).
 pub const GEMINI_SEND_BUTTON: &str = concat!(
     "[data-test-id=\"send-button-container\"] gem-icon-button.send-button.submit button, ",
     "gem-icon-button.send-button.submit button, ",
     "[data-test-id=\"send-button-container\"] gem-icon-button.send-button:not(.stop) button, ",
     "button[data-test-id=\"send-button\"]:not([aria-label*=\"Stop\" i]):not([aria-label*=\"Ngừng\" i]), ",
+    "button[data-testid=\"send-button\"]:not([aria-label*=\"Stop\" i]):not([aria-label*=\"Ngừng\" i]), ",
     "button[aria-label=\"Send message\"], ",
     "button[aria-label=\"Gửi tin nhắn\"], ",
+    "button[aria-label=\"Send\"], ",
+    "button[aria-label=\"Gửi\"], ",
+    "button[aria-label=\"Submit\"], ",
+    "button[aria-label=\"Generate\"], ",
+    "button[aria-label=\"Generate image\"], ",
+    "button[aria-label=\"Create image\"], ",
+    "button[aria-label=\"Tạo hình ảnh\"], ",
+    "button[aria-label=\"Tạo\"], ",
     "button.send-button, ",
-    "button[aria-label*=\"Send\" i]"
+    "button[aria-label*=\"Send\" i]:not([aria-label*=\"feedback\" i]):not([aria-label*=\"Stop\" i]):not([aria-label*=\"Ngừng\" i]), ",
+    "button[aria-label*=\"Gửi\" i]:not([aria-label*=\"phản hồi\" i]):not([aria-label*=\"Stop\" i]):not([aria-label*=\"Ngừng\" i]), ",
+    "button[aria-label*=\"Submit\" i]:not([aria-label*=\"feedback\" i]):not([aria-label*=\"Stop\" i]):not([aria-label*=\"Ngừng\" i]), ",
+    "button[aria-label*=\"Generate\" i]:not([aria-label*=\"regenerate\" i]):not([aria-label*=\"Stop\" i]):not([aria-label*=\"Ngừng\" i])"
 );
 
 /// Nút dừng sinh câu trả lời.
@@ -242,6 +254,14 @@ pub const GEMINI_GENERATED_IMAGE: &str = concat!(
     "section[data-test-id=\"model-response\"] [data-testid=\"image-media-container\"] img, ",
     "[data-test-id=\"model-response\"] [data-testid=\"image-media-container\"] img, ",
     "[data-testid=\"image-media-container\"] img"
+);
+
+/// Chỉ báo đang sinh phản hồi / đang tạo ảnh.
+pub const GEMINI_GENERATION_PENDING: &str = concat!(
+    "pending-response, processing-state, ",
+    "generated-image [role=\"progressbar\"], ",
+    "[data-testid=\"image-media-container\"] [role=\"progressbar\"], ",
+    "[data-test-id=\"model-response\"] [role=\"progressbar\"]"
 );
 
 /// Nút tải xuống ảnh kích thước đầy đủ.

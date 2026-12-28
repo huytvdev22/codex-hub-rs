@@ -174,7 +174,7 @@ pub fn sanitize_portable_cookie(cookie: &PortableWebviewCookie) -> Option<Portab
     } else {
         path_trimmed.to_string()
     };
-    let same_site = cookie
+    let mut same_site = cookie
         .same_site
         .as_deref()
         .map(|s| s.trim().to_ascii_lowercase())
@@ -182,6 +182,10 @@ pub fn sanitize_portable_cookie(cookie: &PortableWebviewCookie) -> Option<Portab
             "lax" | "strict" | "none" => Some(s),
             _ => None,
         });
+    // Chromium/WebView2 từ chối cookie SameSite=None nếu không có cờ Secure.
+    if same_site.as_deref() == Some("none") && !cookie.secure {
+        same_site = None;
+    }
     Some(PortableWebviewCookie {
         name: name.to_string(),
         value: cookie.value.clone(),
@@ -1429,5 +1433,30 @@ mod tests {
 
         let _ = fs::remove_dir_all(&src);
         let _ = fs::remove_dir_all(&dst);
+    }
+
+    #[test]
+    fn sanitize_portable_cookie_preserves_dot_domain_and_drops_insecure_samesite_none() {
+        let dot_insecure = PortableWebviewCookie {
+            name: "PREF".to_string(),
+            value: "v".to_string(),
+            domain: ".google.com".to_string(),
+            path: "/".to_string(),
+            expires_unix: None,
+            secure: false,
+            http_only: false,
+            same_site: Some("None".to_string()),
+        };
+        let cleaned = sanitize_portable_cookie(&dot_insecure).expect("valid");
+        assert_eq!(cleaned.domain, ".google.com");
+        assert_eq!(cleaned.same_site, None);
+
+        let dot_secure = PortableWebviewCookie {
+            secure: true,
+            ..dot_insecure
+        };
+        let cleaned_secure = sanitize_portable_cookie(&dot_secure).expect("valid secure");
+        assert_eq!(cleaned_secure.domain, ".google.com");
+        assert_eq!(cleaned_secure.same_site.as_deref(), Some("none"));
     }
 }

@@ -1,6 +1,7 @@
 //! Quản lý trình duyệt Chromium đa profile, `ManagedChromeHost`, `FreshSurfacePool`,
 //! `ProfileFailoverCoordinator`, `LimitStore` và tự tải *Chrome for Testing*.
 
+pub mod binary_cookies;
 pub mod bundle;
 pub mod downloader;
 pub mod failover;
@@ -12,6 +13,8 @@ pub mod pool;
 pub mod profile;
 pub mod ram_guard;
 pub mod storage;
+
+pub use binary_cookies::{parse_apple_binary_cookies, parse_apple_binary_cookies_at};
 
 pub use bundle::{
     export_profiles_bundle, export_profiles_bundle_to_file, export_profiles_bundle_with_cookies,

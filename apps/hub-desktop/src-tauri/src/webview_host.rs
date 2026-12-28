@@ -2,6 +2,8 @@
 //! song song với `ManagedChromeHost` (CDP) theo cấu hình `BrowserEngineMode`.
 
 use async_trait::async_trait;
+#[cfg(target_os = "macos")]
+use hub_browser_host::parse_apple_binary_cookies;
 use hub_browser_host::{
     default_login_url, sanitize_portable_cookie, LimitStore, ManagedBrowserController,
     ManagedChromeHost, PortableWebviewCookie, ProfileAuthStatus, ProfileRuntimeInfo, ProfileStore,
@@ -219,11 +221,345 @@ pub fn webview_profile_uuid_bytes(provider: ProviderId, profile_id: &str) -> [u8
     out
 }
 
+/// Định dạng UUID 16 byte ổn định của profile thành chuỗi chữ thường chuẩn (`xxxxxxxx-...`).
+pub fn webview_profile_uuid_string(provider: ProviderId, profile_id: &str) -> String {
+    let b = webview_profile_uuid_bytes(provider, profile_id);
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn extract_plist_string_value(plist_xml: &str, key: &str) -> Option<String> {
+    let needle = format!("<key>{key}</key>");
+    let after_key = plist_xml
+        .find(&needle)
+        .map(|idx| &plist_xml[idx + needle.len()..])?;
+    let trimmed = after_key.trim_start();
+    let rest = trimmed.strip_prefix("<string>")?;
+    let end = rest.find("</string>")?;
+    let val = rest[..end].trim();
+    (!val.is_empty()).then(|| val.to_string())
+}
+
+#[cfg(target_os = "macos")]
+fn resolve_macos_webkit_cookie_file(
+    provider: ProviderId,
+    profile_id: &str,
+) -> Option<std::path::PathBuf> {
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from)?;
+    let exe = std::env::current_exe().ok()?;
+    let app_key = exe
+        .parent()
+        .filter(|p| p.file_name().and_then(|n| n.to_str()) == Some("MacOS"))
+        .and_then(|p| p.parent())
+        .filter(|p| p.file_name().and_then(|n| n.to_str()) == Some("Contents"))
+        .and_then(|contents| {
+            let plist_path = contents.join("Info.plist");
+            let xml = std::fs::read_to_string(plist_path).ok()?;
+            extract_plist_string_value(&xml, "CFBundleIdentifier")
+        })
+        .or_else(|| {
+            exe.file_name()
+                .and_then(|n| n.to_str())
+                .map(ToString::to_string)
+        })?;
+    let uuid = webview_profile_uuid_string(provider, profile_id);
+    Some(
+        home.join("Library")
+            .join("WebKit")
+            .join(app_key)
+            .join("WebsiteDataStore")
+            .join(uuid)
+            .join("Cookies")
+            .join("Cookies.binarycookies"),
+    )
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn merge_disk_and_live_cookies(
+    disk: Vec<PortableWebviewCookie>,
+    live: Vec<PortableWebviewCookie>,
+) -> Vec<PortableWebviewCookie> {
+    let mut merged: Vec<PortableWebviewCookie> =
+        disk.iter().filter_map(sanitize_portable_cookie).collect();
+    let mut index_by_key: HashMap<(String, String, String), usize> = HashMap::new();
+    for (idx, c) in merged.iter().enumerate() {
+        let key = (
+            c.name.clone(),
+            c.domain.trim_start_matches('.').to_ascii_lowercase(),
+            c.path.clone(),
+        );
+        index_by_key.insert(key, idx);
+    }
+
+    for raw in live {
+        let Some(clean) = sanitize_portable_cookie(&raw) else {
+            continue;
+        };
+        let key = (
+            clean.name.clone(),
+            clean.domain.trim_start_matches('.').to_ascii_lowercase(),
+            clean.path.clone(),
+        );
+        if let Some(&idx) = index_by_key.get(&key) {
+            let entry = &mut merged[idx];
+            // Cập nhật giá trị mới từ tab đang mở nhưng giữ nguyên domain (có dấu `.`) và same_site từ đĩa.
+            entry.value = clean.value;
+            entry.expires_unix = clean.expires_unix.or(entry.expires_unix);
+            entry.secure = clean.secure;
+            entry.http_only = clean.http_only;
+            if entry.same_site.as_deref() == Some("none") && !entry.secure {
+                entry.same_site = None;
+            }
+        } else {
+            let idx = merged.len();
+            merged.push(clean);
+            index_by_key.insert(key, idx);
+        }
+    }
+    merged
+}
+
+#[cfg(target_os = "windows")]
+fn windows_export_cookies(
+    win: &tauri::WebviewWindow,
+) -> Result<Vec<PortableWebviewCookie>, HubError> {
+    use webview2_com::{
+        take_pwstr, GetCookiesCompletedHandler,
+        Microsoft::Web::WebView2::Win32::{
+            ICoreWebView2_2, COREWEBVIEW2_COOKIE_SAME_SITE_KIND_LAX,
+            COREWEBVIEW2_COOKIE_SAME_SITE_KIND_NONE, COREWEBVIEW2_COOKIE_SAME_SITE_KIND_STRICT,
+        },
+    };
+    use windows_core::{Interface, BOOL, PCWSTR, PWSTR};
+
+    let (tx, rx) = std::sync::mpsc::channel::<Result<Vec<PortableWebviewCookie>, String>>();
+    let tx_outer = tx.clone();
+    win.with_webview(move |platform_wv| {
+        let init_res: Result<(), String> = (|| unsafe {
+            let core = platform_wv
+                .controller()
+                .CoreWebView2()
+                .map_err(|e| format!("CoreWebView2 lỗi: {e}"))?;
+            let core2 = core
+                .cast::<ICoreWebView2_2>()
+                .map_err(|e| format!("ICoreWebView2_2 không khả dụng: {e}"))?;
+            let mgr = core2
+                .CookieManager()
+                .map_err(|e| format!("CookieManager lỗi: {e}"))?;
+            let tx_cb = tx.clone();
+            mgr.GetCookies(
+                PCWSTR::null(),
+                &GetCookiesCompletedHandler::create(Box::new(move |hr, list| {
+                    let result = (|| -> Result<Vec<PortableWebviewCookie>, String> {
+                        hr.map_err(|e| format!("GetCookies lỗi: {e}"))?;
+                        let Some(cookies) = list else {
+                            return Ok(Vec::new());
+                        };
+                        let mut count = 0u32;
+                        cookies
+                            .Count(&mut count)
+                            .map_err(|e| format!("Count cookies lỗi: {e}"))?;
+                        let mut out = Vec::with_capacity(count as usize);
+                        for idx in 0..count {
+                            let Ok(c) = cookies.GetValueAtIndex(idx) else {
+                                continue;
+                            };
+                            let mut name_p = PWSTR::null();
+                            let mut val_p = PWSTR::null();
+                            let mut dom_p = PWSTR::null();
+                            let mut path_p = PWSTR::null();
+                            if c.Name(&mut name_p).is_err()
+                                || c.Value(&mut val_p).is_err()
+                                || c.Domain(&mut dom_p).is_err()
+                                || c.Path(&mut path_p).is_err()
+                            {
+                                continue;
+                            }
+                            let name = take_pwstr(name_p);
+                            let value = take_pwstr(val_p);
+                            let domain = take_pwstr(dom_p);
+                            let path = take_pwstr(path_p);
+
+                            let mut http_only = BOOL(0);
+                            let _ = c.IsHttpOnly(&mut http_only);
+                            let mut secure = BOOL(0);
+                            let _ = c.IsSecure(&mut secure);
+                            let mut is_session = BOOL(0);
+                            let _ = c.IsSession(&mut is_session);
+                            let mut exp = -1.0f64;
+                            let _ = c.Expires(&mut exp);
+                            let mut ss = COREWEBVIEW2_COOKIE_SAME_SITE_KIND_LAX;
+                            let _ = c.SameSite(&mut ss);
+
+                            let same_site = match ss {
+                                COREWEBVIEW2_COOKIE_SAME_SITE_KIND_STRICT => {
+                                    Some("strict".to_string())
+                                }
+                                COREWEBVIEW2_COOKIE_SAME_SITE_KIND_NONE if secure.as_bool() => {
+                                    Some("none".to_string())
+                                }
+                                COREWEBVIEW2_COOKIE_SAME_SITE_KIND_LAX => Some("lax".to_string()),
+                                _ => None,
+                            };
+                            let expires_unix =
+                                if is_session.as_bool() || exp <= 0.0 || !exp.is_finite() {
+                                    None
+                                } else {
+                                    Some(exp.round() as i64)
+                                };
+                            let candidate = PortableWebviewCookie {
+                                name,
+                                value,
+                                domain,
+                                path,
+                                expires_unix,
+                                secure: secure.as_bool(),
+                                http_only: http_only.as_bool(),
+                                same_site,
+                            };
+                            if let Some(clean) = sanitize_portable_cookie(&candidate) {
+                                out.push(clean);
+                            }
+                        }
+                        Ok(out)
+                    })();
+                    let _ = tx_cb.send(result);
+                    Ok(())
+                })),
+            )
+            .map_err(|e| format!("Gọi GetCookies thất bại: {e}"))?;
+            Ok(())
+        })();
+        if let Err(err) = init_res {
+            let _ = tx_outer.send(Err(err));
+        }
+    })
+    .map_err(|e| {
+        HubError::Upstream(format!(
+            "Không chạy được with_webview để export cookie: {e}"
+        ))
+    })?;
+
+    rx.recv_timeout(Duration::from_secs(12))
+        .map_err(|e| HubError::Upstream(format!("Quá thời gian chờ export cookie WebView2: {e}")))?
+        .map_err(HubError::Upstream)
+}
+
+#[cfg(target_os = "windows")]
+fn windows_import_cookies(
+    win: &tauri::WebviewWindow,
+    cookies: Vec<PortableWebviewCookie>,
+) -> Result<usize, HubError> {
+    use webview2_com::{
+        GetCookiesCompletedHandler,
+        Microsoft::Web::WebView2::Win32::{
+            ICoreWebView2_2, COREWEBVIEW2_COOKIE_SAME_SITE_KIND_LAX,
+            COREWEBVIEW2_COOKIE_SAME_SITE_KIND_NONE, COREWEBVIEW2_COOKIE_SAME_SITE_KIND_STRICT,
+        },
+    };
+    use windows_core::{Interface, HSTRING, PCWSTR};
+
+    let now_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let sanitized: Vec<PortableWebviewCookie> = cookies
+        .iter()
+        .filter_map(sanitize_portable_cookie)
+        .filter(|c| c.expires_unix.is_none_or(|ts| ts > now_unix))
+        .collect();
+    if sanitized.is_empty() {
+        return Ok(0);
+    }
+
+    let (tx, rx) = std::sync::mpsc::channel::<Result<usize, String>>();
+    let tx_outer = tx.clone();
+    win.with_webview(move |platform_wv| {
+        let init_res: Result<(), String> = (|| unsafe {
+            let core = platform_wv
+                .controller()
+                .CoreWebView2()
+                .map_err(|e| format!("CoreWebView2 lỗi: {e}"))?;
+            let core2 = core
+                .cast::<ICoreWebView2_2>()
+                .map_err(|e| format!("ICoreWebView2_2 không khả dụng: {e}"))?;
+            let mgr = core2
+                .CookieManager()
+                .map_err(|e| format!("CookieManager lỗi: {e}"))?;
+
+            let fallback_exp = (now_unix + 30 * 86_400) as f64;
+            let mut added = 0usize;
+            for c in &sanitized {
+                let name = HSTRING::from(c.name.as_str());
+                let value = HSTRING::from(c.value.as_str());
+                let domain = HSTRING::from(c.domain.as_str());
+                let path = HSTRING::from(c.path.as_str());
+                let win32_cookie = match mgr.CreateCookie(&name, &value, &domain, &path) {
+                    Ok(ck) => ck,
+                    Err(err) => {
+                        eprintln!(
+                            "[codex-hub-desktop] Bỏ qua cookie '{}' domain '{}': CreateCookie lỗi: {err}",
+                            c.name, c.domain
+                        );
+                        continue;
+                    }
+                };
+                let exp = c.expires_unix.map(|ts| ts as f64).unwrap_or(fallback_exp);
+                let _ = win32_cookie.SetExpires(exp);
+                let _ = win32_cookie.SetIsHttpOnly(c.http_only);
+                let _ = win32_cookie.SetIsSecure(c.secure);
+                let same_site = match c.same_site.as_deref() {
+                    Some("strict") => COREWEBVIEW2_COOKIE_SAME_SITE_KIND_STRICT,
+                    Some("none") if c.secure => COREWEBVIEW2_COOKIE_SAME_SITE_KIND_NONE,
+                    _ => COREWEBVIEW2_COOKIE_SAME_SITE_KIND_LAX,
+                };
+                let _ = win32_cookie.SetSameSite(same_site);
+                match mgr.AddOrUpdateCookie(&win32_cookie) {
+                    Ok(()) => added += 1,
+                    Err(err) => eprintln!(
+                        "[codex-hub-desktop] AddOrUpdateCookie thất bại cho '{}' ({}): {err}",
+                        c.name, c.domain
+                    ),
+                }
+            }
+
+            // Barrier đồng bộ Mojo pipe: đảm bảo Chromium NetworkService đã xử lý xong mọi AddOrUpdateCookie.
+            let tx_cb = tx.clone();
+            mgr.GetCookies(
+                PCWSTR::null(),
+                &GetCookiesCompletedHandler::create(Box::new(move |hr, _list| {
+                    if let Err(err) = hr {
+                        let _ = tx_cb.send(Err(format!("Cookie sync barrier GetCookies lỗi: {err}")));
+                    } else {
+                        let _ = tx_cb.send(Ok(added));
+                    }
+                    Ok(())
+                })),
+            )
+            .map_err(|e| format!("Gọi cookie barrier GetCookies thất bại: {e}"))?;
+            Ok(())
+        })();
+        if let Err(err) = init_res {
+            let _ = tx_outer.send(Err(err));
+        }
+    })
+    .map_err(|e| HubError::Upstream(format!("Không chạy được with_webview để import cookie: {e}")))?;
+
+    rx.recv_timeout(Duration::from_secs(12))
+        .map_err(|e| HubError::Upstream(format!("Quá thời gian chờ import cookie WebView2: {e}")))?
+        .map_err(HubError::Upstream)
+}
+
 fn tauri_cookie_to_portable(cookie: &Cookie<'_>) -> Option<PortableWebviewCookie> {
-    let same_site = cookie.same_site().map(|s| match s {
-        SameSite::Lax => "lax".to_string(),
-        SameSite::Strict => "strict".to_string(),
-        SameSite::None => "none".to_string(),
+    let secure = cookie.secure().unwrap_or(false);
+    let same_site = cookie.same_site().and_then(|s| match s {
+        SameSite::Lax => Some("lax".to_string()),
+        SameSite::Strict => Some("strict".to_string()),
+        SameSite::None if secure => Some("none".to_string()),
+        SameSite::None => None,
     });
     let candidate = PortableWebviewCookie {
         name: cookie.name().to_string(),
@@ -231,17 +567,69 @@ fn tauri_cookie_to_portable(cookie: &Cookie<'_>) -> Option<PortableWebviewCookie
         domain: cookie.domain().unwrap_or_default().to_string(),
         path: cookie.path().unwrap_or("/").to_string(),
         expires_unix: cookie.expires_datetime().map(|dt| dt.unix_timestamp()),
-        secure: cookie.secure().unwrap_or(false),
+        secure,
         http_only: cookie.http_only().unwrap_or(false),
         same_site,
     };
     sanitize_portable_cookie(&candidate)
 }
 
+fn build_cookie_header_for_url(url: &str, cookies: &[PortableWebviewCookie]) -> Option<String> {
+    let parsed = tauri::Url::parse(url).ok()?;
+    let scheme = parsed.scheme();
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    let path = parsed.path();
+    let mut pairs = Vec::new();
+    for cookie in cookies {
+        if cookie.secure && scheme != "https" {
+            continue;
+        }
+        let dom = cookie
+            .domain
+            .trim()
+            .trim_start_matches('.')
+            .to_ascii_lowercase();
+        if dom.is_empty() {
+            continue;
+        }
+        let domain_matches = host == dom || host.ends_with(&format!(".{dom}"));
+        if !domain_matches {
+            continue;
+        }
+        let cp = if cookie.path.trim().is_empty() {
+            "/"
+        } else {
+            cookie.path.trim()
+        };
+        let path_matches = path == cp
+            || (path.starts_with(cp)
+                && (cp.ends_with('/') || path.as_bytes().get(cp.len()) == Some(&b'/')));
+        if !path_matches {
+            continue;
+        }
+        let name = cookie.name.trim();
+        if !name.is_empty() {
+            pairs.push(format!("{name}={}", cookie.value));
+        }
+    }
+    if pairs.is_empty() {
+        None
+    } else {
+        Some(pairs.join("; "))
+    }
+}
+
 fn portable_cookie_to_tauri(raw: &PortableWebviewCookie) -> Option<Cookie<'static>> {
     let clean = sanitize_portable_cookie(raw)?;
+    // Bù hành vi `cookie::Cookie::domain()` luôn strip_prefix(".") 1 dấu chấm:
+    // truyền `..example.com` để `cookie.domain()` trả đúng `.example.com` cho NSHTTPCookieDomain.
+    let domain_arg = if clean.domain.starts_with('.') {
+        format!(".{}", clean.domain)
+    } else {
+        clean.domain
+    };
     let mut builder = Cookie::build((clean.name, clean.value))
-        .domain(clean.domain)
+        .domain(domain_arg)
         .path(clean.path)
         .secure(clean.secure)
         .http_only(clean.http_only);
@@ -254,7 +642,7 @@ fn portable_cookie_to_tauri(raw: &PortableWebviewCookie) -> Option<Cookie<'stati
         let same_site = match ss {
             "lax" => Some(SameSite::Lax),
             "strict" => Some(SameSite::Strict),
-            "none" => Some(SameSite::None),
+            "none" if clean.secure => Some(SameSite::None),
             _ => None,
         };
         if let Some(val) = same_site {
@@ -586,6 +974,22 @@ impl NativeWebviewPage for TauriWebviewPage {
 })()"#;
         let _ = self.eval_value(js, timeout).await?;
         Ok(())
+    }
+
+    async fn cookie_header_for_url(&self, url: &str) -> Result<Option<String>, HubError> {
+        if self.is_closed() {
+            return Ok(None);
+        }
+        let Some(win) = self.app.get_webview_window(&self.label) else {
+            self.closed.store(true, Ordering::Release);
+            return Ok(None);
+        };
+        let raw = win.cookies().map_err(|e| {
+            HubError::Upstream(format!("Không đọc được cookie từ Native WebView: {e}"))
+        })?;
+        let portable: Vec<PortableWebviewCookie> =
+            raw.iter().filter_map(tauri_cookie_to_portable).collect();
+        Ok(build_cookie_header_for_url(url, &portable))
     }
 }
 
@@ -985,7 +1389,12 @@ impl TauriWebviewHost {
             .await
             .map_err(|e| HubError::Internal(format!("Lỗi task cookie WebView: {e}")))?;
         if flush_after {
-            tokio::time::sleep(Duration::from_millis(200)).await;
+            let flush_wait = if cfg!(target_os = "windows") {
+                Duration::from_millis(800)
+            } else {
+                Duration::from_millis(450)
+            };
+            tokio::time::sleep(flush_wait).await;
         }
         let _ = temp_win.destroy();
         res
@@ -1587,13 +1996,90 @@ impl ManagedBrowserController for TauriWebviewHost {
         provider: ProviderId,
         profile_id: &str,
     ) -> Result<Vec<PortableWebviewCookie>, HubError> {
-        self.with_profile_cookie_window(provider, profile_id, false, |win| {
-            let raw = win.cookies().map_err(|e| {
-                HubError::Upstream(format!("Không đọc được cookie từ Native WebView: {e}"))
-            })?;
-            Ok(raw.iter().filter_map(tauri_cookie_to_portable).collect())
-        })
-        .await
+        #[cfg(target_os = "macos")]
+        {
+            let cookie_path = resolve_macos_webkit_cookie_file(provider, profile_id);
+            let disk_cookies = match cookie_path {
+                Some(path) => tokio::task::spawn_blocking(move || {
+                    if !path.is_file() {
+                        return Ok(Vec::new());
+                    }
+                    let bytes = std::fs::read(&path).map_err(|e| {
+                        HubError::Upstream(format!(
+                            "Không đọc được tệp Cookies.binarycookies: {e}"
+                        ))
+                    })?;
+                    parse_apple_binary_cookies(&bytes)
+                })
+                .await
+                .map_err(|e| HubError::Internal(format!("Lỗi task đọc cookie đĩa: {e}")))?
+                .unwrap_or_else(|err| {
+                    eprintln!(
+                        "[codex-hub-desktop] Không parse được Cookies.binarycookies cho {}/{}: {err}",
+                        provider.as_slug(),
+                        profile_id
+                    );
+                    Vec::new()
+                }),
+                None => Vec::new(),
+            };
+
+            let key = ProfileKey::new(provider, profile_id);
+            let existing_label: Option<String> = {
+                let st = self.state.lock().await;
+                st.surfaces
+                    .values()
+                    .find(|e| e.key == key && !e.page.is_closed())
+                    .map(|e| e.surface_id.clone())
+                    .or_else(|| st.login_windows.get(&key).cloned())
+            };
+
+            if let Some(label) = existing_label {
+                if let Ok(app) = self.require_app_handle() {
+                    if let Some(win) = app.get_webview_window(&label) {
+                        let live_cookies = tokio::task::spawn_blocking(move || {
+                            win.cookies()
+                                .map(|raw| {
+                                    raw.iter().filter_map(tauri_cookie_to_portable).collect()
+                                })
+                                .unwrap_or_default()
+                        })
+                        .await
+                        .unwrap_or_default();
+                        return Ok(merge_disk_and_live_cookies(disk_cookies, live_cookies));
+                    }
+                }
+            }
+
+            if !disk_cookies.is_empty() {
+                return Ok(disk_cookies);
+            }
+
+            self.with_profile_cookie_window(provider, profile_id, false, |win| {
+                let raw = win.cookies().map_err(|e| {
+                    HubError::Upstream(format!("Không đọc được cookie từ Native WebView: {e}"))
+                })?;
+                Ok(raw.iter().filter_map(tauri_cookie_to_portable).collect())
+            })
+            .await
+        }
+
+        #[cfg(target_os = "windows")]
+        {
+            self.with_profile_cookie_window(provider, profile_id, false, windows_export_cookies)
+                .await
+        }
+
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            self.with_profile_cookie_window(provider, profile_id, false, |win| {
+                let raw = win.cookies().map_err(|e| {
+                    HubError::Upstream(format!("Không đọc được cookie từ Native WebView: {e}"))
+                })?;
+                Ok(raw.iter().filter_map(tauri_cookie_to_portable).collect())
+            })
+            .await
+        }
     }
 
     async fn import_profile_webview_cookies(
@@ -1605,26 +2091,47 @@ impl ManagedBrowserController for TauriWebviewHost {
         if cookies.is_empty() {
             return Ok(0);
         }
-        let parsed: Vec<Cookie<'static>> = cookies
-            .iter()
-            .filter_map(portable_cookie_to_tauri)
-            .collect();
-        if parsed.is_empty() {
-            return Ok(0);
-        }
-        self.with_profile_cookie_window(provider, profile_id, true, move |win| {
-            let mut imported = 0usize;
-            for cookie in parsed {
-                match win.set_cookie(cookie) {
-                    Ok(()) => imported += 1,
-                    Err(e) => eprintln!(
-                        "[codex-hub-desktop] Bỏ qua 1 cookie WebView không hợp lệ khi import: {e}"
-                    ),
-                }
+
+        #[cfg(target_os = "windows")]
+        {
+            let batch: Vec<PortableWebviewCookie> = cookies
+                .iter()
+                .filter_map(sanitize_portable_cookie)
+                .collect();
+            if batch.is_empty() {
+                return Ok(0);
             }
-            Ok(imported)
-        })
-        .await
+            self.with_profile_cookie_window(provider, profile_id, true, move |win| {
+                windows_import_cookies(win, batch)
+            })
+            .await
+        }
+
+        #[cfg(not(target_os = "windows"))]
+        {
+            let parsed: Vec<Cookie<'static>> = cookies
+                .iter()
+                .filter_map(portable_cookie_to_tauri)
+                .collect();
+            if parsed.is_empty() {
+                return Ok(0);
+            }
+            self.with_profile_cookie_window(provider, profile_id, true, move |win| {
+                let mut imported = 0usize;
+                for cookie in parsed {
+                    match win.set_cookie(cookie) {
+                        Ok(()) => imported += 1,
+                        Err(e) => eprintln!(
+                            "[codex-hub-desktop] Bỏ qua 1 cookie WebView không hợp lệ khi import: {e}"
+                        ),
+                    }
+                }
+                // Barrier đồng bộ với main-thread queue trước khi đợi flush xuống đĩa.
+                let _ = win.cookies();
+                Ok(imported)
+            })
+            .await
+        }
     }
 
     async fn shutdown(&self) {
@@ -2022,7 +2529,8 @@ mod tests {
         };
         let tauri_cookie = portable_cookie_to_tauri(&src).expect("portable -> tauri");
         assert_eq!(tauri_cookie.name(), "SID");
-        assert_eq!(tauri_cookie.domain(), Some("google.com"));
+        // Giữ nguyên dấu `.` đầu domain để NSHTTPCookieDomain / domain cookie hoạt động đúng.
+        assert_eq!(tauri_cookie.domain(), Some(".google.com"));
         assert_eq!(tauri_cookie.path(), Some("/"));
         assert_eq!(tauri_cookie.secure(), Some(true));
         assert_eq!(tauri_cookie.http_only(), Some(true));
@@ -2034,18 +2542,88 @@ mod tests {
 
         let back = tauri_cookie_to_portable(&tauri_cookie).expect("tauri -> portable");
         assert_eq!(back.name, "SID");
-        assert_eq!(back.domain, "google.com");
+        assert_eq!(back.domain, ".google.com");
         assert_eq!(back.path, "/");
         assert!(back.secure);
         assert!(back.http_only);
         assert_eq!(back.same_site.as_deref(), Some("lax"));
         assert_eq!(back.expires_unix, Some(1_900_000_000));
 
+        // Host-only cookie không có dấu `.` phải giữ nguyên không dấu `.`.
+        let host_only = PortableWebviewCookie {
+            domain: "gemini.google.com".to_string(),
+            ..src.clone()
+        };
+        assert_eq!(
+            portable_cookie_to_tauri(&host_only)
+                .expect("host-only")
+                .domain(),
+            Some("gemini.google.com")
+        );
+
+        // Không được gán SameSite=None khi secure=false.
+        let insecure_none = PortableWebviewCookie {
+            secure: false,
+            same_site: Some("none".to_string()),
+            ..src.clone()
+        };
+        assert_eq!(
+            portable_cookie_to_tauri(&insecure_none)
+                .expect("insecure none sanitized")
+                .same_site(),
+            None
+        );
+
         let missing_domain = PortableWebviewCookie {
             domain: "".to_string(),
             ..src
         };
         assert!(portable_cookie_to_tauri(&missing_domain).is_none());
+    }
+
+    #[test]
+    fn merges_disk_and_live_cookies_preserving_dot_domain_and_samesite() {
+        let disk = vec![PortableWebviewCookie {
+            name: "SID".to_string(),
+            value: "old".to_string(),
+            domain: ".google.com".to_string(),
+            path: "/".to_string(),
+            expires_unix: Some(1_900_000_000),
+            secure: true,
+            http_only: true,
+            same_site: Some("lax".to_string()),
+        }];
+        let live = vec![
+            PortableWebviewCookie {
+                name: "SID".to_string(),
+                value: "new".to_string(),
+                domain: "google.com".to_string(), // cookie crate đã strip dấu '.'
+                path: "/".to_string(),
+                expires_unix: Some(1_900_010_000),
+                secure: true,
+                http_only: true,
+                same_site: Some("none".to_string()), // bug wry macOS
+            },
+            PortableWebviewCookie {
+                name: "FRESH".to_string(),
+                value: "f1".to_string(),
+                domain: "gemini.google.com".to_string(),
+                path: "/".to_string(),
+                expires_unix: None,
+                secure: true,
+                http_only: false,
+                same_site: None,
+            },
+        ];
+        let merged = merge_disk_and_live_cookies(disk, live);
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].name, "SID");
+        assert_eq!(merged[0].value, "new");
+        assert_eq!(merged[0].domain, ".google.com");
+        assert_eq!(merged[0].same_site.as_deref(), Some("lax"));
+        assert_eq!(merged[0].expires_unix, Some(1_900_010_000));
+        assert_eq!(merged[1].name, "FRESH");
+        assert_eq!(merged[1].domain, "gemini.google.com");
     }
 
     #[test]
@@ -2061,5 +2639,75 @@ mod tests {
         assert!(js.contains("const isProseMirror ="));
         assert!(js.contains("const preferPasteFirst = !isQuill && !isProseMirror && (expectedVisGain >= 500 || (text.includes('\\n') && expectedVisGain >= 120));"));
         assert!(js.contains("range.collapse(false);"));
+    }
+
+    #[test]
+    fn builds_cookie_header_matching_rfc6265_domain_path_and_secure() {
+        let cookies = vec![
+            PortableWebviewCookie {
+                name: "SID".to_string(),
+                value: "s1".to_string(),
+                domain: ".google.com".to_string(),
+                path: "/".to_string(),
+                expires_unix: None,
+                secure: true,
+                http_only: true,
+                same_site: None,
+            },
+            PortableWebviewCookie {
+                name: "IMG".to_string(),
+                value: "i1".to_string(),
+                domain: ".googleusercontent.com".to_string(),
+                path: "/gg-dl".to_string(),
+                expires_unix: None,
+                secure: true,
+                http_only: true,
+                same_site: None,
+            },
+            PortableWebviewCookie {
+                name: "INSEC".to_string(),
+                value: "x1".to_string(),
+                domain: "googleusercontent.com".to_string(),
+                path: "/".to_string(),
+                expires_unix: None,
+                secure: false,
+                http_only: false,
+                same_site: None,
+            },
+            PortableWebviewCookie {
+                name: "OTHER".to_string(),
+                value: "o1".to_string(),
+                domain: "evil.example".to_string(),
+                path: "/".to_string(),
+                expires_unix: None,
+                secure: true,
+                http_only: false,
+                same_site: None,
+            },
+        ];
+
+        assert_eq!(
+            build_cookie_header_for_url("https://lh3.googleusercontent.com/gg-dl/abc", &cookies),
+            Some("IMG=i1; INSEC=x1".to_string())
+        );
+        // Khác path prefix -> không gửi IMG.
+        assert_eq!(
+            build_cookie_header_for_url("https://lh3.googleusercontent.com/gg-dlx/abc", &cookies),
+            Some("INSEC=x1".to_string())
+        );
+        // HTTP thường -> không gửi cookie secure.
+        assert_eq!(
+            build_cookie_header_for_url("http://lh3.googleusercontent.com/gg-dl/abc", &cookies),
+            Some("INSEC=x1".to_string())
+        );
+        // Subdomain google.com khớp .google.com.
+        assert_eq!(
+            build_cookie_header_for_url("https://gemini.google.com/app", &cookies),
+            Some("SID=s1".to_string())
+        );
+        assert_eq!(
+            build_cookie_header_for_url("https://notgoogle.com/app", &cookies),
+            None
+        );
     }
 }

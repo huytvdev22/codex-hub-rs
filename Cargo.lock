@@ -70,6 +70,7 @@ dependencies = [
  "hub-core",
  "hub-protocol",
  "regex",
+ "reqwest",
  "serde",
  "serde_json",
  "tokio",

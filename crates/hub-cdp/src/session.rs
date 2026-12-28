@@ -346,6 +346,36 @@ impl CdpPageSession {
         }
     }
 
+    /// Đọc chuỗi header `Cookie` phù hợp với `url` từ phiên trình duyệt hiện tại (WebView hoặc CDP).
+    pub async fn cookie_header_for_url(
+        &self,
+        url: &str,
+        timeout: Duration,
+    ) -> Result<Option<String>, HubError> {
+        if let PageBackend::Webview { page, .. } = &self.backend {
+            return page.cookie_header_for_url(url).await;
+        }
+        let res = self
+            .send_with_timeout("Network.getCookies", json!({ "urls": [url] }), timeout)
+            .await?;
+        let Some(cookies) = res.get("cookies").and_then(Value::as_array) else {
+            return Ok(None);
+        };
+        let mut pairs = Vec::with_capacity(cookies.len());
+        for c in cookies {
+            let name = c.get("name").and_then(Value::as_str).unwrap_or("").trim();
+            let value = c.get("value").and_then(Value::as_str).unwrap_or("");
+            if !name.is_empty() {
+                pairs.push(format!("{name}={value}"));
+            }
+        }
+        if pairs.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(pairs.join("; ")))
+        }
+    }
+
     /// Evaluate biểu thức JS ở mức `document` (`returnByValue: true`), không giữ handle phần tử.
     pub async fn eval_json<T: DeserializeOwned>(
         &self,

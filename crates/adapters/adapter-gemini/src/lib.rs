@@ -726,20 +726,6 @@ pub(crate) async fn submit_text_prompt(
     }
 }
 
-async fn submit_prompt(
-    session: &CdpPageSession,
-    driver: &HumanInteractionDriver,
-) -> Result<(), HubError> {
-    if driver
-        .click_selector(session, GEMINI_SEND_BUTTON, Duration::from_secs(3))
-        .await
-        .is_ok()
-    {
-        return Ok(());
-    }
-    press_enter_once(session).await
-}
-
 #[async_trait]
 impl ImageGenerationProvider for GeminiAdapter {
     async fn generate_image(
@@ -1167,6 +1153,328 @@ mod tests {
 
         host.shutdown().await;
         srv.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn live_mock_gemini_image_studio_vi_ui_and_hidden_send_button() {
+        let tmp = std::env::temp_dir().join(format!("codex-hub-gem-studio-{}", Uuid::new_v4()));
+        if select_best_browser(&tmp).is_none() {
+            return;
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let base_url = format!("http://127.0.0.1:{port}");
+
+        // Mô phỏng giao diện Image Studio ("Hình ảnh") tiếng Việt mới:
+        // - Có một nút .send-button ẩn phía trước (dễ làm document.querySelector miss).
+        // - Composer nằm chung container với chip "+", "Hình ảnh", dropdown "Định dạng", mic và nút tròn ↑ không có class .send-button cũ.
+        let app_html = r#"<!doctype html>
+<html lang="vi"><head><meta charset="utf-8"><title>Gemini Image Studio Mock</title></head>
+<body>
+  <div id="messages"></div>
+  <button class="send-button" aria-label="Send message" style="display:none;" type="button">Hidden</button>
+  <div id="studio-composer" style="width:520px;border:1px solid #888;padding:12px;">
+    <div data-test-id="prompt-input" contenteditable="true" role="textbox" style="width:490px;height:64px;"></div>
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-top:8px;">
+      <div style="display:flex;gap:8px;">
+        <button aria-label="Thêm tệp" type="button">+</button>
+        <button aria-label="Bỏ chọn Hình ảnh" type="button">Hình ảnh</button>
+      </div>
+      <div style="display:flex;gap:8px;">
+        <button aria-label="Định dạng" aria-haspopup="menu" type="button">Định dạng</button>
+        <button aria-label="Ghi âm" type="button">Mic</button>
+        <button id="studio-go" type="button" style="width:36px;height:36px;border-radius:18px;">↑</button>
+      </div>
+    </div>
+  </div>
+  <script>
+    const tinyPng = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2k0AAAAASUVORK5CYII=';
+    document.getElementById('studio-go').addEventListener('click', () => {
+      const box = document.querySelector('[data-test-id="prompt-input"]');
+      box.textContent = '';
+      const messages = document.getElementById('messages');
+      const wrap = document.createElement('div');
+      wrap.setAttribute('data-testid', 'image-media-container');
+      wrap.innerHTML = `<img src="${tinyPng}" width="1" height="1" />`;
+      messages.appendChild(wrap);
+    });
+  </script>
+</body></html>"#;
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let app = app_html.to_string();
+                tokio::spawn(async move {
+                    let _ = read_full_http_request(&mut sock).await;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{app}",
+                        app.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        let host = ManagedChromeHost::new(ManagedChromeHostConfig::new(&tmp, HubConfig::default()));
+        host.profiles()
+            .create_profile(ProviderId::Gemini, "studio", Some("Studio"))
+            .expect("profile");
+        let surface = host
+            .acquire_surface(SurfaceAcquireRequest {
+                provider: ProviderId::Gemini,
+                profile_id: "studio".into(),
+                conversation_key: Some("studio1".into()),
+                existing_conversation_id: None,
+                mode: BrowserWindowMode::HeadlessNew,
+            })
+            .await
+            .expect("surface");
+
+        let adapter = GeminiAdapter::with_config(GeminiAdapterConfig {
+            idle_timeout_ms: 8_000,
+            hard_timeout_ms: 15_000,
+            interaction_profile: HumanInteractionProfileName::Instant,
+            use_temporary_chat_when_ephemeral: false,
+            custom_base_url: Some(base_url),
+        });
+
+        let out = adapter
+            .generate_image(
+                &surface,
+                ImageTurnInput {
+                    prompt: "Phong cảnh mùa đông dạng thủy mặc".into(),
+                    profile_id: Some("studio".into()),
+                    size: Some("1024x1024".into()),
+                    aspect_ratio: Some("4:3".into()),
+                    reference_images: vec![],
+                    model_slug: None,
+                },
+            )
+            .await
+            .expect("generate image studio");
+        assert_eq!(out.mime_type, "image/png");
+        assert!(!out.bytes.is_empty());
+
+        host.shutdown().await;
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn live_mock_gemini_image_submit_fails_fast_when_unconfirmed() {
+        let tmp = std::env::temp_dir().join(format!("codex-hub-gem-failfast-{}", Uuid::new_v4()));
+        if select_best_browser(&tmp).is_none() {
+            return;
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let base_url = format!("http://127.0.0.1:{port}");
+
+        let app_html = r#"<!doctype html>
+<html lang="vi"><head><meta charset="utf-8"><title>Gemini Unconfirmed Mock</title></head>
+<body>
+  <div data-test-id="prompt-input" contenteditable="true" role="textbox" style="width:320px;height:60px;">Nội dung chưa gửi</div>
+  <button aria-label="Gửi" type="button" style="width:40px;height:40px;">↑</button>
+</body></html>"#;
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let app = app_html.to_string();
+                tokio::spawn(async move {
+                    let _ = read_full_http_request(&mut sock).await;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{app}",
+                        app.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        let host = ManagedChromeHost::new(ManagedChromeHostConfig::new(&tmp, HubConfig::default()));
+        host.profiles()
+            .create_profile(ProviderId::Gemini, "ff", Some("FF"))
+            .expect("profile");
+        let surface = host
+            .acquire_surface(SurfaceAcquireRequest {
+                provider: ProviderId::Gemini,
+                profile_id: "ff".into(),
+                conversation_key: Some("ff1".into()),
+                existing_conversation_id: None,
+                mode: BrowserWindowMode::HeadlessNew,
+            })
+            .await
+            .expect("surface");
+
+        let adapter = GeminiAdapter::with_config(GeminiAdapterConfig {
+            idle_timeout_ms: 8_000,
+            hard_timeout_ms: 15_000,
+            interaction_profile: HumanInteractionProfileName::Instant,
+            use_temporary_chat_when_ephemeral: false,
+            custom_base_url: Some(base_url.clone()),
+        });
+        let (session, _) = adapter
+            .get_or_connect_session_pub(&surface)
+            .await
+            .expect("session");
+        session
+            .navigate(&format!("{base_url}/app"), Duration::from_secs(10))
+            .await
+            .expect("nav");
+        let driver = HumanInteractionDriver::new(HumanInteractionProfileName::Instant);
+        let started = Instant::now();
+        let err = image::submit_image_prompt(
+            &session,
+            &driver,
+            0,
+            0,
+            &format!("{base_url}/app"),
+            Duration::from_millis(2_600),
+        )
+        .await
+        .expect_err("must fail fast");
+        assert!(started.elapsed() < Duration::from_secs(6));
+        let msg = err.to_string();
+        assert!(
+            msg.contains("Không thể xác nhận prompt tạo ảnh đã gửi lên Gemini"),
+            "unexpected err: {msg}"
+        );
+        assert!(msg.contains("clickAttempted=true"), "unexpected err: {msg}");
+        assert!(
+            msg.contains("domClickFallback=true"),
+            "unexpected err: {msg}"
+        );
+
+        host.shutdown().await;
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn live_mock_gemini_image_cross_origin_remote_url_fallback() {
+        let tmp = std::env::temp_dir().join(format!("codex-hub-gem-xorigin-{}", Uuid::new_v4()));
+        if select_best_browser(&tmp).is_none() {
+            return;
+        }
+        // Server ảnh ở origin khác KHÔNG gửi Access-Control-Allow-Origin để ép cả fetch và canvas lỗi CORS/SecurityError.
+        let img_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind img");
+        let img_port = img_listener.local_addr().expect("img addr").port();
+        let img_url = format!("http://127.0.0.1:{img_port}/cross-origin.png");
+        use base64::Engine;
+        let png_bytes = base64::engine::general_purpose::STANDARD
+            .decode("iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAAlC+aJAAAAXklEQVR4nO3PMQ0AMAzAsEIf9ILYYVWKESTzjhsd8KsBrQGtAa0BrQGtAa0BrQGtAa0BrQGtAa0BrQGtAa0BrQGtAa0BrQGtAa0BrQGtAa0BrQGtAa0BrQGtAa0BbQEfPgFpLSbCLgAAAABJRU5ErkJggg==")
+            .expect("decode png");
+        let png_for_srv = png_bytes.clone();
+        let img_srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = img_listener.accept().await else {
+                    break;
+                };
+                let body = png_for_srv.clone();
+                tokio::spawn(async move {
+                    let _ = read_full_http_request(&mut sock).await;
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(head.as_bytes()).await;
+                    let _ = sock.write_all(&body).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        let app_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind app");
+        let app_port = app_listener.local_addr().expect("app addr").port();
+        let base_url = format!("http://localhost:{app_port}");
+        let app_html = format!(
+            r#"<!doctype html>
+<html lang="vi"><head><meta charset="utf-8"><title>Gemini Cross Origin Mock</title></head>
+<body>
+  <div id="messages"></div>
+  <div data-test-id="prompt-input" contenteditable="true" role="textbox" style="width:320px;height:60px;"></div>
+  <button aria-label="Gửi" type="button" style="width:40px;height:40px;">↑</button>
+  <script>
+    document.querySelector('button[aria-label="Gửi"]').addEventListener('click', () => {{
+      document.querySelector('[data-test-id="prompt-input"]').textContent = '';
+      const wrap = document.createElement('div');
+      wrap.setAttribute('data-testid', 'image-media-container');
+      wrap.innerHTML = '<img src="{img_url}" style="width:128px;height:128px;" />';
+      document.getElementById('messages').appendChild(wrap);
+    }});
+  </script>
+</body></html>"#
+        );
+        let app_srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = app_listener.accept().await else {
+                    break;
+                };
+                let app = app_html.clone();
+                tokio::spawn(async move {
+                    let _ = read_full_http_request(&mut sock).await;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{app}",
+                        app.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        let host = ManagedChromeHost::new(ManagedChromeHostConfig::new(&tmp, HubConfig::default()));
+        host.profiles()
+            .create_profile(ProviderId::Gemini, "xo", Some("XO"))
+            .expect("profile");
+        let surface = host
+            .acquire_surface(SurfaceAcquireRequest {
+                provider: ProviderId::Gemini,
+                profile_id: "xo".into(),
+                conversation_key: Some("xo1".into()),
+                existing_conversation_id: None,
+                mode: BrowserWindowMode::HeadlessNew,
+            })
+            .await
+            .expect("surface");
+
+        let adapter = GeminiAdapter::with_config(GeminiAdapterConfig {
+            idle_timeout_ms: 8_000,
+            hard_timeout_ms: 15_000,
+            interaction_profile: HumanInteractionProfileName::Instant,
+            use_temporary_chat_when_ephemeral: false,
+            custom_base_url: Some(base_url),
+        });
+
+        let out = adapter
+            .generate_image(
+                &surface,
+                ImageTurnInput {
+                    prompt: "Thử tải ảnh cross-origin".into(),
+                    profile_id: Some("xo".into()),
+                    size: Some("1024x1024".into()),
+                    aspect_ratio: None,
+                    reference_images: vec![],
+                    model_slug: None,
+                },
+            )
+            .await
+            .expect("cross-origin fallback should succeed");
+        assert_eq!(out.mime_type, "image/png");
+        assert_eq!(out.bytes, png_bytes);
+
+        host.shutdown().await;
+        app_srv.abort();
+        img_srv.abort();
         let _ = std::fs::remove_dir_all(&tmp);
     }
 

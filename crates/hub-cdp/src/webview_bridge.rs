@@ -36,6 +36,10 @@ pub trait NativeWebviewPage: Send + Sync {
         timeout: Duration,
     ) -> Result<(), HubError>;
     async fn select_all_and_delete(&self, timeout: Duration) -> Result<(), HubError>;
+    /// Đọc chuỗi header `Cookie` phù hợp với `url` từ cookie store cô lập của WebView.
+    async fn cookie_header_for_url(&self, _url: &str) -> Result<Option<String>, HubError> {
+        Ok(None)
+    }
 }
 
 fn webview_registry() -> &'static Mutex<HashMap<String, Arc<dyn NativeWebviewPage>>> {

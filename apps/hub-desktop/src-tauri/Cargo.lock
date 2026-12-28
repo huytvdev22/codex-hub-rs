@@ -69,6 +69,7 @@ dependencies = [
  "hub-core",
  "hub-protocol",
  "regex",
+ "reqwest 0.12.28",
  "serde",
  "serde_json",
  "tokio",
@@ -1865,6 +1866,8 @@ dependencies = [
  "tauri-plugin-process",
  "tauri-plugin-updater",
  "tokio",
+ "webview2-com",
+ "windows-core 0.62.2",
 ]
 
 [[package]]
