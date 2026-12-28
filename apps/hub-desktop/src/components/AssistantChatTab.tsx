@@ -1667,10 +1667,6 @@ export function AssistantChatTab({
 
   useEffect(() => {
     void hubApi
-      .listSkills()
-      .then((snap) => setSkillsSnap(snap))
-      .catch(() => undefined);
-    void hubApi
       .listMcp()
       .then((res) => setMcpServers(res.data))
       .catch(() => undefined);
@@ -2106,7 +2102,7 @@ export function AssistantChatTab({
     wasActiveRef.current = isActive;
     if (!becameActive) return;
     void hubApi
-      .listSkills()
+      .listSkills(activeProjectIdRef.current)
       .then((snap) => setSkillsSnap(snap))
       .catch(() => undefined);
     void hubApi
@@ -2193,6 +2189,22 @@ export function AssistantChatTab({
     }
     return null;
   }, [activeThread, selectedProjectId, projects]);
+
+  // Đồng bộ tạm thời skills của project đang mở (.agents/skills, .agent/skills, .claude/skills)
+  // mà KHÔNG ghi vào cấu hình skills toàn cục.
+  useEffect(() => {
+    const pid = activeProject?.id ?? null;
+    let cancelled = false;
+    void hubApi
+      .listSkills(pid)
+      .then((snap) => {
+        if (!cancelled) setSkillsSnap(snap);
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [activeProject?.id]);
 
   useEffect(() => {
     const pid = activeProject?.id ?? null;
@@ -4874,8 +4886,20 @@ export function AssistantChatTab({
         )}
 
         {/* Khung nhập liệu kiểu Chatbot 2 tầng */}
+        {(() => {
+          const showSlashPalette = !activePopover && slashSuggestions.length > 0;
+          const showContextPalette =
+            !activePopover && Boolean(activeContextMention) && slashSuggestions.length === 0;
+          const showSkillPalette =
+            !activePopover &&
+            Boolean(activeSkillMention) &&
+            !activeContextMention &&
+            slashSuggestions.length === 0;
+          const hasOpenComposerPalette =
+            showSlashPalette || showContextPalette || showSkillPalette;
+          return (
         <footer className="chat-composer-wrap">
-          {!activePopover && (
+          {showSlashPalette && (
             <ChatCommandPalette
               commands={slashSuggestions}
               activeIndex={slashIndex}
@@ -4884,7 +4908,7 @@ export function AssistantChatTab({
               onSelect={handleSelectSlashItem}
             />
           )}
-          {!activePopover && activeContextMention && slashSuggestions.length === 0 && (
+          {showContextPalette && activeContextMention && (
             <ContextMentionPalette
               tab={contextMentionTab}
               onTabChange={setContextMentionTab}
@@ -4900,19 +4924,16 @@ export function AssistantChatTab({
               onSelect={handleSelectContextMention}
             />
           )}
-          {!activePopover &&
-            activeSkillMention &&
-            !activeContextMention &&
-            slashSuggestions.length === 0 && (
-              <SkillMentionPalette
-                entries={skillSuggestions}
-                activeIndex={skillMentionIndex}
-                query={activeSkillMention.query}
-                isVi={isVi}
-                onHover={setSkillMentionIndex}
-                onSelect={handleSelectSkillMention}
-              />
-            )}
+          {showSkillPalette && activeSkillMention && (
+            <SkillMentionPalette
+              entries={skillSuggestions}
+              activeIndex={skillMentionIndex}
+              query={activeSkillMention.query}
+              isVi={isVi}
+              onHover={setSkillMentionIndex}
+              onSelect={handleSelectSkillMention}
+            />
+          )}
 
           <div className="chat-composer-stack">
             {activeThreadId && activeQueueItems.length > 0 && (
@@ -4962,6 +4983,7 @@ export function AssistantChatTab({
             )}
             {(() => {
               const showProjectContextBar =
+                !hasOpenComposerPalette &&
                 activeQueueItems.length === 0 &&
                 (!activeThreadId || (messages.length === 0 && !isActiveThreadRunning));
               const filteredProjects = projects.filter((p) => {
@@ -5495,6 +5517,8 @@ export function AssistantChatTab({
             })()}
           </div>
         </footer>
+          );
+        })()}
       </section>
 
       {/* Resizer + Side Pane đa tab bên phải */}

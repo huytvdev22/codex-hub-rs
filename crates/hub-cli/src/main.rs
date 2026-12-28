@@ -685,6 +685,7 @@ async fn run_gemini_check(
                         retain_surface: false,
                         raw_passthrough: true,
                         client_type: TurnClientType::Api,
+                        project_root: None,
                     },
                     None,
                 )

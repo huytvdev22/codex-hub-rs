@@ -726,7 +726,11 @@ export const hubApi = {
       method: "PUT",
       body: JSON.stringify(cfg),
     }),
-  listSkills: () => request<SkillsSnapshot>("/admin/skills"),
+  listSkills: (projectId?: string | null) => {
+    const clean = projectId?.trim();
+    const qs = clean ? `?projectId=${encodeURIComponent(clean)}` : "";
+    return request<SkillsSnapshot>(`/admin/skills${qs}`);
+  },
   toggleSkill: (skillId: string, enabled: boolean) =>
     request<SkillsSnapshot>("/admin/skills/toggle", {
       method: "PUT",

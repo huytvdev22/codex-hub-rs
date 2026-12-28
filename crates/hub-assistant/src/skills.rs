@@ -160,6 +160,14 @@ impl SkillsManager {
     /// Quét đệ quy `SKILL.md` (tối đa 3 tầng) từ nguồn chân lý thống nhất (`hub-turn-engine::prompt_context`).
     /// Thứ tự ưu tiên: `~/CodexAssistant/skills/` > `~/.codex-hub/skills/` > `extra_dirs` > `~/.codex/skills/` (bỏ `.system/`).
     pub fn scan_skills(&self) -> Result<SkillsSnapshot, HubError> {
+        self.scan_skills_with_project(None)
+    }
+
+    /// Quét skills kèm skill tạm thời của dự án đang mở (KHÔNG ghi vào `skills-config.json`).
+    pub fn scan_skills_with_project(
+        &self,
+        project_root: Option<&Path>,
+    ) -> Result<SkillsSnapshot, HubError> {
         let cfg = self.load_config()?;
         let bundled_names: BTreeSet<&str> = BUNDLED_SKILLS.iter().map(|(n, _)| *n).collect();
         let home = dirs::home_dir();
@@ -186,25 +194,29 @@ impl SkillsManager {
         }
 
         let skills: Vec<SkillItem> =
-            hub_turn_engine::prompt_context::scan_unified_skills(&self.hub_home, false)
-                .into_iter()
-                .map(|s| {
-                    let slug = Path::new(&s.path)
-                        .parent()
-                        .and_then(|p| p.file_name())
-                        .map(|n| n.to_string_lossy().to_string())
-                        .unwrap_or_else(|| s.name.clone());
-                    SkillItem {
-                        bundled: s.source == "hub" && bundled_names.contains(slug.as_str()),
-                        id: s.id,
-                        name: s.name,
-                        description: s.description,
-                        path: s.path.display().to_string(),
-                        source: s.source,
-                        enabled: s.enabled,
-                    }
-                })
-                .collect();
+            hub_turn_engine::prompt_context::scan_unified_skills_with_project(
+                &self.hub_home,
+                project_root,
+                false,
+            )
+            .into_iter()
+            .map(|s| {
+                let slug = Path::new(&s.path)
+                    .parent()
+                    .and_then(|p| p.file_name())
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| s.name.clone());
+                SkillItem {
+                    bundled: s.source == "hub" && bundled_names.contains(slug.as_str()),
+                    id: s.id,
+                    name: s.name,
+                    description: s.description,
+                    path: s.path.display().to_string(),
+                    source: s.source,
+                    enabled: s.enabled,
+                }
+            })
+            .collect();
 
         let mut suggested_dirs = Vec::new();
         for raw_sug in SUGGESTED_SKILL_PATHS {
@@ -714,6 +726,40 @@ mod tests {
             .skills
             .iter()
             .any(|s| s.name == "daily-digest"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn scan_skills_with_project_does_not_leak_to_global_config() {
+        let tmp = std::env::temp_dir().join(format!("codex-hub-skills-proj-{}", Uuid::new_v4()));
+        let hub_home = tmp.join("hub");
+        let project_root = tmp.join("sample-project");
+        let proj_skill = project_root
+            .join(".agents")
+            .join("skills")
+            .join("diag-demo");
+        fs::create_dir_all(&hub_home).expect("mkdir hub");
+        fs::create_dir_all(&proj_skill).expect("mkdir proj skill");
+        fs::write(
+            proj_skill.join("SKILL.md"),
+            "---\nname: diag-demo\ndescription: Demo project skill\n---\nBody\n",
+        )
+        .expect("write skill");
+
+        let mgr = SkillsManager::new(&hub_home);
+        let with_proj = mgr
+            .scan_skills_with_project(Some(&project_root))
+            .expect("scan with project");
+        assert!(with_proj
+            .skills
+            .iter()
+            .any(|s| s.name == "diag-demo" && s.source == "project" && s.enabled));
+
+        let global_snap = mgr.scan_skills().expect("scan global");
+        assert!(!global_snap.skills.iter().any(|s| s.name == "diag-demo"));
+        assert!(mgr.load_config().expect("load cfg").extra_dirs.is_empty());
+        assert!(!mgr.config_path().exists());
 
         let _ = fs::remove_dir_all(&tmp);
     }

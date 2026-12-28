@@ -377,6 +377,7 @@ fn collect_skill_instructions(
     assistant: &hub_assistant::AssistantService,
     explicit_names: &[String],
     message: &str,
+    project_root: Option<&FsPath>,
 ) -> Option<String> {
     let mut wanted = std::collections::BTreeSet::new();
     for n in explicit_names {
@@ -385,22 +386,19 @@ fn collect_skill_instructions(
             wanted.insert(t.to_ascii_lowercase());
         }
     }
-    for tok in message.split_whitespace() {
-        if let Some(rest) = tok.strip_prefix('$') {
-            let name: String = rest
-                .chars()
-                .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
-                .collect();
-            let clean = name.trim_end_matches('.').to_ascii_lowercase();
-            if !clean.is_empty() {
-                wanted.insert(clean);
-            }
+    for mention in hub_protocol::extract_explicit_skill_mentions_assistant(message) {
+        let clean = mention.trim().to_ascii_lowercase();
+        if !clean.is_empty() {
+            wanted.insert(clean);
         }
     }
     if wanted.is_empty() {
         return None;
     }
-    let snap = assistant.skills().scan_skills().ok()?;
+    let snap = assistant
+        .skills()
+        .scan_skills_with_project(project_root)
+        .ok()?;
     let mut blocks = Vec::new();
     for sk in snap.skills {
         if !sk.enabled {
@@ -1099,8 +1097,6 @@ pub async fn admin_assistant_chat_send(
             );
         }
 
-        let skill_instructions =
-            collect_skill_instructions(&state.assistant, &req.skill_names, &msg);
         let (tool_tx, mut tool_rx) = mpsc::unbounded_channel::<AssistantTurnEvent>();
         let desk_attachments = Arc::new(Mutex::new(Vec::<ChatAttachment>::new()));
         let builtin_tools = Arc::new(DesktopBuiltinTools::new(
@@ -1241,6 +1237,13 @@ pub async fn admin_assistant_chat_send(
         } else {
             None
         };
+
+        let skill_instructions = collect_skill_instructions(
+            &state.assistant,
+            &req.skill_names,
+            &msg,
+            workspace_override.as_deref(),
+        );
 
         let (ref_context, ref_atts) = collect_referenced_context(
             workspace_override.as_deref(),

@@ -4,7 +4,7 @@
 
 use crate::schema::{hub_error_to_http, AdminActionResponse, OpenAiErrorEnvelope};
 use crate::ApiAppState;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use hub_assistant::{
@@ -1032,15 +1032,39 @@ pub async fn admin_update_personalization(
     }
 }
 
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ListSkillsQuery {
+    #[serde(default)]
+    pub project_id: Option<String>,
+}
+
 #[utoipa::path(
     get,
     path = "/admin/skills",
+    params(
+        ("projectId" = Option<String>, Query, description = "ID dự án đang mở để quét tạm thời skill nội bộ mà không ghi vào cấu hình toàn cục")
+    ),
     security(("BearerAuth" = [])),
     responses((status = 200, body = SkillsSnapshotDto))
 )]
-pub async fn admin_list_skills(State(state): State<ApiAppState>) -> Response {
+pub async fn admin_list_skills(
+    State(state): State<ApiAppState>,
+    Query(query): Query<ListSkillsQuery>,
+) -> Response {
+    let project_root = query
+        .project_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|pid| {
+            let store = state.assistant.store()?;
+            let proj = store.get_project(pid).ok().flatten()?;
+            let path = std::path::PathBuf::from(&proj.root_path);
+            (path.is_dir() && !hub_assistant::local_tools::is_path_denied(&path)).then_some(path)
+        });
     let mgr = state.assistant.skills();
-    match mgr.scan_skills() {
+    match mgr.scan_skills_with_project(project_root.as_deref()) {
         Ok(snap) => {
             let preview = mgr.build_prompt_preview(&snap);
             Json(SkillsSnapshotDto::from_snapshot(snap, preview)).into_response()

@@ -2537,6 +2537,7 @@ impl AssistantService {
         let active_project_name = resolved_project_workspace
             .as_ref()
             .and_then(|(n, _)| n.clone());
+        let active_project_root = resolved_project_workspace.as_ref().map(|(_, p)| p.clone());
         let workspace = resolved_project_workspace
             .map(|(_, p)| p)
             .unwrap_or_else(|| local_tools::resolve_assistant_workspace(&self.hub_home));
@@ -2875,6 +2876,7 @@ impl AssistantService {
                             retain_surface: true,
                             raw_passthrough: false,
                             client_type: TurnClientType::Assistant,
+                            project_root: active_project_root.clone(),
                         },
                         None,
                     )
@@ -3643,6 +3645,7 @@ impl AssistantService {
                                         retain_surface: true,
                                         raw_passthrough: false,
                                         client_type: TurnClientType::Assistant,
+                                        project_root: active_project_root.clone(),
                                     },
                                     None,
                                 )

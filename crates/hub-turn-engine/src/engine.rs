@@ -195,6 +195,7 @@ pub struct TurnExecutionRequest {
     pub retain_surface: bool,
     pub raw_passthrough: bool,
     pub client_type: TurnClientType,
+    pub project_root: Option<std::path::PathBuf>,
 }
 
 /// Kết quả hoàn tất một turn.
@@ -2207,8 +2208,9 @@ impl WebTurnEngine {
                             crate::prompt_context::is_assistant_skills_enabled(hub_home);
                         let (avail_skills, sel_skills_text, avail_digest, sel_digest) =
                             if assistant_skills_enabled && !req.normalized.structured_json_output {
-                                crate::prompt_context::load_assistant_skills_context(
+                                crate::prompt_context::load_assistant_skills_context_for_project(
                                     hub_home,
+                                    req.project_root.as_deref(),
                                     req.normalized.latest_user_instruction.as_deref(),
                                     assistant_max_chars,
                                 )
@@ -3113,8 +3115,9 @@ impl WebTurnEngine {
                                                 &req.normalized.tools,
                                             )
                                         } else {
-                                            crate::prompt_context::describe_assistant_skills_payload(
+                                            crate::prompt_context::describe_assistant_skills_payload_for_project(
                                                 self.telemetry.hub_home(),
+                                                req.project_root.as_deref(),
                                                 &call.arguments,
                                             )
                                         };
@@ -3968,6 +3971,7 @@ mod tests {
                     reasoning_effort: None,
                     retain_surface: true,
                     raw_passthrough: false,
+                    project_root: None,
                     client_type: TurnClientType::Api,
                 },
                 None,
@@ -4023,6 +4027,7 @@ mod tests {
                     reasoning_effort: None,
                     retain_surface: true,
                     raw_passthrough: false,
+                    project_root: None,
                     client_type: TurnClientType::Api,
                 },
                 None,
@@ -4077,6 +4082,7 @@ mod tests {
                     reasoning_effort: None,
                     retain_surface: false,
                     raw_passthrough: false,
+                    project_root: None,
                     client_type: TurnClientType::Api,
                 },
                 None,
@@ -4244,6 +4250,7 @@ mod tests {
             reasoning_effort: None,
             retain_surface: false,
             raw_passthrough: false,
+            project_root: None,
             client_type: TurnClientType::Codex,
         };
 
@@ -4309,6 +4316,7 @@ mod tests {
             reasoning_effort: None,
             retain_surface: false,
             raw_passthrough: false,
+            project_root: None,
             client_type: TurnClientType::Api,
         };
 
@@ -4446,6 +4454,7 @@ mod tests {
                     reasoning_effort: None,
                     retain_surface: true,
                     raw_passthrough: false,
+                    project_root: None,
                     client_type: TurnClientType::Codex,
                 },
                 None,
@@ -4670,6 +4679,7 @@ mod tests {
                     reasoning_effort: None,
                     retain_surface: true,
                     raw_passthrough: false,
+                    project_root: None,
                     client_type: TurnClientType::Assistant,
                 },
                 None,
@@ -4735,6 +4745,7 @@ mod tests {
                         reasoning_effort: None,
                         retain_surface: true,
                         raw_passthrough: false,
+                    project_root: None,
                         client_type: TurnClientType::Assistant,
                     },
                     None,
@@ -4805,6 +4816,7 @@ mod tests {
                     reasoning_effort: None,
                     retain_surface: true,
                     raw_passthrough: false,
+                    project_root: None,
                     client_type: TurnClientType::Assistant,
                 },
                 None,
@@ -4872,6 +4884,7 @@ mod tests {
                     reasoning_effort: None,
                     retain_surface: true,
                     raw_passthrough: false,
+                    project_root: None,
                     client_type: TurnClientType::Assistant,
                 },
                 None,
@@ -4902,6 +4915,7 @@ mod tests {
                     reasoning_effort: None,
                     retain_surface: true,
                     raw_passthrough: false,
+                    project_root: None,
                     client_type: TurnClientType::Assistant,
                 },
                 None,
@@ -4970,6 +4984,7 @@ mod tests {
                     reasoning_effort: None,
                     retain_surface: true,
                     raw_passthrough: false,
+                    project_root: None,
                     client_type: TurnClientType::Assistant,
                 },
                 None,
@@ -5066,6 +5081,7 @@ mod tests {
                     reasoning_effort: None,
                     retain_surface: true,
                     raw_passthrough: false,
+                    project_root: None,
                     client_type: TurnClientType::Assistant,
                 },
                 None,
@@ -5139,6 +5155,7 @@ mod tests {
                     reasoning_effort: None,
                     retain_surface: true,
                     raw_passthrough: false,
+                    project_root: None,
                     client_type: TurnClientType::Assistant,
                 },
                 None,
@@ -5256,6 +5273,7 @@ mod tests {
                     reasoning_effort: None,
                     retain_surface: true,
                     raw_passthrough: false,
+                    project_root: None,
                     client_type: TurnClientType::Assistant,
                 },
                 None,
@@ -5418,6 +5436,7 @@ mod tests {
                     reasoning_effort: None,
                     retain_surface: true,
                     raw_passthrough: false,
+                    project_root: None,
                     client_type: TurnClientType::Assistant,
                 },
                 None,
@@ -5537,6 +5556,7 @@ mod tests {
                     reasoning_effort: None,
                     retain_surface: true,
                     raw_passthrough: false,
+                    project_root: None,
                     client_type: TurnClientType::Assistant,
                 },
                 None,
@@ -5568,6 +5588,7 @@ mod tests {
                     reasoning_effort: None,
                     retain_surface: true,
                     raw_passthrough: false,
+                    project_root: None,
                     client_type: TurnClientType::Assistant,
                 },
                 None,
@@ -5609,6 +5630,7 @@ mod tests {
                     reasoning_effort: None,
                     retain_surface: true,
                     raw_passthrough: false,
+                    project_root: None,
                     client_type: TurnClientType::Assistant,
                 },
                 None,
@@ -5727,6 +5749,7 @@ mod tests {
                     reasoning_effort: None,
                     retain_surface: true,
                     raw_passthrough: false,
+                    project_root: None,
                     client_type: TurnClientType::Assistant,
                 },
                 None,
@@ -5750,6 +5773,7 @@ mod tests {
                     reasoning_effort: None,
                     retain_surface: true,
                     raw_passthrough: false,
+                    project_root: None,
                     client_type: TurnClientType::Assistant,
                 },
                 None,
@@ -5782,6 +5806,7 @@ mod tests {
                     reasoning_effort: None,
                     retain_surface: true,
                     raw_passthrough: false,
+                    project_root: None,
                     client_type: TurnClientType::Assistant,
                 },
                 None,
@@ -5806,6 +5831,7 @@ mod tests {
                     reasoning_effort: None,
                     retain_surface: true,
                     raw_passthrough: false,
+                    project_root: None,
                     client_type: TurnClientType::Assistant,
                 },
                 None,
@@ -6060,6 +6086,7 @@ mod tests {
                     reasoning_effort: None,
                     retain_surface: true,
                     raw_passthrough: false,
+                    project_root: None,
                     client_type: TurnClientType::Assistant,
                 },
                 None,
@@ -6189,6 +6216,7 @@ mod tests {
                     reasoning_effort: None,
                     retain_surface: true,
                     raw_passthrough: false,
+                    project_root: None,
                     client_type: TurnClientType::Assistant,
                 },
                 None,

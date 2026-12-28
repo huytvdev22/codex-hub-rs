@@ -20,6 +20,7 @@ const MAX_CODEX_SKILLS_IN_PROMPT: usize = 25;
 const MAX_SKILL_BODY_CHARS: usize = 4_000;
 const MAX_SCAN_DEPTH: usize = 3;
 const MAX_SKILLS_PER_DIR: usize = 200;
+const PROJECT_SKILL_REL_DIRS: &[&str] = &[".agents/skills", ".agent/skills", ".claude/skills"];
 
 const IGNORED_SKILL_DIR_NAMES: &[&str] = &[
     ".git",
@@ -141,11 +142,12 @@ fn normalize_path_key_local(p: &Path) -> String {
 
 fn source_priority_rank(source: &str) -> u8 {
     match source {
-        "workspace" => 0,
-        "hub" => 1,
-        "custom" => 2,
-        "codex" => 3,
-        _ => 4,
+        "project" => 0,
+        "workspace" => 1,
+        "hub" => 2,
+        "custom" => 3,
+        "codex" => 4,
+        _ => 5,
     }
 }
 
@@ -203,16 +205,41 @@ fn collect_skill_files_recursive(
 }
 
 /// Quét skills thống nhất (đệ quy 3 tầng) theo đúng thứ tự ưu tiên:
-/// `workspace` (`~/CodexAssistant/skills`) > `hub` (`<hub_home>/skills`) > `custom` (`extra_dirs`) > `codex` (`~/.codex/skills`).
+/// `project` (`<project_root>/.agents/skills`, `.agent/skills`, `.claude/skills`, tạm thời trong RAM)
+/// > `workspace` (`~/CodexAssistant/skills`) > `hub` (`<hub_home>/skills`) > `custom` (`extra_dirs`) > `codex` (`~/.codex/skills`).
 pub fn scan_unified_skills(hub_home: &Path, include_system: bool) -> Vec<UnifiedScannedSkill> {
-    let home = dirs::home_dir();
-    scan_unified_skills_with_home(hub_home, home.as_deref(), include_system)
+    scan_unified_skills_with_project(hub_home, None, include_system)
 }
 
-/// Bản deterministic phục vụ test có thể truyền `home_dir` tùy ý.
+/// Quét skills thống nhất kèm skill tạm thời của dự án đang mở (KHÔNG ghi vào `skills-config.json`).
+pub fn scan_unified_skills_with_project(
+    hub_home: &Path,
+    project_root: Option<&Path>,
+    include_system: bool,
+) -> Vec<UnifiedScannedSkill> {
+    let home = dirs::home_dir();
+    scan_unified_skills_with_home_and_project(
+        hub_home,
+        home.as_deref(),
+        project_root,
+        include_system,
+    )
+}
+
+/// Bản deterministic phục vụ test có thể truyền `home_dir` tùy ý (không gắn project).
 pub fn scan_unified_skills_with_home(
     hub_home: &Path,
     home_dir: Option<&Path>,
+    include_system: bool,
+) -> Vec<UnifiedScannedSkill> {
+    scan_unified_skills_with_home_and_project(hub_home, home_dir, None, include_system)
+}
+
+/// Bản deterministic phục vụ test có thể truyền cả `home_dir` và `project_root`.
+pub fn scan_unified_skills_with_home_and_project(
+    hub_home: &Path,
+    home_dir: Option<&Path>,
+    project_root: Option<&Path>,
     include_system: bool,
 ) -> Vec<UnifiedScannedSkill> {
     let cfg: SkillsConfigRaw = fs::read_to_string(hub_home.join(SKILLS_CONFIG_FILE))
@@ -228,6 +255,14 @@ pub fn scan_unified_skills_with_home(
         .collect();
 
     let mut roots: Vec<(PathBuf, &str)> = Vec::new();
+    if let Some(proj_root) = project_root.filter(|p| p.is_dir()) {
+        for rel in PROJECT_SKILL_REL_DIRS {
+            let candidate = proj_root.join(rel);
+            if candidate.is_dir() {
+                roots.push((candidate, "project"));
+            }
+        }
+    }
     if let Some(ws_dir) = resolve_assistant_workspace_skills_dir(home_dir) {
         roots.push((ws_dir, "workspace"));
     }
@@ -288,9 +323,13 @@ pub fn scan_unified_skills_with_home(
                     continue;
                 }
             }
-            let enabled = !disabled.contains(&id)
-                && !disabled.contains(&name)
-                && !disabled_lower.contains(&name_lower);
+            let enabled = if source == "project" {
+                true
+            } else {
+                !disabled.contains(&id)
+                    && !disabled.contains(&name)
+                    && !disabled_lower.contains(&name_lower)
+            };
             out.push(UnifiedScannedSkill {
                 id,
                 name,
@@ -596,19 +635,52 @@ pub fn load_assistant_skills_context(
     latest_user_instruction: Option<&str>,
     max_prompt_chars: usize,
 ) -> (Vec<AssistantSkillEntry>, Option<String>, String, String) {
-    let home = dirs::home_dir();
-    load_assistant_skills_context_with_home(
+    load_assistant_skills_context_for_project(
         hub_home,
-        home.as_deref(),
+        None,
         latest_user_instruction,
         max_prompt_chars,
     )
 }
 
-/// Bản deterministic cho unit test có thể chỉ định `home_dir`.
+/// Nạp danh mục skills cho Assistant kèm skill tạm thời của dự án đang mở (không ghi vào global).
+pub fn load_assistant_skills_context_for_project(
+    hub_home: &Path,
+    project_root: Option<&Path>,
+    latest_user_instruction: Option<&str>,
+    max_prompt_chars: usize,
+) -> (Vec<AssistantSkillEntry>, Option<String>, String, String) {
+    let home = dirs::home_dir();
+    load_assistant_skills_context_with_home_and_project(
+        hub_home,
+        home.as_deref(),
+        project_root,
+        latest_user_instruction,
+        max_prompt_chars,
+    )
+}
+
+/// Bản deterministic cho unit test có thể chỉ định `home_dir` (không gắn project).
 pub fn load_assistant_skills_context_with_home(
     hub_home: &Path,
     home_dir: Option<&Path>,
+    latest_user_instruction: Option<&str>,
+    max_prompt_chars: usize,
+) -> (Vec<AssistantSkillEntry>, Option<String>, String, String) {
+    load_assistant_skills_context_with_home_and_project(
+        hub_home,
+        home_dir,
+        None,
+        latest_user_instruction,
+        max_prompt_chars,
+    )
+}
+
+/// Bản deterministic cho unit test có thể chỉ định cả `home_dir` và `project_root`.
+pub fn load_assistant_skills_context_with_home_and_project(
+    hub_home: &Path,
+    home_dir: Option<&Path>,
+    project_root: Option<&Path>,
     latest_user_instruction: Option<&str>,
     max_prompt_chars: usize,
 ) -> (Vec<AssistantSkillEntry>, Option<String>, String, String) {
@@ -616,7 +688,8 @@ pub fn load_assistant_skills_context_with_home(
         return (Vec::new(), None, String::new(), String::new());
     }
 
-    let scanned = scan_unified_skills_with_home(hub_home, home_dir, false);
+    let scanned =
+        scan_unified_skills_with_home_and_project(hub_home, home_dir, project_root, false);
     if scanned.is_empty() {
         return (Vec::new(), None, String::new(), String::new());
     }
@@ -714,20 +787,45 @@ pub fn describe_assistant_skills_payload(
     hub_home: &Path,
     args: &serde_json::Value,
 ) -> serde_json::Value {
-    let home = dirs::home_dir();
-    describe_assistant_skills_payload_with_home(hub_home, home.as_deref(), args)
+    describe_assistant_skills_payload_for_project(hub_home, None, args)
 }
 
-/// Bản deterministic cho unit test có thể chỉ định `home_dir`.
+/// Thực thi nội bộ `skills.describe` cho Assistant kèm skill tạm thời của dự án đang mở.
+pub fn describe_assistant_skills_payload_for_project(
+    hub_home: &Path,
+    project_root: Option<&Path>,
+    args: &serde_json::Value,
+) -> serde_json::Value {
+    let home = dirs::home_dir();
+    describe_assistant_skills_payload_with_home_and_project(
+        hub_home,
+        home.as_deref(),
+        project_root,
+        args,
+    )
+}
+
+/// Bản deterministic cho unit test có thể chỉ định `home_dir` (không gắn project).
 pub fn describe_assistant_skills_payload_with_home(
     hub_home: &Path,
     home_dir: Option<&Path>,
     args: &serde_json::Value,
 ) -> serde_json::Value {
+    describe_assistant_skills_payload_with_home_and_project(hub_home, home_dir, None, args)
+}
+
+/// Bản deterministic cho unit test có thể chỉ định cả `home_dir` và `project_root`.
+pub fn describe_assistant_skills_payload_with_home_and_project(
+    hub_home: &Path,
+    home_dir: Option<&Path>,
+    project_root: Option<&Path>,
+    args: &serde_json::Value,
+) -> serde_json::Value {
     if !is_assistant_skills_enabled(hub_home) {
         return serde_json::json!({ "count": 0, "skills": [], "disabled": true });
     }
-    let scanned = scan_unified_skills_with_home(hub_home, home_dir, false);
+    let scanned =
+        scan_unified_skills_with_home_and_project(hub_home, home_dir, project_root, false);
     let enabled: Vec<&UnifiedScannedSkill> = scanned.iter().filter(|s| s.enabled).collect();
 
     let names: Vec<String> = args
@@ -950,6 +1048,138 @@ mod tests {
         );
         assert_eq!(desc_off["count"], 0);
         assert_eq!(desc_off["disabled"], true);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn scans_project_skills_ephemerally_without_writing_global_config() {
+        let base = std::env::temp_dir().join(format!("codex-hub-proj-sk-{}", Uuid::new_v4()));
+        let hub_home = base.join("hub");
+        let fake_home = base.join("home");
+        let project_root = base.join("my-project");
+        fs::create_dir_all(&hub_home).expect("mkdir hub");
+
+        // Global hub skill trùng tên và đang bị disabled toàn cục.
+        write_skill(
+            &hub_home.join("skills"),
+            "diagnostics-analyzer",
+            "diagnostics-analyzer",
+            "Global disabled copy",
+            "Global body",
+        );
+        fs::write(
+            hub_home.join(SKILLS_CONFIG_FILE),
+            serde_json::json!({
+                "extraDirs": [],
+                "disabledSkills": ["diagnostics-analyzer"]
+            })
+            .to_string(),
+        )
+        .expect("write skills config");
+
+        // 3 chuẩn thư mục skill nội bộ trong project.
+        write_skill(
+            &project_root.join(".agents").join("skills"),
+            "diagnostics-analyzer",
+            "diagnostics-analyzer",
+            "Project diagnostics skill",
+            "Project diagnostics body",
+        );
+        write_skill(
+            &project_root.join(".agent").join("skills"),
+            "singular-agent-skill",
+            "singular-agent-skill",
+            "Singular agent skill",
+            "Singular body",
+        );
+        write_skill(
+            &project_root.join(".claude").join("skills"),
+            "claude-project-skill",
+            "claude-project-skill",
+            "Claude project skill",
+            "Claude body",
+        );
+
+        let before_cfg =
+            fs::read_to_string(hub_home.join(SKILLS_CONFIG_FILE)).expect("read cfg before");
+
+        let with_proj = scan_unified_skills_with_home_and_project(
+            &hub_home,
+            Some(&fake_home),
+            Some(&project_root),
+            false,
+        );
+        let diag = with_proj
+            .iter()
+            .find(|s| s.name == "diagnostics-analyzer")
+            .expect("diagnostics-analyzer present");
+        assert_eq!(diag.source, "project");
+        assert!(
+            diag.enabled,
+            "project skill must stay enabled despite global disable"
+        );
+        assert!(with_proj
+            .iter()
+            .any(|s| s.name == "singular-agent-skill" && s.source == "project" && s.enabled));
+        assert!(with_proj
+            .iter()
+            .any(|s| s.name == "claude-project-skill" && s.source == "project" && s.enabled));
+
+        // Zero leak: global scan không chứa skill project, config file không đổi.
+        let global_only = scan_unified_skills_with_home(&hub_home, Some(&fake_home), false);
+        assert!(!global_only.iter().any(|s| s.source == "project"));
+        let global_diag = global_only
+            .iter()
+            .find(|s| s.name == "diagnostics-analyzer")
+            .expect("global diag");
+        assert_eq!(global_diag.source, "hub");
+        assert!(!global_diag.enabled);
+        let after_cfg =
+            fs::read_to_string(hub_home.join(SKILLS_CONFIG_FILE)).expect("read cfg after");
+        assert_eq!(before_cfg, after_cfg);
+
+        // Nạp nội dung qua $mention và /mention + skills.describe.
+        let (_avail, sel_dollar, _, _) = load_assistant_skills_context_with_home_and_project(
+            &hub_home,
+            Some(&fake_home),
+            Some(&project_root),
+            Some("Dùng $diagnostics-analyzer nhé"),
+            36_000,
+        );
+        assert!(sel_dollar
+            .unwrap_or_default()
+            .contains("Project diagnostics body"));
+
+        let (_avail, sel_slash, _, _) = load_assistant_skills_context_with_home_and_project(
+            &hub_home,
+            Some(&fake_home),
+            Some(&project_root),
+            Some("/diagnostics-analyzer kiểm tra giúp"),
+            36_000,
+        );
+        assert!(sel_slash
+            .unwrap_or_default()
+            .contains("Project diagnostics body"));
+
+        let desc_proj = describe_assistant_skills_payload_with_home_and_project(
+            &hub_home,
+            Some(&fake_home),
+            Some(&project_root),
+            &serde_json::json!({ "names": ["diagnostics-analyzer"] }),
+        );
+        assert!(desc_proj["skills"][0]["body"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("Project diagnostics body"));
+
+        let desc_none = describe_assistant_skills_payload_with_home_and_project(
+            &hub_home,
+            Some(&fake_home),
+            None,
+            &serde_json::json!({ "names": ["diagnostics-analyzer"] }),
+        );
+        assert_eq!(desc_none["count"], 0);
 
         let _ = fs::remove_dir_all(&base);
     }

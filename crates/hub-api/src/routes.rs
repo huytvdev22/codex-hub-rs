@@ -1392,6 +1392,7 @@ pub(crate) async fn execute_responses_flow(
         retain_surface: true,
         raw_passthrough,
         client_type,
+        project_root: None,
     };
 
     if !is_stream {

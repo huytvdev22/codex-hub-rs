@@ -112,7 +112,8 @@ export function extractMentionedSkills(
 export function formatSkillSourceLabel(sk: SkillMentionItem): string {
   const src = (sk.source || "").toLowerCase();
   if (sk.bundled || src.includes("bundled")) return "Built-in";
-  if (src.includes("project") || src.includes("workspace")) return "Workspace";
+  if (src === "project" || src.includes("project")) return "Project";
+  if (src.includes("workspace")) return "Workspace";
   return "Local file";
 }
 
