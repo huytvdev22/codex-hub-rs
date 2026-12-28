@@ -666,6 +666,13 @@ export const hubApi = {
     }),
   runDoctor: () => request<DoctorReport>("/admin/doctor"),
   listMcp: () => request<{ data: McpServer[] }>("/admin/mcp"),
+  listSystemMcp: () => request<{ data: SystemMcpServer[] }>("/admin/mcp/system"),
+  updateSystemMcp: (id: string, enabled: boolean) =>
+    request<{ data: SystemMcpServer[] }>("/admin/mcp/system", {
+      method: "PUT",
+      body: JSON.stringify({ id, enabled }),
+    }),
+  checkMcpEnv: () => request<McpEnvCheck>("/admin/mcp/env-check"),
   upsertMcp: (server: McpServer) =>
     request<McpServer>("/admin/mcp", { method: "POST", body: JSON.stringify(server) }),
   deleteMcp: (name: string) =>
@@ -1059,6 +1066,32 @@ export interface AssistantMemoryFiles {
 export interface McpToolSummary {
   name: string;
   description: string;
+}
+
+export interface SystemMcpTool {
+  name: string;
+  description: string;
+}
+
+export interface SystemMcpServer {
+  id: string;
+  name: string;
+  description: string;
+  enabled: boolean;
+  tools: SystemMcpTool[];
+}
+
+export interface McpEnvToolStatus {
+  available: boolean;
+  version?: string | null;
+}
+
+export interface McpEnvCheck {
+  platform: string;
+  node: McpEnvToolStatus;
+  npx: McpEnvToolStatus;
+  uvx: McpEnvToolStatus;
+  git: McpEnvToolStatus;
 }
 
 export interface McpCachedInspect {

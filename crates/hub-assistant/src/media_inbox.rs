@@ -101,6 +101,14 @@ pub fn mime_to_extension(mime: &str) -> &'static str {
         "gif"
     } else if lower.contains("png") {
         "png"
+    } else if lower.contains("wav") {
+        "wav"
+    } else if lower.contains("mpeg") || lower.contains("mp3") {
+        "mp3"
+    } else if lower.contains("ogg") {
+        "ogg"
+    } else if lower.contains("flac") {
+        "flac"
     } else {
         "bin"
     }
@@ -189,6 +197,54 @@ pub fn save_desktop_image_to_inbox(
         detail: None,
     };
     Ok((chat_att, norm))
+}
+
+/// Lưu bytes media được sinh nội bộ (ví dụ ảnh Gemini Image / audio AI Studio TTS)
+/// vào `~/.codex-hub/assistant-inbox/YYYY-MM-DD/` với quyền `0600` (thư mục `0700`).
+pub fn save_generated_bytes_in_inbox(
+    hub_home: &Path,
+    suggested_name: &str,
+    mime_type: &str,
+    bytes: &[u8],
+    caption: Option<String>,
+    kind: &str,
+) -> Result<(ChatAttachment, PathBuf), String> {
+    if bytes.is_empty() {
+        return Err("Dữ liệu media sinh ra rỗng (0 byte).".to_string());
+    }
+    if bytes.len() as u64 > MAX_INBOX_DOC_BYTES {
+        return Err(format!(
+            "Tệp media vượt quá giới hạn 50 MiB ({} bytes).",
+            bytes.len()
+        ));
+    }
+    let day = format_vn_date_now();
+    let root = inbox_root(hub_home);
+    let day_dir = root.join(&day);
+    ensure_private_dir(&day_dir).map_err(|e| format!("Không tạo được thư mục inbox: {e}"))?;
+
+    let ext = mime_to_extension(mime_type);
+    let fallback = format!("{kind}.{ext}");
+    let safe_name = sanitize_file_name(suggested_name, &fallback);
+    let final_name = if Path::new(&safe_name).extension().is_some() {
+        safe_name
+    } else {
+        format!("{safe_name}.{ext}")
+    };
+    let stored_name = format!("{}_{}", unix_now_ms(), final_name);
+    let dest = day_dir.join(&stored_name);
+    atomic_write_private_file(&dest, bytes).map_err(|e| format!("Lỗi lưu media inbox: {e}"))?;
+
+    let rel = format!("{day}/{stored_name}");
+    let att = ChatAttachment {
+        relative_path: rel,
+        file_name: final_name,
+        kind: kind.to_string(),
+        mime_type: mime_type.to_string(),
+        caption,
+        size_bytes: bytes.len() as u64,
+    };
+    Ok((att, dest))
 }
 
 /// Sao chép hoặc đăng ký tệp cục bộ vào `~/.codex-hub/assistant-inbox/YYYY-MM-DD/`

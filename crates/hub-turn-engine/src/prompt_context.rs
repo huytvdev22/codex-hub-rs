@@ -147,7 +147,8 @@ fn source_priority_rank(source: &str) -> u8 {
         "hub" => 2,
         "custom" => 3,
         "codex" => 4,
-        _ => 5,
+        "builtin" => 5,
+        _ => 6,
     }
 }
 
@@ -278,6 +279,10 @@ pub fn scan_unified_skills_with_home_and_project(
         if codex_skills.is_dir() {
             roots.push((codex_skills, "codex"));
         }
+    }
+    let builtin_skills = hub_home.join("builtin-skills");
+    if builtin_skills.is_dir() {
+        roots.push((builtin_skills, "builtin"));
     }
 
     let mut out = Vec::new();
@@ -575,17 +580,65 @@ fn parse_skill_frontmatter(raw: &str, fallback_name: &str) -> (String, String) {
     let trimmed = raw.trim_start();
     if let Some(rest) = trimmed.strip_prefix("---") {
         if let Some((front, _)) = rest.split_once("\n---") {
-            for line in front.lines() {
-                let l = line.trim();
+            let lines: Vec<&str> = front.lines().collect();
+            let mut i = 0;
+            while i < lines.len() {
+                let raw_line = lines[i];
+                let l = raw_line.trim();
                 if let Some(v) = l.strip_prefix("name:") {
                     let val = v.trim().trim_matches('"').trim_matches('\'');
                     if !val.is_empty() {
                         name = val.to_string();
                     }
-                } else if let Some(v) = l.strip_prefix("description:") {
-                    let val = v.trim().trim_matches('"').trim_matches('\'');
-                    description = val.to_string();
+                    i += 1;
+                    continue;
                 }
+                if let Some(v) = l.strip_prefix("description:") {
+                    let val = v.trim();
+                    let is_folded = matches!(val, ">" | ">-" | ">+");
+                    let is_literal = matches!(val, "|" | "|-" | "|+");
+                    if is_folded || is_literal {
+                        let base_indent = raw_line.len() - raw_line.trim_start().len();
+                        let mut collected = Vec::new();
+                        let mut j = i + 1;
+                        while j < lines.len() {
+                            let next = lines[j];
+                            if next.trim().is_empty() {
+                                if is_literal {
+                                    collected.push(String::new());
+                                }
+                                j += 1;
+                                continue;
+                            }
+                            let next_indent = next.len() - next.trim_start().len();
+                            if next_indent <= base_indent {
+                                break;
+                            }
+                            collected.push(next.trim().to_string());
+                            j += 1;
+                        }
+                        let joined = if is_folded {
+                            collected
+                                .into_iter()
+                                .filter(|s| !s.is_empty())
+                                .collect::<Vec<_>>()
+                                .join(" ")
+                        } else {
+                            collected
+                                .into_iter()
+                                .filter(|s| !s.is_empty())
+                                .collect::<Vec<_>>()
+                                .join(" ")
+                        };
+                        description = joined.trim().to_string();
+                        i = j;
+                        continue;
+                    }
+                    description = val.trim_matches('"').trim_matches('\'').to_string();
+                    i += 1;
+                    continue;
+                }
+                i += 1;
             }
         }
     }
@@ -1180,6 +1233,88 @@ mod tests {
             &serde_json::json!({ "names": ["diagnostics-analyzer"] }),
         );
         assert_eq!(desc_none["count"], 0);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn parses_yaml_block_scalar_description_and_builtin_priority() {
+        let folded = "---\nname: diagnostics-analyzer\ndescription: >-\n  Tra cứu và phân tích nhanh\n  bản ghi Diagnostics của codex-hub-rs.\n---\n# Body\n";
+        let (name, desc) = parse_skill_frontmatter(folded, "fallback");
+        assert_eq!(name, "diagnostics-analyzer");
+        assert_eq!(
+            desc,
+            "Tra cứu và phân tích nhanh bản ghi Diagnostics của codex-hub-rs."
+        );
+
+        let literal = "---\nname: multi\ndescription: |\n  Dòng 1.\n  Dòng 2.\n---\n# Body\n";
+        let (_, desc_lit) = parse_skill_frontmatter(literal, "fallback");
+        assert_eq!(desc_lit, "Dòng 1. Dòng 2.");
+
+        let base = std::env::temp_dir().join(format!("codex-hub-builtin-sk-{}", Uuid::new_v4()));
+        let hub_home = base.join("hub");
+        let fake_home = base.join("home");
+        write_skill(
+            &hub_home.join("builtin-skills"),
+            "skill-creator",
+            "skill-creator",
+            "Builtin skill creator",
+            "Builtin body",
+        );
+        write_skill(
+            &hub_home.join("builtin-skills"),
+            "codebase-reviewer",
+            "codebase-reviewer",
+            "Builtin reviewer",
+            "Builtin reviewer body",
+        );
+        write_skill(
+            &hub_home.join("builtin-skills"),
+            "disabled-builtin",
+            "disabled-builtin",
+            "Disabled builtin",
+            "Disabled body",
+        );
+        // User skill trong ~/.codex-hub/skills/ override builtin skill cùng tên.
+        write_skill(
+            &hub_home.join("skills"),
+            "skill-creator",
+            "skill-creator",
+            "User override creator",
+            "User body",
+        );
+        fs::write(
+            hub_home.join(SKILLS_CONFIG_FILE),
+            serde_json::json!({
+                "extraDirs": [],
+                "disabledSkills": ["builtin:disabled-builtin"]
+            })
+            .to_string(),
+        )
+        .expect("write cfg");
+
+        let scanned = scan_unified_skills_with_home(&hub_home, Some(&fake_home), false);
+        let creator = scanned
+            .iter()
+            .find(|s| s.name == "skill-creator")
+            .expect("creator");
+        assert_eq!(creator.source, "hub");
+        assert_eq!(creator.description, "User override creator");
+        assert!(creator.enabled);
+
+        let reviewer = scanned
+            .iter()
+            .find(|s| s.name == "codebase-reviewer")
+            .expect("reviewer");
+        assert_eq!(reviewer.source, "builtin");
+        assert!(reviewer.enabled);
+
+        let dis = scanned
+            .iter()
+            .find(|s| s.name == "disabled-builtin")
+            .expect("disabled builtin");
+        assert_eq!(dis.source, "builtin");
+        assert!(!dis.enabled);
 
         let _ = fs::remove_dir_all(&base);
     }

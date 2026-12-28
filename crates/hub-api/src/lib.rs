@@ -558,6 +558,15 @@ pub fn build_router(state: ApiAppState) -> Router {
             post(ecosystem_routes::admin_mcp_oauth_logout),
         )
         .route(
+            ecosystem_routes::ROUTE_ADMIN_MCP_SYSTEM,
+            get(ecosystem_routes::admin_list_system_mcp)
+                .put(ecosystem_routes::admin_update_system_mcp),
+        )
+        .route(
+            ecosystem_routes::ROUTE_ADMIN_MCP_ENV_CHECK,
+            get(ecosystem_routes::admin_check_mcp_env),
+        )
+        .route(
             ROUTE_ADMIN_PERSONALIZATION,
             get(ecosystem_routes::admin_get_personalization)
                 .put(ecosystem_routes::admin_update_personalization),
@@ -2070,7 +2079,61 @@ mod tests {
             .as_array()
             .unwrap()
             .iter()
-            .any(|s| s["name"] == "codex-hub-bridge"));
+            .any(|s| s["name"] == "codex-hub-guide" && s["source"] == "builtin"));
+        assert!(snap["skills"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["name"] == "skill-creator" && s["source"] == "builtin"));
+
+        // System MCP list -> toggle off -> verify -> env-check
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(ecosystem_routes::ROUTE_ADMIN_MCP_SYSTEM)
+                    .header("authorization", auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let sys_list: Value = serde_json::from_str(&read_body_string(r).await).unwrap();
+        assert_eq!(sys_list["data"].as_array().unwrap().len(), 2);
+
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri(ecosystem_routes::ROUTE_ADMIN_MCP_SYSTEM)
+                    .header("authorization", auth)
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"id":"hub_media","enabled":false}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let sys_after: Value = serde_json::from_str(&read_body_string(r).await).unwrap();
+        assert_eq!(sys_after["data"][0]["id"], "hub_media");
+        assert_eq!(sys_after["data"][0]["enabled"], false);
+
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(ecosystem_routes::ROUTE_ADMIN_MCP_ENV_CHECK)
+                    .header("authorization", auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let env_json: Value = serde_json::from_str(&read_body_string(r).await).unwrap();
+        assert!(env_json["platform"].is_string());
 
         // Telegram pairing start -> status -> cancel
         let r = app

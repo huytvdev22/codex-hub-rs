@@ -20,6 +20,10 @@ const SUGGESTED_SKILL_PATHS: &[&str] = &[
     "~/.gemini/config/skills",
 ];
 
+const BUILTIN_VERSION_FILE: &str = ".builtin-version";
+
+include!(concat!(env!("OUT_DIR"), "/builtin_skills_gen.rs"));
+
 const IGNORED_DIR_NAMES: &[&str] = &[
     ".git",
     ".hg",
@@ -37,17 +41,6 @@ const IGNORED_DIR_NAMES: &[&str] = &[
     "target",
     "vendor",
     "__pycache__",
-];
-
-const BUNDLED_SKILLS: &[(&str, &str)] = &[
-    (
-        "codex-hub-bridge",
-        "---\nname: codex-hub-bridge\ndescription: Hướng dẫn điều phối Codex CLI qua cổng cục bộ codex-hub-rs.\n---\n\n# Codex Hub Bridge\n\nDùng `codex-hub doctor` để kiểm tra sức khỏe gateway và `codex-hub route status` để kiểm tra kết nối `~/.codex/config.toml`.\n",
-    ),
-    (
-        "codex-hub-mcp",
-        "---\nname: codex-hub-mcp\ndescription: Hướng dẫn kết nối các MCP server đi kèm (schedule, telegram, assistant-telegram).\n---\n\n# Codex Hub MCP\n\nChạy `codex-hub mcp schedule`, `codex-hub mcp telegram` hoặc `codex-hub mcp assistant-telegram` qua giao thức stdio JSON-RPC 2.0.\n",
-    ),
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -137,6 +130,10 @@ impl SkillsManager {
         self.hub_home.join("skills")
     }
 
+    pub fn builtin_skills_dir(&self) -> PathBuf {
+        self.hub_home.join("builtin-skills")
+    }
+
     pub fn config_path(&self) -> PathBuf {
         self.hub_home.join(SKILLS_CONFIG_FILE)
     }
@@ -169,7 +166,6 @@ impl SkillsManager {
         project_root: Option<&Path>,
     ) -> Result<SkillsSnapshot, HubError> {
         let cfg = self.load_config()?;
-        let bundled_names: BTreeSet<&str> = BUNDLED_SKILLS.iter().map(|(n, _)| *n).collect();
         let home = dirs::home_dir();
 
         let mut active_root_keys = BTreeSet::new();
@@ -179,6 +175,7 @@ impl SkillsManager {
             active_root_keys.insert(normalize_path_key(&ws_dir));
         }
         active_root_keys.insert(normalize_path_key(&self.bundled_dir()));
+        active_root_keys.insert(normalize_path_key(&self.builtin_skills_dir()));
         if let Some(ref h) = home {
             let codex_skills = h.join(".codex").join("skills");
             if codex_skills.is_dir() {
@@ -200,21 +197,14 @@ impl SkillsManager {
                 false,
             )
             .into_iter()
-            .map(|s| {
-                let slug = Path::new(&s.path)
-                    .parent()
-                    .and_then(|p| p.file_name())
-                    .map(|n| n.to_string_lossy().to_string())
-                    .unwrap_or_else(|| s.name.clone());
-                SkillItem {
-                    bundled: s.source == "hub" && bundled_names.contains(slug.as_str()),
-                    id: s.id,
-                    name: s.name,
-                    description: s.description,
-                    path: s.path.display().to_string(),
-                    source: s.source,
-                    enabled: s.enabled,
-                }
+            .map(|s| SkillItem {
+                bundled: s.source == "builtin",
+                id: s.id,
+                name: s.name,
+                description: s.description,
+                path: s.path.display().to_string(),
+                source: s.source,
+                enabled: s.enabled,
             })
             .collect();
 
@@ -287,6 +277,7 @@ impl SkillsManager {
 
         let mut allowed_keys = BTreeSet::new();
         allowed_keys.insert(normalize_path_key(&self.bundled_dir()));
+        allowed_keys.insert(normalize_path_key(&self.builtin_skills_dir()));
         if let Some(home) = dirs::home_dir() {
             if let Some(ws_dir) =
                 hub_turn_engine::prompt_context::resolve_assistant_workspace_skills_dir(Some(&home))
@@ -360,21 +351,66 @@ impl SkillsManager {
         self.scan_skills()
     }
 
-    /// Đồng bộ các bundled skills vào `~/.codex-hub/skills/<name>/SKILL.md`.
-    pub fn sync_bundled_skills(&self, overwrite: bool) -> Result<Vec<String>, HubError> {
-        let root = self.bundled_dir();
+    /// Tự động giải nén bộ built-in skills nhúng trong binary ra `~/.codex-hub/builtin-skills/`
+    /// theo marker `.builtin-version` (chạy đồng nhất trên Windows/macOS/Linux, không chạm `~/.codex-hub/skills/`).
+    pub fn sync_builtin_skills(&self, force: bool) -> Result<Vec<String>, HubError> {
+        let root = self.builtin_skills_dir();
         ensure_private_dir(&root)?;
+        let app_ver = env!("CARGO_PKG_VERSION");
+        let version_path = root.join(BUILTIN_VERSION_FILE);
+        let version_matches = fs::read_to_string(&version_path)
+            .ok()
+            .is_some_and(|v| v.trim() == app_ver);
+        let all_files_exist = EMBEDDED_BUILTIN_SKILLS.iter().all(|(rel, _)| {
+            let mut p = root.clone();
+            for part in rel.split('/') {
+                if !part.is_empty() {
+                    p.push(part);
+                }
+            }
+            p.is_file()
+        });
+        if !force && version_matches && all_files_exist {
+            return Ok(Vec::new());
+        }
+
         let mut written = Vec::new();
-        for (name, body) in BUNDLED_SKILLS {
-            let skill_dir = root.join(name);
-            ensure_private_dir(&skill_dir)?;
-            let target = skill_dir.join("SKILL.md");
-            if overwrite || !target.is_file() {
-                atomic_write_private_file(&target, body.as_bytes())?;
-                written.push((*name).to_string());
+        for (rel, bytes) in EMBEDDED_BUILTIN_SKILLS {
+            let mut target = root.clone();
+            for part in rel.split('/') {
+                if !part.is_empty() {
+                    target.push(part);
+                }
+            }
+            if let Some(parent) = target.parent() {
+                ensure_private_dir(parent)?;
+            }
+            atomic_write_private_file(&target, bytes)?;
+            written.push((*rel).to_string());
+        }
+
+        // Dọn các thư mục skill cũ không còn trong bản nhúng hiện tại (chỉ bên trong builtin-skills/).
+        let valid_slugs: BTreeSet<&str> = EMBEDDED_BUILTIN_SKILL_SLUGS.iter().copied().collect();
+        if let Ok(entries) = fs::read_dir(&root) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if !path.is_dir() {
+                    continue;
+                }
+                let name = entry.file_name().to_string_lossy().to_string();
+                if !valid_slugs.contains(name.as_str()) {
+                    let _ = fs::remove_dir_all(&path);
+                }
             }
         }
+
+        atomic_write_private_file(&version_path, app_ver.as_bytes())?;
         Ok(written)
+    }
+
+    /// Alias giữ tương thích cho API `/admin/skills/sync-bundled` và CLI.
+    pub fn sync_bundled_skills(&self, overwrite: bool) -> Result<Vec<String>, HubError> {
+        self.sync_builtin_skills(overwrite)
     }
 
     /// Xuất danh sách skill đang bật dạng `SkillCatalogEntry` cho `WebPromptCompiler`.
@@ -508,9 +544,9 @@ impl SkillsManager {
     /// Lưu trữ skill (chuyển sang `~/.codex-hub/skills/.archive/<name>-<ts>/`) — không xóa vĩnh viễn.
     pub fn delete_skill(&self, raw_name: &str) -> Result<String, String> {
         let name = validate_managed_skill_name(raw_name)?;
-        if BUNDLED_SKILLS.iter().any(|(b, _)| *b == name) {
+        if EMBEDDED_BUILTIN_SKILL_SLUGS.contains(&name.as_str()) {
             return Err(format!(
-                "Không thể xóa bundled skill `{name}`. Bạn có thể tắt nó trong Ecosystem → Skills."
+                "Không thể xóa system skill `{name}`. Bạn có thể tắt nó trong Ecosystem → Skills hoặc ghi đè bằng skill cùng tên."
             ));
         }
         let skill_dir = self.bundled_dir().join(&name);
@@ -661,21 +697,35 @@ mod tests {
     fn syncs_scans_nested_toggles_previews_and_guards_open_dir() {
         let tmp = std::env::temp_dir().join(format!("codex-hub-skills-{}", Uuid::new_v4()));
         let mgr = SkillsManager::new(&tmp);
-        let synced = mgr.sync_bundled_skills(false).expect("sync");
-        assert_eq!(synced.len(), 2);
+        let synced = mgr.sync_builtin_skills(false).expect("sync");
+        assert_eq!(synced.len(), EMBEDDED_BUILTIN_SKILLS.len());
+        // Chạy lần 2 idempotent theo .builtin-version -> không ghi lại file nào.
+        let resynced = mgr.sync_builtin_skills(false).expect("resync");
+        assert!(resynced.is_empty());
 
         let snap = mgr.scan_skills().expect("scan");
-        assert!(snap.skills.iter().any(|s| s.name == "codex-hub-bridge"));
-
-        let toggled = mgr
-            .toggle_skill("hub:codex-hub-bridge", false)
-            .expect("toggle off");
-        let bridge = toggled
+        assert!(snap
             .skills
             .iter()
-            .find(|s| s.id == "hub:codex-hub-bridge")
-            .expect("find bridge");
-        assert!(!bridge.enabled);
+            .any(|s| s.name == "skill-creator" && s.source == "builtin" && s.bundled));
+        assert!(snap
+            .skills
+            .iter()
+            .any(|s| s.name == "creative-media-studio" && s.source == "builtin" && s.bundled));
+        assert!(snap
+            .skills
+            .iter()
+            .any(|s| s.name == "codex-hub-guide" && s.source == "builtin" && s.bundled));
+
+        let toggled = mgr
+            .toggle_skill("builtin:codex-hub-guide", false)
+            .expect("toggle off");
+        let guide = toggled
+            .skills
+            .iter()
+            .find(|s| s.id == "builtin:codex-hub-guide")
+            .expect("find guide");
+        assert!(!guide.enabled);
 
         // Thư mục con lồng 2 tầng.
         let extra_dir = tmp.join("extra-skills");
@@ -694,15 +744,18 @@ mod tests {
 
         let preview = mgr.build_prompt_preview(&added);
         assert!(preview.contains("`demo-skill`"));
-        assert!(!preview.contains("`codex-hub-bridge`"));
+        assert!(!preview.contains("`codex-hub-guide`"));
 
         // Whitelist mở thư mục.
         assert!(mgr
             .resolve_allowed_open_dir(&nested_skill.display().to_string())
             .is_ok());
+        assert!(mgr
+            .resolve_allowed_open_dir(&mgr.builtin_skills_dir().display().to_string())
+            .is_ok());
         assert!(mgr.resolve_allowed_open_dir("/etc").is_err());
 
-        // Test create/patch/delete skill (archive).
+        // User skill trong ~/.codex-hub/skills/ không bị sync_builtin_skills đụng vào.
         let created = mgr
             .create_skill(
                 "daily-digest",
@@ -711,6 +764,13 @@ mod tests {
             )
             .expect("create skill");
         assert_eq!(created.source, "hub");
+        let _ = mgr.sync_builtin_skills(true).expect("force sync");
+        assert!(mgr
+            .bundled_dir()
+            .join("daily-digest")
+            .join("SKILL.md")
+            .is_file());
+
         let patched = mgr
             .patch_skill("daily-digest", "Bước 1", "Bước 1: Đọc RSS")
             .expect("patch skill");
@@ -718,7 +778,7 @@ mod tests {
             .expect("read")
             .contains("Đọc RSS"));
         assert!(mgr.create_skill("../escape", "bad", "body").is_err());
-        assert!(mgr.delete_skill("codex-hub-bridge").is_err());
+        assert!(mgr.delete_skill("codex-hub-guide").is_err());
         mgr.delete_skill("daily-digest").expect("archive skill");
         assert!(!mgr
             .scan_skills()

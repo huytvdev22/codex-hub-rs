@@ -293,39 +293,62 @@ impl McpToolCatalog {
 
     /// Gộp bộ công cụ nội bộ lên đầu catalog và che (shadow) các MCP server bên ngoài trùng vai trò.
     pub fn with_builtin_tools(&self, builtin: &dyn BuiltinToolProvider) -> McpToolCatalog {
-        let shadowed: std::collections::BTreeSet<String> = builtin
-            .shadowed_mcp_servers()
-            .into_iter()
-            .map(|s| s.trim().to_ascii_lowercase())
-            .filter(|s| !s.is_empty())
-            .collect();
+        self.merge_builtin_slices(&[builtin])
+    }
+
+    /// Gộp nhiều `BuiltinToolProvider` (ví dụ `assistant_desktop` + `hub_media` + `hub_web`).
+    pub fn with_builtin_providers(
+        &self,
+        providers: &[std::sync::Arc<dyn BuiltinToolProvider>],
+    ) -> McpToolCatalog {
+        let refs: Vec<&dyn BuiltinToolProvider> = providers.iter().map(|p| p.as_ref()).collect();
+        self.merge_builtin_slices(&refs)
+    }
+
+    fn merge_builtin_slices(&self, providers: &[&dyn BuiltinToolProvider]) -> McpToolCatalog {
+        let mut shadowed = std::collections::BTreeSet::new();
+        for builtin in providers {
+            for s in builtin.shadowed_mcp_servers() {
+                let clean = s.trim().to_ascii_lowercase();
+                if !clean.is_empty() {
+                    shadowed.insert(clean);
+                }
+            }
+        }
 
         let mut out = McpToolCatalog::default();
         let mut seen_names = std::collections::BTreeSet::new();
 
-        let builtin_schemas = builtin.tool_schemas();
-        let mut added_builtin = false;
-        for schema in builtin_schemas {
-            if out.tools_json.len() >= MAX_MCP_TOOLS_PER_TURN {
-                break;
+        for builtin in providers {
+            let builtin_schemas = builtin.tool_schemas();
+            let mut added_builtin = false;
+            for schema in builtin_schemas {
+                if out.tools_json.len() >= MAX_MCP_TOOLS_PER_TURN {
+                    break;
+                }
+                let Some(name) = schema
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                if seen_names.insert(name.to_string()) {
+                    out.tools_json.push(schema);
+                    added_builtin = true;
+                }
             }
-            let Some(name) = schema
-                .get("name")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            else {
-                continue;
-            };
-            if seen_names.insert(name.to_string()) {
-                out.tools_json.push(schema);
-                added_builtin = true;
-            }
-        }
-        if added_builtin {
-            let srv_name = builtin.server_name().trim();
-            if !srv_name.is_empty() {
-                out.active_servers.push(srv_name.to_string());
+            if added_builtin {
+                let srv_name = builtin.server_name().trim();
+                if !srv_name.is_empty()
+                    && !out
+                        .active_servers
+                        .iter()
+                        .any(|s| s.eq_ignore_ascii_case(srv_name))
+                {
+                    out.active_servers.push(srv_name.to_string());
+                }
             }
         }
 

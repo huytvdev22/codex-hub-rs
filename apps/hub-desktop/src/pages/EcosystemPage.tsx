@@ -26,17 +26,83 @@ import {
 import {
   ExternalMcpSource,
   hubApi,
+  McpEnvCheck,
   McpInspectResult,
   McpOAuthStatus,
   McpServer,
   McpToolSummary,
   PersonalizationConfig,
   SkillsSnapshot,
+  SystemMcpServer,
 } from "../lib/api";
 import { useI18n } from "../lib/i18n";
 
 type Tab = "mcp" | "personalization" | "skills";
-type SkillSourceFilter = "all" | "workspace" | "hub" | "codex" | "custom";
+type SkillSourceFilter = "all" | "builtin" | "workspace" | "hub" | "codex" | "custom";
+
+interface McpPresetDef {
+  id: string;
+  serverName: string;
+  label: string;
+  descVi: string;
+  descEn: string;
+  requires: "npx" | "uvx";
+  packageLabel: string;
+  commandUnix: string;
+  commandWin: string;
+  args: string[];
+}
+
+const MCP_PRESETS: McpPresetDef[] = [
+  {
+    id: "context7",
+    serverName: "context7",
+    label: "Context7 Docs",
+    descVi: "Tra cứu tài liệu thư viện/framework mới nhất theo phiên bản.",
+    descEn: "Fetch up-to-date library and framework documentation.",
+    requires: "npx",
+    packageLabel: "@upstash/context7-mcp",
+    commandUnix: "npx",
+    commandWin: "npx.cmd",
+    args: ["-y", "@upstash/context7-mcp"],
+  },
+  {
+    id: "playwright",
+    serverName: "playwright",
+    label: "Playwright Browser",
+    descVi: "Tự động hóa trình duyệt kiểm thử web, chụp ảnh màn hình và kiểm tra UI.",
+    descEn: "Automate browser testing, screenshots, and UI inspection.",
+    requires: "npx",
+    packageLabel: "@playwright/mcp@latest",
+    commandUnix: "npx",
+    commandWin: "npx.cmd",
+    args: ["-y", "@playwright/mcp@latest"],
+  },
+  {
+    id: "filesystem",
+    serverName: "filesystem",
+    label: "Filesystem",
+    descVi: "Đọc/ghi tệp trong thư mục dự án thông qua MCP chuẩn.",
+    descEn: "Read and write files in allowed directories via standard MCP.",
+    requires: "npx",
+    packageLabel: "@modelcontextprotocol/server-filesystem",
+    commandUnix: "npx",
+    commandWin: "npx.cmd",
+    args: ["-y", "@modelcontextprotocol/server-filesystem", "."],
+  },
+  {
+    id: "fetch",
+    serverName: "fetch",
+    label: "Fetch Official",
+    descVi: "MCP Fetch chuẩn từ Anthropic (nếu không muốn cài uvx, dùng Hub Web ở trên).",
+    descEn: "Official Anthropic Fetch MCP (use Hub Web above if uvx is not installed).",
+    requires: "uvx",
+    packageLabel: "mcp-server-fetch",
+    commandUnix: "uvx",
+    commandWin: "uvx",
+    args: ["mcp-server-fetch"],
+  },
+];
 
 interface KvRow {
   id: number;
@@ -339,6 +405,9 @@ export function EcosystemPage({
 
   // MCP state
   const [servers, setServers] = useState<McpServer[]>([]);
+  const [systemMcps, setSystemMcps] = useState<SystemMcpServer[]>([]);
+  const [mcpEnv, setMcpEnv] = useState<McpEnvCheck | null>(null);
+  const [installingPresetId, setInstallingPresetId] = useState<string | null>(null);
   const [externalSources, setExternalSources] = useState<ExternalMcpSource[]>([]);
   const [inspectMap, setInspectMap] = useState<Record<string, McpInspectResult>>({});
   const [testingName, setTestingName] = useState<string | null>(null);
@@ -375,13 +444,17 @@ export function EcosystemPage({
 
   const load = async () => {
     try {
-      const [mRes, extRes, pRes, sRes] = await Promise.all([
+      const [mRes, sysRes, envRes, extRes, pRes, sRes] = await Promise.all([
         hubApi.listMcp().catch(() => ({ data: [] })),
+        hubApi.listSystemMcp().catch(() => ({ data: [] })),
+        hubApi.checkMcpEnv().catch(() => null),
         hubApi.listExternalMcpSources().catch(() => ({ data: [] })),
         hubApi.getPersonalization().catch(() => null),
         hubApi.listSkills().catch(() => null),
       ]);
       setServers(mRes.data);
+      setSystemMcps(sysRes.data);
+      if (envRes) setMcpEnv(envRes);
       setExternalSources(extRes.data);
       if (pRes) setPers(pRes);
       if (sRes) setSkills(sRes);
@@ -679,6 +752,7 @@ export function EcosystemPage({
   const skillCounts = useMemo(() => {
     const counts: Record<SkillSourceFilter, number> = {
       all: 0,
+      builtin: 0,
       workspace: 0,
       hub: 0,
       codex: 0,
@@ -686,7 +760,13 @@ export function EcosystemPage({
     };
     for (const sk of skills?.skills ?? []) {
       counts.all += 1;
-      if (sk.source === "workspace" || sk.source === "hub" || sk.source === "codex" || sk.source === "custom") {
+      if (
+        sk.source === "builtin" ||
+        sk.source === "workspace" ||
+        sk.source === "hub" ||
+        sk.source === "codex" ||
+        sk.source === "custom"
+      ) {
         counts[sk.source] += 1;
       }
     }
@@ -860,6 +940,249 @@ export function EcosystemPage({
                   </button>
                 </div>
               </div>
+
+              {!mcpSearch.trim() && systemMcps.length > 0 && (
+                <div className="settings-section">
+                  <div className="settings-section-head">
+                    <div className="asst-section-title-group">
+                      <span className="settings-section-label">
+                        {isVi
+                          ? "System MCP (Built-in · Rust in-process)"
+                          : "System MCP (Built-in · Rust in-process)"}
+                      </span>
+                      <span className="badge eco-badge-system">0 dependency</span>
+                    </div>
+                    <span className="eco-head-note">
+                      {isVi
+                        ? "Tích hợp sẵn trên Windows / macOS / Linux — dùng ngay sau khi cài."
+                        : "Built into Windows / macOS / Linux — ready out of the box."}
+                    </span>
+                  </div>
+                  <div className="eco-flat-list">
+                    {systemMcps.map((sys) => (
+                      <div
+                        key={sys.id}
+                        className={`eco-mcp-item ${!sys.enabled ? "is-dim" : ""}`}
+                      >
+                        <div className="eco-mcp-row">
+                          <div className="eco-mcp-info">
+                            <div className="eco-mcp-title-line">
+                              <span className="eco-mcp-name">{sys.name}</span>
+                              <span className="badge eco-badge-system">System</span>
+                              <span className={`badge ${sys.enabled ? "ready" : "neutral"}`}>
+                                {sys.enabled
+                                  ? isVi
+                                    ? "Đang bật"
+                                    : "Enabled"
+                                  : isVi
+                                    ? "Đã tắt"
+                                    : "Disabled"}
+                              </span>
+                            </div>
+                            <div className="eco-skill-desc">{sys.description}</div>
+                            <div className="eco-sys-chips">
+                              {sys.tools.map((tl) => (
+                                <span
+                                  key={tl.name}
+                                  className="eco-sys-chip mono"
+                                  title={tl.description}
+                                >
+                                  {tl.name}
+                                </span>
+                              ))}
+                            </div>
+                          </div>
+                          <div className="eco-mcp-controls">
+                            <EcoToggle
+                              checked={sys.enabled}
+                              label={sys.name}
+                              onChange={async (next) => {
+                                try {
+                                  const res = await hubApi.updateSystemMcp(sys.id, next);
+                                  setSystemMcps(res.data);
+                                  notify(
+                                    `${sys.name}: ${
+                                      next
+                                        ? isVi
+                                          ? "đã bật"
+                                          : "enabled"
+                                        : isVi
+                                          ? "đã tắt"
+                                          : "disabled"
+                                    }`,
+                                  );
+                                } catch (e) {
+                                  notify((e as Error).message);
+                                }
+                              }}
+                            />
+                          </div>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {!mcpSearch.trim() && (
+                <div className="settings-section">
+                  <div className="settings-section-head">
+                    <div className="asst-section-title-group">
+                      <span className="settings-section-label">
+                        {isVi
+                          ? "Thư viện Preset MCP (Cài 1 chạm)"
+                          : "MCP Preset Catalog (1-click)"}
+                      </span>
+                    </div>
+                    {mcpEnv && (
+                      <span className="badge neutral">
+                        {mcpEnv.platform === "macos"
+                          ? "macOS"
+                          : mcpEnv.platform === "windows"
+                            ? "Windows"
+                            : mcpEnv.platform}
+                      </span>
+                    )}
+                  </div>
+                  {mcpEnv && (
+                    <div className="eco-env-bar">
+                      <span>{isVi ? "Môi trường máy:" : "Environment:"}</span>
+                      {(
+                        [
+                          ["node", mcpEnv.node],
+                          ["npx", mcpEnv.npx],
+                          ["uvx", mcpEnv.uvx],
+                          ["git", mcpEnv.git],
+                        ] as const
+                      ).map(([label, st]) => (
+                        <span
+                          key={label}
+                          className={`eco-env-pill mono ${st.available ? "is-ok" : "is-miss"}`}
+                          title={st.version ?? undefined}
+                        >
+                          {st.available ? "✓" : "⚠"} {label}
+                          {(() => {
+                            if (!st.available || !st.version) return "";
+                            const m = st.version.match(/v?\d+\.\d+(?:\.\d+)?/);
+                            return m ? ` ${m[0]}` : "";
+                          })()}
+                        </span>
+                      ))}
+                      {!mcpEnv.npx.available && (
+                        <span className="eco-env-hint">
+                          {isVi
+                            ? "Cài Node.js LTS để mở khóa preset npx"
+                            : "Install Node.js LTS to enable npx presets"}
+                        </span>
+                      )}
+                    </div>
+                  )}
+                  <div className="eco-flat-list">
+                    {MCP_PRESETS.map((preset) => {
+                      const alreadyInstalled = servers.some(
+                        (s) => s.name.toLowerCase() === preset.serverName.toLowerCase(),
+                      );
+                      const runtimeReady =
+                        !mcpEnv ||
+                        (preset.requires === "npx"
+                          ? mcpEnv.npx.available
+                          : mcpEnv.uvx.available);
+                      const isWin = mcpEnv?.platform === "windows";
+                      const installing = installingPresetId === preset.id;
+                      return (
+                        <div key={preset.id} className="eco-mcp-item">
+                          <div className="eco-mcp-row">
+                            <div className="eco-mcp-info">
+                              <div className="eco-mcp-title-line">
+                                <span className="eco-mcp-name">{preset.label}</span>
+                                <span
+                                  className={`badge ${runtimeReady ? "neutral" : "warning"}`}
+                                >
+                                  {runtimeReady
+                                    ? preset.requires
+                                    : isVi
+                                      ? `Cần ${preset.requires}`
+                                      : `Needs ${preset.requires}`}
+                                </span>
+                              </div>
+                              <div className="eco-skill-desc">
+                                {isVi ? preset.descVi : preset.descEn}
+                              </div>
+                              <div className="eco-sys-chips">
+                                <span className="eco-sys-chip mono">{preset.packageLabel}</span>
+                              </div>
+                            </div>
+                            <div className="eco-mcp-controls">
+                              {alreadyInstalled ? (
+                                <span className="badge ready eco-preset-installed">
+                                  {isVi ? "Đã cài ✓" : "Installed ✓"}
+                                </span>
+                              ) : (
+                                <button
+                                  type="button"
+                                  className={`btn ${runtimeReady ? "primary" : ""}`}
+                                  disabled={!runtimeReady || installing}
+                                  title={
+                                    !runtimeReady
+                                      ? isVi
+                                        ? `Chưa tìm thấy ${preset.requires} trên máy`
+                                        : `${preset.requires} not found on this system`
+                                      : undefined
+                                  }
+                                  onClick={async () => {
+                                    setInstallingPresetId(preset.id);
+                                    try {
+                                      await hubApi.upsertMcp({
+                                        name: preset.serverName,
+                                        enabled: true,
+                                        transport: "stdio",
+                                        command: isWin ? preset.commandWin : preset.commandUnix,
+                                        args: preset.args,
+                                        cwd: null,
+                                        url: null,
+                                        bearerTokenEnvVar: null,
+                                        env: {},
+                                        headers: {},
+                                        policy: "ask",
+                                        timeoutSec: 15,
+                                        managedByHub: true,
+                                      });
+                                      notify(
+                                        isVi
+                                          ? `Đã cài preset ${preset.label} vào ~/.codex/config.toml`
+                                          : `Installed ${preset.label} into ~/.codex/config.toml`,
+                                      );
+                                      await load();
+                                    } catch (e) {
+                                      notify((e as Error).message);
+                                    } finally {
+                                      setInstallingPresetId(null);
+                                    }
+                                  }}
+                                >
+                                  {installing
+                                    ? isVi
+                                      ? "Đang cài..."
+                                      : "Installing..."
+                                    : !runtimeReady
+                                      ? isVi
+                                        ? preset.requires === "npx"
+                                          ? "Thiếu Node/npx"
+                                          : "Thiếu uvx"
+                                        : `Missing ${preset.requires}`
+                                      : isVi
+                                        ? "Cài đặt"
+                                        : "Install"}
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
 
               <div className="settings-section">
                 <div className="settings-section-head">
@@ -1799,7 +2122,7 @@ export function EcosystemPage({
             <div className="asst-settings-panel">
               <div className="eco-toolbar">
                 <div className="models-provider-pills">
-                  {(["all", "workspace", "hub", "codex", "custom"] as SkillSourceFilter[]).map(
+                  {(["all", "builtin", "workspace", "hub", "codex", "custom"] as SkillSourceFilter[]).map(
                     (f) => (
                       <button
                         type="button"
@@ -1810,7 +2133,13 @@ export function EcosystemPage({
                           setSkillPage(1);
                         }}
                       >
-                        <span>{f === "all" ? t("ecosystem.filterAll") : f}</span>
+                        <span>
+                          {f === "all"
+                            ? t("ecosystem.filterAll")
+                            : f === "builtin"
+                              ? "Built-in"
+                              : f}
+                        </span>
                         <span className="models-pill-count">{skillCounts[f]}</span>
                       </button>
                     ),
@@ -1864,7 +2193,11 @@ export function EcosystemPage({
                     <div className="eco-skill-info">
                       <div className="eco-mcp-title-line">
                         <span className="eco-mcp-name mono">{sk.name}</span>
-                        <span className="badge neutral">{sk.source}</span>
+                        <span
+                          className={`badge ${sk.source === "builtin" ? "eco-badge-system" : "neutral"}`}
+                        >
+                          {sk.source === "builtin" ? "Built-in" : sk.source}
+                        </span>
                       </div>
                       <div className="eco-skill-desc" title={sk.description || undefined}>
                         {sk.description || "—"}

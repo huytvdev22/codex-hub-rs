@@ -505,6 +505,9 @@ pub fn run() {
     let startup_error = Arc::new(std::sync::Mutex::new(None::<String>));
 
     let assistant = Arc::new(AssistantService::new(&hub_home, engine.clone()));
+    if let Err(err) = assistant.skills().sync_builtin_skills(false) {
+        eprintln!("Cảnh báo: không đồng bộ được built-in skills: {err}");
+    }
     let telegram = Arc::new(TelegramBridge::new(&hub_home, assistant.clone()));
 
     let app_state = ApiAppState {

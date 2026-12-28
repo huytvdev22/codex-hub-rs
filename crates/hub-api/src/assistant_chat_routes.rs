@@ -1109,6 +1109,7 @@ pub async fn admin_assistant_chat_send(
         let forward_tx = sse_tx.clone();
         let forward_turn_id = turn_id.clone();
         let (done_tx, mut done_rx) = tokio::sync::watch::channel(false);
+        let forward_atts = desk_attachments.clone();
         let forwarder = tokio::spawn(async move {
             loop {
                 tokio::select! {
@@ -1176,6 +1177,14 @@ pub async fn admin_assistant_chat_send(
                                 );
                             }
                             Some(AssistantTurnEvent::Attachment(att)) => {
+                                if let Ok(mut guard) = forward_atts.lock() {
+                                    if !guard
+                                        .iter()
+                                        .any(|existing| existing.relative_path == att.relative_path)
+                                    {
+                                        guard.push(att.clone());
+                                    }
+                                }
                                 let _ = forward_tx.send(
                                     Event::default()
                                         .event("attachment")

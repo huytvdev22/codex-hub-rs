@@ -12,6 +12,7 @@ pub mod personalization;
 pub mod scheduler;
 pub mod skills;
 pub mod store;
+pub mod system_tools;
 
 pub use async_jobs::{AsyncExecManager, AsyncJobContext, AsyncJobRecord, AsyncJobStatus};
 pub use desktop_tools::DesktopBuiltinTools;
@@ -37,6 +38,11 @@ pub use store::{
     fold_vietnamese_search, AssistantMessageRecord, AssistantProjectRecord, AssistantStore,
     MemorySearchBackend, MemorySearchHit, NewAssistantMessage, SessionSearchHit, SqliteFts5Backend,
     ASSISTANT_DB_FILE,
+};
+pub use system_tools::{
+    list_system_mcp_servers, load_system_mcp_config, save_system_mcp_config, HubMediaBuiltinTools,
+    HubWebBuiltinTools, SystemMcpConfig, SystemMcpServerInfo, SystemMcpToolInfo,
+    SYSTEM_MCP_CONFIG_FILE, SYSTEM_MCP_MEDIA_ID, SYSTEM_MCP_WEB_ID,
 };
 
 use hub_core::{
@@ -1556,6 +1562,12 @@ fn extract_tool_target(bare_name: &str, args: &Value) -> Option<String> {
         }
     } else if lower == "assistant_send_photo" || lower == "assistant_send_file" {
         non_empty_arg_str(args, &["path", "file_path", "caption"]).map(str::to_string)
+    } else if lower == "media_generate_image" {
+        non_empty_arg_str(args, &["prompt", "caption"]).map(str::to_string)
+    } else if lower == "media_synthesize_speech" {
+        non_empty_arg_str(args, &["text", "caption", "voice"]).map(str::to_string)
+    } else if lower == "web_fetch" {
+        non_empty_arg_str(args, &["url"]).map(str::to_string)
     } else {
         non_empty_arg_str(
             args,
@@ -1639,6 +1651,12 @@ fn describe_tool_focus(bare_name: &str, args: &Value) -> String {
         "tool_search" => match target {
             Some(q) => format!("Mở khóa công cụ: {q}"),
             None => "Mở khóa công cụ MCP".to_string(),
+        },
+        "media_generate_image" => "Tạo/sửa ảnh (Gemini Image)".to_string(),
+        "media_synthesize_speech" => "Tổng hợp giọng nói (AI Studio TTS)".to_string(),
+        "web_fetch" => match target {
+            Some(u) => format!("Đọc trang web: {u}"),
+            None => "Đọc trang web".to_string(),
         },
         _ => format!("Đang chạy {bare_name}"),
     }
@@ -2000,6 +2018,18 @@ impl AssistantService {
 
     pub fn skills(&self) -> SkillsManager {
         SkillsManager::new(&self.hub_home)
+    }
+
+    pub fn system_mcp_config(&self) -> SystemMcpConfig {
+        system_tools::load_system_mcp_config(&self.hub_home)
+    }
+
+    pub fn save_system_mcp_config(&self, cfg: &SystemMcpConfig) -> Result<(), HubError> {
+        system_tools::save_system_mcp_config(&self.hub_home, cfg)
+    }
+
+    pub fn list_system_mcp_servers(&self) -> Vec<SystemMcpServerInfo> {
+        system_tools::list_system_mcp_servers(&self.hub_home)
     }
 
     pub fn list_threads(&self) -> Vec<AssistantThreadSummary> {
@@ -2463,9 +2493,27 @@ impl AssistantService {
         } else {
             McpToolCatalog::default()
         };
-        let mut mcp_catalog = match opts.builtin_tools.as_deref() {
-            Some(builtin) => base_catalog.with_builtin_tools(builtin),
-            None => base_catalog,
+        let mut active_builtins: Vec<Arc<dyn BuiltinToolProvider>> = Vec::new();
+        if let Some(builtin) = opts.builtin_tools.clone() {
+            active_builtins.push(builtin);
+        }
+        if !opts.disable_learning_tools {
+            let sys_cfg = system_tools::load_system_mcp_config(&self.hub_home);
+            if sys_cfg.media_enabled {
+                active_builtins.push(Arc::new(system_tools::HubMediaBuiltinTools::new(
+                    &self.hub_home,
+                    self.engine.clone(),
+                    opts.progress_tx.clone(),
+                )));
+            }
+            if sys_cfg.web_enabled {
+                active_builtins.push(Arc::new(system_tools::HubWebBuiltinTools::new()));
+            }
+        }
+        let mut mcp_catalog = if active_builtins.is_empty() {
+            base_catalog
+        } else {
+            base_catalog.with_builtin_providers(&active_builtins)
         };
         {
             let persisted = self
@@ -3354,12 +3402,15 @@ impl AssistantService {
                                     )
                                 }
                             } else {
-                                let builtin_res = match opts.builtin_tools.as_deref() {
-                                    Some(builtin) => {
+                                let mut builtin_res: Option<Result<String, String>> = None;
+                                for builtin in &active_builtins {
+                                    if let Some(res) =
                                         builtin.execute(&call.name, call.arguments.clone()).await
+                                    {
+                                        builtin_res = Some(res);
+                                        break;
                                     }
-                                    None => None,
-                                };
+                                }
                                 match builtin_res {
                                     Some(Ok(out)) => {
                                         // Thu nhận attachment nếu tool Desktop trả về relativePath.

@@ -2135,6 +2135,71 @@
   white-space: nowrap;
 }
 
+.eco-badge-system {
+  background: var(--primary-soft);
+  color: var(--primary);
+  border: 1px solid color-mix(in srgb, var(--primary) 30%, transparent);
+}
+
+.eco-sys-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 3px;
+}
+
+.eco-sys-chip {
+  font-size: 11px;
+  padding: 2px 8px;
+  border-radius: var(--radius-xs);
+  background: var(--bg-code);
+  color: var(--text-secondary);
+  border: 1px solid var(--border-light);
+}
+
+.eco-env-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 14px;
+  border-bottom: 1px solid var(--border-light);
+  font-size: 12px;
+  color: var(--text-secondary);
+  background: var(--bg-elevated);
+}
+
+.eco-env-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: var(--radius-round);
+  font-size: 11px;
+  background: var(--bg-muted);
+  color: var(--text-secondary);
+}
+
+.eco-env-pill.is-ok {
+  background: var(--success-bg);
+  color: var(--success);
+}
+
+.eco-env-pill.is-miss {
+  background: var(--warning-bg);
+  color: var(--warning);
+}
+
+.eco-env-hint {
+  margin-left: auto;
+  font-size: 11.5px;
+  color: var(--warning);
+}
+
+.eco-preset-installed {
+  padding: 4px 10px;
+}
+
 .eco-mcp-sub {
   font-size: 12px;
   color: var(--text-tertiary);

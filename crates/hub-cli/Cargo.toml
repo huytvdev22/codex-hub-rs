@@ -17,6 +17,7 @@ adapter-duck-ai.workspace = true
 adapter-gemini.workspace = true
 adapter-m365.workspace = true
 anyhow.workspace = true
+base64.workspace = true
 clap.workspace = true
 hub-api.workspace = true
 hub-assistant.workspace = true

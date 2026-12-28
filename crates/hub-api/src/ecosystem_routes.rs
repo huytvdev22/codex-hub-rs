@@ -38,6 +38,8 @@ pub const ROUTE_ADMIN_MCP_OAUTH_START: &str = "/admin/mcp/{name}/oauth/start";
 pub const ROUTE_ADMIN_MCP_OAUTH_STATUS: &str = "/admin/mcp/{name}/oauth/status";
 pub const ROUTE_ADMIN_MCP_OAUTH_COMPLETE: &str = "/admin/mcp/{name}/oauth/complete";
 pub const ROUTE_ADMIN_MCP_OAUTH_LOGOUT: &str = "/admin/mcp/{name}/oauth/logout";
+pub const ROUTE_ADMIN_MCP_SYSTEM: &str = "/admin/mcp/system";
+pub const ROUTE_ADMIN_MCP_ENV_CHECK: &str = "/admin/mcp/env-check";
 
 pub const ROUTE_ADMIN_PERSONALIZATION: &str = "/admin/personalization";
 
@@ -976,6 +978,189 @@ pub async fn admin_import_mcp(
         }
         Err(err) => err_resp(&err),
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SystemMcpToolDto {
+    pub name: String,
+    pub description: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SystemMcpServerDto {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub enabled: bool,
+    pub tools: Vec<SystemMcpToolDto>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SystemMcpListResponse {
+    pub data: Vec<SystemMcpServerDto>,
+}
+
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateSystemMcpRequest {
+    pub id: String,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct McpEnvToolStatusDto {
+    pub available: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct McpEnvCheckResponse {
+    pub platform: String,
+    pub node: McpEnvToolStatusDto,
+    pub npx: McpEnvToolStatusDto,
+    pub uvx: McpEnvToolStatusDto,
+    pub git: McpEnvToolStatusDto,
+}
+
+fn system_mcp_list_dto(assistant: &hub_assistant::AssistantService) -> SystemMcpListResponse {
+    SystemMcpListResponse {
+        data: assistant
+            .list_system_mcp_servers()
+            .into_iter()
+            .map(|s| SystemMcpServerDto {
+                id: s.id,
+                name: s.name,
+                description: s.description,
+                enabled: s.enabled,
+                tools: s
+                    .tools
+                    .into_iter()
+                    .map(|t| SystemMcpToolDto {
+                        name: t.name,
+                        description: t.description,
+                    })
+                    .collect(),
+            })
+            .collect(),
+    }
+}
+
+fn probe_cli_tool(bin: &str) -> McpEnvToolStatusDto {
+    let mut cmd = std::process::Command::new(bin);
+    cmd.arg("--version")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    match cmd.output() {
+        Ok(out) if out.status.success() => {
+            let ver = String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .next()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            McpEnvToolStatusDto {
+                available: true,
+                version: ver,
+            }
+        }
+        _ => McpEnvToolStatusDto {
+            available: false,
+            version: None,
+        },
+    }
+}
+
+#[utoipa::path(
+    get,
+    path = "/admin/mcp/system",
+    security(("BearerAuth" = [])),
+    responses((status = 200, body = SystemMcpListResponse))
+)]
+pub async fn admin_list_system_mcp(
+    State(state): State<ApiAppState>,
+) -> Json<SystemMcpListResponse> {
+    Json(system_mcp_list_dto(&state.assistant))
+}
+
+#[utoipa::path(
+    put,
+    path = "/admin/mcp/system",
+    security(("BearerAuth" = [])),
+    request_body = UpdateSystemMcpRequest,
+    responses(
+        (status = 200, body = SystemMcpListResponse),
+        (status = 400, body = OpenAiErrorEnvelope)
+    )
+)]
+pub async fn admin_update_system_mcp(
+    State(state): State<ApiAppState>,
+    Json(req): Json<UpdateSystemMcpRequest>,
+) -> Response {
+    let mut cfg = state.assistant.system_mcp_config();
+    match req.id.trim() {
+        hub_assistant::SYSTEM_MCP_MEDIA_ID => cfg.media_enabled = req.enabled,
+        hub_assistant::SYSTEM_MCP_WEB_ID => cfg.web_enabled = req.enabled,
+        other => {
+            return err_resp(&HubError::InvalidRequest(format!(
+                "System MCP không hợp lệ: `{other}`"
+            )));
+        }
+    }
+    if let Err(err) = state.assistant.save_system_mcp_config(&cfg) {
+        return err_resp(&err);
+    }
+    Json(system_mcp_list_dto(&state.assistant)).into_response()
+}
+
+#[utoipa::path(
+    get,
+    path = "/admin/mcp/env-check",
+    security(("BearerAuth" = [])),
+    responses((status = 200, body = McpEnvCheckResponse))
+)]
+pub async fn admin_check_mcp_env() -> Json<McpEnvCheckResponse> {
+    let resp = tokio::task::spawn_blocking(|| {
+        let npx_bin = if cfg!(windows) { "npx.cmd" } else { "npx" };
+        McpEnvCheckResponse {
+            platform: std::env::consts::OS.to_string(),
+            node: probe_cli_tool("node"),
+            npx: probe_cli_tool(npx_bin),
+            uvx: probe_cli_tool("uvx"),
+            git: probe_cli_tool("git"),
+        }
+    })
+    .await
+    .unwrap_or(McpEnvCheckResponse {
+        platform: std::env::consts::OS.to_string(),
+        node: McpEnvToolStatusDto {
+            available: false,
+            version: None,
+        },
+        npx: McpEnvToolStatusDto {
+            available: false,
+            version: None,
+        },
+        uvx: McpEnvToolStatusDto {
+            available: false,
+            version: None,
+        },
+        git: McpEnvToolStatusDto {
+            available: false,
+            version: None,
+        },
+    });
+    Json(resp)
 }
 
 #[utoipa::path(

@@ -168,9 +168,9 @@ enum Commands {
         #[command(subcommand)]
         action: ServiceCommands,
     },
-    /// Chạy MCP stdio server đi kèm (`schedule`, `assistant-telegram`, `telegram`).
+    /// Chạy MCP stdio server đi kèm (`schedule`, `assistant-telegram`, `telegram`, `media`).
     Mcp {
-        /// `schedule`, `assistant-telegram` hoặc `telegram`.
+        /// `schedule`, `assistant-telegram`, `telegram` hoặc `media`.
         server: String,
     },
 }
@@ -595,6 +595,9 @@ async fn run_serve(
     println!("Nhấn Ctrl+C hoặc gọi POST /admin/shutdown để tắt an toàn.");
 
     let assistant = Arc::new(AssistantService::new(&hub_home, engine.clone()));
+    if let Err(err) = assistant.skills().sync_builtin_skills(false) {
+        eprintln!("Cảnh báo: không thể đồng bộ built-in skills: {err}");
+    }
     let telegram = Arc::new(TelegramBridge::new(&hub_home, assistant.clone()));
     assistant.set_delivery_sink(Some(telegram.clone()));
     assistant.start_scheduler(Some(telegram.clone()));
