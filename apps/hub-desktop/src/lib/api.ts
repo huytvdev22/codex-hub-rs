@@ -1155,6 +1155,7 @@ export interface AgentProfileItem {
   enabledMcps?: string[] | null;
   isDefault: boolean;
   telegramDefault: boolean;
+  useRootMemory?: boolean;
   builtin: boolean;
 }
 

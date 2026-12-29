@@ -52,14 +52,14 @@ pub fn build_ask_agent_tool_schema(
             } else {
                 a.description.trim()
             };
-            format!("`{}` ({} {} — {desc})", a.id, a.icon, a.name)
+            format!("`{}` ({} {} — {desc})", a.id, a.text_glyph(), a.name)
         })
         .collect();
     Some(json!({
         "type": "function",
         "name": TOOL_ASK_AGENT,
         "description": format!(
-            "Ủy quyền tác vụ con đúng chuyên môn cho đồng nghiệp trong Đội ngũ Chuyên gia (chạy bằng bộ nhớ riêng và công cụ của họ, trả báo cáo về cho bạn). Các chuyên gia khả dụng: {}.",
+            "Ủy quyền tác vụ con đúng chuyên môn cho đồng nghiệp trong Đội ngũ Chuyên gia (chạy bằng bộ nhớ riêng, skills Codex Hub riêng và công cụ của họ, trả báo cáo về cho bạn; giữ liền mạch ngữ cảnh tạm thời trong cùng phiên chat này nên có thể trao đổi nối tiếp nhiều lượt). Các chuyên gia khả dụng: {}.",
             roster.join("; ")
         ),
         "parameters": {

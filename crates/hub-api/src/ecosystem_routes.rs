@@ -501,6 +501,8 @@ pub struct AgentProfileDto {
     pub enabled_mcps: Option<Vec<String>>,
     pub is_default: bool,
     pub telegram_default: bool,
+    #[serde(default)]
+    pub use_root_memory: bool,
     pub builtin: bool,
 }
 
@@ -521,6 +523,7 @@ impl From<hub_assistant::AgentProfile> for AgentProfileDto {
             enabled_mcps: a.enabled_mcps,
             is_default: a.is_default,
             telegram_default: a.telegram_default,
+            use_root_memory: a.use_root_memory,
             builtin: a.builtin,
         }
     }
@@ -1479,16 +1482,19 @@ pub async fn admin_assistant_threads(
     } else {
         state.assistant.list_threads()
     };
+    let default_agent_id = state
+        .assistant
+        .agents()
+        .default_desktop_agent()
+        .map(|a| a.id)
+        .unwrap_or_default();
     let data = items
         .into_iter()
         .filter(|t| {
             let Some(ref af) = agent_filter else {
                 return true;
             };
-            let eff = t
-                .agent_id
-                .as_deref()
-                .unwrap_or(hub_assistant::DEFAULT_AGENT_ID);
+            let eff = t.agent_id.as_deref().unwrap_or(default_agent_id.as_str());
             eff.eq_ignore_ascii_case(af)
         })
         .take(requested_limit)

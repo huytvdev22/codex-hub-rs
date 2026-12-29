@@ -24,7 +24,7 @@ use hub_core::{
     WebTextTurnProvider,
 };
 use hub_protocol::{
-    build_assistant_bridge_refusal_retry_prompt, build_assistant_format_retry_prompt,
+    build_assistant_bridge_refusal_retry_prompt_with_context, build_assistant_format_retry_prompt,
     build_assistant_repeated_failed_tool_prompt, build_format_retry_prompt_with_mode, count_tokens,
     describe_tools_payload, format_internal_bridge_followup_prompt, is_bridge_capability_refusal,
     is_hidden_assistant_tool, render_assistant_tool_delta, should_inject_bridge_refresh,
@@ -2090,9 +2090,12 @@ impl WebTurnEngine {
         let mut prompt_preview_for_trace: Option<String> = None;
 
         let is_assistant = matches!(req.client_type, TurnClientType::Assistant);
+        // Chỉ coi là ephemeral stateless (không commit snapshot/delta) khi KHÔNG có `conv_key` (vd Side Question).
+        // Các phiên có `conv_key` + `force_ephemeral: true` (vd `ask_agent` theo phiên cha) vẫn ép Temporary trên Web AI
+        // nhưng tái sử dụng tab Temporary và gửi delta gọn ở Turn 2+.
         let is_assistant_ephemeral = is_assistant
-            && (exec_opts.force_ephemeral
-                || (req.normalized.structured_json_output && conv_key.is_none()));
+            && conv_key.is_none()
+            && (exec_opts.force_ephemeral || req.normalized.structured_json_output);
 
         for hop in 0..max_hops {
             let _in_flight_guard =
@@ -2416,12 +2419,21 @@ impl WebTurnEngine {
             let mut describe_rounds_used = 0u8;
             let mut internal_bridge_rounds_used = 0u8;
             let mut bridge_refusal_nudges_used = 0u8;
-            let declared_tool_names: Vec<&str> = req
+            let mut declared_tool_names: Vec<&str> = req
                 .normalized
                 .tools
                 .iter()
                 .map(|t| t.identity().name.as_str())
                 .collect();
+            if is_assistant
+                && has_tool_executor
+                && crate::prompt_context::is_assistant_skills_enabled(hub_home)
+                && !declared_tool_names
+                    .iter()
+                    .any(|n| n.eq_ignore_ascii_case("skills.describe"))
+            {
+                declared_tool_names.push("skills.describe");
+            }
             let mut did_repeated_failed_tool_nudge = false;
             let mut force_reload_next = mode_switched_new_chat;
             let mut transient_retry_attempt = 0u8;
@@ -3027,7 +3039,10 @@ impl WebTurnEngine {
                                     .await;
                             }
                             current_prompt =
-                                build_assistant_bridge_refusal_retry_prompt(&declared_tool_names);
+                                build_assistant_bridge_refusal_retry_prompt_with_context(
+                                    &declared_tool_names,
+                                    Some(&content),
+                                );
                             continue;
                         }
                         let output_tokens = count_tokens(&content);
@@ -3495,9 +3510,11 @@ impl WebTurnEngine {
                                 )
                             {
                                 bridge_refusal_nudges_used += 1;
-                                current_prompt = build_assistant_bridge_refusal_retry_prompt(
-                                    &declared_tool_names,
-                                );
+                                current_prompt =
+                                    build_assistant_bridge_refusal_retry_prompt_with_context(
+                                        &declared_tool_names,
+                                        Some(&output.raw_response),
+                                    );
                                 continue;
                             }
                             if is_assistant {
@@ -6435,6 +6452,137 @@ mod tests {
         assert!(matches!(out, TurnOutcome::FinalAnswer { .. }));
         assert_eq!(*seen.lock().unwrap(), vec![false]);
         assert!(engine.conversations.get("side_test_1").is_none());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn force_ephemeral_with_conv_key_reuses_temporary_session_and_delta_prompt() {
+        type SeenTurn = (bool, Option<String>, String);
+        struct SessionEphAdapter {
+            seen: Arc<Mutex<Vec<SeenTurn>>>,
+        }
+        #[async_trait::async_trait]
+        impl WebTextTurnProvider for SessionEphAdapter {
+            fn provider_id(&self) -> ProviderId {
+                ProviderId::Gemini
+            }
+            fn origin_url(&self) -> &'static str {
+                "https://gemini.google.com"
+            }
+            async fn run_text_turn(
+                &self,
+                _surface: &AcquiredSurfaceDescriptor,
+                input: WebTextTurnInput,
+            ) -> Result<WebTextTurnOutput, HubError> {
+                self.seen.lock().unwrap().push((
+                    input.use_saved_chats,
+                    input.existing_conversation_id.clone(),
+                    input.prompt.clone(),
+                ));
+                Ok(WebTextTurnOutput {
+                    raw_response: "[[RESP]]Đã xử lý xong.[[/RESP]]".to_string(),
+                    conversation_id: Some("ephemeral:gemini:s1:sticky_nonce".to_string()),
+                    extraction_source: "mock".to_string(),
+                    elapsed_ms: 5,
+                    timing: Default::default(),
+                })
+            }
+        }
+
+        let tmp = std::env::temp_dir().join(format!("codex-hub-eph-sticky-{}", Uuid::new_v4()));
+        let profiles = ProfileStore::new(&tmp);
+        profiles
+            .create_profile(ProviderId::Gemini, "p1", None)
+            .expect("p1");
+        let limits = LimitStore::new(&tmp);
+        let failover =
+            ProfileFailoverCoordinator::new(profiles, limits.clone(), FailoverSettings::default());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let engine = WebTurnEngine::new(
+            Arc::new(DummyHost),
+            failover,
+            limits,
+            ModelCatalogStore::new(&tmp),
+            TelemetryStore::new(&tmp),
+            TurnEngineConfig {
+                use_saved_chats: true,
+                ..TurnEngineConfig::default()
+            },
+        );
+        engine.register_text_provider(Arc::new(SessionEphAdapter {
+            seen: Arc::clone(&seen),
+        }));
+
+        let make_req = |text: &str| {
+            hub_protocol::CodexPayloadNormalizer::normalize(&json!({
+                "model": "gemini/auto",
+                "metadata": { "thread_id": "assistant:delegate_abc_studio" },
+                "tools": [{
+                    "type": "function",
+                    "name": "read_file",
+                    "description": "Đọc tệp",
+                    "parameters": { "type": "object", "properties": { "path": { "type": "string" } } }
+                }],
+                "input": text
+            }))
+            .expect("norm")
+        };
+
+        let opts = TurnExecutionOptions {
+            force_ephemeral: true,
+            prefer_idle_profile: true,
+            allowed_skills: None,
+        };
+        engine
+            .execute_turn_with_options(
+                TurnExecutionRequest {
+                    turn_id: "del_t1".into(),
+                    normalized: make_req("Lập dàn ý tập 1"),
+                    explicit_profile_id: None,
+                    reasoning_effort: None,
+                    retain_surface: true,
+                    raw_passthrough: false,
+                    project_root: None,
+                    client_type: TurnClientType::Assistant,
+                },
+                opts.clone(),
+                None,
+            )
+            .await
+            .expect("t1 ok");
+
+        engine
+            .execute_turn_with_options(
+                TurnExecutionRequest {
+                    turn_id: "del_t2".into(),
+                    normalized: make_req("Viết chi tiết mở đầu"),
+                    explicit_profile_id: None,
+                    reasoning_effort: None,
+                    retain_surface: true,
+                    raw_passthrough: false,
+                    project_root: None,
+                    client_type: TurnClientType::Assistant,
+                },
+                opts,
+                None,
+            )
+            .await
+            .expect("t2 ok");
+
+        let recorded = seen.lock().unwrap().clone();
+        assert_eq!(recorded.len(), 2);
+        // Cả 2 lượt đều ép Temporary (use_saved_chats == false).
+        assert!(!recorded[0].0);
+        assert!(!recorded[1].0);
+        // Lượt 1 mở mới; lượt 2 tái sử dụng đúng tab Temporary cũ.
+        assert_eq!(recorded[0].1, None);
+        assert_eq!(
+            recorded[1].1.as_deref(),
+            Some("ephemeral:gemini:s1:sticky_nonce")
+        );
+        // Lượt 1 khai báo công cụ; lượt 2 gửi delta gọn không lặp lại catalog.
+        assert!(recorded[0].2.contains("[CÔNG CỤ KHẢ DỤNG]"));
+        assert!(!recorded[1].2.contains("[CÔNG CỤ KHẢ DỤNG]"));
         let _ = fs::remove_dir_all(&tmp);
     }
 }

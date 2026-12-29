@@ -28,7 +28,8 @@ pub use assistant_prompt::{
     MAX_ASSISTANT_HISTORY_TOOL_OUTPUT_CHARS, MAX_ASSISTANT_PRIOR_HISTORY_CHARS,
 };
 pub use assistant_templates::{
-    build_assistant_bridge_refusal_retry_prompt, build_assistant_format_retry_prompt,
+    build_assistant_bridge_refusal_retry_prompt,
+    build_assistant_bridge_refusal_retry_prompt_with_context, build_assistant_format_retry_prompt,
     build_assistant_protocol, build_assistant_protocol_for_tools,
     build_assistant_protocol_with_capabilities, build_assistant_repeated_failed_tool_prompt,
     build_assistant_structured_json_protocol, format_internal_bridge_followup_prompt,

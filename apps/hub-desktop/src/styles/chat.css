@@ -208,13 +208,19 @@
 }
 
 .chat-thread-agent-mark {
-  font-size: 12px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-secondary);
   line-height: 1;
   flex-shrink: 0;
 }
 
 .chat-project-agent-tag {
-  font-size: 11.5px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-secondary);
   line-height: 1;
   flex-shrink: 0;
   opacity: 0.9;

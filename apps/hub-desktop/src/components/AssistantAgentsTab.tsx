@@ -5,6 +5,7 @@ import {
   Save,
   Trash2,
 } from "lucide-react";
+import { AgentIcon, AgentIconPicker } from "./AgentIcon";
 import {
   AgentProfileItem,
   hubApi,
@@ -41,8 +42,6 @@ function SwitchControl({
   );
 }
 
-const EMOJI_SUGGESTIONS = ["⚡", "🦀", "🎙️", "🔎", "🧠", "🛠️", "📐", "📝", "🚀", "🧩"];
-
 export function AssistantAgentsTab({
   agents,
   models,
@@ -60,11 +59,13 @@ export function AssistantAgentsTab({
   onOpenAgentMemory: (agentId: string) => void;
   notify: (msg: string) => void;
 }) {
-  const [selectedId, setSelectedId] = useState<string>(() => agents[0]?.id ?? "tongquan");
+  const [selectedId, setSelectedId] = useState<string>(
+    () => agents.find((a) => a.isDefault)?.id ?? agents[0]?.id ?? "",
+  );
   const [isCreating, setIsCreating] = useState(false);
   const [draft, setDraft] = useState<UpsertAgentPayload>({
     name: "",
-    icon: "🧩",
+    icon: "bot",
     handle: "",
     description: "",
     instructions: "",
@@ -183,7 +184,7 @@ export function AssistantAgentsTab({
     setDraft({
       id: null,
       name: isVi ? `Chuyên gia #${idx}` : `Specialist #${idx}`,
-      icon: EMOJI_SUGGESTIONS[idx % EMOJI_SUGGESTIONS.length],
+      icon: "bot",
       handle: `@chuyengia${idx}`,
       description: "",
       instructions: "",
@@ -208,7 +209,7 @@ export function AssistantAgentsTab({
       const payload: UpsertAgentPayload = {
         ...draft,
         name: draft.name.trim(),
-        icon: draft.icon?.trim() || "🤖",
+        icon: draft.icon?.trim() || "bot",
         handle: draft.handle?.trim() || null,
         description: draft.description?.trim() || "",
         instructions: draft.instructions?.trim() || "",
@@ -224,8 +225,8 @@ export function AssistantAgentsTab({
       await onAgentsChanged();
       notify(
         isVi
-          ? `Đã lưu cấu hình chuyên gia ${saved.icon} ${saved.name}.`
-          : `Saved specialist ${saved.icon} ${saved.name}.`,
+          ? `Đã lưu cấu hình chuyên gia ${saved.name}.`
+          : `Saved specialist ${saved.name}.`,
       );
     } catch (e) {
       notify((e as Error).message);
@@ -244,7 +245,8 @@ export function AssistantAgentsTab({
       await hubApi.deleteAssistantAgent(selectedAgent.id);
       setConfirmDelete(false);
       await onAgentsChanged();
-      setSelectedId("tongquan");
+      const nextFallback = agents.find((a) => a.id !== selectedAgent.id);
+      setSelectedId(nextFallback?.id ?? "");
       notify(
         isVi
           ? `Đã xóa chuyên gia ${selectedAgent.name}.`
@@ -310,7 +312,7 @@ export function AssistantAgentsTab({
               >
                 <div className="between" style={{ gap: 8, width: "100%" }}>
                   <div className="row" style={{ gap: 7, minWidth: 0 }}>
-                    <span className="specialist-emoji">{ag.icon}</span>
+                    <AgentIcon icon={ag.icon} size={14} />
                     <strong className="truncate" style={{ fontSize: 13 }}>
                       {ag.name}
                     </strong>
@@ -344,7 +346,7 @@ export function AssistantAgentsTab({
       <div className="specialist-editor-col">
         <div className="between" style={{ flexWrap: "wrap", gap: 10, paddingBottom: 12, borderBottom: "1px solid var(--border)" }}>
           <div className="row" style={{ gap: 10 }}>
-            <span style={{ fontSize: 22 }}>{draft.icon || "🤖"}</span>
+            <AgentIcon icon={draft.icon || "bot"} size={20} />
             <div>
               <div style={{ fontSize: 15, fontWeight: 600 }}>
                 {isCreating
@@ -355,7 +357,7 @@ export function AssistantAgentsTab({
               </div>
               <div className="mono" style={{ fontSize: 11.5, color: "var(--text-tertiary)" }}>
                 {selectedAgent && !isCreating
-                  ? selectedAgent.id === "tongquan"
+                  ? selectedAgent.useRootMemory
                     ? "~/.codex-hub/memory/"
                     : `~/.codex-hub/agents/${selectedAgent.id}/memory/`
                   : isVi
@@ -377,10 +379,7 @@ export function AssistantAgentsTab({
                 <ArrowRight size={13} />
               </button>
             )}
-            {!isCreating &&
-              selectedAgent &&
-              !selectedAgent.isDefault &&
-              selectedAgent.id !== "tongquan" && (
+            {!isCreating && selectedAgent && agents.length > 1 && (
                 <button
                   type="button"
                   className="btn danger"
@@ -416,12 +415,10 @@ export function AssistantAgentsTab({
           <label className="cron-field">
             <span>{isVi ? "Biểu tượng & Tên chuyên gia" : "Icon & Name"}</span>
             <div className="row" style={{ gap: 6 }}>
-              <input
-                className="input"
-                style={{ width: 52, textAlign: "center", padding: "0 6px" }}
-                maxLength={4}
-                value={draft.icon ?? "🤖"}
-                onChange={(e) => setDraft((d) => ({ ...d, icon: e.target.value }))}
+              <AgentIconPicker
+                value={draft.icon ?? "bot"}
+                onChange={(next) => setDraft((d) => ({ ...d, icon: next }))}
+                isVi={isVi}
               />
               <input
                 className="input"
@@ -596,59 +593,130 @@ export function AssistantAgentsTab({
         {/* Cô lập Skills & MCP */}
         <div className="specialist-scopes-grid">
           <div className="specialist-scope-box">
-            <div className="between" style={{ marginBottom: 8 }}>
-              <span className="specialist-col-label">
-                {isVi ? "KỸ NĂNG (SKILLS) ĐƯỢC NẠP" : "SCOPED SKILLS"}
-              </span>
-              <div className="row" style={{ gap: 6, fontSize: 11.5 }}>
-                <span style={{ color: "var(--text-tertiary)" }}>
-                  {draft.enabledSkills === null
-                    ? isVi
-                      ? "Tất cả đang bật"
-                      : "All enabled"
-                    : `${draft.enabledSkills?.length ?? 0}/${allSkillItems.length}`}
-                </span>
-                <SwitchControl
-                  checked={draft.enabledSkills !== null}
-                  onChange={(custom) =>
-                    setDraft((d) => ({
-                      ...d,
-                      enabledSkills: custom ? allSkillItems.map((s) => s.name) : null,
-                    }))
-                  }
-                  label={isVi ? "Giới hạn Skills riêng" : "Custom skills allowlist"}
-                />
-              </div>
-            </div>
-            {draft.enabledSkills === null ? (
-              <div style={{ fontSize: 12, color: "var(--text-tertiary)" }}>
-                {isVi
-                  ? "Đang kế thừa toàn bộ Skills bật toàn cục. Gạt công tắc để chỉ nạp các skill đúng nghề."
-                  : "Inheriting all globally enabled skills. Toggle to restrict."}
-              </div>
-            ) : (
-              <div className="specialist-scope-items">
-                {allSkillItems.map((sk) => {
-                  const checked = Boolean(
-                    draft.enabledSkills?.some(
-                      (x) => x.toLowerCase() === sk.name.toLowerCase(),
-                    ),
-                  );
-                  return (
-                    <div key={sk.id} className="specialist-scope-row">
-                      <span className="mono truncate" title={sk.description}>
-                        {sk.name}
+            {(() => {
+              const matchedSkillCount =
+                draft.enabledSkills === null
+                  ? allSkillItems.length
+                  : allSkillItems.filter((sk) =>
+                      draft.enabledSkills?.some(
+                        (x) => x.toLowerCase() === sk.name.toLowerCase(),
+                      ),
+                    ).length;
+              const missingSkillNames =
+                draft.enabledSkills == null
+                  ? []
+                  : draft.enabledSkills.filter(
+                      (name) =>
+                        !allSkillItems.some(
+                          (sk) => sk.name.toLowerCase() === name.toLowerCase(),
+                        ),
+                    );
+              return (
+                <>
+                  <div className="between" style={{ marginBottom: 8, gap: 8 }}>
+                    <span
+                      className="specialist-col-label truncate"
+                      style={{ minWidth: 0 }}
+                    >
+                      {isVi ? "KỸ NĂNG (SKILLS)" : "SCOPED SKILLS"}
+                    </span>
+                    <div
+                      className="row"
+                      style={{ gap: 6, fontSize: 11.5, flexShrink: 0, flexWrap: "nowrap" }}
+                    >
+                      <span style={{ color: "var(--text-tertiary)" }}>
+                        {draft.enabledSkills === null
+                          ? isVi
+                            ? "Tất cả đang bật"
+                            : "All enabled"
+                          : `${matchedSkillCount}/${allSkillItems.length}`}
                       </span>
+                      {missingSkillNames.length > 0 && (
+                        <span
+                          className="badge warning"
+                          style={{ fontSize: 10 }}
+                          title={
+                            isVi
+                              ? `${missingSkillNames.length} skill trong cấu hình không tồn tại trên máy`
+                              : `${missingSkillNames.length} configured skill(s) not found on this machine`
+                          }
+                        >
+                          +{missingSkillNames.length}
+                        </span>
+                      )}
                       <SwitchControl
-                        checked={checked}
-                        onChange={() => toggleSkillInAllowlist(sk.name)}
-                        label={sk.name}
+                        checked={draft.enabledSkills !== null}
+                        onChange={(custom) =>
+                          setDraft((d) => ({
+                            ...d,
+                            enabledSkills: custom
+                              ? allSkillItems.map((s) => s.name)
+                              : null,
+                          }))
+                        }
+                        label={isVi ? "Giới hạn Skills riêng" : "Custom skills allowlist"}
                       />
                     </div>
-                  );
-                })}
-              </div>
-            )}
+                  </div>
+                  {draft.enabledSkills === null ? (
+                    <div style={{ fontSize: 12, color: "var(--text-tertiary)" }}>
+                      {isVi
+                        ? "Đang kế thừa toàn bộ Skills bật toàn cục. Gạt công tắc để chỉ nạp các skill đúng nghề."
+                        : "Inheriting all globally enabled skills. Toggle to restrict."}
+                    </div>
+                  ) : (
+                    <div className="specialist-scope-items">
+                      {allSkillItems.map((sk) => {
+                        const checked = Boolean(
+                          draft.enabledSkills?.some(
+                            (x) => x.toLowerCase() === sk.name.toLowerCase(),
+                          ),
+                        );
+                        return (
+                          <div key={sk.id} className="specialist-scope-row">
+                            <span className="mono truncate" title={sk.description}>
+                              {sk.name}
+                            </span>
+                            <SwitchControl
+                              checked={checked}
+                              onChange={() => toggleSkillInAllowlist(sk.name)}
+                              label={sk.name}
+                            />
+                          </div>
+                        );
+                      })}
+                      {missingSkillNames.map((name) => (
+                        <div key={`missing-${name}`} className="specialist-scope-row">
+                          <span
+                            className="row"
+                            style={{ gap: 6, minWidth: 0, flexWrap: "nowrap" }}
+                          >
+                            <span
+                              className="mono truncate"
+                              style={{ color: "var(--text-tertiary)" }}
+                              title={name}
+                            >
+                              {name}
+                            </span>
+                            <span
+                              className="badge warning"
+                              style={{ fontSize: 9.5, flexShrink: 0 }}
+                            >
+                              {isVi ? "Không có trên máy" : "Not installed"}
+                            </span>
+                          </span>
+                          <SwitchControl
+                            checked={true}
+                            onChange={() => toggleSkillInAllowlist(name)}
+                            label={name}
+                          />
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </>
+              );
+            })()}
           </div>
 
           <div className="specialist-scope-box">

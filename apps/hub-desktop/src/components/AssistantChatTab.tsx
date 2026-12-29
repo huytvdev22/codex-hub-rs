@@ -51,6 +51,7 @@ import {
   Terminal,
   X,
 } from "lucide-react";
+import { AgentIcon } from "./AgentIcon";
 import {
   AgentProfileItem,
   AssistantMessageItem,
@@ -1358,7 +1359,7 @@ export function AssistantChatTab({
   const [newProjectAgentId, setNewProjectAgentId] = useState<string>("");
   const [agents, setAgents] = useState<AgentProfileItem[]>([]);
   const [agentFilter, setAgentFilter] = useState<string>("all");
-  const [selectedAgentId, setSelectedAgentId] = useState<string>("tongquan");
+  const [selectedAgentId, setSelectedAgentId] = useState<string>("");
   const [showManualPath, setShowManualPath] = useState(false);
   const [pickingFolder, setPickingFolder] = useState(false);
   const [addingProject, setAddingProject] = useState(false);
@@ -2946,7 +2947,7 @@ export function AssistantChatTab({
     if (found) {
       if (found.lastModel) setSelectedModel(found.lastModel);
       setSelectedEffort(found.reasoningEffort ?? "");
-      setSelectedAgentId(found.agentId || "tongquan");
+      setSelectedAgentId(found.agentId || defaultAgentId);
     }
     // Chỉ chạy lại khi đổi threadId để tránh ghi đè model người dùng vừa chọn.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -3616,9 +3617,16 @@ export function AssistantChatTab({
   );
 
   const defaultAgentId = useMemo(
-    () => agents.find((a) => a.isDefault)?.id ?? agents[0]?.id ?? "tongquan",
+    () => agents.find((a) => a.isDefault)?.id ?? agents[0]?.id ?? "",
     [agents],
   );
+
+  useEffect(() => {
+    if (agents.length === 0) return;
+    if (!selectedAgentId || !agents.some((a) => a.id === selectedAgentId)) {
+      setSelectedAgentId(defaultAgentId);
+    }
+  }, [agents, defaultAgentId, selectedAgentId]);
 
   const activeSpecialist = useMemo(
     () =>
@@ -5029,13 +5037,13 @@ export function AssistantChatTab({
           )}
           {th.pinned && <Pin size={11} className="chat-pin-mark" />}
           {!isEditing && (() => {
-            const thAgent = agents.find((a) => a.id === (th.agentId || "tongquan"));
+            const thAgent = agents.find((a) => a.id === (th.agentId || defaultAgentId));
             return thAgent ? (
               <span
                 className="chat-thread-agent-mark"
                 title={`${thAgent.name} (${thAgent.handle})`}
               >
-                {thAgent.icon}
+                <AgentIcon icon={thAgent.icon} size={12} />
               </span>
             ) : null;
           })()}
@@ -5225,7 +5233,7 @@ export function AssistantChatTab({
                 }
               }}
             >
-              <span>{ag.icon}</span> <span>{ag.name}</span>
+              <AgentIcon icon={ag.icon} size={12} /> <span>{ag.name}</span>
             </button>
           ))}
         </div>
@@ -5405,7 +5413,7 @@ export function AssistantChatTab({
                               className="chat-project-agent-tag"
                               title={`${isVi ? "Chuyên gia mặc định" : "Default specialist"}: ${defAg.name}`}
                             >
-                              {defAg.icon}
+                              <AgentIcon icon={defAg.icon} size={11.5} />
                             </span>
                           ) : null;
                         })()}
@@ -6414,8 +6422,8 @@ export function AssistantChatTab({
                         setActivePopover((prev) => (prev === "agent" ? null : "agent"))
                       }
                     >
-                      <span>{activeSpecialist?.icon ?? "⚡"}</span>
-                      <span>{activeSpecialist?.name ?? (isVi ? "Tổng quản" : "Butler")}</span>
+                      <AgentIcon icon={activeSpecialist?.icon ?? "bot"} size={13} />
+                      <span>{activeSpecialist?.name ?? (isVi ? "Chuyên gia" : "Specialist")}</span>
                       <ChevronDown size={11} className="composer-chevron" />
                     </button>
 
@@ -6432,7 +6440,7 @@ export function AssistantChatTab({
                             : "Specialist for this conversation"}
                         </div>
                         {agents.map((ag) => {
-                          const isCurrent = (activeSpecialist?.id ?? "tongquan") === ag.id;
+                          const isCurrent = (activeSpecialist?.id ?? defaultAgentId) === ag.id;
                           return (
                             <button
                               key={ag.id}
@@ -6440,7 +6448,21 @@ export function AssistantChatTab({
                               className={`picker-item ${isCurrent ? "active" : ""}`}
                               onClick={() => void handleSelectAgent(ag.id)}
                             >
-                              <span style={{ fontSize: 15, flexShrink: 0 }}>{ag.icon}</span>
+                              <span
+                                style={{
+                                  display: "inline-flex",
+                                  alignItems: "center",
+                                  justifyContent: "center",
+                                  width: 22,
+                                  height: 22,
+                                  borderRadius: 6,
+                                  background: "var(--bg-muted)",
+                                  color: "var(--text-primary)",
+                                  flexShrink: 0,
+                                }}
+                              >
+                                <AgentIcon icon={ag.icon} size={13} />
+                              </span>
                               <div className="picker-item-main" style={{ flex: 1, minWidth: 0 }}>
                                 <div className="picker-item-title row" style={{ gap: 6 }}>
                                   <span>{ag.name}</span>
@@ -7059,7 +7081,7 @@ export function AssistantChatTab({
                   </option>
                   {agents.map((ag) => (
                     <option key={ag.id} value={ag.id}>
-                      {ag.icon} {ag.name} ({ag.handle})
+                      {ag.name} ({ag.handle})
                     </option>
                   ))}
                 </select>

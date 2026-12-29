@@ -695,6 +695,104 @@
   border-bottom: none;
 }
 
+.agent-monogram {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 5px;
+  border: 1px solid var(--border-heavy);
+  background: var(--bg-muted);
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-weight: 600;
+  line-height: 1;
+  flex-shrink: 0;
+}
+
+.agent-icon-picker-trigger {
+  width: 36px;
+  height: 36px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: all var(--duration-micro) var(--ease-enter);
+}
+
+.agent-icon-picker-trigger:hover,
+.agent-icon-picker-trigger.active {
+  background: var(--primary-soft);
+  border-color: color-mix(in srgb, var(--primary) 35%, var(--border));
+}
+
+.agent-icon-popover {
+  position: fixed;
+  width: 220px;
+  padding: 10px;
+  z-index: 1200;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.agent-icon-popover-title {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-tertiary);
+  letter-spacing: 0.02em;
+}
+
+.agent-icon-grid {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 5px;
+}
+
+.agent-icon-cell {
+  width: 34px;
+  height: 34px;
+  border-radius: var(--radius-sm);
+  border: 1px solid transparent;
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: all var(--duration-micro) var(--ease-enter);
+}
+
+.agent-icon-cell:hover {
+  background: var(--bg-control-hover);
+  color: var(--text-primary);
+  border-color: var(--border);
+}
+
+.agent-icon-cell.active {
+  background: var(--primary-soft);
+  border: 1px solid color-mix(in srgb, var(--primary) 35%, var(--border));
+  color: var(--text-primary);
+}
+
+.agent-icon-monogram-row {
+  padding-top: 8px;
+  border-top: 1px solid var(--border-light);
+}
+
+.agent-icon-monogram-label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+
 @media (max-width: 980px) {
   .specialist-manager-grid,
   .specialist-form-grid,

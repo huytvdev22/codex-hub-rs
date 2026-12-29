@@ -11,6 +11,7 @@ import {
   Trash2,
   UserRound,
 } from "lucide-react";
+import { AgentIcon } from "./AgentIcon";
 import { AgentProfileItem, AssistantProjectItem } from "../lib/api";
 
 interface ProjectContextMenuProps {
@@ -212,8 +213,9 @@ export function ProjectContextMenu({
                   }}
                 >
                   <span className="thread-ctx-item-left">
-                    <span>
-                      {ag.icon} {ag.name}
+                    <span className="row" style={{ gap: 6 }}>
+                      <AgentIcon icon={ag.icon} size={13} />
+                      <span>{ag.name}</span>
                     </span>
                   </span>
                   {project.defaultAgentId === ag.id && <Check size={13} />}

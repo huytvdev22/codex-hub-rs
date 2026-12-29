@@ -900,14 +900,23 @@ async fn handle_slash_command(
                     .and_then(|id| inner.assistant.agents().find(id).ok().flatten())
                     .or_else(|| inner.assistant.agents().default_telegram_agent().ok())
                     .map(|a| a.id)
-                    .unwrap_or_else(|| "tongquan".to_string());
+                    .unwrap_or_default();
+                let sample_other = agents
+                    .iter()
+                    .find(|a| a.id != current_id)
+                    .or_else(|| agents.first());
+                let sample_use = sample_other
+                    .map(|a| a.handle.trim_start_matches('@'))
+                    .unwrap_or("agent");
+                let sample_mention = sample_other.map(|a| a.handle.as_str()).unwrap_or("@agent");
                 let lines: Vec<String> = agents
                     .iter()
                     .map(|a| {
                         let mark = if a.id == current_id { "✓ " } else { "" };
+                        let glyph = a.text_glyph();
                         format!(
                             "• {mark}{} <b>{}</b> (<code>{}</code>) — {}",
-                            escape_telegram_html(&a.icon),
+                            escape_telegram_html(&glyph),
                             escape_telegram_html(&a.name),
                             escape_telegram_html(&a.handle),
                             escape_telegram_html(&a.description)
@@ -915,8 +924,10 @@ async fn handle_slash_command(
                     })
                     .collect();
                 let html = format!(
-                    "👥 <b>Đội ngũ Chuyên gia</b>\n{}\n\n<i>Gõ <code>/use kysu</code> để chuyển chuyên gia mặc định cho cuộc trò chuyện này, hoặc gắn <code>@studio ...</code> ở đầu câu để mời xử lý 1 lượt.</i>",
-                    lines.join("\n")
+                    "👥 <b>Đội ngũ Chuyên gia</b>\n{}\n\n<i>Gõ <code>/use {}</code> để chuyển chuyên gia mặc định cho cuộc trò chuyện này, hoặc gắn <code>{} ...</code> ở đầu câu để mời xử lý 1 lượt.</i>",
+                    lines.join("\n"),
+                    escape_telegram_html(sample_use),
+                    escape_telegram_html(sample_mention),
                 );
                 let _ = api
                     .send_message(
@@ -938,8 +949,8 @@ async fn handle_slash_command(
                     .assistant
                     .agents()
                     .default_telegram_agent()
-                    .map(|a| format!("{} {}", a.icon, a.name))
-                    .unwrap_or_else(|_| "⚡ Tổng quản".to_string());
+                    .map(|a| format!("{} {}", a.text_glyph(), a.name))
+                    .unwrap_or_else(|_| "Mặc định".to_string());
                 let _ = api
                     .send_message(
                         token,
@@ -961,17 +972,22 @@ async fn handle_slash_command(
                         if let Ok(mut s) = inner.state_store.lock() {
                             s.set_agent_id(&thread.thread_key, Some(&ag.id));
                         }
+                        let mem_rel = if ag.use_root_memory {
+                            "memory/".to_string()
+                        } else {
+                            format!("agents/{}/memory/", ag.id)
+                        };
                         let _ = api
                             .send_message(
                                 token,
                                 chat_id,
                                 topic_id,
                                 &format!(
-                                    "✅ Đã chuyển cuộc trò chuyện sang chuyên gia <b>{} {}</b> (<code>{}</code>).\n<i>Bộ nhớ riêng: <code>agents/{}/memory/</code></i>",
-                                    escape_telegram_html(&ag.icon),
+                                    "✅ Đã chuyển cuộc trò chuyện sang chuyên gia <b>{} {}</b> (<code>{}</code>).\n<i>Bộ nhớ riêng: <code>{}</code></i>",
+                                    escape_telegram_html(&ag.text_glyph()),
                                     escape_telegram_html(&ag.name),
                                     escape_telegram_html(&ag.handle),
-                                    escape_telegram_html(&ag.id),
+                                    escape_telegram_html(&mem_rel),
                                 ),
                                 Some(TelegramParseMode::Html),
                                 Some(&format!("Đã chuyển sang chuyên gia {}", ag.name)),

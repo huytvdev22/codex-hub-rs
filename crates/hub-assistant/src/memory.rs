@@ -75,10 +75,17 @@ pub struct MemoryFiles {
 }
 
 #[derive(Debug, Clone)]
+struct AgentMemoryScope {
+    id: String,
+    name: String,
+    use_root_memory: bool,
+}
+
+#[derive(Debug, Clone)]
 pub struct MemoryFilesStore {
     shared_memory_dir: PathBuf,
     memory_dir: PathBuf,
-    agent_scope: Option<(String, String)>,
+    agent_scope: Option<AgentMemoryScope>,
 }
 
 impl MemoryFilesStore {
@@ -93,17 +100,18 @@ impl MemoryFilesStore {
 
     /// Khởi tạo kho bộ nhớ 2 tầng cho một chuyên gia cụ thể:
     /// - `Profile` dùng chung tại `~/.codex-hub/memory/profile.md`.
-    /// - `tongquan` giữ nguyên tệp gốc `~/.codex-hub/memory/{preferences.md, notes.md, archive.md}` (0 mất dữ liệu cũ).
-    /// - Các chuyên gia khác (`kysu`, `studio`, `nghiencuu`, ...) cô lập hoàn toàn tại `~/.codex-hub/agents/<agent_id>/memory/{playbook.md, notes.md, archive.md}`.
+    /// - Chuyên gia có `use_root_memory == true` dùng trực tiếp tệp gốc `~/.codex-hub/memory/{preferences.md, notes.md, archive.md}` (bảo toàn ghi chú cũ).
+    /// - Các chuyên gia khác cô lập hoàn toàn tại `~/.codex-hub/agents/<agent_id>/memory/{playbook.md, notes.md, archive.md}`.
     pub fn for_agent(
         hub_home: impl AsRef<Path>,
         agent_id: &str,
         agent_name: &str,
+        use_root_memory: bool,
     ) -> Result<Self, HubError> {
         let clean_id = crate::agents::sanitize_agent_id(agent_id)?;
         let base = hub_home.as_ref();
         let shared_dir = base.join(MEMORY_DIR_NAME);
-        let mem_dir = if clean_id == crate::agents::DEFAULT_AGENT_ID {
+        let mem_dir = if use_root_memory {
             shared_dir.clone()
         } else {
             base.join(crate::agents::AGENTS_DIR_NAME)
@@ -113,14 +121,18 @@ impl MemoryFilesStore {
         Ok(Self {
             shared_memory_dir: shared_dir,
             memory_dir: mem_dir,
-            agent_scope: Some((clean_id, agent_name.trim().to_string())),
+            agent_scope: Some(AgentMemoryScope {
+                id: clean_id,
+                name: agent_name.trim().to_string(),
+                use_root_memory,
+            }),
         })
     }
 
     pub fn is_non_default_agent_scoped(&self) -> bool {
         self.agent_scope
             .as_ref()
-            .is_some_and(|(id, _)| id != crate::agents::DEFAULT_AGENT_ID)
+            .is_some_and(|scope| !scope.use_root_memory)
     }
 
     pub fn is_agent_scoped(&self) -> bool {
@@ -128,18 +140,18 @@ impl MemoryFilesStore {
     }
 
     pub fn agent_id(&self) -> Option<&str> {
-        self.agent_scope.as_ref().map(|(id, _)| id.as_str())
+        self.agent_scope.as_ref().map(|scope| scope.id.as_str())
     }
 
     /// Khóa `tab` lưu trong bảng chỉ mục SQLite FTS5 (`memory_index`) để tách biệt kết quả tìm kiếm giữa các chuyên gia.
     pub fn index_tab_key(&self, tab: MemoryTab) -> String {
         match (tab, self.agent_scope.as_ref()) {
             (MemoryTab::Profile, _) => "profile".to_string(),
-            (MemoryTab::Preferences, Some((aid, _))) if aid != crate::agents::DEFAULT_AGENT_ID => {
-                format!("{aid}:playbook")
+            (MemoryTab::Preferences, Some(scope)) if !scope.use_root_memory => {
+                format!("{}:playbook", scope.id)
             }
-            (MemoryTab::Notes, Some((aid, _))) if aid != crate::agents::DEFAULT_AGENT_ID => {
-                format!("{aid}:notes")
+            (MemoryTab::Notes, Some(scope)) if !scope.use_root_memory => {
+                format!("{}:notes", scope.id)
             }
             (MemoryTab::Preferences, _) => "preferences".to_string(),
             (MemoryTab::Notes, _) => "notes".to_string(),
@@ -176,8 +188,9 @@ impl MemoryFilesStore {
             atomic_write_private_file(&shared_profile_path, DEFAULT_PROFILE_MD.as_bytes())?;
         }
 
-        if let Some((aid, aname)) = &self.agent_scope {
-            if aid != crate::agents::DEFAULT_AGENT_ID {
+        if let Some(scope) = &self.agent_scope {
+            if !scope.use_root_memory {
+                let aname = &scope.name;
                 let playbook_path = self.file_path(MemoryTab::Preferences);
                 if !playbook_path.exists() {
                     let body = format!(
@@ -272,8 +285,11 @@ impl MemoryFilesStore {
             sections.push(format!("Tags hiện có: {}", tags.join(", ")));
         }
         let header = match &self.agent_scope {
-            Some((aid, aname)) => {
-                format!("--- BỘ NHỚ 2 TẦNG (HỒ SƠ CHUNG + CHUYÊN GIA {aname} `{aid}`) ---")
+            Some(scope) => {
+                format!(
+                    "--- BỘ NHỚ 2 TẦNG (HỒ SƠ CHUNG + CHUYÊN GIA {} `{}`) ---",
+                    scope.name, scope.id
+                )
             }
             None => "--- BỘ NHỚ DÀI HẠN ---".to_string(),
         };

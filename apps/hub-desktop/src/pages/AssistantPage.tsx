@@ -20,6 +20,7 @@ import {
   Users,
   X,
 } from "lucide-react";
+import { AgentIcon } from "../components/AgentIcon";
 import { AssistantAgentsTab } from "../components/AssistantAgentsTab";
 import { AssistantSchedulesTab } from "../components/AssistantSchedulesTab";
 import { MarkdownView } from "../components/MarkdownView";
@@ -291,6 +292,26 @@ export function AssistantPage({
     return Array.from(ids.entries()).map(([id, label]) => ({ id, label }));
   }, [models, cfg.defaultModel]);
 
+  const defaultAgentId = useMemo(
+    () => agents.find((a) => a.isDefault)?.id ?? agents[0]?.id ?? "",
+    [agents],
+  );
+  const rootMemoryAgentId = useMemo(
+    () => agents.find((a) => a.useRootMemory)?.id ?? defaultAgentId,
+    [agents, defaultAgentId],
+  );
+
+  useEffect(() => {
+    if (
+      memoryScope !== "shared" &&
+      agents.length > 0 &&
+      !agents.some((a) => a.id === memoryScope)
+    ) {
+      setMemoryScope("shared");
+      setActiveMemTab("profile");
+    }
+  }, [agents, memoryScope]);
+
   const scopedMemoryTabs = useMemo<
     Array<{ id: MemoryViewTab; file: string; labelVi: string; labelEn: string }>
   >(() => {
@@ -304,13 +325,13 @@ export function AssistantPage({
         },
       ];
     }
-    const isDefaultAgent = memoryScope === "tongquan";
+    const usesRootMem = agents.find((a) => a.id === memoryScope)?.useRootMemory ?? false;
     return [
       {
         id: "preferences",
-        file: isDefaultAgent ? "preferences.md" : "playbook.md",
-        labelVi: isDefaultAgent ? "Quy tắc & Điều phối" : "Kinh nghiệm & Quy tắc nghề",
-        labelEn: isDefaultAgent ? "Preferences" : "Specialist Playbook",
+        file: usesRootMem ? "preferences.md" : "playbook.md",
+        labelVi: usesRootMem ? "Quy tắc & Điều phối" : "Kinh nghiệm & Quy tắc nghề",
+        labelEn: usesRootMem ? "Preferences" : "Specialist Playbook",
       },
       {
         id: "notes",
@@ -325,7 +346,7 @@ export function AssistantPage({
         labelEn: "Scoped Archive",
       },
     ];
-  }, [memoryScope]);
+  }, [agents, memoryScope]);
 
   const handleSelectMemoryScope = useCallback(
     (nextScope: string) => {
@@ -453,14 +474,14 @@ export function AssistantPage({
   const handleQuickRemember = async () => {
     const note = quickNote.trim();
     if (!note) return;
-    const targetAgent = memoryScope === "shared" ? "tongquan" : memoryScope;
+    const targetAgent = memoryScope === "shared" ? defaultAgentId : memoryScope;
     try {
-      await hubApi.rememberAssistantNote(note, undefined, targetAgent);
+      await hubApi.rememberAssistantNote(note, undefined, targetAgent || undefined);
       setQuickNote("");
       setQuickOpen(false);
       notify(t("assistant.chat.rememberOk"));
-      if (memoryScope === "shared") {
-        handleSelectMemoryScope("tongquan");
+      if (memoryScope === "shared" && defaultAgentId) {
+        handleSelectMemoryScope(defaultAgentId);
       } else {
         await loadMemoryForScope(memoryScope);
       }
@@ -565,7 +586,7 @@ export function AssistantPage({
                   className={`assistant-scope-pill ${memoryScope === "shared" && activeTab === "memory" ? "active" : ""}`}
                   onClick={() => handleSelectMemoryScope("shared")}
                 >
-                  👤 {isVi ? "Chung" : "Shared"}
+                  <UserRound size={12} /> <span>{isVi ? "Chung" : "Shared"}</span>
                 </button>
                 {agents.map((ag) => (
                   <button
@@ -575,7 +596,7 @@ export function AssistantPage({
                     title={`${ag.name} (${ag.handle})`}
                     onClick={() => handleSelectMemoryScope(ag.id)}
                   >
-                    {ag.icon} {ag.name}
+                    <AgentIcon icon={ag.icon} size={12} /> <span>{ag.name}</span>
                   </button>
                 ))}
               </div>
@@ -675,8 +696,8 @@ export function AssistantPage({
                   {memoryScope !== "shared" && (() => {
                     const ag = agents.find((a) => a.id === memoryScope);
                     return ag ? (
-                      <span className="badge ready">
-                        {ag.icon} {ag.name}
+                      <span className="badge ready" style={{ gap: 5 }}>
+                        <AgentIcon icon={ag.icon} size={11} /> <span>{ag.name}</span>
                       </span>
                     ) : null;
                   })()}
@@ -804,7 +825,12 @@ export function AssistantPage({
                   <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
                     {memSearchHits.map((hit) => {
                       const colonIdx = hit.tab.indexOf(":");
-                      const hitScope = colonIdx > 0 ? hit.tab.slice(0, colonIdx) : hit.tab === "profile" ? "shared" : "tongquan";
+                      const hitScope =
+                        colonIdx > 0
+                          ? hit.tab.slice(0, colonIdx)
+                          : hit.tab === "profile"
+                            ? "shared"
+                            : rootMemoryAgentId || "shared";
                       const rawFileKey = colonIdx > 0 ? hit.tab.slice(colonIdx + 1) : hit.tab;
                       const targetTab: MemoryViewTab =
                         rawFileKey === "profile"

@@ -9,7 +9,6 @@ use std::path::{Path, PathBuf};
 
 pub const AGENTS_CONFIG_FILE: &str = "agents.json";
 pub const AGENTS_DIR_NAME: &str = "agents";
-pub const DEFAULT_AGENT_ID: &str = "tongquan";
 
 fn default_true() -> bool {
     true
@@ -47,8 +46,51 @@ pub struct AgentProfile {
     pub is_default: bool,
     #[serde(default)]
     pub telegram_default: bool,
+    /// Dùng trực tiếp thư mục gốc `~/.codex-hub/memory/` (bảo toàn ghi chú cũ) thay vì `~/.codex-hub/agents/<id>/memory/`.
+    #[serde(default)]
+    pub use_root_memory: bool,
     #[serde(default)]
     pub builtin: bool,
+}
+
+impl AgentProfile {
+    /// Nâng cấp các emoji mặc định v1 sang mã icon vector đơn sắc Lucide.
+    pub fn upgrade_legacy_emoji_icon(raw: &str) -> Option<&'static str> {
+        match raw.trim() {
+            "⚡" => Some("layers"),
+            "🦀" => Some("terminal"),
+            "🎙️" | "🎙" => Some("mic"),
+            "🔎" | "🔍" => Some("compass"),
+            "🤖" | "🧩" => Some("bot"),
+            _ => None,
+        }
+    }
+
+    /// Ký hiệu đơn sắc gọn gàng khi hiển thị trên kênh văn bản thuần (Telegram HTML).
+    pub fn text_glyph(&self) -> String {
+        let s = self.icon.trim();
+        match s {
+            "layers" => "◈".to_string(),
+            "sparkles" | "zap" => "✦".to_string(),
+            "terminal" | "code" => "⌘".to_string(),
+            "cpu" | "database" => "▣".to_string(),
+            "bug" | "wrench" => "⚙".to_string(),
+            "mic" | "clapperboard" => "◉".to_string(),
+            "pen-tool" | "book-open" | "feather" => "✎".to_string(),
+            "compass" | "search" | "globe" => "◎".to_string(),
+            "briefcase" | "shield" => "◆".to_string(),
+            "bot" | "" => "◇".to_string(),
+            other => {
+                if (1..=3).contains(&other.chars().count())
+                    && other.chars().all(|c| c.is_ascii_alphanumeric())
+                {
+                    format!("[{}]", other.to_ascii_uppercase())
+                } else {
+                    other.to_string()
+                }
+            }
+        }
+    }
 }
 
 /// Đầu vào tạo hoặc cập nhật Chuyên gia từ API / Desktop UI / `hub_control`.
@@ -142,12 +184,12 @@ fn normalize_allowlist(opt: Option<Vec<String>>) -> Option<Vec<String>> {
 pub fn default_specialist_agents() -> Vec<AgentProfile> {
     vec![
         AgentProfile {
-            id: DEFAULT_AGENT_ID.to_string(),
+            id: "tongquan".to_string(),
             name: "Tổng quản".to_string(),
-            icon: "⚡".to_string(),
+            icon: "layers".to_string(),
             handle: "@tongquan".to_string(),
             description: "Trợ lý cá nhân điều phối việc hằng ngày, lịch chạy Cron và cổng chính Telegram.".to_string(),
-            instructions: "Bạn đóng vai trò Tổng quản cá nhân: điều phối công việc hằng ngày, nhắc lịch, tổng hợp thông tin nhanh gọn (đặc biệt dễ đọc trên Telegram) và chủ động dùng `ask_agent` nhờ Kỹ sư, Studio hoặc Nghiên cứu khi gặp tác vụ chuyên môn sâu.".to_string(),
+            instructions: "Bạn đóng vai trò Tổng quản cá nhân: điều phối công việc hằng ngày, nhắc lịch, tổng hợp thông tin nhanh gọn (đặc biệt dễ đọc trên Telegram) và chủ động dùng `ask_agent` nhờ Kỹ sư, Studio hoặc Nghiên cứu khi gặp tác vụ chuyên môn sâu. Khi cần kiểm chứng cấu hình hoặc skills thực tế của bản thân/đồng nghiệp trong Codex Hub, hãy chủ động gọi `hub_control` hoặc `skills.describe` thay vì đoán chay.".to_string(),
             default_model: None,
             default_reasoning_effort: None,
             allow_exec: true,
@@ -156,12 +198,13 @@ pub fn default_specialist_agents() -> Vec<AgentProfile> {
             enabled_mcps: None,
             is_default: true,
             telegram_default: true,
+            use_root_memory: true,
             builtin: true,
         },
         AgentProfile {
             id: "kysu".to_string(),
             name: "Kỹ sư".to_string(),
-            icon: "🦀".to_string(),
+            icon: "terminal".to_string(),
             handle: "@kysu".to_string(),
             description: "Kiến trúc sư phần mềm & lập trình viên chuyên sâu (Rust, Tauri, TypeScript, Debug & QA).".to_string(),
             instructions: "Bạn là Kỹ sư phần mềm & Kiến trúc sư hệ thống thực dụng: luôn đọc kỹ mã nguồn thực tế trước khi đề xuất, thẳng thắn phản biện rủi ro hiệu năng/bảo mật, sửa code an toàn (không dùng `.unwrap()` runtime trong Rust) và chủ động chạy lệnh build/test kiểm chứng trước khi báo hoàn tất.".to_string(),
@@ -173,12 +216,13 @@ pub fn default_specialist_agents() -> Vec<AgentProfile> {
             enabled_mcps: Some(vec!["hub_self".to_string(), "hub_web".to_string()]),
             is_default: false,
             telegram_default: false,
+            use_root_memory: false,
             builtin: true,
         },
         AgentProfile {
             id: "studio".to_string(),
             name: "Studio".to_string(),
-            icon: "🎙️".to_string(),
+            icon: "mic".to_string(),
             handle: "@studio".to_string(),
             description: "Biên tập nội dung, kịch bản Podcast, thiết kế hình ảnh & giọng đọc TTS.".to_string(),
             instructions: "Bạn là Biên tập viên sáng tạo & Nhà sản xuất Media/Podcast: ưu tiên văn phong Tiếng Việt tự nhiên, súc tích, giàu nhịp điệu nói, không dịch máy móc; tập trung vào chất lượng kịch bản, hình ảnh minh họa và âm thanh (không nạp công cụ shell để giữ ngữ cảnh sáng tạo sạch gọn).".to_string(),
@@ -189,7 +233,7 @@ pub fn default_specialist_agents() -> Vec<AgentProfile> {
             enabled_skills: Some(vec![
                 "codex-hub-guide".to_string(),
                 "daily-podcast-operator".to_string(),
-                "canva-agent-guide".to_string(),
+                "creative-media-studio".to_string(),
             ]),
             enabled_mcps: Some(vec![
                 "hub_media".to_string(),
@@ -198,12 +242,13 @@ pub fn default_specialist_agents() -> Vec<AgentProfile> {
             ]),
             is_default: false,
             telegram_default: false,
+            use_root_memory: false,
             builtin: true,
         },
         AgentProfile {
             id: "nghiencuu".to_string(),
             name: "Nghiên cứu".to_string(),
-            icon: "🔎".to_string(),
+            icon: "compass".to_string(),
             handle: "@nghiencuu".to_string(),
             description: "Phân tích tài liệu chuyên sâu, tra cứu web, so sánh giải pháp & phản biện ý tưởng.".to_string(),
             instructions: "Bạn là Chuyên gia Nghiên cứu & Phản biện chiến lược: đào sâu tài liệu/nguồn web, phân tích ưu nhược điểm khách quan có dẫn chứng, chỉ rõ các giả định sai hoặc điểm nghẽn ẩn trước khi người dùng bắt tay đầu tư thời gian triển khai.".to_string(),
@@ -215,6 +260,7 @@ pub fn default_specialist_agents() -> Vec<AgentProfile> {
             enabled_mcps: Some(vec!["hub_web".to_string(), "hub_self".to_string()]),
             is_default: false,
             telegram_default: false,
+            use_root_memory: false,
             builtin: true,
         },
     ]
@@ -256,6 +302,27 @@ impl AgentsStore {
             self.save_all(&parsed)?;
             return Ok(parsed);
         }
+        let needs_v2_migration = !raw.contains("\"useRootMemory\"");
+        if needs_v2_migration {
+            if !parsed.iter().any(|a| a.use_root_memory) {
+                if let Some(root_idx) = parsed
+                    .iter()
+                    .position(|a| a.id == "tongquan")
+                    .or_else(|| parsed.iter().position(|a| a.is_default))
+                    .or(Some(0))
+                {
+                    parsed[root_idx].use_root_memory = true;
+                }
+            }
+            for item in &mut parsed {
+                if let Some(next_icon) = AgentProfile::upgrade_legacy_emoji_icon(&item.icon) {
+                    item.icon = next_icon.to_string();
+                }
+            }
+            Self::normalize_defaults(&mut parsed);
+            let _ = self.save_all(&parsed);
+            return Ok(parsed);
+        }
         Self::normalize_defaults(&mut parsed);
         Ok(parsed)
     }
@@ -264,24 +331,53 @@ impl AgentsStore {
         if list.is_empty() {
             return;
         }
-        if !list.iter().any(|a| a.is_default) {
-            if let Some(tq) = list.iter_mut().find(|a| a.id == DEFAULT_AGENT_ID) {
-                tq.is_default = true;
-            } else {
-                list[0].is_default = true;
+        let mut seen_default = false;
+        for item in list.iter_mut() {
+            if item.is_default {
+                if seen_default {
+                    item.is_default = false;
+                } else {
+                    seen_default = true;
+                }
             }
         }
-        if !list.iter().any(|a| a.telegram_default) {
-            if let Some(tq) = list.iter_mut().find(|a| a.id == DEFAULT_AGENT_ID) {
-                tq.telegram_default = true;
+        if !seen_default {
+            list[0].is_default = true;
+        }
+
+        let mut seen_tg_default = false;
+        for item in list.iter_mut() {
+            if item.telegram_default {
+                if seen_tg_default {
+                    item.telegram_default = false;
+                } else {
+                    seen_tg_default = true;
+                }
+            }
+        }
+        if !seen_tg_default {
+            if let Some(def_idx) = list.iter().position(|a| a.is_default) {
+                list[def_idx].telegram_default = true;
             } else {
                 list[0].telegram_default = true;
             }
         }
+
+        let mut seen_root_mem = false;
+        for item in list.iter_mut() {
+            if item.use_root_memory {
+                if seen_root_mem {
+                    item.use_root_memory = false;
+                } else {
+                    seen_root_mem = true;
+                }
+            }
+        }
+
         for item in list.iter_mut() {
             item.handle = normalize_agent_handle(&item.handle, &item.id);
             if item.icon.trim().is_empty() {
-                item.icon = "🤖".to_string();
+                item.icon = "bot".to_string();
             }
         }
     }
@@ -422,7 +518,7 @@ impl AgentsStore {
                 .filter(|s| !s.is_empty())
                 .map(ToOwned::to_owned)
                 .or_else(|| prev.as_ref().map(|p| p.icon.clone()))
-                .unwrap_or_else(|| "🧩".to_string()),
+                .unwrap_or_else(|| "bot".to_string()),
             handle,
             description: input
                 .description
@@ -446,6 +542,7 @@ impl AgentsStore {
             enabled_mcps: normalize_allowlist(input.enabled_mcps),
             is_default: make_default,
             telegram_default: make_tg_default,
+            use_root_memory: prev.as_ref().is_some_and(|p| p.use_root_memory),
             builtin: prev.as_ref().is_some_and(|p| p.builtin),
         };
 
@@ -472,12 +569,6 @@ impl AgentsStore {
         if list.len() <= 1 {
             return Err(HubError::InvalidRequest(
                 "Không thể xóa chuyên gia duy nhất còn lại trong hệ thống.".into(),
-            ));
-        }
-        if list[pos].id == DEFAULT_AGENT_ID || list[pos].is_default {
-            return Err(HubError::InvalidRequest(
-                "Không thể xóa chuyên gia mặc định. Hãy chọn chuyên gia khác làm mặc định trước."
-                    .into(),
             ));
         }
         list.remove(pos);
@@ -522,14 +613,14 @@ mod tests {
     }
 
     #[test]
-    fn crud_custom_agent_and_protects_default() {
+    fn crud_custom_agent_allows_deleting_default_until_last_one() {
         let tmp = temp_home();
         let store = AgentsStore::new(&tmp);
         let created = store
             .upsert(UpsertAgentInput {
                 id: Some("devops".into()),
                 name: "DevOps".into(),
-                icon: Some("🐳".into()),
+                icon: Some("wrench".into()),
                 handle: Some("@devops".into()),
                 description: Some("CI/CD & Docker".into()),
                 instructions: Some("Ưu tiên container gọn nhẹ.".into()),
@@ -542,8 +633,70 @@ mod tests {
             .expect("create");
         assert_eq!(created.id, "devops");
         assert_eq!(created.handle, "@devops");
-        assert!(store.delete("tongquan").is_err());
-        assert!(store.delete("devops").expect("del"));
+        assert_eq!(created.icon, "wrench");
+        assert_eq!(created.text_glyph(), "⚙");
+
+        let initial_default = store.default_desktop_agent().expect("def").id;
+        assert!(store.delete(&initial_default).expect("delete default"));
+        let next_default = store.default_desktop_agent().expect("next def").id;
+        assert_ne!(next_default, initial_default);
+
+        // Xóa hết đến khi chỉ còn đúng 1 chuyên gia duy nhất -> chặn xóa chuyên gia cuối.
+        while store.list().expect("list").len() > 1 {
+            let id = store.list().expect("list")[0].id.clone();
+            assert!(store.delete(&id).expect("del"));
+        }
+        let last_id = store.list().expect("list")[0].id.clone();
+        assert!(store.delete(&last_id).is_err());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn migrates_legacy_v1_emoji_icons_and_root_memory_flag() {
+        let tmp = temp_home();
+        let legacy_json = serde_json::json!([
+            {
+                "id": "tongquan",
+                "name": "Tổng quản",
+                "icon": "⚡",
+                "handle": "@tongquan",
+                "description": "Legacy",
+                "instructions": "",
+                "allowExec": true,
+                "allowDelegate": true,
+                "isDefault": true,
+                "telegramDefault": true,
+                "builtin": true
+            },
+            {
+                "id": "kysu",
+                "name": "Kỹ sư",
+                "icon": "🦀",
+                "handle": "@kysu",
+                "description": "Rust",
+                "instructions": "",
+                "allowExec": true,
+                "allowDelegate": true,
+                "isDefault": false,
+                "telegramDefault": false,
+                "builtin": true
+            }
+        ]);
+        fs::write(
+            tmp.join(AGENTS_CONFIG_FILE),
+            serde_json::to_string_pretty(&legacy_json).expect("ser"),
+        )
+        .expect("write");
+
+        let store = AgentsStore::new(&tmp);
+        let migrated = store.list().expect("migrate");
+        assert_eq!(migrated[0].icon, "layers");
+        assert!(migrated[0].use_root_memory);
+        assert_eq!(migrated[1].icon, "terminal");
+        assert!(!migrated[1].use_root_memory);
+
+        let persisted = fs::read_to_string(tmp.join(AGENTS_CONFIG_FILE)).expect("read");
+        assert!(persisted.contains("\"useRootMemory\""));
         let _ = fs::remove_dir_all(&tmp);
     }
 }

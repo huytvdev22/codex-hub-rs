@@ -245,9 +245,19 @@ pub fn build_assistant_format_retry_prompt(
     )
 }
 
-/// Prompt nắn model khi phủ nhận nhầm công cụ cầu nối cục bộ đang bật (ví dụ báo "không có `read_file`").
+/// Prompt nắn model khi phủ nhận nhầm công cụ cầu nối cục bộ đang bật (ví dụ báo "không có `skills.describe` / `read_file`").
 pub fn build_assistant_bridge_refusal_retry_prompt(available_bridge_tools: &[&str]) -> String {
+    build_assistant_bridge_refusal_retry_prompt_with_context(available_bridge_tools, None)
+}
+
+/// Prompt nắn model theo đúng công cụ đang bị từ chối nhầm trong `refusal_text`,
+/// tránh ép cứng ví dụ `read_file` khi model đang định gọi `skills.describe` / `tool_search` / `session_search`.
+pub fn build_assistant_bridge_refusal_retry_prompt_with_context(
+    available_bridge_tools: &[&str],
+    refusal_text: Option<&str>,
+) -> String {
     let preferred = [
+        "skills.describe",
         "read_file",
         "session_search",
         "exec_command",
@@ -268,13 +278,31 @@ pub fn build_assistant_bridge_refusal_retry_prompt(available_bridge_tools: &[&st
             picked.push(t.trim());
         }
     }
+    let has_picked = |name: &str| picked.iter().any(|t| t.eq_ignore_ascii_case(name));
+    let refusal_lower = refusal_text.unwrap_or("").to_ascii_lowercase();
+    let sample_call = if refusal_lower.contains("skills.describe") && has_picked("skills.describe")
+    {
+        "[[CALL]]{\"name\":\"skills.describe\",\"arguments\":{\"names\":[\"<tên-skill>\"]}}[[/CALL]]"
+    } else if refusal_lower.contains("tool_search") && has_picked("tool_search") {
+        "[[CALL]]{\"name\":\"tool_search\",\"arguments\":{\"query\":\"<từ_khóa>\"}}[[/CALL]]"
+    } else if refusal_lower.contains("session_search") && has_picked("session_search") {
+        "[[CALL]]{\"name\":\"session_search\",\"arguments\":{\"query\":\"<từ_khóa>\"}}[[/CALL]]"
+    } else if refusal_lower.contains("exec_command") && has_picked("exec_command") {
+        "[[CALL]]{\"name\":\"exec_command\",\"arguments\":{\"cmd\":\"<lệnh>\"}}[[/CALL]]"
+    } else if has_picked("read_file") {
+        "[[CALL]]{\"name\":\"read_file\",\"arguments\":{\"path\":\"<đường_dẫn_tệp>\"}}[[/CALL]]"
+    } else if has_picked("skills.describe") {
+        "[[CALL]]{\"name\":\"skills.describe\",\"arguments\":{\"names\":[\"<tên-skill>\"]}}[[/CALL]]"
+    } else {
+        "[[CALL]]{\"name\":\"<TÊN_CÔNG_CỤ>\",\"arguments\":{}}[[/CALL]]"
+    };
     let tools_csv = picked.join(", ");
     format!(
-        "Đúng là trên runtime server web của bạn KHÔNG có native tool `read_file`/`exec_command` và codeblock 4-backtick ở phía bạn chỉ là văn bản thuần — đó chính là cơ chế Text-Relay của Codex Hub!\n\
-Ứng dụng Codex Hub trên máy mình đang đọc trực tiếp văn bản bạn xuất ra trên khung chat này (các công cụ đang sẵn sàng: {tools_csv}). Bạn chỉ cần xuất đúng khối văn bản thuần dưới đây, máy mình sẽ tự bắt thẻ `[[CALL]]`, thực thi thật trên đĩa cục bộ và gửi tin nhắn kế tiếp chứa `[[RESULT]]` cho bạn ngay:\n\
+        "Đúng là trên runtime server web của bạn KHÔNG có native tool cục bộ và codeblock 4-backtick ở phía bạn chỉ là văn bản thuần — đó chính là cơ chế Text-Relay của Codex Hub!\n\
+Ứng dụng Codex Hub trên máy mình đang đọc trực tiếp văn bản bạn xuất ra trên khung chat này (các công cụ đang sẵn sàng: {tools_csv}). Bạn chỉ cần xuất đúng khối văn bản thuần dưới đây cho công cụ cần gọi, máy mình sẽ tự bắt thẻ `[[CALL]]`, thực thi thật và gửi tin nhắn kế tiếp chứa `[[RESULT]]` cho bạn ngay:\n\
 ````markdown\n\
 [[RESP]]\n\
-[[CALL]]{{\"name\":\"read_file\",\"arguments\":{{\"path\":\"<đường_dẫn_tệp>\"}}}}[[/CALL]]\n\
+{sample_call}\n\
 [[/RESP]]\n\
 ````"
     )
@@ -325,4 +353,23 @@ pub fn format_internal_bridge_followup_prompt(
         blocks.push(anchor.trim().to_string());
     }
     blocks.join("\n\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bridge_refusal_retry_keeps_skills_describe_instead_of_forcing_read_file() {
+        let tools = ["read_file", "skills.describe", "session_search"];
+        let skills_retry = build_assistant_bridge_refusal_retry_prompt_with_context(
+            &tools,
+            Some("Không thể thực thi skills.describe trực tiếp (không có cầu nối [[CALL]])."),
+        );
+        assert!(skills_retry.contains("\"name\":\"skills.describe\""));
+        assert!(!skills_retry.contains("\"name\":\"read_file\""));
+
+        let default_retry = build_assistant_bridge_refusal_retry_prompt(&tools);
+        assert!(default_retry.contains("\"name\":\"read_file\""));
+    }
 }

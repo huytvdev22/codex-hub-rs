@@ -330,14 +330,29 @@ pub fn extract_explicit_skill_mentions_assistant(text: &str) -> Vec<String> {
     out
 }
 
-/// Dựng mục `Các hướng dẫn kỹ năng (skills) sẵn có` cho Assistant (phân nhóm, bỏ `system` skills Codex).
+/// Cắt gọn chuỗi an toàn theo biên ký tự UTF-8 và gộp khoảng trắng về 1 dòng.
+fn compact_skill_desc(raw: &str, max_chars: usize) -> String {
+    let single_line = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if single_line.chars().count() <= max_chars {
+        return single_line;
+    }
+    let mut out: String = single_line
+        .chars()
+        .take(max_chars.saturating_sub(1))
+        .collect();
+    out.push('…');
+    out
+}
+
+/// Dựng mục `[KỸ NĂNG CODEX HUB ĐƯỢC CẤP CHO PHIÊN NÀY]` cho Assistant (phân nhóm, bỏ `system` skills Codex).
+/// Khi chuyên gia chỉ nạp ≤ 8 skill, in kèm mô tả ngắn trên từng dòng để tránh Web AI bị hút theo skills nội bộ của nền tảng web.
 pub fn render_assistant_available_skills(
     skills: &[AssistantSkillEntry],
     allow_skills_describe: bool,
 ) -> String {
-    let mut workspace = Vec::new();
-    let mut personal = Vec::new();
-    let mut plugin_or_other = Vec::new();
+    let mut workspace: Vec<(String, String)> = Vec::new();
+    let mut personal: Vec<(String, String)> = Vec::new();
+    let mut plugin_or_other: Vec<(String, String)> = Vec::new();
 
     for sk in skills {
         let name = sk.name.trim();
@@ -348,43 +363,66 @@ pub fn render_assistant_available_skills(
         if src == "system" {
             continue;
         }
+        let desc = compact_skill_desc(&sk.description, 140);
         match src.as_str() {
-            "workspace" | "project" => workspace.push(name.to_string()),
-            "custom" | "user" | "hub" | "personal" | "codex" => personal.push(name.to_string()),
-            _ => plugin_or_other.push(name.to_string()),
+            "workspace" | "project" => workspace.push((name.to_string(), desc)),
+            "custom" | "user" | "hub" | "personal" | "codex" => {
+                personal.push((name.to_string(), desc))
+            }
+            _ => plugin_or_other.push((name.to_string(), desc)),
         }
     }
 
-    if workspace.is_empty() && personal.is_empty() && plugin_or_other.is_empty() {
+    let total_skills = workspace.len() + personal.len() + plugin_or_other.len();
+    if total_skills == 0 {
         return String::new();
     }
 
     let header = if allow_skills_describe {
-        "Các hướng dẫn kỹ năng (skills) sẵn có (khi cần xem mô tả hoặc đọc SKILL.md hãy gọi `skills.describe` với `{\"list\":1}`, `{\"query\":\"...\"}` hoặc `{\"names\":[\"<tên-skill>\"]}`):"
+        "[KỸ NĂNG CODEX HUB ĐƯỢC CẤP CHO PHIÊN NÀY] (khi người dùng hỏi về skills/kỹ năng, luôn liệt kê từ danh sách này — không trộn với kỹ năng nội bộ của nền tảng web; để đọc trọn SKILL.md hãy gọi [[CALL]]{\"name\":\"skills.describe\",\"arguments\":{\"names\":[\"<tên-skill>\"]}}[[/CALL]], không đoán đường dẫn bằng read_file):"
     } else {
-        "Các hướng dẫn kỹ năng (skills) sẵn có (kích hoạt bằng `/skills` hoặc `$tên-skill`):"
+        "[KỸ NĂNG CODEX HUB ĐƯỢC CẤP CHO PHIÊN NÀY] (kích hoạt bằng /skills hoặc $tên-skill):"
     };
 
     let mut lines = vec![header.to_string()];
-    if !workspace.is_empty() {
-        lines.push(format!("- Dự án: {}", workspace.join(", ")));
-    }
-    if !personal.is_empty() {
-        lines.push(format!("- Cá nhân: {}", personal.join(", ")));
-    }
-    if !plugin_or_other.is_empty() {
-        if plugin_or_other.len() <= 3 {
-            lines.push(format!("- Hệ thống/Plugin: {}", plugin_or_other.join(", ")));
-        } else if allow_skills_describe {
-            lines.push(format!(
-                "- Hệ thống/Plugin: +{} skill (gọi `skills.describe` với `{{\"list\":1}}` để xem)",
-                plugin_or_other.len()
-            ));
-        } else {
-            lines.push(format!(
-                "- Hệ thống/Plugin: +{} skill",
-                plugin_or_other.len()
-            ));
+    if total_skills <= 8 {
+        for (group_label, items) in [
+            ("Dự án", &workspace),
+            ("Cá nhân", &personal),
+            ("Hệ thống/Plugin", &plugin_or_other),
+        ] {
+            for (name, desc) in items {
+                if desc.is_empty() {
+                    lines.push(format!("- {name} ({group_label})"));
+                } else {
+                    lines.push(format!("- {name} ({group_label}): {desc}"));
+                }
+            }
+        }
+    } else {
+        if !workspace.is_empty() {
+            let names: Vec<&str> = workspace.iter().map(|(n, _)| n.as_str()).collect();
+            lines.push(format!("- Dự án: {}", names.join(", ")));
+        }
+        if !personal.is_empty() {
+            let names: Vec<&str> = personal.iter().map(|(n, _)| n.as_str()).collect();
+            lines.push(format!("- Cá nhân: {}", names.join(", ")));
+        }
+        if !plugin_or_other.is_empty() {
+            if plugin_or_other.len() <= 3 {
+                let names: Vec<&str> = plugin_or_other.iter().map(|(n, _)| n.as_str()).collect();
+                lines.push(format!("- Hệ thống/Plugin: {}", names.join(", ")));
+            } else if allow_skills_describe {
+                lines.push(format!(
+                    "- Hệ thống/Plugin: +{} skill (gọi `skills.describe` với `{{\"list\":1}}` để xem)",
+                    plugin_or_other.len()
+                ));
+            } else {
+                lines.push(format!(
+                    "- Hệ thống/Plugin: +{} skill",
+                    plugin_or_other.len()
+                ));
+            }
         }
     }
     lines.join("\n")
@@ -583,12 +621,23 @@ impl AssistantPromptCompiler {
 
         let tool_catalog_text = if input.is_new_conversation {
             if input.has_tool_executor {
-                let rendered = render_assistant_initial_catalog(
+                let mut rendered = render_assistant_initial_catalog(
                     &req.tools,
                     &req.deferred_namespaces,
                     req.permission_context.as_ref(),
                     allow_tools_describe,
                 );
+                if allow_skills_describe && !input.available_skills.is_empty() {
+                    let skills_desc_line = "- skills.describe(names|query|list): Tra cứu mô tả và đọc trọn nội dung SKILL.md của các kỹ năng Codex Hub được cấp cho phiên này (bắt buộc dùng khi cần đọc SKILL.md, KHÔNG dùng read_file đoán đường dẫn).";
+                    if rendered.is_empty() {
+                        rendered = format!(
+                            "[CÔNG CỤ KHẢ DỤNG] (gọi qua thẻ văn bản [[CALL]] / [[PATCH]] — KHÔNG nằm trong native tools/Connectors trên server web của bạn):\n{skills_desc_line}"
+                        );
+                    } else {
+                        rendered.push('\n');
+                        rendered.push_str(skills_desc_line);
+                    }
+                }
                 metrics.tool_declaration = rendered.chars().count();
                 (!rendered.is_empty()).then_some(rendered)
             } else {
@@ -1504,9 +1553,23 @@ mod tests {
             ],
             true,
         );
-        assert!(rendered.contains("- Dự án: agy"));
-        assert!(rendered.contains("- Cá nhân: hub-skill, custom-skill, gemini-image"));
+        assert!(rendered.contains("[KỸ NĂNG CODEX HUB ĐƯỢC CẤP CHO PHIÊN NÀY]"));
+        assert!(rendered.contains("- agy (Dự án): ws"));
+        assert!(rendered.contains("- hub-skill (Cá nhân): hub"));
+        assert!(rendered.contains("- custom-skill (Cá nhân): custom"));
+        assert!(rendered.contains("- gemini-image (Cá nhân): codex"));
         assert!(!rendered.contains("openai-docs"));
+
+        // Khi > 8 skill -> giữ định dạng rút gọn `+N skill`.
+        let many: Vec<AssistantSkillEntry> = (0..10)
+            .map(|i| AssistantSkillEntry {
+                name: format!("plugin-skill-{i}"),
+                description: format!("Mô tả {i}"),
+                source: "builtin".into(),
+            })
+            .collect();
+        let compact = render_assistant_available_skills(&many, true);
+        assert!(compact.contains("- Hệ thống/Plugin: +10 skill"));
     }
 
     #[test]

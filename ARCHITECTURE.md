@@ -159,7 +159,7 @@ Có thể ghi đè qua biến môi trường `CODEX_HUB_HOME`. Quyền mặc đ�
 ├── control-token                # Bearer token bảo vệ /admin/* (64 hex, 0600)
 ├── config.json                  # HubConfig (host, port, browser_engine, appearance, low_resource...)
 ├── assistant.json               # Cấu hình Assistant (model, full access, memory, skills)
-├── agents.json                  # Đội ngũ Chuyên gia (4 chuyên gia gốc + tùy chỉnh, allowlist Skills/MCP)
+├── agents.json                  # Đội ngũ Chuyên gia (icon Lucide/monogram, cờ useRootMemory bảo toàn memory/ gốc, allowlist Skills/MCP, xóa tự do miễn còn ≥ 1)
 ├── assistant.db                 # SQLite: threads (gắn agent_id), projects (default_agent_id), messages, FTS5, Context Graph
 ├── system-mcp.json              # Bật/tắt hub_media, hub_web, hub_self
 ├── skills-config.json           # extra_dirs & disabled_skills

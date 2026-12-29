@@ -1978,6 +1978,17 @@ impl AssistantStore {
             .map(|s| s.trim().trim_start_matches('#').to_ascii_lowercase())
             .filter(|s| !s.is_empty());
 
+        let uses_legacy_root = scope_clean
+            .as_deref()
+            .filter(|sc| *sc != "shared")
+            .is_some_and(|sc| {
+                crate::agents::AgentsStore::new(&self.hub_home)
+                    .find(sc)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|a| a.use_root_memory)
+            });
+
         let tab_matches = |row_tab: &str| -> bool {
             let rt = row_tab.trim().to_ascii_lowercase();
             if let Some(ref sc) = scope_clean {
@@ -1987,8 +1998,8 @@ impl AssistantStore {
                     }
                 } else {
                     let prefix = format!("{sc}:");
-                    let is_default_legacy = sc == crate::agents::DEFAULT_AGENT_ID
-                        && (rt == "notes" || rt == "preferences");
+                    let is_default_legacy =
+                        uses_legacy_root && (rt == "notes" || rt == "preferences");
                     if rt != "profile" && !rt.starts_with(&prefix) && !is_default_legacy {
                         return false;
                     }

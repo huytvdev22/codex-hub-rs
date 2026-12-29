@@ -18,7 +18,7 @@ pub mod system_tools;
 
 pub use agents::{
     default_specialist_agents, normalize_agent_handle, sanitize_agent_id, AgentProfile,
-    AgentsStore, UpsertAgentInput, AGENTS_CONFIG_FILE, AGENTS_DIR_NAME, DEFAULT_AGENT_ID,
+    AgentsStore, UpsertAgentInput, AGENTS_CONFIG_FILE, AGENTS_DIR_NAME,
 };
 pub use async_jobs::{AsyncExecManager, AsyncJobContext, AsyncJobRecord, AsyncJobStatus};
 pub use desktop_tools::DesktopBuiltinTools;
@@ -2377,10 +2377,15 @@ impl AssistantService {
             return Ok(self.memory());
         };
         if let Some(agent) = self.agents().find(raw)? {
-            MemoryFilesStore::for_agent(&self.hub_home, &agent.id, &agent.name)
+            MemoryFilesStore::for_agent(
+                &self.hub_home,
+                &agent.id,
+                &agent.name,
+                agent.use_root_memory,
+            )
         } else {
             let clean = sanitize_agent_id(raw)?;
-            MemoryFilesStore::for_agent(&self.hub_home, &clean, &clean)
+            MemoryFilesStore::for_agent(&self.hub_home, &clean, &clean, false)
         }
     }
 
@@ -2511,6 +2516,16 @@ impl AssistantService {
         }
     }
 
+    fn delegate_sub_key(parent_thread_id: &str, peer_id: &str) -> String {
+        // Băm FNV-1a 64-bit ổn định theo thread cha để giữ mạch tab Temporary giữa nhiều lần gọi `ask_agent` trong cùng 1 phiên.
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in parent_thread_id.as_bytes() {
+            hash ^= u64::from(*b);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+        format!("delegate_{hash:016x}_{peer_id}")
+    }
+
     pub fn delete_thread(&self, thread_id: &str) -> Result<bool, HubError> {
         let target = thread_id.trim();
         if target.is_empty() {
@@ -2543,6 +2558,17 @@ impl AssistantService {
         } else {
             self.engine
                 .clear_conversation(&format!("assistant:{target}"));
+        }
+        // Dọn sạch các phiên Temporary ủy quyền con gắn với thread cha này.
+        let canonical_parent = if target.starts_with("assistant:") {
+            target.to_string()
+        } else {
+            format!("assistant:{target}")
+        };
+        for ag in self.agents().list().unwrap_or_default() {
+            let sub_key = Self::delegate_sub_key(&canonical_parent, &ag.id);
+            self.engine
+                .clear_conversation(&format!("assistant:{sub_key}"));
         }
         self.append_audit(
             "admin",
@@ -2820,7 +2846,7 @@ impl AssistantService {
                 if !agent.instructions.trim().is_empty() {
                     instruction_parts.push(format!(
                         "[CHUYÊN GIA ĐANG PHỤ TRÁCH: {} {} ({})]\n{}",
-                        agent.icon,
+                        agent.text_glyph(),
                         agent.name,
                         agent.handle,
                         agent.instructions.trim()
@@ -2829,7 +2855,15 @@ impl AssistantService {
             }
             if cfg.memory_enabled {
                 let mem_store = agent_opt
-                    .and_then(|a| MemoryFilesStore::for_agent(&self.hub_home, &a.id, &a.name).ok())
+                    .and_then(|a| {
+                        MemoryFilesStore::for_agent(
+                            &self.hub_home,
+                            &a.id,
+                            &a.name,
+                            a.use_root_memory,
+                        )
+                        .ok()
+                    })
                     .unwrap_or_else(|| self.memory());
                 if let Some(mem_section) = mem_store.build_memory_section() {
                     instruction_parts.push(mem_section);
@@ -2948,9 +2982,13 @@ impl AssistantService {
         };
         let (active_agent, effective_prompt_text, is_one_shot_mention) =
             self.resolve_active_agent_for_turn(&scoped_thread_id, prompt, source_label, &opts);
-        let active_agent_memory =
-            MemoryFilesStore::for_agent(&self.hub_home, &active_agent.id, &active_agent.name)
-                .unwrap_or_else(|_| self.memory());
+        let active_agent_memory = MemoryFilesStore::for_agent(
+            &self.hub_home,
+            &active_agent.id,
+            &active_agent.name,
+            active_agent.use_root_memory,
+        )
+        .unwrap_or_else(|_| self.memory());
         let all_agents = self.agents().list().unwrap_or_default();
 
         let model = opts
@@ -3942,16 +3980,17 @@ impl AssistantService {
                                     } else {
                                         match self.agents().find(target_raw) {
                                             Ok(Some(peer)) if peer.id != active_agent.id => {
-                                                let sub_key = format!(
-                                                    "delegate_{}_{}",
-                                                    peer.id,
-                                                    &Uuid::new_v4().simple().to_string()[..10]
+                                                // Neo phiên con theo `(scoped_thread_id, peer.id)` để giữ mạch tab Temporary
+                                                // qua nhiều lần gọi `ask_agent` trong cùng 1 phiên (vẫn `temporary = true`, không rác lịch sử web).
+                                                let sub_key = Self::delegate_sub_key(
+                                                    &scoped_thread_id,
+                                                    &peer.id,
                                                 );
                                                 let sub_turn_id =
-                                                    format!("{turn_id}_sub_{}", peer.id);
+                                                    format!("{turn_id}_sub_{}_{}", peer.id, step);
                                                 let sub_prompt = format!(
                                                     "[Yêu cầu phối hợp nội bộ từ {} {}]:\n{task_raw}\n\nHãy xử lý theo đúng chuyên môn và bộ nhớ riêng của bạn, trả về kết quả súc tích, chính xác để mình tổng hợp cho người dùng.",
-                                                    active_agent.icon, active_agent.name
+                                                    active_agent.text_glyph(), active_agent.name
                                                 );
                                                 let sub_res = Box::pin(self.run_text_chat_with_options(
                                                     &sub_key,
@@ -3971,15 +4010,12 @@ impl AssistantService {
                                                     },
                                                 ))
                                                 .await;
-                                                self.engine.clear_conversation(&format!(
-                                                    "assistant:{sub_key}"
-                                                ));
                                                 match sub_res {
                                                     Ok(ans) => (
                                                         true,
                                                         format!(
                                                             "[Báo cáo từ {} {} ({})]:\n{}",
-                                                            peer.icon,
+                                                            peer.text_glyph(),
                                                             peer.name,
                                                             ans.model,
                                                             ans.content.trim()
@@ -3989,7 +4025,7 @@ impl AssistantService {
                                                         false,
                                                         format!(
                                                             "Error từ {} {}: {e}",
-                                                            peer.icon, peer.name
+                                                            peer.text_glyph(), peer.name
                                                         ),
                                                     ),
                                                 }
@@ -7717,7 +7753,7 @@ mod tests {
         assert_eq!(captured.len(), 3);
         assert!(!captured[0].contains("Cấm tuyệt đối unwrap"));
         assert!(captured[1].contains("Cấm tuyệt đối unwrap"));
-        assert!(captured[2].contains("Báo cáo từ 🦀 Kỹ sư"));
+        assert!(captured[2].contains("Báo cáo từ ⌘ Kỹ sư"));
 
         let _ = fs::remove_dir_all(&tmp);
     }

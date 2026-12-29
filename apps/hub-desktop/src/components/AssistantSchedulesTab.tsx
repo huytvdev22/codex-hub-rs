@@ -10,6 +10,7 @@ import {
   Trash2,
   X,
 } from "lucide-react";
+import { AgentIcon } from "./AgentIcon";
 import {
   AgentProfileItem,
   hubApi,
@@ -102,6 +103,11 @@ export function AssistantSchedulesTab({
   useEffect(() => {
     onCountChange?.(items.filter((x) => x.enabled).length, items.length);
   }, [items, onCountChange]);
+
+  const defaultAgent = useMemo(
+    () => agents.find((a) => a.isDefault) ?? agents[0] ?? null,
+    [agents],
+  );
 
   const modelOptions = useMemo(() => {
     const map = new Map<string, string>();
@@ -261,11 +267,13 @@ export function AssistantSchedulesTab({
                 onChange={(e) => setForm((f) => ({ ...f, agentId: e.target.value || null }))}
               >
                 <option value="">
-                  {isVi ? "Chuyên gia mặc định (⚡ Tổng quản)" : "Default Specialist"}
+                  {isVi
+                    ? `Chuyên gia mặc định${defaultAgent ? ` (${defaultAgent.name})` : ""}`
+                    : `Default Specialist${defaultAgent ? ` (${defaultAgent.name})` : ""}`}
                 </option>
                 {agents.map((ag) => (
                   <option key={ag.id} value={ag.id}>
-                    {ag.icon} {ag.name} ({ag.handle})
+                    {ag.name} ({ag.handle})
                   </option>
                 ))}
               </select>
@@ -427,10 +435,12 @@ export function AssistantSchedulesTab({
                       <div className="row" style={{ gap: 5, marginTop: 3 }}>
                         {(() => {
                           const ag =
-                            agents.find((a) => a.id === (job.agentId || "tongquan")) ?? null;
+                            agents.find(
+                              (a) => a.id === (job.agentId || defaultAgent?.id || ""),
+                            ) ?? null;
                           return ag ? (
-                            <span className="badge ready" title={ag.handle}>
-                              {ag.icon} {ag.name}
+                            <span className="badge ready" style={{ gap: 4 }} title={ag.handle}>
+                              <AgentIcon icon={ag.icon} size={11} /> <span>{ag.name}</span>
                             </span>
                           ) : job.agentId ? (
                             <span className="badge ready mono">@{job.agentId}</span>
