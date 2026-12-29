@@ -14,6 +14,10 @@ pub const ASSISTANT_CONVERSATION_NO_PATCH_HINT: &str = "(Nhắc nhẹ: BẮT BU�
 /// Gợi ý định dạng nhẹ cho Turn 2+ hội thoại văn bản thuần (không có tool executor).
 pub const ASSISTANT_CONVERSATION_TEXT_ONLY_HINT: &str = "(Nhắc nhẹ: BẮT BUỘC bọc toàn bộ phản hồi trong ĐÚNG 1 codeblock 4-backtick ````markdown chứa đúng 1 cặp `[[RESP]]`...`[[/RESP]]` trên dòng riêng; phiên này chỉ trò chuyện văn bản trực tiếp nên không xuất thẻ lệnh.)";
 
+/// Khung nhắc 4-backtick ngắn cho hội thoại `Conversation` kéo dài (giảm lỗi `MISSING_TRANSPORT_FENCE`).
+pub const ASSISTANT_LONG_CONVERSATION_FENCE_REMINDER: &str =
+    "````markdown\n[[RESP]]\n<nội dung trả lời hoặc [[CALL]] / [[PATCH]]>\n[[/RESP]]\n````";
+
 /// Chốt cuối cho các turn `USER_INPUT_ANSWER`, `TOOL_ERROR_FEEDBACK`, `TOOL_RESULT_CONTINUATION` và internal bridge follow-up.
 pub const ASSISTANT_TOOL_TURN_ANCHOR: &str = "(Nhắc định dạng: BẮT BUỘC bọc toàn bộ trong ĐÚNG 1 codeblock 4-backtick ````markdown chứa đúng 1 cặp `[[RESP]]`...`[[/RESP]]` trên dòng riêng — gọi lệnh tiếp thì đặt `[[CALL]]` / `[[PATCH]]`, xong hết thì viết Markdown trong `[[RESP]]`.)";
 
@@ -123,7 +127,7 @@ pub fn build_assistant_protocol_for_tools(
    [[CALL]]{{\"name\":\"<TÊN_TOOL>\",\"arguments\":{{\"<THAM_SỐ>\":\"<GIÁ_TRỊ>\"}}}}[[/CALL]]\n\
    [[/RESP]]\n\
    ````\n\
-3. Khi đã đủ thông tin hoặc trả lời hỏi đáp thường: viết câu trả lời Markdown gọn ngay bên trong `[[RESP]]...[[/RESP]]` của codeblock 4-backtick ````markdown."
+3. Khi đã đủ thông tin hoặc trả lời hỏi đáp thường: viết câu trả lời Markdown gọn ngay bên trong `[[RESP]]...[[/RESP]]` của codeblock 4-backtick ````markdown. Không nhắc tên các thẻ giao thức nội bộ (`[[RESP]]`, `[[CALL]]`, `[[PATCH]]`, `[[STEP]]`) trong câu trả lời thường trừ khi người dùng hỏi trực tiếp về cơ chế cầu nối."
         );
     }
     let apply_patch_block = if has_apply_patch {
@@ -161,7 +165,7 @@ Mình dùng ứng dụng Trợ lý cục bộ (Codex Hub) làm cầu nối thự
      [[CALL]]{{\"name\":\"<TÊN_TOOL>\",\"arguments\":{{\"<THAM_SỐ>\":\"<GIÁ_TRỊ>\"}}}}[[/CALL]]\n\
      [[/RESP]]\n\
      ````{deferred_hint}{apply_patch_block}\n\
-3. Khi đã đủ thông tin hoặc trả lời hỏi đáp thường: viết câu trả lời Markdown gọn ngay bên trong `[[RESP]]...[[/RESP]]` của codeblock 4-backtick ````markdown."
+3. Khi đã đủ thông tin hoặc trả lời hỏi đáp thường: viết câu trả lời Markdown gọn ngay bên trong `[[RESP]]...[[/RESP]]` của codeblock 4-backtick ````markdown. Không nhắc tên các thẻ giao thức nội bộ (`[[RESP]]`, `[[CALL]]`, `[[PATCH]]`, `[[STEP]]`) trong câu trả lời thường trừ khi người dùng hỏi trực tiếp về cơ chế cầu nối."
     )
 }
 

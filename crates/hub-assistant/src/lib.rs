@@ -716,6 +716,65 @@ fn local_os_label() -> &'static str {
     }
 }
 
+fn find_executable_in_path<'a>(candidates: &[&'a str]) -> Option<&'a str> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        for &name in candidates {
+            let full = dir.join(name);
+            let Ok(meta) = fs::metadata(&full) else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            // Trên Windows, bỏ qua stub 0-byte trong Microsoft\WindowsApps.
+            if cfg!(windows) && meta.len() == 0 {
+                let lower = full.to_string_lossy().to_ascii_lowercase();
+                if lower.contains("windowsapps") {
+                    continue;
+                }
+            }
+            return Some(name);
+        }
+    }
+    None
+}
+
+fn detect_local_script_runtimes_note() -> &'static str {
+    static NOTE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    NOTE.get_or_init(|| {
+        let node_candidates: &[&str] = if cfg!(windows) {
+            &["node.exe", "node.cmd"]
+        } else {
+            &["node"]
+        };
+        let py_candidates: &[&str] = if cfg!(windows) {
+            &["python3.exe", "python.exe"]
+        } else {
+            &["python3", "python"]
+        };
+        let has_node = find_executable_in_path(node_candidates).is_some();
+        let py_bin = find_executable_in_path(py_candidates);
+        match (has_node, py_bin) {
+            (true, Some(py)) => {
+                let label = py.strip_suffix(".exe").unwrap_or(py);
+                format!("Script cục bộ: có sẵn node, {label}.")
+            }
+            (true, None) => {
+                "Script cục bộ: có sẵn node (chưa có Python — ưu tiên Node.js `.mjs` thay vì Python)."
+                    .to_string()
+            }
+            (false, Some(py)) => {
+                let label = py.strip_suffix(".exe").unwrap_or(py);
+                format!("Script cục bộ: có sẵn {label} (chưa có node).")
+            }
+            (false, None) => {
+                "Script cục bộ: chưa phát hiện node hoặc python trong PATH.".to_string()
+            }
+        }
+    })
+}
+
 fn fnv1a_64(bytes: &[u8]) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for &b in bytes {
@@ -1530,7 +1589,11 @@ fn extract_tool_target(bare_name: &str, args: &Value) -> Option<String> {
     let lower = bare_name.to_ascii_lowercase();
     let owned: Option<String> = if lower == "exec_command" || lower == "shell_command" {
         non_empty_arg_str(args, &["cmd", "command"]).map(str::to_string)
-    } else if lower == "read_file" || lower == "write_file" || lower == "edit_file" {
+    } else if lower == "read_file"
+        || lower == local_tools::TOOL_VIEW_IMAGE
+        || lower == "write_file"
+        || lower == "edit_file"
+    {
         non_empty_arg_str(args, &["path", "file_path", "file", "target_file"]).map(str::to_string)
     } else if lower == "apply_patch" {
         non_empty_arg_str(args, &["path", "file_path", "file"])
@@ -1650,6 +1713,16 @@ fn describe_tool_focus(bare_name: &str, args: &Value) -> String {
                 format!("Đọc tệp {name}")
             }
             None => "Đọc tệp trong workspace".to_string(),
+        },
+        "view_image" => match target {
+            Some(p) => {
+                let name = Path::new(&p)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(&p);
+                format!("Quan sát ảnh {name}")
+            }
+            None => "Quan sát ảnh cục bộ".to_string(),
         },
         "apply_patch" => match target {
             Some(p) => {
@@ -2386,8 +2459,14 @@ impl AssistantService {
             } else {
                 "Phiên chat này chỉ trả lời văn bản trực tiếp, không có công cụ chạy lệnh trên máy."
             };
+            let runtime_note = detect_local_script_runtimes_note();
+            let runtime_seg = if runtime_note.is_empty() {
+                String::new()
+            } else {
+                format!(" {runtime_note}")
+            };
             instruction_parts.push(format!(
-                "Môi trường cục bộ: OS: {os_label} ({}). Workspace: {}. {tool_scope_note}",
+                "Môi trường cục bộ: OS: {os_label} ({}). Workspace: {}.{runtime_seg} {tool_scope_note}",
                 std::env::consts::ARCH,
                 workspace.display()
             ));
@@ -2686,7 +2765,7 @@ impl AssistantService {
                     ""
                 };
                 extra_sys_parts.push(format!(
-                    "[VÒNG LẶP TỰ HỌC]\n- Khi người dùng dặn ghi nhớ hoặc nêu sở thích/thói quen dài hạn, hãy chủ động gọi `memory_manage` (action=\"add\"/\"patch\").\n- Khi cần nhớ lại cuộc trao đổi trước, hãy gọi `session_search` (0 tốn lượt nền).\n- Khi người dùng muốn đóng gói quy trình hoặc vừa hoàn thành quy trình lặp lại hữu ích, dùng `skill_manage` để tạo/cập nhật skill trong ~/.codex-hub/skills/.\n- Khi người dùng muốn nhắc việc hoặc chạy tác vụ định kỳ, dùng `cronjob_manage` (mặc định trả kết quả về đúng luồng hiện tại trên Desktop).{async_hint}{self_hint}"
+                    "[VÒNG LẶP TỰ HỌC]\n- Khi người dùng dặn ghi nhớ hoặc nêu sở thích/thói quen dài hạn, hãy chủ động gọi `memory_manage` (action=\"add\"/\"patch\").\n- Khi cần nhớ lại cuộc trao đổi trước, hãy gọi `session_search` (0 tốn lượt nền).\n- Khi người dùng muốn đóng gói quy trình hoặc vừa hoàn thành quy trình lặp lại hữu ích, dùng `skill_manage` để tạo/cập nhật skill trong ~/.codex-hub/skills/.\n- Khi người dùng muốn nhắc việc hoặc chạy tác vụ định kỳ, dùng `cronjob_manage` (mặc định trả kết quả về đúng luồng hiện tại trên Desktop).\n- Để trực tiếp quan sát ảnh bitmap/screenshot cục bộ (PNG/JPEG/WebP/GIF), hãy gọi `view_image` (hoặc `assistant_send_photo` kèm `sendToModel: true`).\n- Tệp `~/.codex/config.toml` nằm trong vùng cấm cứng: quản lý MCP hiện có qua `hub_control`, còn để thêm MCP server mới hãy hướng dẫn người dùng vào `Settings → MCP Servers`.{async_hint}{self_hint}"
                 ));
             }
             if mcp_catalog.has_active_or_deferred() {
@@ -3250,6 +3329,8 @@ impl AssistantService {
                     }
                     if !is_text_only && step + 1 < max_mcp_steps {
                         let mut results = Vec::new();
+                        let mut pending_step_images: Vec<hub_core::NormalizedImageAttachment> =
+                            Vec::new();
                         let mut did_unlock = false;
                         let mut batch_any_ok = false;
                         let mut batch_any_fail = false;
@@ -3421,6 +3502,22 @@ impl AssistantService {
                                     Ok(out) => (true, out),
                                     Err(err) => (false, format!("Error: {err}")),
                                 }
+                            } else if bare_name.eq_ignore_ascii_case(local_tools::TOOL_VIEW_IMAGE) {
+                                match local_tools::execute_view_image(
+                                    &call.arguments,
+                                    &workspace,
+                                    Some(&media_dir),
+                                ) {
+                                    Ok((out, img)) => {
+                                        if pending_step_images.len()
+                                            < hub_core::DEFAULT_MAX_INPUT_IMAGES
+                                        {
+                                            pending_step_images.push(img);
+                                        }
+                                        (true, out)
+                                    }
+                                    Err(err) => (false, format!("Error: {err}")),
+                                }
                             } else if bare_name.eq_ignore_ascii_case("apply_patch") {
                                 if effective_allow_exec {
                                     match local_tools::execute_apply_patch(
@@ -3498,6 +3595,21 @@ impl AssistantService {
                                                     };
                                                     turn_guard.add_attachment(att.clone());
                                                     collected_assistant_atts.push(att);
+                                                    if knd == "image"
+                                                        && v.get("sendToModel")
+                                                            .and_then(Value::as_bool)
+                                                            == Some(true)
+                                                        && pending_step_images.len()
+                                                            < hub_core::DEFAULT_MAX_INPUT_IMAGES
+                                                    {
+                                                        if let Ok(img) =
+                                                            local_tools::load_image_file_for_vision(
+                                                                &media_dir.join(rp),
+                                                            )
+                                                        {
+                                                            pending_step_images.push(img);
+                                                        }
+                                                    }
                                                 }
                                             }
                                             if bare_name.eq_ignore_ascii_case(TOOL_HUB_CONTROL)
@@ -3671,7 +3783,10 @@ impl AssistantService {
                                     batch_edit_targets.insert(t.to_string());
                                 }
                             } else if ev.ok
-                                && matches!(lower.as_str(), "read_file" | "session_search")
+                                && matches!(
+                                    lower.as_str(),
+                                    "read_file" | "session_search" | "view_image"
+                                )
                             {
                                 batch_read_or_search_ok = true;
                             } else if ev.ok && is_verification_command(&lower, &call.arguments) {
@@ -3749,6 +3864,7 @@ impl AssistantService {
                         }
                         current_normalized.latest_user_instruction = None;
                         current_normalized.trailing_tool_results = results;
+                        current_normalized.images = pending_step_images;
                         continue;
                     }
 
@@ -6260,6 +6376,124 @@ mod tests {
         assert!(
             msgs.is_empty(),
             "không được ghi tin nhắn rác vào SQLite khi cancel_rx đã bật"
+        );
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn view_image_injects_png_only_on_next_step_and_clears_afterward() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Mutex as StdMutex;
+
+        struct VisionRelayMockProvider {
+            step: AtomicUsize,
+            seen_image_counts: StdMutex<Vec<usize>>,
+            img_path: String,
+            txt_path: String,
+        }
+
+        #[async_trait::async_trait]
+        impl WebTextTurnProvider for VisionRelayMockProvider {
+            fn provider_id(&self) -> ProviderId {
+                ProviderId::Gemini
+            }
+            fn origin_url(&self) -> &'static str {
+                "https://gemini.google.com"
+            }
+            async fn run_text_turn(
+                &self,
+                _: &AcquiredSurfaceDescriptor,
+                input: WebTextTurnInput,
+            ) -> Result<WebTextTurnOutput, HubError> {
+                let image_doc_count = input
+                    .documents
+                    .iter()
+                    .filter(|d| d.mime_type.starts_with("image/"))
+                    .count();
+                if let Ok(mut g) = self.seen_image_counts.lock() {
+                    g.push(image_doc_count);
+                }
+                let s = self.step.fetch_add(1, Ordering::SeqCst);
+                let raw_response = match s {
+                    0 => format!(
+                        "[[RESP]]\n[[CALL]]{{\"name\":\"view_image\",\"arguments\":{{\"path\":\"{}\"}}}}[[/CALL]]\n[[/RESP]]",
+                        self.img_path
+                    ),
+                    1 => format!(
+                        "[[RESP]]\n[[CALL]]{{\"name\":\"read_file\",\"arguments\":{{\"path\":\"{}\"}}}}[[/CALL]]\n[[/RESP]]",
+                        self.txt_path
+                    ),
+                    _ => "[[RESP]]Đã xem ảnh xong và không còn lặp ảnh ở bước sau.[[/RESP]]"
+                        .to_string(),
+                };
+                Ok(WebTextTurnOutput {
+                    raw_response,
+                    conversation_id: Some("vision-conv-1".into()),
+                    extraction_source: "dom-markdown".into(),
+                    elapsed_ms: 1,
+                    timing: Default::default(),
+                })
+            }
+        }
+
+        let tmp = std::env::temp_dir().join(format!("codex-hub-vision-relay-{}", Uuid::new_v4()));
+        fs::create_dir_all(&tmp).expect("mkdir tmp");
+        let img = tmp.join("preview.png");
+        fs::write(&img, b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01").expect("write png");
+        let txt = tmp.join("notes.txt");
+        fs::write(&txt, "hello note\n").expect("write txt");
+
+        let profiles = ProfileStore::new(&tmp);
+        profiles
+            .create_profile(ProviderId::Gemini, "main", Some("Main"))
+            .expect("profile");
+        let limits = LimitStore::new(&tmp);
+        let failover =
+            ProfileFailoverCoordinator::new(profiles, limits.clone(), FailoverSettings::default());
+        let engine = Arc::new(WebTurnEngine::new(
+            Arc::new(MockHost),
+            failover,
+            limits,
+            ModelCatalogStore::new(&tmp),
+            TelemetryStore::new(&tmp),
+            TurnEngineConfig::default(),
+        ));
+        let provider = Arc::new(VisionRelayMockProvider {
+            step: AtomicUsize::new(0),
+            seen_image_counts: StdMutex::new(Vec::new()),
+            img_path: img.display().to_string(),
+            txt_path: txt.display().to_string(),
+        });
+        engine.register_text_provider(provider.clone());
+
+        let svc = AssistantService::new(&tmp, engine);
+        let mut cfg = svc.get_config().unwrap_or_default();
+        cfg.default_model = "gemini/auto".into();
+        cfg.codex_mcp_enabled = false;
+        svc.save_config(&cfg).expect("save cfg");
+
+        let res = svc
+            .run_text_chat_with_options(
+                "vision-relay-test",
+                "Hãy xem ảnh preview.png giúp mình",
+                AssistantChatOptions {
+                    model_override: Some("gemini/auto"),
+                    source: Some("desktop"),
+                    ..AssistantChatOptions::default()
+                },
+            )
+            .await
+            .expect("vision relay turn ok");
+        assert!(res.content.contains("Đã xem ảnh xong"));
+        let counts = provider
+            .seen_image_counts
+            .lock()
+            .expect("lock counts")
+            .clone();
+        assert_eq!(
+            counts,
+            vec![0, 1, 0],
+            "ảnh chỉ được đính kèm ở đúng bước ngay sau view_image"
         );
         let _ = fs::remove_dir_all(&tmp);
     }

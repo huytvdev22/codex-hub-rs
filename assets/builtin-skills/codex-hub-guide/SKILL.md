@@ -25,7 +25,8 @@ Dùng skill này khi người dùng hỏi về trạng thái, cách hoạt độ
 
 ## Kiến trúc MCP & Skills cần nhớ
 - **3 System MCP (in-process bằng Rust):** `hub_media` (tạo ảnh Gemini Image & TTS AI Studio), `hub_web` (đọc URL sang Markdown an toàn), `hub_self` (`hub_help`, `hub_control`). Không tự tắt `hub_self`.
-- **External MCP:** lưu tại `~/.codex/config.toml` (nằm trong Hard Denylist — **không** sửa tay bằng `exec_command`/`apply_patch`, luôn thao tác qua `hub_control` action `list_mcp` / `toggle_mcp` / `set_mcp_policy` / `test_mcp`).
+- **External MCP:** lưu tại `~/.codex/config.toml` (nằm trong Hard Denylist — **không** sửa tay bằng `exec_command`/`apply_patch`; quản lý MCP hiện có qua `hub_control` action `list_mcp` / `toggle_mcp` / `set_mcp_policy` / `test_mcp`, còn thêm MCP mới thì hướng dẫn người dùng vào `Settings → MCP Servers`).
+- **Quan sát ảnh cục bộ:** dùng `view_image` (PNG/JPEG/WebP/GIF, tối đa 8 MiB) hoặc `assistant_send_photo` kèm `sendToModel: true` để nạp ảnh vào lượt `[[RESULT]]` kế tiếp (ảnh chỉ gửi đúng 1 bước, không lặp lại các bước sau).
 - **Thứ tự ưu tiên 4 tầng Skills:** `~/CodexAssistant/skills/` > `~/.codex-hub/skills/` > `extra_dirs` > `~/.codex/skills/` (và `builtin-skills/` thấp nhất). **Không** sửa `~/.codex-hub/builtin-skills/` vì sẽ bị ghi đè khi cập nhật app; muốn ghi đè hãy tạo skill cùng tên trong `~/.codex-hub/skills/` bằng `skill_manage`.
 - **Skill theo dự án:** tự nhận diện `.agents/skills`, `.agent/skills`, `.claude/skills` khi mở dự án trong Chat.
 

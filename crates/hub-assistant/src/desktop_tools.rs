@@ -68,12 +68,17 @@ impl DesktopBuiltinTools {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
+        let send_to_model = args
+            .get("sendToModel")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let staged = stage_local_file_in_inbox(
             &self.hub_home,
             Path::new(&path),
             caption.clone(),
             kind_override,
         )?;
+        let effective_send_to_model = send_to_model && staged.kind == "image";
         if let Ok(mut guard) = self.attachments.lock() {
             guard.push(staged.clone());
         }
@@ -88,6 +93,7 @@ impl DesktopBuiltinTools {
             "kind": staged.kind,
             "sizeBytes": staged.size_bytes,
             "caption": caption,
+            "sendToModel": effective_send_to_model,
         })
         .to_string())
     }
@@ -117,7 +123,8 @@ impl BuiltinToolProvider for DesktopBuiltinTools {
                     "required": ["filePath"],
                     "properties": {
                         "filePath": { "type": "string", "description": "Đường dẫn tuyệt đối (hoặc ~/) tới tệp ảnh." },
-                        "caption": { "type": "string", "description": "Chú thích ngắn đi kèm ảnh (tùy chọn)." }
+                        "caption": { "type": "string", "description": "Chú thích ngắn đi kèm ảnh (tùy chọn)." },
+                        "sendToModel": { "type": "boolean", "description": "Đặt true nếu muốn nạp ảnh này vào lượt [[RESULT]] kế tiếp để bạn trực tiếp quan sát." }
                     }
                 }
             }),

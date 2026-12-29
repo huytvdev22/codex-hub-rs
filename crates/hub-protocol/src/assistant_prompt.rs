@@ -10,9 +10,9 @@ use crate::assistant_templates::{
     build_assistant_protocol_for_tools, build_assistant_protocol_sample_anchor,
     build_assistant_structured_json_protocol, ASSISTANT_CONVERSATION_HINT,
     ASSISTANT_CONVERSATION_NO_PATCH_HINT, ASSISTANT_CONVERSATION_TEXT_ONLY_HINT,
-    ASSISTANT_IMAGE_ATTACHMENT_HINT, ASSISTANT_MCP_TOOL_RESULT_HEADER,
-    ASSISTANT_MCP_TOOL_TURN_ANCHOR, ASSISTANT_TOOL_ERROR_HEADER, ASSISTANT_TOOL_RESULT_HEADER,
-    ASSISTANT_TOOL_TURN_ANCHOR, ASSISTANT_USER_INPUT_HEADER,
+    ASSISTANT_IMAGE_ATTACHMENT_HINT, ASSISTANT_LONG_CONVERSATION_FENCE_REMINDER,
+    ASSISTANT_MCP_TOOL_RESULT_HEADER, ASSISTANT_MCP_TOOL_TURN_ANCHOR, ASSISTANT_TOOL_ERROR_HEADER,
+    ASSISTANT_TOOL_RESULT_HEADER, ASSISTANT_TOOL_TURN_ANCHOR, ASSISTANT_USER_INPUT_HEADER,
 };
 use crate::prompt::{
     format_user_input_answers, has_coding_shell_or_patch_tool, has_named_tool,
@@ -820,7 +820,13 @@ impl AssistantPromptCompiler {
                     push_opt(&mut parts, user_instruction_text.as_deref());
                     push_opt(&mut parts, selected_skills_text.as_deref());
                     push_opt(&mut parts, task_anchor_text.as_deref());
-                    parts.push(conv_hint.to_string());
+                    if assistant_batch_depth >= 6 && (assistant_batch_depth - 6) % 4 == 0 {
+                        parts.push(format!(
+                            "{conv_hint}\n{ASSISTANT_LONG_CONVERSATION_FENCE_REMINDER}"
+                        ));
+                    } else {
+                        parts.push(conv_hint.to_string());
+                    }
                     push_opt(&mut parts, available_skills_text.as_deref());
                     push_opt(&mut parts, tool_catalog_text.as_deref());
                     push_opt(&mut parts, environment_text.as_deref());
@@ -1960,5 +1966,42 @@ mod tests {
             .final_prompt
             .contains("[Nhắc nhanh cú pháp trong lượt dài]"));
         assert!(deep_out.final_prompt.contains("hub_help"));
+    }
+
+    #[test]
+    fn injects_fence_reminder_in_long_conversation_turns() {
+        let make_conv_req = |depth: usize| -> NormalizedCodexRequest {
+            let mut req = base_req();
+            req.tools
+                .push(fn_tool("read_file", "Read file", json!({"type": "object"})));
+            for i in 0..depth {
+                req.prior_history.push(NormalizedTurn {
+                    id: Some(format!("a-{i}")),
+                    role: NormalizedTurnRole::Assistant,
+                    content: format!("reply {i}"),
+                    tool_name: None,
+                    call_id: None,
+                    is_user_text: false,
+                });
+            }
+            req.latest_user_instruction = Some("tiếp tục phân tích nhé".into());
+            req
+        };
+
+        let short_req = make_conv_req(2);
+        let short_in = AssistantPromptCompileInput::new(&short_req, false);
+        let short_out = AssistantPromptCompiler::compile(&short_in);
+        assert_eq!(short_out.scenario, AssistantPromptScenario::Conversation);
+        assert!(!short_out
+            .final_prompt
+            .contains("<nội dung trả lời hoặc [[CALL]] / [[PATCH]]>"));
+
+        let long_req = make_conv_req(6);
+        let long_in = AssistantPromptCompileInput::new(&long_req, false);
+        let long_out = AssistantPromptCompiler::compile(&long_in);
+        assert_eq!(long_out.scenario, AssistantPromptScenario::Conversation);
+        assert!(long_out
+            .final_prompt
+            .contains(ASSISTANT_LONG_CONVERSATION_FENCE_REMINDER));
     }
 }

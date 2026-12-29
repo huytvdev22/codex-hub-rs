@@ -3,11 +3,15 @@
 //! - `exec_command`: chạy shell cục bộ khi `security_full_access = true`, timeout 30s, chặn Hard Denylist.
 //! - `tool_search`: schema mở khóa công cụ `Deferred` MCP (điều phối trong `mcp_runtime.rs`).
 
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use base64::Engine;
 use serde_json::{json, Value};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 use tokio::process::Command;
+
+pub const TOOL_VIEW_IMAGE: &str = "view_image";
 
 const MAX_READ_FILE_LINES: usize = 400;
 const MAX_READ_FILE_CHARS: usize = 24_000;
@@ -257,6 +261,18 @@ pub fn build_local_tool_schemas(allow_exec_command: bool, include_tool_search: b
             }
         }
     }));
+    tools.push(json!({
+        "type": "function",
+        "name": TOOL_VIEW_IMAGE,
+        "description": "Nạp tệp ảnh bitmap cục bộ (PNG/JPEG/WebP/GIF, tối đa 8 MiB) vào lượt [[RESULT]] kế tiếp để bạn trực tiếp quan sát nội dung ảnh.",
+        "parameters": {
+            "type": "object",
+            "required": ["path"],
+            "properties": {
+                "path": { "type": "string", "description": "Đường dẫn tệp ảnh (hỗ trợ ~/, đường dẫn tuyệt đối, tương đối theo workspace hoặc trong assistant-inbox)." }
+            }
+        }
+    }));
     if include_tool_search {
         tools.push(json!({
             "type": "function",
@@ -363,6 +379,148 @@ pub fn execute_read_file(args: &Value, default_cwd: &Path) -> Result<String, Str
         "File: {} ({total_lines} lines, showing {start}..{end})\n{out}",
         canonical.display()
     ))
+}
+
+fn sniff_bitmap_image_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
+        Some("image/jpeg")
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else {
+        None
+    }
+}
+
+fn looks_like_svg(path: &Path, bytes: &[u8]) -> bool {
+    let ext_is_svg = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("svg"));
+    if ext_is_svg {
+        return true;
+    }
+    let head_len = bytes.len().min(256);
+    let trimmed = std::str::from_utf8(&bytes[..head_len])
+        .map(str::trim_start)
+        .unwrap_or("");
+    let lower = trimmed.to_ascii_lowercase();
+    lower.starts_with("<svg") || lower.starts_with("<?xml")
+}
+
+/// Kiểm tra an toàn và nạp tệp ảnh bitmap cục bộ thành `NormalizedImageAttachment` (giới hạn 8 MiB).
+pub fn load_image_file_for_vision(
+    path: &Path,
+) -> Result<hub_core::NormalizedImageAttachment, String> {
+    if is_path_denied(path) {
+        return Err(format!(
+            "Từ chối đọc tệp ảnh trong vùng cấm cứng: {}",
+            path.display()
+        ));
+    }
+    let canonical = fs::canonicalize(path)
+        .map_err(|e| format!("Không tìm thấy tệp ảnh {}: {e}", path.display()))?;
+    if is_path_denied(&canonical) {
+        return Err(format!(
+            "Từ chối đọc tệp ảnh trong vùng cấm cứng: {}",
+            canonical.display()
+        ));
+    }
+    let meta = fs::metadata(&canonical)
+        .map_err(|e| format!("Không đọc được thông tin tệp {}: {e}", canonical.display()))?;
+    if !meta.is_file() {
+        return Err(format!(
+            "Đường dẫn không phải tệp thường: {}",
+            canonical.display()
+        ));
+    }
+    if meta.len() == 0 {
+        return Err(format!("Tệp ảnh rỗng: {}", canonical.display()));
+    }
+    if meta.len() > crate::media_inbox::MAX_INBOX_IMAGE_BYTES as u64 {
+        return Err(format!(
+            "Tệp ảnh vượt giới hạn {} MiB ({} bytes).",
+            crate::media_inbox::MAX_INBOX_IMAGE_BYTES / (1024 * 1024),
+            meta.len()
+        ));
+    }
+    let bytes = fs::read(&canonical)
+        .map_err(|e| format!("Không đọc được tệp ảnh {}: {e}", canonical.display()))?;
+    if bytes.is_empty() || bytes.len() > crate::media_inbox::MAX_INBOX_IMAGE_BYTES {
+        return Err(format!(
+            "Kích thước ảnh không hợp lệ ({} bytes, tối đa 8 MiB).",
+            bytes.len()
+        ));
+    }
+    if looks_like_svg(&canonical, &bytes) {
+        return Err(
+            "Tệp SVG là văn bản XML nên không nạp qua `view_image` được; hãy dùng `read_file` để đọc mã nguồn SVG."
+                .to_string(),
+        );
+    }
+    let mime = sniff_bitmap_image_mime(&bytes).ok_or_else(|| {
+        format!(
+            "Định dạng ảnh không được hỗ trợ cho `view_image` (chỉ hỗ trợ PNG, JPEG, WebP, GIF): {}",
+            canonical.display()
+        )
+    })?;
+    let name = canonical
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("image")
+        .to_string();
+    let data_url = format!("data:{mime};base64,{}", BASE64_STANDARD.encode(&bytes));
+    Ok(hub_core::NormalizedImageAttachment {
+        name,
+        mime_type: mime.to_string(),
+        data_url,
+        detail: None,
+    })
+}
+
+/// Thực thi `view_image`: kiểm tra an toàn và trả về metadata JSON + attachment ảnh cho bước kế tiếp.
+pub fn execute_view_image(
+    args: &Value,
+    default_cwd: &Path,
+    inbox_dir: Option<&Path>,
+) -> Result<(String, hub_core::NormalizedImageAttachment), String> {
+    let raw_path = args
+        .get("path")
+        .or_else(|| args.get("file_path"))
+        .or_else(|| args.get("filePath"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Thiếu tham số `path`.".to_string())?;
+    let mut target = expand_path(raw_path, default_cwd);
+    if !target.exists() {
+        let rel = Path::new(raw_path);
+        if !rel.is_absolute()
+            && !raw_path.starts_with("~/")
+            && !raw_path.starts_with("~\\")
+            && !rel.components().any(|c| matches!(c, Component::ParentDir))
+        {
+            if let Some(inbox) = inbox_dir {
+                let candidate = inbox.join(rel);
+                if candidate.exists() {
+                    target = candidate;
+                }
+            }
+        }
+    }
+    let att = load_image_file_for_vision(&target)?;
+    let out = json!({
+        "ok": true,
+        "queuedForVision": true,
+        "fileName": att.name,
+        "mimeType": att.mime_type,
+        "note": "Ảnh đã được nạp vào hàng đợi và sẽ đính kèm trực tiếp ở lượt [[RESULT]] kế tiếp để bạn quan sát."
+    })
+    .to_string();
+    Ok((out, att))
 }
 
 /// Thực thi `exec_command` khi `security_full_access = true` (timeout 30s, chặn Hard Denylist).
@@ -1000,6 +1158,57 @@ mod tests {
         let ssh_patch = "*** Begin Patch\n*** Add File: ~/.ssh/evil_key\n+bad\n*** End Patch";
         let ssh_err = execute_apply_patch(&Value::String(ssh_patch.into()), &tmp).unwrap_err();
         assert!(ssh_err.contains("vùng cấm cứng"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn executes_view_image_valid_png_inbox_fallback_svg_and_denylist() {
+        let tmp = std::env::temp_dir().join(format!("codex-hub-view-img-{}", Uuid::new_v4()));
+        let ws = tmp.join("ws");
+        let inbox = tmp.join("inbox");
+        fs::create_dir_all(&ws).expect("mkdir ws");
+        fs::create_dir_all(inbox.join("2026-12-29")).expect("mkdir inbox");
+
+        let png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01";
+        let direct_png = ws.join("shot.png");
+        fs::write(&direct_png, png_bytes).expect("write png");
+
+        let (out, att) =
+            execute_view_image(&json!({ "path": "shot.png" }), &ws, Some(&inbox)).expect("png ok");
+        assert!(out.contains("\"queuedForVision\":true"));
+        assert_eq!(att.name, "shot.png");
+        assert_eq!(att.mime_type, "image/png");
+        assert!(att.data_url.starts_with("data:image/png;base64,"));
+
+        // Fallback về inbox_dir với đường dẫn tương đối không chứa `..`.
+        let inbox_png = inbox.join("2026-12-29/cap.png");
+        fs::write(&inbox_png, png_bytes).expect("write inbox png");
+        let (_out2, att2) = execute_view_image(
+            &json!({ "filePath": "2026-12-29/cap.png" }),
+            &ws,
+            Some(&inbox),
+        )
+        .expect("inbox fallback ok");
+        assert_eq!(att2.name, "cap.png");
+        assert_eq!(att2.mime_type, "image/png");
+
+        // Từ chối SVG và gợi ý read_file.
+        let svg_path = ws.join("icon.svg");
+        fs::write(
+            &svg_path,
+            "<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>",
+        )
+        .expect("svg");
+        let svg_err =
+            execute_view_image(&json!({ "path": "icon.svg" }), &ws, Some(&inbox)).unwrap_err();
+        assert!(svg_err.contains("read_file"));
+
+        // Từ chối vùng cấm cứng.
+        let denied_err =
+            execute_view_image(&json!({ "path": "~/.ssh/id_rsa.png" }), &ws, Some(&inbox))
+                .unwrap_err();
+        assert!(denied_err.contains("vùng cấm cứng"));
 
         let _ = fs::remove_dir_all(&tmp);
     }

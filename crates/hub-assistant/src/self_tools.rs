@@ -158,10 +158,12 @@ impl HubSelfBuiltinTools {
                     "Gọi công cụ qua [[CALL]]{\"name\":\"<tool>\",\"arguments\":{...}}[[/CALL]].",
                     "Sửa/tạo file dài qua [[PATCH]] (KHÔNG gắn thuộc tính vào thẻ mở [[PATCH]]; đúng 1 file mỗi lượt; *** Begin Patch ... *** End Patch).",
                     "Cập nhật tiến độ tác vụ nhiều bước bằng [[STEP]]...[[/STEP]].",
-                    "Khi có công cụ Deferred, mở khóa qua tool_search với query là tên server (mỗi lần 1 server)."
+                    "Khi có công cụ Deferred, mở khóa qua tool_search với query là tên server (mỗi lần 1 server).",
+                    "Dùng view_image (hoặc assistant_send_photo kèm sendToModel: true) để trực tiếp quan sát ảnh bitmap cục bộ ở lượt [[RESULT]] kế tiếp."
                 ],
                 "samples": [
                     "[[CALL]]{\"name\":\"read_file\",\"arguments\":{\"path\":\"README.md\",\"start_line\":1,\"end_line\":120}}[[/CALL]]",
+                    "[[CALL]]{\"name\":\"view_image\",\"arguments\":{\"path\":\"screenshot.png\"}}[[/CALL]]",
                     "[[CALL]]{\"name\":\"tool_search\",\"arguments\":{\"query\":\"agent-desktop\"}}[[/CALL]]",
                     "[[CALL]]{\"name\":\"hub_control\",\"arguments\":{\"action\":\"list_mcp\"}}[[/CALL]]"
                 ]
@@ -197,7 +199,7 @@ impl HubSelfBuiltinTools {
                 "externalMcpCount": ext_mcps.len(),
                 "policyValues": ["allow", "ask", "deny"],
                 "notes": [
-                    "External MCP lưu trong ~/.codex/config.toml (vùng cấm cứng — luôn xem/sửa qua hub_control thay vì đọc/ghi trực tiếp).",
+                    "External MCP lưu trong ~/.codex/config.toml (vùng cấm cứng — không sửa bằng exec_command/apply_patch; quản lý MCP hiện có qua hub_control, còn thêm MCP mới thì hướng dẫn người dùng vào Settings → MCP Servers).",
                     "list_mcp chỉ liệt kê tên biến env/header và ẩn hoàn toàn giá trị secret.",
                     "Không được tự tắt hub_self qua hub_control để tránh mất quyền tự điều khiển giữa phiên."
                 ],

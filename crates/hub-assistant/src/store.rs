@@ -639,7 +639,10 @@ impl AssistantStore {
                 .optional()
                 .map_err(map_sqlite_err)?
             {
-                if is_default_thread_title(&current_title) {
+                if is_default_thread_title(&current_title)
+                    || (is_placeholder_or_greeting_thread_title(&current_title)
+                        && !is_placeholder_or_greeting_thread_title(&effective_title))
+                {
                     conn.execute(
                         "UPDATE threads SET title = ?1 WHERE thread_id = ?2",
                         params![effective_title, thread_id],
@@ -1301,7 +1304,10 @@ impl AssistantStore {
                 .optional()
                 .map_err(map_sqlite_err)?
             {
-                if is_default_thread_title(&current_title) {
+                if is_default_thread_title(&current_title)
+                    || (is_placeholder_or_greeting_thread_title(&current_title)
+                        && !is_placeholder_or_greeting_thread_title(new_title))
+                {
                     tx.execute(
                         "UPDATE threads SET title = ?1 WHERE thread_id = ?2",
                         params![new_title, msg.thread_id],
@@ -2050,6 +2056,30 @@ pub fn is_default_thread_title(title: &str) -> bool {
         )
 }
 
+/// Kiểm tra tiêu đề là placeholder mặc định hoặc lời chào ngắn ở Turn 1 (sẵn sàng nâng cấp ở lượt sau).
+pub fn is_placeholder_or_greeting_thread_title(title: &str) -> bool {
+    if is_default_thread_title(title) {
+        return true;
+    }
+    let normalized = title
+        .trim()
+        .trim_end_matches(['!', '.', ',', '?', '…', '~', ' '])
+        .to_lowercase();
+    matches!(
+        normalized.as_str(),
+        "xin chào"
+            | "xin chao"
+            | "chào"
+            | "chao"
+            | "chào bạn"
+            | "chao ban"
+            | "hi"
+            | "hello"
+            | "hey"
+            | "alo"
+    )
+}
+
 /// Sinh tiêu đề 1 dòng gọn gàng từ nội dung tin nhắn đầu tiên (cắt theo ký tự Unicode, nối `…`).
 pub fn derive_thread_title_from_text(raw: &str, max_chars: usize) -> Option<String> {
     let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -2357,6 +2387,41 @@ mod tests {
                 .expect("get t1")
                 .expect("exists");
             assert_eq!(t1_after.title, t1.title);
+
+            // 2b. Nếu Turn 1 chỉ là lời chào ngắn ("xin chào!"), Turn 2 phải tự nâng cấp tiêu đề.
+            store
+                .upsert_thread(
+                    "assistant:t_greet",
+                    "xin chào!",
+                    "desktop",
+                    "gemini/auto",
+                    None,
+                )
+                .expect("create greet");
+            store
+                .append_message(NewAssistantMessage {
+                    thread_id: "assistant:t_greet",
+                    role: "user",
+                    source: "desktop",
+                    content: "Phân tích giúp mình lỗi treo build release macOS",
+                    tool_summary: None,
+                    attachments: &[],
+                    model: Some("gemini/auto"),
+                    reasoning_effort: None,
+                    worked_ms: None,
+                    input_tokens: None,
+                    output_tokens: None,
+                    generation_ms: None,
+                })
+                .expect("append greet turn 2");
+            let t_greet = store
+                .get_thread("assistant:t_greet")
+                .expect("get greet")
+                .expect("exists");
+            assert_eq!(
+                t_greet.title,
+                "Phân tích giúp mình lỗi treo build release macOS"
+            );
 
             // 3. Tiêu đề đặt riêng không bị ghi đè.
             store
