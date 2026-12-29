@@ -113,11 +113,12 @@ pub const GEMINI_TEMP_CHAT_OFF: &str = concat!(
     "button[data-test-id=\"temp-chat-button\"][aria-label*=\"Tắt \" i]"
 );
 
-/// Input file tài liệu và preview đính kèm.
+/// Input file tài liệu và preview đính kèm (loại trừ input chọn thư mục `webkitdirectory` / `directory`).
 pub const GEMINI_DOCUMENT_FILE_INPUT: &str =
-    "input[type=\"file\"]:not([accept*=\"image\"]):not([disabled])";
-/// Fallback khi Gemini UI mới dùng chung một `<input type="file">` cho cả ảnh và tài liệu.
-pub const GEMINI_ANY_FILE_INPUT: &str = "input[type=\"file\"]:not([disabled])";
+    "input[type=\"file\"]:not([accept*=\"image\"]):not([webkitdirectory]):not([directory]):not([mozdirectory]):not([disabled])";
+/// Fallback khi Gemini UI mới dùng chung một `<input type="file">` cho cả ảnh và tài liệu (đã chặn folder-picker & capture).
+pub const GEMINI_ANY_FILE_INPUT: &str =
+    "input[type=\"file\"]:not([webkitdirectory]):not([directory]):not([mozdirectory]):not([capture]):not([disabled])";
 pub const GEMINI_ATTACHMENT_PREVIEW: &str = concat!(
     "uploader-file-preview, gem-media-attachment, ",
     "ul[aria-label=\"Attached files\"] li, ",
@@ -276,9 +277,9 @@ pub const GEMINI_GENERATED_IMAGE_DOWNLOAD_BUTTON: &str = concat!(
     "button[aria-label*=\"Tải xuống kích thước đầy đủ\" i]"
 );
 
-/// Input đính kèm ảnh tham chiếu.
+/// Input đính kèm ảnh tham chiếu (chỉ khớp input ảnh, KHÔNG gộp CSV fallback để tránh trúng `webkitdirectory`).
 pub const GEMINI_IMAGE_FILE_INPUT: &str =
-    "input[type=\"file\"][accept*=\"image\"]:not([capture]):not([disabled]), input[type=\"file\"]:not([disabled])";
+    "input[type=\"file\"][accept*=\"image\"]:not([capture]):not([webkitdirectory]):not([directory]):not([mozdirectory]):not([disabled])";
 
 /// Loại bỏ các token tên icon Material Symbols lẫn trong `innerText` của nút/menu Base UI.
 pub fn strip_gemini_ui_icon_tokens(raw: &str) -> String {

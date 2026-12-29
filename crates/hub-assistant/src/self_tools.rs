@@ -248,7 +248,7 @@ impl HubSelfBuiltinTools {
             "automation" => json!({
                 "topic": "automation",
                 "guide": [
-                    "Lệnh chạy 1 lần dài > 20s (build/test/script nền): dùng async_exec (trả job_id ngay, tự callback về đúng luồng chat).",
+                    "Lệnh chạy 1 lần dài > 20s (build/test/script nền): dùng async_exec (hỗ trợ purpose, notify_each; mặc định gom lô Fan-in và giữ nguyên mục tiêu gốc + checklist khi đánh thức lại).",
                     "Lịch chạy lặp lại hoặc nhắc việc theo giờ: dùng cronjob_manage (preScript chỉ nhận tên file .mjs chạy bằng Node.js; preCommand cần allowExec=true).",
                     "Ghi nhớ dài hạn: memory_manage (notes/profile/preferences).",
                     "Tra cứu hội thoại cũ hoặc đồ thị tệp: session_search."

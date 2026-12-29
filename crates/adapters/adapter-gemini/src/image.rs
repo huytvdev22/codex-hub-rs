@@ -1,11 +1,12 @@
 //! Hiện thực `ImageGenerationProvider` trên Google Gemini Web (`Create image` / `Tạo hình ảnh`).
 
 use crate::selectors::{
-    GEMINI_ASPECT_RATIO_CHIP, GEMINI_ASSISTANT_RESPONSE, GEMINI_COMPANION_RADIO_ITEM,
-    GEMINI_COMPOSER, GEMINI_CREATE_IMAGE_MENU_ITEM, GEMINI_DESELECT_IMAGES_CHIP,
-    GEMINI_DOWNLOAD_FULL_SIZE_BUTTON, GEMINI_ERROR_BANNER, GEMINI_GENERATED_IMAGE,
-    GEMINI_GENERATION_PENDING, GEMINI_IMAGE_FILE_INPUT, GEMINI_OPEN_MENU_OVERLAY,
-    GEMINI_SEND_BUTTON, GEMINI_STOP_BUTTON, GEMINI_UPLOAD_AND_TOOLS_BUTTON,
+    GEMINI_ANY_FILE_INPUT, GEMINI_ASPECT_RATIO_CHIP, GEMINI_ASSISTANT_RESPONSE,
+    GEMINI_COMPANION_RADIO_ITEM, GEMINI_COMPOSER, GEMINI_CREATE_IMAGE_MENU_ITEM,
+    GEMINI_DESELECT_IMAGES_CHIP, GEMINI_DOWNLOAD_FULL_SIZE_BUTTON, GEMINI_ERROR_BANNER,
+    GEMINI_GENERATED_IMAGE, GEMINI_GENERATION_PENDING, GEMINI_IMAGE_FILE_INPUT,
+    GEMINI_OPEN_MENU_OVERLAY, GEMINI_SEND_BUTTON, GEMINI_STOP_BUTTON,
+    GEMINI_UPLOAD_AND_TOOLS_BUTTON,
 };
 use crate::url::{
     detect_gemini_signed_out_dom, dismiss_discovery_dialog_if_visible, is_gemini_auth_url,
@@ -934,14 +935,28 @@ pub async fn run_gemini_image_turn(
                 bytes: img.bytes.clone(),
             })
             .collect();
-        attach_in_memory_files(
+        if let Err(err) = attach_in_memory_files(
             &session,
             GEMINI_IMAGE_FILE_INPUT,
             &files,
             FileAttachMode::DataTransfer,
             Duration::from_secs(10),
         )
-        .await?;
+        .await
+        {
+            if err.to_string().contains("Không tìm thấy thẻ input file") {
+                attach_in_memory_files(
+                    &session,
+                    GEMINI_ANY_FILE_INPUT,
+                    &files,
+                    FileAttachMode::DataTransfer,
+                    Duration::from_secs(10),
+                )
+                .await?;
+            } else {
+                return Err(err);
+            }
+        }
     }
 
     ensure_create_image_mode(&session).await;

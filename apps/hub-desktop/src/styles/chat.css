@@ -2336,6 +2336,161 @@
   color: var(--warning, #b45309);
 }
 
+.chat-msg-source-pill.waiting {
+  background: var(--primary-soft);
+  color: var(--primary);
+  border: 1px solid color-mix(in srgb, var(--primary) 32%, var(--border));
+}
+
+.chat-msg-source-pill.warn {
+  background: var(--warning-bg);
+  color: var(--warning);
+}
+
+.chat-msg-source-pill.danger {
+  background: var(--danger-bg);
+  color: var(--danger);
+}
+
+/* --- P1 UI: Liên kết 1 mạch cho tác vụ nền Fan-in --- */
+.chat-msg-row.assistant.is-joined-continuation {
+  margin-top: -10px;
+}
+
+.chat-continuation-divider {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--text-tertiary);
+  margin: 2px 0 4px;
+}
+
+.chat-continuation-divider::before,
+.chat-continuation-divider::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: var(--border);
+}
+
+.chat-continuation-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--primary-soft);
+  color: var(--primary);
+  border: 1px solid color-mix(in srgb, var(--primary) 26%, var(--border));
+  font-weight: 600;
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.chat-inline-async-jobs {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 8px 10px;
+  border-radius: 9px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+}
+
+.chat-inline-async-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+  color: var(--text-tertiary);
+  padding-bottom: 4px;
+  border-bottom: 1px solid var(--border-light);
+}
+
+.chat-inline-async-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  min-width: 0;
+}
+
+.chat-inline-async-dot {
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.chat-inline-async-dot.is-done {
+  background: var(--success-bg);
+  color: var(--success);
+}
+
+.chat-inline-async-dot.is-running {
+  color: var(--primary);
+}
+
+.chat-inline-async-dot.is-failed {
+  background: var(--danger-bg);
+  color: var(--danger);
+}
+
+.chat-inline-async-dot.is-interrupted,
+.chat-inline-async-dot.is-canceled {
+  background: var(--warning-bg);
+  color: var(--warning);
+}
+
+.chat-inline-async-purpose {
+  font-weight: 600;
+  color: var(--text-primary);
+  white-space: nowrap;
+  flex-shrink: 0;
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.chat-inline-async-cmd {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11.2px;
+  color: var(--text-secondary);
+}
+
+.chat-inline-async-dur {
+  font-size: 11px;
+  color: var(--text-tertiary);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.chat-bg-job-purpose {
+  font-weight: 600;
+  color: var(--text-primary);
+  white-space: nowrap;
+  flex-shrink: 0;
+  max-width: 200px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.chat-checkpoint-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
 .chat-checkpoint-bar {
   display: flex;
   align-items: center;

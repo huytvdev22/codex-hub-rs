@@ -1,13 +1,11 @@
-//! Quản lý tác vụ chạy nền (`async_exec`) kèm callback đánh thức đúng `thread_id` gốc ngay khi hoàn tất.
-//!
-//! Thay vì phải tách lệnh dài ra chạy ngầm rồi đặt `cronjob_manage` theo phút cố định,
-//! `async_exec` trả về `job_id` ngay lập tức; khi tiến trình thoát (hoặc hết timeout),
-//! `AsyncExecManager` tự gọi lại `AssistantService::run_text_chat_with_options` trên đúng luồng chat gốc.
+//! Quản lý tác vụ chạy nền (`async_exec`) kèm SQLite persistence, hàng đợi callback tuần tự
+//! theo `thread_id`, Fan-in Barrier theo `origin_turn_id` và khôi phục nguyên vẹn mục tiêu gốc + checklist.
 
 use crate::desktop_tools::DesktopBuiltinTools;
 use crate::local_tools;
 use crate::scheduler::unix_now_ms;
-use crate::{AssistantChatOptions, AssistantRealtimeEvent, AssistantService};
+use crate::store::{AssistantStore, PersistedAsyncJobRow};
+use crate::{AssistantChatOptions, AssistantRealtimeEvent, AssistantService, StepChecklistItem};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -23,7 +21,10 @@ pub const MAX_CONCURRENT_ASYNC_JOBS: usize = 5;
 pub const DEFAULT_ASYNC_TIMEOUT_SECS: u64 = 1_800;
 pub const MAX_ASYNC_TIMEOUT_SECS: u64 = 3_600;
 pub const MAX_OUTPUT_TAIL_CHARS: usize = 10_000;
+pub const MAX_BATCH_OUTPUT_BUDGET_CHARS: usize = 14_000;
 const MAX_STORED_JOBS: usize = 40;
+const MAX_CALLBACK_WAIT_SECS: u64 = 1_800;
+const CALLBACK_POLL_INTERVAL_MS: u64 = 250;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -33,6 +34,7 @@ pub enum AsyncJobStatus {
     Failed,
     TimedOut,
     Canceled,
+    Interrupted,
 }
 
 impl AsyncJobStatus {
@@ -43,6 +45,19 @@ impl AsyncJobStatus {
             Self::Failed => "failed",
             Self::TimedOut => "timed_out",
             Self::Canceled => "canceled",
+            Self::Interrupted => "interrupted",
+        }
+    }
+
+    pub fn from_label(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "running" => Self::Running,
+            "completed" => Self::Completed,
+            "failed" => Self::Failed,
+            "timed_out" => Self::TimedOut,
+            "canceled" | "cancelled" => Self::Canceled,
+            "interrupted" => Self::Interrupted,
+            _ => Self::Failed,
         }
     }
 }
@@ -52,31 +67,59 @@ impl AsyncJobStatus {
 pub struct AsyncJobRecord {
     pub id: String,
     pub thread_id: String,
+    #[serde(default)]
+    pub origin_turn_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub purpose: Option<String>,
     pub cmd: String,
     pub workdir: String,
     pub pid: Option<u32>,
     pub status: AsyncJobStatus,
     pub exit_code: Option<i32>,
     pub output_tail: String,
+    #[serde(default)]
+    pub notify_each: bool,
     pub started_at_ms: u64,
     pub finished_at_ms: Option<u64>,
     pub elapsed_ms: Option<u64>,
     pub timeout_secs: u64,
 }
 
-/// Ngữ cảnh nguồn gốc để callback đánh thức đúng thread/channel ban đầu.
+/// Ngữ cảnh tiếp nối kế hoạch gốc được đóng gói kèm theo các job nền cùng `origin_turn_id`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskContinuationContext {
+    #[serde(default)]
+    pub origin_turn_id: String,
+    #[serde(default)]
+    pub original_goal: String,
+    #[serde(default)]
+    pub checklist_steps: Vec<StepChecklistItem>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_message_id: Option<i64>,
+}
+
+/// Ngữ cảnh nguồn gốc để callback đánh thức đúng thread/channel và nối tiếp đúng kế hoạch ban đầu.
 #[derive(Debug, Clone)]
 pub struct AsyncJobContext {
     pub thread_id: String,
     pub workspace: PathBuf,
     pub allow_exec: bool,
     pub model: Option<String>,
+    pub reasoning_effort: Option<String>,
+    pub origin_turn_id: String,
+    pub original_goal: String,
+    pub active_steps: Vec<StepChecklistItem>,
     pub default_delivery_chat_id: Option<i64>,
     pub default_delivery_topic_id: Option<i64>,
 }
 
 struct ManagedJob {
     record: AsyncJobRecord,
+    continuation: TaskContinuationContext,
+    callback_dispatched: bool,
     cancel_tx: Option<oneshot::Sender<()>>,
 }
 
@@ -85,6 +128,8 @@ struct ManagedJob {
 pub struct AsyncExecManager {
     jobs: Mutex<HashMap<String, ManagedJob>>,
     realtime_tx: Option<tokio::sync::broadcast::Sender<AssistantRealtimeEvent>>,
+    store: Option<Arc<AssistantStore>>,
+    thread_callback_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl AsyncExecManager {
@@ -92,13 +137,77 @@ impl AsyncExecManager {
         Self {
             jobs: Mutex::new(HashMap::new()),
             realtime_tx: None,
+            store: None,
+            thread_callback_locks: Mutex::new(HashMap::new()),
         }
     }
 
     pub fn with_realtime(tx: tokio::sync::broadcast::Sender<AssistantRealtimeEvent>) -> Self {
+        Self::with_realtime_and_store(tx, None)
+    }
+
+    pub fn with_realtime_and_store(
+        tx: tokio::sync::broadcast::Sender<AssistantRealtimeEvent>,
+        store: Option<Arc<AssistantStore>>,
+    ) -> Self {
+        let mut initial_jobs = HashMap::new();
+        if let Some(st) = store.as_ref() {
+            let now_ms = unix_now_ms();
+            if let Err(err) = st.mark_stale_running_async_jobs_interrupted(now_ms) {
+                eprintln!("[hub-assistant] Cảnh báo: không đánh dấu job cũ interrupted: {err}");
+            }
+            match st.list_async_jobs(None, MAX_STORED_JOBS) {
+                Ok(rows) => {
+                    for row in rows {
+                        let status = AsyncJobStatus::from_label(&row.status);
+                        let continuation: TaskContinuationContext = row
+                            .continuation_json
+                            .as_deref()
+                            .and_then(|s| serde_json::from_str(s).ok())
+                            .unwrap_or_else(|| TaskContinuationContext {
+                                origin_turn_id: row.origin_turn_id.clone(),
+                                ..TaskContinuationContext::default()
+                            });
+                        let record = AsyncJobRecord {
+                            id: row.id.clone(),
+                            thread_id: row.thread_id,
+                            origin_turn_id: row.origin_turn_id,
+                            purpose: row.purpose,
+                            cmd: row.cmd,
+                            workdir: row.workdir,
+                            pid: row.pid,
+                            status,
+                            exit_code: row.exit_code,
+                            output_tail: row.output_tail,
+                            notify_each: row.notify_each,
+                            started_at_ms: row.started_at_ms,
+                            finished_at_ms: row.finished_at_ms,
+                            elapsed_ms: row.elapsed_ms,
+                            timeout_secs: row.timeout_secs,
+                        };
+                        initial_jobs.insert(
+                            row.id,
+                            ManagedJob {
+                                record,
+                                continuation,
+                                callback_dispatched: true,
+                                cancel_tx: None,
+                            },
+                        );
+                    }
+                }
+                Err(err) => {
+                    eprintln!(
+                        "[hub-assistant] Cảnh báo: không nạp được async_jobs từ SQLite: {err}"
+                    );
+                }
+            }
+        }
         Self {
-            jobs: Mutex::new(HashMap::new()),
+            jobs: Mutex::new(initial_jobs),
             realtime_tx: Some(tx),
+            store,
+            thread_callback_locks: Mutex::new(HashMap::new()),
         }
     }
 
@@ -108,6 +217,48 @@ impl AsyncExecManager {
                 job: record.clone(),
             });
         }
+    }
+
+    fn persist_snapshot(&self, record: &AsyncJobRecord, continuation: &TaskContinuationContext) {
+        let Some(store) = self.store.as_ref() else {
+            return;
+        };
+        let continuation_json = serde_json::to_string(continuation).ok();
+        let row = PersistedAsyncJobRow {
+            id: record.id.clone(),
+            thread_id: record.thread_id.clone(),
+            origin_turn_id: record.origin_turn_id.clone(),
+            purpose: record.purpose.clone(),
+            cmd: record.cmd.clone(),
+            workdir: record.workdir.clone(),
+            pid: record.pid,
+            status: record.status.as_label().to_string(),
+            exit_code: record.exit_code,
+            output_tail: record.output_tail.clone(),
+            notify_each: record.notify_each,
+            continuation_json,
+            started_at_ms: record.started_at_ms,
+            finished_at_ms: record.finished_at_ms,
+            elapsed_ms: record.elapsed_ms,
+            timeout_secs: record.timeout_secs,
+        };
+        if let Err(err) = store.upsert_async_job(&row) {
+            eprintln!(
+                "[hub-assistant] Cảnh báo: không lưu được async_job `{}` xuống SQLite: {err}",
+                record.id
+            );
+        }
+    }
+
+    fn thread_callback_lock(&self, thread_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let key = thread_id.trim().to_string();
+        if let Ok(mut guard) = self.thread_callback_locks.lock() {
+            return guard
+                .entry(key)
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+                .clone();
+        }
+        Arc::new(tokio::sync::Mutex::new(()))
     }
 
     pub fn list(&self, thread_filter: Option<&str>) -> Vec<AsyncJobRecord> {
@@ -133,6 +284,89 @@ impl AsyncExecManager {
             .collect()
     }
 
+    pub fn has_jobs_for_origin_turn(&self, origin_turn_id: &str) -> bool {
+        let target = origin_turn_id.trim();
+        if target.is_empty() {
+            return false;
+        }
+        let Ok(guard) = self.jobs.lock() else {
+            return false;
+        };
+        guard.values().any(|m| m.record.origin_turn_id == target)
+    }
+
+    pub fn has_running_jobs_for_origin_turn(&self, origin_turn_id: &str) -> bool {
+        let target = origin_turn_id.trim();
+        if target.is_empty() {
+            return false;
+        }
+        let Ok(guard) = self.jobs.lock() else {
+            return false;
+        };
+        guard.values().any(|m| {
+            m.record.origin_turn_id == target && m.record.status == AsyncJobStatus::Running
+        })
+    }
+
+    pub fn running_job_ids_for_origin_turn(&self, origin_turn_id: &str) -> Vec<String> {
+        let target = origin_turn_id.trim();
+        if target.is_empty() {
+            return Vec::new();
+        }
+        let Ok(guard) = self.jobs.lock() else {
+            return Vec::new();
+        };
+        let mut items: Vec<(u64, String)> = guard
+            .values()
+            .filter(|m| {
+                m.record.origin_turn_id == target && m.record.status == AsyncJobStatus::Running
+            })
+            .map(|m| (m.record.started_at_ms, m.record.id.clone()))
+            .collect();
+        items.sort_by_key(|(ts, id)| (*ts, id.clone()));
+        items.into_iter().map(|(_, id)| id).collect()
+    }
+
+    /// Cập nhật bản chụp mục tiêu gốc, checklist mới nhất và `origin_message_id` cho toàn bộ job
+    /// thuộc `origin_turn_id` ngay sau khi lượt chính lưu phản hồi vào SQLite.
+    pub fn update_origin_turn_continuation(
+        &self,
+        origin_turn_id: &str,
+        original_goal: &str,
+        steps: &[StepChecklistItem],
+        origin_message_id: Option<i64>,
+    ) {
+        let target = origin_turn_id.trim();
+        if target.is_empty() {
+            return;
+        }
+        let snapshots: Vec<(AsyncJobRecord, TaskContinuationContext)> = {
+            let Ok(mut guard) = self.jobs.lock() else {
+                return;
+            };
+            let mut changed = Vec::new();
+            for entry in guard.values_mut() {
+                if entry.record.origin_turn_id != target {
+                    continue;
+                }
+                if !original_goal.trim().is_empty() {
+                    entry.continuation.original_goal = original_goal.trim().to_string();
+                }
+                if !steps.is_empty() {
+                    entry.continuation.checklist_steps = steps.to_vec();
+                }
+                if origin_message_id.is_some() {
+                    entry.continuation.origin_message_id = origin_message_id;
+                }
+                changed.push((entry.record.clone(), entry.continuation.clone()));
+            }
+            changed
+        };
+        for (rec, cont) in &snapshots {
+            self.persist_snapshot(rec, cont);
+        }
+    }
+
     pub fn get(&self, job_id: &str) -> Option<AsyncJobRecord> {
         let target = job_id.trim();
         let guard = self.jobs.lock().ok()?;
@@ -141,7 +375,7 @@ impl AsyncExecManager {
 
     pub fn cancel(&self, job_id: &str) -> Result<AsyncJobRecord, String> {
         let target = job_id.trim();
-        let (record, changed) = {
+        let (record, continuation, changed) = {
             let mut guard = self
                 .jobs
                 .lock()
@@ -150,17 +384,19 @@ impl AsyncExecManager {
                 .get_mut(target)
                 .ok_or_else(|| format!("Không tìm thấy tác vụ nền `{target}`."))?;
             if entry.record.status != AsyncJobStatus::Running {
-                (entry.record.clone(), false)
+                (entry.record.clone(), entry.continuation.clone(), false)
             } else {
                 entry.record.status = AsyncJobStatus::Canceled;
                 entry.record.finished_at_ms = Some(unix_now_ms());
+                entry.callback_dispatched = true;
                 if let Some(tx) = entry.cancel_tx.take() {
                     let _ = tx.send(());
                 }
-                (entry.record.clone(), true)
+                (entry.record.clone(), entry.continuation.clone(), true)
             }
         };
         if changed {
+            self.persist_snapshot(&record, &continuation);
             self.emit_update(&record);
         }
         Ok(record)
@@ -180,7 +416,12 @@ impl AsyncExecManager {
             .trim()
             .to_ascii_lowercase();
         let action = if raw_action.is_empty() {
-            if args.get("cmd").and_then(Value::as_str).is_some() {
+            if args
+                .get("cmd")
+                .or_else(|| args.get("command"))
+                .and_then(Value::as_str)
+                .is_some()
+            {
                 "start"
             } else {
                 "list"
@@ -204,8 +445,13 @@ impl AsyncExecManager {
                             .exit_code
                             .map(|c| format!(" | exit={c}"))
                             .unwrap_or_default();
+                        let purpose_part = j
+                            .purpose
+                            .as_deref()
+                            .map(|p| format!(" — {p}"))
+                            .unwrap_or_default();
                         format!(
-                            "- `{}` [{}]{exit_part} `{}`",
+                            "- `{}` [{}]{exit_part}{purpose_part} `{}`",
                             j.id,
                             j.status.as_label(),
                             truncate_inline(&j.cmd, 80)
@@ -236,13 +482,18 @@ impl AsyncExecManager {
                     .exit_code
                     .map(|c| c.to_string())
                     .unwrap_or_else(|| "—".to_string());
+                let purpose_line = rec
+                    .purpose
+                    .as_deref()
+                    .map(|p| format!("- Mục đích: {p}\n"))
+                    .unwrap_or_default();
                 let tail = if rec.output_tail.trim().is_empty() {
                     "(chưa có output)".to_string()
                 } else {
                     rec.output_tail.clone()
                 };
                 Ok(format!(
-                    "Tác vụ `{}`:\n- Trạng thái: `{}`\n- Lệnh: `{}`\n- Mã thoát: {exit_text}\n- Thư mục: `{}`\n- Output cuối:\n{tail}",
+                    "Tác vụ `{}`:\n{purpose_line}- Trạng thái: `{}`\n- Lệnh: `{}`\n- Mã thoát: {exit_text}\n- Thư mục: `{}`\n- Output cuối:\n{tail}",
                     rec.id,
                     rec.status.as_label(),
                     rec.cmd,
@@ -293,9 +544,34 @@ impl AsyncExecManager {
                     .and_then(Value::as_u64)
                     .unwrap_or(DEFAULT_ASYNC_TIMEOUT_SECS)
                     .clamp(10, MAX_ASYNC_TIMEOUT_SECS);
-                let job = self.start_job(assistant, ctx, cmd, workdir, timeout_secs)?;
+                let purpose = args
+                    .get("purpose")
+                    .or_else(|| args.get("label"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| truncate_inline(s, 120));
+                let notify_each = args
+                    .get("notify_each")
+                    .or_else(|| args.get("notifyEach"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let job = self.start_job_with_options(
+                    assistant,
+                    ctx,
+                    cmd,
+                    workdir,
+                    timeout_secs,
+                    purpose,
+                    notify_each,
+                )?;
+                let mode_note = if job.notify_each {
+                    "App sẽ đánh thức ngay khi tác vụ này kết thúc (chế độ `notify_each: true`)."
+                } else {
+                    "Nếu bạn khởi chạy nhiều tác vụ nền trong cùng lượt này, app sẽ mặc định gom và chỉ đánh thức lại 1 lần sau khi tất cả hoàn tất (trừ khi có job lỗi/timeout) kèm mục tiêu gốc & checklist để tổng kết trọn vẹn."
+                };
                 Ok(format!(
-                    "Đã khởi chạy tác vụ nền `{}` (pid: {}, timeout: {}s, cwd: `{}`). Khi tiến trình kết thúc, app sẽ tự động gửi output cuối lại đúng cuộc trò chuyện này để mình báo ngay cho bạn — không cần tạo cron hẹn giờ.",
+                    "Đã khởi chạy tác vụ nền `{}` (pid: {}, timeout: {}s, cwd: `{}`). {mode_note}",
                     job.id,
                     job.pid
                         .map(|p| p.to_string())
@@ -317,6 +593,20 @@ impl AsyncExecManager {
         cmd_str: String,
         workdir: PathBuf,
         timeout_secs: u64,
+    ) -> Result<AsyncJobRecord, String> {
+        self.start_job_with_options(assistant, ctx, cmd_str, workdir, timeout_secs, None, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_job_with_options(
+        self: &Arc<Self>,
+        assistant: AssistantService,
+        ctx: AsyncJobContext,
+        cmd_str: String,
+        workdir: PathBuf,
+        timeout_secs: u64,
+        purpose: Option<String>,
+        notify_each: bool,
     ) -> Result<AsyncJobRecord, String> {
         let running_count = self
             .jobs
@@ -361,15 +651,26 @@ impl AsyncExecManager {
             .map_err(|e| format!("Không khởi chạy được tiến trình nền: {e}"))?;
         let pid = child.id();
 
+        let origin_turn_id = ctx.origin_turn_id.trim().to_string();
+        let continuation = TaskContinuationContext {
+            origin_turn_id: origin_turn_id.clone(),
+            original_goal: ctx.original_goal.trim().to_string(),
+            checklist_steps: ctx.active_steps.clone(),
+            reasoning_effort: ctx.reasoning_effort.clone(),
+            origin_message_id: None,
+        };
         let record = AsyncJobRecord {
             id: job_id.clone(),
             thread_id: ctx.thread_id.clone(),
+            origin_turn_id: origin_turn_id.clone(),
+            purpose,
             cmd: cmd_str.clone(),
             workdir: workdir.display().to_string(),
             pid,
             status: AsyncJobStatus::Running,
             exit_code: None,
             output_tail: String::new(),
+            notify_each,
             started_at_ms,
             finished_at_ms: None,
             elapsed_ms: None,
@@ -386,10 +687,13 @@ impl AsyncExecManager {
                 job_id.clone(),
                 ManagedJob {
                     record: record.clone(),
+                    continuation: continuation.clone(),
+                    callback_dispatched: false,
                     cancel_tx: Some(cancel_tx),
                 },
             );
         }
+        self.persist_snapshot(&record, &continuation);
         self.emit_update(&record);
 
         let manager = self.clone();
@@ -435,7 +739,7 @@ impl AsyncExecManager {
 
             let elapsed_ms = started.elapsed().as_millis() as u64;
             let finished_at_ms = unix_now_ms();
-            let updated_record = {
+            let updated_pair = {
                 if let Ok(mut guard) = manager.jobs.lock() {
                     if let Some(entry) = guard.get_mut(&job_id_task) {
                         if entry.record.status == AsyncJobStatus::Canceled {
@@ -448,7 +752,7 @@ impl AsyncExecManager {
                         entry.record.finished_at_ms = Some(finished_at_ms);
                         entry.record.elapsed_ms = Some(elapsed_ms);
                         entry.cancel_tx = None;
-                        Some(entry.record.clone())
+                        Some((entry.record.clone(), entry.continuation.clone()))
                     } else {
                         None
                     }
@@ -456,41 +760,150 @@ impl AsyncExecManager {
                     None
                 }
             };
-            if let Some(rec) = updated_record.as_ref() {
-                manager.emit_update(rec);
-            }
+            let Some((updated_record, updated_continuation)) = updated_pair else {
+                return;
+            };
+            manager.persist_snapshot(&updated_record, &updated_continuation);
+            manager.emit_update(&updated_record);
 
             if !should_callback {
                 return;
             }
 
-            // Chờ gọn tối đa 30s nếu lượt chat gốc trên cùng thread chưa kết thúc để tránh tranh chấp `active_turns`.
-            for _ in 0..120 {
+            // Hàng đợi callback tuần tự theo `thread_id` để các job xong gần nhau không bao giờ va chạm.
+            let thread_lock = manager.thread_callback_lock(&ctx.thread_id);
+            let _callback_guard = thread_lock.lock().await;
+
+            // Chờ lượt đang chạy trên cùng thread hoàn tất (tối đa MAX_CALLBACK_WAIT_SECS).
+            let max_polls = (MAX_CALLBACK_WAIT_SECS * 1000) / CALLBACK_POLL_INTERVAL_MS;
+            for _ in 0..max_polls {
                 if !assistant.is_thread_turn_active(&ctx.thread_id) {
                     break;
                 }
-                tokio::time::sleep(Duration::from_millis(250)).await;
+                tokio::time::sleep(Duration::from_millis(CALLBACK_POLL_INTERVAL_MS)).await;
             }
 
-            let elapsed_sec = format!("{:.1}s", (elapsed_ms as f64) / 1000.0);
-            let exit_label = exit_code
-                .map(|c| c.to_string())
-                .unwrap_or_else(|| "none".to_string());
-            let shown_output = if output_tail.trim().is_empty() {
-                "(output trống)".to_string()
-            } else {
-                output_tail.clone()
+            // Đánh giá Fan-in Barrier trong lúc đang giữ khóa tuần tự per-thread.
+            let dispatch_plan = {
+                let Ok(mut guard) = manager.jobs.lock() else {
+                    return;
+                };
+                let Some(current_entry) = guard.get(&job_id_task) else {
+                    return;
+                };
+                if current_entry.callback_dispatched
+                    || current_entry.record.status == AsyncJobStatus::Canceled
+                {
+                    return;
+                }
+                let origin = current_entry.record.origin_turn_id.clone();
+                let current_notify_each = current_entry.record.notify_each;
+                let current_status = current_entry.record.status;
+
+                let (still_running_jobs, ready_job_ids): (Vec<AsyncJobRecord>, Vec<String>) =
+                    if origin.is_empty() {
+                        (Vec::new(), vec![job_id_task.clone()])
+                    } else {
+                        let mut running = Vec::new();
+                        let mut ready = Vec::new();
+                        for (id, entry) in guard.iter() {
+                            if entry.record.origin_turn_id != origin {
+                                continue;
+                            }
+                            if entry.record.status == AsyncJobStatus::Running {
+                                running.push(entry.record.clone());
+                            } else if !entry.callback_dispatched
+                                && entry.record.status != AsyncJobStatus::Canceled
+                            {
+                                ready.push(id.clone());
+                            }
+                        }
+                        running.sort_by_key(|r| (r.started_at_ms, r.id.clone()));
+                        (running, ready)
+                    };
+
+                // Fan-in Barrier: còn job anh em đang chạy, không lỗi/timeout và không bật `notify_each`
+                // -> nhường job cuối cùng gom trọn bộ kết quả đánh thức AI 1 lần duy nhất.
+                if !origin.is_empty()
+                    && !still_running_jobs.is_empty()
+                    && !current_notify_each
+                    && current_status == AsyncJobStatus::Completed
+                {
+                    return;
+                }
+
+                // Gom toàn bộ job đã hoàn tất chưa dispatch trong cùng nhóm `origin_turn_id`.
+                let mut batch_records = Vec::new();
+                let mut best_continuation = TaskContinuationContext {
+                    origin_turn_id: origin.clone(),
+                    ..TaskContinuationContext::default()
+                };
+                for id in &ready_job_ids {
+                    if let Some(entry) = guard.get_mut(id) {
+                        entry.callback_dispatched = true;
+                        batch_records.push(entry.record.clone());
+                        if best_continuation.original_goal.trim().is_empty()
+                            && !entry.continuation.original_goal.trim().is_empty()
+                        {
+                            best_continuation.original_goal =
+                                entry.continuation.original_goal.clone();
+                        }
+                        if best_continuation.checklist_steps.is_empty()
+                            && !entry.continuation.checklist_steps.is_empty()
+                        {
+                            best_continuation.checklist_steps =
+                                entry.continuation.checklist_steps.clone();
+                        }
+                        if best_continuation.origin_message_id.is_none()
+                            && entry.continuation.origin_message_id.is_some()
+                        {
+                            best_continuation.origin_message_id =
+                                entry.continuation.origin_message_id;
+                        }
+                        if best_continuation.reasoning_effort.is_none()
+                            && entry.continuation.reasoning_effort.is_some()
+                        {
+                            best_continuation.reasoning_effort =
+                                entry.continuation.reasoning_effort.clone();
+                        }
+                    }
+                }
+                batch_records.sort_by_key(|r| (r.started_at_ms, r.id.clone()));
+                if batch_records.is_empty() {
+                    return;
+                }
+                Some((origin, batch_records, still_running_jobs, best_continuation))
             };
-            let callback_prompt = format!(
-                "[KẾT QUẢ TÁC VỤ NỀN · {job_id_task}]\n\
-Lệnh: `{cmd_str}`\n\
-Trạng thái: `{}` | Mã thoát: `{exit_label}` | Thời gian: `{elapsed_sec}`\n\
-Output cuối:\n{shown_output}\n\n\
-Đây là kết quả hệ thống xử lý ngầm (không hiển thị như tin nhắn của người dùng). Hãy báo thẳng và tóm tắt ngắn gọn kết quả tác vụ nền này bằng tiếng Việt tự nhiên, không cần lặp lại khung thô `[KẾT QUẢ TÁC VỤ NỀN ...]`.",
-                final_status.as_label()
-            );
-            let focus_text =
-                format!("Tác vụ nền {job_id_task} hoàn tất · Đang tổng hợp kết quả...");
+
+            let Some((origin, batch_records, still_running_jobs, continuation)) = dispatch_plan
+            else {
+                return;
+            };
+
+            let dispatched_job_ids: Vec<String> =
+                batch_records.iter().map(|r| r.id.clone()).collect();
+            let callback_prompt =
+                build_async_callback_prompt(&batch_records, &still_running_jobs, &continuation);
+            let focus_text = if still_running_jobs.is_empty() {
+                if batch_records.len() == 1 {
+                    format!(
+                        "Tác vụ nền {} đã xong · Đang nối tiếp & tổng hợp kết quả...",
+                        batch_records[0].id
+                    )
+                } else {
+                    format!(
+                        "Đã hoàn tất {}/{} tác vụ nền · Đang tổng hợp kết quả...",
+                        batch_records.len(),
+                        batch_records.len()
+                    )
+                }
+            } else {
+                format!(
+                    "Cập nhật tác vụ nền {} (còn {} job đang chạy)...",
+                    job_id_task,
+                    still_running_jobs.len()
+                )
+            };
 
             let chat_key = ctx
                 .thread_id
@@ -503,6 +916,12 @@ Output cuối:\n{shown_output}\n\n\
                 None,
             ));
 
+            let cont_goal_opt = (!continuation.original_goal.trim().is_empty())
+                .then_some(continuation.original_goal.as_str());
+            let cont_steps_opt = (!continuation.checklist_steps.is_empty())
+                .then(|| continuation.checklist_steps.clone());
+            let origin_turn_opt = (!origin.is_empty()).then_some(origin.as_str());
+
             let res = assistant
                 .run_text_chat_with_options(
                     chat_key,
@@ -510,8 +929,12 @@ Output cuối:\n{shown_output}\n\n\
                     AssistantChatOptions {
                         turn_id: Some(format!("async_{job_id_task}_{finished_at_ms}")),
                         model_override: ctx.model.as_deref(),
+                        reasoning_effort: continuation
+                            .reasoning_effort
+                            .as_deref()
+                            .or(ctx.reasoning_effort.as_deref()),
                         source: Some("async_job"),
-                        disable_memory_write: true,
+                        disable_memory_write: false,
                         allow_exec_override: Some(ctx.allow_exec),
                         workspace_override: Some(workdir_task),
                         builtin_tools: Some(desktop_tools),
@@ -519,6 +942,11 @@ Output cuối:\n{shown_output}\n\n\
                         default_delivery_topic_id: ctx.default_delivery_topic_id,
                         silent_user_prompt: true,
                         initial_focus: Some(&focus_text),
+                        continuation_goal: cont_goal_opt,
+                        continuation_steps: cont_steps_opt,
+                        origin_turn_id: origin_turn_opt,
+                        origin_message_id: continuation.origin_message_id,
+                        async_job_ids: dispatched_job_ids.clone(),
                         ..AssistantChatOptions::default()
                     },
                 )
@@ -532,7 +960,9 @@ Output cuối:\n{shown_output}\n\n\
                     "async_callback_err"
                 },
                 &format!(
-                    "job_id={job_id_task}, status={}, exit={exit_label}, thread={}",
+                    "jobs={}, still_running={}, status={}, thread={}",
+                    dispatched_job_ids.join(","),
+                    still_running_jobs.len(),
                     final_status.as_label(),
                     ctx.thread_id
                 ),
@@ -542,6 +972,94 @@ Output cuối:\n{shown_output}\n\n\
 
         Ok(record)
     }
+}
+
+fn build_async_callback_prompt(
+    batch_records: &[AsyncJobRecord],
+    still_running_jobs: &[AsyncJobRecord],
+    continuation: &TaskContinuationContext,
+) -> String {
+    let per_job_budget = if batch_records.is_empty() {
+        MAX_OUTPUT_TAIL_CHARS
+    } else {
+        (MAX_BATCH_OUTPUT_BUDGET_CHARS / batch_records.len()).clamp(800, MAX_OUTPUT_TAIL_CHARS)
+    };
+
+    let mut sections = Vec::new();
+    let header = if still_running_jobs.is_empty() {
+        format!(
+            "[TÍN HIỆU TIẾP NỐI SAU TÁC VỤ NỀN — ĐÃ HOÀN TẤT {}/{} JOB]",
+            batch_records.len(),
+            batch_records.len()
+        )
+    } else {
+        format!(
+            "[CẬP NHẬT TÁC VỤ NỀN SỚM — {} JOB ĐÃ KẾT THÚC, CÒN {} JOB ĐANG CHẠY]",
+            batch_records.len(),
+            still_running_jobs.len()
+        )
+    };
+    sections.push(header);
+
+    for rec in batch_records {
+        let elapsed_sec = rec
+            .elapsed_ms
+            .map(|ms| format!("{:.1}s", (ms as f64) / 1000.0))
+            .unwrap_or_else(|| "—".to_string());
+        let exit_label = rec
+            .exit_code
+            .map(|c| c.to_string())
+            .unwrap_or_else(|| "none".to_string());
+        let purpose_part = rec
+            .purpose
+            .as_deref()
+            .map(|p| format!("\nMục đích: {p}"))
+            .unwrap_or_default();
+        let shown_output = if rec.output_tail.trim().is_empty() {
+            "(output trống)".to_string()
+        } else {
+            take_tail_chars(&rec.output_tail, per_job_budget)
+        };
+        sections.push(format!(
+            "### Job `{}`{purpose_part}\nLệnh: `{}`\nTrạng thái: `{}` | Mã thoát: `{exit_label}` | Thời gian: `{elapsed_sec}`\nOutput cuối:\n{shown_output}",
+            rec.id,
+            rec.cmd,
+            rec.status.as_label()
+        ));
+    }
+
+    if !still_running_jobs.is_empty() {
+        let mut waiting_lines = Vec::new();
+        for job in still_running_jobs {
+            let p = job
+                .purpose
+                .as_deref()
+                .map(|s| format!(" — {s}"))
+                .unwrap_or_default();
+            waiting_lines.push(format!(
+                "- `{}`{p}: `{}`",
+                job.id,
+                truncate_inline(&job.cmd, 80)
+            ));
+        }
+        sections.push(format!(
+            "Các tác vụ nền anh em vẫn đang chạy:\n{}",
+            waiting_lines.join("\n")
+        ));
+    }
+
+    let has_goal = !continuation.original_goal.trim().is_empty();
+    let instruction = if still_running_jobs.is_empty() {
+        if has_goal {
+            "Đây là tín hiệu hệ thống tiếp nối kế hoạch gốc (không hiển thị như tin nhắn người dùng). Toàn bộ tác vụ nền đã hoàn tất — hãy đối chiếu `[MỤC TIÊU ĐANG LÀM]` và checklist phía trên để:\n1. Thực hiện nốt mọi bước hậu xử lý còn dang dở (ví dụ: gửi thông báo, cập nhật tệp, chạy kiểm chứng) bằng công cụ phù hợp nếu còn.\n2. Cập nhật checklist `[[STEP]]` đầy đủ và viết **một phản hồi tổng kết trọn vẹn, mạch lạc đáp ứng toàn bộ yêu cầu ban đầu** của người dùng bằng tiếng Việt tự nhiên (không lặp lại khung thô `[TÍN HIỆU TIẾP NỐI ...]`)."
+        } else {
+            "Đây là tín hiệu hệ thống xử lý ngầm (không hiển thị như tin nhắn của người dùng). Hãy tổng hợp gọn gàng và mạch lạc kết quả của toàn bộ tác vụ nền trên bằng tiếng Việt tự nhiên, không lặp lại khung thô `[TÍN HIỆU TIẾP NỐI ...]`."
+        }
+    } else {
+        "Đây là cập nhật sớm từ hệ thống (chưa phải tất cả tác vụ nền đều xong — có job lỗi/timeout hoặc bật `notify_each`). Hãy báo rõ trạng thái/vướng mắc của job vừa kết thúc, nhắc còn tác vụ nào đang chạy nền, và tiếp tục xử lý hoặc đề xuất bước khắc phục theo `[MỤC TIÊU ĐANG LÀM]` (không lặp lại khung thô `[CẬP NHẬT TÁC VỤ NỀN ...]`)."
+    };
+    sections.push(instruction.to_string());
+    sections.join("\n\n")
 }
 
 fn resolve_safe_workdir(raw: Option<&str>, fallback: &Path) -> Result<PathBuf, String> {
@@ -618,6 +1136,7 @@ fn prune_finished_jobs(map: &mut HashMap<String, ManagedJob>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::StepChecklistStatus;
     use hub_browser_host::{
         FailoverSettings, LimitStore, ProfileFailoverCoordinator, ProfileStore,
     };
@@ -661,7 +1180,8 @@ mod tests {
 
     struct CaptureProvider {
         calls: Arc<AtomicUsize>,
-        last_prompt: Arc<Mutex<String>>,
+        prompts: Arc<Mutex<Vec<String>>>,
+        efforts: Arc<Mutex<Vec<Option<String>>>>,
     }
     #[async_trait::async_trait]
     impl WebTextTurnProvider for CaptureProvider {
@@ -677,8 +1197,11 @@ mod tests {
             input: WebTextTurnInput,
         ) -> Result<WebTextTurnOutput, HubError> {
             self.calls.fetch_add(1, Ordering::SeqCst);
-            if let Ok(mut g) = self.last_prompt.lock() {
-                *g = input.prompt;
+            if let Ok(mut g) = self.prompts.lock() {
+                g.push(input.prompt);
+            }
+            if let Ok(mut g) = self.efforts.lock() {
+                g.push(input.reasoning_effort);
             }
             Ok(WebTextTurnOutput {
                 raw_response: "[[RESP]]Tác vụ nền đã hoàn tất OK![[/RESP]]".into(),
@@ -693,7 +1216,8 @@ mod tests {
     fn make_test_assistant(
         tmp: &Path,
         calls: Arc<AtomicUsize>,
-        last_prompt: Arc<Mutex<String>>,
+        prompts: Arc<Mutex<Vec<String>>>,
+        efforts: Arc<Mutex<Vec<Option<String>>>>,
     ) -> AssistantService {
         let profiles = ProfileStore::new(tmp);
         profiles
@@ -710,7 +1234,11 @@ mod tests {
             TelemetryStore::new(tmp),
             TurnEngineConfig::default(),
         ));
-        engine.register_text_provider(Arc::new(CaptureProvider { calls, last_prompt }));
+        engine.register_text_provider(Arc::new(CaptureProvider {
+            calls,
+            prompts,
+            efforts,
+        }));
         let svc = AssistantService::new(tmp, engine);
         let mut asst_cfg = svc.get_config().expect("cfg");
         asst_cfg.security_full_access = true;
@@ -720,13 +1248,37 @@ mod tests {
         svc
     }
 
+    fn sample_steps() -> Vec<StepChecklistItem> {
+        vec![
+            StepChecklistItem {
+                title: "Đọc mã nguồn".into(),
+                status: StepChecklistStatus::Done,
+                elapsed_ms: Some(120),
+                started_at_ms: None,
+            },
+            StepChecklistItem {
+                title: "Chạy 2 job nền".into(),
+                status: StepChecklistStatus::InProgress,
+                elapsed_ms: None,
+                started_at_ms: Some(100),
+            },
+            StepChecklistItem {
+                title: "Tổng hợp & gửi Telegram".into(),
+                status: StepChecklistStatus::Pending,
+                elapsed_ms: None,
+                started_at_ms: None,
+            },
+        ]
+    }
+
     #[tokio::test]
     async fn async_exec_returns_job_id_and_wakes_original_thread_on_completion() {
         let tmp = std::env::temp_dir().join(format!("codex-hub-async-{}", Uuid::new_v4()));
         fs::create_dir_all(&tmp).expect("mkdir");
         let calls = Arc::new(AtomicUsize::new(0));
-        let last_prompt = Arc::new(Mutex::new(String::new()));
-        let svc = make_test_assistant(&tmp, calls.clone(), last_prompt.clone());
+        let prompts = Arc::new(Mutex::new(Vec::new()));
+        let efforts = Arc::new(Mutex::new(Vec::new()));
+        let svc = make_test_assistant(&tmp, calls.clone(), prompts.clone(), efforts.clone());
 
         let tid = "assistant:desk_origin_1";
         svc.record_thread_with_source(tid, "Luồng gốc", "desktop", "gemini/auto", None);
@@ -737,6 +1289,10 @@ mod tests {
             workspace: tmp.clone(),
             allow_exec: true,
             model: Some("gemini/auto".into()),
+            reasoning_effort: Some("high".into()),
+            origin_turn_id: "turn_orig_1".into(),
+            original_goal: "Ghi log 10 lần xong gửi Telegram cho mình".into(),
+            active_steps: sample_steps(),
             default_delivery_chat_id: None,
             default_delivery_topic_id: None,
         };
@@ -747,7 +1303,8 @@ mod tests {
                 ctx.clone(),
                 &serde_json::json!({
                     "action": "start",
-                    "cmd": "node -e \"setTimeout(() => console.log('ASYNC_CALLBACK_OK'), 200)\""
+                    "purpose": "Ghi log thử nghiệm",
+                    "cmd": "node -e \"setTimeout(() => console.log('ASYNC_CALLBACK_OK'), 150)\""
                 }),
             )
             .await
@@ -757,11 +1314,18 @@ mod tests {
         let jobs = svc.async_jobs().list(Some(tid));
         assert_eq!(jobs.len(), 1);
         let job_id = jobs[0].id.clone();
+        assert_eq!(jobs[0].purpose.as_deref(), Some("Ghi log thử nghiệm"));
+        assert_eq!(jobs[0].origin_turn_id, "turn_orig_1");
 
-        // Chờ callback đánh thức thread gốc (nới rộng lên 15s cho runner Windows tải cao).
         let mut done = false;
         for _ in 0..300 {
-            if calls.load(Ordering::SeqCst) >= 1 {
+            if calls.load(Ordering::SeqCst) >= 1
+                && !svc.is_thread_turn_active(tid)
+                && svc
+                    .store()
+                    .and_then(|s| s.list_messages(tid, None, 10).ok())
+                    .is_some_and(|ms| ms.iter().any(|m| m.source == "async_job"))
+            {
                 done = true;
                 break;
             }
@@ -769,24 +1333,42 @@ mod tests {
         }
         assert!(done, "callback không được kích hoạt sau khi job nền thoát");
 
-        let prompt_seen = last_prompt.lock().expect("lock").clone();
+        let prompt_seen = prompts.lock().expect("lock")[0].clone();
         assert!(prompt_seen.contains(&job_id));
         assert!(prompt_seen.contains("ASYNC_CALLBACK_OK"));
+        assert!(prompt_seen.contains("[MỤC TIÊU ĐANG LÀM]"));
+        assert!(prompt_seen.contains("Ghi log 10 lần xong gửi Telegram cho mình"));
+        assert!(prompt_seen.contains("Tổng hợp & gửi Telegram"));
+        assert!(prompt_seen.contains("memory_manage"));
+        assert_eq!(
+            efforts.lock().expect("lock")[0].as_deref(),
+            Some("high"),
+            "phải truyền nguyên reasoning_effort sang callback"
+        );
 
         let store = svc.store().expect("store");
         let thread = store.get_thread(tid).expect("get").expect("exists");
-        // Đảm bảo không làm mất source desktop gốc.
         assert_eq!(thread.source, "desktop");
         let msgs = store.list_messages(tid, None, 10).expect("msgs");
         assert!(
             !msgs.iter().any(|m| m.role == "user"),
             "callback tác vụ nền không được tạo bong bóng tin nhắn user"
         );
-        assert!(msgs.iter().any(|m| {
-            m.role == "assistant"
-                && m.source == "async_job"
-                && m.content.contains("Tác vụ nền đã hoàn tất OK!")
-        }));
+        let cb_msg = msgs
+            .iter()
+            .find(|m| m.role == "assistant" && m.source == "async_job")
+            .expect("cb msg");
+        assert!(cb_msg.content.contains("Tác vụ nền đã hoàn tất OK!"));
+        let ts_json: Value =
+            serde_json::from_str(cb_msg.tool_summary.as_deref().expect("tool_summary"))
+                .expect("json");
+        assert_eq!(ts_json["originTurnId"], "turn_orig_1");
+        assert_eq!(ts_json["asyncJobIds"][0], job_id);
+
+        // Kiểm chứng bản ghi đã được lưu xuống SQLite.
+        let persisted = store.list_async_jobs(Some(tid), 10).expect("persisted");
+        assert_eq!(persisted.len(), 1);
+        assert_eq!(persisted[0].status, "completed");
 
         let mut saw_running_ev = false;
         let mut saw_completed_ev = false;
@@ -830,7 +1412,6 @@ mod tests {
         assert!(status_out.contains("completed"));
         assert!(status_out.contains("ASYNC_CALLBACK_OK"));
 
-        // Kiểm tra chặn lệnh denylist.
         let denied = svc
             .async_jobs()
             .execute_tool(
@@ -845,12 +1426,191 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn fan_in_batches_two_parallel_jobs_into_one_callback_with_goal_and_steps() {
+        let tmp = std::env::temp_dir().join(format!("codex-hub-async-fanin-{}", Uuid::new_v4()));
+        fs::create_dir_all(&tmp).expect("mkdir");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let prompts = Arc::new(Mutex::new(Vec::new()));
+        let efforts = Arc::new(Mutex::new(Vec::new()));
+        let svc = make_test_assistant(&tmp, calls.clone(), prompts.clone(), efforts);
+
+        let tid = "assistant:desk_fanin_1";
+        svc.record_thread_with_source(tid, "Fan-in demo", "desktop", "gemini/auto", None);
+        let ctx = AsyncJobContext {
+            thread_id: tid.into(),
+            workspace: tmp.clone(),
+            allow_exec: true,
+            model: Some("gemini/auto".into()),
+            reasoning_effort: Some("medium".into()),
+            origin_turn_id: "turn_fanin_1".into(),
+            original_goal: "Tính tổng điểm JOB_A + JOB_B và lập bảng kết luận".into(),
+            active_steps: sample_steps(),
+            default_delivery_chat_id: None,
+            default_delivery_topic_id: None,
+        };
+
+        let _ = svc
+            .async_jobs()
+            .execute_tool(
+                svc.clone(),
+                ctx.clone(),
+                &serde_json::json!({
+                    "action": "start",
+                    "purpose": "Job A",
+                    "cmd": "node -e \"setTimeout(() => console.log('JOB_A=42'), 120)\""
+                }),
+            )
+            .await
+            .expect("start A");
+        let _ = svc
+            .async_jobs()
+            .execute_tool(
+                svc.clone(),
+                ctx,
+                &serde_json::json!({
+                    "action": "start",
+                    "purpose": "Job B",
+                    "cmd": "node -e \"setTimeout(() => console.log('JOB_B=58'), 450)\""
+                }),
+            )
+            .await
+            .expect("start B");
+
+        // Chờ cả 2 job kết thúc và callback chạy xong hoàn toàn.
+        let mut ready = false;
+        for _ in 0..300 {
+            if !svc
+                .async_jobs()
+                .has_running_jobs_for_origin_turn("turn_fanin_1")
+                && !svc.is_thread_turn_active(tid)
+                && svc
+                    .store()
+                    .and_then(|s| s.list_messages(tid, None, 10).ok())
+                    .is_some_and(|ms| ms.iter().any(|m| m.source == "async_job"))
+            {
+                ready = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(ready, "fan-in callback chưa chạy");
+        // Đợi thêm để chắc chắn không có callback thứ 2.
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let async_msgs: Vec<_> = svc
+            .store()
+            .expect("store")
+            .list_messages(tid, None, 20)
+            .expect("list")
+            .into_iter()
+            .filter(|m| m.source == "async_job")
+            .collect();
+        assert_eq!(
+            async_msgs.len(),
+            1,
+            "Fan-in phải gom 2 job thành ĐÚNG 1 tin nhắn callback"
+        );
+        let all_prompts = prompts.lock().expect("lock").clone();
+        let prompt_seen = all_prompts[0].clone();
+        assert!(prompt_seen.contains("ĐÃ HOÀN TẤT 2/2 JOB"));
+        assert!(prompt_seen.contains("JOB_A=42"));
+        assert!(prompt_seen.contains("JOB_B=58"));
+        assert!(prompt_seen.contains("Tính tổng điểm JOB_A + JOB_B"));
+        assert!(
+            all_prompts
+                .iter()
+                .skip(1)
+                .all(|p| !p.contains("TÍN HIỆU TIẾP NỐI")),
+            "Không được phát sinh callback async_job thứ 2"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn fan_in_wakes_early_when_sibling_fails() {
+        let tmp = std::env::temp_dir().join(format!("codex-hub-async-failfast-{}", Uuid::new_v4()));
+        fs::create_dir_all(&tmp).expect("mkdir");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let prompts = Arc::new(Mutex::new(Vec::new()));
+        let efforts = Arc::new(Mutex::new(Vec::new()));
+        let svc = make_test_assistant(&tmp, calls.clone(), prompts.clone(), efforts);
+
+        let tid = "assistant:desk_failfast_1";
+        let ctx = AsyncJobContext {
+            thread_id: tid.into(),
+            workspace: tmp.clone(),
+            allow_exec: true,
+            model: Some("gemini/auto".into()),
+            reasoning_effort: None,
+            origin_turn_id: "turn_failfast_1".into(),
+            original_goal: "Kiểm tra build song song".into(),
+            active_steps: sample_steps(),
+            default_delivery_chat_id: None,
+            default_delivery_topic_id: None,
+        };
+
+        let _ = svc
+            .async_jobs()
+            .execute_tool(
+                svc.clone(),
+                ctx.clone(),
+                &serde_json::json!({
+                    "action": "start",
+                    "purpose": "Job lỗi",
+                    "cmd": "node -e \"setTimeout(() => { console.error('BOOM'); process.exit(2); }, 100)\""
+                }),
+            )
+            .await
+            .expect("start fail job");
+        let _ = svc
+            .async_jobs()
+            .execute_tool(
+                svc.clone(),
+                ctx,
+                &serde_json::json!({
+                    "action": "start",
+                    "purpose": "Job dài",
+                    "cmd": "node -e \"setTimeout(() => console.log('SLOW_OK'), 6000)\""
+                }),
+            )
+            .await
+            .expect("start slow job");
+
+        let mut woke_early = false;
+        for _ in 0..100 {
+            if calls.load(Ordering::SeqCst) >= 1 {
+                woke_early = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            woke_early,
+            "job lỗi phải đánh thức sớm dù job anh em còn chạy"
+        );
+        assert!(svc
+            .async_jobs()
+            .has_running_jobs_for_origin_turn("turn_failfast_1"));
+        let prompt_seen = prompts.lock().expect("lock")[0].clone();
+        assert!(prompt_seen.contains("CẬP NHẬT TÁC VỤ NỀN SỚM"));
+        assert!(prompt_seen.contains("BOOM"));
+        assert!(prompt_seen.contains("vẫn đang chạy"));
+
+        // Hủy job chậm để dọn sạch test.
+        for j in svc.async_jobs().list_running(Some(tid)) {
+            let _ = svc.async_jobs().cancel(&j.id);
+        }
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
     async fn async_exec_cancel_stops_job_without_callback() {
         let tmp = std::env::temp_dir().join(format!("codex-hub-async-cancel-{}", Uuid::new_v4()));
         fs::create_dir_all(&tmp).expect("mkdir");
         let calls = Arc::new(AtomicUsize::new(0));
-        let last_prompt = Arc::new(Mutex::new(String::new()));
-        let svc = make_test_assistant(&tmp, calls.clone(), last_prompt);
+        let prompts = Arc::new(Mutex::new(Vec::new()));
+        let efforts = Arc::new(Mutex::new(Vec::new()));
+        let svc = make_test_assistant(&tmp, calls.clone(), prompts, efforts);
 
         let tid = "assistant:desk_cancel_1";
         let ctx = AsyncJobContext {
@@ -858,6 +1618,10 @@ mod tests {
             workspace: tmp.clone(),
             allow_exec: true,
             model: Some("gemini/auto".into()),
+            reasoning_effort: None,
+            origin_turn_id: "turn_cancel_1".into(),
+            original_goal: "Hủy job nền".into(),
+            active_steps: Vec::new(),
             default_delivery_chat_id: None,
             default_delivery_topic_id: None,
         };

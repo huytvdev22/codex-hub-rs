@@ -2448,6 +2448,10 @@ pub async fn admin_assistant_events(
 pub struct AsyncJobDto {
     pub id: String,
     pub thread_id: String,
+    #[serde(default)]
+    pub origin_turn_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub purpose: Option<String>,
     pub cmd: String,
     pub workdir: String,
     #[serde(default)]
@@ -2457,6 +2461,8 @@ pub struct AsyncJobDto {
     pub exit_code: Option<i32>,
     #[serde(default)]
     pub output_tail: String,
+    #[serde(default)]
+    pub notify_each: bool,
     pub started_at_ms: u64,
     #[serde(default)]
     pub finished_at_ms: Option<u64>,
@@ -2470,12 +2476,15 @@ impl From<AsyncJobRecord> for AsyncJobDto {
         Self {
             id: r.id,
             thread_id: r.thread_id,
+            origin_turn_id: r.origin_turn_id,
+            purpose: r.purpose,
             cmd: r.cmd,
             workdir: r.workdir,
             pid: r.pid,
             status: r.status.as_label().to_string(),
             exit_code: r.exit_code,
             output_tail: r.output_tail,
+            notify_each: r.notify_each,
             started_at_ms: r.started_at_ms,
             finished_at_ms: r.finished_at_ms,
             elapsed_ms: r.elapsed_ms,

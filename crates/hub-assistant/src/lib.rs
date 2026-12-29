@@ -103,6 +103,24 @@ struct CheckpointMeta<'a> {
     last_tool_output: Option<&'a str>,
 }
 
+#[derive(Default)]
+struct AsyncLinkMeta<'a> {
+    turn_id: Option<&'a str>,
+    waiting_async_jobs: &'a [String],
+    origin_turn_id: Option<&'a str>,
+    origin_message_id: Option<i64>,
+    async_job_ids: &'a [String],
+}
+
+impl AsyncLinkMeta<'_> {
+    fn is_empty(&self) -> bool {
+        self.waiting_async_jobs.is_empty()
+            && self.origin_turn_id.is_none()
+            && self.origin_message_id.is_none()
+            && self.async_job_ids.is_empty()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct LoadedCheckpoint {
     steps: Vec<StepChecklistItem>,
@@ -876,14 +894,32 @@ fn build_tool_summary_json(
     changed_files: Option<&[String]>,
     checkpoint: Option<CheckpointMeta<'_>>,
 ) -> Option<String> {
+    build_tool_summary_json_with_async_meta(steps, tools, changed_files, checkpoint, None)
+}
+
+fn build_tool_summary_json_with_async_meta(
+    steps: &[StepChecklistItem],
+    tools: &[ToolExecutionRecord],
+    changed_files: Option<&[String]>,
+    checkpoint: Option<CheckpointMeta<'_>>,
+    async_meta: Option<AsyncLinkMeta<'_>>,
+) -> Option<String> {
     let is_interrupted = checkpoint.is_some_and(|c| c.interrupted);
-    if steps.is_empty() && tools.is_empty() && changed_files.is_none() && !is_interrupted {
+    let has_async_meta = async_meta.as_ref().is_some_and(|m| !m.is_empty());
+    if steps.is_empty()
+        && tools.is_empty()
+        && changed_files.is_none()
+        && !is_interrupted
+        && !has_async_meta
+    {
         return None;
     }
-    if is_interrupted {
+    if is_interrupted || has_async_meta {
         let mut obj = serde_json::Map::new();
         obj.insert("version".to_string(), json!(2));
-        obj.insert("interrupted".to_string(), json!(true));
+        if is_interrupted {
+            obj.insert("interrupted".to_string(), json!(true));
+        }
         obj.insert("steps".to_string(), json!(steps));
         obj.insert("tools".to_string(), json!(tools));
         if let Some(files) = changed_files {
@@ -901,6 +937,26 @@ fn build_tool_summary_json(
                     "lastToolOutput".to_string(),
                     json!(clip_chars(out, LAST_TOOL_OUTPUT_MAX_CHARS)),
                 );
+            }
+        }
+        if let Some(meta) = async_meta {
+            if let Some(tid) = meta.turn_id.map(str::trim).filter(|s| !s.is_empty()) {
+                obj.insert("turnId".to_string(), json!(tid));
+            }
+            if !meta.waiting_async_jobs.is_empty() {
+                obj.insert(
+                    "waitingAsyncJobs".to_string(),
+                    json!(meta.waiting_async_jobs),
+                );
+            }
+            if let Some(otid) = meta.origin_turn_id.map(str::trim).filter(|s| !s.is_empty()) {
+                obj.insert("originTurnId".to_string(), json!(otid));
+            }
+            if let Some(omid) = meta.origin_message_id {
+                obj.insert("originMessageId".to_string(), json!(omid));
+            }
+            if !meta.async_job_ids.is_empty() {
+                obj.insert("asyncJobIds".to_string(), json!(meta.async_job_ids));
             }
         }
         return serde_json::to_string(&Value::Object(obj)).ok();
@@ -1148,6 +1204,16 @@ pub struct AssistantChatOptions<'a> {
     pub thread_title_override: Option<&'a str>,
     /// Nhãn focus ban đầu để UI hiển thị ngay lý do đang xử lý ngầm.
     pub initial_focus: Option<&'a str>,
+    /// Mục tiêu gốc được giữ xuyên suốt khi nối tiếp từ tác vụ nền (`async_job`).
+    pub continuation_goal: Option<&'a str>,
+    /// Checklist các bước của lượt gốc để callback `async_job` tiếp nối đúng tiến độ.
+    pub continuation_steps: Option<Vec<StepChecklistItem>>,
+    /// `turn_id` của lượt gốc đã sinh ra lô `async_exec`.
+    pub origin_turn_id: Option<&'a str>,
+    /// ID tin nhắn `assistant` của lượt gốc trong `assistant.db` (phục vụ gom UI).
+    pub origin_message_id: Option<i64>,
+    /// Danh sách `job_id` được gom trong lượt callback `async_job` này.
+    pub async_job_ids: Vec<String>,
     /// Tín hiệu hủy sớm (ví dụ từ Telegram `/new` hoặc `/stop`) để ngắt cả trước khi vào `execute_turn`.
     pub cancel_rx: Option<tokio::sync::watch::Receiver<bool>>,
 }
@@ -1170,6 +1236,14 @@ impl std::fmt::Debug for AssistantChatOptions<'_> {
             .field("disable_learning_tools", &self.disable_learning_tools)
             .field("allow_exec_override", &self.allow_exec_override)
             .field("silent_user_prompt", &self.silent_user_prompt)
+            .field("has_continuation_goal", &self.continuation_goal.is_some())
+            .field(
+                "continuation_steps_len",
+                &self.continuation_steps.as_ref().map(Vec::len),
+            )
+            .field("origin_turn_id", &self.origin_turn_id)
+            .field("origin_message_id", &self.origin_message_id)
+            .field("async_job_ids_len", &self.async_job_ids.len())
             .field(
                 "builtin_server",
                 &self.builtin_tools.as_ref().map(|b| b.server_name()),
@@ -1977,6 +2051,10 @@ impl AssistantService {
             }
         };
         let (realtime_tx, _) = tokio::sync::broadcast::channel(256);
+        let async_jobs = Arc::new(AsyncExecManager::with_realtime_and_store(
+            realtime_tx.clone(),
+            store.clone(),
+        ));
         Self {
             hub_home: home,
             engine,
@@ -1986,9 +2064,9 @@ impl AssistantService {
             delivery_sink: Arc::new(std::sync::Mutex::new(None)),
             scheduler_stop_tx: Arc::new(std::sync::Mutex::new(None)),
             scheduler_run_lock: Arc::new(tokio::sync::Mutex::new(())),
-            realtime_tx: realtime_tx.clone(),
+            realtime_tx,
             active_turns: Arc::new(std::sync::Mutex::new(HashMap::new())),
-            async_jobs: Arc::new(AsyncExecManager::with_realtime(realtime_tx)),
+            async_jobs,
         }
     }
 
@@ -2990,9 +3068,17 @@ impl AssistantService {
             normalized.handoff_context_summary =
                 self.build_thread_handoff_graph_summary(&scoped_thread_id);
         }
-        let original_goal = loaded_checkpoint
-            .as_ref()
-            .and_then(|cp| cp.original_goal.clone())
+        let continuation_goal_opt = opts
+            .continuation_goal
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let original_goal = continuation_goal_opt
+            .map(|g| clip_chars(g, ORIGINAL_GOAL_MAX_CHARS))
+            .or_else(|| {
+                loaded_checkpoint
+                    .as_ref()
+                    .and_then(|cp| cp.original_goal.clone())
+            })
             .unwrap_or_else(|| clip_chars(prompt, ORIGINAL_GOAL_MAX_CHARS));
         let resume_git_ground_truth = if loaded_checkpoint.is_some() && is_project_workspace {
             collect_git_ground_truth_for_resume(&workspace)
@@ -3005,9 +3091,11 @@ impl AssistantService {
         let is_complex_task = is_complex_task_prompt(&original_goal);
         let turn_started_wall_ms = unix_now_ms();
         let mut step_phase_started_ms = turn_started_wall_ms;
-        let mut active_steps: Vec<StepChecklistItem> = loaded_checkpoint
-            .as_ref()
-            .map(|cp| cp.steps.clone())
+        let mut active_steps: Vec<StepChecklistItem> = opts
+            .continuation_steps
+            .clone()
+            .filter(|s| !s.is_empty())
+            .or_else(|| loaded_checkpoint.as_ref().map(|cp| cp.steps.clone()))
             .unwrap_or_default();
         for item in &mut active_steps {
             if item.status == StepChecklistStatus::InProgress {
@@ -3072,8 +3160,9 @@ impl AssistantService {
             }
         }
         let started = Instant::now();
+        let is_async_job_turn = source_label.eq_ignore_ascii_case("async_job");
         let is_automated_cron = source_label.eq_ignore_ascii_case("cron")
-            || (opts.silent_user_prompt && !allow_memory_write);
+            || (opts.silent_user_prompt && !allow_memory_write && !is_async_job_turn);
         let max_mcp_steps = if is_text_only {
             1usize
         } else if is_automated_cron {
@@ -3116,7 +3205,8 @@ impl AssistantService {
                     || (is_complex_task && step >= 1 && active_steps.is_empty())
                     || consecutive_failed_batches >= 3
                     || stagnant_edit_fail_cycles >= STAGNATION_WARN_CYCLES
-                    || (step == 0 && loaded_checkpoint.is_some()));
+                    || (step == 0 && loaded_checkpoint.is_some())
+                    || (step == 0 && continuation_goal_opt.is_some()));
             current_normalized.task_anchor = if should_attach_anchor {
                 Some(build_dynamic_task_anchor(TaskAnchorInput {
                     original_goal: &original_goal,
@@ -3313,7 +3403,13 @@ impl AssistantService {
                         total_output_tokens.saturating_add(usage.output_tokens as u64);
                     total_generation_ms =
                         total_generation_ms.saturating_add(breakdown.effective_generation_ms());
-                    if !is_text_only && !did_verification_nudge && step + 1 < max_mcp_steps {
+                    let has_waiting_async =
+                        self.async_jobs.has_running_jobs_for_origin_turn(&turn_id);
+                    if !is_text_only
+                        && !did_verification_nudge
+                        && !has_waiting_async
+                        && step + 1 < max_mcp_steps
+                    {
                         let unfinished_steps: Vec<&StepChecklistItem> = active_steps
                             .iter()
                             .filter(|s| {
@@ -3352,7 +3448,7 @@ impl AssistantService {
                             &mut active_steps,
                             step_phase_started_ms,
                             unix_now_ms(),
-                            true,
+                            !has_waiting_async,
                         );
                         if let Some(tx) = &opts.progress_tx {
                             let _ = tx.send(AssistantTurnEvent::StepsUpdated {
@@ -3592,6 +3688,10 @@ impl AssistantService {
                                         workspace: workspace.clone(),
                                         allow_exec: effective_allow_exec,
                                         model: Some(model.clone()),
+                                        reasoning_effort: effort_opt.clone(),
+                                        origin_turn_id: turn_id.clone(),
+                                        original_goal: original_goal.clone(),
+                                        active_steps: active_steps.clone(),
                                         default_delivery_chat_id: opts.default_delivery_chat_id,
                                         default_delivery_topic_id: opts.default_delivery_topic_id,
                                     };
@@ -4072,13 +4172,23 @@ impl AssistantService {
         } else {
             active_steps.clone()
         };
+        let pending_async_ids = self.async_jobs.running_job_ids_for_origin_turn(&turn_id);
+        let mark_all_steps_done = !hit_step_cap && pending_async_ids.is_empty();
         finalize_step_timings(
             &mut final_steps,
             step_phase_started_ms,
             unix_now_ms(),
-            !hit_step_cap,
+            mark_all_steps_done,
         );
-        let tool_summary_json = build_tool_summary_json(
+        let async_meta = AsyncLinkMeta {
+            turn_id: (!pending_async_ids.is_empty() || opts.origin_turn_id.is_some())
+                .then_some(turn_id.as_str()),
+            waiting_async_jobs: &pending_async_ids,
+            origin_turn_id: opts.origin_turn_id,
+            origin_message_id: opts.origin_message_id,
+            async_job_ids: &opts.async_job_ids,
+        };
+        let tool_summary_json = build_tool_summary_json_with_async_meta(
             &final_steps,
             &tool_events,
             session_changed_files.as_deref(),
@@ -4087,6 +4197,7 @@ impl AssistantService {
                 original_goal: Some(&original_goal),
                 last_tool_output: last_tool_output_raw.as_deref(),
             }),
+            (!async_meta.is_empty()).then_some(async_meta),
         );
         let assistant_message_record = self.store.as_ref().and_then(|s| {
             let rec = s
@@ -4123,6 +4234,14 @@ impl AssistantService {
             Some(rec)
         });
         let assistant_message_id = assistant_message_record.as_ref().map(|r| r.id);
+        if !pending_async_ids.is_empty() || self.async_jobs.has_jobs_for_origin_turn(&turn_id) {
+            self.async_jobs.update_origin_turn_continuation(
+                &turn_id,
+                &original_goal,
+                &final_steps,
+                assistant_message_id,
+            );
+        }
         turn_guard.finish_ok(assistant_message_record);
 
         Ok(AssistantChatResult {
@@ -6172,6 +6291,27 @@ mod tests {
         // Tương thích ngược khi không bị gián đoạn.
         let normal = build_tool_summary_json(&[], &tools, None, None).expect("normal");
         assert!(normal.starts_with('['));
+
+        // Ghi metadata liên kết tác vụ nền vào tool_summary JSON v2.
+        let waiting_ids = vec!["job_a".to_string(), "job_b".to_string()];
+        let waiting_json = build_tool_summary_json_with_async_meta(
+            &fallback,
+            &tools,
+            None,
+            None,
+            Some(AsyncLinkMeta {
+                turn_id: Some("turn_origin_99"),
+                waiting_async_jobs: &waiting_ids,
+                origin_turn_id: None,
+                origin_message_id: None,
+                async_job_ids: &[],
+            }),
+        )
+        .expect("waiting json");
+        let waiting_val: Value = serde_json::from_str(&waiting_json).expect("valid waiting json");
+        assert_eq!(waiting_val["turnId"], "turn_origin_99");
+        assert_eq!(waiting_val["waitingAsyncJobs"], json!(["job_a", "job_b"]));
+        assert!(waiting_val.get("interrupted").is_none());
     }
 
     #[tokio::test]

@@ -232,7 +232,7 @@ pub fn compact_short_description(
                 .to_string()
         }
         "async_exec" => {
-            "Chạy lệnh dài ở nền, trả job_id ngay và tự báo lại đúng luồng chat khi hoàn tất."
+            "Chạy lệnh dài ở nền (hỗ trợ purpose, notify_each); mặc định gom lô Fan-in & giữ mục tiêu gốc khi báo lại."
                 .to_string()
         }
         _ => {

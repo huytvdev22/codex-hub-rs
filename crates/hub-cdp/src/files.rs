@@ -79,11 +79,36 @@ pub async fn attach_in_memory_files(
 fn build_data_transfer_attach_js(sel_json: &str, payload_json: &str) -> String {
     format!(
         r#"(() => {{
-  const candidates = Array.from(document.querySelectorAll({sel_json})).filter((el) => el && el.isConnected);
-  const input = candidates.length > 0 ? candidates[candidates.length - 1] : null;
+  const isFolderPicker = (el) => Boolean(
+    el.webkitdirectory
+      || el.hasAttribute('webkitdirectory')
+      || el.hasAttribute('directory')
+      || el.hasAttribute('mozdirectory')
+  );
+  const candidates = Array.from(document.querySelectorAll({sel_json})).filter(
+    (el) => el && el.isConnected && !isFolderPicker(el)
+  );
+  const defs = {payload_json};
+  const allImages = defs.length > 0 && defs.every((d) => String(d.mimeType || '').toLowerCase().startsWith('image/'));
+  let preferred = candidates;
+  if (allImages) {{
+    const imgInputs = candidates.filter((el) => {{
+      const acc = String(el.getAttribute('accept') || '').toLowerCase();
+      return acc.includes('image') && !el.hasAttribute('capture');
+    }});
+    if (imgInputs.length > 0) {{
+      preferred = imgInputs;
+    }} else {{
+      const nonCapture = candidates.filter((el) => !el.hasAttribute('capture'));
+      if (nonCapture.length > 0) preferred = nonCapture;
+    }}
+  }} else {{
+    const nonCapture = candidates.filter((el) => !el.hasAttribute('capture'));
+    if (nonCapture.length > 0) preferred = nonCapture;
+  }}
+  const input = preferred.length > 0 ? preferred[preferred.length - 1] : null;
   if (!input) return -1;
   const dt = new DataTransfer();
-  const defs = {payload_json};
   for (const def of defs) {{
     const binary = atob(def.b64);
     const bytes = new Uint8Array(binary.length);
@@ -252,7 +277,21 @@ mod tests {
         let assign_idx = js.find("const assignedCount =").expect("assignedCount");
         let change_idx = js.find("new Event('change'").expect("change event");
         assert!(assign_idx < change_idx);
-        assert!(js.contains("candidates[candidates.length - 1]"));
+        assert!(js.contains("preferred[preferred.length - 1]"));
         assert!(js.contains("return assignedCount;"));
+    }
+
+    #[test]
+    fn data_transfer_js_excludes_folder_pickers_and_prefers_image_accept() {
+        let js = build_data_transfer_attach_js(
+            "\"input[type=\\\"file\\\"]\"",
+            r#"[{"name":"shot.png","mimeType":"image/png","b64":""}]"#,
+        );
+        assert!(js.contains("el.webkitdirectory"));
+        assert!(js.contains("hasAttribute('webkitdirectory')"));
+        assert!(js.contains("hasAttribute('directory')"));
+        assert!(js.contains("hasAttribute('mozdirectory')"));
+        assert!(js.contains("acc.includes('image')"));
+        assert!(js.contains("!el.hasAttribute('capture')"));
     }
 }

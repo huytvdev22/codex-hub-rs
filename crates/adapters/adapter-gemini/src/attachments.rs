@@ -87,7 +87,7 @@ pub async fn attach_turn_documents(
             session,
             driver,
             GEMINI_IMAGE_FILE_INPUT,
-            None,
+            Some(GEMINI_ANY_FILE_INPUT),
             &image_files,
             "ảnh",
         )
@@ -478,5 +478,26 @@ mod tests {
             "Không thể tải tệp lên: vượt quá giới hạn"
         ));
         assert!(!is_upload_error_message("Upload ready"));
+    }
+
+    #[test]
+    fn gemini_file_inputs_exclude_folder_pickers_and_separate_image_selector() {
+        assert!(!GEMINI_IMAGE_FILE_INPUT.contains(','));
+        assert!(GEMINI_IMAGE_FILE_INPUT.contains("[accept*=\"image\"]"));
+        for sel in [
+            GEMINI_IMAGE_FILE_INPUT,
+            GEMINI_DOCUMENT_FILE_INPUT,
+            GEMINI_ANY_FILE_INPUT,
+        ] {
+            assert!(
+                sel.contains(":not([webkitdirectory])"),
+                "thiếu webkitdirectory: {sel}"
+            );
+            assert!(sel.contains(":not([directory])"), "thiếu directory: {sel}");
+            assert!(
+                sel.contains(":not([mozdirectory])"),
+                "thiếu mozdirectory: {sel}"
+            );
+        }
     }
 }

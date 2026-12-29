@@ -1509,12 +1509,15 @@ export interface ActiveAssistantTurnItem {
 export interface AsyncJobItem {
   id: string;
   threadId: string;
+  originTurnId?: string;
+  purpose?: string | null;
   cmd: string;
   workdir: string;
   pid?: number | null;
-  status: "running" | "completed" | "failed" | "timed_out" | "canceled" | string;
+  status: "running" | "completed" | "failed" | "timed_out" | "canceled" | "interrupted" | string;
   exitCode?: number | null;
   outputTail: string;
+  notifyEach?: boolean;
   startedAtMs: number;
   finishedAtMs?: number | null;
   elapsedMs?: number | null;

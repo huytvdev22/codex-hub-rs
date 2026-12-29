@@ -123,6 +123,28 @@ pub struct ThreadArtifactGraphSummary {
     pub recent_errors: Vec<String>,
 }
 
+/// Bản ghi tác vụ chạy nền (`async_exec`) lưu bền vững trong bảng `async_jobs` của `assistant.db`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PersistedAsyncJobRow {
+    pub id: String,
+    pub thread_id: String,
+    pub origin_turn_id: String,
+    pub purpose: Option<String>,
+    pub cmd: String,
+    pub workdir: String,
+    pub pid: Option<u32>,
+    pub status: String,
+    pub exit_code: Option<i32>,
+    pub output_tail: String,
+    pub notify_each: bool,
+    pub continuation_json: Option<String>,
+    pub started_at_ms: u64,
+    pub finished_at_ms: Option<u64>,
+    pub elapsed_ms: Option<u64>,
+    pub timeout_secs: u64,
+}
+
 /// Giao diện trừu tượng tìm kiếm bộ nhớ & hội thoại (mặc định: `SqliteFts5Backend`).
 pub trait MemorySearchBackend: Send + Sync {
     fn search_memory(
@@ -356,7 +378,27 @@ impl AssistantStore {
              CREATE TABLE IF NOT EXISTS meta_kv (
                  key TEXT PRIMARY KEY,
                  value TEXT NOT NULL
-             );",
+             );
+             CREATE TABLE IF NOT EXISTS async_jobs (
+                 id TEXT PRIMARY KEY,
+                 thread_id TEXT NOT NULL,
+                 origin_turn_id TEXT NOT NULL DEFAULT '',
+                 purpose TEXT,
+                 cmd TEXT NOT NULL,
+                 workdir TEXT NOT NULL,
+                 pid INTEGER,
+                 status TEXT NOT NULL,
+                 exit_code INTEGER,
+                 output_tail TEXT NOT NULL DEFAULT '',
+                 notify_each INTEGER NOT NULL DEFAULT 0,
+                 continuation_json TEXT,
+                 started_at_ms INTEGER NOT NULL,
+                 finished_at_ms INTEGER,
+                 elapsed_ms INTEGER,
+                 timeout_secs INTEGER NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_async_jobs_thread ON async_jobs(thread_id, started_at_ms DESC);
+             CREATE INDEX IF NOT EXISTS idx_async_jobs_origin_turn ON async_jobs(origin_turn_id, started_at_ms ASC);",
         )
         .map_err(map_sqlite_err)?;
         // Migration an toàn cho DB cũ chưa có cột project_id / các cột phả hệ Fork trên bảng threads.
@@ -1940,6 +1982,160 @@ impl AssistantStore {
 
         Ok(scored.into_iter().take(cap).map(|(_, h)| h).collect())
     }
+
+    /// Lưu hoặc cập nhật một bản ghi tác vụ nền `async_exec` vào SQLite.
+    pub fn upsert_async_job(&self, row: &PersistedAsyncJobRow) -> Result<(), HubError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| HubError::Internal("Khóa assistant.db bị poison.".into()))?;
+        conn.execute(
+            "INSERT INTO async_jobs (
+                id, thread_id, origin_turn_id, purpose, cmd, workdir, pid, status,
+                exit_code, output_tail, notify_each, continuation_json,
+                started_at_ms, finished_at_ms, elapsed_ms, timeout_secs
+            ) VALUES (
+                ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
+                ?9, ?10, ?11, ?12,
+                ?13, ?14, ?15, ?16
+            )
+            ON CONFLICT(id) DO UPDATE SET
+                thread_id = excluded.thread_id,
+                origin_turn_id = excluded.origin_turn_id,
+                purpose = excluded.purpose,
+                cmd = excluded.cmd,
+                workdir = excluded.workdir,
+                pid = excluded.pid,
+                status = excluded.status,
+                exit_code = excluded.exit_code,
+                output_tail = excluded.output_tail,
+                notify_each = excluded.notify_each,
+                continuation_json = excluded.continuation_json,
+                started_at_ms = excluded.started_at_ms,
+                finished_at_ms = excluded.finished_at_ms,
+                elapsed_ms = excluded.elapsed_ms,
+                timeout_secs = excluded.timeout_secs",
+            params![
+                row.id,
+                row.thread_id,
+                row.origin_turn_id,
+                row.purpose,
+                row.cmd,
+                row.workdir,
+                row.pid.map(i64::from),
+                row.status,
+                row.exit_code,
+                row.output_tail,
+                i32::from(row.notify_each),
+                row.continuation_json,
+                row.started_at_ms as i64,
+                row.finished_at_ms.map(|v| v as i64),
+                row.elapsed_ms.map(|v| v as i64),
+                row.timeout_secs as i64,
+            ],
+        )
+        .map_err(map_sqlite_err)?;
+        Ok(())
+    }
+
+    /// Liệt kê các tác vụ nền mới nhất (có thể lọc theo `thread_id`).
+    pub fn list_async_jobs(
+        &self,
+        thread_filter: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<PersistedAsyncJobRow>, HubError> {
+        let cap = limit.clamp(1, 200) as i64;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| HubError::Internal("Khóa assistant.db bị poison.".into()))?;
+        let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<PersistedAsyncJobRow> {
+            Ok(PersistedAsyncJobRow {
+                id: r.get(0)?,
+                thread_id: r.get(1)?,
+                origin_turn_id: r.get(2)?,
+                purpose: r.get(3)?,
+                cmd: r.get(4)?,
+                workdir: r.get(5)?,
+                pid: r
+                    .get::<_, Option<i64>>(6)?
+                    .and_then(|v| u32::try_from(v).ok()),
+                status: r.get(7)?,
+                exit_code: r.get(8)?,
+                output_tail: r.get(9)?,
+                notify_each: r.get::<_, i64>(10)? != 0,
+                continuation_json: r.get(11)?,
+                started_at_ms: r.get::<_, i64>(12)?.max(0) as u64,
+                finished_at_ms: r.get::<_, Option<i64>>(13)?.map(|v| v.max(0) as u64),
+                elapsed_ms: r.get::<_, Option<i64>>(14)?.map(|v| v.max(0) as u64),
+                timeout_secs: r.get::<_, i64>(15)?.max(0) as u64,
+            })
+        };
+        let mut out = Vec::new();
+        if let Some(tid) = thread_filter.map(str::trim).filter(|s| !s.is_empty()) {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, thread_id, origin_turn_id, purpose, cmd, workdir, pid, status,
+                            exit_code, output_tail, notify_each, continuation_json,
+                            started_at_ms, finished_at_ms, elapsed_ms, timeout_secs
+                     FROM async_jobs
+                     WHERE thread_id = ?1
+                     ORDER BY started_at_ms DESC
+                     LIMIT ?2",
+                )
+                .map_err(map_sqlite_err)?;
+            let rows = stmt
+                .query_map(params![tid, cap], map_row)
+                .map_err(map_sqlite_err)?;
+            for row in rows.flatten() {
+                out.push(row);
+            }
+        } else {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, thread_id, origin_turn_id, purpose, cmd, workdir, pid, status,
+                            exit_code, output_tail, notify_each, continuation_json,
+                            started_at_ms, finished_at_ms, elapsed_ms, timeout_secs
+                     FROM async_jobs
+                     ORDER BY started_at_ms DESC
+                     LIMIT ?1",
+                )
+                .map_err(map_sqlite_err)?;
+            let rows = stmt
+                .query_map(params![cap], map_row)
+                .map_err(map_sqlite_err)?;
+            for row in rows.flatten() {
+                out.push(row);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Chuyển mọi job nền còn kẹt ở trạng thái `running` từ phiên trước sang `interrupted`.
+    pub fn mark_stale_running_async_jobs_interrupted(
+        &self,
+        now_ms: u64,
+    ) -> Result<usize, HubError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| HubError::Internal("Khóa assistant.db bị poison.".into()))?;
+        let note = "Ứng dụng đã khởi động lại trong khi tác vụ nền đang chạy.";
+        let updated = conn
+            .execute(
+                "UPDATE async_jobs
+                 SET status = 'interrupted',
+                     finished_at_ms = ?1,
+                     output_tail = CASE
+                         WHEN TRIM(output_tail) = '' THEN ?2
+                         ELSE output_tail || char(10) || ?2
+                     END
+                 WHERE status = 'running'",
+                params![now_ms as i64, note],
+            )
+            .map_err(map_sqlite_err)?;
+        Ok(updated)
+    }
 }
 
 fn map_project_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<AssistantProjectRecord> {
@@ -2830,6 +3026,56 @@ mod tests {
         assert_eq!(msgs[0].input_tokens, None);
         assert_eq!(msgs[0].output_tokens, None);
         assert_eq!(msgs[0].generation_ms, None);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn persists_async_jobs_and_marks_stale_running_interrupted() {
+        let tmp = std::env::temp_dir().join(format!("codex-hub-async-store-{}", Uuid::new_v4()));
+        let store = AssistantStore::open(&tmp).expect("open store");
+        let row = PersistedAsyncJobRow {
+            id: "job_boot_1".into(),
+            thread_id: "assistant:t_boot".into(),
+            origin_turn_id: "turn_boot".into(),
+            purpose: Some("Build release".into()),
+            cmd: "cargo build --release".into(),
+            workdir: "/tmp".into(),
+            pid: Some(4242),
+            status: "running".into(),
+            exit_code: None,
+            output_tail: String::new(),
+            notify_each: false,
+            continuation_json: Some(
+                r#"{"originTurnId":"turn_boot","originalGoal":"Ship v2"}"#.into(),
+            ),
+            started_at_ms: 1_700_000_000_000,
+            finished_at_ms: None,
+            elapsed_ms: None,
+            timeout_secs: 1800,
+        };
+        store.upsert_async_job(&row).expect("upsert running");
+        let changed = store
+            .mark_stale_running_async_jobs_interrupted(1_700_000_005_000)
+            .expect("mark interrupted");
+        assert_eq!(changed, 1);
+
+        let loaded = store
+            .list_async_jobs(Some("assistant:t_boot"), 10)
+            .expect("list");
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].status, "interrupted");
+        assert_eq!(loaded[0].finished_at_ms, Some(1_700_000_005_000));
+        assert!(loaded[0].output_tail.contains("khởi động lại"));
+        assert_eq!(loaded[0].purpose.as_deref(), Some("Build release"));
+        assert_eq!(loaded[0].origin_turn_id, "turn_boot");
+        assert!(!loaded[0].notify_each);
+
+        // Chạy lại phải idempotent (0 dòng đổi thêm).
+        let changed_again = store
+            .mark_stale_running_async_jobs_interrupted(1_700_000_010_000)
+            .expect("idempotent mark");
+        assert_eq!(changed_again, 0);
 
         let _ = fs::remove_dir_all(&tmp);
     }

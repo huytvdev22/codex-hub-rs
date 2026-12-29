@@ -202,19 +202,33 @@ function parseToolSummary(raw?: string | null): {
   steps: StepChecklistItem[];
   changedFiles: string[] | null;
   interrupted: boolean;
+  turnId: string | null;
+  waitingAsyncJobs: string[];
+  originTurnId: string | null;
+  originMessageId: number | null;
+  asyncJobIds: string[];
 } {
-  if (!raw) return { tools: [], steps: [], changedFiles: null, interrupted: false };
+  const empty = {
+    tools: [] as ToolExecutionEventItem[],
+    steps: [] as StepChecklistItem[],
+    changedFiles: null as string[] | null,
+    interrupted: false,
+    turnId: null as string | null,
+    waitingAsyncJobs: [] as string[],
+    originTurnId: null as string | null,
+    originMessageId: null as number | null,
+    asyncJobIds: [] as string[],
+  };
+  if (!raw) return empty;
   try {
     const parsed = JSON.parse(raw);
     if (Array.isArray(parsed)) {
       return {
+        ...empty,
         tools: parsed.filter(
           (x): x is ToolExecutionEventItem =>
             typeof x === "object" && x !== null && typeof x.toolName === "string",
         ),
-        steps: [],
-        changedFiles: null,
-        interrupted: false,
       };
     }
     if (parsed && typeof parsed === "object") {
@@ -223,6 +237,11 @@ function parseToolSummary(raw?: string | null): {
         steps?: unknown;
         changedFiles?: unknown;
         interrupted?: unknown;
+        turnId?: unknown;
+        waitingAsyncJobs?: unknown;
+        originTurnId?: unknown;
+        originMessageId?: unknown;
+        asyncJobIds?: unknown;
       };
       const tools = Array.isArray(rec.tools)
         ? rec.tools.filter(
@@ -244,12 +263,174 @@ function parseToolSummary(raw?: string | null): {
             .filter((x): x is string => typeof x === "string" && x.trim().length > 0)
             .map((x) => x.replace(/\\/g, "/"))
         : null;
-      return { tools, steps, changedFiles, interrupted: rec.interrupted === true };
+      const toStrArr = (v: unknown) =>
+        Array.isArray(v)
+          ? v.filter((x): x is string => typeof x === "string" && x.trim().length > 0)
+          : [];
+      return {
+        tools,
+        steps,
+        changedFiles,
+        interrupted: rec.interrupted === true,
+        turnId: typeof rec.turnId === "string" && rec.turnId.trim() ? rec.turnId.trim() : null,
+        waitingAsyncJobs: toStrArr(rec.waitingAsyncJobs),
+        originTurnId:
+          typeof rec.originTurnId === "string" && rec.originTurnId.trim()
+            ? rec.originTurnId.trim()
+            : null,
+        originMessageId:
+          typeof rec.originMessageId === "number" && Number.isFinite(rec.originMessageId)
+            ? rec.originMessageId
+            : null,
+        asyncJobIds: toStrArr(rec.asyncJobIds),
+      };
     }
   } catch {
     // Có thể là tóm tắt chuỗi cũ không phải JSON.
   }
-  return { tools: [], steps: [], changedFiles: null, interrupted: false };
+  return empty;
+}
+
+function formatJobDurationLabel(job: AsyncJobItem, nowMs: number): string {
+  if (job.status === "running") {
+    return formatBgElapsed(job.startedAtMs, nowMs);
+  }
+  if (typeof job.elapsedMs === "number" && job.elapsedMs > 0) {
+    return `${(job.elapsedMs / 1000).toFixed(1)}s`;
+  }
+  if (job.finishedAtMs && job.startedAtMs && job.finishedAtMs > job.startedAtMs) {
+    return `${((job.finishedAtMs - job.startedAtMs) / 1000).toFixed(1)}s`;
+  }
+  return "";
+}
+
+function InlineAsyncJobsList({
+  jobIds,
+  jobsMap,
+  nowMs,
+  cancelingJobIds,
+  isVi,
+  onCancelJob,
+  headerLabel,
+  originTurnLabel,
+}: {
+  jobIds: string[];
+  jobsMap: Record<string, AsyncJobItem>;
+  nowMs: number;
+  cancelingJobIds: Record<string, boolean>;
+  isVi: boolean;
+  onCancelJob?: (jobId: string) => void;
+  headerLabel?: string;
+  originTurnLabel?: string | null;
+}) {
+  if (jobIds.length === 0) return null;
+  const doneCount = jobIds.filter((id) => jobsMap[id]?.status === "completed").length;
+  return (
+    <div className="chat-inline-async-jobs">
+      <div className="chat-inline-async-head">
+        <span>
+          {headerLabel ||
+            (isVi
+              ? `Tác vụ nền (${doneCount}/${jobIds.length} hoàn tất)`
+              : `Background tasks (${doneCount}/${jobIds.length} done)`)}
+        </span>
+        {originTurnLabel && (
+          <span className="mono">{`origin: ${originTurnLabel.slice(0, 10)}…`}</span>
+        )}
+      </div>
+      {jobIds.map((jobId) => {
+        const job = jobsMap[jobId];
+        const status = job?.status ?? "unknown";
+        const isRunning = status === "running";
+        const isDone = status === "completed";
+        const isFailed = status === "failed" || status === "timed_out";
+        const isInterrupted = status === "interrupted";
+        const isCanceled = status === "canceled";
+        const dotClass = isDone
+          ? "is-done"
+          : isRunning
+            ? "is-running"
+            : isFailed
+              ? "is-failed"
+              : isInterrupted
+                ? "is-interrupted"
+                : "is-canceled";
+        const dur = job ? formatJobDurationLabel(job, nowMs) : "";
+        const label = job?.purpose?.trim() || "";
+        const cmdText = job?.cmd || jobId;
+        const statusBadge = isDone
+          ? job?.exitCode != null
+            ? `exit ${job.exitCode}`
+            : "ok"
+          : isInterrupted
+            ? "interrupted"
+            : isFailed
+              ? status === "timed_out"
+                ? "timeout"
+                : job?.exitCode != null
+                  ? `exit ${job.exitCode}`
+                  : "failed"
+              : isCanceled
+                ? "canceled"
+                : "";
+        return (
+          <div key={jobId} className="chat-inline-async-row">
+            <span className={`chat-inline-async-dot ${dotClass}`} aria-hidden="true">
+              {isRunning ? (
+                <Loader2 size={12} className="chat-spin" />
+              ) : isDone ? (
+                <Check size={9} strokeWidth={2.8} />
+              ) : isFailed ? (
+                <AlertCircle size={10} strokeWidth={2.4} />
+              ) : (
+                <RotateCcw size={9} strokeWidth={2.4} />
+              )}
+            </span>
+            {label && (
+              <span className="chat-inline-async-purpose" title={label}>
+                {label}
+              </span>
+            )}
+            <code
+              className="chat-inline-async-cmd mono"
+              title={
+                job
+                  ? `${job.cmd}\nID: ${job.id}${job.exitCode != null ? ` · exit=${job.exitCode}` : ""}${job.outputTail ? `\n${job.outputTail.slice(-240)}` : ""}`
+                  : jobId
+              }
+            >
+              {isInterrupted
+                ? isVi
+                  ? `${jobId} · Ứng dụng đã khởi động lại khi đang chạy`
+                  : `${jobId} · App restarted while running`
+                : cmdText}
+            </code>
+            {dur && <span className="chat-inline-async-dur mono">{dur}</span>}
+            {statusBadge && (
+              <span
+                className={`chat-msg-source-pill ${
+                  isDone ? "async" : isFailed ? "danger" : "warn"
+                }`}
+              >
+                {statusBadge}
+              </span>
+            )}
+            {isRunning && onCancelJob && (
+              <button
+                type="button"
+                className="chat-bg-job-stop"
+                disabled={Boolean(cancelingJobIds[jobId])}
+                onClick={() => onCancelJob(jobId)}
+              >
+                <Square size={9} />
+                <span>{isVi ? "Dừng" : "Stop"}</span>
+              </button>
+            )}
+          </div>
+        );
+      })}
+    </div>
+  );
 }
 
 function mergeMessagesById(
@@ -439,6 +620,13 @@ const MessageRow = memo(function MessageRow({
   projectGitFiles,
   mentionSkillMap,
   mentionMcpMap,
+  threadAsyncJobsMap,
+  bgElapsedNow = 0,
+  cancelingJobIds,
+  isJoinedContinuation = false,
+  hasJoinedContinuationAfter = false,
+  onCancelBgJob,
+  onSendQuickPrompt,
   onPreview,
   onRegenerate,
   onReusePrompt,
@@ -465,6 +653,13 @@ const MessageRow = memo(function MessageRow({
   projectGitFiles: GitDiffFileItem[];
   mentionSkillMap?: ReadonlyMap<string, string>;
   mentionMcpMap?: ReadonlyMap<string, string>;
+  threadAsyncJobsMap?: Record<string, AsyncJobItem>;
+  bgElapsedNow?: number;
+  cancelingJobIds?: Record<string, boolean>;
+  isJoinedContinuation?: boolean;
+  hasJoinedContinuationAfter?: boolean;
+  onCancelBgJob?: (jobId: string) => void;
+  onSendQuickPrompt?: (text: string, threadId: string) => void;
   onPreview: (url: string, name: string) => void;
   onRegenerate: (messageId: number) => void;
   onReusePrompt: (text: string) => void;
@@ -484,13 +679,49 @@ const MessageRow = memo(function MessageRow({
   const isUser = m.role === "user";
   const userLineCount = useMemo(() => (isUser ? m.content.split("\n").length : 0), [isUser, m.content]);
   const isLongUserMsg = isUser && (m.content.length > 420 || userLineCount > 8);
-  const { tools, steps, changedFiles, interrupted } = useMemo(
+  const {
+    tools,
+    steps,
+    changedFiles,
+    interrupted,
+    turnId: msgTurnId,
+    waitingAsyncJobs,
+    asyncJobIds,
+  } = useMemo(
     () =>
       isUser
-        ? { tools: [], steps: [], changedFiles: null, interrupted: false }
+        ? {
+            tools: [],
+            steps: [],
+            changedFiles: null,
+            interrupted: false,
+            turnId: null,
+            waitingAsyncJobs: [],
+            asyncJobIds: [],
+          }
         : parseToolSummary(m.toolSummary),
     [isUser, m.toolSummary],
   );
+  const safeJobsMap = threadAsyncJobsMap ?? {};
+  const waitingRunningCount = useMemo(
+    () => waitingAsyncJobs.filter((id) => safeJobsMap[id]?.status === "running").length,
+    [waitingAsyncJobs, safeJobsMap],
+  );
+  const hasFailedOrInterruptedWaiting = useMemo(
+    () =>
+      waitingAsyncJobs.some((id) => {
+        const st = safeJobsMap[id]?.status;
+        return st === "failed" || st === "timed_out" || st === "interrupted";
+      }),
+    [waitingAsyncJobs, safeJobsMap],
+  );
+  const showWaitingRecoveryBar =
+    !isUser &&
+    hasFailedOrInterruptedWaiting &&
+    waitingRunningCount === 0 &&
+    !hasJoinedContinuationAfter &&
+    !sending &&
+    Boolean(onSendQuickPrompt);
   const isCheckpointInterrupted =
     !isUser &&
     (interrupted ||
@@ -781,29 +1012,65 @@ const MessageRow = memo(function MessageRow({
 
   return (
     <div
-      className={`chat-msg-row assistant${isHighlighted ? " is-highlighted" : ""}`}
+      className={`chat-msg-row assistant${isHighlighted ? " is-highlighted" : ""}${isJoinedContinuation ? " is-joined-continuation" : ""}`}
       data-msg-id={m.id}
       data-msg-role="assistant"
       data-msg-author={m.model || "Assistant"}
     >
       <div className="chat-assistant-row">
-        <div className="chat-assistant-head">
-          <span className="chat-assistant-avatar" aria-hidden="true">
-            <Bot size={13} />
-          </span>
-          <span className="chat-assistant-name">{m.model || "Assistant"}</span>
-          {m.source === "async_job" && (
-            <span className="chat-msg-source-pill async">{t("assistant.chat.sourceAsyncJob")}</span>
-          )}
-          {m.source === "cron" && (
-            <span className="chat-msg-source-pill cron">{t("assistant.chat.sourceCron")}</span>
-          )}
-          {clockText && (
-            <span className="mono chat-muted" title={fullDateText}>
-              {clockText}
+        {isJoinedContinuation ? (
+          <div className="chat-assistant-body">
+            <div className="chat-continuation-divider">
+              <span
+                className="chat-continuation-tag"
+                title={
+                  asyncJobIds.length > 0
+                    ? t("assistant.chat.continuedFromBg").replace("{n}", String(asyncJobIds.length))
+                    : undefined
+                }
+              >
+                {t("assistant.chat.continuationDivider")}
+              </span>
+              {clockText && (
+                <span className="mono chat-muted" title={fullDateText}>
+                  {clockText}
+                </span>
+              )}
+            </div>
+          </div>
+        ) : (
+          <div className="chat-assistant-head">
+            <span className="chat-assistant-avatar" aria-hidden="true">
+              <Bot size={13} />
             </span>
-          )}
-        </div>
+            <span className="chat-assistant-name">{m.model || "Assistant"}</span>
+            {m.source === "async_job" && (
+              <span className="chat-msg-source-pill async">
+                {asyncJobIds.length > 0
+                  ? t("assistant.chat.continuedFromBg").replace("{n}", String(asyncJobIds.length))
+                  : t("assistant.chat.sourceAsyncJob")}
+              </span>
+            )}
+            {m.source === "cron" && (
+              <span className="chat-msg-source-pill cron">{t("assistant.chat.sourceCron")}</span>
+            )}
+            {waitingRunningCount > 0 && (
+              <span className="chat-msg-source-pill waiting">
+                {t("assistant.chat.waitingBgJobs").replace("{n}", String(waitingRunningCount))}
+              </span>
+            )}
+            {hasFailedOrInterruptedWaiting && waitingRunningCount === 0 && !hasJoinedContinuationAfter && (
+              <span className="chat-msg-source-pill warn">
+                {t("assistant.chat.bgJobInterrupted")}
+              </span>
+            )}
+            {clockText && (
+              <span className="mono chat-muted" title={fullDateText}>
+                {clockText}
+              </span>
+            )}
+          </div>
+        )}
 
         <div className="chat-assistant-body">
           {steps.length > 0 ? (
@@ -822,6 +1089,66 @@ const MessageRow = memo(function MessageRow({
                 onOpenFileLink={onOpenFileLink}
               />
             )
+          )}
+
+          {waitingAsyncJobs.length > 0 && (
+            <InlineAsyncJobsList
+              jobIds={waitingAsyncJobs}
+              jobsMap={safeJobsMap}
+              nowMs={bgElapsedNow}
+              cancelingJobIds={cancelingJobIds ?? {}}
+              isVi={isVi}
+              onCancelJob={onCancelBgJob}
+              originTurnLabel={msgTurnId}
+            />
+          )}
+
+          {!isJoinedContinuation && asyncJobIds.length > 0 && waitingAsyncJobs.length === 0 && (
+            <InlineAsyncJobsList
+              jobIds={asyncJobIds}
+              jobsMap={safeJobsMap}
+              nowMs={bgElapsedNow}
+              cancelingJobIds={cancelingJobIds ?? {}}
+              isVi={isVi}
+              onCancelJob={onCancelBgJob}
+            />
+          )}
+
+          {showWaitingRecoveryBar && onSendQuickPrompt && (
+            <div className="chat-checkpoint-bar">
+              <span className="chat-checkpoint-hint">{t("assistant.chat.bgRecoveryHint")}</span>
+              <div className="chat-checkpoint-actions">
+                <button
+                  type="button"
+                  className="chat-checkpoint-resume-btn"
+                  onClick={() =>
+                    onSendQuickPrompt(
+                      isVi
+                        ? "Chạy lại các tác vụ nền bị lỗi hoặc gián đoạn vừa rồi rồi tổng kết hợp nhất theo mục tiêu gốc."
+                        : "Retry the failed/interrupted background tasks and provide a unified summary for the original goal.",
+                      m.threadId,
+                    )
+                  }
+                >
+                  <RotateCcw size={12} />
+                  <span>{t("assistant.chat.bgRetryBtn")}</span>
+                </button>
+                <button
+                  type="button"
+                  className="btn ws-mini-btn"
+                  onClick={() =>
+                    onSendQuickPrompt(
+                      isVi
+                        ? "Bỏ qua các tác vụ nền bị lỗi/gián đoạn và tổng kết phần kết quả đã có theo mục tiêu gốc."
+                        : "Skip the failed/interrupted background tasks and summarize the available results for the original goal.",
+                      m.threadId,
+                    )
+                  }
+                >
+                  {t("assistant.chat.bgSummarizeBtn")}
+                </button>
+              </div>
+            </div>
           )}
 
           <MarkdownView content={m.content} onOpenFileLink={onOpenFileLink} />
@@ -1427,6 +1754,7 @@ export function AssistantChatTab({
   const [localLiveByThread, setLocalLiveByThread] = useState<Record<string, LiveTurnState>>({});
   const [remoteLiveByThread, setRemoteLiveByThread] = useState<Record<string, LiveTurnState>>({});
   const [runningAsyncJobs, setRunningAsyncJobs] = useState<AsyncJobItem[]>([]);
+  const [threadAsyncJobsMap, setThreadAsyncJobsMap] = useState<Record<string, AsyncJobItem>>({});
   const [cancelingJobIds, setCancelingJobIds] = useState<Record<string, boolean>>({});
   const [bgElapsedNow, setBgElapsedNow] = useState<number>(() => Date.now());
   const [liveElapsedSec, setLiveElapsedSec] = useState(0);
@@ -1613,9 +1941,17 @@ export function AssistantChatTab({
       isNearBottomRef.current = true;
       setShowScrollBottom(false);
       try {
-        const res = await hubApi.listAssistantMessages(threadId, undefined, PAGE_SIZE);
+        const [res, jobsRes] = await Promise.all([
+          hubApi.listAssistantMessages(threadId, undefined, PAGE_SIZE),
+          hubApi.listAssistantAsyncJobs({ threadId }).catch(() => ({ data: [] as AsyncJobItem[] })),
+        ]);
         if (activeThreadIdRef.current !== threadId) return;
         setMessages(res.data);
+        const nextJobsMap: Record<string, AsyncJobItem> = {};
+        for (const j of jobsRes.data ?? []) {
+          nextJobsMap[j.id] = j;
+        }
+        setThreadAsyncJobsMap(nextJobsMap);
         setHasMoreHistory(res.data.length >= PAGE_SIZE);
         initialScrollLockRef.current = true;
         initialScrollDeadlineRef.current = Date.now() + 2200;
@@ -2384,6 +2720,9 @@ export function AssistantChatTab({
             }
             return prev.filter((j) => j.id !== job.id);
           });
+          if (activeThreadIdRef.current === job.threadId) {
+            setThreadAsyncJobsMap((prev) => ({ ...prev, [job.id]: job }));
+          }
         },
         onTurnStarted: (ev) => {
           if (!localLiveByThreadRef.current[ev.threadId]) {
@@ -4436,6 +4775,31 @@ export function AssistantChatTab({
     return null;
   }, [messages]);
 
+  const continuationLinks = useMemo(() => {
+    const joinedSet = new Set<number>();
+    const hasAfterSet = new Set<number>();
+    const originIdByTurn = new Map<string, number>();
+    for (const msg of messages) {
+      if (msg.role === "user") continue;
+      const meta = parseToolSummary(msg.toolSummary);
+      if (meta.turnId && (meta.waitingAsyncJobs.length > 0 || msg.source !== "async_job")) {
+        originIdByTurn.set(meta.turnId, msg.id);
+      }
+      if (msg.source === "async_job") {
+        const originId =
+          (meta.originMessageId && messages.some((x) => x.id === meta.originMessageId)
+            ? meta.originMessageId
+            : null) ??
+          (meta.originTurnId ? originIdByTurn.get(meta.originTurnId) ?? null : null);
+        if (originId !== null && originId !== msg.id) {
+          joinedSet.add(msg.id);
+          hasAfterSet.add(originId);
+        }
+      }
+    }
+    return { joinedSet, hasAfterSet };
+  }, [messages]);
+
   const messagesRef = useRef<AssistantMessageItem[]>(messages);
   messagesRef.current = messages;
 
@@ -5150,6 +5514,15 @@ export function AssistantChatTab({
                   projectGitFiles={activeProject ? projectGitFiles : []}
                   mentionSkillMap={mentionSkillMap}
                   mentionMcpMap={mentionMcpMap}
+                  threadAsyncJobsMap={threadAsyncJobsMap}
+                  bgElapsedNow={bgElapsedNow}
+                  cancelingJobIds={cancelingJobIds}
+                  isJoinedContinuation={continuationLinks.joinedSet.has(m.id)}
+                  hasJoinedContinuationAfter={continuationLinks.hasAfterSet.has(m.id)}
+                  onCancelBgJob={(jobId) => void handleCancelBgJob(jobId)}
+                  onSendQuickPrompt={(text, tid) => {
+                    void handleSend(text, { targetThreadOverride: tid });
+                  }}
                   onPreview={handlePreview}
                   onRegenerate={handleRegenerate}
                   onReusePrompt={handleReusePrompt}
@@ -5312,12 +5685,30 @@ export function AssistantChatTab({
         {/* Thanh tác vụ nền đang chạy tường minh kèm icon xoay xoay */}
         {activeThreadAsyncJobs.length > 0 && (
           <div className="chat-bg-jobs-panel" role="status" aria-live="polite">
+            {activeThreadAsyncJobs.length > 1 && (
+              <div className="chat-bg-job-row">
+                <Loader2 size={13} className="chat-spin chat-bg-job-spinner" />
+                <span className="chat-bg-job-label">
+                  {t("assistant.chat.bgFooterWaiting").replace(
+                    "{n}",
+                    String(activeThreadAsyncJobs.length),
+                  )}
+                </span>
+              </div>
+            )}
             {activeThreadAsyncJobs.map((job) => {
               const canceling = Boolean(cancelingJobIds[job.id]);
               return (
                 <div key={job.id} className="chat-bg-job-row">
-                  <Loader2 size={13} className="chat-spin chat-bg-job-spinner" />
+                  {activeThreadAsyncJobs.length === 1 && (
+                    <Loader2 size={13} className="chat-spin chat-bg-job-spinner" />
+                  )}
                   <span className="chat-bg-job-label">{t("assistant.chat.bgTaskRunning")}</span>
+                  {job.purpose && (
+                    <span className="chat-bg-job-purpose" title={job.purpose}>
+                      {job.purpose}
+                    </span>
+                  )}
                   <code
                     className="chat-bg-job-cmd mono"
                     title={`${job.cmd}\nID: ${job.id}${job.pid ? ` · PID: ${job.pid}` : ""}\nCWD: ${job.workdir}`}
