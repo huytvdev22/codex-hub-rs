@@ -92,3 +92,8 @@ cargo test --workspace
 ## 14. Quy trình Tự kiểm thử UI & Bảng Trello dự án
 - Sau khi sửa UI Desktop, chủ động chạy cổng kiểm định + `cargo build --release`, khởi động lại `hub-desktop` và tự kiểm thử trực quan cả **Light & Dark Mode** bằng `cua-driver` (không cần hỏi lại user), sau đó khôi phục giao diện về Light Mode.
 - Khi user yêu cầu kiểm tra/xử lý thẻ Trello cho `codex-hub-rs`, chỉ tập trung board **`opensource`**, list **`codex-hub`** (xử lý & tự test xong thì chuyển thẻ sang **`chờ review`**).
+
+## 15. Đồng bộ Kiến trúc & Tự nhận thức (`hub_self`) khi thêm/đổi tính năng
+- Khi thêm/đổi cờ cấu hình `HubConfig`, tùy chọn giao diện, System MCP, công cụ nội bộ hoặc quy tắc vận hành: **bắt buộc** cập nhật đồng thời `crates/hub-assistant/src/self_tools.rs` (`hub_help` + `hub_control`) và `assets/builtin-skills/codex-hub-guide/SKILL.md` để chính Codex Hub luôn tự hiểu đúng về bản thân.
+- Khi thêm/đổi crate, giao thức, nhóm route HTTP/SSE/WS mới hoặc cấu trúc thư mục `~/.codex-hub/`: **bắt buộc** cập nhật [ARCHITECTURE.md](./ARCHITECTURE.md).
+- Khi thêm/đổi preset giao diện (`accent`/`surface`/`font`/`fontScale`), design tokens, cấu trúc màn hình chính hoặc chuẩn tương tác Desktop: **bắt buộc** cập nhật [DESIGN.md](./DESIGN.md).

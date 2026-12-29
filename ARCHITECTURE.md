@@ -1,24 +1,24 @@
 # Kiến Trúc Hệ Thống `codex-hub-rs`
 
-> Tài liệu mô tả kiến trúc chuẩn từ **MVP 1 (Gemini Adapter)** đến **Final v1.0 (Full Parity: 6 Adapters + Desktop Tauri v2 + Image/TTS + Assistant/Telegram)**.
+> Tài liệu mô tả kiến trúc chuẩn hiện hành của **`codex-hub-rs`** (`v1.8.17` — 6 Adapters + Desktop Tauri v2 + Image/TTS + Assistant/Telegram + `hub_self`).
 
 ## 1. Triết lý cốt lõi
 
 **`codex-hub-rs`** là phiên bản thiết kế mới từ đầu bằng Rust nhằm thay thế kiến trúc cũ *Electron (~200 MB) + Bun (~100 MB) + `playwright-core`*.
 
-| Thành phần | Công nghệ mới | Lý do lựa chọn |
+| Thành phần | Công nghệ hiện hành | Lý do lựa chọn |
 | :--- | :--- | :--- |
-| **Desktop Shell** *(Chặng 4)* | Tauri v2 (`WKWebView` / `WebView2` / `WebKitGTK`) | Bộ cài **~15 MB**, RAM nền thấp, UI React 19 tái sử dụng trực tiếp design system Codex Hub |
-| **HTTP/SSE Gateway** *(Chặng 3)* | `axum` + `utoipa` (OpenAPI 3.0.3) | Đa luồng thật trên Tokio, SSE heartbeat ổn định, 1 nguồn chân lý cho schema & Swagger |
-| **Browser Engine** *(Chặng 2)* | **Managed External Chrome / Edge / Brave / Chromium** qua Rust CDP (`chromiumoxide` / Tokio WS) | Hỗ trợ đủ macOS/Windows/Linux (kể cả khi `WKWebView` thiếu CDP); loại bỏ giải mã cookie Keychain/DPAPI, lỗi `window.chrome` rỗng, giả mạo `Sec-CH-UA` và rớt phiên DBSC |
-| **Fallback thiếu Browser** *(Chặng 2)* | Tự tải *Chrome for Testing* vào `~/.codex-hub/browser/` | Giữ bộ cài mặc định siêu nhẹ (~15 MB) nhưng vẫn chạy 100% trên máy chưa cài sẵn Chrome/Edge |
-| **Protocol & Prompt** *(Chặng 1)* | Pure Rust (`hub-protocol`) + `tiktoken-rs` + `htmd` | Loại bỏ nghẽn event loop, kiểm thử bằng bộ golden parity fixtures |
-| **Assistant / Telegram** *(Chặng 6)* | Crates `hub-assistant` & `hub-telegram` chạy **in-process** | Không còn tiến trình daemon mồ côi chạy trùng |
+| **Desktop Shell** | Tauri v2 (`WKWebView` / `WebView2` / `WebKitGTK`) + `tauri-plugin-single-instance` + `RunEvent::Reopen` | Bộ cài **~15 MB**, chặn mở trùng tiến trình/cổng `17841`, hủy cửa sổ chính khi đóng xuống Tray để giải phóng RAM WebKit nhưng giữ nguyên Gateway/Telegram chạy nền |
+| **HTTP/SSE/WS Gateway** | `axum` + `utoipa` (OpenAPI 3.0.3) | Đa luồng thật trên Tokio, SSE heartbeat & đồng bộ UI realtime (`ui_state_updated`), WebSocket PTY Terminal (`portable-pty`), 1 nguồn chân lý cho schema & Swagger |
+| **Browser Engine** | **`HybridDesktopHost`**: mặc định **`TauriWebviewHost`** (Native WebView `WKWebView`/`WebView2`) + **`ManagedChromeHost`** (Chrome/Edge/Brave/Chromium qua Rust CDP) ở chế độ `auto`/`chrome` | Chạy đa nền tảng macOS/Windows/Linux, cô lập cookie theo profile, hỗ trợ export/import `.codexprofiles` mã hóa và tự tải *Chrome for Testing* khi thiếu browser |
+| **Protocol & Prompt** | Pure Rust (`hub-protocol`) + `tiktoken-rs` + `htmd` | Giao thức 4-backtick ````markdown bọc `[[RESP]]` (`[[CALL]]`, `[[PATCH]]`, `[[STEP]]`), micro-anchor chống quên cú pháp ở vòng lặp sâu/lỗi tool |
+| **Assistant & Telegram** | Crates `hub-assistant` & `hub-telegram` chạy **in-process** | SQLite FTS5 + Context Graph (`assistant.db`), Micro-Handoff 2 tầng, Cron Scheduler, `async_exec`, và **3 System MCP Rust thuần** (`hub_media`, `hub_web`, `hub_self`) |
 
-### Chế độ chạy trình duyệt kép (Dual Browser Mode)
-Cùng **1 thư mục `--user-data-dir` cô lập** cho mỗi `(provider, profile_id)`:
-- **`HeadlessNew` (`--headless=new`):** Chạy turn ngầm cho Codex CLI — không bật cửa sổ rác, không chiếm Dock/Taskbar trên cả macOS/Windows/Linux.
-- **`Headed`:** Mở cửa sổ trình duyệt thật khi user bấm **Sign in** (đăng nhập trực tiếp an toàn) hoặc **Show Browser** (debug DOM/turn trực tiếp). Trên macOS nếu provider gắt bot-check cần cửa sổ headed nền, fallback sang *Chrome for Testing* gắn `LSUIElement=1`.
+### Chế độ trình duyệt & phiên trò chuyện
+Cùng **1 không gian cô lập** cho mỗi `(provider, profile_id)`:
+- **`HeadlessNew` / hidden WebView:** Chạy turn ngầm — không bật cửa sổ rác, không chiếm Dock/Taskbar.
+- **`Headed`:** Mở cửa sổ trình duyệt thật khi user bấm **Sign in** hoặc **Show Browser** (nút đóng `X` trên worker WebView chỉ ẩn cửa sổ để giữ phiên).
+- **Saved / Temporary Chat Mode:** Điều khiển qua `use_saved_chats` trên ChatGPT, Claude và Gemini (kèm hậu kiểm DOM sạch và Micro-Handoff khi đổi provider/model).
 
 ---
 
@@ -27,20 +27,20 @@ Cùng **1 thư mục `--user-data-dir` cô lập** cho mỗi `(provider, profile
 ```mermaid
 flowchart TB
     Client["Codex CLI / OpenAI-compatible Client"] --> Api["hub-api (Axum + Utoipa :17841)"]
-    Desktop["apps/hub-desktop (Tauri v2 UI)"] -. "In-process / Command" .-> Api
+    Desktop["apps/hub-desktop (Tauri v2 + React 19)"] -. "In-process / HTTP / SSE / WS" .-> Api
     Cli["hub-cli (codex-hub)"] --> Api
-    Telegram["hub-telegram & hub-assistant (Chặng 6)"] -. "In-process" .-> Engine
+    Telegram["hub-telegram & hub-assistant (in-process)"] -. "In-process" .-> Engine
 
     Api --> Engine["hub-turn-engine (Retained Tabs, Heartbeat, Trace)"]
-    Engine --> Protocol["hub-protocol (Normalizer, Prompt 'mình-bạn', Strict Parser)"]
+    Engine --> Protocol["hub-protocol (Normalizer, Prompt 'mình-bạn', [[RESP]] Parser)"]
     Engine --> Failover["ProfileFailoverCoordinator & LimitStore"]
-    Engine --> AdapterG["adapter-gemini (MVP 1)"]
-    Engine -.-> AdapterMore["adapter-chatgpt / claude / ai-studio / duck-ai / m365"]
+    Engine --> Adapters["6 Adapters: gemini / chatgpt / claude / ai-studio / duck-ai / m365"]
 
-    AdapterG --> Cdp["hub-cdp (Rust CDP, VerifiedClick, NetworkTracker)"]
-    AdapterG --> Host["hub-browser-host (BrowserLocator, ManagedChromeHost, FreshSurfacePool)"]
-    Host --> Chrome["Chrome / Edge / Chromium (--user-data-dir riêng từng profile)"]
-    Cdp <-->|"WebSocket CDP"| Chrome
+    Adapters --> Cdp["hub-cdp (Rust CDP, VerifiedClick, response_poll)"]
+    Adapters --> Hybrid["HybridDesktopHost"]
+    Hybrid --> Webview["TauriWebviewHost (WKWebView / WebView2)"]
+    Hybrid --> ChromeHost["ManagedChromeHost (Chrome / Edge / Chromium CDP)"]
+    Telegram --> SysMcp["System MCP: hub_media · hub_web · hub_self"]
 ```
 
 ---
@@ -49,109 +49,102 @@ flowchart TB
 
 ```mermaid
 sequenceDiagram
-    participant C as Codex CLI
+    participant C as Codex CLI / Desktop / Telegram
     participant A as hub-api (Axum)
     participant E as hub-turn-engine
     participant P as hub-protocol
-    participant G as adapter-gemini
-    participant H as hub-browser-host
-    participant B as Chrome (CDP)
+    participant Ad as Web Adapter (6 providers)
+    participant H as HybridDesktopHost
+    participant B as Native WebView / Chrome (CDP)
 
-    C->>A: POST /v1/responses (SSE stream)
-    A->>P: Normalize payload + giữ trailing tool_results + call_summary
-    A->>E: Run turn (conversation_key, model)
-    E->>H: Acquire surface (retained tab hoặc FreshSurfacePool)
-    H-->>E: Surface descriptor (profile_id, cdp_ws_url)
-    E->>P: Compile prompt ngôi "mình - bạn" (User-first / Re-Anchor / history.txt)
-    E->>G: Execute browser turn
-    G->>B: Select model/thinking (0-click fast-path + Dual-UI + VerifiedCdpClick)
-    G->>B: Insert prompt & submit (theo dõi StreamGenerate qua NetworkTracker)
-    loop Streaming / Deep Thinking (300s-360s)
+    C->>A: POST /v1/responses hoặc Assistant Turn
+    A->>P: Normalize payload + giữ trailing tool_results + micro-anchor (depth >= 8 / error)
+    A->>E: Run turn (conversation_key, model, reasoning_effort)
+    E->>H: Acquire surface (TauriWebviewHost hoặc ManagedChromeHost)
+    H-->>E: Surface descriptor (profile_id, page/cdp handle)
+    E->>P: Compile prompt ngôi "mình - bạn" (User-first / Micro-Handoff / .txt attachment)
+    E->>Ad: Execute browser turn
+    Ad->>B: Select model & thinking đa gói (0-click fast-path + Dual-UI EN/VI)
+    Ad->>B: Insert prompt & Verified Submit (click_attempted == true)
+    loop Streaming / Deep Thinking
         E-->>C: SSE heartbeat giữ kết nối
-        B-->>G: DOM observer / Clipboard salvage
+        B-->>Ad: hub-cdp::response_poll / Clipboard salvage 3 tầng
     end
-    G-->>E: Raw response + extraction source + timing breakdown
-    E->>P: Strict <webResponse> parser
+    Ad-->>E: Raw response + extraction source + timing breakdown
+    E->>P: Strict 4-backtick [[RESP]] / [[CALL]] / [[PATCH]] / [[STEP]] parser
     E-->>A: FinalAnswer hoặc ToolCalls (hoặc HubError)
-    A-->>C: OpenAI Responses SSE events + usage (tiktoken-rs)
+    A-->>C: SSE events / kết quả tool & [[RESULT]]
 ```
 
 ---
 
 ## 4. Tổ chức Cargo Workspace
 
+Hai workspace giữ `target/` độc lập để khớp `.github/workflows/release.yml` (cấm ép `target-dir` toàn cục trong `.cargo/config.toml`).
+
 ```text
 codex-hub-rs/
 ├── Cargo.toml                     # Workspace root (shared target/)
 ├── .cargo/config.toml             # jobs = 4 tối ưu Mac M1 16GB
-├── AGENTS.md                      # Quy tắc bất biến cho Antigravity
+├── AGENTS.md                      # Quy tắc bất biến cho AI coding agents
 ├── ARCHITECTURE.md                # Tài liệu này
 ├── DESIGN.md                      # Design system & UX spec
+├── assets/
+│   └── builtin-skills/            # System skills nhúng vào binary (vd: codex-hub-guide)
 ├── fixtures/                      # Synthetic golden test vectors
-│   └── protocol-golden.json
 ├── crates/
-│   ├── hub-core/                  # [Chặng 1 ✓] Config, Error, Canonical types, Capability Traits
-│   ├── hub-protocol/              # [Chặng 1 ✓] Normalizer, Prompt Compiler, Parser, Tokenizer, Markdown
-│   ├── hub-browser-host/          # [Chặng 1: Locator | Chặng 2: ManagedChromeHost & Pool]
-│   ├── hub-cdp/                   # [Chặng 2] CDP client, HumanInteractionDriver, VerifiedCdpClick, NetworkTracker
-│   ├── hub-turn-engine/           # [Chặng 3] WebTurnEngine, Heartbeat, Re-Anchor, Trace & PerformanceStore
+│   ├── hub-core/                  # Config (kèm normalize appearance), Error, Canonical types, Capability Traits
+│   ├── hub-protocol/              # Normalizer, Prompt Compiler, [[RESP]] Parser, Micro-Anchor, Tokenizer, Markdown
+│   ├── hub-browser-host/          # BrowserLocator, ManagedChromeHost, ProfileStore, LimitStore, Failover, .codexprofiles
+│   ├── hub-cdp/                   # CDP client, response_poll dùng chung, Clipboard salvage, NetworkTracker
+│   ├── hub-codex-integration/     # Quản lý ~/.codex/config.toml (rollback journal, MCP TOML, OAuth2 PKCE)
+│   ├── hub-turn-engine/           # WebTurnEngine, ModelCatalogStore, TelemetryStore, Heartbeat, Trace
 │   ├── adapters/
-│   │   ├── adapter-gemini/        # [Chặng 3] MVP 1: Gemini Dual-UI + Model Discovery + Limits (+ Image Chặng 5)
-│   │   ├── adapter-chatgpt/       # [Chặng 5] Kế hoạch mở rộng
-│   │   ├── adapter-claude/        # [Chặng 5] Kế hoạch mở rộng
-│   │   ├── adapter-ai-studio/     # [Chặng 5] Chat + Parallel SpeechSynthesisProvider
-│   │   ├── adapter-duck-ai/       # [Chặng 5] Kế hoạch mở rộng
-│   │   └── adapter-m365/          # [Chặng 5] Kế hoạch mở rộng
-│   ├── hub-api/                   # [Chặng 3] Axum router + Utoipa OpenAPI 3.0.3
-│   ├── hub-cli/                   # [Chặng 1: doctor/info | Chặng 3: serve]
-│   ├── hub-assistant/             # [Chặng 6] Trợ lý cục bộ in-process
-│   └── hub-telegram/              # [Chặng 6] Telegram bridge in-process
+│   │   ├── adapter-gemini/        # Dual-UI + Model/Thinking Discovery + Limits + ImageGenerationProvider + Temporary Mode
+│   │   ├── adapter-chatgpt/       # Model Discovery + Slider/Think đa gói + Usage Limits + Temporary Mode + Cloudflare guard
+│   │   ├── adapter-claude/        # Model Discovery + Effort submenu + Usage Limits + Incognito Mode + Cloudflare guard
+│   │   ├── adapter-ai-studio/     # Chat + Model Discovery + Parallel SpeechSynthesisProvider (TTS)
+│   │   ├── adapter-duck-ai/       # Chat + Model Discovery
+│   │   └── adapter-m365/          # Chat + Model Discovery + Fluent UI Mode Switcher
+│   ├── hub-api/                   # Axum router + Utoipa OpenAPI 3.0.3 + SSE + Binary stream + PTY WS
+│   ├── hub-cli/                   # CLI codex-hub (doctor, route, serve, mcp stdio)
+│   ├── hub-assistant/             # Assistant in-process, SQLite FTS5/Graph, Cron, async_exec, Skills, 3 System MCP
+│   └── hub-telegram/              # Telegram bridge in-process (pairing, epoch guard, media tools)
 └── apps/
-    └── hub-desktop/               # [Chặng 4] Tauri v2 Control Center (React 19)
+    └── hub-desktop/               # Tauri v2 Control Center (React 19, HybridDesktopHost, workspace riêng tại src-tauri/)
 ```
 
 ---
 
 ## 5. Thiết kế Capability Traits (`crates/hub-core/src/traits.rs`)
 
-Thay vì một interface khổng lồ, mỗi khả năng là một trait độc lập:
-
 - `BrowserSurfaceHost`: cấp phát, tái sử dụng, thu hồi tab và chuyển đổi `HeadlessNew` ↔ `Headed`.
 - `WebTextTurnProvider`: chạy một turn hội thoại/tool-calling trên giao diện web (bắt buộc cho mọi adapter).
-- `ModelDiscoveryProvider`: tự quét danh sách model thực tế theo từng profile (gom nhãn EN/VI).
+- `ModelDiscoveryProvider`: tự quét danh sách model và mức thinking thực tế theo từng profile (gom nhãn EN/VI).
 - `UsageLimitProvider`: đọc hạn mức và mốc giờ reset của profile.
 - `ImageGenerationProvider`: tạo/sửa ảnh (Gemini Image, ...).
 - `SpeechSynthesisProvider`: tổng hợp giọng nói song song qua slot pool (AI Studio TTS).
 
 ---
 
-## 6. Hợp đồng HTTP API (`hub-api`, tương thích ngược 100%)
+## 6. Hợp đồng HTTP / SSE / WS API (`hub-api`)
 
-Mặc định bind tại `http://127.0.0.1:17841`:
+Mặc định bind tại `http://127.0.0.1:17841` (các endpoint `/admin/*` bảo vệ bằng Bearer `control-token`):
 
-### Public / Codex API
-- `GET /v1/models` — Danh sách model khả dụng (`<provider>/auto` đứng đầu, `priority: 0`).
-- `POST /v1/responses` — Responses API v1 (hỗ trợ SSE streaming & non-streaming).
-- `POST /v1/responses/compact` — Remote compaction.
-- `POST /v2/responses` — Responses API v2 (raw / structured JSON).
-- `POST /v1/images/generations`, `POST /v1/images/edits` — Image API *(Chặng 5)*.
-- `GET /v1/limits` — Trạng thái hạn mức công khai.
-- `POST /v1beta/models/{model}:{method}` — Gemini TTS compatibility (`generateContent` / `streamGenerateContent`, *Chặng 5*).
+### Public / Codex & Assistant API
+- `GET /v1/models`, `POST /v1/responses`, `POST /v1/responses/compact`, `POST /v2/responses`
+- `POST /v1/images/generations`, `POST /v1/images/edits`, `GET /v1/limits`
+- `POST /v1beta/models/{model}:{method}` (Gemini TTS compatibility)
+- `GET /clients/assistant/v1/models`, `POST /clients/assistant/v1/responses`, `/responses/compact`, `/images/*`
 
-### Assistant API *(Chặng 6)*
-- `GET /clients/assistant/v1/models`
-- `POST /clients/assistant/v1/responses`
-- `POST /clients/assistant/v1/responses/compact`
-- `POST /clients/assistant/v1/images/generations`
-- `POST /clients/assistant/v1/images/edits`
-
-### Admin & OpenAPI Docs
-- `GET /healthz`
-- `GET /openapi.json` (alias `/swagger.json`), `GET /docs` (alias `/swagger`)
-- `POST /admin/drain`, `POST /admin/resume`, `POST /admin/shutdown`
-- `POST /admin/cancel-turn`, `POST /admin/interrupt-turn`, `POST /admin/cancel-turns`
-- `GET /admin/models`, `PUT /admin/models/override`, `PUT /admin/models/provider-toggle`, `POST /admin/models/reset`, `POST /admin/models/refresh`
-- `GET /admin/limits`, `POST /admin/limits/refresh`
+### Admin, Ecosystem, Realtime & OpenAPI Docs
+- `GET /healthz`, `GET /openapi.json` (`/swagger.json`), `GET /docs` (`/swagger`)
+- `POST /admin/drain`, `/admin/resume`, `/admin/shutdown`, `/admin/cancel-turn*`, `/admin/interrupt-turn`
+- `GET/PUT /admin/settings`, `GET/PUT /admin/ui-state` *(lưu & phát SSE `ui_state_updated` đồng bộ UI `0ms`)*
+- `GET /admin/assistant/events` *(SSE realtime: snapshot, turn, focus, steps, tool, attachment, `async_job_updated`, `ui_state_updated`)*
+- `GET /admin/models`, `/admin/limits`, `/admin/browsers`, `/admin/profiles/*` *(kể cả export/import `.codexprofiles` dạng `application/octet-stream`)*
+- `GET/PUT /admin/mcp/system` (`hub_media`, `hub_web`, `hub_self`), `/admin/mcp/*` (kể cả OAuth2 PKCE), `/admin/skills/*`
+- `WebSocket` PTY Terminal cho dự án trên Desktop Side Pane
 
 ---
 
@@ -161,20 +154,23 @@ Có thể ghi đè qua biến môi trường `CODEX_HUB_HOME`. Quyền mặc đ�
 
 ```text
 ~/.codex-hub/
-├── config.json                  # HubConfig (host, port, low_resource, default_model...)
-├── models-catalog.json          # Model catalog đã khám phá theo từng profile
+├── control-token                # Bearer token bảo vệ /admin/* (64 hex, 0600)
+├── config.json                  # HubConfig (host, port, browser_engine, appearance, low_resource...)
+├── assistant.json               # Cấu hình Assistant (model, full access, memory, skills)
+├── assistant.db                 # SQLite: threads, messages, FTS5, Context Graph, unlocked_tools
+├── system-mcp.json              # Bật/tắt hub_media, hub_web, hub_self
+├── skills-config.json           # extra_dirs & disabled_skills
+├── schedules.json               # Danh sách lịch chạy Cron tự động
+├── catalog.json                 # Model catalog đồng bộ sang Codex Desktop
+├── models-catalog.json          # Model catalog khám phá theo từng profile
 ├── limits-state.json            # Trạng thái quota / cooldown / reset_at
-├── browser/                     # Chrome for Testing portable (nếu máy thiếu Chrome/Edge)
-├── profiles/
-│   └── <provider>/
-│       └── <profile_id>/
-│           ├── meta.json        # Tên, disabled, auth_status, updated_at
-│           └── user-data/       # Chromium --user-data-dir cô lập
-└── logs/
-    ├── hub.jsonl                # Log hệ thống có cấu trúc
-    ├── performance.jsonl        # Breakdown acquire/cdp/picker/submit
-    ├── response-parse.jsonl     # Bản ghi chẩn đoán parse (rp_...)
-    └── turn-traces/             # Chi tiết từng turn để chẩn đoán
+├── memory/                      # profile.md, preferences.md, notes.md, archive.md
+├── skills/                      # Skill tùy chỉnh của người dùng (ưu tiên cao hơn builtin)
+├── builtin-skills/              # System skills đồng bộ theo marker <version>:<fnv1a64>
+├── assistant-inbox/             # Tệp/ảnh đính kèm & media sinh từ hub_media
+├── browser/                     # Chrome for Testing portable (khi máy thiếu Chrome/Edge)
+├── profiles/<provider>/<id>/    # meta.json + user-data/ cô lập
+└── logs/                        # hub.jsonl, performance.jsonl, response-parse.jsonl, turn-traces/
 ```
 
 ---
