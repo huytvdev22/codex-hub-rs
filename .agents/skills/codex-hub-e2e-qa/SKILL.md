@@ -86,6 +86,8 @@ Mốc tham chiếu thực tế trên Mac M1 16GB (`ed4270a`):
 4. **Trợ lý & Telegram / MCP Servers / Skills / Settings:**
    - **Trợ lý & Telegram:** kiểm tra đủ 3 sub-tab (`Trợ lý`, `Telegram Bridge`, `Hội thoại & Nhật ký` — chuyển pill `Threads gần đây` / `Activity Audit`), không còn checkbox thô hay lặp cảnh báo `Full access`.
    - **MCP Servers:** kiểm tra 2 sub-tab (`Máy chủ`, `Nhập & Nguồn ngoài`), drawer `Tools`, portal menu `⋯` (`Test`/`Sửa`/`OAuth`/`Xóa` 2 bước), và modal `Thêm MCP`.
+     Xác nhận nhóm **System MCP** hiển thị đủ 3 mục: `Hub Media`, `Hub Web`, **`Hub Self`** (`hub_help`, `hub_control`).
+   - **Single-Instance & Chuột phải Desktop:** mở instance thứ 2 khi app đang chạy (hoặc đang ẩn dưới Tray) phải thoát ngay `exit 0`, không báo trùng cổng `17841` và đưa/tái tạo cửa sổ cũ lên trước; chuột phải vùng trống không hiện menu web (`Reload`/`Inspect`), chuột phải dòng tài khoản mở `ProfileOverflowMenu`.
    - **Skills:** kiểm tra 3 sub-tab (`Thư viện Skills` — toolbar 1 dòng không rớt nút `Sync`, `Thư mục nguồn`, `Xem trước Prompt`).
    - **Cập nhật:** hiện đúng `GitHub Repo = huytvdev22/codex-hub-rs`.
 5. Xác nhận toast thông báo tự tắt sau ~4s hoặc ngay khi đổi tab.
@@ -99,7 +101,7 @@ Mốc tham chiếu thực tế trên Mac M1 16GB (`ed4270a`):
 ### 3.2. Fallback sang `agent-desktop` & lưu ý cache model UI
 - Nếu daemon `cua-driver` không chạy (báo `not running` dù đã cấp quyền Accessibility/Screen Recording), dùng **`agent-desktop` MCP** (`desktop_list_windows`, `desktop_snapshot`, `desktop_click`, `desktop_focus`, `desktop_screenshot`) với `window_id` dạng `w-<id>`. Riêng thao tác hover qua MCP bị chặn ở headless mode; nếu cần di chuột thật dùng CLI `agent-desktop --headed hover --xy=X,Y`.
 - `ChatPage` hiện chỉ gọi `hubApi.listModels()` lúc mount — nếu vừa chạy `POST /admin/models/refresh` từ script ngoài, cần **reload/restart `hub-desktop`** trước khi chụp kiểm tra `ModelThinkingPicker`.
-- Luôn kiểm tra cả **Light Mode** và **Dark Mode**, sau đó khôi phục về **Light Mode** (`Đổi giao diện: Sáng (Light)`).
+- Trước khi kiểm tra **Light Mode** & **Dark Mode**, chụp lại `GET /admin/ui-state` (cần Bearer token). Có thể test nhanh SSE `ui_state_updated` bằng `PUT /admin/ui-state` (`themeMode: "dark"`, `accent: "blue"`), xác nhận cửa sổ tự đổi màu `0ms` không cần reload, rồi **`PUT` khôi phục nguyên trạng** toàn bộ cấu hình gốc của user.
 
 ## 4. Test `codex exec` Đơn / Đa Tab / Tạo Web App
 

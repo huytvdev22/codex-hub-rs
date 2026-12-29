@@ -70,6 +70,13 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
+Khi có sửa `apps/hub-desktop` (FE hoặc `src-tauri`), bắt buộc chạy thêm:
+```sh
+(cd apps/hub-desktop && npm run build)
+cargo fmt --manifest-path apps/hub-desktop/src-tauri/Cargo.toml --all -- --check
+cargo clippy --manifest-path apps/hub-desktop/src-tauri/Cargo.toml --all-targets -- -D warnings
+cargo test --manifest-path apps/hub-desktop/src-tauri/Cargo.toml
+```
 
 ## 11. Quy tắc Git & Release Notes
 - Commit message bằng **Tiếng Việt**, ngắn gọn, đúng phạm vi thay đổi.
@@ -88,9 +95,13 @@ cargo test --workspace
 - Chỉ dùng token thật trong `tokens.css` (`--bg-elevated`, `--bg-code`, `--primary`, `--danger`) và class badge thật (`ready`, `warning`, `error`, `neutral`) — cấm biến/class chết (`--color-bg-elevated`, `--color-accent`, `--color-danger`, `.badge.ok`/`.warn`/`.danger`).
 - Khi mention file hoặc đoạn code trong Chat (`@file`, `@file:L1-L2`), chỉ đính kèm tham chiếu (reference-only), không đổ thẳng toàn bộ nội dung file vào prompt để tránh tràn ngữ cảnh.
 - Trước khi sửa hoặc thiết kế mới giao diện FE (`apps/hub-desktop`), **bắt buộc** dựng mockup UI (ưu tiên HTML tương tác) gửi user xem và chốt bố cục/trải nghiệm trước khi viết code triển khai (trừ các sửa nhỏ mang tính kỹ thuật như sửa typo, lỗi CSS vỡ layout đơn lẻ hoặc token màu).
+- **Tư duy UX Desktop bản địa:**
+  - Icon Xuất/Nhập tệp dùng đúng chiều ứng dụng Desktop (`FileOutput` = xuất ra, `FileInput` = nhập vào) thay vì `Download`/`Upload` kiểu web.
+  - Mọi menu/popover `.thread-ctx-menu` mới phải gắn `onContextMenu={(e) => e.preventDefault()}` để không lộ menu chuột phải trình duyệt (`Reload`/`Inspect`). Không gỡ bộ chặn toàn cục `DesktopContextMenu.tsx`.
+  - Với chuỗi ternary đổi loại `<button>` hành động tại cùng vị trí DOM (vd `Hoàn tất` / `Sign in` / `Show Browser`), bắt buộc gắn `key` riêng từng nhánh (và guard ngắn khi chuyển từ trạng thái bất đồng bộ) để React không tráo `onClick` ngay dưới con trỏ chuột.
 
 ## 14. Quy trình Tự kiểm thử UI & Bảng Trello dự án
-- Sau khi sửa UI Desktop, chủ động chạy cổng kiểm định + `cargo build --release`, khởi động lại `hub-desktop` và tự kiểm thử trực quan cả **Light & Dark Mode** bằng `cua-driver` (không cần hỏi lại user), sau đó khôi phục giao diện về Light Mode.
+- Sau khi sửa UI Desktop, chủ động chạy cổng kiểm định + `cargo build --release`, khởi động lại `hub-desktop` và tự kiểm thử trực quan cả **Light & Dark Mode** bằng `cua-driver` (không cần hỏi lại user). Trước khi đổi theme để test, hãy đọc & lưu lại `GET /admin/ui-state` và **khôi phục nguyên trạng** toàn bộ preset gốc của user (`themeMode`, `accent`, `surface`, `font`, `fontScale`, `language`) sau khi test xong.
 - Khi user yêu cầu kiểm tra/xử lý thẻ Trello cho `codex-hub-rs`, chỉ tập trung board **`opensource`**, list **`codex-hub`** (xử lý & tự test xong thì chuyển thẻ sang **`chờ review`**).
 
 ## 15. Đồng bộ Kiến trúc & Tự nhận thức (`hub_self`) khi thêm/đổi tính năng
