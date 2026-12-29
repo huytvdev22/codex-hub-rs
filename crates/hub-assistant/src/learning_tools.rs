@@ -59,7 +59,7 @@ pub fn build_ask_agent_tool_schema(
         "type": "function",
         "name": TOOL_ASK_AGENT,
         "description": format!(
-            "Ủy quyền tác vụ con đúng chuyên môn cho đồng nghiệp trong Đội ngũ Chuyên gia (chạy bằng bộ nhớ riêng, skills Codex Hub riêng và công cụ của họ, trả báo cáo về cho bạn; giữ liền mạch ngữ cảnh tạm thời trong cùng phiên chat này nên có thể trao đổi nối tiếp nhiều lượt). Các chuyên gia khả dụng: {}.",
+            "Ủy quyền tác vụ con đúng chuyên môn cho đồng nghiệp trong Đội ngũ Chuyên gia (chạy bằng bộ nhớ riêng, skills Codex Hub riêng và công cụ của họ, trả báo cáo về cho bạn; giữ liền mạch ngữ cảnh tạm thời trong cùng phiên chat này nên có thể trao đổi nối tiếp nhiều lượt). Mặc định chạy đồng bộ (chờ lấy kết quả ngay cho việc ngắn); đặt `background: true` để giao chạy nền KHÔNG chặn luồng chat chính (hợp với tác vụ dài > 30s hoặc giao nhiều chuyên gia làm song song — hệ thống tự gom fan-in và đánh thức luồng chat này khi xong). Các chuyên gia khả dụng: {}.",
             roster.join("; ")
         ),
         "parameters": {
@@ -73,6 +73,14 @@ pub fn build_ask_agent_tool_schema(
                 "task": {
                     "type": "string",
                     "description": "Yêu cầu cụ thể kèm đầy đủ ngữ cảnh đầu vào để chuyên gia đích xử lý độc lập."
+                },
+                "background": {
+                    "type": "boolean",
+                    "description": "Đặt true để giao chuyên gia chạy nền KHÔNG chặn luồng chat chính (kết quả tự động báo về đúng luồng chat này khi hoàn tất). Mặc định false."
+                },
+                "notify_each": {
+                    "type": "boolean",
+                    "description": "Chỉ áp dụng khi background=true: đặt true để báo ngay khi riêng chuyên gia này xong thay vì gom chờ cả lô fan-in."
                 }
             }
         }

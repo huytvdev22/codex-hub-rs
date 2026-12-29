@@ -116,6 +116,19 @@ pub struct AsyncJobContext {
     pub default_delivery_topic_id: Option<i64>,
 }
 
+pub struct AgentDelegationJobSpec {
+    pub peer_id: String,
+    pub peer_name: String,
+    pub peer_handle: String,
+    pub peer_glyph: String,
+    pub sub_key: String,
+    pub sub_prompt: String,
+    pub task_preview: String,
+    pub delegation_depth: u8,
+    pub timeout_secs: u64,
+    pub notify_each: bool,
+}
+
 struct ManagedJob {
     record: AsyncJobRecord,
     continuation: TaskContinuationContext,
@@ -738,239 +751,429 @@ impl AsyncExecManager {
             };
 
             let elapsed_ms = started.elapsed().as_millis() as u64;
-            let finished_at_ms = unix_now_ms();
-            let updated_pair = {
-                if let Ok(mut guard) = manager.jobs.lock() {
-                    if let Some(entry) = guard.get_mut(&job_id_task) {
-                        if entry.record.status == AsyncJobStatus::Canceled {
-                            entry.cancel_tx = None;
-                            return;
-                        }
-                        entry.record.status = final_status;
-                        entry.record.exit_code = exit_code;
-                        entry.record.output_tail = output_tail.clone();
-                        entry.record.finished_at_ms = Some(finished_at_ms);
-                        entry.record.elapsed_ms = Some(elapsed_ms);
-                        entry.cancel_tx = None;
-                        Some((entry.record.clone(), entry.continuation.clone()))
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            };
-            let Some((updated_record, updated_continuation)) = updated_pair else {
-                return;
-            };
-            manager.persist_snapshot(&updated_record, &updated_continuation);
-            manager.emit_update(&updated_record);
-
-            if !should_callback {
-                return;
-            }
-
-            // Hàng đợi callback tuần tự theo `thread_id` để các job xong gần nhau không bao giờ va chạm.
-            let thread_lock = manager.thread_callback_lock(&ctx.thread_id);
-            let _callback_guard = thread_lock.lock().await;
-
-            // Chờ lượt đang chạy trên cùng thread hoàn tất (tối đa MAX_CALLBACK_WAIT_SECS).
-            let max_polls = (MAX_CALLBACK_WAIT_SECS * 1000) / CALLBACK_POLL_INTERVAL_MS;
-            for _ in 0..max_polls {
-                if !assistant.is_thread_turn_active(&ctx.thread_id) {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(CALLBACK_POLL_INTERVAL_MS)).await;
-            }
-
-            // Đánh giá Fan-in Barrier trong lúc đang giữ khóa tuần tự per-thread.
-            let dispatch_plan = {
-                let Ok(mut guard) = manager.jobs.lock() else {
-                    return;
-                };
-                let Some(current_entry) = guard.get(&job_id_task) else {
-                    return;
-                };
-                if current_entry.callback_dispatched
-                    || current_entry.record.status == AsyncJobStatus::Canceled
-                {
-                    return;
-                }
-                let origin = current_entry.record.origin_turn_id.clone();
-                let current_notify_each = current_entry.record.notify_each;
-                let current_status = current_entry.record.status;
-
-                let (still_running_jobs, ready_job_ids): (Vec<AsyncJobRecord>, Vec<String>) =
-                    if origin.is_empty() {
-                        (Vec::new(), vec![job_id_task.clone()])
-                    } else {
-                        let mut running = Vec::new();
-                        let mut ready = Vec::new();
-                        for (id, entry) in guard.iter() {
-                            if entry.record.origin_turn_id != origin {
-                                continue;
-                            }
-                            if entry.record.status == AsyncJobStatus::Running {
-                                running.push(entry.record.clone());
-                            } else if !entry.callback_dispatched
-                                && entry.record.status != AsyncJobStatus::Canceled
-                            {
-                                ready.push(id.clone());
-                            }
-                        }
-                        running.sort_by_key(|r| (r.started_at_ms, r.id.clone()));
-                        (running, ready)
-                    };
-
-                // Fan-in Barrier: còn job anh em đang chạy, không lỗi/timeout và không bật `notify_each`
-                // -> nhường job cuối cùng gom trọn bộ kết quả đánh thức AI 1 lần duy nhất.
-                if !origin.is_empty()
-                    && !still_running_jobs.is_empty()
-                    && !current_notify_each
-                    && current_status == AsyncJobStatus::Completed
-                {
-                    return;
-                }
-
-                // Gom toàn bộ job đã hoàn tất chưa dispatch trong cùng nhóm `origin_turn_id`.
-                let mut batch_records = Vec::new();
-                let mut best_continuation = TaskContinuationContext {
-                    origin_turn_id: origin.clone(),
-                    ..TaskContinuationContext::default()
-                };
-                for id in &ready_job_ids {
-                    if let Some(entry) = guard.get_mut(id) {
-                        entry.callback_dispatched = true;
-                        batch_records.push(entry.record.clone());
-                        if best_continuation.original_goal.trim().is_empty()
-                            && !entry.continuation.original_goal.trim().is_empty()
-                        {
-                            best_continuation.original_goal =
-                                entry.continuation.original_goal.clone();
-                        }
-                        if best_continuation.checklist_steps.is_empty()
-                            && !entry.continuation.checklist_steps.is_empty()
-                        {
-                            best_continuation.checklist_steps =
-                                entry.continuation.checklist_steps.clone();
-                        }
-                        if best_continuation.origin_message_id.is_none()
-                            && entry.continuation.origin_message_id.is_some()
-                        {
-                            best_continuation.origin_message_id =
-                                entry.continuation.origin_message_id;
-                        }
-                        if best_continuation.reasoning_effort.is_none()
-                            && entry.continuation.reasoning_effort.is_some()
-                        {
-                            best_continuation.reasoning_effort =
-                                entry.continuation.reasoning_effort.clone();
-                        }
-                    }
-                }
-                batch_records.sort_by_key(|r| (r.started_at_ms, r.id.clone()));
-                if batch_records.is_empty() {
-                    return;
-                }
-                Some((origin, batch_records, still_running_jobs, best_continuation))
-            };
-
-            let Some((origin, batch_records, still_running_jobs, continuation)) = dispatch_plan
-            else {
-                return;
-            };
-
-            let dispatched_job_ids: Vec<String> =
-                batch_records.iter().map(|r| r.id.clone()).collect();
-            let callback_prompt =
-                build_async_callback_prompt(&batch_records, &still_running_jobs, &continuation);
-            let focus_text = if still_running_jobs.is_empty() {
-                if batch_records.len() == 1 {
-                    format!(
-                        "Tác vụ nền {} đã xong · Đang nối tiếp & tổng hợp kết quả...",
-                        batch_records[0].id
-                    )
-                } else {
-                    format!(
-                        "Đã hoàn tất {}/{} tác vụ nền · Đang tổng hợp kết quả...",
-                        batch_records.len(),
-                        batch_records.len()
-                    )
-                }
-            } else {
-                format!(
-                    "Cập nhật tác vụ nền {} (còn {} job đang chạy)...",
+            manager
+                .finalize_and_dispatch_callback(
+                    assistant,
+                    ctx,
                     job_id_task,
-                    still_running_jobs.len()
-                )
-            };
-
-            let chat_key = ctx
-                .thread_id
-                .strip_prefix("assistant:")
-                .unwrap_or(&ctx.thread_id);
-            let attachments = Arc::new(Mutex::new(Vec::new()));
-            let desktop_tools = Arc::new(DesktopBuiltinTools::new(
-                assistant.hub_home(),
-                attachments,
-                None,
-            ));
-
-            let cont_goal_opt = (!continuation.original_goal.trim().is_empty())
-                .then_some(continuation.original_goal.as_str());
-            let cont_steps_opt = (!continuation.checklist_steps.is_empty())
-                .then(|| continuation.checklist_steps.clone());
-            let origin_turn_opt = (!origin.is_empty()).then_some(origin.as_str());
-
-            let res = assistant
-                .run_text_chat_with_options(
-                    chat_key,
-                    &callback_prompt,
-                    AssistantChatOptions {
-                        turn_id: Some(format!("async_{job_id_task}_{finished_at_ms}")),
-                        model_override: ctx.model.as_deref(),
-                        reasoning_effort: continuation
-                            .reasoning_effort
-                            .as_deref()
-                            .or(ctx.reasoning_effort.as_deref()),
-                        source: Some("async_job"),
-                        disable_memory_write: false,
-                        allow_exec_override: Some(ctx.allow_exec),
-                        workspace_override: Some(workdir_task),
-                        builtin_tools: Some(desktop_tools),
-                        default_delivery_chat_id: ctx.default_delivery_chat_id,
-                        default_delivery_topic_id: ctx.default_delivery_topic_id,
-                        silent_user_prompt: true,
-                        initial_focus: Some(&focus_text),
-                        continuation_goal: cont_goal_opt,
-                        continuation_steps: cont_steps_opt,
-                        origin_turn_id: origin_turn_opt,
-                        origin_message_id: continuation.origin_message_id,
-                        async_job_ids: dispatched_job_ids.clone(),
-                        ..AssistantChatOptions::default()
-                    },
+                    workdir_task,
+                    final_status,
+                    exit_code,
+                    output_tail,
+                    elapsed_ms,
+                    should_callback,
                 )
                 .await;
-
-            assistant.append_audit(
-                "async_exec",
-                if res.is_ok() {
-                    "async_callback_ok"
-                } else {
-                    "async_callback_err"
-                },
-                &format!(
-                    "jobs={}, still_running={}, status={}, thread={}",
-                    dispatched_job_ids.join(","),
-                    still_running_jobs.len(),
-                    final_status.as_label(),
-                    ctx.thread_id
-                ),
-                res.is_ok(),
-            );
         });
 
         Ok(record)
+    }
+
+    /// Khởi chạy tác vụ ủy quyền chuyên gia (`ask_agent` với `background: true`) chạy nền,
+    /// không chặn luồng chat chính, giữ mạch Temporary theo `(parent_thread_id, peer_id)`,
+    /// và tự động gom báo cáo Fan-in về đúng luồng chat cha khi hoàn tất.
+    pub fn start_agent_delegation_job(
+        self: &Arc<Self>,
+        assistant: AssistantService,
+        ctx: AsyncJobContext,
+        spec: AgentDelegationJobSpec,
+    ) -> Result<AsyncJobRecord, String> {
+        let running_count = self
+            .jobs
+            .lock()
+            .map_err(|_| "Khóa AsyncExecManager bị lỗi.".to_string())?
+            .values()
+            .filter(|m| m.record.status == AsyncJobStatus::Running)
+            .count();
+        if running_count >= MAX_CONCURRENT_ASYNC_JOBS {
+            return Err(format!(
+                "Đã chạm giới hạn tối đa {MAX_CONCURRENT_ASYNC_JOBS} tác vụ nền đang chạy song song. Hãy đợi hoặc hủy bớt job cũ."
+            ));
+        }
+
+        let job_id = format!("agent_{}", &Uuid::new_v4().simple().to_string()[..8]);
+        let started_at_ms = unix_now_ms();
+        let timeout_secs = spec.timeout_secs.clamp(30, 1_800);
+        let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
+
+        let origin_turn_id = ctx.origin_turn_id.trim().to_string();
+        let continuation = TaskContinuationContext {
+            origin_turn_id: origin_turn_id.clone(),
+            original_goal: ctx.original_goal.trim().to_string(),
+            checklist_steps: ctx.active_steps.clone(),
+            reasoning_effort: ctx.reasoning_effort.clone(),
+            origin_message_id: None,
+        };
+        let record = AsyncJobRecord {
+            id: job_id.clone(),
+            thread_id: ctx.thread_id.clone(),
+            origin_turn_id,
+            purpose: Some(format!(
+                "{} {}: {}",
+                spec.peer_glyph,
+                spec.peer_name,
+                truncate_inline(&spec.task_preview, 100)
+            )),
+            cmd: format!("ask_agent {} ({})", spec.peer_handle, spec.peer_name),
+            workdir: ctx.workspace.display().to_string(),
+            pid: None,
+            status: AsyncJobStatus::Running,
+            exit_code: None,
+            output_tail: String::new(),
+            notify_each: spec.notify_each,
+            started_at_ms,
+            finished_at_ms: None,
+            elapsed_ms: None,
+            timeout_secs,
+        };
+
+        {
+            let mut guard = self
+                .jobs
+                .lock()
+                .map_err(|_| "Khóa AsyncExecManager bị lỗi.".to_string())?;
+            prune_finished_jobs(&mut guard);
+            guard.insert(
+                job_id.clone(),
+                ManagedJob {
+                    record: record.clone(),
+                    continuation: continuation.clone(),
+                    callback_dispatched: false,
+                    cancel_tx: Some(cancel_tx),
+                },
+            );
+        }
+        self.persist_snapshot(&record, &continuation);
+        self.emit_update(&record);
+
+        let manager = self.clone();
+        let job_id_task = job_id.clone();
+        let workdir_task = ctx.workspace.clone();
+        let bg_turn_id = format!("{}_bg_{}", ctx.origin_turn_id, job_id_task);
+        tokio::spawn(async move {
+            let started = Instant::now();
+            let (cancel_watch_tx, cancel_watch_rx) = tokio::sync::watch::channel(false);
+            let sub_fut = Box::pin(assistant.run_text_chat_with_options(
+                &spec.sub_key,
+                &spec.sub_prompt,
+                AssistantChatOptions {
+                    turn_id: Some(bg_turn_id),
+                    agent_id_override: Some(&spec.peer_id),
+                    delegation_depth: spec.delegation_depth,
+                    ephemeral_subturn: true,
+                    silent_user_prompt: true,
+                    source: Some("delegate_bg"),
+                    workspace_override: Some(workdir_task.clone()),
+                    cancel_rx: Some(cancel_watch_rx),
+                    ..AssistantChatOptions::default()
+                },
+            ));
+
+            let (final_status, exit_code, output_tail, should_callback) = tokio::select! {
+                _ = cancel_rx => {
+                    let _ = cancel_watch_tx.send(true);
+                    (
+                        AsyncJobStatus::Canceled,
+                        None,
+                        format!("Tác vụ ủy quyền nền cho {} {} đã bị hủy bởi người dùng.", spec.peer_glyph, spec.peer_name),
+                        false,
+                    )
+                }
+                timed = tokio::time::timeout(Duration::from_secs(timeout_secs), sub_fut) => {
+                    match timed {
+                        Ok(Ok(ans)) => (
+                            AsyncJobStatus::Completed,
+                            Some(0),
+                            format!(
+                                "[Báo cáo từ {} {} ({})]:\n{}",
+                                spec.peer_glyph,
+                                spec.peer_name,
+                                ans.model,
+                                ans.content.trim()
+                            ),
+                            true,
+                        ),
+                        Ok(Err(e)) => (
+                            AsyncJobStatus::Failed,
+                            Some(1),
+                            format!("Error từ {} {}: {e}", spec.peer_glyph, spec.peer_name),
+                            true,
+                        ),
+                        Err(_) => {
+                            let _ = cancel_watch_tx.send(true);
+                            (
+                                AsyncJobStatus::TimedOut,
+                                None,
+                                format!(
+                                    "Chuyên gia {} {} vượt quá thời gian tối đa {timeout_secs}s.",
+                                    spec.peer_glyph, spec.peer_name
+                                ),
+                                true,
+                            )
+                        }
+                    }
+                }
+            };
+
+            let elapsed_ms = started.elapsed().as_millis() as u64;
+            manager
+                .finalize_and_dispatch_callback(
+                    assistant,
+                    ctx,
+                    job_id_task,
+                    workdir_task,
+                    final_status,
+                    exit_code,
+                    output_tail,
+                    elapsed_ms,
+                    should_callback,
+                )
+                .await;
+        });
+
+        Ok(record)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn finalize_and_dispatch_callback(
+        self: Arc<Self>,
+        assistant: AssistantService,
+        ctx: AsyncJobContext,
+        job_id_task: String,
+        workdir_task: PathBuf,
+        final_status: AsyncJobStatus,
+        exit_code: Option<i32>,
+        output_tail: String,
+        elapsed_ms: u64,
+        should_callback: bool,
+    ) {
+        let manager = self;
+        let finished_at_ms = unix_now_ms();
+        let updated_pair = {
+            if let Ok(mut guard) = manager.jobs.lock() {
+                if let Some(entry) = guard.get_mut(&job_id_task) {
+                    if entry.record.status == AsyncJobStatus::Canceled {
+                        entry.cancel_tx = None;
+                        return;
+                    }
+                    entry.record.status = final_status;
+                    entry.record.exit_code = exit_code;
+                    entry.record.output_tail = output_tail.clone();
+                    entry.record.finished_at_ms = Some(finished_at_ms);
+                    entry.record.elapsed_ms = Some(elapsed_ms);
+                    entry.cancel_tx = None;
+                    Some((entry.record.clone(), entry.continuation.clone()))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        let Some((updated_record, updated_continuation)) = updated_pair else {
+            return;
+        };
+        manager.persist_snapshot(&updated_record, &updated_continuation);
+        manager.emit_update(&updated_record);
+
+        if !should_callback {
+            return;
+        }
+
+        // Hàng đợi callback tuần tự theo `thread_id` để các job xong gần nhau không bao giờ va chạm.
+        let thread_lock = manager.thread_callback_lock(&ctx.thread_id);
+        let _callback_guard = thread_lock.lock().await;
+
+        // Chờ lượt đang chạy trên cùng thread hoàn tất (tối đa MAX_CALLBACK_WAIT_SECS).
+        let max_polls = (MAX_CALLBACK_WAIT_SECS * 1000) / CALLBACK_POLL_INTERVAL_MS;
+        for _ in 0..max_polls {
+            if !assistant.is_thread_turn_active(&ctx.thread_id) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(CALLBACK_POLL_INTERVAL_MS)).await;
+        }
+
+        // Đánh giá Fan-in Barrier trong lúc đang giữ khóa tuần tự per-thread.
+        let dispatch_plan = {
+            let Ok(mut guard) = manager.jobs.lock() else {
+                return;
+            };
+            let Some(current_entry) = guard.get(&job_id_task) else {
+                return;
+            };
+            if current_entry.callback_dispatched
+                || current_entry.record.status == AsyncJobStatus::Canceled
+            {
+                return;
+            }
+            let origin = current_entry.record.origin_turn_id.clone();
+            let current_notify_each = current_entry.record.notify_each;
+            let current_status = current_entry.record.status;
+
+            let (still_running_jobs, ready_job_ids): (Vec<AsyncJobRecord>, Vec<String>) =
+                if origin.is_empty() {
+                    (Vec::new(), vec![job_id_task.clone()])
+                } else {
+                    let mut running = Vec::new();
+                    let mut ready = Vec::new();
+                    for (id, entry) in guard.iter() {
+                        if entry.record.origin_turn_id != origin {
+                            continue;
+                        }
+                        if entry.record.status == AsyncJobStatus::Running {
+                            running.push(entry.record.clone());
+                        } else if !entry.callback_dispatched
+                            && entry.record.status != AsyncJobStatus::Canceled
+                        {
+                            ready.push(id.clone());
+                        }
+                    }
+                    running.sort_by_key(|r| (r.started_at_ms, r.id.clone()));
+                    (running, ready)
+                };
+
+            // Fan-in Barrier: còn job anh em đang chạy, không lỗi/timeout và không bật `notify_each`
+            // -> nhường job cuối cùng gom trọn bộ kết quả đánh thức AI 1 lần duy nhất.
+            if !origin.is_empty()
+                && !still_running_jobs.is_empty()
+                && !current_notify_each
+                && current_status == AsyncJobStatus::Completed
+            {
+                return;
+            }
+
+            // Gom toàn bộ job đã hoàn tất chưa dispatch trong cùng nhóm `origin_turn_id`.
+            let mut batch_records = Vec::new();
+            let mut best_continuation = TaskContinuationContext {
+                origin_turn_id: origin.clone(),
+                ..TaskContinuationContext::default()
+            };
+            for id in &ready_job_ids {
+                if let Some(entry) = guard.get_mut(id) {
+                    entry.callback_dispatched = true;
+                    batch_records.push(entry.record.clone());
+                    if best_continuation.original_goal.trim().is_empty()
+                        && !entry.continuation.original_goal.trim().is_empty()
+                    {
+                        best_continuation.original_goal = entry.continuation.original_goal.clone();
+                    }
+                    if best_continuation.checklist_steps.is_empty()
+                        && !entry.continuation.checklist_steps.is_empty()
+                    {
+                        best_continuation.checklist_steps =
+                            entry.continuation.checklist_steps.clone();
+                    }
+                    if best_continuation.origin_message_id.is_none()
+                        && entry.continuation.origin_message_id.is_some()
+                    {
+                        best_continuation.origin_message_id = entry.continuation.origin_message_id;
+                    }
+                    if best_continuation.reasoning_effort.is_none()
+                        && entry.continuation.reasoning_effort.is_some()
+                    {
+                        best_continuation.reasoning_effort =
+                            entry.continuation.reasoning_effort.clone();
+                    }
+                }
+            }
+            batch_records.sort_by_key(|r| (r.started_at_ms, r.id.clone()));
+            if batch_records.is_empty() {
+                return;
+            }
+            Some((origin, batch_records, still_running_jobs, best_continuation))
+        };
+
+        let Some((origin, batch_records, still_running_jobs, continuation)) = dispatch_plan else {
+            return;
+        };
+
+        let dispatched_job_ids: Vec<String> = batch_records.iter().map(|r| r.id.clone()).collect();
+        let callback_prompt =
+            build_async_callback_prompt(&batch_records, &still_running_jobs, &continuation);
+        let focus_text = if still_running_jobs.is_empty() {
+            if batch_records.len() == 1 {
+                format!(
+                    "Tác vụ nền {} đã xong · Đang nối tiếp & tổng hợp kết quả...",
+                    batch_records[0].id
+                )
+            } else {
+                format!(
+                    "Đã hoàn tất {}/{} tác vụ nền · Đang tổng hợp kết quả...",
+                    batch_records.len(),
+                    batch_records.len()
+                )
+            }
+        } else {
+            format!(
+                "Cập nhật tác vụ nền {} (còn {} job đang chạy)...",
+                job_id_task,
+                still_running_jobs.len()
+            )
+        };
+
+        let chat_key = ctx
+            .thread_id
+            .strip_prefix("assistant:")
+            .unwrap_or(&ctx.thread_id);
+        let attachments = Arc::new(Mutex::new(Vec::new()));
+        let desktop_tools = Arc::new(DesktopBuiltinTools::new(
+            assistant.hub_home(),
+            attachments,
+            None,
+        ));
+
+        let cont_goal_opt = (!continuation.original_goal.trim().is_empty())
+            .then_some(continuation.original_goal.as_str());
+        let cont_steps_opt = (!continuation.checklist_steps.is_empty())
+            .then(|| continuation.checklist_steps.clone());
+        let origin_turn_opt = (!origin.is_empty()).then_some(origin.as_str());
+
+        let res = assistant
+            .run_text_chat_with_options(
+                chat_key,
+                &callback_prompt,
+                AssistantChatOptions {
+                    turn_id: Some(format!("async_{job_id_task}_{finished_at_ms}")),
+                    model_override: ctx.model.as_deref(),
+                    reasoning_effort: continuation
+                        .reasoning_effort
+                        .as_deref()
+                        .or(ctx.reasoning_effort.as_deref()),
+                    source: Some("async_job"),
+                    disable_memory_write: false,
+                    allow_exec_override: Some(ctx.allow_exec),
+                    workspace_override: Some(workdir_task),
+                    builtin_tools: Some(desktop_tools),
+                    default_delivery_chat_id: ctx.default_delivery_chat_id,
+                    default_delivery_topic_id: ctx.default_delivery_topic_id,
+                    silent_user_prompt: true,
+                    initial_focus: Some(&focus_text),
+                    continuation_goal: cont_goal_opt,
+                    continuation_steps: cont_steps_opt,
+                    origin_turn_id: origin_turn_opt,
+                    origin_message_id: continuation.origin_message_id,
+                    async_job_ids: dispatched_job_ids.clone(),
+                    ..AssistantChatOptions::default()
+                },
+            )
+            .await;
+
+        assistant.append_audit(
+            "async_exec",
+            if res.is_ok() {
+                "async_callback_ok"
+            } else {
+                "async_callback_err"
+            },
+            &format!(
+                "jobs={}, still_running={}, status={}, thread={}",
+                dispatched_job_ids.join(","),
+                still_running_jobs.len(),
+                final_status.as_label(),
+                ctx.thread_id
+            ),
+            res.is_ok(),
+        );
     }
 }
 
@@ -1020,12 +1223,21 @@ fn build_async_callback_prompt(
         } else {
             take_tail_chars(&rec.output_tail, per_job_budget)
         };
-        sections.push(format!(
-            "### Job `{}`{purpose_part}\nLệnh: `{}`\nTrạng thái: `{}` | Mã thoát: `{exit_label}` | Thời gian: `{elapsed_sec}`\nOutput cuối:\n{shown_output}",
-            rec.id,
-            rec.cmd,
-            rec.status.as_label()
-        ));
+        if rec.id.starts_with("agent_") {
+            sections.push(format!(
+                "### Chuyên gia nền `{}`{purpose_part}\nTác vụ: `{}`\nTrạng thái: `{}` | Thời gian: `{elapsed_sec}`\nBáo cáo:\n{shown_output}",
+                rec.id,
+                rec.cmd,
+                rec.status.as_label()
+            ));
+        } else {
+            sections.push(format!(
+                "### Job `{}`{purpose_part}\nLệnh: `{}`\nTrạng thái: `{}` | Mã thoát: `{exit_label}` | Thời gian: `{elapsed_sec}`\nOutput cuối:\n{shown_output}",
+                rec.id,
+                rec.cmd,
+                rec.status.as_label()
+            ));
+        }
     }
 
     if !still_running_jobs.is_empty() {

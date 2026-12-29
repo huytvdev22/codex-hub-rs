@@ -20,7 +20,9 @@ pub use agents::{
     default_specialist_agents, normalize_agent_handle, sanitize_agent_id, AgentProfile,
     AgentsStore, UpsertAgentInput, AGENTS_CONFIG_FILE, AGENTS_DIR_NAME,
 };
-pub use async_jobs::{AsyncExecManager, AsyncJobContext, AsyncJobRecord, AsyncJobStatus};
+pub use async_jobs::{
+    AgentDelegationJobSpec, AsyncExecManager, AsyncJobContext, AsyncJobRecord, AsyncJobStatus,
+};
 pub use desktop_tools::DesktopBuiltinTools;
 pub use hub_protocol::{
     parse_step_note_content, ParsedStepNote, StepChecklistItem, StepChecklistStatus,
@@ -1864,6 +1866,19 @@ fn extract_tool_target(bare_name: &str, args: &Value) -> Option<String> {
             (Some(a), None) => Some(a.to_string()),
             (None, Some(l)) => Some(l.to_string()),
             (None, None) => None,
+        }
+    } else if lower == "ask_agent" {
+        let agent = non_empty_arg_str(args, &["agent", "agent_id"]).unwrap_or("agent");
+        let bg = args
+            .get("background")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let task = non_empty_arg_str(args, &["task", "prompt"]).unwrap_or("");
+        let tag = if bg { " [bg]" } else { "" };
+        if task.is_empty() {
+            Some(format!("{agent}{tag}"))
+        } else {
+            Some(format!("{agent}{tag} · {task}"))
         }
     } else if lower == "async_exec" {
         let action = non_empty_arg_str(args, &["action"]);
@@ -3980,54 +3995,128 @@ impl AssistantService {
                                     } else {
                                         match self.agents().find(target_raw) {
                                             Ok(Some(peer)) if peer.id != active_agent.id => {
-                                                // Neo phiên con theo `(scoped_thread_id, peer.id)` để giữ mạch tab Temporary
-                                                // qua nhiều lần gọi `ask_agent` trong cùng 1 phiên (vẫn `temporary = true`, không rác lịch sử web).
+                                                let background = call
+                                                    .arguments
+                                                    .get("background")
+                                                    .and_then(Value::as_bool)
+                                                    .unwrap_or(false);
+                                                let notify_each = call
+                                                    .arguments
+                                                    .get("notify_each")
+                                                    .or_else(|| call.arguments.get("notifyEach"))
+                                                    .and_then(Value::as_bool)
+                                                    .unwrap_or(false);
                                                 let sub_key = Self::delegate_sub_key(
                                                     &scoped_thread_id,
                                                     &peer.id,
                                                 );
-                                                let sub_turn_id =
-                                                    format!("{turn_id}_sub_{}_{}", peer.id, step);
                                                 let sub_prompt = format!(
                                                     "[Yêu cầu phối hợp nội bộ từ {} {}]:\n{task_raw}\n\nHãy xử lý theo đúng chuyên môn và bộ nhớ riêng của bạn, trả về kết quả súc tích, chính xác để mình tổng hợp cho người dùng.",
                                                     active_agent.text_glyph(), active_agent.name
                                                 );
-                                                let sub_res = Box::pin(self.run_text_chat_with_options(
-                                                    &sub_key,
-                                                    &sub_prompt,
-                                                    AssistantChatOptions {
-                                                        turn_id: Some(sub_turn_id),
-                                                        agent_id_override: Some(&peer.id),
-                                                        delegation_depth: opts
-                                                            .delegation_depth
-                                                            .saturating_add(1),
-                                                        ephemeral_subturn: true,
-                                                        silent_user_prompt: true,
-                                                        source: Some("delegate"),
-                                                        workspace_override: Some(workspace.clone()),
-                                                        cancel_rx: cancel_rx.clone(),
-                                                        ..AssistantChatOptions::default()
-                                                    },
-                                                ))
-                                                .await;
-                                                match sub_res {
-                                                    Ok(ans) => (
-                                                        true,
-                                                        format!(
-                                                            "[Báo cáo từ {} {} ({})]:\n{}",
-                                                            peer.text_glyph(),
-                                                            peer.name,
-                                                            ans.model,
-                                                            ans.content.trim()
+                                                if background {
+                                                    let ctx = AsyncJobContext {
+                                                        thread_id: scoped_thread_id.clone(),
+                                                        workspace: workspace.clone(),
+                                                        allow_exec: effective_allow_exec,
+                                                        model: Some(model.clone()),
+                                                        reasoning_effort: effort_opt.clone(),
+                                                        origin_turn_id: turn_id.clone(),
+                                                        original_goal: original_goal.clone(),
+                                                        active_steps: active_steps.clone(),
+                                                        default_delivery_chat_id: opts
+                                                            .default_delivery_chat_id,
+                                                        default_delivery_topic_id: opts
+                                                            .default_delivery_topic_id,
+                                                    };
+                                                    let timeout_secs = call
+                                                        .arguments
+                                                        .get("timeout_secs")
+                                                        .or_else(|| {
+                                                            call.arguments.get("timeoutSecs")
+                                                        })
+                                                        .and_then(Value::as_u64)
+                                                        .unwrap_or(600);
+                                                    match self
+                                                        .async_jobs
+                                                        .start_agent_delegation_job(
+                                                            self.clone(),
+                                                            ctx,
+                                                            AgentDelegationJobSpec {
+                                                                peer_id: peer.id.clone(),
+                                                                peer_name: peer.name.clone(),
+                                                                peer_handle: peer.handle.clone(),
+                                                                peer_glyph: peer.text_glyph(),
+                                                                sub_key,
+                                                                sub_prompt,
+                                                                task_preview: task_raw.to_string(),
+                                                                delegation_depth: opts
+                                                                    .delegation_depth
+                                                                    .saturating_add(1),
+                                                                timeout_secs,
+                                                                notify_each,
+                                                            },
+                                                        ) {
+                                                        Ok(job) => (
+                                                            true,
+                                                            format!(
+                                                                "Đã giao việc chạy nền cho {} {} (job_id: `{}`). Luồng chat chính không bị chặn — hãy phản hồi ngắn gọn xác nhận đã giao việc với người dùng ngay; khi chuyên gia hoàn tất, hệ thống sẽ tự đánh thức luồng này kèm báo cáo chi tiết (hỗ trợ gom fan-in nếu giao nhiều chuyên gia cùng lúc).",
+                                                                peer.text_glyph(),
+                                                                peer.name,
+                                                                job.id
+                                                            ),
                                                         ),
-                                                    ),
-                                                    Err(e) => (
-                                                        false,
-                                                        format!(
-                                                            "Error từ {} {}: {e}",
-                                                            peer.text_glyph(), peer.name
+                                                        Err(err) => (
+                                                            false,
+                                                            format!("Error: {err}"),
                                                         ),
-                                                    ),
+                                                    }
+                                                } else {
+                                                    let sub_turn_id = format!(
+                                                        "{turn_id}_sub_{}_{}",
+                                                        peer.id, step
+                                                    );
+                                                    let sub_res =
+                                                        Box::pin(self.run_text_chat_with_options(
+                                                            &sub_key,
+                                                            &sub_prompt,
+                                                            AssistantChatOptions {
+                                                                turn_id: Some(sub_turn_id),
+                                                                agent_id_override: Some(&peer.id),
+                                                                delegation_depth: opts
+                                                                    .delegation_depth
+                                                                    .saturating_add(1),
+                                                                ephemeral_subturn: true,
+                                                                silent_user_prompt: true,
+                                                                source: Some("delegate"),
+                                                                workspace_override: Some(
+                                                                    workspace.clone(),
+                                                                ),
+                                                                cancel_rx: cancel_rx.clone(),
+                                                                ..AssistantChatOptions::default()
+                                                            },
+                                                        ))
+                                                        .await;
+                                                    match sub_res {
+                                                        Ok(ans) => (
+                                                            true,
+                                                            format!(
+                                                                "[Báo cáo từ {} {} ({})]:\n{}",
+                                                                peer.text_glyph(),
+                                                                peer.name,
+                                                                ans.model,
+                                                                ans.content.trim()
+                                                            ),
+                                                        ),
+                                                        Err(e) => (
+                                                            false,
+                                                            format!(
+                                                                "Error từ {} {}: {e}",
+                                                                peer.text_glyph(),
+                                                                peer.name
+                                                            ),
+                                                        ),
+                                                    }
                                                 }
                                             }
                                             Ok(Some(_)) => (
@@ -7754,6 +7843,136 @@ mod tests {
         assert!(!captured[0].contains("Cấm tuyệt đối unwrap"));
         assert!(captured[1].contains("Cấm tuyệt đối unwrap"));
         assert!(captured[2].contains("Báo cáo từ ⌘ Kỹ sư"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn ask_agent_background_returns_immediately_and_fans_in_report_to_parent_thread() {
+        use std::sync::Mutex as StdMutex;
+
+        struct BgDelegateAdapter {
+            prompts: Arc<StdMutex<Vec<String>>>,
+            callback_tx: tokio::sync::mpsc::UnboundedSender<String>,
+        }
+        #[async_trait::async_trait]
+        impl WebTextTurnProvider for BgDelegateAdapter {
+            fn provider_id(&self) -> ProviderId {
+                ProviderId::Gemini
+            }
+            fn origin_url(&self) -> &'static str {
+                "https://gemini.google.com"
+            }
+            async fn run_text_turn(
+                &self,
+                _surface: &AcquiredSurfaceDescriptor,
+                input: WebTextTurnInput,
+            ) -> Result<WebTextTurnOutput, HubError> {
+                self.prompts.lock().unwrap().push(input.prompt.clone());
+                let reply = if input.prompt.contains("ĐÃ HOÀN TẤT 2/2 JOB") {
+                    let _ = self.callback_tx.send(input.prompt.clone());
+                    "[[RESP]]Tổng kết đủ báo cáo từ cả Studio và Kỹ sư.[[/RESP]]"
+                } else if input.prompt.contains("Lập dàn ý podcast")
+                    && input.prompt.contains("Yêu cầu phối hợp nội bộ")
+                {
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                    "[[RESP]]Dàn ý podcast 3 ý xong.[[/RESP]]"
+                } else if input.prompt.contains("Kiểm tra kiến trúc module")
+                    && input.prompt.contains("Yêu cầu phối hợp nội bộ")
+                {
+                    tokio::time::sleep(std::time::Duration::from_millis(45)).await;
+                    "[[RESP]]Kiến trúc module ổn định.[[/RESP]]"
+                } else if input.prompt.contains("Đã giao việc chạy nền cho") {
+                    "[[RESP]]Đã giao việc chạy nền cho Studio và Kỹ sư, bạn cứ nhắn tiếp bình thường nhé.[[/RESP]]"
+                } else {
+                    "[[RESP]]\n[[CALL]]{\"name\":\"ask_agent\",\"arguments\":{\"agent\":\"studio\",\"task\":\"Lập dàn ý podcast\",\"background\":true}}[[/CALL]]\n[[CALL]]{\"name\":\"ask_agent\",\"arguments\":{\"agent\":\"kysu\",\"task\":\"Kiểm tra kiến trúc module\",\"background\":true}}[[/CALL]]\n[[/RESP]]"
+                };
+                Ok(WebTextTurnOutput {
+                    raw_response: reply.to_string(),
+                    conversation_id: Some("ephemeral:gemini:mock:bg_conv".to_string()),
+                    extraction_source: "mock".to_string(),
+                    elapsed_ms: 5,
+                    timing: Default::default(),
+                })
+            }
+        }
+
+        let tmp = std::env::temp_dir().join(format!("hub_ask_bg_{}", Uuid::new_v4().simple()));
+        fs::create_dir_all(&tmp).expect("mkdir");
+        let profiles = ProfileStore::new(&tmp);
+        profiles
+            .create_profile(ProviderId::Gemini, "p1", None)
+            .expect("p1");
+        let limits = LimitStore::new(&tmp);
+        let failover =
+            ProfileFailoverCoordinator::new(profiles, limits.clone(), FailoverSettings::default());
+        let engine = Arc::new(WebTurnEngine::new(
+            Arc::new(MockHost),
+            failover,
+            limits,
+            ModelCatalogStore::new(&tmp),
+            TelemetryStore::new(&tmp),
+            TurnEngineConfig {
+                use_saved_chats: true,
+                max_concurrent_turns_per_profile: 4,
+                ..TurnEngineConfig::default()
+            },
+        ));
+        let prompts = Arc::new(StdMutex::new(Vec::new()));
+        let (cb_tx, mut cb_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        engine.register_text_provider(Arc::new(BgDelegateAdapter {
+            prompts: Arc::clone(&prompts),
+            callback_tx: cb_tx,
+        }));
+
+        let svc = AssistantService::new(&tmp, engine);
+        let store = svc.store().expect("store");
+
+        let out = svc
+            .run_text_chat_with_options(
+                "desk_bg_delegate",
+                "Nhờ giao việc nền song song cho Studio và Kỹ sư",
+                AssistantChatOptions {
+                    source: Some("desktop"),
+                    ..AssistantChatOptions::default()
+                },
+            )
+            .await
+            .expect("turn 1 ok");
+        assert!(out.content.contains("Đã giao việc chạy nền"));
+
+        // Chờ callback fan-in tự động gom đủ 2 báo cáo chuyên gia và đánh thức lại luồng cha đúng 1 lần.
+        let cb_prompt = tokio::time::timeout(std::time::Duration::from_secs(5), cb_rx.recv())
+            .await
+            .unwrap_or_else(|_| {
+                let ps = prompts.lock().unwrap().clone();
+                let js = svc.async_jobs.list(Some("assistant:desk_bg_delegate"));
+                panic!(
+                    "callback timeout; jobs={:?}; prompts_len={}; last_prompt={:?}",
+                    js.iter()
+                        .map(|j| (j.id.clone(), j.status.as_label(), j.output_tail.clone()))
+                        .collect::<Vec<_>>(),
+                    ps.len(),
+                    ps.last().map(|s| s.chars().take(260).collect::<String>())
+                );
+            })
+            .expect("callback prompt");
+        assert!(cb_prompt.contains("Dàn ý podcast 3 ý xong."));
+        assert!(cb_prompt.contains("Kiến trúc module ổn định."));
+        assert!(cb_prompt.contains("### Chuyên gia nền `agent_"));
+
+        let jobs = svc.async_jobs.list(Some("assistant:desk_bg_delegate"));
+        assert_eq!(jobs.len(), 2);
+        assert!(jobs.iter().all(|j| j.status == AsyncJobStatus::Completed));
+
+        // Đợi ngắn cho callback lưu message tổng kết vào SQLite.
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        let msgs = store
+            .list_messages("assistant:desk_bg_delegate", None, 20)
+            .expect("list msgs");
+        assert!(msgs
+            .iter()
+            .any(|m| m.source == "async_job" && m.content.contains("Tổng kết đủ báo cáo")));
 
         let _ = fs::remove_dir_all(&tmp);
     }

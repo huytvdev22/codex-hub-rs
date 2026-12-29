@@ -24,9 +24,9 @@ Dùng skill này khi người dùng hỏi về trạng thái, cách hoạt độ
 *(Thay đổi giao diện được lưu vào `~/.codex-hub/config.json` và đồng bộ realtime qua SSE lên cửa sổ Desktop.)*
 
 ## Đội ngũ Chuyên gia (`Specialist Agents`) & Bộ nhớ 2 tầng
-- Cấu hình đội ngũ lưu tại `~/.codex-hub/agents.json` (4 chuyên gia gốc: `tongquan` ⚡, `kysu` 🦀, `studio` 🎙️, `nghiencuu` 🔎 + chuyên gia tùy chỉnh).
-- **Bộ nhớ 2 tầng chống ô nhiễm ngữ cảnh:** mọi chuyên gia đều đọc `~/.codex-hub/memory/profile.md` chung, nhưng chỉ đọc & ghi `playbook.md` + `notes.md` riêng trong `~/.codex-hub/agents/<agent_id>/memory/` (`tongquan` giữ thư mục `memory/` gốc để tương thích ngược).
-- **Cô lập đồ nghề & Giao việc chéo:** mỗi chuyên gia có thể giới hạn Skills/MCP riêng, gắn mặc định cho từng Project hoặc từng lịch Cron, gọi nhanh bằng `@handle` ở đầu câu chat, lệnh `/use <handle>` trên Telegram, hoặc nhờ đồng nghiệp qua `ask_agent(agent, task)`.
+- Cấu hình đội ngũ lưu tại `~/.codex-hub/agents.json` (tùy chỉnh icon Lucide/monogram, tên, `@handle`, model, allowlist Skills/MCP và xóa tự do miễn còn ≥ 1 chuyên gia).
+- **Bộ nhớ 2 tầng chống ô nhiễm ngữ cảnh:** mọi chuyên gia đều đọc `~/.codex-hub/memory/profile.md` chung, nhưng chỉ đọc & ghi `playbook.md` + `notes.md` riêng trong `~/.codex-hub/agents/<agent_id>/memory/` (chuyên gia có `useRootMemory: true` giữ thư mục `memory/` gốc để bảo toàn dữ liệu cũ).
+- **Cô lập đồ nghề & Giao việc chéo:** mỗi chuyên gia có thể giới hạn Skills/MCP riêng, gắn mặc định cho từng Project hoặc từng lịch Cron, gọi nhanh bằng `@handle` ở đầu câu chat, lệnh `/use <handle>` trên Telegram, hoặc nhờ đồng nghiệp qua `ask_agent(agent, task, background?)` (mặc định đồng bộ; đặt `background: true` để chạy nền không chặn luồng chính và tự gom **Fan-in** về đúng thread cha khi xong; vẫn giữ mạch tab Temporary theo phiên).
 
 ## Kiến trúc MCP & Skills cần nhớ
 - **3 System MCP (in-process bằng Rust):** `hub_media` (tạo ảnh Gemini Image & TTS AI Studio), `hub_web` (đọc URL sang Markdown an toàn), `hub_self` (`hub_help`, `hub_control`). Không tự tắt `hub_self`.

@@ -264,12 +264,13 @@ impl HubSelfBuiltinTools {
                     "topic": "agents",
                     "guide": [
                         "Đội ngũ Chuyên gia (Specialist Agents) lưu tại ~/.codex-hub/agents.json; mỗi chuyên gia sở hữu bản sắc, model mặc định, allowlist Skills/MCP và Bộ nhớ 2 tầng riêng (~/.codex-hub/memory/profile.md chung + ~/.codex-hub/agents/<id>/memory/{playbook.md,notes.md} cô lập).",
-                        "Gọi chéo chuyên gia bằng @handle ở đầu câu (vd @kysu ..., @studio ...), lệnh /use <handle> trên Telegram, hoặc công cụ nội bộ ask_agent(agent, task) khi chuyên gia đang bật allowDelegate."
+                        "Gọi chéo chuyên gia bằng @handle ở đầu câu (vd @kysu ..., @studio ...), lệnh /use <handle> trên Telegram, hoặc công cụ nội bộ ask_agent(agent, task, background?) khi chuyên gia đang bật allowDelegate (đặt background: true để chạy nền không chặn luồng chính, tự gom fan-in về lại thread cha)."
                     ],
                     "agents": agents,
                     "samples": [
                         "[[CALL]]{\"name\":\"hub_control\",\"arguments\":{\"action\":\"list_agents\"}}[[/CALL]]",
-                        "[[CALL]]{\"name\":\"ask_agent\",\"arguments\":{\"agent\":\"kysu\",\"task\":\"Kiểm tra kiến trúc module hiện tại\"}}[[/CALL]]"
+                        "[[CALL]]{\"name\":\"ask_agent\",\"arguments\":{\"agent\":\"kysu\",\"task\":\"Kiểm tra kiến trúc module hiện tại\"}}[[/CALL]]",
+                        "[[CALL]]{\"name\":\"ask_agent\",\"arguments\":{\"agent\":\"studio\",\"task\":\"Lập dàn ý tập podcast mới\",\"background\":true}}[[/CALL]]"
                     ]
                 })
             }
