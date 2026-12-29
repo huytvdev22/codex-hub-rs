@@ -279,6 +279,7 @@ function McpOverflowMenu({
       className="thread-ctx-menu"
       role="menu"
       style={{ left: pos.left, top: pos.top }}
+      onContextMenu={(e) => e.preventDefault()}
       onMouseDown={(e) => e.stopPropagation()}
     >
       <button

@@ -1,9 +1,10 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import { WebLinksAddon } from "@xterm/addon-web-links";
 import "@xterm/xterm/css/xterm.css";
-import { RotateCcw, Sparkles, Trash2 } from "lucide-react";
+import { ClipboardPaste, Copy, RotateCcw, Sparkles, Trash2 } from "lucide-react";
 import { buildProjectTerminalWsUrl, openExternalUrl } from "../lib/api";
 import { useI18n } from "../lib/i18n";
 
@@ -94,6 +95,54 @@ export function PtyTerminalView({
   const [exitCode, setExitCode] = useState<number | null>(null);
   const [hasSelection, setHasSelection] = useState(false);
   const [sessionSeq, setSessionSeq] = useState(0);
+  const [ctxMenu, setCtxMenu] = useState<{
+    x: number;
+    y: number;
+    hasSelection: boolean;
+  } | null>(null);
+  const ctxMenuRef = useRef<HTMLDivElement | null>(null);
+  const [ctxPos, setCtxPos] = useState<{ left: number; top: number }>({ left: 0, top: 0 });
+
+  useLayoutEffect(() => {
+    if (!ctxMenu) return;
+    const el = ctxMenuRef.current;
+    if (!el) {
+      setCtxPos({ left: ctxMenu.x, top: ctxMenu.y });
+      return;
+    }
+    const rect = el.getBoundingClientRect();
+    const pad = 8;
+    setCtxPos({
+      left: Math.max(pad, Math.min(ctxMenu.x, window.innerWidth - rect.width - pad)),
+      top: Math.max(pad, Math.min(ctxMenu.y, window.innerHeight - rect.height - pad)),
+    });
+  }, [ctxMenu]);
+
+  useEffect(() => {
+    if (!ctxMenu) return;
+    const close = () => setCtxMenu(null);
+    const onPointerDown = (e: MouseEvent) => {
+      if (ctxMenuRef.current && !ctxMenuRef.current.contains(e.target as Node)) {
+        close();
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        close();
+      }
+    };
+    window.addEventListener("mousedown", onPointerDown, true);
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("resize", close);
+    window.addEventListener("scroll", close, true);
+    return () => {
+      window.removeEventListener("mousedown", onPointerDown, true);
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("resize", close);
+      window.removeEventListener("scroll", close, true);
+    };
+  }, [ctxMenu]);
 
   const sendResize = useCallback(() => {
     const term = termRef.current;
@@ -714,7 +763,88 @@ export function PtyTerminalView({
         ref={hostRef}
         className="ws-pty-stage"
         onClick={() => termRef.current?.focus()}
+        onContextMenu={(e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          const hasSel = Boolean(termRef.current?.hasSelection());
+          setCtxMenu({ x: e.clientX, y: e.clientY, hasSelection: hasSel });
+        }}
       />
+
+      {ctxMenu &&
+        createPortal(
+          <div
+            ref={ctxMenuRef}
+            className="thread-ctx-menu"
+            role="menu"
+            style={{ left: ctxPos.left, top: ctxPos.top }}
+            onContextMenu={(e) => e.preventDefault()}
+            onMouseDown={(e) => e.stopPropagation()}
+          >
+            <button
+              type="button"
+              role="menuitem"
+              className="thread-ctx-item"
+              disabled={!ctxMenu.hasSelection}
+              onClick={() => {
+                const term = termRef.current;
+                const sel = term?.getSelection() ?? "";
+                setCtxMenu(null);
+                if (sel) {
+                  void navigator.clipboard.writeText(sel).catch(() => undefined);
+                  term?.clearSelection();
+                }
+                term?.focus();
+              }}
+            >
+              <span className="thread-ctx-item-left">
+                <Copy size={14} />
+                <span>{isVi ? "Sao chép" : "Copy"}</span>
+              </span>
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              className="thread-ctx-item"
+              onClick={() => {
+                const term = termRef.current;
+                setCtxMenu(null);
+                void navigator.clipboard
+                  .readText()
+                  .then((text) => {
+                    if (text) term?.paste(text);
+                    term?.focus();
+                  })
+                  .catch(() => {
+                    term?.focus();
+                  });
+              }}
+            >
+              <span className="thread-ctx-item-left">
+                <ClipboardPaste size={14} />
+                <span>{isVi ? "Dán" : "Paste"}</span>
+              </span>
+            </button>
+            <div className="thread-ctx-sep" />
+            <button
+              type="button"
+              role="menuitem"
+              className="thread-ctx-item"
+              onClick={() => {
+                const term = termRef.current;
+                setCtxMenu(null);
+                term?.clear();
+                term?.focus();
+              }}
+            >
+              <span className="thread-ctx-item-left">
+                <Trash2 size={14} />
+                <span>{isVi ? "Xóa màn hình" : "Clear"}</span>
+              </span>
+            </button>
+          </div>,
+          document.body,
+        )}
 
       <div className="ws-term-footer">
         <div className="ws-term-footer-left">

@@ -8,6 +8,8 @@ import {
   Eye,
   EyeOff,
   FileArchive,
+  FileInput,
+  FileOutput,
   LogIn,
   MoreHorizontal,
   Pause,
@@ -18,7 +20,6 @@ import {
   Search,
   Shuffle,
   Trash2,
-  Upload,
   X,
 } from "lucide-react";
 import {
@@ -50,6 +51,14 @@ function getModelProvider(model: ModelItem): string {
   if (owned) return owned;
   const slashIdx = model.id.indexOf("/");
   return slashIdx > 0 ? model.id.slice(0, slashIdx).toLowerCase() : "";
+}
+
+function isProfileSignedIn(p: ProfileItem): boolean {
+  return (
+    (p.authStatus === "signed_in" || p.authStatus === "signedin") &&
+    p.status !== "signed_out" &&
+    p.status !== "needs_sign_in"
+  );
 }
 
 function formatScanLevels(levels: string[] | undefined): string {
@@ -123,6 +132,13 @@ function ProfileOverflowMenu({
     const pad = 8;
     const vw = window.innerWidth;
     const vh = window.innerHeight;
+    if (anchorRect.width === 0 && anchorRect.height === 0) {
+      setPos({
+        left: Math.max(pad, Math.min(anchorRect.left, vw - rect.width - pad)),
+        top: Math.max(pad, Math.min(anchorRect.top, vh - rect.height - pad)),
+      });
+      return;
+    }
     const left = Math.max(pad, Math.min(anchorRect.right - rect.width, vw - rect.width - pad));
     const preferTop = anchorRect.bottom + 6;
     const top =
@@ -164,6 +180,7 @@ function ProfileOverflowMenu({
       className="thread-ctx-menu"
       role="menu"
       style={{ left: pos.left, top: pos.top }}
+      onContextMenu={(e) => e.preventDefault()}
       onMouseDown={(e) => e.stopPropagation()}
     >
       <button
@@ -456,6 +473,11 @@ export function ProvidersPage({
     if (res.providerEnabled) setProviderEnabled(res.providerEnabled);
   };
 
+  const prevLoginStateRef = useRef<
+    Record<string, { loginInProgress: boolean; signedIn: boolean }>
+  >({});
+  const browserBtnGuardUntilRef = useRef<Record<string, number>>({});
+
   const load = useCallback(async () => {
     try {
       const [pRes, mRes, bRes, fRes] = await Promise.all([
@@ -464,6 +486,19 @@ export function ProvidersPage({
         hubApi.listBrowsers(),
         hubApi.getFailover().catch(() => null),
       ]);
+      const now = Date.now();
+      const nextLoginState: Record<string, { loginInProgress: boolean; signedIn: boolean }> = {};
+      for (const p of pRes.data) {
+        const key = `${p.provider}/${p.id}`;
+        const signedIn = isProfileSignedIn(p);
+        const loginInProgress = Boolean(p.loginInProgress);
+        const prev = prevLoginStateRef.current[key];
+        if (prev && ((prev.loginInProgress && !loginInProgress) || (!prev.signedIn && signedIn))) {
+          browserBtnGuardUntilRef.current[key] = now + 900;
+        }
+        nextLoginState[key] = { loginInProgress, signedIn };
+      }
+      prevLoginStateRef.current = nextLoginState;
       setProfiles(pRes.data);
       setHeadedMap(
         Object.fromEntries(
@@ -569,11 +604,6 @@ export function ProvidersPage({
       (m) => m.id.toLowerCase().includes(q) || m.display_name.toLowerCase().includes(q),
     );
   }, [providerModelsAll, modelSearch]);
-
-  const isSignedIn = (p: ProfileItem) =>
-    (p.authStatus === "signed_in" || p.authStatus === "signedin") &&
-    p.status !== "signed_out" &&
-    p.status !== "needs_sign_in";
 
   const statusInfo = (p: ProfileItem): { label: string; cls: string } => {
     if (p.loginInProgress || p.status === "signing_in") {
@@ -847,11 +877,11 @@ export function ProvidersPage({
       {/* Thanh tác vụ gọn đầu trang */}
       <div className="providers-top-actions">
         <button type="button" className="btn" onClick={openExportModal}>
-          <Download size={13} />
+          <FileOutput size={14} />
           <span>{t("setup.backupExportBtn")}</span>
         </button>
         <button type="button" className="btn" onClick={openImportModal}>
-          <Upload size={13} />
+          <FileInput size={14} />
           <span>{t("setup.backupImportBtn")}</span>
         </button>
         <button
@@ -1474,7 +1504,7 @@ export function ProvidersPage({
                       const key = `${p.provider}/${p.id}`;
                       const isHeaded = Boolean(headedMap[key]);
                       const st = statusInfo(p);
-                      const signedIn = isSignedIn(p);
+                      const signedIn = isProfileSignedIn(p);
                       const sessionScan = scannedProfilesSession[key];
                       const catalogScan = catalogProfileSummary[p.id];
 
@@ -1492,7 +1522,17 @@ export function ProvidersPage({
                         : "";
 
                       return (
-                        <div key={key} className="providers-account-row">
+                        <div
+                          key={key}
+                          className="providers-account-row"
+                          onContextMenu={(e) => {
+                            e.preventDefault();
+                            setMenuState({
+                              key,
+                              rect: new DOMRect(e.clientX, e.clientY, 0, 0),
+                            });
+                          }}
+                        >
                           <div className="providers-account-main">
                             <div className="providers-account-info">
                               <div className="providers-account-title-line">
@@ -1550,14 +1590,17 @@ export function ProvidersPage({
                             <div className="providers-account-actions">
                               {p.loginInProgress ? (
                                 <button
+                                  key="login-done"
                                   type="button"
                                   className="btn primary"
                                   disabled={busy === `login-done:${key}`}
-                                  onClick={() =>
+                                  onClick={() => {
+                                    browserBtnGuardUntilRef.current[key] = Date.now() + 900;
                                     void runAction(
                                       `login-done:${key}`,
                                       async () => {
                                         await hubApi.completeLogin(p.provider, p.id);
+                                        browserBtnGuardUntilRef.current[key] = Date.now() + 900;
                                         try {
                                           await hubApi.refreshModels(p.provider, p.id);
                                         } catch {
@@ -1567,14 +1610,15 @@ export function ProvidersPage({
                                       isVi
                                         ? `Đã hoàn tất đăng nhập cho ${key}.`
                                         : `Completed sign-in for ${key}.`,
-                                    )
-                                  }
+                                    );
+                                  }}
                                 >
                                   <CheckCircle2 size={13} />
                                   <span>{isVi ? "Hoàn tất" : "Finish"}</span>
                                 </button>
                               ) : !signedIn ? (
                                 <button
+                                  key="sign-in"
                                   type="button"
                                   className="btn primary"
                                   disabled={busy === `login:${key}`}
@@ -1593,6 +1637,7 @@ export function ProvidersPage({
                                 </button>
                               ) : p.sessionRefreshDue ? (
                                 <button
+                                  key="sign-in-again"
                                   type="button"
                                   className="btn primary"
                                   disabled={busy === `login:${key}`}
@@ -1611,6 +1656,7 @@ export function ProvidersPage({
                                 </button>
                               ) : p.disabled ? (
                                 <button
+                                  key="resume"
                                   type="button"
                                   className="btn"
                                   disabled={busy === `toggle:${key}`}
@@ -1627,10 +1673,14 @@ export function ProvidersPage({
                                 </button>
                               ) : (
                                 <button
+                                  key="browser-toggle"
                                   type="button"
                                   className={`btn providers-browser-btn ${isHeaded ? "is-open" : ""}`}
                                   disabled={busy === `mode:${key}`}
                                   onClick={() => {
+                                    if ((browserBtnGuardUntilRef.current[key] ?? 0) > Date.now()) {
+                                      return;
+                                    }
                                     const nextMode = isHeaded ? "headless-new" : "headed";
                                     void runAction(
                                       `mode:${key}`,
@@ -2191,7 +2241,7 @@ export function ProvidersPage({
                         exportPass !== exportPassConfirm
                       }
                     >
-                      <Download size={13} />
+                      <FileOutput size={14} />
                       <span>
                         {busy === "export"
                           ? t("setup.backupExporting")
@@ -2505,7 +2555,7 @@ export function ProvidersPage({
                         }
                       }}
                     >
-                      <Upload size={13} />
+                      <FileInput size={14} />
                       <span>
                         {busy === "import"
                           ? t("setup.backupImporting")

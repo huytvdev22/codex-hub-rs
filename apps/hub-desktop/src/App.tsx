@@ -10,6 +10,7 @@ import {
   Sun,
   X,
 } from "lucide-react";
+import { DesktopContextMenu } from "./components/DesktopContextMenu";
 import { OnboardingModal } from "./components/OnboardingModal";
 import { WindowControls } from "./components/WindowControls";
 import {
@@ -475,6 +476,7 @@ function AppShell() {
           </button>
         </div>
       )}
+      <DesktopContextMenu isVi={lang === "vi"} notify={notify} />
     </div>
   );
 }
