@@ -6,10 +6,12 @@ use crate::ApiAppState;
 use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
+use hub_assistant::AssistantRealtimeEvent;
 use hub_browser_host::ProfileStore;
 use hub_core::{
-    apply_autostart, parse_github_release_json, HubConfig, HubError, ProviderId, ServiceOptions,
-    UpdateCheckResult, UpdaterSettings,
+    apply_autostart, normalize_accent_color, normalize_font_preset, normalize_font_scale,
+    normalize_surface_preset, normalize_theme_mode, parse_github_release_json, HubConfig, HubError,
+    ProviderId, ServiceOptions, UpdateCheckResult, UpdaterSettings,
 };
 use serde::{Deserialize, Serialize};
 #[cfg(not(target_os = "windows"))]
@@ -40,6 +42,16 @@ pub struct UiStateDto {
     pub sidebar_open: bool,
     pub sidebar_width: u16,
     pub auto_start: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub theme_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surface: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_scale: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -233,6 +245,11 @@ pub async fn admin_get_ui_state(State(state): State<ApiAppState>) -> Response {
             sidebar_open: cfg.sidebar_open,
             sidebar_width: cfg.sidebar_width.clamp(240, 420),
             auto_start: cfg.auto_start,
+            theme_mode: cfg.theme_mode,
+            accent: cfg.accent_color,
+            surface: cfg.surface_preset,
+            font: cfg.font_preset,
+            font_scale: cfg.font_scale,
         })
         .into_response(),
         Err(err) => err_resp(&err),
@@ -264,6 +281,51 @@ pub async fn admin_update_ui_state(
     cfg.sidebar_open = req.sidebar_open;
     cfg.sidebar_width = req.sidebar_width.clamp(240, 420);
     cfg.auto_start = req.auto_start;
+    if let Some(raw) = req.theme_mode.as_deref() {
+        if let Some(norm) = normalize_theme_mode(raw) {
+            cfg.theme_mode = Some(norm.to_string());
+        } else {
+            return err_resp(&HubError::InvalidRequest(format!(
+                "themeMode không hợp lệ: `{raw}`"
+            )));
+        }
+    }
+    if let Some(raw) = req.accent.as_deref() {
+        if let Some(norm) = normalize_accent_color(raw) {
+            cfg.accent_color = Some(norm.to_string());
+        } else {
+            return err_resp(&HubError::InvalidRequest(format!(
+                "accent không hợp lệ: `{raw}`"
+            )));
+        }
+    }
+    if let Some(raw) = req.surface.as_deref() {
+        if let Some(norm) = normalize_surface_preset(raw) {
+            cfg.surface_preset = Some(norm.to_string());
+        } else {
+            return err_resp(&HubError::InvalidRequest(format!(
+                "surface không hợp lệ: `{raw}`"
+            )));
+        }
+    }
+    if let Some(raw) = req.font.as_deref() {
+        if let Some(norm) = normalize_font_preset(raw) {
+            cfg.font_preset = Some(norm.to_string());
+        } else {
+            return err_resp(&HubError::InvalidRequest(format!(
+                "font không hợp lệ: `{raw}`"
+            )));
+        }
+    }
+    if let Some(raw) = req.font_scale.as_deref() {
+        if let Some(norm) = normalize_font_scale(raw) {
+            cfg.font_scale = Some(norm.to_string());
+        } else {
+            return err_resp(&HubError::InvalidRequest(format!(
+                "fontScale không hợp lệ: `{raw}`"
+            )));
+        }
+    }
 
     if prev_auto_start != cfg.auto_start {
         let opts = ServiceOptions::for_current_os(
@@ -277,14 +339,48 @@ pub async fn admin_update_ui_state(
     }
 
     match cfg.save(&state.hub_home) {
-        Ok(_) => Json(UiStateDto {
-            language: cfg.language,
-            onboarding_completed: cfg.onboarding_completed,
-            sidebar_open: cfg.sidebar_open,
-            sidebar_width: cfg.sidebar_width,
-            auto_start: cfg.auto_start,
-        })
-        .into_response(),
+        Ok(_) => {
+            state
+                .assistant
+                .emit_realtime_event(AssistantRealtimeEvent::UiStateUpdated {
+                    theme_mode: cfg
+                        .theme_mode
+                        .clone()
+                        .unwrap_or_else(|| "system".to_string()),
+                    accent: cfg
+                        .accent_color
+                        .clone()
+                        .unwrap_or_else(|| "emerald".to_string()),
+                    surface: cfg
+                        .surface_preset
+                        .clone()
+                        .unwrap_or_else(|| "default".to_string()),
+                    font: cfg
+                        .font_preset
+                        .clone()
+                        .unwrap_or_else(|| "system".to_string()),
+                    font_scale: cfg
+                        .font_scale
+                        .clone()
+                        .unwrap_or_else(|| "default".to_string()),
+                    language: cfg.language.clone(),
+                    sidebar_open: cfg.sidebar_open,
+                    sidebar_width: cfg.sidebar_width,
+                });
+            Json(UiStateDto {
+                language: cfg.language,
+                onboarding_completed: cfg.onboarding_completed,
+                sidebar_open: cfg.sidebar_open,
+                sidebar_width: cfg.sidebar_width,
+                auto_start: cfg.auto_start,
+                theme_mode: cfg.theme_mode,
+                accent: cfg.accent_color,
+                surface: cfg.surface_preset,
+                font: cfg.font_preset,
+                font_scale: cfg.font_scale,
+            })
+            .into_response()
+        }
         Err(err) => err_resp(&err),
     }
 }

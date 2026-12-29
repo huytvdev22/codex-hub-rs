@@ -10,6 +10,7 @@ pub mod media_inbox;
 pub mod memory;
 pub mod personalization;
 pub mod scheduler;
+pub mod self_tools;
 pub mod skills;
 pub mod store;
 pub mod system_tools;
@@ -31,6 +32,7 @@ pub use scheduler::{
     NewScheduleInput, ScheduleDeliverySink, ScheduleEntry, ScheduleStore, DEFAULT_TIMEZONE,
     SCHEDULES_FILE,
 };
+pub use self_tools::HubSelfBuiltinTools;
 pub use skills::{
     SkillItem, SkillsConfig, SkillsManager, SkillsSnapshot, SuggestedSkillDir, SKILLS_CONFIG_FILE,
 };
@@ -42,7 +44,8 @@ pub use store::{
 pub use system_tools::{
     list_system_mcp_servers, load_system_mcp_config, save_system_mcp_config, HubMediaBuiltinTools,
     HubWebBuiltinTools, SystemMcpConfig, SystemMcpServerInfo, SystemMcpToolInfo,
-    SYSTEM_MCP_CONFIG_FILE, SYSTEM_MCP_MEDIA_ID, SYSTEM_MCP_WEB_ID,
+    SYSTEM_MCP_CONFIG_FILE, SYSTEM_MCP_MEDIA_ID, SYSTEM_MCP_SELF_ID, SYSTEM_MCP_WEB_ID,
+    TOOL_HUB_CONTROL, TOOL_HUB_HELP,
 };
 
 use hub_core::{
@@ -1242,6 +1245,20 @@ pub enum AssistantRealtimeEvent {
     AsyncJobUpdated {
         job: AsyncJobRecord,
     },
+    UiStateUpdated {
+        #[serde(rename = "themeMode")]
+        theme_mode: String,
+        accent: String,
+        surface: String,
+        font: String,
+        #[serde(rename = "fontScale")]
+        font_scale: String,
+        language: String,
+        #[serde(rename = "sidebarOpen")]
+        sidebar_open: bool,
+        #[serde(rename = "sidebarWidth")]
+        sidebar_width: u16,
+    },
 }
 
 /// RAII Guard bảo đảm `active_turns` luôn được dọn sạch và phát `TurnFinished` khi lượt kết thúc/lỗi/hủy.
@@ -1568,6 +1585,17 @@ fn extract_tool_target(bare_name: &str, args: &Value) -> Option<String> {
         non_empty_arg_str(args, &["text", "caption", "voice"]).map(str::to_string)
     } else if lower == "web_fetch" {
         non_empty_arg_str(args, &["url"]).map(str::to_string)
+    } else if lower == "hub_help" {
+        non_empty_arg_str(args, &["topic"]).map(str::to_string)
+    } else if lower == "hub_control" {
+        let action = non_empty_arg_str(args, &["action"]);
+        let extra = non_empty_arg_str(args, &["name", "skillId", "themeMode", "accent"]);
+        match (action, extra) {
+            (Some(a), Some(e)) => Some(format!("{a} · {e}")),
+            (Some(a), None) => Some(a.to_string()),
+            (None, Some(e)) => Some(e.to_string()),
+            (None, None) => None,
+        }
     } else {
         non_empty_arg_str(
             args,
@@ -1657,6 +1685,14 @@ fn describe_tool_focus(bare_name: &str, args: &Value) -> String {
         "web_fetch" => match target {
             Some(u) => format!("Đọc trang web: {u}"),
             None => "Đọc trang web".to_string(),
+        },
+        "hub_help" => match target {
+            Some(t) => format!("Tra cứu hướng dẫn Codex Hub: {t}"),
+            None => "Tra cứu hướng dẫn Codex Hub".to_string(),
+        },
+        "hub_control" => match target {
+            Some(a) => format!("Điều khiển Codex Hub: {a}"),
+            None => "Điều khiển Codex Hub".to_string(),
         },
         _ => format!("Đang chạy {bare_name}"),
     }
@@ -1830,6 +1866,11 @@ impl AssistantService {
     /// Đăng ký nhận luồng sự kiện realtime cho mọi lượt Assistant (Telegram, Desktop, Cron).
     pub fn subscribe_realtime(&self) -> tokio::sync::broadcast::Receiver<AssistantRealtimeEvent> {
         self.realtime_tx.subscribe()
+    }
+
+    /// Phát một sự kiện realtime tùy ý (ví dụ đồng bộ giao diện Desktop tức thì qua SSE).
+    pub fn emit_realtime_event(&self, ev: AssistantRealtimeEvent) {
+        let _ = self.realtime_tx.send(ev);
     }
 
     /// Trả về snapshot các lượt Assistant đang chạy để client vừa mở app đồng bộ ngay lập tức.
@@ -2493,63 +2534,9 @@ impl AssistantService {
         } else {
             McpToolCatalog::default()
         };
-        let mut active_builtins: Vec<Arc<dyn BuiltinToolProvider>> = Vec::new();
-        if let Some(builtin) = opts.builtin_tools.clone() {
-            active_builtins.push(builtin);
-        }
-        if !opts.disable_learning_tools {
-            let sys_cfg = system_tools::load_system_mcp_config(&self.hub_home);
-            if sys_cfg.media_enabled {
-                active_builtins.push(Arc::new(system_tools::HubMediaBuiltinTools::new(
-                    &self.hub_home,
-                    self.engine.clone(),
-                    opts.progress_tx.clone(),
-                )));
-            }
-            if sys_cfg.web_enabled {
-                active_builtins.push(Arc::new(system_tools::HubWebBuiltinTools::new()));
-            }
-        }
-        let mut mcp_catalog = if active_builtins.is_empty() {
-            base_catalog
-        } else {
-            base_catalog.with_builtin_providers(&active_builtins)
-        };
-        {
-            let persisted = self
-                .store
-                .as_ref()
-                .map(|s| s.load_unlocked_tools(&format!("assistant:{chat_key}")))
-                .unwrap_or_default();
-            let mut guard = self.unlocked_tools_by_thread.lock().await;
-            let entry = guard.entry(chat_key.to_string()).or_default();
-            for p in persisted {
-                if !entry.iter().any(|existing| existing == &p) {
-                    entry.push(p);
-                }
-            }
-            if !entry.is_empty() {
-                mcp_catalog.restore_unlocked_tools(entry);
-            }
-        }
         let effective_allow_exec = opts.allow_exec_override.unwrap_or(cfg.security_full_access);
         let enable_learning = cfg.learning_tools_enabled && !opts.disable_learning_tools;
         let allow_memory_write = !opts.disable_memory_write;
-        let has_deferred = !mcp_catalog.deferred_servers.is_empty();
-        let learning_tool_schemas = if enable_learning {
-            learning_tools::build_learning_tool_schemas(
-                cfg.memory_enabled,
-                allow_memory_write,
-                cfg.skills_enabled,
-                self.store.is_some(),
-                true,
-            )
-        } else {
-            Vec::new()
-        };
-        let enable_tools_mode = mcp_catalog.has_active_or_deferred()
-            || effective_allow_exec
-            || !learning_tool_schemas.is_empty();
         let scoped_thread_id = if chat_key.starts_with("assistant:") {
             chat_key.to_string()
         } else {
@@ -2589,6 +2576,69 @@ impl AssistantService {
         let workspace = resolved_project_workspace
             .map(|(_, p)| p)
             .unwrap_or_else(|| local_tools::resolve_assistant_workspace(&self.hub_home));
+
+        let sys_cfg = system_tools::load_system_mcp_config(&self.hub_home);
+        let mut active_builtins: Vec<Arc<dyn BuiltinToolProvider>> = Vec::new();
+        if let Some(builtin) = opts.builtin_tools.clone() {
+            active_builtins.push(builtin);
+        }
+        if !opts.disable_learning_tools {
+            if sys_cfg.media_enabled {
+                active_builtins.push(Arc::new(system_tools::HubMediaBuiltinTools::new(
+                    &self.hub_home,
+                    self.engine.clone(),
+                    opts.progress_tx.clone(),
+                )));
+            }
+            if sys_cfg.web_enabled {
+                active_builtins.push(Arc::new(system_tools::HubWebBuiltinTools::new()));
+            }
+            if sys_cfg.self_enabled {
+                active_builtins.push(Arc::new(self_tools::HubSelfBuiltinTools::new(
+                    self.clone(),
+                    active_project_root.clone(),
+                    allow_memory_write,
+                    effective_allow_exec,
+                )));
+            }
+        }
+        let mut mcp_catalog = if active_builtins.is_empty() {
+            base_catalog
+        } else {
+            base_catalog.with_builtin_providers(&active_builtins)
+        };
+        {
+            let persisted = self
+                .store
+                .as_ref()
+                .map(|s| s.load_unlocked_tools(&format!("assistant:{chat_key}")))
+                .unwrap_or_default();
+            let mut guard = self.unlocked_tools_by_thread.lock().await;
+            let entry = guard.entry(chat_key.to_string()).or_default();
+            for p in persisted {
+                if !entry.iter().any(|existing| existing == &p) {
+                    entry.push(p);
+                }
+            }
+            if !entry.is_empty() {
+                mcp_catalog.restore_unlocked_tools(entry);
+            }
+        }
+        let has_deferred = !mcp_catalog.deferred_servers.is_empty();
+        let learning_tool_schemas = if enable_learning {
+            learning_tools::build_learning_tool_schemas(
+                cfg.memory_enabled,
+                allow_memory_write,
+                cfg.skills_enabled,
+                self.store.is_some(),
+                true,
+            )
+        } else {
+            Vec::new()
+        };
+        let enable_tools_mode = mcp_catalog.has_active_or_deferred()
+            || effective_allow_exec
+            || !learning_tool_schemas.is_empty();
         let media_dir = self.hub_home.join("assistant-inbox");
 
         let build_turn_tools_json = |catalog: &McpToolCatalog| -> Vec<Value> {
@@ -2630,8 +2680,13 @@ impl AssistantService {
                 } else {
                     ""
                 };
+                let self_hint = if sys_cfg.self_enabled {
+                    "\n- Khi người dùng hỏi về trạng thái/cấu hình Codex Hub hoặc nhờ tự chỉnh giao diện (Dark/Light/màu nhấn), kiểm tra/bật/tắt MCP, skills, profiles, hãy dùng `hub_help` / `hub_control`."
+                } else {
+                    ""
+                };
                 extra_sys_parts.push(format!(
-                    "[VÒNG LẶP TỰ HỌC]\n- Khi người dùng dặn ghi nhớ hoặc nêu sở thích/thói quen dài hạn, hãy chủ động gọi `memory_manage` (action=\"add\"/\"patch\").\n- Khi cần nhớ lại cuộc trao đổi trước, hãy gọi `session_search` (0 tốn lượt nền).\n- Khi người dùng muốn đóng gói quy trình hoặc vừa hoàn thành quy trình lặp lại hữu ích, dùng `skill_manage` để tạo/cập nhật skill trong ~/.codex-hub/skills/.\n- Khi người dùng muốn nhắc việc hoặc chạy tác vụ định kỳ, dùng `cronjob_manage` (mặc định trả kết quả về đúng luồng hiện tại trên Desktop).{async_hint}"
+                    "[VÒNG LẶP TỰ HỌC]\n- Khi người dùng dặn ghi nhớ hoặc nêu sở thích/thói quen dài hạn, hãy chủ động gọi `memory_manage` (action=\"add\"/\"patch\").\n- Khi cần nhớ lại cuộc trao đổi trước, hãy gọi `session_search` (0 tốn lượt nền).\n- Khi người dùng muốn đóng gói quy trình hoặc vừa hoàn thành quy trình lặp lại hữu ích, dùng `skill_manage` để tạo/cập nhật skill trong ~/.codex-hub/skills/.\n- Khi người dùng muốn nhắc việc hoặc chạy tác vụ định kỳ, dùng `cronjob_manage` (mặc định trả kết quả về đúng luồng hiện tại trên Desktop).{async_hint}{self_hint}"
                 ));
             }
             if mcp_catalog.has_active_or_deferred() {
@@ -3444,6 +3499,32 @@ impl AssistantService {
                                                     turn_guard.add_attachment(att.clone());
                                                     collected_assistant_atts.push(att);
                                                 }
+                                            }
+                                            if bare_name.eq_ignore_ascii_case(TOOL_HUB_CONTROL)
+                                                && v.get("mcpCatalogChanged")
+                                                    .and_then(Value::as_bool)
+                                                    == Some(true)
+                                            {
+                                                let refreshed_base = if cfg.codex_mcp_enabled {
+                                                    self.get_or_discover_mcp_tools().await
+                                                } else {
+                                                    McpToolCatalog::default()
+                                                };
+                                                mcp_catalog = if active_builtins.is_empty() {
+                                                    refreshed_base
+                                                } else {
+                                                    refreshed_base
+                                                        .with_builtin_providers(&active_builtins)
+                                                };
+                                                let unlocked = {
+                                                    let guard =
+                                                        self.unlocked_tools_by_thread.lock().await;
+                                                    guard.get(chat_key).cloned().unwrap_or_default()
+                                                };
+                                                if !unlocked.is_empty() {
+                                                    mcp_catalog.restore_unlocked_tools(&unlocked);
+                                                }
+                                                did_unlock = true;
                                             }
                                         }
                                         (true, out)

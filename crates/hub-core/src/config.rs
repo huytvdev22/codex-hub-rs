@@ -202,6 +202,96 @@ pub struct HubConfig {
     /// Chế độ chọn engine trình duyệt trên Desktop (`auto` | `webview` | `chrome`).
     #[serde(default)]
     pub browser_engine: BrowserEngineMode,
+    /// Chế độ màu giao diện Desktop (`light` | `dark` | `system`). `None` = chưa đồng bộ từ UI.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub theme_mode: Option<String>,
+    /// Màu nhấn giao diện Desktop (`emerald` | `blue` | `indigo` | `rose` | `amber` | `graphite`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accent_color: Option<String>,
+    /// Tông nền giao diện Desktop (`default` | `slate` | `warm`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surface_preset: Option<String>,
+    /// Bộ font giao diện Desktop (`system` | `sans` | `mono`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_preset: Option<String>,
+    /// Cỡ chữ giao diện Desktop (`compact` | `default` | `comfortable`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_scale: Option<String>,
+}
+
+/// Chuẩn hóa chế độ màu giao diện (`light` | `dark` | `system`).
+pub fn normalize_theme_mode(raw: &str) -> Option<&'static str> {
+    let key = raw.trim().to_lowercase();
+    match key.as_str() {
+        "light" | "sáng" | "sang" => Some("light"),
+        "dark" | "tối" | "toi" => Some("dark"),
+        "system" | "auto" | "os" | "hệ thống" | "he thong" => Some("system"),
+        _ => None,
+    }
+}
+
+/// Chuẩn hóa màu nhấn giao diện (`emerald` | `blue` | `indigo` | `rose` | `amber` | `graphite`).
+pub fn normalize_accent_color(raw: &str) -> Option<&'static str> {
+    let key = raw.trim().to_lowercase();
+    match key.as_str() {
+        "emerald" | "green" | "default" | "xanh ngọc" | "xanh ngoc" | "xanh lá" | "xanh la" => {
+            Some("emerald")
+        }
+        "blue"
+        | "ocean"
+        | "sky"
+        | "xanh dương"
+        | "xanh duong"
+        | "xanh đại dương"
+        | "xanh dai duong" => Some("blue"),
+        "indigo" | "purple" | "violet" | "tím" | "tim" | "tím indigo" => Some("indigo"),
+        "rose" | "pink" | "red" | "hồng" | "hong" | "đỏ" | "do" => Some("rose"),
+        "amber" | "yellow" | "orange" | "gold" | "vàng" | "vang" | "cam" | "vàng hổ phách" => {
+            Some("amber")
+        }
+        "graphite" | "neutral" | "monochrome" | "mono" | "gray" | "grey" | "trung tính"
+        | "trung tinh" | "xám" | "xam" | "chatgpt" => Some("graphite"),
+        _ => None,
+    }
+}
+
+/// Chuẩn hóa tông nền giao diện (`default` | `slate` | `warm`).
+pub fn normalize_surface_preset(raw: &str) -> Option<&'static str> {
+    let key = raw.trim().to_lowercase();
+    match key.as_str() {
+        "default" | "neutral" | "mặc định" | "mac dinh" | "trung tính" | "trung tinh" => {
+            Some("default")
+        }
+        "slate" | "cool" | "xanh xám" | "xanh xam" => Some("slate"),
+        "warm" | "paper" | "ấm" | "am" => Some("warm"),
+        _ => None,
+    }
+}
+
+/// Chuẩn hóa bộ font giao diện (`system` | `sans` | `mono`).
+pub fn normalize_font_preset(raw: &str) -> Option<&'static str> {
+    let key = raw.trim().to_lowercase();
+    match key.as_str() {
+        "system" | "hệ thống" | "he thong" => Some("system"),
+        "sans" | "inter" => Some("sans"),
+        "mono" | "monospace" => Some("mono"),
+        _ => None,
+    }
+}
+
+/// Chuẩn hóa cỡ chữ giao diện (`compact` | `default` | `comfortable`).
+pub fn normalize_font_scale(raw: &str) -> Option<&'static str> {
+    let key = raw.trim().to_lowercase();
+    match key.as_str() {
+        "compact" | "small" | "nhỏ" | "nho" => Some("compact"),
+        "default" | "normal" | "medium" | "vừa" | "vua" | "mặc định" | "mac dinh" => {
+            Some("default")
+        }
+        "comfortable" | "large" | "lớn" | "lon" | "thoải mái" | "thoai mai" => {
+            Some("comfortable")
+        }
+        _ => None,
+    }
 }
 
 impl Default for HubConfig {
@@ -233,6 +323,11 @@ impl Default for HubConfig {
             updater_repo: default_updater_repo(),
             max_concurrent_turns_per_profile: default_max_concurrent_turns_per_profile(),
             browser_engine: BrowserEngineMode::default(),
+            theme_mode: None,
+            accent_color: None,
+            surface_preset: None,
+            font_preset: None,
+            font_scale: None,
         }
     }
 }
@@ -444,5 +539,60 @@ mod tests {
             );
             assert!(!BrowserEngineMode::Chrome.uses_native_webview(provider));
         }
+    }
+
+    #[test]
+    fn normalizes_appearance_values_and_roundtrips_optional_fields() {
+        assert_eq!(normalize_theme_mode("sáng"), Some("light"));
+        assert_eq!(normalize_theme_mode("TỐI"), Some("dark"));
+        assert_eq!(normalize_theme_mode("hệ thống"), Some("system"));
+        assert_eq!(normalize_theme_mode("invalid"), None);
+
+        assert_eq!(normalize_accent_color("xanh đại dương"), Some("blue"));
+        assert_eq!(normalize_accent_color("purple"), Some("indigo"));
+        assert_eq!(normalize_accent_color("hồng"), Some("rose"));
+        assert_eq!(normalize_accent_color("vàng"), Some("amber"));
+        assert_eq!(normalize_accent_color("ChatGPT"), Some("graphite"));
+        assert_eq!(normalize_accent_color("green"), Some("emerald"));
+        assert_eq!(normalize_accent_color("cyan-neon"), None);
+
+        assert_eq!(normalize_surface_preset("paper"), Some("warm"));
+        assert_eq!(normalize_surface_preset("cool"), Some("slate"));
+        assert_eq!(normalize_surface_preset("mặc định"), Some("default"));
+        assert_eq!(normalize_surface_preset("unknown"), None);
+
+        assert_eq!(normalize_font_preset("MONO"), Some("mono"));
+        assert_eq!(normalize_font_preset("sans"), Some("sans"));
+        assert_eq!(normalize_font_preset("system"), Some("system"));
+        assert_eq!(normalize_font_preset("comic"), None);
+
+        assert_eq!(normalize_font_scale("nhỏ"), Some("compact"));
+        assert_eq!(normalize_font_scale("medium"), Some("default"));
+        assert_eq!(normalize_font_scale("thoải mái"), Some("comfortable"));
+        assert_eq!(normalize_font_scale("huge"), None);
+
+        let temp_dir =
+            std::env::temp_dir().join(format!("codex-hub-cfg-ui-test-{}", Uuid::new_v4()));
+        let cfg = HubConfig {
+            theme_mode: Some("dark".to_string()),
+            accent_color: Some("blue".to_string()),
+            surface_preset: Some("slate".to_string()),
+            font_preset: Some("mono".to_string()),
+            font_scale: Some("compact".to_string()),
+            ..HubConfig::default()
+        };
+        cfg.save(&temp_dir).expect("save ui cfg");
+        let loaded = HubConfig::load_or_default(&temp_dir).expect("load ui cfg");
+        assert_eq!(loaded.theme_mode.as_deref(), Some("dark"));
+        assert_eq!(loaded.accent_color.as_deref(), Some("blue"));
+        assert_eq!(loaded.surface_preset.as_deref(), Some("slate"));
+        assert_eq!(loaded.font_preset.as_deref(), Some("mono"));
+        assert_eq!(loaded.font_scale.as_deref(), Some("compact"));
+
+        // Tương thích ngược: JSON cũ không có 5 trường giao diện vẫn nạp ra None.
+        let legacy_json = serde_json::to_string(&HubConfig::default()).expect("serialize");
+        assert!(!legacy_json.contains("themeMode"));
+        assert!(!legacy_json.contains("accentColor"));
+        let _ = fs::remove_dir_all(&temp_dir);
     }
 }

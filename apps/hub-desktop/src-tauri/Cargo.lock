@@ -1934,6 +1934,7 @@ dependencies = [
  "dirs",
  "futures-util",
  "htmd",
+ "hub-browser-host",
  "hub-codex-integration",
  "hub-core",
  "hub-protocol",

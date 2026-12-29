@@ -20,6 +20,19 @@ pub const ASSISTANT_TOOL_TURN_ANCHOR: &str = "(Nhắc định dạng: BẮT BU�
 /// Chốt cuối cho các turn `TOOL_RESULT_CONTINUATION` ở chế độ MCP-only (không có shell/apply_patch).
 pub const ASSISTANT_MCP_TOOL_TURN_ANCHOR: &str = "(Nhắc định dạng: BẮT BUỘC bọc toàn bộ trong ĐÚNG 1 codeblock 4-backtick ````markdown chứa đúng 1 cặp `[[RESP]]`...`[[/RESP]]` trên dòng riêng — gọi tiếp công cụ trong danh sách thì đặt `[[CALL]]`, xong hết thì viết Markdown trong `[[RESP]]`.)";
 
+/// Micro-anchor nhắc mẫu cú pháp gọn trong vòng lặp dài (depth >= 8 mỗi 6 bước) hoặc ngay sau lỗi tool.
+pub fn build_assistant_protocol_sample_anchor(has_apply_patch: bool) -> &'static str {
+    if has_apply_patch {
+        "[Nhắc nhanh cú pháp trong lượt dài]\n\
+- Gọi công cụ: `[[CALL]]{\"name\":\"read_file\",\"arguments\":{\"path\":\"README.md\"}}[[/CALL]]`\n\
+- Sửa file (1 file/lượt, không gắn thuộc tính lên thẻ mở `[[PATCH]]`): `[[PATCH]]` → `*** Begin Patch` ... `*** End Patch` → `[[/PATCH]]`\n\
+- Cần tra cứu cấu hình/công cụ Codex Hub: `[[CALL]]{\"name\":\"hub_help\",\"arguments\":{\"topic\":\"overview\"}}[[/CALL]]`"
+    } else {
+        "[Nhắc nhanh cú pháp trong lượt dài]\n\
+- Gọi công cụ / tra cứu cấu hình Codex Hub: `[[CALL]]{\"name\":\"hub_help\",\"arguments\":{\"topic\":\"overview\"}}[[/CALL]]`"
+    }
+}
+
 /// Mở đầu cho `TOOL_RESULT_CONTINUATION`.
 pub const ASSISTANT_TOOL_RESULT_HEADER: &str = "Mình gửi lại kết quả ứng dụng trên máy vừa chạy ở `[[RESULT]]` bên dưới (exit code `0` hoặc trống = xong). Nếu đang làm tác vụ nhiều bước, nhớ cập nhật `[[STEP]]` khi xong/chuyển mục (gửi lại checklist bên trong `[[STEP]]...[[/STEP]]` hoặc `[[STEP]]step: N[[/STEP]]` — chỉ dùng `step: N` khi đã gửi checklist trong `[[STEP]]` ở lượt trước). Nếu vẫn còn bước tiếp theo (ví dụ đã chụp/tạo xong thì gọi tiếp `telegram_send_photo` để gửi cho mình luôn nhé — app không giới hạn số bước đâu), bạn gửi tiếp `[[CALL]]` / `[[PATCH]]` bọc trong 1 codeblock 4-backtick ````markdown chứa `[[RESP]]...[[/RESP]]`; còn xong hết rồi thì viết câu trả lời Markdown gọn trong codeblock 4-backtick ````markdown đó cho mình.";
 

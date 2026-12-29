@@ -1111,6 +1111,7 @@ pub async fn admin_update_system_mcp(
     match req.id.trim() {
         hub_assistant::SYSTEM_MCP_MEDIA_ID => cfg.media_enabled = req.enabled,
         hub_assistant::SYSTEM_MCP_WEB_ID => cfg.web_enabled = req.enabled,
+        hub_assistant::SYSTEM_MCP_SELF_ID => cfg.self_enabled = req.enabled,
         other => {
             return err_resp(&HubError::InvalidRequest(format!(
                 "System MCP không hợp lệ: `{other}`"

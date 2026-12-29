@@ -210,6 +210,59 @@ export function cycleThemeMode(mode: ThemeMode): ThemeMode {
   return "dark";
 }
 
+export function applyRemoteThemeAndAppearance(payload: {
+  themeMode?: string;
+  accent?: string;
+  surface?: string;
+  font?: string;
+  fontScale?: string;
+}): void {
+  let nextMode: ThemeMode | undefined;
+  if (
+    payload.themeMode === "light" ||
+    payload.themeMode === "dark" ||
+    payload.themeMode === "system"
+  ) {
+    nextMode = payload.themeMode;
+    try {
+      window.localStorage.setItem(THEME_STORAGE_KEY, nextMode);
+    } catch {
+      // Bỏ qua lỗi quota.
+    }
+    applyThemeMode(nextMode);
+  }
+
+  const prev = loadAppearance();
+  const nextAppearance: AppearanceSettings = {
+    accent:
+      payload.accent && VALID_ACCENTS.has(payload.accent as AccentColor)
+        ? (payload.accent as AccentColor)
+        : prev.accent,
+    surface:
+      payload.surface && VALID_SURFACES.has(payload.surface as SurfacePreset)
+        ? (payload.surface as SurfacePreset)
+        : prev.surface,
+    font:
+      payload.font && VALID_FONTS.has(payload.font as FontPreset)
+        ? (payload.font as FontPreset)
+        : prev.font,
+    fontScale:
+      payload.fontScale && VALID_SCALES.has(payload.fontScale as FontScale)
+        ? (payload.fontScale as FontScale)
+        : prev.fontScale,
+  };
+  saveAppearance(nextAppearance);
+  applyAppearance(nextAppearance);
+
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(
+      new CustomEvent("codex-hub:theme-local-sync", {
+        detail: { themeMode: nextMode ?? loadThemeMode(), appearance: nextAppearance },
+      }),
+    );
+  }
+}
+
 export function useThemeMode() {
   const [themeMode, setThemeModeState] = useState<ThemeMode>(() => loadThemeMode());
   const [resolvedTheme, setResolvedTheme] = useState<ResolvedTheme>(() =>
@@ -224,6 +277,9 @@ export function useThemeMode() {
       // Bỏ qua lỗi quota.
     }
     setResolvedTheme(applyThemeMode(next));
+    if (typeof window !== "undefined") {
+      window.dispatchEvent(new CustomEvent("codex-hub:user-appearance-mutated"));
+    }
   }, []);
 
   useEffect(() => {
@@ -234,6 +290,17 @@ export function useThemeMode() {
     mq.addEventListener("change", onChange);
     return () => mq.removeEventListener("change", onChange);
   }, [themeMode]);
+
+  useEffect(() => {
+    const onSync = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ themeMode?: ThemeMode }>).detail;
+      const next = detail?.themeMode ?? loadThemeMode();
+      setThemeModeState(next);
+      setResolvedTheme(resolveTheme(next));
+    };
+    window.addEventListener("codex-hub:theme-local-sync", onSync);
+    return () => window.removeEventListener("codex-hub:theme-local-sync", onSync);
+  }, []);
 
   return { themeMode, resolvedTheme, setThemeMode };
 }
@@ -246,6 +313,9 @@ export function useAppearance() {
       const next = { ...prev, ...patch };
       saveAppearance(next);
       applyAppearance(next);
+      if (typeof window !== "undefined") {
+        window.dispatchEvent(new CustomEvent("codex-hub:user-appearance-mutated"));
+      }
       return next;
     });
   }, []);
@@ -255,11 +325,23 @@ export function useAppearance() {
     setAppearanceState(next);
     saveAppearance(next);
     applyAppearance(next);
+    if (typeof window !== "undefined") {
+      window.dispatchEvent(new CustomEvent("codex-hub:user-appearance-mutated"));
+    }
   }, []);
 
   useEffect(() => {
     applyAppearance(appearance);
   }, [appearance]);
+
+  useEffect(() => {
+    const onSync = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ appearance?: AppearanceSettings }>).detail;
+      setAppearanceState(detail?.appearance ?? loadAppearance());
+    };
+    window.addEventListener("codex-hub:theme-local-sync", onSync);
+    return () => window.removeEventListener("codex-hub:theme-local-sync", onSync);
+  }, []);
 
   return { appearance, updateAppearance, resetAppearance };
 }

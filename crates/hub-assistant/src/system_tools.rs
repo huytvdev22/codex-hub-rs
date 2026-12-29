@@ -24,10 +24,13 @@ use tokio::sync::mpsc;
 pub const SYSTEM_MCP_CONFIG_FILE: &str = "system-mcp.json";
 pub const SYSTEM_MCP_MEDIA_ID: &str = "hub_media";
 pub const SYSTEM_MCP_WEB_ID: &str = "hub_web";
+pub const SYSTEM_MCP_SELF_ID: &str = "hub_self";
 
 pub const TOOL_MEDIA_GENERATE_IMAGE: &str = "media_generate_image";
 pub const TOOL_MEDIA_SYNTHESIZE_SPEECH: &str = "media_synthesize_speech";
 pub const TOOL_WEB_FETCH: &str = "web_fetch";
+pub const TOOL_HUB_HELP: &str = "hub_help";
+pub const TOOL_HUB_CONTROL: &str = "hub_control";
 
 const MAX_WEB_FETCH_BYTES: usize = 2 * 1024 * 1024;
 const MAX_WEB_FETCH_REDIRECTS: usize = 3;
@@ -49,6 +52,8 @@ pub struct SystemMcpConfig {
     pub media_enabled: bool,
     #[serde(default = "default_true")]
     pub web_enabled: bool,
+    #[serde(default = "default_true")]
+    pub self_enabled: bool,
 }
 
 impl Default for SystemMcpConfig {
@@ -56,6 +61,7 @@ impl Default for SystemMcpConfig {
         Self {
             media_enabled: true,
             web_enabled: true,
+            self_enabled: true,
         }
     }
 }
@@ -119,6 +125,22 @@ pub fn list_system_mcp_servers(hub_home: &Path) -> Vec<SystemMcpServerInfo> {
                 name: TOOL_WEB_FETCH.to_string(),
                 description: "Đọc nội dung trang web/tài liệu và chuyển sang Markdown.".to_string(),
             }],
+        },
+        SystemMcpServerInfo {
+            id: SYSTEM_MCP_SELF_ID.to_string(),
+            name: "Hub Self (Tự nhận thức & Điều khiển)".to_string(),
+            description: "Tự tra cứu hướng dẫn/runtime thật và điều khiển trực tiếp giao diện, MCP, skills, cấu hình của Codex Hub.".to_string(),
+            enabled: cfg.self_enabled,
+            tools: vec![
+                SystemMcpToolInfo {
+                    name: TOOL_HUB_HELP.to_string(),
+                    description: "Tra cứu hướng dẫn, snapshot runtime thật và mẫu `[[CALL]]` theo chủ đề.".to_string(),
+                },
+                SystemMcpToolInfo {
+                    name: TOOL_HUB_CONTROL.to_string(),
+                    description: "Xem trạng thái và điều khiển giao diện, cài đặt, MCP, skills, profiles của Codex Hub.".to_string(),
+                },
+            ],
         },
     ]
 }
@@ -867,17 +889,20 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("codex-hub-sysmcp-{}", Uuid::new_v4()));
         fs::create_dir_all(&tmp).expect("mkdir");
         let def = load_system_mcp_config(&tmp);
-        assert!(def.media_enabled && def.web_enabled);
+        assert!(def.media_enabled && def.web_enabled && def.self_enabled);
         let updated = SystemMcpConfig {
             media_enabled: false,
             web_enabled: true,
+            self_enabled: true,
         };
         save_system_mcp_config(&tmp, &updated).expect("save");
         assert_eq!(load_system_mcp_config(&tmp), updated);
         let list = list_system_mcp_servers(&tmp);
-        assert_eq!(list.len(), 2);
+        assert_eq!(list.len(), 3);
         assert!(!list[0].enabled);
         assert!(list[1].enabled);
+        assert!(list[2].enabled);
+        assert_eq!(list[2].id, SYSTEM_MCP_SELF_ID);
         let _ = fs::remove_dir_all(&tmp);
     }
 

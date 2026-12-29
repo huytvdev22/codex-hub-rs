@@ -2100,7 +2100,12 @@ mod tests {
             .unwrap();
         assert_eq!(r.status(), StatusCode::OK);
         let sys_list: Value = serde_json::from_str(&read_body_string(r).await).unwrap();
-        assert_eq!(sys_list["data"].as_array().unwrap().len(), 2);
+        assert_eq!(sys_list["data"].as_array().unwrap().len(), 3);
+        assert!(sys_list["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["id"] == "hub_self"));
 
         let r = app
             .clone()

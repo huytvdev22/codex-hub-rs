@@ -1019,6 +1019,22 @@ export interface UiState {
   sidebarOpen: boolean;
   sidebarWidth: number;
   autoStart: boolean;
+  themeMode?: "light" | "dark" | "system";
+  accent?: "emerald" | "blue" | "indigo" | "rose" | "amber" | "graphite";
+  surface?: "default" | "slate" | "warm";
+  font?: "system" | "sans" | "mono";
+  fontScale?: "compact" | "default" | "comfortable";
+}
+
+export interface UiStateUpdatedRealtimeEvent {
+  themeMode?: "light" | "dark" | "system";
+  accent?: "emerald" | "blue" | "indigo" | "rose" | "amber" | "graphite";
+  surface?: "default" | "slate" | "warm";
+  font?: "system" | "sans" | "mono";
+  fontScale?: "compact" | "default" | "comfortable";
+  language?: "vi" | "en";
+  sidebarOpen?: boolean;
+  sidebarWidth?: number;
 }
 
 export interface UpdaterSettings {
@@ -1456,6 +1472,7 @@ export interface AssistantRealtimeCallbacks {
     focus?: string | null;
   }) => void;
   onAsyncJobUpdated?: (ev: { job: AsyncJobItem }) => void;
+  onUiStateUpdated?: (ev: UiStateUpdatedRealtimeEvent) => void;
   onPhase?: (ev: { threadId: string; turnId: string; phase: string; label: string }) => void;
   onFocus?: (ev: { threadId: string; turnId: string; text: string }) => void;
   onSteps?: (ev: { threadId: string; turnId: string; steps: StepChecklistItem[] }) => void;
@@ -2116,6 +2133,10 @@ export function subscribeAssistantEvents(
                   break;
                 case "turn_finished":
                   callbacks.onTurnFinished?.(obj);
+                  break;
+                case "ui_state_updated":
+                  callbacks.onUiStateUpdated?.(obj as UiStateUpdatedRealtimeEvent);
+                  window.dispatchEvent(new CustomEvent("codex-hub:ui-state-updated", { detail: obj }));
                   break;
                 default:
                   break;

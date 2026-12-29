@@ -352,15 +352,32 @@ impl SkillsManager {
     }
 
     /// Tự động giải nén bộ built-in skills nhúng trong binary ra `~/.codex-hub/builtin-skills/`
-    /// theo marker `.builtin-version` (chạy đồng nhất trên Windows/macOS/Linux, không chạm `~/.codex-hub/skills/`).
+    /// theo marker `<version>:<fnv1a64>` (đồng bộ cả khi đổi nội dung skill mà chưa bump version,
+    /// chạy đồng nhất trên Windows/macOS/Linux, không chạm `~/.codex-hub/skills/`).
     pub fn sync_builtin_skills(&self, force: bool) -> Result<Vec<String>, HubError> {
         let root = self.builtin_skills_dir();
         ensure_private_dir(&root)?;
         let app_ver = env!("CARGO_PKG_VERSION");
+        let mut hash: u64 = 0xcbf29ce484222325;
+        for (rel, bytes) in EMBEDDED_BUILTIN_SKILLS {
+            for b in rel.as_bytes() {
+                hash ^= u64::from(*b);
+                hash = hash.wrapping_mul(0x100000001b3);
+            }
+            hash ^= 0xff;
+            hash = hash.wrapping_mul(0x100000001b3);
+            for b in *bytes {
+                hash ^= u64::from(*b);
+                hash = hash.wrapping_mul(0x100000001b3);
+            }
+            hash ^= 0xfe;
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+        let expected_marker = format!("{app_ver}:{hash:016x}");
         let version_path = root.join(BUILTIN_VERSION_FILE);
         let version_matches = fs::read_to_string(&version_path)
             .ok()
-            .is_some_and(|v| v.trim() == app_ver);
+            .is_some_and(|v| v.trim() == expected_marker);
         let all_files_exist = EMBEDDED_BUILTIN_SKILLS.iter().all(|(rel, _)| {
             let mut p = root.clone();
             for part in rel.split('/') {
@@ -404,7 +421,7 @@ impl SkillsManager {
             }
         }
 
-        atomic_write_private_file(&version_path, app_ver.as_bytes())?;
+        atomic_write_private_file(&version_path, expected_marker.as_bytes())?;
         Ok(written)
     }
 

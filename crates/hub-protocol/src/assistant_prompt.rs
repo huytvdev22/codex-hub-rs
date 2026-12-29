@@ -7,11 +7,12 @@ use crate::assistant_catalog::{
     AssistantToolDelta,
 };
 use crate::assistant_templates::{
-    build_assistant_protocol_for_tools, build_assistant_structured_json_protocol,
-    ASSISTANT_CONVERSATION_HINT, ASSISTANT_CONVERSATION_NO_PATCH_HINT,
-    ASSISTANT_CONVERSATION_TEXT_ONLY_HINT, ASSISTANT_IMAGE_ATTACHMENT_HINT,
-    ASSISTANT_MCP_TOOL_RESULT_HEADER, ASSISTANT_MCP_TOOL_TURN_ANCHOR, ASSISTANT_TOOL_ERROR_HEADER,
-    ASSISTANT_TOOL_RESULT_HEADER, ASSISTANT_TOOL_TURN_ANCHOR, ASSISTANT_USER_INPUT_HEADER,
+    build_assistant_protocol_for_tools, build_assistant_protocol_sample_anchor,
+    build_assistant_structured_json_protocol, ASSISTANT_CONVERSATION_HINT,
+    ASSISTANT_CONVERSATION_NO_PATCH_HINT, ASSISTANT_CONVERSATION_TEXT_ONLY_HINT,
+    ASSISTANT_IMAGE_ATTACHMENT_HINT, ASSISTANT_MCP_TOOL_RESULT_HEADER,
+    ASSISTANT_MCP_TOOL_TURN_ANCHOR, ASSISTANT_TOOL_ERROR_HEADER, ASSISTANT_TOOL_RESULT_HEADER,
+    ASSISTANT_TOOL_TURN_ANCHOR, ASSISTANT_USER_INPUT_HEADER,
 };
 use crate::prompt::{
     format_user_input_answers, has_coding_shell_or_patch_tool, has_named_tool,
@@ -747,6 +748,12 @@ impl AssistantPromptCompiler {
         } else {
             ASSISTANT_MCP_TOOL_TURN_ANCHOR
         };
+        let assistant_batch_depth = input
+            .normalized
+            .prior_history
+            .iter()
+            .filter(|t| t.role == NormalizedTurnRole::Assistant)
+            .count();
 
         let task_anchor_text = req
             .task_anchor
@@ -847,6 +854,11 @@ impl AssistantPromptCompiler {
                     push_opt(&mut parts, task_anchor_text.as_deref());
                     push_opt(&mut parts, user_instruction_text.as_deref());
                     push_opt(&mut parts, selected_skills_text.as_deref());
+                    if has_any_tools {
+                        parts.push(
+                            build_assistant_protocol_sample_anchor(has_apply_patch).to_string(),
+                        );
+                    }
                     parts.push(tool_turn_anchor.to_string());
                 }
                 AssistantPromptScenario::ToolResultContinuation => {
@@ -858,6 +870,14 @@ impl AssistantPromptCompiler {
                     push_opt(&mut parts, task_anchor_text.as_deref());
                     push_opt(&mut parts, user_instruction_text.as_deref());
                     push_opt(&mut parts, selected_skills_text.as_deref());
+                    if has_any_tools
+                        && assistant_batch_depth >= 8
+                        && (assistant_batch_depth - 8) % 6 == 0
+                    {
+                        parts.push(
+                            build_assistant_protocol_sample_anchor(has_apply_patch).to_string(),
+                        );
+                    }
                     parts.push(tool_turn_anchor.to_string());
                 }
                 AssistantPromptScenario::StructuredJsonOutput => {}
@@ -1877,5 +1897,68 @@ mod tests {
         assert!(trimmed.contains("PHAN_KET_LUAN_OK"));
         assert!(trimmed.contains("[Hoạt động kỹ thuật lượt này: tools: read_file(src/a.m) ×2]"));
         assert!(trimmed.chars().count() <= 600);
+    }
+
+    #[test]
+    fn injects_protocol_sample_anchor_on_error_and_deep_tool_loops() {
+        let make_req = |depth: usize, is_err: bool| -> NormalizedCodexRequest {
+            let mut req = base_req();
+            req.tools
+                .push(fn_tool("read_file", "Read file", json!({"type": "object"})));
+            req.tools.push(fn_tool(
+                "apply_patch",
+                "Patch file",
+                json!({"type": "object"}),
+            ));
+            for i in 0..depth {
+                req.prior_history.push(NormalizedTurn {
+                    id: Some(format!("a-{i}")),
+                    role: NormalizedTurnRole::Assistant,
+                    content: format!("step {i}"),
+                    tool_name: None,
+                    call_id: None,
+                    is_user_text: false,
+                });
+            }
+            req.trailing_tool_results.push(NormalizedToolResult {
+                call_id: "c1".into(),
+                tool_name: Some("read_file".into()),
+                call_summary: None,
+                kind: hub_core::ToolResultKind::Function,
+                output: if is_err {
+                    "Error: file not found".into()
+                } else {
+                    "ok".into()
+                },
+            });
+            req
+        };
+
+        // Lượt nông bình thường (depth = 2) -> không bơm micro-anchor để tiết kiệm token.
+        let shallow_req = make_req(2, false);
+        let shallow_in = AssistantPromptCompileInput::new(&shallow_req, false);
+        let shallow_out = AssistantPromptCompiler::compile(&shallow_in);
+        assert!(!shallow_out
+            .final_prompt
+            .contains("[Nhắc nhanh cú pháp trong lượt dài]"));
+
+        // Lượt lỗi tool -> luôn bơm micro-anchor kèm hub_help.
+        let err_req = make_req(1, true);
+        let err_in = AssistantPromptCompileInput::new(&err_req, false);
+        let err_out = AssistantPromptCompiler::compile(&err_in);
+        assert!(err_out
+            .final_prompt
+            .contains("[Nhắc nhanh cú pháp trong lượt dài]"));
+        assert!(err_out.final_prompt.contains("hub_help"));
+        assert!(err_out.final_prompt.contains("[[PATCH]]"));
+
+        // Lượt sâu depth = 8 -> bơm micro-anchor.
+        let deep_req = make_req(8, false);
+        let deep_in = AssistantPromptCompileInput::new(&deep_req, false);
+        let deep_out = AssistantPromptCompiler::compile(&deep_in);
+        assert!(deep_out
+            .final_prompt
+            .contains("[Nhắc nhanh cú pháp trong lượt dài]"));
+        assert!(deep_out.final_prompt.contains("hub_help"));
     }
 }

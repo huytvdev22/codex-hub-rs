@@ -20,9 +20,16 @@ import {
   hubApi,
   openExternalUrl,
   UiState,
+  UiStateUpdatedRealtimeEvent,
 } from "./lib/api";
 import { I18nProvider, Lang, useI18n } from "./lib/i18n";
-import { cycleThemeMode, useThemeMode } from "./lib/theme";
+import {
+  applyRemoteThemeAndAppearance,
+  cycleThemeMode,
+  loadAppearance,
+  loadThemeMode,
+  useThemeMode,
+} from "./lib/theme";
 import { AssistantPage } from "./pages/AssistantPage";
 import { ChatPage } from "./pages/ChatPage";
 import type { AppRoute } from "./pages/DashboardPage";
@@ -103,20 +110,45 @@ function AppShell() {
   const [toast, setToast] = useState<string | null>(null);
   const toastTimerRef = useRef<number | null>(null);
   const [uiState, setUiState] = useState<UiState>(loadLocalUiState);
+  const uiStateRef = useRef(uiState);
+  uiStateRef.current = uiState;
   const [remoteUiLoaded, setRemoteUiLoaded] = useState(false);
   const saveTimerRef = useRef<number | null>(null);
   const userMutatedUiRef = useRef(false);
 
+  const buildRemoteUiPayload = (base: UiState): UiState => {
+    const appearance = loadAppearance();
+    return {
+      language: base.language,
+      onboardingCompleted: base.onboardingCompleted,
+      sidebarOpen: base.sidebarOpen,
+      sidebarWidth: base.sidebarWidth,
+      autoStart: base.autoStart,
+      themeMode: loadThemeMode(),
+      accent: appearance.accent,
+      surface: appearance.surface,
+      font: appearance.font,
+      fontScale: appearance.fontScale,
+    };
+  };
+
   const persistUiState = useCallback((next: UiState, immediate = false) => {
     userMutatedUiRef.current = true;
-    setUiState(next);
+    const base: UiState = {
+      language: next.language,
+      onboardingCompleted: next.onboardingCompleted,
+      sidebarOpen: next.sidebarOpen,
+      sidebarWidth: next.sidebarWidth,
+      autoStart: next.autoStart,
+    };
+    setUiState(base);
     try {
-      window.localStorage.setItem(LS_KEY, JSON.stringify(next));
+      window.localStorage.setItem(LS_KEY, JSON.stringify(base));
     } catch {
       // Bỏ qua lỗi quota.
     }
     const writeRemote = () => {
-      void hubApi.saveUiState(next).catch(() => undefined);
+      void hubApi.saveUiState(buildRemoteUiPayload(base)).catch(() => undefined);
     };
     if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
     if (immediate) writeRemote();
@@ -163,6 +195,25 @@ function AppShell() {
             window.localStorage.setItem(LS_KEY, JSON.stringify(normalized));
           } catch {
             // Bỏ qua.
+          }
+          const hasRemoteAppearance = Boolean(
+            remote.themeMode ||
+              remote.accent ||
+              remote.surface ||
+              remote.font ||
+              remote.fontScale,
+          );
+          if (hasRemoteAppearance) {
+            applyRemoteThemeAndAppearance({
+              themeMode: remote.themeMode,
+              accent: remote.accent,
+              surface: remote.surface,
+              font: remote.font,
+              fontScale: remote.fontScale,
+            });
+          } else {
+            // Lần đầu nâng cấp chưa có dữ liệu theme trên backend -> đẩy từ localStorage lên mà không ghi đè UI cũ.
+            void hubApi.saveUiState(buildRemoteUiPayload(normalized)).catch(() => undefined);
           }
         }
       })
@@ -227,6 +278,55 @@ function AppShell() {
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, []);
+
+  // Đồng bộ giao diện 2 chiều realtime: user đổi UI -> lưu backend; AI / hub_control đổi -> áp dụng ngay (0ms).
+  useEffect(() => {
+    const onUserAppearanceMutated = () => {
+      if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
+      void hubApi.saveUiState(buildRemoteUiPayload(uiStateRef.current)).catch(() => undefined);
+    };
+    const onRemoteUiStateUpdated = (ev: Event) => {
+      const detail = (ev as CustomEvent<UiStateUpdatedRealtimeEvent>).detail;
+      if (!detail) return;
+      if (detail.themeMode || detail.accent || detail.surface || detail.font || detail.fontScale) {
+        applyRemoteThemeAndAppearance({
+          themeMode: detail.themeMode,
+          accent: detail.accent,
+          surface: detail.surface,
+          font: detail.font,
+          fontScale: detail.fontScale,
+        });
+      }
+      const prev = uiStateRef.current;
+      const nextLang: Lang =
+        detail.language === "en" ? "en" : detail.language === "vi" ? "vi" : prev.language;
+      const nextUi: UiState = {
+        language: nextLang,
+        onboardingCompleted: prev.onboardingCompleted,
+        sidebarOpen: typeof detail.sidebarOpen === "boolean" ? detail.sidebarOpen : prev.sidebarOpen,
+        sidebarWidth:
+          typeof detail.sidebarWidth === "number"
+            ? Math.min(420, Math.max(240, detail.sidebarWidth))
+            : prev.sidebarWidth,
+        autoStart: prev.autoStart,
+      };
+      if (nextLang !== prev.language) {
+        setLang(nextLang);
+      }
+      setUiState(nextUi);
+      try {
+        window.localStorage.setItem(LS_KEY, JSON.stringify(nextUi));
+      } catch {
+        // Bỏ qua lỗi quota.
+      }
+    };
+    window.addEventListener("codex-hub:user-appearance-mutated", onUserAppearanceMutated);
+    window.addEventListener("codex-hub:ui-state-updated", onRemoteUiStateUpdated);
+    return () => {
+      window.removeEventListener("codex-hub:user-appearance-mutated", onUserAppearanceMutated);
+      window.removeEventListener("codex-hub:ui-state-updated", onRemoteUiStateUpdated);
+    };
+  }, [setLang]);
 
   const handleLangChange = (nextLang: Lang) => {
     setLang(nextLang);

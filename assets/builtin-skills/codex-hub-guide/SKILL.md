@@ -1,19 +1,42 @@
 ---
 name: codex-hub-guide
-description: Hướng dẫn sử dụng, kết nối Codex CLI, cấu hình MCP đi kèm và chẩn đoán sự cố cơ bản của Codex Hub.
+description: Bản đồ tự nhận thức & điều khiển chính Codex Hub (hub_help, hub_control, giao diện, MCP, skills, cấu hình).
 ---
 
-# Codex Hub Guide — Hướng dẫn & Chẩn đoán
+# Codex Hub Guide — Tự nhận thức & Điều khiển
 
-Dùng skill này khi người dùng hỏi cách cài đặt, sử dụng, kết nối Codex CLI hoặc gỡ lỗi cơ bản trong Codex Hub.
+Dùng skill này khi người dùng hỏi về trạng thái, cách hoạt động, cấu hình của chính **Codex Hub** — hoặc yêu cầu bạn **tự thực hiện thao tác trên app** (đổi Dark/Light mode, đổi màu nhấn, kiểm tra/bật/tắt MCP, kiểm tra/bật/tắt skill, đổi model mặc định, xem profile).
 
-## Tính năng cốt lõi cần nhớ
-- **Chạy đa nền tảng (Windows / macOS / Linux):** dữ liệu lưu tại `~/.codex-hub` (hoặc `CODEX_HUB_HOME`).
-- **System Skills (`builtin`):** nằm tại `~/.codex-hub/builtin-skills/`, tự động cập nhật theo phiên bản app. Muốn tùy biến, tạo skill cùng tên trong `~/.codex-hub/skills/` hoặc `.agents/skills/` của dự án.
-- **Skill theo dự án:** tự động nhận diện `.agents/skills`, `.agent/skills` và `.claude/skills` khi mở dự án trong Chat (không ghi vào cấu hình toàn cục).
-- **System MCP (in-process):** `hub_media` (tạo ảnh Gemini Image & đọc TTS AI Studio) và `hub_web` (đọc trang web chuyển sang Markdown an toàn) chạy trực tiếp bằng Rust, không cần cài Node.js hay Python.
+## Hai công cụ tự thân (`hub_self`, chạy in-process)
+1. **`hub_help(topic)`** — tra cứu hướng dẫn + snapshot runtime thật + mẫu `[[CALL]]` theo chủ đề:
+   - `overview` (mặc định) · `protocol` · `appearance` · `mcp` · `skills` · `settings` · `automation` · `troubleshooting`.
+2. **`hub_control(action, ...)`** — xem và điều khiển trực tiếp Codex Hub:
+   - Đọc trạng thái: `get_status`, `list_mcp`, `list_skills`, `list_profiles`.
+   - Điều khiển (cần phiên ghi): `set_appearance`, `update_settings`, `toggle_mcp`, `set_mcp_policy`, `test_mcp`, `toggle_skill`.
 
-## Lệnh CLI hữu ích
+## Giá trị giao diện hợp lệ (`set_appearance`)
+- `themeMode`: `light` | `dark` | `system` (hỗ trợ tiếng Việt: `sáng`, `tối`, `hệ thống`).
+- `accent`: `emerald` | `blue` | `indigo` | `rose` | `amber` | `graphite`.
+- `surface`: `default` | `slate` | `warm`.
+- `font`: `system` | `sans` | `mono`.
+- `fontScale`: `compact` | `default` | `comfortable`.
+- `language`: `vi` | `en` · `sidebarOpen`: `true`/`false` · `sidebarWidth`: `240..420` · `reset`: `true`.
+*(Thay đổi giao diện được lưu vào `~/.codex-hub/config.json` và đồng bộ realtime qua SSE lên cửa sổ Desktop.)*
+
+## Kiến trúc MCP & Skills cần nhớ
+- **3 System MCP (in-process bằng Rust):** `hub_media` (tạo ảnh Gemini Image & TTS AI Studio), `hub_web` (đọc URL sang Markdown an toàn), `hub_self` (`hub_help`, `hub_control`). Không tự tắt `hub_self`.
+- **External MCP:** lưu tại `~/.codex/config.toml` (nằm trong Hard Denylist — **không** sửa tay bằng `exec_command`/`apply_patch`, luôn thao tác qua `hub_control` action `list_mcp` / `toggle_mcp` / `set_mcp_policy` / `test_mcp`).
+- **Thứ tự ưu tiên 4 tầng Skills:** `~/CodexAssistant/skills/` > `~/.codex-hub/skills/` > `extra_dirs` > `~/.codex/skills/` (và `builtin-skills/` thấp nhất). **Không** sửa `~/.codex-hub/builtin-skills/` vì sẽ bị ghi đè khi cập nhật app; muốn ghi đè hãy tạo skill cùng tên trong `~/.codex-hub/skills/` bằng `skill_manage`.
+- **Skill theo dự án:** tự nhận diện `.agents/skills`, `.agent/skills`, `.claude/skills` khi mở dự án trong Chat.
+
+## Mẫu `[[CALL]]` nhanh
+- Xem tổng quan runtime: `[[CALL]]{"name":"hub_help","arguments":{"topic":"overview"}}[[/CALL]]`
+- Bật Dark mode + màu Xanh dương: `[[CALL]]{"name":"hub_control","arguments":{"action":"set_appearance","themeMode":"dark","accent":"blue"}}[[/CALL]]`
+- Kiểm tra danh sách MCP (đã ẩn secret): `[[CALL]]{"name":"hub_control","arguments":{"action":"list_mcp"}}[[/CALL]]`
+- Bật/tắt 1 MCP server: `[[CALL]]{"name":"hub_control","arguments":{"action":"toggle_mcp","name":"hub_web","enabled":true}}[[/CALL]]`
+- Liệt kê skills đang có: `[[CALL]]{"name":"hub_control","arguments":{"action":"list_skills"}}[[/CALL]]`
+- Bật/tắt 1 skill: `[[CALL]]{"name":"hub_control","arguments":{"action":"toggle_skill","name":"codebase-reviewer","enabled":true}}[[/CALL]]`
+
+## Lệnh CLI chẩn đoán
 - `codex-hub doctor` — kiểm tra sức khỏe gateway, trình duyệt và cấu hình.
 - `codex-hub route status` — kiểm tra kết nối `~/.codex/config.toml` cho Codex CLI.
-- `codex-hub mcp schedule` / `codex-hub mcp telegram` / `codex-hub mcp assistant-telegram` — chạy các MCP stdio đi kèm.

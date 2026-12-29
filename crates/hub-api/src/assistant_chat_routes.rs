@@ -1883,6 +1883,30 @@ pub async fn admin_assistant_events(
                                 break;
                             }
                         }
+                        Ok(AssistantRealtimeEvent::UiStateUpdated {
+                            theme_mode,
+                            accent,
+                            surface,
+                            font,
+                            font_scale,
+                            language,
+                            sidebar_open,
+                            sidebar_width,
+                        }) => {
+                            let payload = json!({
+                                "themeMode": theme_mode,
+                                "accent": accent,
+                                "surface": surface,
+                                "font": font,
+                                "fontScale": font_scale,
+                                "language": language,
+                                "sidebarOpen": sidebar_open,
+                                "sidebarWidth": sidebar_width,
+                            });
+                            if tx.send(Event::default().event("ui_state_updated").data(payload.to_string())).is_err() {
+                                break;
+                            }
+                        }
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                             let snap = assistant.list_active_turns();
                             let jobs: Vec<AsyncJobDto> = assistant
