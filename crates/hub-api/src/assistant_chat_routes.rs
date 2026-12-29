@@ -38,6 +38,8 @@ pub const ROUTE_ADMIN_ASST_THREAD_MESSAGES: &str = "/admin/assistant/threads/{th
 pub const ROUTE_ADMIN_ASST_EVENTS: &str = "/admin/assistant/events";
 pub const ROUTE_ADMIN_ASST_CHAT_SEND: &str = "/admin/assistant/chat/send";
 pub const ROUTE_ADMIN_ASST_CHAT_STOP: &str = "/admin/assistant/chat/stop";
+pub const ROUTE_ADMIN_ASST_SIDE_QUESTION: &str = "/admin/assistant/side-question";
+pub const ROUTE_ADMIN_ASST_SIDE_QUESTION_PROMOTE: &str = "/admin/assistant/side-question/promote";
 pub const ROUTE_ADMIN_ASST_MEDIA: &str = "/admin/assistant/media";
 pub const ROUTE_ADMIN_ASST_MEMORY_REMEMBER: &str = "/admin/assistant/memory/remember";
 pub const ROUTE_ADMIN_ASST_MEMORY_SEARCH: &str = "/admin/assistant/memory/search";
@@ -194,6 +196,18 @@ pub struct DesktopImageInputDto {
     pub data_url: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopChatQuoteInputDto {
+    #[serde(default)]
+    pub message_id: Option<i64>,
+    #[serde(default)]
+    pub role: Option<String>,
+    #[serde(default)]
+    pub author_label: Option<String>,
+    pub text: String,
+}
+
 #[derive(Debug, Clone, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct DesktopChatSendRequest {
@@ -213,6 +227,75 @@ pub struct DesktopChatSendRequest {
     pub referenced_files: Vec<String>,
     #[serde(default)]
     pub referenced_threads: Vec<String>,
+    #[serde(default)]
+    pub quotes: Vec<DesktopChatQuoteInputDto>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SideQuestionHistoryTurnDto {
+    pub role: String,
+    pub content: String,
+}
+
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopSideQuestionRequest {
+    #[serde(default)]
+    pub thread_id: Option<String>,
+    #[serde(default)]
+    pub anchor_message_id: Option<i64>,
+    #[serde(default)]
+    pub selected_text: String,
+    pub question: String,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
+    #[serde(default)]
+    pub history: Vec<SideQuestionHistoryTurnDto>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopSideQuestionFinalDto {
+    pub turn_id: String,
+    pub content: String,
+    pub model: String,
+    pub reasoning_effort: String,
+    pub worked_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_tokens_per_sec: Option<f64>,
+}
+
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct PromoteSideQuestionRequest {
+    #[serde(default)]
+    pub parent_thread_id: Option<String>,
+    #[serde(default)]
+    pub project_id: Option<String>,
+    #[serde(default)]
+    pub anchor_message_id: Option<i64>,
+    #[serde(default)]
+    pub anchor_author_label: Option<String>,
+    #[serde(default)]
+    pub anchor_role: Option<String>,
+    #[serde(default)]
+    pub selected_text: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
+    pub turns: Vec<SideQuestionHistoryTurnDto>,
 }
 
 #[derive(Debug, Clone, Deserialize, ToSchema)]
@@ -431,6 +514,8 @@ const MAX_REF_THREADS: usize = 5;
 const MAX_REF_THREAD_MESSAGES: usize = 40;
 const MAX_REF_THREAD_MSG_CHARS: usize = 1_500;
 const MAX_REF_THREADS_TOTAL_CHARS: usize = 24_000;
+const MAX_QUOTES: usize = 5;
+const MAX_QUOTE_CHARS: usize = 2_400;
 
 fn format_compact_bytes(bytes: u64) -> String {
     if bytes == 0 {
@@ -603,9 +688,75 @@ fn collect_referenced_context(
     raw_message: &str,
     explicit_files: &[String],
     explicit_threads: &[String],
+    quotes: &[DesktopChatQuoteInputDto],
 ) -> (Option<String>, Vec<ChatAttachment>) {
     let mut context_sections = Vec::new();
     let mut ref_attachments = Vec::new();
+
+    // 0. Đoạn trích dẫn trực tiếp từ tin nhắn trước (Quote ⌘L).
+    if !quotes.is_empty() {
+        let mut quote_blocks = Vec::new();
+        let mut seen_quotes = std::collections::BTreeSet::new();
+        for q in quotes {
+            if quote_blocks.len() >= MAX_QUOTES {
+                break;
+            }
+            let raw_text = q.text.trim();
+            if raw_text.is_empty() {
+                continue;
+            }
+            let (clipped, truncated) = truncate_chars_with_marker(raw_text, MAX_QUOTE_CHARS);
+            let final_text = if truncated {
+                format!("{clipped}...")
+            } else {
+                clipped
+            };
+            let dedup_key = format!(
+                "{}|{}",
+                q.message_id.map(|id| id.to_string()).unwrap_or_default(),
+                final_text
+            );
+            if !seen_quotes.insert(dedup_key) {
+                continue;
+            }
+            let role = q
+                .role
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("assistant");
+            let author = q
+                .author_label
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(if role.eq_ignore_ascii_case("user") {
+                    "Bạn"
+                } else {
+                    "Assistant"
+                });
+            let quoted_md = final_text.replace('\n', "\n> ");
+            quote_blocks.push(format!("- Từ **{author}**:\n> {quoted_md}"));
+            ref_attachments.push(ChatAttachment {
+                relative_path: q
+                    .message_id
+                    .filter(|id| *id > 0)
+                    .map(|id| format!("msg:{id}"))
+                    .unwrap_or_default(),
+                file_name: author.to_string(),
+                kind: "quote_ref".to_string(),
+                mime_type: role.to_string(),
+                caption: Some(final_text.clone()),
+                size_bytes: final_text.chars().count() as u64,
+            });
+        }
+        if !quote_blocks.is_empty() {
+            context_sections.push(format!(
+                "[ĐOẠN TRÍCH DẪN TỪ HỘI THOẠI TRƯỚC MÀ NGƯỜI DÙNG ĐANG ĐỀ CẬP]\n{}",
+                quote_blocks.join("\n\n")
+            ));
+        }
+    }
 
     // 1. Tệp dự án được mention (@file).
     if let Some(root) = workspace_root {
@@ -1051,7 +1202,9 @@ pub async fn admin_assistant_chat_send(
 
     tokio::spawn(async move {
         let msg = req.message.trim().to_string();
-        let has_refs = !req.referenced_files.is_empty() || !req.referenced_threads.is_empty();
+        let has_refs = !req.referenced_files.is_empty()
+            || !req.referenced_threads.is_empty()
+            || !req.quotes.is_empty();
         if msg.is_empty() && req.images.is_empty() && !has_refs {
             let _ = sse_tx.send(
                 Event::default()
@@ -1261,6 +1414,7 @@ pub async fn admin_assistant_chat_send(
             &msg,
             &req.referenced_files,
             &req.referenced_threads,
+            &req.quotes,
         );
         if let Some(store) = state.assistant.store() {
             let mut ref_edges = Vec::new();
@@ -1696,6 +1850,335 @@ pub async fn admin_run_schedule_now(
         .into_response(),
         Err(err) => err_resp(&err),
     }
+}
+
+#[utoipa::path(
+    post,
+    path = "/admin/assistant/side-question",
+    security(("BearerAuth" = [])),
+    request_body = DesktopSideQuestionRequest,
+    responses((status = 200, description = "Luồng SSE tiến độ và kết quả câu hỏi bên lề (ephemeral, text-only)"))
+)]
+pub async fn admin_assistant_side_question(
+    State(state): State<ApiAppState>,
+    Json(req): Json<DesktopSideQuestionRequest>,
+) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    let (sse_tx, sse_rx) = mpsc::unbounded_channel::<Event>();
+    let turn_id = format!("side_{}", Uuid::new_v4().simple());
+    let _ = sse_tx.send(
+        Event::default()
+            .event("meta")
+            .data(json!({ "turnId": turn_id }).to_string()),
+    );
+
+    tokio::spawn(async move {
+        let question = req.question.trim().to_string();
+        if question.is_empty() {
+            let _ = sse_tx.send(
+                Event::default()
+                    .event("error")
+                    .data(json!({ "message": "Nội dung câu hỏi bên lề trống." }).to_string()),
+            );
+            return;
+        }
+
+        let model_opt = req
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let effort_opt = req
+            .reasoning_effort
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("default"));
+
+        let check_model = model_opt
+            .map(str::to_string)
+            .or_else(|| state.assistant.get_config().ok().map(|c| c.default_model))
+            .unwrap_or_else(|| "gemini/auto".to_string());
+        if state.engine.is_model_profile_busy(&check_model) {
+            let _ = sse_tx.send(
+                Event::default().event("phase").data(
+                    json!({
+                        "phase": "Queued",
+                        "label": "Profile đang bận, đang chờ lượt rảnh..."
+                    })
+                    .to_string(),
+                ),
+            );
+        }
+
+        let mut live_rx = state.engine.subscribe_live_turns();
+        let forward_tx = sse_tx.clone();
+        let forward_turn_id = turn_id.clone();
+        let (done_tx, mut done_rx) = tokio::sync::watch::channel(false);
+        let forwarder = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = done_rx.changed() => break,
+                    r = live_rx.recv() => {
+                        if let Ok(LiveTurnEvent::Updated { turn_id: id, state: ph }) = r {
+                            if id == forward_turn_id {
+                                let _ = forward_tx.send(
+                                    Event::default()
+                                        .event("phase")
+                                        .data(json!({ "phase": format!("{ph:?}"), "label": phase_label_vi(ph) }).to_string()),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        let history: Vec<hub_assistant::SideQuestionTurn> = req
+            .history
+            .into_iter()
+            .map(|h| hub_assistant::SideQuestionTurn {
+                role: h.role,
+                content: h.content,
+            })
+            .collect();
+
+        let outcome = state
+            .assistant
+            .run_side_question(hub_assistant::SideQuestionParams {
+                turn_id: Some(turn_id.clone()),
+                thread_id: req.thread_id.as_deref(),
+                anchor_message_id: req.anchor_message_id,
+                selected_text: &req.selected_text,
+                question: &question,
+                model_override: model_opt,
+                reasoning_effort: effort_opt,
+                history: &history,
+            })
+            .await;
+
+        let _ = done_tx.send(true);
+        let _ = forwarder.await;
+
+        match outcome {
+            Ok(res) => {
+                let output_tokens_per_sec = match (res.output_tokens, res.generation_ms) {
+                    (Some(out), Some(gen_ms)) => {
+                        hub_turn_engine::compute_tokens_per_sec(out, gen_ms)
+                    }
+                    _ => None,
+                };
+                let dto = DesktopSideQuestionFinalDto {
+                    turn_id: res.turn_id,
+                    content: res.content,
+                    model: res.model,
+                    reasoning_effort: res.reasoning_effort,
+                    worked_ms: res.worked_ms,
+                    input_tokens: res.input_tokens,
+                    output_tokens: res.output_tokens,
+                    generation_ms: res.generation_ms,
+                    output_tokens_per_sec,
+                };
+                let _ = sse_tx.send(
+                    Event::default()
+                        .event("final")
+                        .data(serde_json::to_string(&dto).unwrap_or_default()),
+                );
+            }
+            Err(err) => {
+                let _ = sse_tx.send(
+                    Event::default()
+                        .event("error")
+                        .data(json!({ "message": err.to_string() }).to_string()),
+                );
+            }
+        }
+    });
+
+    let stream = stream::unfold(sse_rx, |mut rx| async move {
+        rx.recv().await.map(|ev| (Ok(ev), rx))
+    });
+    Sse::new(stream).keep_alive(KeepAlive::default())
+}
+
+#[utoipa::path(
+    post,
+    path = "/admin/assistant/side-question/promote",
+    security(("BearerAuth" = [])),
+    request_body = PromoteSideQuestionRequest,
+    responses(
+        (status = 200, body = DesktopThreadSummaryDto),
+        (status = 400, body = OpenAiErrorEnvelope),
+        (status = 500, body = OpenAiErrorEnvelope)
+    )
+)]
+pub async fn admin_promote_side_question(
+    State(state): State<ApiAppState>,
+    Json(req): Json<PromoteSideQuestionRequest>,
+) -> Response {
+    let Some(store) = state.assistant.store() else {
+        return err_resp(&HubError::Internal("assistant.db chưa sẵn sàng.".into()));
+    };
+    let clean_turns: Vec<SideQuestionHistoryTurnDto> = req
+        .turns
+        .into_iter()
+        .filter(|t| !t.content.trim().is_empty())
+        .collect();
+    if clean_turns.is_empty() {
+        return err_resp(&HubError::InvalidRequest(
+            "Không có nội dung hỏi đáp để mở thành hội thoại mới.".into(),
+        ));
+    }
+
+    let default_model = state
+        .assistant
+        .get_config()
+        .map(|c| c.default_model)
+        .unwrap_or_else(|_| "gemini/auto".to_string());
+    let model = req
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&default_model);
+    let first_user = clean_turns
+        .iter()
+        .find(|t| t.role.eq_ignore_ascii_case("user"))
+        .map(|t| t.content.trim())
+        .unwrap_or("Hỏi bên lề");
+    let raw_title = req
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(first_user);
+    let (title_head, truncated) = truncate_chars_with_marker(raw_title, 60);
+    let title = if truncated {
+        format!("{}…", title_head.trim_end())
+    } else {
+        title_head
+    };
+
+    let new_thread_id = format!(
+        "assistant:desk_{}",
+        &Uuid::new_v4().simple().to_string()[..12]
+    );
+    let created = match store.upsert_thread(
+        &new_thread_id,
+        &title,
+        "desktop",
+        model,
+        req.reasoning_effort.as_deref(),
+    ) {
+        Ok(t) => t,
+        Err(err) => return err_resp(&err),
+    };
+
+    if let Some(pid) = req
+        .project_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if store.get_project(pid).ok().flatten().is_some() {
+            let _ = store.set_thread_project(&created.thread_id, Some(pid));
+        }
+    }
+    if let Some(parent_tid) = req
+        .parent_thread_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != created.thread_id)
+    {
+        let edge = hub_assistant::store::ContextEdgeInput {
+            edge_type: "REFERENCED_THREAD",
+            target_key: parent_tid,
+            detail: Some("promoted_from_side_question"),
+        };
+        let _ = store.record_context_edges(&created.thread_id, None, &[edge]);
+    }
+
+    let selected_trimmed = req.selected_text.trim();
+    let quote_att = (!selected_trimmed.is_empty()).then(|| {
+        let (clipped, trunc) = truncate_chars_with_marker(selected_trimmed, MAX_QUOTE_CHARS);
+        let text = if trunc {
+            format!("{clipped}...")
+        } else {
+            clipped
+        };
+        let role = req
+            .anchor_role
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("assistant");
+        let author = req
+            .anchor_author_label
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Assistant");
+        ChatAttachment {
+            relative_path: req
+                .anchor_message_id
+                .filter(|id| *id > 0)
+                .map(|id| format!("msg:{id}"))
+                .unwrap_or_default(),
+            file_name: author.to_string(),
+            kind: "quote_ref".to_string(),
+            mime_type: role.to_string(),
+            caption: Some(text.clone()),
+            size_bytes: text.chars().count() as u64,
+        }
+    });
+
+    let mut attached_quote = false;
+    for t in &clean_turns {
+        let is_user = t.role.eq_ignore_ascii_case("user");
+        let role_str = if is_user { "user" } else { "assistant" };
+        let atts_owned: Vec<ChatAttachment> = if is_user && !attached_quote {
+            attached_quote = true;
+            quote_att.iter().cloned().collect()
+        } else {
+            Vec::new()
+        };
+        if let Err(err) = store.append_message(hub_assistant::store::NewAssistantMessage {
+            thread_id: &created.thread_id,
+            role: role_str,
+            source: "desktop",
+            content: t.content.trim(),
+            tool_summary: None,
+            attachments: &atts_owned,
+            model: Some(model),
+            reasoning_effort: req.reasoning_effort.as_deref(),
+            worked_ms: None,
+            input_tokens: None,
+            output_tokens: None,
+            generation_ms: None,
+        }) {
+            return err_resp(&err);
+        }
+    }
+
+    let final_thread = store
+        .get_thread(&created.thread_id)
+        .ok()
+        .flatten()
+        .unwrap_or(created);
+    Json(DesktopThreadSummaryDto {
+        thread_id: final_thread.thread_id,
+        title: final_thread.title,
+        source: final_thread.source,
+        last_model: final_thread.last_model,
+        reasoning_effort: final_thread.reasoning_effort,
+        pinned: final_thread.pinned,
+        message_count: final_thread.message_count,
+        project_id: final_thread.project_id,
+        parent_thread_id: final_thread.parent_thread_id,
+        forked_from_message_id: final_thread.forked_from_message_id,
+        forked_from_model: final_thread.forked_from_model,
+        created_at_ms: final_thread.created_at_ms,
+        updated_at_ms: final_thread.updated_at_ms,
+    })
+    .into_response()
 }
 
 fn msg_record_to_dto(rec: hub_assistant::AssistantMessageRecord) -> AssistantMessageDto {
@@ -2157,6 +2640,12 @@ mod tests {
                 "assistant:other_1".to_string(),
                 "assistant:other_1".to_string(),
             ],
+            &[DesktopChatQuoteInputDto {
+                message_id: Some(7),
+                role: Some("assistant".to_string()),
+                author_label: Some("Gemini".to_string()),
+                text: "Đoạn trích kiểm thử".to_string(),
+            }],
         );
 
         let ctx = ctx_opt.expect("context should be present");
@@ -2175,14 +2664,17 @@ mod tests {
         assert!(ctx.contains("Thiết kế kiến trúc"));
         assert!(ctx.contains("Dùng SQLite WAL cho chat"));
         assert!(ctx.contains("WAL tối ưu đọc/ghi song song."));
-        assert_eq!(atts.len(), 4);
-        assert_eq!(atts[0].kind, "file_ref");
-        assert_eq!(atts[0].relative_path, "src/main.rs:5-12");
-        assert_eq!(atts[0].file_name, "main.rs");
-        assert_eq!(atts[1].relative_path, "src/main.rs:42");
-        assert_eq!(atts[2].relative_path, "src/main.rs:10-25");
-        assert_eq!(atts[3].kind, "thread_ref");
-        assert_eq!(atts[3].relative_path, "assistant:other_1");
+        assert_eq!(atts.len(), 5);
+        assert_eq!(atts[0].kind, "quote_ref");
+        assert_eq!(atts[0].relative_path, "msg:7");
+        assert_eq!(atts[0].caption.as_deref(), Some("Đoạn trích kiểm thử"));
+        assert_eq!(atts[1].kind, "file_ref");
+        assert_eq!(atts[1].relative_path, "src/main.rs:5-12");
+        assert_eq!(atts[1].file_name, "main.rs");
+        assert_eq!(atts[2].relative_path, "src/main.rs:42");
+        assert_eq!(atts[3].relative_path, "src/main.rs:10-25");
+        assert_eq!(atts[4].kind, "thread_ref");
+        assert_eq!(atts[4].relative_path, "assistant:other_1");
 
         let _ = fs::remove_dir_all(&tmp);
     }

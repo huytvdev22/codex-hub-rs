@@ -148,6 +148,10 @@ impl HubSelfBuiltinTools {
                         "[[CALL]]{\"name\":\"hub_control\",\"arguments\":{\"action\":\"list_mcp\"}}[[/CALL]]",
                         "[[CALL]]{\"name\":\"hub_control\",\"arguments\":{\"action\":\"list_skills\"}}[[/CALL]]"
                     ],
+                    "desktopChatShortcuts": [
+                        "Bôi đen văn bản trong tin nhắn Chat -> Trích dẫn (⌘L / Ctrl+L) để gắn multi-quote vào ô nhập và nhảy lại tin nhắn gốc.",
+                        "Bôi đen văn bản trong tin nhắn Chat -> Hỏi bên lề / Side Question (⌘E / Ctrl+E) để hỏi nhanh text-only ở chế độ tạm thời (ephemeral), ưu tiên profile rảnh và có thể đưa vào chat chính hoặc mở thành hội thoại mới."
+                    ],
                     "note": "Gọi hub_help(topic) để xem chi tiết từng chủ đề, hoặc hub_control(action) để thao tác trực tiếp trên Codex Hub."
                 })
             }

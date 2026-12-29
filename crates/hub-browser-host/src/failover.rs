@@ -217,6 +217,50 @@ impl ProfileFailoverCoordinator {
         preferred_profiles: Option<&HashSet<String>>,
         now_ms: u64,
     ) -> Result<InitialProfileResolution, HubError> {
+        self.resolve_initial_profile_internal(
+            provider,
+            model_slug,
+            explicit_profile_id,
+            sticky_profile_id,
+            preferred_profiles,
+            false,
+            now_ms,
+        )
+    }
+
+    /// Chọn profile khả dụng đầu lượt, luôn ưu tiên profile đang rảnh (`in_flight == 0`)
+    /// ngay cả khi công tắc `load_balance` toàn cục đang tắt (dùng cho Side Question song song).
+    pub fn resolve_initial_profile_preferring_idle(
+        &self,
+        provider: ProviderId,
+        model_slug: &str,
+        explicit_profile_id: Option<&str>,
+        sticky_profile_id: Option<&str>,
+        preferred_profiles: Option<&HashSet<String>>,
+        now_ms: u64,
+    ) -> Result<InitialProfileResolution, HubError> {
+        self.resolve_initial_profile_internal(
+            provider,
+            model_slug,
+            explicit_profile_id,
+            sticky_profile_id,
+            preferred_profiles,
+            true,
+            now_ms,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_initial_profile_internal(
+        &self,
+        provider: ProviderId,
+        model_slug: &str,
+        explicit_profile_id: Option<&str>,
+        sticky_profile_id: Option<&str>,
+        preferred_profiles: Option<&HashSet<String>>,
+        prefer_idle: bool,
+        now_ms: u64,
+    ) -> Result<InitialProfileResolution, HubError> {
         if let Some(explicit) = explicit_profile_id.map(str::trim).filter(|s| !s.is_empty()) {
             let id = explicit.to_ascii_lowercase();
             return Ok(InitialProfileResolution {
@@ -246,7 +290,7 @@ impl ProfileFailoverCoordinator {
             .filter(|s| !s.is_empty());
 
         let settings = self.settings();
-        let lb_enabled = settings.allows_load_balance(provider);
+        let lb_enabled = prefer_idle || settings.allows_load_balance(provider);
         if let Some(sticky) = &sticky_clean {
             if eligible_ids.iter().any(|id| id == sticky) {
                 if !lb_enabled {
@@ -714,6 +758,48 @@ mod tests {
             .resolve_initial_profile(ProviderId::Gemini, "auto", None, None, 2_000)
             .expect("pick");
         assert_eq!(picked.profile_id.as_deref(), Some("p1"));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn prefers_idle_profile_even_when_load_balance_is_disabled() {
+        let tmp = std::env::temp_dir().join(format!("codex-hub-prefer-idle-{}", Uuid::new_v4()));
+        let profiles = ProfileStore::new(&tmp);
+        let limits = LimitStore::new(&tmp);
+        profiles
+            .create_profile(ProviderId::Gemini, "p1", None)
+            .expect("p1");
+        profiles
+            .create_profile(ProviderId::Gemini, "p2", None)
+            .expect("p2");
+        let coord = ProfileFailoverCoordinator::new(
+            profiles,
+            limits,
+            FailoverSettings {
+                auto_switch_on_quota: true,
+                auto_switch_on_auth: true,
+                load_balance: false,
+                auto_switch_providers: Vec::new(),
+                load_balance_providers: Vec::new(),
+            },
+        );
+        let _busy = coord.acquire_in_flight(ProviderId::Gemini, "p1", "auto");
+        let default_pick = coord
+            .resolve_initial_profile(ProviderId::Gemini, "auto", None, None, 1_000)
+            .expect("default pick");
+        assert_eq!(default_pick.profile_id.as_deref(), Some("p1"));
+
+        let idle_pick = coord
+            .resolve_initial_profile_preferring_idle(
+                ProviderId::Gemini,
+                "auto",
+                None,
+                None,
+                None,
+                1_000,
+            )
+            .expect("idle pick");
+        assert_eq!(idle_pick.profile_id.as_deref(), Some("p2"));
         let _ = fs::remove_dir_all(&tmp);
     }
 }

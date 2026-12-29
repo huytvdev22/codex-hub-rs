@@ -143,6 +143,7 @@ Mặc định bind tại `http://127.0.0.1:17841` (các endpoint `/admin/*` bả
 - `GET/PUT /admin/settings`, `GET/PUT /admin/ui-state` *(lưu & phát SSE `ui_state_updated` đồng bộ UI `0ms`)*
 - `GET /admin/assistant/events` *(SSE realtime: snapshot, turn, focus, steps, tool, attachment, `async_job_updated`, `ui_state_updated`)*
 - `GET /admin/models`, `/admin/limits`, `/admin/browsers`, `/admin/profiles/*` *(kể cả export/import `.codexprofiles` dạng `application/octet-stream`)*
+- `POST /admin/assistant/chat/send` *(SSE, hỗ trợ `quotes` `quote_ref`)*, `POST /admin/assistant/side-question` *(SSE ephemeral, text-only, ưu tiên profile rảnh)*, `POST /admin/assistant/side-question/promote` *(lưu thành thread mới trong `assistant.db`)*
 - `GET/PUT /admin/mcp/system` (`hub_media`, `hub_web`, `hub_self`), `/admin/mcp/*` (kể cả OAuth2 PKCE), `/admin/skills/*`
 - `WebSocket` PTY Terminal cho dự án trên Desktop Side Pane
 

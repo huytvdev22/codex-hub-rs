@@ -101,6 +101,10 @@ styles/
 - **Cột trái (ẩn/hiện bằng `⌘B / Ctrl+B`):** tìm kiếm FTS5, tạo Draft Chat (`+`), gom nhóm theo Project (chuột phải `ProjectContextMenu`) và danh sách thread (chuột phải `ThreadContextMenu`).
 - **Luồng tin nhắn (`max-width: 820px`, lazy load `before_id`):** Assistant phẳng không khung hộp, Unified Stepper Timeline, Markdown đầy đủ (bảng cuộn ngang, copy code, mention chip `@file:L1-L2`).
 - **Composer 1 hàng:** đính kèm ảnh/tệp, chọn Model & Thinking theo năng lực backend (`supported_reasoning_levels`), chế độ Temporary/Saved chat, palette `/`, `@`, `$`, hàng đợi `Queue`/`Steer`.
+- **Trích dẫn (`Quote ⌘L`) & Hỏi bên lề (`Side Question ⌘E`):**
+  - Bôi đen văn bản `>= 2` ký tự trong tin nhắn Chat hiện thanh pill nổi **`Trích dẫn ⌘L | Hỏi bên lề ⌘E`** (render qua portal, tích hợp đồng bộ vào `DesktopContextMenu`).
+  - **Multi-Quote (`⌘L`):** xếp tối đa 5 **Quote Pill 1 dòng** (`.chat-quote-pill` gọn kiểu `❝ Đoạn trích ngắn...`, hover hiện `.chat-quote-preview-popover` xem đầy đủ, bấm nhảy tới tin nhắn gốc, nút `×` gỡ) cùng hàng với các chip `@file`/`@thread`/`$skill` trong `.chat-chips-row`; lưu `kind = "quote_ref"` và hiển thị pill 1 dòng gọn trong bong bóng User (bấm để cuộn & highlight tin gốc).
+  - **Floating Side Question Drawer (`⌘E`):** khung nổi góc trên-phải `min(400px, calc(100% - 28px))`, có badge `Tạm thời`, bộ chọn nhanh Model riêng (nhớ `localStorage`), khối quote gốc thu gọn/mở rộng, hỏi bồi multi-turn, nút Dừng riêng, và 3 hành động dưới câu trả lời (`Sao chép`, `Đưa vào chat chính`, `Mở thành hội thoại`).
 - **Right Side Pane:** mặc định ẩn; gồm 3 tab **`Files`** (lazy-load cây thư mục + `FileContextMenu`), **`Changes`** (tách biệt thay đổi bởi phiên chat vs Git repo) và **`Terminal`** (PTY thật qua `xterm.js` + WebSocket, hỗ trợ bộ gõ Tiếng Việt & menu chuột phải `Copy`/`Paste`/`Clear`).
 
 ### 5.2. **Monitor**

@@ -797,6 +797,11 @@ export const hubApi = {
       method: "POST",
       body: JSON.stringify(payload ?? {}),
     }),
+  promoteSideQuestion: (payload: PromoteSideQuestionPayload) =>
+    request<AssistantThread>("/admin/assistant/side-question/promote", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
   listProjects: () => request<{ object: string; data: AssistantProjectItem[] }>("/admin/projects"),
   createProject: (payload: { name?: string; rootPath: string; defaultModel?: string | null }) =>
     request<AssistantProjectItem>("/admin/projects", {
@@ -1369,6 +1374,7 @@ export interface AssistantMessageItem {
     skillNames: string[];
     referencedFiles?: string[];
     referencedThreads?: string[];
+    quotes?: DesktopChatQuoteInput[];
   } | null;
 }
 
@@ -1376,6 +1382,13 @@ export interface DesktopImageInput {
   name: string;
   mimeType?: string | null;
   dataUrl: string;
+}
+
+export interface DesktopChatQuoteInput {
+  messageId?: number | null;
+  role?: string | null;
+  authorLabel?: string | null;
+  text: string;
 }
 
 export interface DesktopChatSendPayload {
@@ -1388,6 +1401,54 @@ export interface DesktopChatSendPayload {
   projectId?: string | null;
   referencedFiles?: string[];
   referencedThreads?: string[];
+  quotes?: DesktopChatQuoteInput[];
+}
+
+export interface SideQuestionTurnItem {
+  role: "user" | "assistant";
+  content: string;
+}
+
+export interface DesktopSideQuestionPayload {
+  threadId?: string | null;
+  anchorMessageId?: number | null;
+  selectedText: string;
+  question: string;
+  model?: string | null;
+  reasoningEffort?: string | null;
+  history?: SideQuestionTurnItem[];
+}
+
+export interface DesktopSideQuestionFinalEvent {
+  turnId: string;
+  content: string;
+  model: string;
+  reasoningEffort: string;
+  workedMs: number;
+  inputTokens?: number | null;
+  outputTokens?: number | null;
+  generationMs?: number | null;
+  outputTokensPerSec?: number | null;
+}
+
+export interface DesktopSideQuestionStreamCallbacks {
+  onMeta?: (meta: { turnId: string }) => void;
+  onPhase?: (ev: { phase: string; label: string }) => void;
+  onFinal?: (res: DesktopSideQuestionFinalEvent) => void;
+  onError?: (message: string) => void;
+}
+
+export interface PromoteSideQuestionPayload {
+  parentThreadId?: string | null;
+  projectId?: string | null;
+  anchorMessageId?: number | null;
+  anchorAuthorLabel?: string | null;
+  anchorRole?: string | null;
+  selectedText: string;
+  title?: string | null;
+  model?: string | null;
+  reasoningEffort?: string | null;
+  turns: SideQuestionTurnItem[];
 }
 
 export interface DesktopChatFinalEvent {
@@ -1952,6 +2013,82 @@ export function subscribeDashboardEvents(
     }
   };
   void run();
+}
+
+/**
+ * Gửi câu hỏi bên lề (`Side Question`) qua SSE `POST /admin/assistant/side-question`.
+ * Luôn chạy text-only và ephemeral trên backend để không làm bẩn luồng chính hay Web Recents.
+ */
+export async function streamAssistantSideQuestion(
+  payload: DesktopSideQuestionPayload,
+  callbacks: DesktopSideQuestionStreamCallbacks,
+  signal?: AbortSignal,
+): Promise<void> {
+  const { baseUrl, controlToken } = await ensureGatewayInfo();
+  const headers: Record<string, string> = {
+    "content-type": "application/json",
+    accept: "text/event-stream",
+  };
+  if (controlToken) headers.authorization = `Bearer ${controlToken}`;
+
+  const resp = await fetch(`${baseUrl}/admin/assistant/side-question`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify(payload),
+    signal,
+  });
+  if (!resp.ok || !resp.body) {
+    let errText = `HTTP ${resp.status}`;
+    try {
+      const data = await resp.json();
+      if (data?.error?.message) errText = data.error.message;
+    } catch {
+      // Giữ thông báo HTTP mặc định.
+    }
+    throw new Error(errText);
+  }
+
+  const reader = resp.body.getReader();
+  const onAbort = () => {
+    void reader.cancel().catch(() => undefined);
+  };
+  signal?.addEventListener("abort", onAbort, { once: true });
+  const decoder = new TextDecoder();
+  let buffer = "";
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const parsed = parseSseFrames(buffer);
+      buffer = parsed.rest;
+      for (const frame of parsed.frames) {
+        try {
+          const obj = JSON.parse(frame.data);
+          switch (frame.event) {
+            case "meta":
+              callbacks.onMeta?.(obj);
+              break;
+            case "phase":
+              callbacks.onPhase?.(obj);
+              break;
+            case "final":
+              callbacks.onFinal?.(obj);
+              break;
+            case "error":
+              callbacks.onError?.(obj?.message ?? "Lỗi xử lý câu hỏi bên lề.");
+              break;
+            default:
+              break;
+          }
+        } catch {
+          // Bỏ qua frame lỗi cú pháp JSON.
+        }
+      }
+    }
+  } finally {
+    signal?.removeEventListener("abort", onAbort);
+  }
 }
 
 /**

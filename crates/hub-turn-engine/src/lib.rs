@@ -19,7 +19,7 @@ pub use conversation::{ConversationRegistry, ConversationTrackState, RecordConve
 pub use engine::{
     EnrichedProfileLimit, LiveTurnEvent, LiveTurnPhase, LiveTurnSnapshot, ModelsRefreshReport,
     ProfileModelScanReport, TokenUsageEstimate, TurnClientType, TurnEngineConfig,
-    TurnExecutionRequest, TurnOutcome, TurnStatusEvent, WebTurnEngine,
+    TurnExecutionOptions, TurnExecutionRequest, TurnOutcome, TurnStatusEvent, WebTurnEngine,
 };
 pub use state_stores::{
     ResponseStateRecord, ResponsesStateStore, ThreadProviderBinding, ThreadProviderBindingStore,

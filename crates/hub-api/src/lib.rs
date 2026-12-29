@@ -20,8 +20,9 @@ pub use assistant_chat_routes::{
     ROUTE_ADMIN_ASST_CHAT_STOP, ROUTE_ADMIN_ASST_EVENTS, ROUTE_ADMIN_ASST_MEDIA,
     ROUTE_ADMIN_ASST_MEMORY_REMEMBER, ROUTE_ADMIN_ASST_MEMORY_SEARCH, ROUTE_ADMIN_ASST_SCHEDULES,
     ROUTE_ADMIN_ASST_SCHEDULE_ITEM, ROUTE_ADMIN_ASST_SCHEDULE_RUN,
-    ROUTE_ADMIN_ASST_SCHEDULE_TOGGLE, ROUTE_ADMIN_ASST_THREAD_CREATE, ROUTE_ADMIN_ASST_THREAD_FORK,
-    ROUTE_ADMIN_ASST_THREAD_MESSAGES, ROUTE_ADMIN_ASST_THREAD_PATCH,
+    ROUTE_ADMIN_ASST_SCHEDULE_TOGGLE, ROUTE_ADMIN_ASST_SIDE_QUESTION,
+    ROUTE_ADMIN_ASST_SIDE_QUESTION_PROMOTE, ROUTE_ADMIN_ASST_THREAD_CREATE,
+    ROUTE_ADMIN_ASST_THREAD_FORK, ROUTE_ADMIN_ASST_THREAD_MESSAGES, ROUTE_ADMIN_ASST_THREAD_PATCH,
 };
 use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::{header, StatusCode};
@@ -617,6 +618,14 @@ pub fn build_router(state: ApiAppState) -> Router {
         .route(
             ROUTE_ADMIN_ASST_CHAT_STOP,
             post(assistant_chat_routes::admin_assistant_chat_stop),
+        )
+        .route(
+            ROUTE_ADMIN_ASST_SIDE_QUESTION,
+            post(assistant_chat_routes::admin_assistant_side_question),
+        )
+        .route(
+            ROUTE_ADMIN_ASST_SIDE_QUESTION_PROMOTE,
+            post(assistant_chat_routes::admin_promote_side_question),
         )
         .route(
             ROUTE_ADMIN_ASST_MEDIA,
@@ -3482,6 +3491,104 @@ mod tests {
         assert!(!list_text.contains("SUPER_SECRET_ACCESS_ABC"));
         assert!(!list_text.contains("SUPER_SECRET_REFRESH_DEF"));
         assert!(!list_text.contains("SUPER_SECRET_CLIENT_XYZ"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn side_question_and_promote_routes_work_end_to_end() {
+        let tmp =
+            std::env::temp_dir().join(format!("codex-hub-side-q-api-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&tmp).unwrap();
+        let app = setup_router(&tmp);
+
+        let sse_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/admin/assistant/side-question")
+                    .header(header::AUTHORIZATION, "Bearer test-control-token-123456")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "selectedText": "write-through cache",
+                            "question": "Giải thích ngắn gọn giúp mình",
+                            "model": "gemini/auto",
+                            "history": []
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sse_resp.status(), StatusCode::OK);
+        let sse_bytes = axum::body::to_bytes(sse_resp.into_body(), 1024 * 256)
+            .await
+            .unwrap();
+        let sse_text = String::from_utf8_lossy(&sse_bytes);
+        assert!(sse_text.contains("event: meta"));
+        assert!(sse_text.contains("event: final"));
+        assert!(sse_text.contains("Xin chào từ hub-api!"));
+
+        let promote_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/admin/assistant/side-question/promote")
+                    .header(header::AUTHORIZATION, "Bearer test-control-token-123456")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "selectedText": "write-through cache",
+                            "anchorAuthorLabel": "Gemini",
+                            "anchorRole": "assistant",
+                            "model": "gemini/auto",
+                            "turns": [
+                                { "role": "user", "content": "Giải thích ngắn gọn" },
+                                { "role": "assistant", "content": "Write-through ghi đồng thời vào cache và DB." }
+                            ]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(promote_resp.status(), StatusCode::OK);
+        let promo_bytes = axum::body::to_bytes(promote_resp.into_body(), 1024 * 64)
+            .await
+            .unwrap();
+        let promo_json: serde_json::Value = serde_json::from_slice(&promo_bytes).unwrap();
+        let new_tid = promo_json["threadId"].as_str().expect("threadId");
+
+        let msgs_resp = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!("/admin/assistant/threads/{new_tid}/messages"))
+                    .header(header::AUTHORIZATION, "Bearer test-control-token-123456")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(msgs_resp.status(), StatusCode::OK);
+        let msgs_bytes = axum::body::to_bytes(msgs_resp.into_body(), 1024 * 64)
+            .await
+            .unwrap();
+        let msgs_json: serde_json::Value = serde_json::from_slice(&msgs_bytes).unwrap();
+        let data = msgs_json["data"].as_array().expect("data");
+        assert_eq!(data.len(), 2);
+        assert_eq!(data[0]["role"], "user");
+        assert!(data[0]["attachments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["kind"] == "quote_ref"));
+        assert_eq!(data[1]["role"], "assistant");
 
         let _ = fs::remove_dir_all(&tmp);
     }

@@ -6,6 +6,7 @@ import {
   ListEnd,
   MoreHorizontal,
   Pencil,
+  Quote,
   Trash2,
 } from "lucide-react";
 
@@ -13,6 +14,7 @@ export interface QueuedChatMessageItem {
   id: string;
   text: string;
   imageCount: number;
+  quoteCount?: number;
   createdAtMs: number;
 }
 
@@ -77,6 +79,12 @@ export function ChatQueueBar({
                 <span className="chat-queue-img-badge">
                   <ImageIcon size={11} />
                   <span>{item.imageCount}</span>
+                </span>
+              )}
+              {(item.quoteCount ?? 0) > 0 && (
+                <span className="chat-queue-img-badge">
+                  <Quote size={10} />
+                  <span>{item.quoteCount}</span>
                 </span>
               )}
             </div>

@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { Copy, ExternalLink, Link2 } from "lucide-react";
+import { Copy, ExternalLink, Link2, MessageSquarePlus, Quote } from "lucide-react";
 import { openExternalUrl } from "../lib/api";
 
 const EDITABLE_INPUT_TYPES = new Set([
@@ -45,11 +45,19 @@ function getSafeExternalHref(target: EventTarget | null): string | null {
   return null;
 }
 
+interface ChatSelectionContext {
+  messageId: number;
+  role: string;
+  authorLabel: string;
+  text: string;
+}
+
 interface DesktopMenuState {
   x: number;
   y: number;
   href: string | null;
   selectedText: string | null;
+  chatSelection: ChatSelectionContext | null;
 }
 
 export function DesktopContextMenu({
@@ -90,12 +98,33 @@ export function DesktopContextMenu({
         }
       }
 
+      let chatSelection: ChatSelectionContext | null = null;
+      if (selectedText && e.target instanceof Element) {
+        const row = e.target.closest(".chat-messages .chat-msg-row[data-msg-id]") as HTMLElement | null;
+        if (row) {
+          const msgId = Number(row.getAttribute("data-msg-id"));
+          if (Number.isFinite(msgId) && msgId > 0) {
+            const role = row.getAttribute("data-msg-role") || "assistant";
+            const authorLabel =
+              row.getAttribute("data-msg-author") || (role === "user" ? "You" : "Assistant");
+            chatSelection = {
+              messageId: msgId,
+              role,
+              authorLabel,
+              text: selectedText.trim(),
+            };
+          }
+        }
+      }
+
       if (href || selectedText) {
+        window.dispatchEvent(new CustomEvent("codex-hub:context-menu-opened"));
         setMenu({
           x: e.clientX,
           y: e.clientY,
           href,
           selectedText,
+          chatSelection,
         });
       } else {
         setMenu(null);
@@ -210,6 +239,60 @@ export function DesktopContextMenu({
       )}
 
       {menu.href && menu.selectedText && <div className="thread-ctx-sep" />}
+
+      {menu.chatSelection && (
+        <>
+          <button
+            type="button"
+            role="menuitem"
+            className="thread-ctx-item"
+            onClick={() => {
+              const detail = menu.chatSelection;
+              setMenu(null);
+              if (detail) {
+                window.dispatchEvent(
+                  new CustomEvent("codex-hub:chat-selection-action", {
+                    detail: { kind: "quote", ...detail },
+                  }),
+                );
+              }
+            }}
+          >
+            <span className="thread-ctx-item-left">
+              <Quote size={14} />
+              <span>{isVi ? "Trích dẫn" : "Quote"}</span>
+            </span>
+            <span className="chat-muted mono" style={{ fontSize: 11 }}>
+              {/Mac/i.test(navigator.platform || navigator.userAgent) ? "⌘L" : "Ctrl+L"}
+            </span>
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            className="thread-ctx-item"
+            onClick={() => {
+              const detail = menu.chatSelection;
+              setMenu(null);
+              if (detail) {
+                window.dispatchEvent(
+                  new CustomEvent("codex-hub:chat-selection-action", {
+                    detail: { kind: "side-question", ...detail },
+                  }),
+                );
+              }
+            }}
+          >
+            <span className="thread-ctx-item-left">
+              <MessageSquarePlus size={14} />
+              <span>{isVi ? "Hỏi bên lề" : "Side Question"}</span>
+            </span>
+            <span className="chat-muted mono" style={{ fontSize: 11 }}>
+              {/Mac/i.test(navigator.platform || navigator.userAgent) ? "⌘E" : "Ctrl+E"}
+            </span>
+          </button>
+          <div className="thread-ctx-sep" />
+        </>
+      )}
 
       {menu.selectedText && (
         <button

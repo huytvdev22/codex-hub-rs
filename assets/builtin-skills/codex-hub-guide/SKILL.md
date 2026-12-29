@@ -29,6 +29,7 @@ Dùng skill này khi người dùng hỏi về trạng thái, cách hoạt độ
 - **Quan sát ảnh cục bộ:** dùng `view_image` (PNG/JPEG/WebP/GIF, tối đa 8 MiB) hoặc `assistant_send_photo` kèm `sendToModel: true` để nạp ảnh vào lượt `[[RESULT]]` kế tiếp (ảnh chỉ gửi đúng 1 bước, không lặp lại các bước sau).
 - **Thứ tự ưu tiên 4 tầng Skills:** `~/CodexAssistant/skills/` > `~/.codex-hub/skills/` > `extra_dirs` > `~/.codex/skills/` (và `builtin-skills/` thấp nhất). **Không** sửa `~/.codex-hub/builtin-skills/` vì sẽ bị ghi đè khi cập nhật app; muốn ghi đè hãy tạo skill cùng tên trong `~/.codex-hub/skills/` bằng `skill_manage`.
 - **Skill theo dự án:** tự nhận diện `.agents/skills`, `.agent/skills`, `.claude/skills` khi mở dự án trong Chat.
+- **Trích dẫn & Hỏi bên lề trong Desktop Chat:** Bôi đen đoạn văn bản trong bất kỳ tin nhắn nào sẽ hiện thanh nổi **`Trích dẫn ⌘L` (`Ctrl+L`)** (multi-quote tối đa 5 đoạn, lưu `quote_ref` bền vững & bấm nhảy tới tin gốc) và **`Hỏi bên lề / Side Question ⌘E` (`Ctrl+E`)** (khung nổi bên phải chạy text-only, luôn ép chế độ tạm thời ephemeral, ưu tiên profile rảnh, hỗ trợ chọn model riêng, multi-turn, đưa vào chat chính hoặc mở thành hội thoại mới).
 
 ## Mẫu `[[CALL]]` nhanh
 - Xem tổng quan runtime: `[[CALL]]{"name":"hub_help","arguments":{"topic":"overview"}}[[/CALL]]`

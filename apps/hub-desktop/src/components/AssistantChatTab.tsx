@@ -56,6 +56,7 @@ import {
   AssistantThread,
   AsyncJobItem,
   ChatAttachmentItem,
+  DesktopChatQuoteInput,
   DesktopImageInput,
   fetchAssistantMediaBlobUrl,
   GitDiffFileItem,
@@ -67,6 +68,7 @@ import {
   SkillsSnapshot,
   StepChecklistItem,
   streamAssistantChat,
+  streamAssistantSideQuestion,
   subscribeAssistantEvents,
   ToolExecutionEventItem,
   UsageFooterSettings,
@@ -81,6 +83,15 @@ import {
 } from "./ChatCommandPalette";
 import { ChatMessageNavigator, ChatTurnAnchor } from "./ChatMessageNavigator";
 import { ChatQueueBar } from "./ChatQueueBar";
+import { ChatSelectionToolbar, ChatTextSelectionPayload } from "./ChatSelectionToolbar";
+import { CompactQuotePill } from "./CompactQuotePill";
+import {
+  loadSavedSideQuestionModel,
+  saveSideQuestionModel,
+  SideQuestionMessage,
+  SideQuestionPanel,
+  SideQuestionSessionState,
+} from "./SideQuestionPanel";
 import {
   buildDollarMentionEntries,
   DollarMentionEntry,
@@ -134,8 +145,16 @@ interface LiveTurnState {
 
 const PAGE_SIZE = 30;
 const MAX_IMAGES = 4;
+const MAX_QUOTES = 5;
+const MAX_QUOTE_TEXT_CHARS = 2400;
 const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
 const VALID_EFFORTS = new Set(["", "low", "medium", "high", "xhigh"]);
+
+function parseQuoteMessageId(relPath?: string | null): number | null {
+  if (!relPath || !relPath.startsWith("msg:")) return null;
+  const num = Number(relPath.slice(4));
+  return Number.isFinite(num) && num > 0 ? num : null;
+}
 
 function formatRelativeTime(tsMs: number, isVi: boolean): string {
   const diffSec = Math.max(0, Math.floor((Date.now() - tsMs) / 1000));
@@ -430,6 +449,7 @@ const MessageRow = memo(function MessageRow({
   onForkFromMessage,
   onViewChanges,
   onResumeCheckpoint,
+  onJumpToMessage,
 }: {
   m: AssistantMessageItem;
   isLastAssistant: boolean;
@@ -455,6 +475,7 @@ const MessageRow = memo(function MessageRow({
   onForkFromMessage: (messageId: number) => void;
   onViewChanges: (opts?: { scope?: "session" | "git"; files?: string[] }) => void;
   onResumeCheckpoint?: (threadId: string) => void;
+  onJumpToMessage?: (msgId: number) => void;
 }) {
   const { lang, t } = useI18n();
   const isVi = lang === "vi";
@@ -589,12 +610,35 @@ const MessageRow = memo(function MessageRow({
   };
 
   if (isUser) {
+    const quoteAtts = (m.attachments ?? []).filter((a) => a.kind === "quote_ref");
+    const otherAtts = (m.attachments ?? []).filter((a) => a.kind !== "quote_ref");
+    const userAuthorLabel = isVi ? "Bạn" : "You";
     return (
       <div
         className={`chat-msg-row user${isHighlighted ? " is-highlighted" : ""}`}
         data-msg-id={m.id}
+        data-msg-role="user"
+        data-msg-author={userAuthorLabel}
       >
         <div className="chat-user-bubble">
+          {quoteAtts.length > 0 && (
+            <div className="chat-bubble-quote-pills">
+              {quoteAtts.map((qa, idx) => {
+                const targetMsgId = parseQuoteMessageId(qa.relativePath);
+                const excerpt = qa.caption || "";
+                if (!excerpt.trim()) return null;
+                return (
+                  <CompactQuotePill
+                    key={`q-${idx}-${qa.relativePath}`}
+                    text={excerpt}
+                    messageId={targetMsgId}
+                    onJump={onJumpToMessage}
+                    jumpLabel={t("assistant.chat.jumpToQuoted")}
+                  />
+                );
+              })}
+            </div>
+          )}
           <div
             className={`chat-user-text${isLongUserMsg && !userExpanded ? " collapsed" : ""}`}
           >
@@ -652,9 +696,9 @@ const MessageRow = memo(function MessageRow({
             </button>
           )}
 
-          {m.attachments && m.attachments.length > 0 && (
+          {otherAtts.length > 0 && (
             <div className="chat-att-grid">
-              {m.attachments.map((att, idx) => (
+              {otherAtts.map((att, idx) => (
                 <MediaAttachment
                   key={`${att.relativePath || att.fileName}-${idx}`}
                   att={att}
@@ -668,7 +712,7 @@ const MessageRow = memo(function MessageRow({
             </div>
           )}
 
-          {m.sendStatus === "sending" && m.attachments && m.attachments.length > 0 && (
+          {m.sendStatus === "sending" && otherAtts.length > 0 && (
             <div className="chat-img-uploading-hint">
               <Loader2 size={12} className="spin" />
               <span>{isVi ? "Đang tải ảnh lên..." : "Uploading image(s)..."}</span>
@@ -739,6 +783,8 @@ const MessageRow = memo(function MessageRow({
     <div
       className={`chat-msg-row assistant${isHighlighted ? " is-highlighted" : ""}`}
       data-msg-id={m.id}
+      data-msg-role="assistant"
+      data-msg-author={m.model || "Assistant"}
     >
       <div className="chat-assistant-row">
         <div className="chat-assistant-head">
@@ -1344,6 +1390,17 @@ export function AssistantChatTab({
   const [referencedThreads, setReferencedThreads] = useState<
     Array<{ threadId: string; title: string; messageCount: number }>
   >([]);
+  const [pendingQuotes, setPendingQuotes] = useState<DesktopChatQuoteInput[]>([]);
+  const [sideSessionsByThread, setSideSessionsByThread] = useState<
+    Record<string, SideQuestionSessionState>
+  >({});
+  const sideSessionsRef = useRef<Record<string, SideQuestionSessionState>>({});
+  sideSessionsRef.current = sideSessionsByThread;
+  const sideAbortByThreadRef = useRef<Map<string, AbortController>>(new Map());
+  const [sideQuestionModel, setSideQuestionModel] = useState<string>(() =>
+    loadSavedSideQuestionModel(),
+  );
+  const [promotingSide, setPromotingSide] = useState(false);
   const [projectFilesCache, setProjectFilesCache] = useState<ProjectTreeEntry[]>([]);
   const [projectFilesTruncated, setProjectFilesTruncated] = useState(false);
   const [remoteContextFiles, setRemoteContextFiles] = useState<ProjectTreeEntry[] | null>(null);
@@ -1713,6 +1770,7 @@ export function AssistantChatTab({
     skills: string[];
     referencedFiles: string[];
     referencedThreads: string[];
+    quotes: DesktopChatQuoteInput[];
     createdAtMs: number;
   };
   const [queuedByThread, setQueuedByThread] = useState<Record<string, QueuedDraft[]>>({});
@@ -1830,6 +1888,376 @@ export function AssistantChatTab({
       }, 1250);
     }
   }, [releaseInitialScrollLock]);
+
+  const sideSessionKey = activeThreadId ?? "__draft__";
+  const activeSideSession = sideSessionsByThread[sideSessionKey] ?? null;
+
+  const appendQuoteDraft = useCallback(
+    (item: DesktopChatQuoteInput) => {
+      const cleanText = item.text.trim();
+      if (!cleanText) return;
+      const clippedText =
+        cleanText.length > MAX_QUOTE_TEXT_CHARS
+          ? `${cleanText.slice(0, MAX_QUOTE_TEXT_CHARS)}...`
+          : cleanText;
+      setPendingQuotes((prev) => {
+        const dup = prev.some(
+          (q) => (q.messageId ?? null) === (item.messageId ?? null) && q.text === clippedText,
+        );
+        if (dup) return prev;
+        if (prev.length >= MAX_QUOTES) {
+          notify(t("assistant.chat.quoteLimit"));
+          return prev;
+        }
+        return [
+          ...prev,
+          {
+            messageId: item.messageId ?? null,
+            role: item.role ?? "assistant",
+            authorLabel:
+              item.authorLabel ||
+              (item.role === "user"
+                ? t("assistant.chat.quoteFromYou")
+                : t("assistant.chat.quoteFromAssistant")),
+            text: clippedText,
+          },
+        ];
+      });
+      window.setTimeout(() => textareaRef.current?.focus(), 20);
+    },
+    [notify, t],
+  );
+
+  const handleChatQuoteSelection = useCallback(
+    (sel: ChatTextSelectionPayload) => {
+      appendQuoteDraft({
+        messageId: sel.messageId,
+        role: sel.role,
+        authorLabel: sel.authorLabel,
+        text: sel.text,
+      });
+    },
+    [appendQuoteDraft],
+  );
+
+  const handleChatSideQuestionSelection = useCallback(
+    (sel: ChatTextSelectionPayload) => {
+      const key = activeThreadIdRef.current ?? "__draft__";
+      setSideSessionsByThread((prev) => {
+        const existing = prev[key];
+        const sameAnchor =
+          existing &&
+          existing.anchorMessageId === sel.messageId &&
+          existing.selectedText === sel.text;
+        if (sameAnchor) {
+          return {
+            ...prev,
+            [key]: {
+              ...existing,
+              collapsed: false,
+              focusSeq: existing.focusSeq + 1,
+            },
+          };
+        }
+        // Dừng lượt cũ nếu người dùng chuyển sang đoạn trích mới.
+        const oldCtrl = sideAbortByThreadRef.current.get(key);
+        if (oldCtrl) {
+          oldCtrl.abort();
+          sideAbortByThreadRef.current.delete(key);
+        }
+        if (existing?.running && existing.turnId) {
+          void hubApi.stopAssistantChat(existing.turnId).catch(() => undefined);
+        }
+        return {
+          ...prev,
+          [key]: {
+            anchorMessageId: sel.messageId,
+            anchorRole: sel.role,
+            anchorAuthorLabel: sel.authorLabel,
+            selectedText: sel.text,
+            messages: [],
+            draft: "",
+            running: false,
+            turnId: null,
+            phase: "",
+            collapsed: false,
+            focusSeq: (existing?.focusSeq ?? 0) + 1,
+          },
+        };
+      });
+    },
+    [],
+  );
+
+  const handleChangeSideQuestionModel = useCallback((modelId: string) => {
+    setSideQuestionModel(modelId);
+    saveSideQuestionModel(modelId);
+  }, []);
+
+  const handleStopSideQuestion = useCallback(
+    (key: string) => {
+      const cur = sideSessionsRef.current[key];
+      const ctrl = sideAbortByThreadRef.current.get(key);
+      if (ctrl) {
+        ctrl.abort();
+        sideAbortByThreadRef.current.delete(key);
+      }
+      if (cur?.turnId) {
+        void hubApi.stopAssistantChat(cur.turnId).catch(() => undefined);
+      }
+      setSideSessionsByThread((prev) => {
+        const existing = prev[key];
+        if (!existing) return prev;
+        return {
+          ...prev,
+          [key]: {
+            ...existing,
+            running: false,
+            turnId: null,
+            phase: "",
+          },
+        };
+      });
+      notify(t("assistant.chat.sideQuestionStopped"));
+    },
+    [notify, t],
+  );
+
+  const handleSendSideQuestion = useCallback(
+    async (key: string, questionText: string) => {
+      const cur = sideSessionsRef.current[key];
+      const clean = questionText.trim();
+      if (!cur || !clean || cur.running) return;
+      const modelToUse =
+        sideQuestionModel || selectedModel || models[0]?.id || "gemini/auto";
+      const userMsg: SideQuestionMessage = {
+        id: `su_${Date.now()}`,
+        role: "user",
+        content: clean,
+      };
+      const historyPayload = cur.messages
+        .filter((m) => !m.error && m.content.trim().length > 0)
+        .map((m) => ({ role: m.role, content: m.content }));
+
+      setSideSessionsByThread((prev) => {
+        const existing = prev[key];
+        if (!existing) return prev;
+        return {
+          ...prev,
+          [key]: {
+            ...existing,
+            messages: [...existing.messages, userMsg],
+            draft: "",
+            running: true,
+            turnId: null,
+            phase: isVi ? "Đang gửi..." : "Submitting...",
+          },
+        };
+      });
+
+      const controller = new AbortController();
+      sideAbortByThreadRef.current.set(key, controller);
+      let receivedFinal = false;
+
+      try {
+        await streamAssistantSideQuestion(
+          {
+            threadId: key === "__draft__" ? null : key,
+            anchorMessageId: cur.anchorMessageId,
+            selectedText: cur.selectedText,
+            question: clean,
+            model: modelToUse,
+            history: historyPayload,
+          },
+          {
+            onMeta: (m) => {
+              setSideSessionsByThread((prev) => {
+                const existing = prev[key];
+                if (!existing) return prev;
+                return { ...prev, [key]: { ...existing, turnId: m.turnId } };
+              });
+            },
+            onPhase: (p) => {
+              setSideSessionsByThread((prev) => {
+                const existing = prev[key];
+                if (!existing) return prev;
+                return {
+                  ...prev,
+                  [key]: { ...existing, phase: p.label || p.phase },
+                };
+              });
+            },
+            onFinal: (res) => {
+              receivedFinal = true;
+              const aiMsg: SideQuestionMessage = {
+                id: `sa_${Date.now()}`,
+                role: "assistant",
+                content: res.content,
+                model: res.model,
+                workedMs: res.workedMs,
+                outputTokensPerSec: res.outputTokensPerSec ?? null,
+              };
+              setSideSessionsByThread((prev) => {
+                const existing = prev[key];
+                if (!existing) return prev;
+                return {
+                  ...prev,
+                  [key]: {
+                    ...existing,
+                    messages: [...existing.messages, aiMsg],
+                    running: false,
+                    turnId: null,
+                    phase: "",
+                  },
+                };
+              });
+            },
+            onError: (errMsg) => {
+              const errItem: SideQuestionMessage = {
+                id: `se_${Date.now()}`,
+                role: "assistant",
+                content: "",
+                error: errMsg,
+              };
+              setSideSessionsByThread((prev) => {
+                const existing = prev[key];
+                if (!existing) return prev;
+                return {
+                  ...prev,
+                  [key]: {
+                    ...existing,
+                    messages: [...existing.messages, errItem],
+                    running: false,
+                    turnId: null,
+                    phase: "",
+                  },
+                };
+              });
+              notify(t("assistant.chat.sideQuestionErr").replace("{e}", errMsg));
+            },
+          },
+          controller.signal,
+        );
+      } catch (e) {
+        if ((e as Error).name !== "AbortError") {
+          const errMsg = (e as Error).message || String(e);
+          if (!receivedFinal) {
+            setSideSessionsByThread((prev) => {
+              const existing = prev[key];
+              if (!existing) return prev;
+              return {
+                ...prev,
+                [key]: {
+                  ...existing,
+                  messages: [
+                    ...existing.messages,
+                    { id: `se_${Date.now()}`, role: "assistant", content: "", error: errMsg },
+                  ],
+                  running: false,
+                  turnId: null,
+                  phase: "",
+                },
+              };
+            });
+          }
+          notify(t("assistant.chat.sideQuestionErr").replace("{e}", errMsg));
+        }
+      } finally {
+        if (sideAbortByThreadRef.current.get(key) === controller) {
+          sideAbortByThreadRef.current.delete(key);
+        }
+        setSideSessionsByThread((prev) => {
+          const existing = prev[key];
+          if (!existing || !existing.running) return prev;
+          return {
+            ...prev,
+            [key]: { ...existing, running: false, turnId: null, phase: "" },
+          };
+        });
+      }
+    },
+    [isVi, models, notify, selectedModel, sideQuestionModel, t],
+  );
+
+  const handleCloseSideQuestion = useCallback(
+    (key: string) => {
+      const cur = sideSessionsRef.current[key];
+      const ctrl = sideAbortByThreadRef.current.get(key);
+      if (ctrl) {
+        ctrl.abort();
+        sideAbortByThreadRef.current.delete(key);
+      }
+      if (cur?.running && cur.turnId) {
+        void hubApi.stopAssistantChat(cur.turnId).catch(() => undefined);
+      }
+      setSideSessionsByThread((prev) => {
+        const next = { ...prev };
+        delete next[key];
+        return next;
+      });
+    },
+    [],
+  );
+
+  const handleInsertSideAnswerToMain = useCallback(
+    (answerText: string, modelLabel?: string | null) => {
+      appendQuoteDraft({
+        messageId: activeSideSession?.anchorMessageId ?? null,
+        role: "assistant",
+        authorLabel: modelLabel
+          ? `${t("assistant.chat.sideQuestion")} · ${modelLabel}`
+          : t("assistant.chat.sideQuestion"),
+        text: answerText,
+      });
+      notify(t("assistant.chat.insertedToMainChat"));
+    },
+    [activeSideSession?.anchorMessageId, appendQuoteDraft, notify, t],
+  );
+
+  const handlePromoteSideSession = useCallback(
+    async (key: string) => {
+      const cur = sideSessionsRef.current[key];
+      if (!cur || promotingSide) return;
+      const turns = cur.messages
+        .filter((m) => !m.error && m.content.trim().length > 0)
+        .map((m) => ({ role: m.role, content: m.content }));
+      if (turns.length === 0) return;
+      setPromotingSide(true);
+      try {
+        const modelToUse =
+          sideQuestionModel || selectedModel || models[0]?.id || "gemini/auto";
+        const created = await hubApi.promoteSideQuestion({
+          parentThreadId: key === "__draft__" ? null : key,
+          projectId: activeProjectIdRef.current ?? null,
+          anchorMessageId: cur.anchorMessageId,
+          anchorAuthorLabel: cur.anchorAuthorLabel,
+          anchorRole: cur.anchorRole,
+          selectedText: cur.selectedText,
+          model: modelToUse,
+          turns,
+        });
+        handleCloseSideQuestion(key);
+        await loadThreads();
+        setActiveThreadId(created.threadId);
+        setSidePaneFullView(false);
+        notify(t("assistant.chat.promotedOk"));
+      } catch (e) {
+        notify(t("assistant.chat.sideQuestionErr").replace("{e}", (e as Error).message));
+      } finally {
+        setPromotingSide(false);
+      }
+    },
+    [
+      handleCloseSideQuestion,
+      loadThreads,
+      models,
+      notify,
+      promotingSide,
+      selectedModel,
+      sideQuestionModel,
+      t,
+    ],
+  );
 
   useEffect(
     () => () => {
@@ -3436,6 +3864,7 @@ export function AssistantChatTab({
       skillsOverride?: string[];
       referencedFilesOverride?: string[];
       referencedThreadsOverride?: string[];
+      quotesOverride?: DesktopChatQuoteInput[];
       targetThreadOverride?: string;
       isRetry?: boolean;
     },
@@ -3445,7 +3874,14 @@ export function AssistantChatTab({
     const filesDraft = opts?.referencedFilesOverride ?? referencedFiles;
     const threadsDraft =
       opts?.referencedThreadsOverride ?? referencedThreads.map((x) => x.threadId);
-    if (!raw && imagesDraft.length === 0 && filesDraft.length === 0 && threadsDraft.length === 0) {
+    const quotesDraft = opts?.quotesOverride ?? pendingQuotes;
+    if (
+      !raw &&
+      imagesDraft.length === 0 &&
+      filesDraft.length === 0 &&
+      threadsDraft.length === 0 &&
+      quotesDraft.length === 0
+    ) {
       return;
     }
 
@@ -3476,6 +3912,7 @@ export function AssistantChatTab({
         skills: [...(opts?.skillsOverride ?? selectedSkills)],
         referencedFiles: [...filesDraft],
         referencedThreads: [...threadsDraft],
+        quotes: [...quotesDraft],
         createdAtMs: Date.now(),
       };
       manualStopThreadsRef.current.delete(targetThreadId);
@@ -3489,6 +3926,7 @@ export function AssistantChatTab({
       setPendingImages([]);
       setReferencedFiles([]);
       setReferencedThreads([]);
+      setPendingQuotes([]);
       textareaRef.current?.focus();
       return;
     }
@@ -3497,6 +3935,7 @@ export function AssistantChatTab({
     const imagesToSend = [...imagesDraft];
     const filesToSend = [...filesDraft];
     const threadsToSend = [...threadsDraft];
+    const quotesToSend = [...quotesDraft];
     const mentionedSkills = extractMentionedSkills(raw, enabledSkills);
     const skillsToSend = opts?.isRetry
       ? [...(opts.skillsOverride ?? [])]
@@ -3505,6 +3944,18 @@ export function AssistantChatTab({
         );
     const optimisticId = -Date.now();
     const optimisticAttachments: ChatAttachmentItem[] = [
+      ...quotesToSend.map((q) => ({
+        relativePath: q.messageId && q.messageId > 0 ? `msg:${q.messageId}` : "",
+        fileName:
+          q.authorLabel ||
+          (q.role === "user"
+            ? t("assistant.chat.quoteFromYou")
+            : t("assistant.chat.quoteFromAssistant")),
+        kind: "quote_ref",
+        mimeType: q.role || "assistant",
+        caption: q.text,
+        sizeBytes: q.text.length,
+      })),
       ...imagesToSend.map((img, idx) => ({
         relativePath: "",
         fileName: img.name || `image-${idx + 1}.png`,
@@ -3564,6 +4015,7 @@ export function AssistantChatTab({
         skillNames: skillsToSend,
         referencedFiles: filesToSend,
         referencedThreads: threadsToSend,
+        quotes: quotesToSend,
       },
     };
 
@@ -3639,6 +4091,7 @@ export function AssistantChatTab({
       setPendingImages([]);
       setReferencedFiles([]);
       setReferencedThreads([]);
+      setPendingQuotes([]);
     }
     setLocalLiveByThread((prev) => ({
       ...prev,
@@ -3671,6 +4124,7 @@ export function AssistantChatTab({
           projectId: activeProject?.id ?? null,
           referencedFiles: filesToSend,
           referencedThreads: threadsToSend,
+          quotes: quotesToSend,
         },
         {
           onMeta: (m) => {
@@ -3811,6 +4265,7 @@ export function AssistantChatTab({
             skillsOverride: next.skills,
             referencedFilesOverride: next.referencedFiles,
             referencedThreadsOverride: next.referencedThreads,
+            quotesOverride: next.quotes,
             targetThreadOverride: activeThreadId,
           });
         }
@@ -3837,6 +4292,7 @@ export function AssistantChatTab({
           skillsOverride: steered.skills,
           referencedFilesOverride: steered.referencedFiles,
           referencedThreadsOverride: steered.referencedThreads,
+          quotesOverride: steered.quotes,
           targetThreadOverride: activeThreadId,
         });
       }, 120);
@@ -3855,6 +4311,7 @@ export function AssistantChatTab({
         skillsOverride: head.skills,
         referencedFilesOverride: head.referencedFiles,
         referencedThreadsOverride: head.referencedThreads,
+        quotesOverride: head.quotes,
         targetThreadOverride: activeThreadId,
       });
     }, 150);
@@ -4705,6 +5162,7 @@ export function AssistantChatTab({
                       skillsOverride: payload.skillNames,
                       referencedFilesOverride: payload.referencedFiles,
                       referencedThreadsOverride: payload.referencedThreads,
+                      quotesOverride: payload.quotes,
                       targetThreadOverride: failedMsg.threadId,
                       isRetry: true,
                     });
@@ -4729,6 +5187,7 @@ export function AssistantChatTab({
                     void handleForkThread(activeThreadId, { upToMessageId: msgId });
                   }}
                   onViewChanges={handleViewChanges}
+                  onJumpToMessage={jumpToMessage}
                 />
               ))
             )}
@@ -4942,6 +5401,7 @@ export function AssistantChatTab({
                   id: q.id,
                   text: q.text,
                   imageCount: q.images.length,
+                  quoteCount: q.quotes?.length ?? 0,
                   createdAtMs: q.createdAtMs,
                 }))}
                 isVi={isVi}
@@ -4963,6 +5423,7 @@ export function AssistantChatTab({
                   }));
                   setComposerText(found.text);
                   if (found.images.length > 0) setPendingImages(found.images);
+                  if (found.quotes && found.quotes.length > 0) setPendingQuotes(found.quotes);
                   textareaRef.current?.focus();
                 }}
                 onMoveTop={(id) =>
@@ -5123,11 +5584,25 @@ export function AssistantChatTab({
                 </span>
               </div>
             )}
-            {(selectedSkills.length > 0 ||
+            {(pendingQuotes.length > 0 ||
+              selectedSkills.length > 0 ||
               pendingImages.length > 0 ||
               referencedFiles.length > 0 ||
               referencedThreads.length > 0) && (
               <div className="chat-chips-row">
+                {pendingQuotes.map((q, idx) => (
+                  <CompactQuotePill
+                    key={`qd-${idx}-${q.messageId ?? "x"}`}
+                    text={q.text}
+                    messageId={q.messageId}
+                    onJump={jumpToMessage}
+                    onRemove={() =>
+                      setPendingQuotes((prev) => prev.filter((_, i) => i !== idx))
+                    }
+                    removeLabel={t("assistant.chat.removeQuote")}
+                    jumpLabel={t("assistant.chat.jumpToQuoted")}
+                  />
+                ))}
                 {referencedFiles.map((rel) => {
                   const parsed = parseFileRefSpec(rel);
                   return (
@@ -5471,7 +5946,8 @@ export function AssistantChatTab({
                     {(composerText.trim() ||
                       pendingImages.length > 0 ||
                       referencedFiles.length > 0 ||
-                      referencedThreads.length > 0) && (
+                      referencedThreads.length > 0 ||
+                      pendingQuotes.length > 0) && (
                       <button
                         type="button"
                         className="chat-send-circle queue"
@@ -5502,7 +5978,8 @@ export function AssistantChatTab({
                       !composerText.trim() &&
                       pendingImages.length === 0 &&
                       referencedFiles.length === 0 &&
-                      referencedThreads.length === 0
+                      referencedThreads.length === 0 &&
+                      pendingQuotes.length === 0
                     }
                     onClick={() => void handleSend()}
                   >
@@ -5519,6 +5996,49 @@ export function AssistantChatTab({
         </footer>
           );
         })()}
+        <ChatSelectionToolbar
+          containerRef={messagesContainerRef}
+          isVi={isVi}
+          quoteLabel={t("assistant.chat.quote")}
+          sideQuestionLabel={t("assistant.chat.sideQuestion")}
+          onQuote={handleChatQuoteSelection}
+          onSideQuestion={handleChatSideQuestionSelection}
+        />
+        {activeSideSession && (
+          <SideQuestionPanel
+            session={activeSideSession}
+            models={models}
+            selectedModel={sideQuestionModel}
+            defaultModel={selectedModel || models[0]?.id || "gemini/auto"}
+            isVi={isVi}
+            promoting={promotingSide}
+            onChangeModel={handleChangeSideQuestionModel}
+            onChangeDraft={(val) =>
+              setSideSessionsByThread((prev) => {
+                const cur = prev[sideSessionKey];
+                if (!cur) return prev;
+                return { ...prev, [sideSessionKey]: { ...cur, draft: val } };
+              })
+            }
+            onSend={(text) => void handleSendSideQuestion(sideSessionKey, text)}
+            onStop={() => handleStopSideQuestion(sideSessionKey)}
+            onToggleCollapse={() =>
+              setSideSessionsByThread((prev) => {
+                const cur = prev[sideSessionKey];
+                if (!cur) return prev;
+                return {
+                  ...prev,
+                  [sideSessionKey]: { ...cur, collapsed: !cur.collapsed },
+                };
+              })
+            }
+            onClose={() => handleCloseSideQuestion(sideSessionKey)}
+            onJumpToAnchor={jumpToMessage}
+            onInsertToMain={handleInsertSideAnswerToMain}
+            onPromoteToThread={() => void handlePromoteSideSession(sideSessionKey)}
+            onOpenFileLink={handleOpenFileLink}
+          />
+        )}
       </section>
 
       {/* Resizer + Side Pane đa tab bên phải */}

@@ -185,6 +185,15 @@ pub enum TurnStatusEvent {
     },
 }
 
+/// Tùy chọn điều phối bổ sung cho một lượt chạy (dùng cho Side Question / Ephemeral Turn).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TurnExecutionOptions {
+    /// Ép dùng chế độ Temporary / Ephemeral Web Chat bất kể cài đặt `use_saved_chats` toàn cục.
+    pub force_ephemeral: bool,
+    /// Ưu tiên chọn profile đang rảnh (`in_flight == 0`) kể cả khi `load_balance` toàn cục đang tắt.
+    pub prefer_idle_profile: bool,
+}
+
 /// Đầu vào thực thi một turn.
 #[derive(Debug, Clone)]
 pub struct TurnExecutionRequest {
@@ -1874,6 +1883,64 @@ impl WebTurnEngine {
         req: TurnExecutionRequest,
         status_tx: Option<mpsc::Sender<TurnStatusEvent>>,
     ) -> Result<TurnOutcome, HubError> {
+        self.execute_turn_with_options(req, TurnExecutionOptions::default(), status_tx)
+            .await
+    }
+
+    /// Thực thi một turn tạm thời (ép Temporary/Incognito Web Chat và ưu tiên profile rảnh).
+    pub async fn execute_ephemeral_turn(
+        &self,
+        req: TurnExecutionRequest,
+        status_tx: Option<mpsc::Sender<TurnStatusEvent>>,
+    ) -> Result<TurnOutcome, HubError> {
+        self.execute_turn_with_options(
+            req,
+            TurnExecutionOptions {
+                force_ephemeral: true,
+                prefer_idle_profile: true,
+            },
+            status_tx,
+        )
+        .await
+    }
+
+    /// Kiểm tra nhanh xem mọi profile khả dụng cho `model_id` có đang bận chạy lượt khác hay không.
+    pub fn is_model_profile_busy(&self, model_id: &str) -> bool {
+        let (provider, model_slug) = ProviderId::from_model_identifier(model_id);
+        let preferred_profiles = self
+            .catalog
+            .get_model(&format!("{}/{}", provider.as_slug(), model_slug))
+            .ok()
+            .flatten()
+            .and_then(|e| e.reasoning_override)
+            .and_then(|eff| {
+                self.catalog
+                    .preferred_profiles_for_model(provider, &model_slug, Some(&eff))
+            });
+        let Ok(res) = self.failover.resolve_initial_profile_preferring_idle(
+            provider,
+            &model_slug,
+            None,
+            None,
+            preferred_profiles.as_ref(),
+            unix_now_ms(),
+        ) else {
+            return false;
+        };
+        let Some(pid) = res.profile_id else {
+            return false;
+        };
+        let sem = self.profile_semaphore(provider, &pid);
+        sem.available_permits() == 0
+    }
+
+    /// Thực thi một turn với tùy chọn điều phối mở rộng (`force_ephemeral`, `prefer_idle_profile`).
+    pub async fn execute_turn_with_options(
+        &self,
+        req: TurnExecutionRequest,
+        exec_opts: TurnExecutionOptions,
+        status_tx: Option<mpsc::Sender<TurnStatusEvent>>,
+    ) -> Result<TurnOutcome, HubError> {
         if self.is_draining() {
             return Err(HubError::Upstream(
                 "Gateway đang ở chế độ drain, tạm ngừng nhận turn mới".to_string(),
@@ -1988,13 +2055,23 @@ impl WebTurnEngine {
             &model_slug,
             effective_effort.as_deref(),
         );
-        let mut profile_id = self.pick_profile_for_model(
-            provider,
-            &model_slug,
-            req.explicit_profile_id.as_deref(),
-            sticky_profile,
-            preferred_profiles.as_ref(),
-        )?;
+        let mut profile_id = if exec_opts.prefer_idle_profile {
+            self.pick_profile_for_model_preferring_idle(
+                provider,
+                &model_slug,
+                req.explicit_profile_id.as_deref(),
+                sticky_profile,
+                preferred_profiles.as_ref(),
+            )?
+        } else {
+            self.pick_profile_for_model(
+                provider,
+                &model_slug,
+                req.explicit_profile_id.as_deref(),
+                sticky_profile,
+                preferred_profiles.as_ref(),
+            )?
+        };
         self.register_live_turn(
             &req.turn_id,
             provider,
@@ -2010,8 +2087,9 @@ impl WebTurnEngine {
         let mut prompt_preview_for_trace: Option<String> = None;
 
         let is_assistant = matches!(req.client_type, TurnClientType::Assistant);
-        let is_assistant_ephemeral =
-            is_assistant && req.normalized.structured_json_output && conv_key.is_none();
+        let is_assistant_ephemeral = is_assistant
+            && (exec_opts.force_ephemeral
+                || (req.normalized.structured_json_output && conv_key.is_none()));
 
         for hop in 0..max_hops {
             let _in_flight_guard =
@@ -2077,8 +2155,8 @@ impl WebTurnEngine {
                     .await;
             }
 
-            let effective_use_saved_chats =
-                self.use_saved_chats() || !hub_core::provider_supports_ephemeral_web_chat(provider);
+            let effective_use_saved_chats = (!exec_opts.force_ephemeral && self.use_saved_chats())
+                || !hub_core::provider_supports_ephemeral_web_chat(provider);
             let raw_existing_conv_id = prev_conv
                 .as_ref()
                 .filter(|c| c.provider == provider && c.profile_id == profile_id)
@@ -3553,6 +3631,32 @@ impl WebTurnEngine {
             sticky_profile_id,
             None,
         )
+    }
+
+    fn pick_profile_for_model_preferring_idle(
+        &self,
+        provider: ProviderId,
+        model_slug: &str,
+        explicit_profile_id: Option<&str>,
+        sticky_profile_id: Option<&str>,
+        preferred_profiles: Option<&HashSet<String>>,
+    ) -> Result<String, HubError> {
+        let resolution = self.failover.resolve_initial_profile_preferring_idle(
+            provider,
+            model_slug,
+            explicit_profile_id,
+            sticky_profile_id,
+            preferred_profiles,
+            unix_now_ms(),
+        )?;
+        resolution.profile_id.ok_or_else(|| HubError::AuthRequired {
+            provider,
+            profile_id: "none".to_string(),
+            message: format!(
+                "Chưa có profile {provider} khả dụng (chưa đăng nhập, đang Paused hoặc đang cooldown). Hãy chạy: codex-hub profiles login {} main",
+                provider.as_slug()
+            ),
+        })
     }
 
     fn pick_profile_for_model(
@@ -6246,6 +6350,86 @@ mod tests {
             "ephemeral:claude:surf-p1:nonce2"
         );
 
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn execute_ephemeral_turn_forces_temporary_mode_without_persisting_conversation() {
+        struct EphemeralCaptureAdapter {
+            seen: Arc<Mutex<Vec<bool>>>,
+        }
+        #[async_trait::async_trait]
+        impl WebTextTurnProvider for EphemeralCaptureAdapter {
+            fn provider_id(&self) -> ProviderId {
+                ProviderId::Gemini
+            }
+            fn origin_url(&self) -> &'static str {
+                "https://gemini.google.com"
+            }
+            async fn run_text_turn(
+                &self,
+                _surface: &AcquiredSurfaceDescriptor,
+                input: WebTextTurnInput,
+            ) -> Result<WebTextTurnOutput, HubError> {
+                self.seen.lock().unwrap().push(input.use_saved_chats);
+                Ok(WebTextTurnOutput {
+                    raw_response: "[[RESP]]Câu trả lời nhanh.[[/RESP]]".to_string(),
+                    conversation_id: Some("ephemeral:gemini:s1:nonce".to_string()),
+                    extraction_source: "mock".to_string(),
+                    elapsed_ms: 5,
+                    timing: Default::default(),
+                })
+            }
+        }
+
+        let tmp = std::env::temp_dir().join(format!("codex-hub-eph-exec-{}", Uuid::new_v4()));
+        let profiles = ProfileStore::new(&tmp);
+        profiles
+            .create_profile(ProviderId::Gemini, "p1", None)
+            .expect("p1");
+        let limits = LimitStore::new(&tmp);
+        let failover =
+            ProfileFailoverCoordinator::new(profiles, limits.clone(), FailoverSettings::default());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let engine = WebTurnEngine::new(
+            Arc::new(DummyHost),
+            failover,
+            limits,
+            ModelCatalogStore::new(&tmp),
+            TelemetryStore::new(&tmp),
+            TurnEngineConfig {
+                use_saved_chats: true,
+                ..TurnEngineConfig::default()
+            },
+        );
+        engine.register_text_provider(Arc::new(EphemeralCaptureAdapter {
+            seen: Arc::clone(&seen),
+        }));
+
+        let req = hub_protocol::CodexPayloadNormalizer::normalize(&json!({
+            "model": "gemini/auto",
+            "input": "Giải thích nhanh khái niệm này"
+        }))
+        .expect("norm");
+        let out = engine
+            .execute_ephemeral_turn(
+                TurnExecutionRequest {
+                    turn_id: "side_test_1".into(),
+                    normalized: req,
+                    explicit_profile_id: None,
+                    reasoning_effort: None,
+                    retain_surface: false,
+                    raw_passthrough: false,
+                    project_root: None,
+                    client_type: TurnClientType::Assistant,
+                },
+                None,
+            )
+            .await
+            .expect("ok");
+        assert!(matches!(out, TurnOutcome::FinalAnswer { .. }));
+        assert_eq!(*seen.lock().unwrap(), vec![false]);
+        assert!(engine.conversations.get("side_test_1").is_none());
         let _ = fs::remove_dir_all(&tmp);
     }
 }
