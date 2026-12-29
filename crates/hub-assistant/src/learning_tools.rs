@@ -10,7 +10,7 @@ use crate::scheduler::{
     execute_schedule_job, NewScheduleInput, ScheduleDeliverySink, ScheduleStore,
 };
 use crate::skills::SkillsManager;
-use crate::store::{AssistantStore, ContextEdgeInput, MemorySearchBackend, SqliteFts5Backend};
+use crate::store::{AssistantStore, ContextEdgeInput};
 use crate::AssistantService;
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -19,12 +19,64 @@ pub const TOOL_MEMORY_MANAGE: &str = "memory_manage";
 pub const TOOL_SESSION_SEARCH: &str = "session_search";
 pub const TOOL_SKILL_MANAGE: &str = "skill_manage";
 pub const TOOL_CRONJOB_MANAGE: &str = "cronjob_manage";
+pub const TOOL_ASK_AGENT: &str = "ask_agent";
 
 pub fn is_learning_or_cron_tool(bare_name: &str) -> bool {
     matches!(
         bare_name.to_ascii_lowercase().as_str(),
-        TOOL_MEMORY_MANAGE | TOOL_SESSION_SEARCH | TOOL_SKILL_MANAGE | TOOL_CRONJOB_MANAGE
+        TOOL_MEMORY_MANAGE
+            | TOOL_SESSION_SEARCH
+            | TOOL_SKILL_MANAGE
+            | TOOL_CRONJOB_MANAGE
+            | TOOL_ASK_AGENT
     )
+}
+
+/// Dựng schema công cụ `ask_agent` (chỉ bật khi chuyên gia hiện tại có `allow_delegate = true` và `delegation_depth == 0`).
+pub fn build_ask_agent_tool_schema(
+    current_agent_id: &str,
+    agents: &[crate::agents::AgentProfile],
+) -> Option<Value> {
+    let peers: Vec<&crate::agents::AgentProfile> = agents
+        .iter()
+        .filter(|a| !a.id.eq_ignore_ascii_case(current_agent_id))
+        .collect();
+    if peers.is_empty() {
+        return None;
+    }
+    let roster: Vec<String> = peers
+        .iter()
+        .map(|a| {
+            let desc = if a.description.trim().is_empty() {
+                a.name.as_str()
+            } else {
+                a.description.trim()
+            };
+            format!("`{}` ({} {} — {desc})", a.id, a.icon, a.name)
+        })
+        .collect();
+    Some(json!({
+        "type": "function",
+        "name": TOOL_ASK_AGENT,
+        "description": format!(
+            "Ủy quyền tác vụ con đúng chuyên môn cho đồng nghiệp trong Đội ngũ Chuyên gia (chạy bằng bộ nhớ riêng và công cụ của họ, trả báo cáo về cho bạn). Các chuyên gia khả dụng: {}.",
+            roster.join("; ")
+        ),
+        "parameters": {
+            "type": "object",
+            "required": ["agent", "task"],
+            "properties": {
+                "agent": {
+                    "type": "string",
+                    "description": "Mã chuyên gia hoặc @handle đích (ví dụ: kysu, studio, nghiencuu, tongquan)."
+                },
+                "task": {
+                    "type": "string",
+                    "description": "Yêu cầu cụ thể kèm đầy đủ ngữ cảnh đầu vào để chuyên gia đích xử lý độc lập."
+                }
+            }
+        }
+    }))
 }
 
 /// Dựng schema siêu gọn (giữ prompt Turn 1 sạch, tương thích `AssistantToolCatalog`).
@@ -38,7 +90,7 @@ pub fn build_learning_tool_schemas(
     let mut tools = Vec::new();
     if memory_enabled {
         let desc = if allow_memory_write {
-            "Tìm kiếm hoặc tự cập nhật bộ nhớ dài hạn Markdown (add/patch/remove/search trên notes/profile/preferences)."
+            "Tìm kiếm hoặc tự cập nhật bộ nhớ 2 tầng Markdown (`profile` = hồ sơ chung người dùng; `playbook` & `notes` = kinh nghiệm nghề và ghi chú riêng cô lập của chuyên gia đang trực)."
         } else {
             "Tìm kiếm bộ nhớ dài hạn (chế độ chỉ đọc trong phiên tự động)."
         };
@@ -51,7 +103,7 @@ pub fn build_learning_tool_schemas(
                 "required": ["action"],
                 "properties": {
                     "action": { "type": "string", "enum": ["add", "patch", "remove", "search"] },
-                    "target": { "type": "string", "enum": ["notes", "profile", "preferences"] },
+                    "target": { "type": "string", "enum": ["notes", "playbook", "preferences", "profile"] },
                     "content": { "type": "string", "description": "Nội dung cần thêm/thay thế." },
                     "old_text": { "type": "string", "description": "Đoạn cũ để khớp sửa/xóa." },
                     "tag": { "type": "string", "description": "Nhãn chủ đề ngắn (vd work, personal)." },
@@ -118,6 +170,7 @@ pub fn build_learning_tool_schemas(
                     "preCommand": { "type": "string", "description": "Lệnh shell/PowerShell inline chạy trước khi gọi AI (chỉ hoạt động khi allowExec=true)." },
                     "replyToCurrentThread": { "type": "boolean", "description": "Mặc định true khi tạo từ Desktop chat để gửi kết quả thẳng về luồng hiện tại; false để tách luồng CRON riêng." },
                     "targetThreadId": { "type": "string", "description": "ID thread đích cụ thể để gửi kết quả (tùy chọn)." },
+                    "agentId": { "type": "string", "description": "Mã chuyên gia phụ trách chạy lịch này (vd tongquan, kysu, studio, nghiencuu)." },
                     "allowExec": { "type": "boolean", "description": "Cho phép phiên Cron chạy exec_command / preCommand (chỉ bật được khi phiên hiện tại đang bật Full access; mặc định false)." },
                     "deliveryMode": { "type": "string", "enum": ["telegram", "desktop_only"] },
                     "graceMinutes": { "type": "integer", "description": "Cửa sổ chạy bù theo phút (0 = bỏ qua nếu lỡ)." }
@@ -163,9 +216,8 @@ pub fn execute_memory_manage_with_thread(
             .get("target")
             .and_then(Value::as_str)
             .and_then(MemoryTab::parse);
-        let backend = SqliteFts5Backend::new(store.clone());
-        let hits = backend
-            .search_memory(query, tab_filter, tag, 12)
+        let hits = store
+            .search_memory_fts_scoped(query, memory.agent_id(), tab_filter, tag, 12)
             .map_err(|e| e.to_string())?;
         if hits.is_empty() {
             return Ok("Không tìm thấy mục bộ nhớ nào phù hợp.".to_string());
@@ -742,8 +794,13 @@ pub async fn execute_cronjob_manage(
                 .map(|j| {
                     let st = if j.enabled { "ON" } else { "PAUSED" };
                     let last = j.last_status.as_deref().unwrap_or("chưa chạy");
+                    let ag_label = j
+                        .agent_id
+                        .as_deref()
+                        .map(|a| format!(" | chuyên gia: `{a}`"))
+                        .unwrap_or_default();
                     format!(
-                        "- `{}` [{st}] **{}** | lịch: `{}` ({}) | lần cuối: {last} | lỗi liên tiếp: {}",
+                        "- `{}` [{st}] **{}** | lịch: `{}` ({}){ag_label} | lần cuối: {last} | lỗi liên tiếp: {}",
                         j.id, j.title, j.cron_or_time, j.timezone, j.failure_streak
                     )
                 })
@@ -808,6 +865,11 @@ pub async fn execute_cronjob_manage(
                 .or_else(|| args.get("pre_command"))
                 .and_then(Value::as_str)
                 .map(str::to_string);
+            let requested_agent_id = args
+                .get("agentId")
+                .or_else(|| args.get("agent_id"))
+                .and_then(Value::as_str)
+                .and_then(|raw| assistant.agents().find(raw).ok().flatten().map(|a| a.id));
             let created = store
                 .create(NewScheduleInput {
                     title: title.to_string(),
@@ -821,6 +883,7 @@ pub async fn execute_cronjob_manage(
                         .get("model")
                         .and_then(Value::as_str)
                         .map(str::to_string),
+                    agent_id: requested_agent_id,
                     pre_script: args
                         .get("preScript")
                         .or_else(|| args.get("pre_script"))
@@ -933,6 +996,24 @@ pub async fn execute_cronjob_manage(
                     );
                 }
                 job.allow_exec = req_exec;
+            }
+            if let Some(raw_aid) = args
+                .get("agentId")
+                .or_else(|| args.get("agent_id"))
+                .and_then(Value::as_str)
+            {
+                let trimmed = raw_aid.trim();
+                if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("default") {
+                    job.agent_id = None;
+                } else if let Some(found) = assistant
+                    .agents()
+                    .find(trimmed)
+                    .map_err(|e| e.to_string())?
+                {
+                    job.agent_id = Some(found.id);
+                } else {
+                    return Err(format!("Không tìm thấy chuyên gia `{trimmed}`."));
+                }
             }
             let saved = store.update(job).map_err(|e| e.to_string())?;
             Ok(format!(

@@ -12,7 +12,7 @@
 | **HTTP/SSE/WS Gateway** | `axum` + `utoipa` (OpenAPI 3.0.3) | Đa luồng thật trên Tokio, SSE heartbeat & đồng bộ UI realtime (`ui_state_updated`), WebSocket PTY Terminal (`portable-pty`), 1 nguồn chân lý cho schema & Swagger |
 | **Browser Engine** | **`HybridDesktopHost`**: mặc định **`TauriWebviewHost`** (Native WebView `WKWebView`/`WebView2`) + **`ManagedChromeHost`** (Chrome/Edge/Brave/Chromium qua Rust CDP) ở chế độ `auto`/`chrome` | Chạy đa nền tảng macOS/Windows/Linux, cô lập cookie theo profile, hỗ trợ export/import `.codexprofiles` mã hóa và tự tải *Chrome for Testing* khi thiếu browser |
 | **Protocol & Prompt** | Pure Rust (`hub-protocol`) + `tiktoken-rs` + `htmd` | Giao thức 4-backtick ````markdown bọc `[[RESP]]` (`[[CALL]]`, `[[PATCH]]`, `[[STEP]]`), micro-anchor chống quên cú pháp ở vòng lặp sâu/lỗi tool |
-| **Assistant & Telegram** | Crates `hub-assistant` & `hub-telegram` chạy **in-process** | SQLite FTS5 + Context Graph (`assistant.db`), Micro-Handoff 2 tầng, Cron Scheduler, `async_exec`, và **3 System MCP Rust thuần** (`hub_media`, `hub_web`, `hub_self`) |
+| **Assistant & Telegram** | Crates `hub-assistant` & `hub-telegram` chạy **in-process** | **Đội ngũ Chuyên gia (`Specialist Agents` + `ask_agent`)**, **Bộ nhớ 2 tầng** (`memory/profile.md` chung + `agents/<id>/memory/` cô lập), SQLite FTS5 + Context Graph (`assistant.db`), Micro-Handoff 2 tầng, Cron theo Agent, `async_exec`, và **3 System MCP Rust thuần** (`hub_media`, `hub_web`, `hub_self`) |
 
 ### Chế độ trình duyệt & phiên trò chuyện
 Cùng **1 không gian cô lập** cho mỗi `(provider, profile_id)`:
@@ -143,7 +143,8 @@ Mặc định bind tại `http://127.0.0.1:17841` (các endpoint `/admin/*` bả
 - `GET/PUT /admin/settings`, `GET/PUT /admin/ui-state` *(lưu & phát SSE `ui_state_updated` đồng bộ UI `0ms`)*
 - `GET /admin/assistant/events` *(SSE realtime: snapshot, turn, focus, steps, tool, attachment, `async_job_updated`, `ui_state_updated`)*
 - `GET /admin/models`, `/admin/limits`, `/admin/browsers`, `/admin/profiles/*` *(kể cả export/import `.codexprofiles` dạng `application/octet-stream`)*
-- `POST /admin/assistant/chat/send` *(SSE, hỗ trợ `quotes` `quote_ref`)*, `POST /admin/assistant/side-question` *(SSE ephemeral, text-only, ưu tiên profile rảnh)*, `POST /admin/assistant/side-question/promote` *(lưu thành thread mới trong `assistant.db`)*
+- `POST /admin/assistant/chat/send` *(SSE, hỗ trợ `quotes` `quote_ref`, `agentId` & `@handle`)*, `POST /admin/assistant/side-question` *(SSE ephemeral, text-only, ưu tiên profile rảnh)*, `POST /admin/assistant/side-question/promote` *(lưu thành thread mới trong `assistant.db`)*
+- `GET/POST /admin/assistant/agents`, `PUT/DELETE /admin/assistant/agents/{agent_id}` *(CRUD Đội ngũ Chuyên gia)*, `GET/PUT /admin/assistant/memory?scope=<shared|agent_id>` *(Bộ nhớ 2 tầng)*
 - `GET/PUT /admin/mcp/system` (`hub_media`, `hub_web`, `hub_self`), `/admin/mcp/*` (kể cả OAuth2 PKCE), `/admin/skills/*`
 - `WebSocket` PTY Terminal cho dự án trên Desktop Side Pane
 
@@ -158,14 +159,16 @@ Có thể ghi đè qua biến môi trường `CODEX_HUB_HOME`. Quyền mặc đ�
 ├── control-token                # Bearer token bảo vệ /admin/* (64 hex, 0600)
 ├── config.json                  # HubConfig (host, port, browser_engine, appearance, low_resource...)
 ├── assistant.json               # Cấu hình Assistant (model, full access, memory, skills)
-├── assistant.db                 # SQLite: threads, messages, FTS5, Context Graph, unlocked_tools
+├── agents.json                  # Đội ngũ Chuyên gia (4 chuyên gia gốc + tùy chỉnh, allowlist Skills/MCP)
+├── assistant.db                 # SQLite: threads (gắn agent_id), projects (default_agent_id), messages, FTS5, Context Graph
 ├── system-mcp.json              # Bật/tắt hub_media, hub_web, hub_self
 ├── skills-config.json           # extra_dirs & disabled_skills
-├── schedules.json               # Danh sách lịch chạy Cron tự động
+├── schedules.json               # Danh sách lịch chạy Cron tự động (gắn agent_id phụ trách)
 ├── catalog.json                 # Model catalog đồng bộ sang Codex Desktop
 ├── models-catalog.json          # Model catalog khám phá theo từng profile
 ├── limits-state.json            # Trạng thái quota / cooldown / reset_at
-├── memory/                      # profile.md, preferences.md, notes.md, archive.md
+├── memory/                      # Tầng chung profile.md (+ preferences.md, notes.md, archive.md của Tổng quản)
+├── agents/<agent_id>/memory/    # Tầng riêng từng chuyên gia: playbook.md, notes.md, archive.md cô lập
 ├── skills/                      # Skill tùy chỉnh của người dùng (ưu tiên cao hơn builtin)
 ├── builtin-skills/              # System skills đồng bộ theo marker <version>:<fnv1a64>
 ├── assistant-inbox/             # Tệp/ảnh đính kèm & media sinh từ hub_media

@@ -141,7 +141,7 @@ impl HubSelfBuiltinTools {
                             "skills": format!("{skills_enabled}/{skills_total}"),
                         }
                     },
-                    "topics": ["overview", "protocol", "appearance", "mcp", "skills", "settings", "automation", "troubleshooting"],
+                    "topics": ["overview", "protocol", "appearance", "agents", "mcp", "skills", "settings", "automation", "troubleshooting"],
                     "quickSamples": [
                         "[[CALL]]{\"name\":\"hub_control\",\"arguments\":{\"action\":\"get_status\"}}[[/CALL]]",
                         "[[CALL]]{\"name\":\"hub_control\",\"arguments\":{\"action\":\"set_appearance\",\"themeMode\":\"dark\",\"accent\":\"blue\"}}[[/CALL]]",
@@ -258,6 +258,21 @@ impl HubSelfBuiltinTools {
                     "[[CALL]]{\"name\":\"hub_control\",\"arguments\":{\"action\":\"get_status\"}}[[/CALL]]"
                 ]
             }),
+            "agents" => {
+                let agents = self.assistant.agents().list().unwrap_or_default();
+                json!({
+                    "topic": "agents",
+                    "guide": [
+                        "Đội ngũ Chuyên gia (Specialist Agents) lưu tại ~/.codex-hub/agents.json; mỗi chuyên gia sở hữu bản sắc, model mặc định, allowlist Skills/MCP và Bộ nhớ 2 tầng riêng (~/.codex-hub/memory/profile.md chung + ~/.codex-hub/agents/<id>/memory/{playbook.md,notes.md} cô lập).",
+                        "Gọi chéo chuyên gia bằng @handle ở đầu câu (vd @kysu ..., @studio ...), lệnh /use <handle> trên Telegram, hoặc công cụ nội bộ ask_agent(agent, task) khi chuyên gia đang bật allowDelegate."
+                    ],
+                    "agents": agents,
+                    "samples": [
+                        "[[CALL]]{\"name\":\"hub_control\",\"arguments\":{\"action\":\"list_agents\"}}[[/CALL]]",
+                        "[[CALL]]{\"name\":\"ask_agent\",\"arguments\":{\"agent\":\"kysu\",\"task\":\"Kiểm tra kiến trúc module hiện tại\"}}[[/CALL]]"
+                    ]
+                })
+            }
             "troubleshooting" => json!({
                 "topic": "troubleshooting",
                 "cliCommands": [
@@ -275,7 +290,7 @@ impl HubSelfBuiltinTools {
             }),
             other => {
                 return Err(format!(
-                    "Chủ đề `hub_help` không hợp lệ: `{other}`. Hỗ trợ: overview, protocol, appearance, mcp, skills, settings, automation, troubleshooting."
+                    "Chủ đề `hub_help` không hợp lệ: `{other}`. Hỗ trợ: overview, protocol, appearance, agents, mcp, skills, settings, automation, troubleshooting."
                 ));
             }
         };
@@ -787,8 +802,20 @@ impl HubSelfBuiltinTools {
                 }))
                 .map_err(|e| format!("Serialize lỗi: {e}"))
             }
+            "list_agents" => {
+                let agents = self
+                    .assistant
+                    .agents()
+                    .list()
+                    .map_err(|e| e.to_string())?;
+                serde_json::to_string_pretty(&json!({
+                    "total": agents.len(),
+                    "agents": agents,
+                }))
+                .map_err(|e| format!("Serialize lỗi: {e}"))
+            }
             other => Err(format!(
-                "Action `hub_control` không hợp lệ: `{other}`. Hỗ trợ: get_status, set_appearance, update_settings, list_mcp, toggle_mcp, set_mcp_policy, test_mcp, list_skills, toggle_skill, list_profiles."
+                "Action `hub_control` không hợp lệ: `{other}`. Hỗ trợ: get_status, set_appearance, update_settings, list_mcp, toggle_mcp, set_mcp_policy, test_mcp, list_skills, toggle_skill, list_profiles, list_agents."
             )),
         }
     }
@@ -811,7 +838,7 @@ impl BuiltinToolProvider for HubSelfBuiltinTools {
                     "properties": {
                         "topic": {
                             "type": "string",
-                            "enum": ["overview", "protocol", "appearance", "mcp", "skills", "settings", "automation", "troubleshooting"],
+                            "enum": ["overview", "protocol", "appearance", "agents", "mcp", "skills", "settings", "automation", "troubleshooting"],
                             "description": "Chủ đề cần tra cứu (mặc định overview)."
                         }
                     }
@@ -837,7 +864,8 @@ impl BuiltinToolProvider for HubSelfBuiltinTools {
                                 "test_mcp",
                                 "list_skills",
                                 "toggle_skill",
-                                "list_profiles"
+                                "list_profiles",
+                                "list_agents"
                             ]
                         },
                         "themeMode": { "type": "string", "description": "light | dark | system (set_appearance)." },

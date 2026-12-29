@@ -42,11 +42,25 @@ impl MemoryTab {
         }
     }
 
+    pub fn file_name_scoped(self, is_agent_scoped: bool) -> &'static str {
+        match self {
+            Self::Notes => "notes.md",
+            Self::Profile => "profile.md",
+            Self::Preferences => {
+                if is_agent_scoped {
+                    "playbook.md"
+                } else {
+                    "preferences.md"
+                }
+            }
+        }
+    }
+
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "notes" => Some(Self::Notes),
             "profile" => Some(Self::Profile),
-            "preferences" => Some(Self::Preferences),
+            "preferences" | "playbook" => Some(Self::Preferences),
             _ => None,
         }
     }
@@ -62,28 +76,127 @@ pub struct MemoryFiles {
 
 #[derive(Debug, Clone)]
 pub struct MemoryFilesStore {
+    shared_memory_dir: PathBuf,
     memory_dir: PathBuf,
+    agent_scope: Option<(String, String)>,
 }
 
 impl MemoryFilesStore {
     pub fn new(hub_home: impl AsRef<Path>) -> Self {
+        let dir = hub_home.as_ref().join(MEMORY_DIR_NAME);
         Self {
-            memory_dir: hub_home.as_ref().join(MEMORY_DIR_NAME),
+            shared_memory_dir: dir.clone(),
+            memory_dir: dir,
+            agent_scope: None,
         }
+    }
+
+    /// Khởi tạo kho bộ nhớ 2 tầng cho một chuyên gia cụ thể:
+    /// - `Profile` dùng chung tại `~/.codex-hub/memory/profile.md`.
+    /// - `tongquan` giữ nguyên tệp gốc `~/.codex-hub/memory/{preferences.md, notes.md, archive.md}` (0 mất dữ liệu cũ).
+    /// - Các chuyên gia khác (`kysu`, `studio`, `nghiencuu`, ...) cô lập hoàn toàn tại `~/.codex-hub/agents/<agent_id>/memory/{playbook.md, notes.md, archive.md}`.
+    pub fn for_agent(
+        hub_home: impl AsRef<Path>,
+        agent_id: &str,
+        agent_name: &str,
+    ) -> Result<Self, HubError> {
+        let clean_id = crate::agents::sanitize_agent_id(agent_id)?;
+        let base = hub_home.as_ref();
+        let shared_dir = base.join(MEMORY_DIR_NAME);
+        let mem_dir = if clean_id == crate::agents::DEFAULT_AGENT_ID {
+            shared_dir.clone()
+        } else {
+            base.join(crate::agents::AGENTS_DIR_NAME)
+                .join(&clean_id)
+                .join(MEMORY_DIR_NAME)
+        };
+        Ok(Self {
+            shared_memory_dir: shared_dir,
+            memory_dir: mem_dir,
+            agent_scope: Some((clean_id, agent_name.trim().to_string())),
+        })
+    }
+
+    pub fn is_non_default_agent_scoped(&self) -> bool {
+        self.agent_scope
+            .as_ref()
+            .is_some_and(|(id, _)| id != crate::agents::DEFAULT_AGENT_ID)
+    }
+
+    pub fn is_agent_scoped(&self) -> bool {
+        self.agent_scope.is_some()
+    }
+
+    pub fn agent_id(&self) -> Option<&str> {
+        self.agent_scope.as_ref().map(|(id, _)| id.as_str())
+    }
+
+    /// Khóa `tab` lưu trong bảng chỉ mục SQLite FTS5 (`memory_index`) để tách biệt kết quả tìm kiếm giữa các chuyên gia.
+    pub fn index_tab_key(&self, tab: MemoryTab) -> String {
+        match (tab, self.agent_scope.as_ref()) {
+            (MemoryTab::Profile, _) => "profile".to_string(),
+            (MemoryTab::Preferences, Some((aid, _))) if aid != crate::agents::DEFAULT_AGENT_ID => {
+                format!("{aid}:playbook")
+            }
+            (MemoryTab::Notes, Some((aid, _))) if aid != crate::agents::DEFAULT_AGENT_ID => {
+                format!("{aid}:notes")
+            }
+            (MemoryTab::Preferences, _) => "preferences".to_string(),
+            (MemoryTab::Notes, _) => "notes".to_string(),
+        }
+    }
+
+    pub fn display_file_name(&self, tab: MemoryTab) -> &'static str {
+        tab.file_name_scoped(self.is_non_default_agent_scoped())
     }
 
     pub fn memory_dir(&self) -> &Path {
         &self.memory_dir
     }
 
+    pub fn shared_memory_dir(&self) -> &Path {
+        &self.shared_memory_dir
+    }
+
     pub fn file_path(&self, tab: MemoryTab) -> PathBuf {
-        self.memory_dir.join(tab.file_name())
+        match tab {
+            MemoryTab::Profile => self.shared_memory_dir.join(MemoryTab::Profile.file_name()),
+            MemoryTab::Preferences | MemoryTab::Notes => {
+                self.memory_dir.join(self.display_file_name(tab))
+            }
+        }
     }
 
     pub fn ensure_scaffold(&self) -> Result<(), HubError> {
+        ensure_private_dir(&self.shared_memory_dir)?;
         ensure_private_dir(&self.memory_dir)?;
+
+        let shared_profile_path = self.file_path(MemoryTab::Profile);
+        if !shared_profile_path.exists() {
+            atomic_write_private_file(&shared_profile_path, DEFAULT_PROFILE_MD.as_bytes())?;
+        }
+
+        if let Some((aid, aname)) = &self.agent_scope {
+            if aid != crate::agents::DEFAULT_AGENT_ID {
+                let playbook_path = self.file_path(MemoryTab::Preferences);
+                if !playbook_path.exists() {
+                    let body = format!(
+                        "# Kinh nghiệm & Quy tắc nghề nghiệp ({aname})\n\n<!-- Ghi các quy chuẩn chuyên môn và bài học rút ra riêng của {aname} tại đây -->\n"
+                    );
+                    atomic_write_private_file(&playbook_path, body.as_bytes())?;
+                }
+                let notes_path = self.file_path(MemoryTab::Notes);
+                if !notes_path.exists() {
+                    let body = format!(
+                        "# Ghi chú dài hạn riêng ({aname})\n\n<!-- {aname} cập nhật các ghi chú chuyên biệt tại đây -->\n"
+                    );
+                    atomic_write_private_file(&notes_path, body.as_bytes())?;
+                }
+                return Ok(());
+            }
+        }
+
         let defaults = [
-            (MemoryTab::Profile, DEFAULT_PROFILE_MD),
             (MemoryTab::Preferences, DEFAULT_PREFERENCES_MD),
             (MemoryTab::Notes, DEFAULT_NOTES_MD),
         ];
@@ -158,7 +271,13 @@ impl MemoryFilesStore {
         if !tags.is_empty() {
             sections.push(format!("Tags hiện có: {}", tags.join(", ")));
         }
-        Some(format!("--- BỘ NHỚ DÀI HẠN ---\n{}", sections.join("\n\n")))
+        let header = match &self.agent_scope {
+            Some((aid, aname)) => {
+                format!("--- BỘ NHỚ 2 TẦNG (HỒ SƠ CHUNG + CHUYÊN GIA {aname} `{aid}`) ---")
+            }
+            None => "--- BỘ NHỚ DÀI HẠN ---".to_string(),
+        };
+        Some(format!("{header}\n{}", sections.join("\n\n")))
     }
 
     pub fn archive_path(&self) -> PathBuf {
@@ -202,7 +321,12 @@ impl MemoryFilesStore {
         let p = self.file_path(tab);
         if p.is_file() {
             if let Ok(bytes) = fs::read(&p) {
-                let bak = self.memory_dir.join(format!("{}.bak", tab.file_name()));
+                let bak_dir = if tab == MemoryTab::Profile {
+                    &self.shared_memory_dir
+                } else {
+                    &self.memory_dir
+                };
+                let bak = bak_dir.join(format!("{}.bak", self.display_file_name(tab)));
                 let _ = atomic_write_private_file(&bak, &bytes);
             }
         }
@@ -213,7 +337,7 @@ impl MemoryFilesStore {
         let date = format_vn_date_now();
         let archive_line = format!(
             "- [{date}] [{reason}] [{}] {}",
-            tab.file_name(),
+            self.display_file_name(tab),
             entry_line.trim()
         );
         let p = self.archive_path();
@@ -269,17 +393,16 @@ impl MemoryFilesStore {
         } else {
             format!("{}\n{entry}\n", existing.trim_end())
         };
+        let file_label = self.display_file_name(tab);
         let used = next.chars().count();
         if used > MAX_MEMORY_SECTION_CHARS {
             return Err(format!(
-                "Vượt ngân sách {} ({used}/{MAX_MEMORY_SECTION_CHARS} ký tự). Hãy xóa hoặc rút gọn mục cũ trước khi thêm mới.",
-                tab.file_name()
+                "Vượt ngân sách {file_label} ({used}/{MAX_MEMORY_SECTION_CHARS} ký tự). Hãy xóa hoặc rút gọn mục cũ trước khi thêm mới.",
             ));
         }
         atomic_write_private_file(&target, next.as_bytes()).map_err(|e| e.to_string())?;
         Ok(format!(
-            "Đã lưu vào {} ({used}/{MAX_MEMORY_SECTION_CHARS} ký tự): {entry}",
-            tab.file_name()
+            "Đã lưu vào {file_label} ({used}/{MAX_MEMORY_SECTION_CHARS} ký tự): {entry}",
         ))
     }
 
@@ -302,9 +425,10 @@ impl MemoryFilesStore {
             );
         }
         validate_memory_content(&replacement)?;
+        let file_label = self.display_file_name(tab);
         let target = self.file_path(tab);
-        let existing = fs::read_to_string(&target)
-            .map_err(|e| format!("Không đọc được {}: {e}", tab.file_name()))?;
+        let existing =
+            fs::read_to_string(&target).map_err(|e| format!("Không đọc được {file_label}: {e}"))?;
         let mut lines: Vec<String> = existing.lines().map(ToOwned::to_owned).collect();
         let matched = find_unique_memory_line(&lines, needle)?;
         let old_line = lines[matched].clone();
@@ -325,16 +449,14 @@ impl MemoryFilesStore {
         let used = next.chars().count();
         if used > MAX_MEMORY_SECTION_CHARS {
             return Err(format!(
-                "Nội dung sau khi sửa vượt ngân sách {} ({used}/{MAX_MEMORY_SECTION_CHARS} ký tự).",
-                tab.file_name()
+                "Nội dung sau khi sửa vượt ngân sách {file_label} ({used}/{MAX_MEMORY_SECTION_CHARS} ký tự).",
             ));
         }
         self.write_backup(tab);
         self.append_archive(tab, "superseded", &old_line);
         atomic_write_private_file(&target, next.as_bytes()).map_err(|e| e.to_string())?;
         Ok(format!(
-            "Đã cập nhật {} ({used}/{MAX_MEMORY_SECTION_CHARS} ký tự). Bản cũ đã lưu vào archive.md.",
-            tab.file_name()
+            "Đã cập nhật {file_label} ({used}/{MAX_MEMORY_SECTION_CHARS} ký tự). Bản cũ đã lưu vào archive.md.",
         ))
     }
 
@@ -344,9 +466,10 @@ impl MemoryFilesStore {
         if needle.is_empty() {
             return Err("Cần truyền `old_text` để xác định mục cần xóa.".to_string());
         }
+        let file_label = self.display_file_name(tab);
         let target = self.file_path(tab);
-        let existing = fs::read_to_string(&target)
-            .map_err(|e| format!("Không đọc được {}: {e}", tab.file_name()))?;
+        let existing =
+            fs::read_to_string(&target).map_err(|e| format!("Không đọc được {file_label}: {e}"))?;
         let mut lines: Vec<String> = existing.lines().map(ToOwned::to_owned).collect();
         let matched = find_unique_memory_line(&lines, needle)?;
         let removed_line = lines.remove(matched);
@@ -355,8 +478,7 @@ impl MemoryFilesStore {
         self.append_archive(tab, "removed", &removed_line);
         atomic_write_private_file(&target, next.as_bytes()).map_err(|e| e.to_string())?;
         Ok(format!(
-            "Đã chuyển mục khỏi {} sang archive.md: {removed_line}",
-            tab.file_name()
+            "Đã chuyển mục khỏi {file_label} sang archive.md: {removed_line}",
         ))
     }
 }

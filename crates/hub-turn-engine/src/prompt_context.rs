@@ -703,13 +703,31 @@ pub fn load_assistant_skills_context_for_project(
     latest_user_instruction: Option<&str>,
     max_prompt_chars: usize,
 ) -> (Vec<AssistantSkillEntry>, Option<String>, String, String) {
+    load_assistant_skills_context_for_project_filtered(
+        hub_home,
+        project_root,
+        latest_user_instruction,
+        max_prompt_chars,
+        None,
+    )
+}
+
+/// Nạp danh mục skills cho Assistant có lọc theo allowlist chuyên gia (`allowed_skills`).
+pub fn load_assistant_skills_context_for_project_filtered(
+    hub_home: &Path,
+    project_root: Option<&Path>,
+    latest_user_instruction: Option<&str>,
+    max_prompt_chars: usize,
+    allowed_skills: Option<&[String]>,
+) -> (Vec<AssistantSkillEntry>, Option<String>, String, String) {
     let home = dirs::home_dir();
-    load_assistant_skills_context_with_home_and_project(
+    load_assistant_skills_context_with_home_project_and_filter(
         hub_home,
         home.as_deref(),
         project_root,
         latest_user_instruction,
         max_prompt_chars,
+        allowed_skills,
     )
 }
 
@@ -737,6 +755,24 @@ pub fn load_assistant_skills_context_with_home_and_project(
     latest_user_instruction: Option<&str>,
     max_prompt_chars: usize,
 ) -> (Vec<AssistantSkillEntry>, Option<String>, String, String) {
+    load_assistant_skills_context_with_home_project_and_filter(
+        hub_home,
+        home_dir,
+        project_root,
+        latest_user_instruction,
+        max_prompt_chars,
+        None,
+    )
+}
+
+pub fn load_assistant_skills_context_with_home_project_and_filter(
+    hub_home: &Path,
+    home_dir: Option<&Path>,
+    project_root: Option<&Path>,
+    latest_user_instruction: Option<&str>,
+    max_prompt_chars: usize,
+    allowed_skills: Option<&[String]>,
+) -> (Vec<AssistantSkillEntry>, Option<String>, String, String) {
     if !is_assistant_skills_enabled(hub_home) {
         return (Vec::new(), None, String::new(), String::new());
     }
@@ -746,10 +782,17 @@ pub fn load_assistant_skills_context_with_home_and_project(
     if scanned.is_empty() {
         return (Vec::new(), None, String::new(), String::new());
     }
+    let is_skill_allowed = |name: &str| -> bool {
+        allowed_skills.is_none_or(|allow| {
+            allow
+                .iter()
+                .any(|item| item.trim().eq_ignore_ascii_case(name))
+        })
+    };
 
     let available: Vec<AssistantSkillEntry> = scanned
         .iter()
-        .filter(|s| s.enabled)
+        .filter(|s| s.enabled && is_skill_allowed(&s.name))
         .map(|s| AssistantSkillEntry {
             name: s.name.clone(),
             description: s.description.clone(),
@@ -783,10 +826,11 @@ pub fn load_assistant_skills_context_with_home_and_project(
     let mut seen_paths = BTreeSet::new();
     for mention in mentions {
         let lower = mention.to_ascii_lowercase();
-        let Some(hit) = scanned
-            .iter()
-            .find(|s| s.enabled && (s.name == mention || s.name.to_ascii_lowercase() == lower))
-        else {
+        let Some(hit) = scanned.iter().find(|s| {
+            s.enabled
+                && is_skill_allowed(&s.name)
+                && (s.name == mention || s.name.to_ascii_lowercase() == lower)
+        }) else {
             continue;
         };
         if !seen_paths.insert(hit.path.clone()) {
@@ -849,12 +893,22 @@ pub fn describe_assistant_skills_payload_for_project(
     project_root: Option<&Path>,
     args: &serde_json::Value,
 ) -> serde_json::Value {
+    describe_assistant_skills_payload_for_project_filtered(hub_home, project_root, args, None)
+}
+
+pub fn describe_assistant_skills_payload_for_project_filtered(
+    hub_home: &Path,
+    project_root: Option<&Path>,
+    args: &serde_json::Value,
+    allowed_skills: Option<&[String]>,
+) -> serde_json::Value {
     let home = dirs::home_dir();
-    describe_assistant_skills_payload_with_home_and_project(
+    describe_assistant_skills_payload_with_home_project_and_filter(
         hub_home,
         home.as_deref(),
         project_root,
         args,
+        allowed_skills,
     )
 }
 
@@ -874,12 +928,38 @@ pub fn describe_assistant_skills_payload_with_home_and_project(
     project_root: Option<&Path>,
     args: &serde_json::Value,
 ) -> serde_json::Value {
+    describe_assistant_skills_payload_with_home_project_and_filter(
+        hub_home,
+        home_dir,
+        project_root,
+        args,
+        None,
+    )
+}
+
+pub fn describe_assistant_skills_payload_with_home_project_and_filter(
+    hub_home: &Path,
+    home_dir: Option<&Path>,
+    project_root: Option<&Path>,
+    args: &serde_json::Value,
+    allowed_skills: Option<&[String]>,
+) -> serde_json::Value {
     if !is_assistant_skills_enabled(hub_home) {
         return serde_json::json!({ "count": 0, "skills": [], "disabled": true });
     }
     let scanned =
         scan_unified_skills_with_home_and_project(hub_home, home_dir, project_root, false);
-    let enabled: Vec<&UnifiedScannedSkill> = scanned.iter().filter(|s| s.enabled).collect();
+    let enabled: Vec<&UnifiedScannedSkill> = scanned
+        .iter()
+        .filter(|s| {
+            s.enabled
+                && allowed_skills.is_none_or(|allow| {
+                    allow
+                        .iter()
+                        .any(|item| item.trim().eq_ignore_ascii_case(&s.name))
+                })
+        })
+        .collect();
 
     let names: Vec<String> = args
         .get("names")

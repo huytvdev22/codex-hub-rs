@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
+  Check,
   ChevronRight,
   Code2,
   Copy,
@@ -8,11 +9,13 @@ import {
   Pencil,
   Plus,
   Trash2,
+  UserRound,
 } from "lucide-react";
-import { AssistantProjectItem } from "../lib/api";
+import { AgentProfileItem, AssistantProjectItem } from "../lib/api";
 
 interface ProjectContextMenuProps {
   project: AssistantProjectItem;
+  agents?: AgentProfileItem[];
   x: number;
   y: number;
   isVi: boolean;
@@ -20,6 +23,7 @@ interface ProjectContextMenuProps {
   onNewChat: (project: AssistantProjectItem) => void;
   onOpenFiles: (project: AssistantProjectItem) => void;
   onRename: (project: AssistantProjectItem) => void;
+  onChangeDefaultAgent?: (project: AssistantProjectItem, agentId: string | null) => void;
   onOpenIde: (project: AssistantProjectItem, ide: "finder" | "vscode" | "cursor") => void;
   onCopyPath: (project: AssistantProjectItem) => void;
   onRemove: (project: AssistantProjectItem) => void;
@@ -34,6 +38,7 @@ function revealLabel(isVi: boolean): string {
 
 export function ProjectContextMenu({
   project,
+  agents = [],
   x,
   y,
   isVi,
@@ -41,6 +46,7 @@ export function ProjectContextMenu({
   onNewChat,
   onOpenFiles,
   onRename,
+  onChangeDefaultAgent,
   onOpenIde,
   onCopyPath,
   onRemove,
@@ -48,6 +54,7 @@ export function ProjectContextMenu({
   const menuRef = useRef<HTMLDivElement>(null);
   const [pos, setPos] = useState<{ left: number; top: number }>({ left: x, top: y });
   const [openWithOpen, setOpenWithOpen] = useState(false);
+  const [agentMenuOpen, setAgentMenuOpen] = useState(false);
   const [flipSubLeft, setFlipSubLeft] = useState(false);
   const [confirmRemove, setConfirmRemove] = useState(false);
 
@@ -135,7 +142,10 @@ export function ProjectContextMenu({
         type="button"
         role="menuitem"
         className="thread-ctx-item"
-        onMouseEnter={() => setOpenWithOpen(false)}
+        onMouseEnter={() => {
+          setOpenWithOpen(false);
+          setAgentMenuOpen(false);
+        }}
         onClick={() => {
           onRename(project);
           onClose();
@@ -146,6 +156,73 @@ export function ProjectContextMenu({
           <span>{isVi ? "Đổi tên project" : "Rename project"}</span>
         </span>
       </button>
+
+      {onChangeDefaultAgent && agents.length > 0 && (
+        <div
+          className="thread-ctx-sub-wrap"
+          onMouseEnter={() => {
+            setOpenWithOpen(false);
+            setAgentMenuOpen(true);
+          }}
+          onMouseLeave={() => setAgentMenuOpen(false)}
+        >
+          <button
+            type="button"
+            role="menuitem"
+            aria-haspopup="menu"
+            aria-expanded={agentMenuOpen}
+            className={`thread-ctx-item ${agentMenuOpen ? "is-open" : ""}`}
+            onClick={() => setAgentMenuOpen((prev) => !prev)}
+          >
+            <span className="thread-ctx-item-left">
+              <UserRound size={15} />
+              <span>{isVi ? "Chuyên gia mặc định..." : "Default specialist..."}</span>
+            </span>
+            <ChevronRight size={14} className="thread-ctx-arrow" />
+          </button>
+          {agentMenuOpen && (
+            <div
+              className={`thread-ctx-submenu ${flipSubLeft ? "flip-left" : ""}`}
+              role="menu"
+              onContextMenu={(e) => e.preventDefault()}
+            >
+              <button
+                type="button"
+                role="menuitem"
+                className="thread-ctx-item"
+                onClick={() => {
+                  onChangeDefaultAgent(project, null);
+                  onClose();
+                }}
+              >
+                <span className="thread-ctx-item-left">
+                  <span>{isVi ? "Theo mặc định chung" : "System default"}</span>
+                </span>
+                {!project.defaultAgentId && <Check size={13} />}
+              </button>
+              {agents.map((ag) => (
+                <button
+                  key={ag.id}
+                  type="button"
+                  role="menuitem"
+                  className="thread-ctx-item"
+                  onClick={() => {
+                    onChangeDefaultAgent(project, ag.id);
+                    onClose();
+                  }}
+                >
+                  <span className="thread-ctx-item-left">
+                    <span>
+                      {ag.icon} {ag.name}
+                    </span>
+                  </span>
+                  {project.defaultAgentId === ag.id && <Check size={13} />}
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
 
       <div className="thread-ctx-sep" role="separator" />
 

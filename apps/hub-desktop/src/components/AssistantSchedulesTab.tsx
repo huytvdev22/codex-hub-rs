@@ -11,6 +11,7 @@ import {
   X,
 } from "lucide-react";
 import {
+  AgentProfileItem,
   hubApi,
   ModelItem,
   ScheduleEntryItem,
@@ -30,6 +31,7 @@ const EMPTY_FORM: UpsertSchedulePayload = {
   timezone: "Asia/Ho_Chi_Minh",
   prompt: "",
   model: null,
+  agentId: null,
   preScript: null,
   preCommand: null,
   targetThreadId: null,
@@ -57,6 +59,7 @@ function formatTime(ms?: number | null, isVi = true): string {
 
 export function AssistantSchedulesTab({
   models,
+  agents = [],
   defaultModel,
   embedded = false,
   onCountChange,
@@ -64,6 +67,7 @@ export function AssistantSchedulesTab({
   notify,
 }: {
   models: ModelItem[];
+  agents?: AgentProfileItem[];
   defaultModel: string;
   embedded?: boolean;
   onCountChange?: (enabledCount: number, totalCount: number) => void;
@@ -122,6 +126,7 @@ export function AssistantSchedulesTab({
       timezone: entry.timezone || "Asia/Ho_Chi_Minh",
       prompt: entry.prompt,
       model: entry.model ?? null,
+      agentId: entry.agentId ?? null,
       preScript: entry.preScript ?? null,
       preCommand: entry.preCommand ?? null,
       targetThreadId: entry.targetThreadId ?? null,
@@ -149,6 +154,7 @@ export function AssistantSchedulesTab({
         timezone: form.timezone?.trim() || "Asia/Ho_Chi_Minh",
         prompt: form.prompt.trim(),
         model: form.model?.trim() || null,
+        agentId: form.agentId?.trim() || null,
         preScript: form.preScript?.trim() || null,
         preCommand: form.preCommand?.trim() || null,
         targetThreadId: form.targetThreadId?.trim() || null,
@@ -248,6 +254,23 @@ export function AssistantSchedulesTab({
               />
             </label>
             <label className="cron-field">
+              <span>{isVi ? "Giao cho Chuyên gia" : "Assigned Specialist"}</span>
+              <select
+                className="select"
+                value={form.agentId ?? ""}
+                onChange={(e) => setForm((f) => ({ ...f, agentId: e.target.value || null }))}
+              >
+                <option value="">
+                  {isVi ? "Chuyên gia mặc định (⚡ Tổng quản)" : "Default Specialist"}
+                </option>
+                {agents.map((ag) => (
+                  <option key={ag.id} value={ag.id}>
+                    {ag.icon} {ag.name} ({ag.handle})
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label className="cron-field">
               <span>{t("assistant.defaultModel")}</span>
               <select
                 className="select"
@@ -314,22 +337,32 @@ export function AssistantSchedulesTab({
           </label>
 
           <div className="row" style={{ gap: 18, fontSize: 13 }}>
-            <label className="row" style={{ gap: 6 }}>
-              <input
-                type="checkbox"
-                checked={form.enabled}
-                onChange={(e) => setForm((f) => ({ ...f, enabled: e.target.checked }))}
-              />
-              {t("assistant.enabled")}
-            </label>
-            <label className="row" style={{ gap: 6, color: "var(--warning)" }}>
-              <input
-                type="checkbox"
-                checked={form.allowExec}
-                onChange={(e) => setForm((f) => ({ ...f, allowExec: e.target.checked }))}
-              />
-              <ShieldAlert size={13} /> {t("assistant.cron.allowExec")}
-            </label>
+            <div className="row" style={{ gap: 8 }}>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={form.enabled}
+                aria-label={t("assistant.enabled")}
+                className={`ui-switch ${form.enabled ? "checked" : ""}`}
+                onClick={() => setForm((f) => ({ ...f, enabled: !f.enabled }))}
+              >
+                <span className="ui-switch-thumb" />
+              </button>
+              <span>{t("assistant.enabled")}</span>
+            </div>
+            <div className="row" style={{ gap: 8, color: "var(--warning)" }}>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={form.allowExec}
+                aria-label={t("assistant.cron.allowExec")}
+                className={`ui-switch ${form.allowExec ? "checked" : ""}`}
+                onClick={() => setForm((f) => ({ ...f, allowExec: !f.allowExec }))}
+              >
+                <span className="ui-switch-thumb" />
+              </button>
+              <ShieldAlert size={13} /> <span>{t("assistant.cron.allowExec")}</span>
+            </div>
           </div>
 
           {form.allowExec && (
@@ -392,6 +425,17 @@ export function AssistantSchedulesTab({
                     <td>
                       <div style={{ fontWeight: 500 }}>{job.title}</div>
                       <div className="row" style={{ gap: 5, marginTop: 3 }}>
+                        {(() => {
+                          const ag =
+                            agents.find((a) => a.id === (job.agentId || "tongquan")) ?? null;
+                          return ag ? (
+                            <span className="badge ready" title={ag.handle}>
+                              {ag.icon} {ag.name}
+                            </span>
+                          ) : job.agentId ? (
+                            <span className="badge ready mono">@{job.agentId}</span>
+                          ) : null;
+                        })()}
                         <span className="badge neutral">{job.deliveryMode}</span>
                         {job.allowExec && (
                           <span className="badge warning">

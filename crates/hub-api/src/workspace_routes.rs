@@ -368,6 +368,8 @@ pub struct ProjectItemDto {
     pub name: String,
     pub root_path: String,
     pub default_model: Option<String>,
+    #[serde(default)]
+    pub default_agent_id: Option<String>,
     pub pinned: bool,
     pub exists: bool,
     pub git_branch: Option<String>,
@@ -391,6 +393,8 @@ pub struct CreateProjectRequest {
     pub root_path: String,
     #[serde(default)]
     pub default_model: Option<String>,
+    #[serde(default)]
+    pub default_agent_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, ToSchema)]
@@ -402,6 +406,8 @@ pub struct UpdateProjectRequest {
     pub pinned: Option<bool>,
     #[serde(default)]
     pub default_model: Option<String>,
+    #[serde(default)]
+    pub default_agent_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -766,6 +772,7 @@ fn to_project_dto(
         name: proj.name,
         root_path: proj.root_path,
         default_model: proj.default_model,
+        default_agent_id: proj.default_agent_id,
         pinned: proj.pinned,
         exists,
         git_branch,
@@ -867,7 +874,21 @@ pub async fn admin_create_project(
         ));
     }
     let canon_str = canon.to_string_lossy().into_owned();
-    match store.create_project(&req.name, &canon_str, req.default_model.as_deref()) {
+    let agent_opt = req.default_agent_id.as_deref().and_then(|raw| {
+        state
+            .assistant
+            .agents()
+            .find(raw)
+            .ok()
+            .flatten()
+            .map(|a| a.id)
+    });
+    match store.create_project_with_agent(
+        &req.name,
+        &canon_str,
+        req.default_model.as_deref(),
+        agent_opt.as_deref(),
+    ) {
         Ok(proj) => Json(to_project_dto(proj, &HashMap::new())).into_response(),
         Err(err) => err_resp(&err),
     }
@@ -897,7 +918,27 @@ pub async fn admin_update_project(
             Some(t)
         }
     });
-    match store.update_project(&id, req.name.as_deref(), req.pinned, model_patch) {
+    let agent_patch: Option<Option<String>> = req.default_agent_id.as_deref().map(|s| {
+        let t = s.trim();
+        if t.is_empty() || t.eq_ignore_ascii_case("default") {
+            None
+        } else {
+            state
+                .assistant
+                .agents()
+                .find(t)
+                .ok()
+                .flatten()
+                .map(|a| a.id)
+        }
+    });
+    match store.update_project_with_agent(
+        &id,
+        req.name.as_deref(),
+        req.pinned,
+        model_patch,
+        agent_patch.as_ref().map(|o| o.as_deref()),
+    ) {
         Ok(Some(proj)) => {
             let threads = store.list_threads(None, None, 200);
             let mut counts: HashMap<String, u64> = HashMap::new();

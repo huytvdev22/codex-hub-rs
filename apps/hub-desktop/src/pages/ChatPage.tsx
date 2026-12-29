@@ -13,7 +13,7 @@ export function ChatPage({
   isActive?: boolean;
   initialThreadId?: string | null;
   onConsumeInitialThread?: () => void;
-  onNavigateAssistantTab?: (tab: "memory" | "schedules" | "settings") => void;
+  onNavigateAssistantTab?: (tab: "agents" | "memory" | "schedules" | "settings") => void;
   onBusyChange?: (busy: boolean) => void;
   notify: (msg: string) => void;
 }) {

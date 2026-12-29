@@ -53,6 +53,8 @@ pub const ROUTE_ADMIN_ASSISTANT_THREADS: &str = "/admin/assistant/threads";
 pub const ROUTE_ADMIN_ASSISTANT_THREAD_DELETE: &str = "/admin/assistant/threads/{thread_id}";
 pub const ROUTE_ADMIN_ASSISTANT_MEMORY: &str = "/admin/assistant/memory";
 pub const ROUTE_ADMIN_ASSISTANT_AUDIT: &str = "/admin/assistant/audit";
+pub const ROUTE_ADMIN_ASSISTANT_AGENTS: &str = "/admin/assistant/agents";
+pub const ROUTE_ADMIN_ASSISTANT_AGENT_ITEM: &str = "/admin/assistant/agents/{agent_id}";
 
 pub const ROUTE_ADMIN_TG_PAIR_START: &str = "/admin/telegram/pair/start";
 pub const ROUTE_ADMIN_TG_PAIR_STATUS: &str = "/admin/telegram/pair/status";
@@ -471,9 +473,95 @@ pub struct AssistantThreadDto {
     pub forked_from_message_id: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forked_from_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
     #[serde(default)]
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentProfileDto {
+    pub id: String,
+    pub name: String,
+    pub icon: String,
+    pub handle: String,
+    pub description: String,
+    pub instructions: String,
+    #[serde(default)]
+    pub default_model: Option<String>,
+    #[serde(default)]
+    pub default_reasoning_effort: Option<String>,
+    pub allow_exec: bool,
+    pub allow_delegate: bool,
+    #[serde(default)]
+    pub enabled_skills: Option<Vec<String>>,
+    #[serde(default)]
+    pub enabled_mcps: Option<Vec<String>>,
+    pub is_default: bool,
+    pub telegram_default: bool,
+    pub builtin: bool,
+}
+
+impl From<hub_assistant::AgentProfile> for AgentProfileDto {
+    fn from(a: hub_assistant::AgentProfile) -> Self {
+        Self {
+            id: a.id,
+            name: a.name,
+            icon: a.icon,
+            handle: a.handle,
+            description: a.description,
+            instructions: a.instructions,
+            default_model: a.default_model,
+            default_reasoning_effort: a.default_reasoning_effort,
+            allow_exec: a.allow_exec,
+            allow_delegate: a.allow_delegate,
+            enabled_skills: a.enabled_skills,
+            enabled_mcps: a.enabled_mcps,
+            is_default: a.is_default,
+            telegram_default: a.telegram_default,
+            builtin: a.builtin,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct AssistantAgentsResponse {
+    pub object: String,
+    pub data: Vec<AgentProfileDto>,
+}
+
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct UpsertAgentRequest {
+    #[serde(default)]
+    pub id: Option<String>,
+    pub name: String,
+    #[serde(default)]
+    pub icon: Option<String>,
+    #[serde(default)]
+    pub handle: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub instructions: Option<String>,
+    #[serde(default)]
+    pub default_model: Option<String>,
+    #[serde(default)]
+    pub default_reasoning_effort: Option<String>,
+    #[serde(default)]
+    pub allow_exec: Option<bool>,
+    #[serde(default)]
+    pub allow_delegate: Option<bool>,
+    #[serde(default)]
+    pub enabled_skills: Option<Vec<String>>,
+    #[serde(default)]
+    pub enabled_mcps: Option<Vec<String>>,
+    #[serde(default)]
+    pub is_default: Option<bool>,
+    #[serde(default)]
+    pub telegram_default: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -488,15 +576,27 @@ pub struct AssistantMemoryFilesDto {
     pub profile: String,
     pub preferences: String,
     pub notes: String,
+    #[serde(default)]
+    pub archive: String,
+    #[serde(default)]
+    pub scope: String,
     pub memory_dir: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct MemoryScopeQuery {
+    pub scope: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct SaveAssistantMemoryRequest {
-    /// `profile` | `preferences` | `notes`.
+    /// `profile` | `preferences` | `playbook` | `notes`.
     pub tab: String,
     pub content: String,
+    /// `shared` (mặc định) hoặc `<agent_id>` để lưu vào bộ nhớ riêng của chuyên gia.
+    #[serde(default)]
+    pub scope: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -1362,13 +1462,36 @@ pub async fn admin_assistant_threads(
     State(state): State<ApiAppState>,
     axum::extract::Query(q): axum::extract::Query<crate::assistant_chat_routes::ThreadsFilterQuery>,
 ) -> Json<AssistantThreadsResponse> {
+    let agent_filter = q
+        .agent_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
+        .map(str::to_ascii_lowercase);
+    let requested_limit = q.limit.unwrap_or(100);
+    let fetch_limit = if agent_filter.is_some() {
+        200
+    } else {
+        requested_limit
+    };
     let items = if let Some(store) = state.assistant.store() {
-        store.list_threads(q.source.as_deref(), q.q.as_deref(), q.limit.unwrap_or(100))
+        store.list_threads(q.source.as_deref(), q.q.as_deref(), fetch_limit)
     } else {
         state.assistant.list_threads()
     };
     let data = items
         .into_iter()
+        .filter(|t| {
+            let Some(ref af) = agent_filter else {
+                return true;
+            };
+            let eff = t
+                .agent_id
+                .as_deref()
+                .unwrap_or(hub_assistant::DEFAULT_AGENT_ID);
+            eff.eq_ignore_ascii_case(af)
+        })
+        .take(requested_limit)
         .map(|t| AssistantThreadDto {
             thread_id: t.thread_id,
             title: t.title,
@@ -1381,6 +1504,7 @@ pub async fn admin_assistant_threads(
             parent_thread_id: t.parent_thread_id,
             forked_from_message_id: t.forked_from_message_id,
             forked_from_model: t.forked_from_model,
+            agent_id: t.agent_id,
             created_at_ms: t.created_at_ms,
             updated_at_ms: t.updated_at_ms,
         })
@@ -1422,13 +1546,28 @@ pub async fn admin_delete_assistant_thread(
     security(("BearerAuth" = [])),
     responses((status = 200, body = AssistantMemoryFilesDto), (status = 500, body = OpenAiErrorEnvelope))
 )]
-pub async fn admin_get_assistant_memory(State(state): State<ApiAppState>) -> Response {
-    let store = state.assistant.memory();
+pub async fn admin_get_assistant_memory(
+    State(state): State<ApiAppState>,
+    axum::extract::Query(q): axum::extract::Query<MemoryScopeQuery>,
+) -> Response {
+    let scope_label = q
+        .scope
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("shared")
+        .to_string();
+    let store = match state.assistant.memory_for_scope(q.scope.as_deref()) {
+        Ok(s) => s,
+        Err(err) => return err_resp(&err),
+    };
     match store.read_memories() {
         Ok(files) => Json(AssistantMemoryFilesDto {
             profile: files.profile,
             preferences: files.preferences,
             notes: files.notes,
+            archive: store.read_archive(),
+            scope: scope_label,
             memory_dir: store.memory_dir().display().to_string(),
         })
         .into_response(),
@@ -1449,18 +1588,34 @@ pub async fn admin_save_assistant_memory(
 ) -> Response {
     let Some(tab) = MemoryTab::parse(&req.tab) else {
         return err_resp(&HubError::InvalidRequest(format!(
-            "Tab bộ nhớ '{}' không hợp lệ (chỉ chấp nhận profile, preferences, notes).",
+            "Tab bộ nhớ '{}' không hợp lệ (chỉ chấp nhận profile, preferences, playbook, notes).",
             req.tab
         )));
     };
-    let store = state.assistant.memory();
+    let scope_label = req
+        .scope
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("shared")
+        .to_string();
+    let store = match state.assistant.memory_for_scope(req.scope.as_deref()) {
+        Ok(s) => s,
+        Err(err) => return err_resp(&err),
+    };
     if let Err(err) = store.write_memory_file(tab, &req.content) {
         return err_resp(&err);
+    }
+    if let Some(st) = state.assistant.store() {
+        let _ = st.sync_memory_index(true);
     }
     state.assistant.append_audit(
         "admin",
         "save_memory",
-        &format!("Cập nhật tệp bộ nhớ {}", tab.file_name()),
+        &format!(
+            "Cập nhật tệp bộ nhớ {} (scope={scope_label})",
+            store.display_file_name(tab)
+        ),
         true,
     );
     match store.read_memories() {
@@ -1468,9 +1623,141 @@ pub async fn admin_save_assistant_memory(
             profile: files.profile,
             preferences: files.preferences,
             notes: files.notes,
+            archive: store.read_archive(),
+            scope: scope_label,
             memory_dir: store.memory_dir().display().to_string(),
         })
         .into_response(),
+        Err(err) => err_resp(&err),
+    }
+}
+
+#[utoipa::path(
+    get,
+    path = "/admin/assistant/agents",
+    security(("BearerAuth" = [])),
+    responses((status = 200, body = AssistantAgentsResponse), (status = 500, body = OpenAiErrorEnvelope))
+)]
+pub async fn admin_list_assistant_agents(State(state): State<ApiAppState>) -> Response {
+    match state.assistant.agents().list() {
+        Ok(items) => Json(AssistantAgentsResponse {
+            object: "list".to_string(),
+            data: items.into_iter().map(Into::into).collect(),
+        })
+        .into_response(),
+        Err(err) => err_resp(&err),
+    }
+}
+
+#[utoipa::path(
+    post,
+    path = "/admin/assistant/agents",
+    security(("BearerAuth" = [])),
+    request_body = UpsertAgentRequest,
+    responses((status = 200, body = AgentProfileDto), (status = 400, body = OpenAiErrorEnvelope))
+)]
+pub async fn admin_create_assistant_agent(
+    State(state): State<ApiAppState>,
+    Json(req): Json<UpsertAgentRequest>,
+) -> Response {
+    match state
+        .assistant
+        .agents()
+        .upsert(hub_assistant::UpsertAgentInput {
+            id: req.id,
+            name: req.name,
+            icon: req.icon,
+            handle: req.handle,
+            description: req.description,
+            instructions: req.instructions,
+            default_model: req.default_model,
+            default_reasoning_effort: req.default_reasoning_effort,
+            allow_exec: req.allow_exec,
+            allow_delegate: req.allow_delegate,
+            enabled_skills: req.enabled_skills,
+            enabled_mcps: req.enabled_mcps,
+            is_default: req.is_default,
+            telegram_default: req.telegram_default,
+        }) {
+        Ok(saved) => {
+            state.assistant.append_audit(
+                "admin",
+                "agent_upsert",
+                &format!("id={}, name={}", saved.id, saved.name),
+                true,
+            );
+            Json(AgentProfileDto::from(saved)).into_response()
+        }
+        Err(err) => err_resp(&err),
+    }
+}
+
+#[utoipa::path(
+    put,
+    path = "/admin/assistant/agents/{agent_id}",
+    params(("agent_id" = String, Path)),
+    security(("BearerAuth" = [])),
+    request_body = UpsertAgentRequest,
+    responses((status = 200, body = AgentProfileDto), (status = 400, body = OpenAiErrorEnvelope))
+)]
+pub async fn admin_update_assistant_agent(
+    State(state): State<ApiAppState>,
+    Path(agent_id): Path<String>,
+    Json(req): Json<UpsertAgentRequest>,
+) -> Response {
+    match state
+        .assistant
+        .agents()
+        .upsert(hub_assistant::UpsertAgentInput {
+            id: Some(agent_id),
+            name: req.name,
+            icon: req.icon,
+            handle: req.handle,
+            description: req.description,
+            instructions: req.instructions,
+            default_model: req.default_model,
+            default_reasoning_effort: req.default_reasoning_effort,
+            allow_exec: req.allow_exec,
+            allow_delegate: req.allow_delegate,
+            enabled_skills: req.enabled_skills,
+            enabled_mcps: req.enabled_mcps,
+            is_default: req.is_default,
+            telegram_default: req.telegram_default,
+        }) {
+        Ok(saved) => {
+            state.assistant.append_audit(
+                "admin",
+                "agent_upsert",
+                &format!("id={}, name={}", saved.id, saved.name),
+                true,
+            );
+            Json(AgentProfileDto::from(saved)).into_response()
+        }
+        Err(err) => err_resp(&err),
+    }
+}
+
+#[utoipa::path(
+    delete,
+    path = "/admin/assistant/agents/{agent_id}",
+    params(("agent_id" = String, Path)),
+    security(("BearerAuth" = [])),
+    responses((status = 200, body = AdminActionResponse), (status = 400, body = OpenAiErrorEnvelope))
+)]
+pub async fn admin_delete_assistant_agent(
+    State(state): State<ApiAppState>,
+    Path(agent_id): Path<String>,
+) -> Response {
+    match state.assistant.delete_agent(&agent_id) {
+        Ok(true) => Json(AdminActionResponse {
+            ok: true,
+            message: format!("Đã xóa chuyên gia '{agent_id}'."),
+            count: Some(1),
+        })
+        .into_response(),
+        Ok(false) => err_resp(&HubError::InvalidRequest(format!(
+            "Không tìm thấy chuyên gia '{agent_id}'."
+        ))),
         Err(err) => err_resp(&err),
     }
 }

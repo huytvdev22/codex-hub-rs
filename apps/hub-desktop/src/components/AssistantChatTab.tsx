@@ -45,12 +45,14 @@ import {
   Search,
   ShieldAlert,
   ShieldCheck,
+  SlidersHorizontal,
   Sparkles,
   Square,
   Terminal,
   X,
 } from "lucide-react";
 import {
+  AgentProfileItem,
   AssistantMessageItem,
   AssistantProjectItem,
   AssistantThread,
@@ -1334,7 +1336,7 @@ export function AssistantChatTab({
   isActive?: boolean;
   initialThreadId?: string | null;
   onConsumeInitialThread?: () => void;
-  onNavigateAssistantTab?: (tab: "memory" | "schedules" | "settings") => void;
+  onNavigateAssistantTab?: (tab: "agents" | "memory" | "schedules" | "settings") => void;
   onBusyChange?: (busy: boolean) => void;
   onRefreshConfig?: () => Promise<void> | void;
   notify: (msg: string) => void;
@@ -1353,6 +1355,10 @@ export function AssistantChatTab({
   const [addProjectModalOpen, setAddProjectModalOpen] = useState(false);
   const [newProjectPath, setNewProjectPath] = useState("");
   const [newProjectName, setNewProjectName] = useState("");
+  const [newProjectAgentId, setNewProjectAgentId] = useState<string>("");
+  const [agents, setAgents] = useState<AgentProfileItem[]>([]);
+  const [agentFilter, setAgentFilter] = useState<string>("all");
+  const [selectedAgentId, setSelectedAgentId] = useState<string>("tongquan");
   const [showManualPath, setShowManualPath] = useState(false);
   const [pickingFolder, setPickingFolder] = useState(false);
   const [addingProject, setAddingProject] = useState(false);
@@ -1699,7 +1705,7 @@ export function AssistantChatTab({
   const [mcpServers, setMcpServers] = useState<McpServer[]>([]);
   const [selectedSkills, setSelectedSkills] = useState<string[]>([]);
   const [activePopover, setActivePopover] = useState<
-    "model" | "thinking" | "plus" | "safety" | "project" | null
+    "model" | "thinking" | "plus" | "safety" | "project" | "agent" | "channel" | null
   >(null);
   const [projectPickerQuery, setProjectPickerQuery] = useState("");
   const [savingSafety, setSavingSafety] = useState(false);
@@ -1781,6 +1787,8 @@ export function AssistantChatTab({
   const plusPopoverRef = useRef<HTMLDivElement | null>(null);
   const safetyPopoverRef = useRef<HTMLDivElement | null>(null);
   const projectPopoverRef = useRef<HTMLDivElement | null>(null);
+  const agentPopoverRef = useRef<HTMLDivElement | null>(null);
+  const channelPopoverRef = useRef<HTMLDivElement | null>(null);
   const skipNextInitialLoadThreadRef = useRef<string | null>(null);
   const activeThreadIdRef = useRef<string | null>(null);
   activeThreadIdRef.current = activeThreadId;
@@ -1815,9 +1823,15 @@ export function AssistantChatTab({
     return () => window.removeEventListener("keydown", onKey);
   }, [lightbox]);
 
-  // Đóng popover +, Safety hoặc Project khi click ra ngoài hoặc Escape.
+  // Đóng popover +, Safety, Project, Agent hoặc Channel khi click ra ngoài hoặc Escape.
   useEffect(() => {
-    if (activePopover !== "plus" && activePopover !== "safety" && activePopover !== "project") {
+    if (
+      activePopover !== "plus" &&
+      activePopover !== "safety" &&
+      activePopover !== "project" &&
+      activePopover !== "agent" &&
+      activePopover !== "channel"
+    ) {
       return;
     }
     const onClick = (e: MouseEvent) => {
@@ -1827,7 +1841,11 @@ export function AssistantChatTab({
           ? plusPopoverRef.current
           : activePopover === "safety"
             ? safetyPopoverRef.current
-            : projectPopoverRef.current;
+            : activePopover === "project"
+              ? projectPopoverRef.current
+              : activePopover === "agent"
+                ? agentPopoverRef.current
+                : channelPopoverRef.current;
       if (refEl && !refEl.contains(target)) {
         setActivePopover(null);
         if (activePopover === "project") setProjectPickerQuery("");
@@ -1867,10 +1885,25 @@ export function AssistantChatTab({
     }
   }, [composerText]);
 
+  const loadAgents = useCallback(async () => {
+    try {
+      const res = await hubApi.listAssistantAgents();
+      setAgents(res.data);
+      return res.data;
+    } catch {
+      return [];
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadAgents();
+  }, [loadAgents]);
+
   const loadThreads = useCallback(async () => {
     try {
       const res = await hubApi.listAssistantThreads({
         source: sourceFilter,
+        agentId: agentFilter !== "all" ? agentFilter : undefined,
         q: debouncedQuery || undefined,
         limit: 100,
       });
@@ -1879,7 +1912,7 @@ export function AssistantChatTab({
     } catch {
       return [];
     }
-  }, [sourceFilter, debouncedQuery]);
+  }, [sourceFilter, agentFilter, debouncedQuery]);
 
   const releaseInitialScrollLock = useCallback(() => {
     initialScrollLockRef.current = false;
@@ -2876,7 +2909,8 @@ export function AssistantChatTab({
       .listMcp()
       .then((res) => setMcpServers(res.data))
       .catch(() => undefined);
-  }, [isActive]);
+    void loadAgents();
+  }, [isActive, loadAgents]);
 
   useLayoutEffect(() => {
     if (!isActive || !isNearBottomRef.current) return;
@@ -2890,6 +2924,7 @@ export function AssistantChatTab({
   useEffect(() => {
     if (!initialThreadId) return;
     setSourceFilter("all");
+    setAgentFilter("all");
     setActiveThreadId(initialThreadId);
     onConsumeInitialThread?.();
   }, [initialThreadId, onConsumeInitialThread]);
@@ -2911,6 +2946,7 @@ export function AssistantChatTab({
     if (found) {
       if (found.lastModel) setSelectedModel(found.lastModel);
       setSelectedEffort(found.reasoningEffort ?? "");
+      setSelectedAgentId(found.agentId || "tongquan");
     }
     // Chỉ chạy lại khi đổi threadId để tránh ghi đè model người dùng vừa chọn.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -3131,7 +3167,9 @@ export function AssistantChatTab({
       const created = await hubApi.createProject({
         name: newProjectName.trim() || undefined,
         rootPath,
+        defaultAgentId: newProjectAgentId || null,
       });
+      setNewProjectAgentId("");
       const isUnassignedDesktop =
         activeThread &&
         (activeThread.source || "desktop").toLowerCase() === "desktop" &&
@@ -3577,6 +3615,40 @@ export function AssistantChatTab({
     [activeThreadId, loadThreads],
   );
 
+  const defaultAgentId = useMemo(
+    () => agents.find((a) => a.isDefault)?.id ?? agents[0]?.id ?? "tongquan",
+    [agents],
+  );
+
+  const activeSpecialist = useMemo(
+    () =>
+      agents.find((a) => a.id === selectedAgentId) ??
+      agents.find((a) => a.id === defaultAgentId) ??
+      agents[0] ??
+      null,
+    [agents, defaultAgentId, selectedAgentId],
+  );
+
+  const handleSelectAgent = useCallback(
+    async (agentId: string) => {
+      setActivePopover(null);
+      setSelectedAgentId(agentId);
+      const picked = agents.find((a) => a.id === agentId);
+      if (!activeThreadId && picked) {
+        if (picked.defaultModel) setSelectedModel(picked.defaultModel);
+        if (picked.defaultReasoningEffort) setSelectedEffort(picked.defaultReasoningEffort);
+      }
+      if (activeThreadId) {
+        await hubApi
+          .updateAssistantThread(activeThreadId, { agentId })
+          .catch(() => undefined);
+        void loadThreads();
+      }
+      textareaRef.current?.focus();
+    },
+    [activeThreadId, agents, loadThreads],
+  );
+
   const startDraftChat = useCallback(
     (projectId: string | null) => {
       setActivePopover(null);
@@ -3584,6 +3656,18 @@ export function AssistantChatTab({
       setSelectedProjectId(projectId);
       if (projectId) {
         setExpandedProjects((prev) => ({ ...prev, [projectId]: true }));
+        const proj = projects.find((p) => p.id === projectId);
+        if (proj?.defaultAgentId) {
+          setSelectedAgentId(proj.defaultAgentId);
+        } else if (agentFilter !== "all") {
+          setSelectedAgentId(agentFilter);
+        } else {
+          setSelectedAgentId(defaultAgentId);
+        }
+      } else if (agentFilter !== "all") {
+        setSelectedAgentId(agentFilter);
+      } else {
+        setSelectedAgentId(defaultAgentId);
       }
       if (activeThreadId === null && messages.length === 0) {
         textareaRef.current?.focus();
@@ -3597,7 +3681,7 @@ export function AssistantChatTab({
       setSidePaneFullView(false);
       window.requestAnimationFrame(() => textareaRef.current?.focus());
     },
-    [activeThreadId, messages.length],
+    [activeThreadId, agentFilter, defaultAgentId, messages.length, projects],
   );
 
   const handleSelectComposerProject = useCallback(
@@ -3634,6 +3718,7 @@ export function AssistantChatTab({
           model: selectedModel || defaultModel || "gemini/auto",
           reasoningEffort: selectedEffort || null,
           projectId: targetPid,
+          agentId: selectedAgentId || null,
         });
         skipNextInitialLoadThreadRef.current = created.threadId;
         setSelectedProjectId(targetPid);
@@ -4461,6 +4546,7 @@ export function AssistantChatTab({
           skillNames: skillsToSend,
           images: imagesToSend,
           projectId: activeProject?.id ?? null,
+          agentId: selectedAgentId || null,
           referencedFiles: filesToSend,
           referencedThreads: threadsToSend,
           quotes: quotesToSend,
@@ -4942,6 +5028,17 @@ export function AssistantChatTab({
             </span>
           )}
           {th.pinned && <Pin size={11} className="chat-pin-mark" />}
+          {!isEditing && (() => {
+            const thAgent = agents.find((a) => a.id === (th.agentId || "tongquan"));
+            return thAgent ? (
+              <span
+                className="chat-thread-agent-mark"
+                title={`${thAgent.name} (${thAgent.handle})`}
+              >
+                {thAgent.icon}
+              </span>
+            ) : null;
+          })()}
           {isEditing ? (
             <div className="row" style={{ flex: 1, gap: 4, flexWrap: "nowrap" }}>
               <input
@@ -5041,6 +5138,61 @@ export function AssistantChatTab({
               </button>
             )}
           </div>
+          <div ref={channelPopoverRef} className="picker-anchor channel-anchor">
+            <button
+              type="button"
+              className={`chat-channel-filter-btn ${sourceFilter !== "all" ? "active" : ""}`}
+              title={
+                isVi
+                  ? "Lọc theo kênh nguồn (Desktop / Telegram / Cron)"
+                  : "Filter by source channel (Desktop / Telegram / Cron)"
+              }
+              aria-label={isVi ? "Lọc theo kênh nguồn" : "Filter by channel"}
+              onClick={() =>
+                setActivePopover((prev) => (prev === "channel" ? null : "channel"))
+              }
+            >
+              <SlidersHorizontal size={13} />
+              {sourceFilter !== "all" && (
+                <span className="chat-channel-filter-code">{sourceLabel(sourceFilter)}</span>
+              )}
+            </button>
+            {activePopover === "channel" && (
+              <div
+                className="picker-popover channel-filter-menu"
+                role="menu"
+                onContextMenu={(e) => e.preventDefault()}
+              >
+                <div className="picker-group-label" style={{ padding: "2px 8px 4px" }}>
+                  {isVi ? "Lọc theo kênh nguồn" : "Filter by channel"}
+                </div>
+                {(
+                  [
+                    ["all", t("assistant.chat.filterAll")],
+                    ["desktop", "Desktop"],
+                    ["telegram", "Telegram"],
+                    ["cron", "Cron"],
+                  ] as Array<[SourceFilter, string]>
+                ).map(([id, label]) => (
+                  <button
+                    key={id}
+                    type="button"
+                    role="menuitem"
+                    className={`picker-item ${sourceFilter === id ? "active" : ""}`}
+                    onClick={() => {
+                      setSourceFilter(id);
+                      setActivePopover(null);
+                    }}
+                  >
+                    <span className="picker-item-title" style={{ flex: 1 }}>
+                      {label}
+                    </span>
+                    {sourceFilter === id && <Check size={13} className="picker-check" />}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
           <button
             type="button"
             className="chat-new-icon-btn"
@@ -5052,22 +5204,28 @@ export function AssistantChatTab({
           </button>
         </div>
 
-        <div className="chat-filter-pills">
-          {(
-            [
-              ["all", t("assistant.chat.filterAll")],
-              ["desktop", "Desktop"],
-              ["telegram", "Telegram"],
-              ["cron", "Cron"],
-            ] as Array<[SourceFilter, string]>
-          ).map(([id, label]) => (
+        <div className="chat-filter-pills agent-strip">
+          <button
+            type="button"
+            className={`chat-pill ${agentFilter === "all" ? "active" : ""}`}
+            onClick={() => setAgentFilter("all")}
+          >
+            {t("assistant.chat.filterAll")}
+          </button>
+          {agents.map((ag) => (
             <button
-              key={id}
+              key={ag.id}
               type="button"
-              className={`chat-pill ${sourceFilter === id ? "active" : ""}`}
-              onClick={() => setSourceFilter(id)}
+              className={`chat-pill ${agentFilter === ag.id ? "active" : ""}`}
+              title={`${ag.name} (${ag.handle})`}
+              onClick={() => {
+                setAgentFilter(ag.id);
+                if (!activeThreadId && messages.length === 0) {
+                  setSelectedAgentId(ag.id);
+                }
+              }}
             >
-              {label}
+              <span>{ag.icon}</span> <span>{ag.name}</span>
             </button>
           ))}
         </div>
@@ -5240,6 +5398,17 @@ export function AssistantChatTab({
                               <DotsGridSpinner className="chat-thread-live-spinner" />
                             </span>
                           )}
+                        {!isEditingProj && p.defaultAgentId && (() => {
+                          const defAg = agents.find((a) => a.id === p.defaultAgentId);
+                          return defAg ? (
+                            <span
+                              className="chat-project-agent-tag"
+                              title={`${isVi ? "Chuyên gia mặc định" : "Default specialist"}: ${defAg.name}`}
+                            >
+                              {defAg.icon}
+                            </span>
+                          ) : null;
+                        })()}
                         {!isEditingProj && p.dirtyCount > 0 && (
                           <span
                             className="chat-project-dirty"
@@ -6226,6 +6395,93 @@ export function AssistantChatTab({
                   )}
                 </div>
 
+                {agents.length > 0 && (
+                  <div ref={agentPopoverRef} className="picker-anchor agent-anchor">
+                    <button
+                      type="button"
+                      className={`composer-ghost-btn agent-picker-btn ${
+                        activePopover === "agent" ? "active" : ""
+                      }`}
+                      title={
+                        activeSpecialist
+                          ? `${activeSpecialist.name} (${activeSpecialist.handle})`
+                          : isVi
+                            ? "Chọn Chuyên gia"
+                            : "Select Specialist"
+                      }
+                      aria-expanded={activePopover === "agent"}
+                      onClick={() =>
+                        setActivePopover((prev) => (prev === "agent" ? null : "agent"))
+                      }
+                    >
+                      <span>{activeSpecialist?.icon ?? "⚡"}</span>
+                      <span>{activeSpecialist?.name ?? (isVi ? "Tổng quản" : "Butler")}</span>
+                      <ChevronDown size={11} className="composer-chevron" />
+                    </button>
+
+                    {activePopover === "agent" && (
+                      <div
+                        className="picker-popover agent-picker-menu"
+                        role="dialog"
+                        aria-label={isVi ? "Chọn Chuyên gia" : "Select Specialist"}
+                        onContextMenu={(e) => e.preventDefault()}
+                      >
+                        <div className="picker-group-label" style={{ padding: "2px 8px 4px" }}>
+                          {isVi
+                            ? "Chuyên gia phụ trách luồng này"
+                            : "Specialist for this conversation"}
+                        </div>
+                        {agents.map((ag) => {
+                          const isCurrent = (activeSpecialist?.id ?? "tongquan") === ag.id;
+                          return (
+                            <button
+                              key={ag.id}
+                              type="button"
+                              className={`picker-item ${isCurrent ? "active" : ""}`}
+                              onClick={() => void handleSelectAgent(ag.id)}
+                            >
+                              <span style={{ fontSize: 15, flexShrink: 0 }}>{ag.icon}</span>
+                              <div className="picker-item-main" style={{ flex: 1, minWidth: 0 }}>
+                                <div className="picker-item-title row" style={{ gap: 6 }}>
+                                  <span>{ag.name}</span>
+                                  <span
+                                    className="mono"
+                                    style={{ fontSize: 11, color: "var(--text-tertiary)" }}
+                                  >
+                                    {ag.handle}
+                                  </span>
+                                </div>
+                                {ag.description && (
+                                  <div className="picker-safety-desc truncate">
+                                    {ag.description}
+                                  </div>
+                                )}
+                              </div>
+                              {isCurrent && <Check size={14} className="picker-check" />}
+                            </button>
+                          );
+                        })}
+
+                        <div className="picker-divider" />
+
+                        <button
+                          type="button"
+                          className="picker-action-row subtle"
+                          onClick={() => {
+                            setActivePopover(null);
+                            onNavigateAssistantTab?.("agents");
+                          }}
+                        >
+                          <span>
+                            {isVi ? "Quản lý Đội ngũ Chuyên gia" : "Manage Specialists"}
+                          </span>
+                          <ChevronRight size={13} />
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                )}
+
                 <ModelThinkingPicker
                   models={models}
                   selectedModel={selectedModel}
@@ -6599,6 +6855,7 @@ export function AssistantChatTab({
         return (
           <ProjectContextMenu
             project={ctxProj}
+            agents={agents}
             x={projectContextMenu.x}
             y={projectContextMenu.y}
             isVi={isVi}
@@ -6612,6 +6869,28 @@ export function AssistantChatTab({
             onRename={(target) => {
               setEditingProjectId(target.id);
               setEditingProjectName(target.name);
+            }}
+            onChangeDefaultAgent={(target, nextAgentId) => {
+              void (async () => {
+                try {
+                  await hubApi.updateProject(target.id, {
+                    defaultAgentId: nextAgentId ?? "default",
+                  });
+                  await loadProjects();
+                  const picked = agents.find((a) => a.id === nextAgentId);
+                  notify(
+                    picked
+                      ? isVi
+                        ? `Đã gắn chuyên gia mặc định ${picked.icon} ${picked.name} cho ${target.name}.`
+                        : `Set default specialist ${picked.icon} ${picked.name} for ${target.name}.`
+                      : isVi
+                        ? `Đã đưa ${target.name} về chuyên gia mặc định chung.`
+                        : `Reset default specialist for ${target.name}.`,
+                  );
+                } catch (e) {
+                  notify((e as Error).message);
+                }
+              })();
             }}
             onOpenIde={(target, ide) => {
               void hubApi
@@ -6762,6 +7041,28 @@ export function AssistantChatTab({
                     if (e.key === "Enter" && newProjectPath.trim()) void handleAddProject();
                   }}
                 />
+              </label>
+            )}
+
+            {agents.length > 0 && (
+              <label className="ws-modal-field" style={{ marginTop: 8 }}>
+                <span>
+                  {isVi ? "Chuyên gia mặc định cho dự án" : "Default Specialist for Project"}
+                </span>
+                <select
+                  className="select"
+                  value={newProjectAgentId}
+                  onChange={(e) => setNewProjectAgentId(e.target.value)}
+                >
+                  <option value="">
+                    {isVi ? "Theo mặc định chung" : "System default"}
+                  </option>
+                  {agents.map((ag) => (
+                    <option key={ag.id} value={ag.id}>
+                      {ag.icon} {ag.name} ({ag.handle})
+                    </option>
+                  ))}
+                </select>
               </label>
             )}
 

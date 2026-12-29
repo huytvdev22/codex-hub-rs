@@ -84,7 +84,7 @@ function AppShell() {
   const [chatBusy, setChatBusy] = useState(false);
   const [chatDeepLinkThreadId, setChatDeepLinkThreadId] = useState<string | null>(null);
   const [assistantDeepLinkTab, setAssistantDeepLinkTab] = useState<
-    "memory" | "schedules" | "settings" | null
+    "agents" | "memory" | "schedules" | "settings" | null
   >(null);
   const consumeChatDeepLink = useCallback(() => setChatDeepLinkThreadId(null), []);
   const consumeAssistantDeepLink = useCallback(() => setAssistantDeepLinkTab(null), []);
@@ -93,7 +93,7 @@ function AppShell() {
     setRoute("chat");
   }, []);
   const openAssistantTab = useCallback(
-    (tab: "memory" | "schedules" | "settings") => {
+    (tab: "agents" | "memory" | "schedules" | "settings") => {
       if (tab === "settings") {
         openSettingsSection("assistant");
         return;

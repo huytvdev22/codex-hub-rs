@@ -14,7 +14,6 @@ use hub_assistant::media_inbox::{
     IncomingDesktopImage,
 };
 use hub_assistant::scheduler::{NewScheduleInput, ScheduleEntry};
-use hub_assistant::store::{MemorySearchBackend, SqliteFts5Backend};
 use hub_assistant::{
     AssistantChatOptions, AssistantRealtimeEvent, AssistantTurnEvent, AsyncJobRecord,
     DesktopBuiltinTools, MemoryTab, ToolExecutionRecord,
@@ -101,6 +100,8 @@ pub struct DesktopThreadSummaryDto {
     pub forked_from_message_id: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forked_from_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
 }
@@ -116,6 +117,8 @@ pub struct CreateAssistantThreadRequest {
     pub reasoning_effort: Option<String>,
     #[serde(default)]
     pub project_id: Option<String>,
+    #[serde(default)]
+    pub agent_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, ToSchema)]
@@ -131,6 +134,8 @@ pub struct UpdateAssistantThreadRequest {
     pub pinned: Option<bool>,
     #[serde(default)]
     pub project_id: Option<String>,
+    #[serde(default)]
+    pub agent_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, ToSchema)]
@@ -181,8 +186,10 @@ pub struct MessagesQuery {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ThreadsFilterQuery {
     pub source: Option<String>,
+    pub agent_id: Option<String>,
     pub q: Option<String>,
     pub limit: Option<usize>,
 }
@@ -223,6 +230,8 @@ pub struct DesktopChatSendRequest {
     pub images: Vec<DesktopImageInputDto>,
     #[serde(default)]
     pub project_id: Option<String>,
+    #[serde(default)]
+    pub agent_id: Option<String>,
     #[serde(default)]
     pub referenced_files: Vec<String>,
     #[serde(default)]
@@ -316,13 +325,17 @@ pub struct RememberRequest {
     pub note: String,
     #[serde(default)]
     pub tag: Option<String>,
+    #[serde(default)]
+    pub agent_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct MemorySearchQuery {
     pub q: Option<String>,
     pub tab: Option<String>,
     pub tag: Option<String>,
+    pub agent_id: Option<String>,
     pub limit: Option<usize>,
 }
 
@@ -355,6 +368,8 @@ pub struct ScheduleEntryDto {
     pub prompt: String,
     pub enabled: bool,
     pub model: Option<String>,
+    #[serde(default)]
+    pub agent_id: Option<String>,
     pub pre_script: Option<String>,
     pub pre_command: Option<String>,
     pub target_thread_id: Option<String>,
@@ -381,6 +396,7 @@ impl From<ScheduleEntry> for ScheduleEntryDto {
             prompt: s.prompt,
             enabled: s.enabled,
             model: s.model,
+            agent_id: s.agent_id,
             pre_script: s.pre_script,
             pre_command: s.pre_command,
             target_thread_id: s.target_thread_id,
@@ -415,6 +431,8 @@ pub struct UpsertScheduleRequest {
     pub prompt: String,
     #[serde(default)]
     pub model: Option<String>,
+    #[serde(default)]
+    pub agent_id: Option<String>,
     #[serde(default)]
     pub pre_script: Option<String>,
     #[serde(default)]
@@ -940,12 +958,31 @@ pub async fn admin_create_assistant_thread(
         "assistant:desk_{}",
         &Uuid::new_v4().simple().to_string()[..12]
     );
-    match store.upsert_thread(
+    let resolved_agent_id = req
+        .agent_id
+        .as_deref()
+        .and_then(|raw| {
+            state
+                .assistant
+                .agents()
+                .find(raw)
+                .ok()
+                .flatten()
+                .map(|a| a.id)
+        })
+        .or_else(|| {
+            req.project_id
+                .as_deref()
+                .and_then(|pid| store.get_project(pid).ok().flatten())
+                .and_then(|p| p.default_agent_id)
+        });
+    match store.upsert_thread_with_agent(
         &thread_id,
         title,
         "desktop",
         model,
         req.reasoning_effort.as_deref(),
+        resolved_agent_id.as_deref(),
     ) {
         Ok(mut t) => {
             if let Some(pid) = req
@@ -973,6 +1010,7 @@ pub async fn admin_create_assistant_thread(
                 parent_thread_id: t.parent_thread_id,
                 forked_from_message_id: t.forked_from_message_id,
                 forked_from_model: t.forked_from_model,
+                agent_id: t.agent_id,
                 created_at_ms: t.created_at_ms,
                 updated_at_ms: t.updated_at_ms,
             })
@@ -1027,6 +1065,18 @@ pub async fn admin_update_assistant_thread(
                     }
                 }
             }
+            if let Some(raw_aid) = req.agent_id.as_deref() {
+                let clean = raw_aid.trim();
+                if clean.is_empty() {
+                    if let Ok(Some(updated)) = store.set_thread_agent(&thread_id, None) {
+                        t = updated;
+                    }
+                } else if let Ok(Some(ag)) = state.assistant.agents().find(clean) {
+                    if let Ok(Some(updated)) = store.set_thread_agent(&thread_id, Some(&ag.id)) {
+                        t = updated;
+                    }
+                }
+            }
             Json(DesktopThreadSummaryDto {
                 thread_id: t.thread_id,
                 title: t.title,
@@ -1039,6 +1089,7 @@ pub async fn admin_update_assistant_thread(
                 parent_thread_id: t.parent_thread_id,
                 forked_from_message_id: t.forked_from_message_id,
                 forked_from_model: t.forked_from_model,
+                agent_id: t.agent_id,
                 created_at_ms: t.created_at_ms,
                 updated_at_ms: t.updated_at_ms,
             })
@@ -1122,6 +1173,7 @@ pub async fn admin_fork_assistant_thread(
                 parent_thread_id: t.parent_thread_id,
                 forked_from_message_id: t.forked_from_message_id,
                 forked_from_model: t.forked_from_model,
+                agent_id: t.agent_id,
                 created_at_ms: t.created_at_ms,
                 updated_at_ms: t.updated_at_ms,
             })
@@ -1473,6 +1525,7 @@ pub async fn admin_assistant_chat_send(
                     turn_id: Some(turn_id.clone()),
                     model_override: model_opt,
                     reasoning_effort: eff_opt,
+                    agent_id_override: req.agent_id.as_deref(),
                     extra_instructions: skill_instructions.as_deref(),
                     referenced_context: ref_context.as_deref(),
                     channel_context: Some(channel_ctx),
@@ -1504,6 +1557,7 @@ pub async fn admin_assistant_chat_send(
                         json!({
                             "turnId": res.turn_id,
                             "threadId": thread_id,
+                            "agentId": res.agent_id,
                             "userMessageId": res.user_message_id,
                             "messageId": res.assistant_message_id,
                             "content": res.content,
@@ -1607,11 +1661,11 @@ pub async fn admin_assistant_memory_remember(
     State(state): State<ApiAppState>,
     Json(req): Json<RememberRequest>,
 ) -> Response {
-    match state
-        .assistant
-        .memory()
-        .add_entry(MemoryTab::Notes, &req.note, req.tag.as_deref())
-    {
+    let mem_store = match state.assistant.memory_for_scope(req.agent_id.as_deref()) {
+        Ok(s) => s,
+        Err(err) => return err_resp(&err),
+    };
+    match mem_store.add_entry(MemoryTab::Notes, &req.note, req.tag.as_deref()) {
         Ok(msg) => {
             if let Some(st) = state.assistant.store() {
                 let _ = st.sync_memory_index(true);
@@ -1645,28 +1699,31 @@ pub async fn admin_assistant_memory_search(
         .assistant
         .store()
         .map(|st| {
-            let backend = SqliteFts5Backend::new(st.clone());
-            backend
-                .search_memory(
-                    q.q.as_deref().unwrap_or(""),
-                    tab_filter,
-                    q.tag.as_deref(),
-                    q.limit.unwrap_or(25),
-                )
-                .unwrap_or_default()
-                .into_iter()
-                .map(|h| MemorySearchHitDto {
-                    entry_id: h.entry_id,
-                    tab: h.tab,
-                    tag: h.tag,
-                    status: h.status,
-                    content: h.content,
-                    updated_at_ms: h.updated_at_ms,
-                })
-                .collect()
+            st.search_memory_fts_scoped(
+                q.q.as_deref().unwrap_or(""),
+                q.agent_id.as_deref(),
+                tab_filter,
+                q.tag.as_deref(),
+                q.limit.unwrap_or(25),
+            )
+            .unwrap_or_default()
+            .into_iter()
+            .map(|h| MemorySearchHitDto {
+                entry_id: h.entry_id,
+                tab: h.tab,
+                tag: h.tag,
+                status: h.status,
+                content: h.content,
+                updated_at_ms: h.updated_at_ms,
+            })
+            .collect()
         })
         .unwrap_or_default();
-    let archive = state.assistant.memory().read_archive();
+    let archive = state
+        .assistant
+        .memory_for_scope(q.agent_id.as_deref())
+        .map(|m| m.read_archive())
+        .unwrap_or_else(|_| state.assistant.memory().read_archive());
     Json(MemorySearchResponse {
         object: "list".to_string(),
         data,
@@ -1711,6 +1768,7 @@ pub async fn admin_create_schedule(
         timezone: req.timezone,
         prompt: req.prompt,
         model: req.model,
+        agent_id: req.agent_id,
         pre_script: req.pre_script,
         pre_command: req.pre_command,
         target_thread_id: req.target_thread_id,
@@ -1760,6 +1818,10 @@ pub async fn admin_update_schedule(
     }
     existing.prompt = req.prompt;
     existing.model = req.model.filter(|s| !s.trim().is_empty());
+    existing.agent_id = req
+        .agent_id
+        .map(|s| s.trim().trim_start_matches('@').to_ascii_lowercase())
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("default"));
     existing.pre_script = req.pre_script.filter(|s| !s.trim().is_empty());
     existing.pre_command = req.pre_command.filter(|s| !s.trim().is_empty());
     existing.target_thread_id = req.target_thread_id.filter(|s| !s.trim().is_empty());
@@ -2175,6 +2237,7 @@ pub async fn admin_promote_side_question(
         parent_thread_id: final_thread.parent_thread_id,
         forked_from_message_id: final_thread.forked_from_message_id,
         forked_from_model: final_thread.forked_from_model,
+        agent_id: final_thread.agent_id,
         created_at_ms: final_thread.created_at_ms,
         updated_at_ms: final_thread.updated_at_ms,
     })

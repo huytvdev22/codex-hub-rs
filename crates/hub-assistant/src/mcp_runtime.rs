@@ -114,6 +114,60 @@ impl McpToolCatalog {
         !self.tools_json.is_empty() || !self.deferred_servers.is_empty()
     }
 
+    /// Cô lập danh mục MCP bên ngoài theo danh sách server được phép của Chuyên gia (`enabled_mcps`).
+    pub fn filter_by_allowlist(&self, allowed_servers: &[String]) -> McpToolCatalog {
+        let is_allowed = |srv: &str| {
+            let trimmed = srv.trim();
+            allowed_servers
+                .iter()
+                .any(|a| a.trim().eq_ignore_ascii_case(trimmed))
+        };
+
+        let mut bindings = BTreeMap::new();
+        for (wire, bind) in &self.bindings {
+            if is_allowed(&bind.server.name) {
+                bindings.insert(wire.clone(), bind.clone());
+            }
+        }
+        let tools_json: Vec<Value> = self
+            .tools_json
+            .iter()
+            .filter(|schema| {
+                schema
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .is_some_and(|n| bindings.contains_key(n))
+            })
+            .cloned()
+            .collect();
+        let active_servers: Vec<String> = self
+            .active_servers
+            .iter()
+            .filter(|s| is_allowed(s))
+            .cloned()
+            .collect();
+        let deferred_servers: Vec<McpServerConfig> = self
+            .deferred_servers
+            .iter()
+            .filter(|s| is_allowed(&s.name))
+            .cloned()
+            .collect();
+        let mut deferred_server_tools = BTreeMap::new();
+        for (srv, entries) in &self.deferred_server_tools {
+            if is_allowed(srv) {
+                deferred_server_tools.insert(srv.clone(), entries.clone());
+            }
+        }
+        McpToolCatalog {
+            tools_json,
+            bindings,
+            active_servers,
+            deferred_servers,
+            deferred_server_tools,
+            hub_home: self.hub_home.clone(),
+        }
+    }
+
     /// Trả về danh sách `mcp__<server>` còn công cụ chưa mở khóa để đưa vào `deferred_namespaces`.
     pub fn deferred_namespaces(&self) -> Vec<String> {
         let mut out = Vec::new();

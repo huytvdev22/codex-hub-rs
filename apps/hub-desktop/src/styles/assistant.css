@@ -553,6 +553,162 @@
   cursor: not-allowed;
 }
 
+/* Bộ nhớ 2 tầng & Quản lý Đội ngũ Chuyên gia */
+.assistant-scope-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  padding: 2px 6px 6px;
+}
+
+.assistant-scope-pill {
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  border-radius: var(--radius-round);
+  padding: 3px 8px;
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: all var(--duration-micro) var(--ease-enter);
+}
+
+.assistant-scope-pill:hover {
+  color: var(--text-primary);
+  border-color: var(--border-heavy);
+}
+
+.assistant-scope-pill.active {
+  background: var(--primary-soft);
+  border: 1px solid color-mix(in srgb, var(--primary) 35%, var(--border));
+  color: var(--text-primary);
+}
+
+.specialist-manager-grid {
+  display: grid;
+  grid-template-columns: 272px minmax(0, 1fr);
+  gap: 18px;
+  min-height: 520px;
+}
+
+.specialist-roster-col {
+  border-right: 1px solid var(--border);
+  padding-right: 14px;
+  display: flex;
+  flex-direction: column;
+}
+
+.specialist-col-label {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  color: var(--text-tertiary);
+}
+
+.specialist-roster-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.specialist-roster-card {
+  width: 100%;
+  text-align: left;
+  padding: 10px 11px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  transition: all var(--duration-micro) var(--ease-enter);
+}
+
+.specialist-roster-card:hover {
+  border-color: var(--border-heavy);
+}
+
+.specialist-roster-card.active {
+  background: var(--primary-soft);
+  border: 1px solid color-mix(in srgb, var(--primary) 35%, var(--border));
+}
+
+.specialist-roster-desc {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  line-height: 1.38;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.specialist-editor-col {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+.specialist-form-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.specialist-scopes-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  margin-top: 4px;
+}
+
+.specialist-scope-box {
+  padding: 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--bg-elevated);
+}
+
+.specialist-scope-items {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 210px;
+  overflow-y: auto;
+  padding-right: 4px;
+}
+
+.specialist-scope-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  padding: 3px 0;
+  border-bottom: 1px solid var(--border-light);
+}
+
+.specialist-scope-row:last-child {
+  border-bottom: none;
+}
+
+@media (max-width: 980px) {
+  .specialist-manager-grid,
+  .specialist-form-grid,
+  .specialist-scopes-grid {
+    grid-template-columns: 1fr;
+  }
+  .specialist-roster-col {
+    border-right: none;
+    border-bottom: 1px solid var(--border);
+    padding-right: 0;
+    padding-bottom: 14px;
+  }
+}
+
 @media (max-width: 900px) {
   .assistant-layout {
     grid-template-columns: 220px minmax(0, 1fr);

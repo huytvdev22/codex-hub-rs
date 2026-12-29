@@ -94,6 +94,8 @@ pub struct TelegramThreadRecord {
     pub model_override: Option<String>,
     pub reasoning_effort: Option<ReasoningEffortLevel>,
     #[serde(default)]
+    pub agent_id: Option<String>,
+    #[serde(default)]
     pub epoch: u64,
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
@@ -184,6 +186,7 @@ impl TelegramStateStore {
             title: clean_title.map(str::to_string).unwrap_or(fallback_title),
             model_override: None,
             reasoning_effort: None,
+            agent_id: None,
             epoch: 0,
             created_at_ms: now,
             updated_at_ms: now,
@@ -216,6 +219,22 @@ impl TelegramStateStore {
     ) -> Option<TelegramThreadRecord> {
         let rec = self.data.threads.get_mut(thread_key)?;
         rec.reasoning_effort = effort;
+        rec.updated_at_ms = unix_now_ms();
+        let out = rec.clone();
+        let _ = self.save();
+        Some(out)
+    }
+
+    pub fn set_agent_id(
+        &mut self,
+        thread_key: &str,
+        agent_id: Option<&str>,
+    ) -> Option<TelegramThreadRecord> {
+        let rec = self.data.threads.get_mut(thread_key)?;
+        rec.agent_id = agent_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         rec.updated_at_ms = unix_now_ms();
         let out = rec.clone();
         let _ = self.save();

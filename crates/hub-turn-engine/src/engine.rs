@@ -185,13 +185,15 @@ pub enum TurnStatusEvent {
     },
 }
 
-/// Tùy chọn điều phối bổ sung cho một lượt chạy (dùng cho Side Question / Ephemeral Turn).
-#[derive(Debug, Clone, Copy, Default)]
+/// Tùy chọn điều phối bổ sung cho một lượt chạy (dùng cho Side Question / Ephemeral Turn / Scoped Agent).
+#[derive(Debug, Clone, Default)]
 pub struct TurnExecutionOptions {
     /// Ép dùng chế độ Temporary / Ephemeral Web Chat bất kể cài đặt `use_saved_chats` toàn cục.
     pub force_ephemeral: bool,
     /// Ưu tiên chọn profile đang rảnh (`in_flight == 0`) kể cả khi `load_balance` toàn cục đang tắt.
     pub prefer_idle_profile: bool,
+    /// Allowlist skills của Chuyên gia đang thực thi (`None` = mọi skill đang bật).
+    pub allowed_skills: Option<Vec<String>>,
 }
 
 /// Đầu vào thực thi một turn.
@@ -1898,6 +1900,7 @@ impl WebTurnEngine {
             TurnExecutionOptions {
                 force_ephemeral: true,
                 prefer_idle_profile: true,
+                allowed_skills: None,
             },
             status_tx,
         )
@@ -2286,11 +2289,12 @@ impl WebTurnEngine {
                             crate::prompt_context::is_assistant_skills_enabled(hub_home);
                         let (avail_skills, sel_skills_text, avail_digest, sel_digest) =
                             if assistant_skills_enabled && !req.normalized.structured_json_output {
-                                crate::prompt_context::load_assistant_skills_context_for_project(
+                                crate::prompt_context::load_assistant_skills_context_for_project_filtered(
                                     hub_home,
                                     req.project_root.as_deref(),
                                     req.normalized.latest_user_instruction.as_deref(),
                                     assistant_max_chars,
+                                    exec_opts.allowed_skills.as_deref(),
                                 )
                             } else {
                                 (Vec::new(), None, String::new(), String::new())
@@ -3193,10 +3197,11 @@ impl WebTurnEngine {
                                                 &req.normalized.tools,
                                             )
                                         } else {
-                                            crate::prompt_context::describe_assistant_skills_payload_for_project(
+                                            crate::prompt_context::describe_assistant_skills_payload_for_project_filtered(
                                                 self.telemetry.hub_home(),
                                                 req.project_root.as_deref(),
                                                 &call.arguments,
+                                                exec_opts.allowed_skills.as_deref(),
                                             )
                                         };
                                         entries.push((name.clone(), payload));

@@ -54,6 +54,9 @@ pub struct ScheduleEntry {
     pub enabled: bool,
     #[serde(default)]
     pub model: Option<String>,
+    /// Mã chuyên gia (`agent_id`) phụ trách chạy lịch tự động này (`None` = chuyên gia mặc định).
+    #[serde(default)]
+    pub agent_id: Option<String>,
     /// Tên tệp `.mjs` nằm bên trong `~/.codex-hub/scripts/` chạy bằng `node` trước khi gọi AI.
     #[serde(default)]
     pub pre_script: Option<String>,
@@ -97,6 +100,7 @@ pub struct NewScheduleInput {
     pub timezone: Option<String>,
     pub prompt: String,
     pub model: Option<String>,
+    pub agent_id: Option<String>,
     pub pre_script: Option<String>,
     pub pre_command: Option<String>,
     pub target_thread_id: Option<String>,
@@ -158,6 +162,29 @@ impl ScheduleStore {
         let bytes = serde_json::to_vec_pretty(items)
             .map_err(|e| HubError::Internal(format!("Serialize schedules.json lỗi: {e}")))?;
         atomic_write_private_file(&self.path, &bytes)
+    }
+
+    pub fn clear_deleted_agent_references(&self, agent_id: &str) -> Result<(), HubError> {
+        let clean = agent_id.trim();
+        if clean.is_empty() || !self.path.is_file() {
+            return Ok(());
+        }
+        let mut items = self.list();
+        let mut changed = false;
+        for item in &mut items {
+            if item
+                .agent_id
+                .as_deref()
+                .is_some_and(|a| a.eq_ignore_ascii_case(clean))
+            {
+                item.agent_id = None;
+                changed = true;
+            }
+        }
+        if changed {
+            self.save_all(&items)?;
+        }
+        Ok(())
     }
 
     pub fn create(&self, input: NewScheduleInput) -> Result<ScheduleEntry, HubError> {
@@ -222,6 +249,10 @@ impl ScheduleStore {
             model: input
                 .model
                 .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            agent_id: input
+                .agent_id
+                .map(|s| s.trim().trim_start_matches('@').to_ascii_lowercase())
                 .filter(|s| !s.is_empty()),
             pre_script: input
                 .pre_script
@@ -1017,6 +1048,7 @@ pub async fn execute_schedule_job(
             crate::AssistantChatOptions {
                 turn_id: Some(format!("cron_{}_{}", job.id, unix_now_ms())),
                 model_override: job.model.as_deref(),
+                agent_id_override: job.agent_id.as_deref(),
                 source: Some("cron"),
                 disable_memory_write: true,
                 allow_exec_override: Some(job.allow_exec),

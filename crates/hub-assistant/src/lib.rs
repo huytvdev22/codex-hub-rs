@@ -1,6 +1,7 @@
 //! Dịch vụ trợ lý cục bộ chạy **in-process** trên cùng `WebTurnEngine`.
 //! Tách biệt namespace hội thoại (`assistant:...`) với Codex CLI.
 
+pub mod agents;
 pub mod async_jobs;
 pub mod desktop_tools;
 pub mod learning_tools;
@@ -15,6 +16,10 @@ pub mod skills;
 pub mod store;
 pub mod system_tools;
 
+pub use agents::{
+    default_specialist_agents, normalize_agent_handle, sanitize_agent_id, AgentProfile,
+    AgentsStore, UpsertAgentInput, AGENTS_CONFIG_FILE, AGENTS_DIR_NAME, DEFAULT_AGENT_ID,
+};
 pub use async_jobs::{AsyncExecManager, AsyncJobContext, AsyncJobRecord, AsyncJobStatus};
 pub use desktop_tools::DesktopBuiltinTools;
 pub use hub_protocol::{
@@ -56,7 +61,8 @@ use hub_core::{
 };
 use hub_protocol::CodexPayloadNormalizer;
 use hub_turn_engine::{
-    ModelCatalogEntry, TurnClientType, TurnExecutionRequest, TurnOutcome, WebTurnEngine,
+    ModelCatalogEntry, TurnClientType, TurnExecutionOptions, TurnExecutionRequest, TurnOutcome,
+    WebTurnEngine,
 };
 use mcp_runtime::{
     compute_mcp_config_fingerprint, discover_enabled_mcp_tools, execute_mcp_tool_with_media_dir,
@@ -1090,6 +1096,8 @@ pub struct AssistantThreadSummary {
     pub forked_from_message_id: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forked_from_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
     #[serde(default)]
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
@@ -1171,6 +1179,12 @@ pub struct AssistantChatOptions<'a> {
     pub turn_id: Option<String>,
     pub model_override: Option<&'a str>,
     pub reasoning_effort: Option<&'a str>,
+    /// Mã chuyên gia (`agent_id` hoặc `@handle`) chỉ định trực tiếp cho lượt này.
+    pub agent_id_override: Option<&'a str>,
+    /// Độ sâu ủy quyền chéo qua `ask_agent` (`0` = luồng chính, `>= 1` = luồng con không gọi đệ quy).
+    pub delegation_depth: u8,
+    /// Chạy sub-turn tạm thời không ghi vào `assistant.db` và không chiếm `ActiveTurnGuard` của luồng chính.
+    pub ephemeral_subturn: bool,
     pub extra_instructions: Option<&'a str>,
     /// Ngữ cảnh tham chiếu trực tiếp từ `@file` / `@conversation` (không lưu vào bong bóng user trong SQLite).
     pub referenced_context: Option<&'a str>,
@@ -1405,6 +1419,20 @@ struct ActiveTurnGuard {
 }
 
 impl ActiveTurnGuard {
+    fn noop(
+        active_turns: Arc<std::sync::Mutex<HashMap<String, ActiveAssistantTurnSnapshot>>>,
+        realtime_tx: tokio::sync::broadcast::Sender<AssistantRealtimeEvent>,
+    ) -> Self {
+        Self {
+            thread_id: String::new(),
+            turn_id: String::new(),
+            source: String::new(),
+            active_turns,
+            realtime_tx,
+            finished: true,
+        }
+    }
+
     fn start(
         active_turns: Arc<std::sync::Mutex<HashMap<String, ActiveAssistantTurnSnapshot>>>,
         realtime_tx: tokio::sync::broadcast::Sender<AssistantRealtimeEvent>,
@@ -1440,6 +1468,9 @@ impl ActiveTurnGuard {
     }
 
     fn update_focus(&self, text: &str) {
+        if self.finished {
+            return;
+        }
         if let Ok(mut guard) = self.active_turns.lock() {
             if let Some(snap) = guard.get_mut(&self.thread_id) {
                 if snap.turn_id == self.turn_id {
@@ -1455,6 +1486,9 @@ impl ActiveTurnGuard {
     }
 
     fn update_steps(&self, steps: Vec<StepChecklistItem>) {
+        if self.finished {
+            return;
+        }
         if let Ok(mut guard) = self.active_turns.lock() {
             if let Some(snap) = guard.get_mut(&self.thread_id) {
                 if snap.turn_id == self.turn_id {
@@ -1476,6 +1510,9 @@ impl ActiveTurnGuard {
         target: Option<String>,
         checklist_step_index: Option<usize>,
     ) {
+        if self.finished {
+            return;
+        }
         if let Ok(mut guard) = self.active_turns.lock() {
             if let Some(snap) = guard.get_mut(&self.thread_id) {
                 if snap.turn_id == self.turn_id {
@@ -1499,6 +1536,9 @@ impl ActiveTurnGuard {
     }
 
     fn tool_done(&self, record: ToolExecutionRecord) {
+        if self.finished {
+            return;
+        }
         if let Ok(mut guard) = self.active_turns.lock() {
             if let Some(snap) = guard.get_mut(&self.thread_id) {
                 if snap.turn_id == self.turn_id {
@@ -1515,6 +1555,9 @@ impl ActiveTurnGuard {
     }
 
     fn add_attachment(&self, attachment: ChatAttachment) {
+        if self.finished {
+            return;
+        }
         if let Ok(mut guard) = self.active_turns.lock() {
             if let Some(snap) = guard.get_mut(&self.thread_id) {
                 if snap.turn_id == self.turn_id {
@@ -1532,6 +1575,9 @@ impl ActiveTurnGuard {
     }
 
     fn finish_ok(mut self, assistant_message: Option<AssistantMessageRecord>) {
+        if self.finished {
+            return;
+        }
         self.finished = true;
         if let Ok(mut guard) = self.active_turns.lock() {
             if guard
@@ -1685,6 +1731,7 @@ fn format_user_quote_prefix(attachments: &[ChatAttachment]) -> Option<String> {
 #[derive(Debug, Clone)]
 pub struct AssistantChatResult {
     pub turn_id: String,
+    pub agent_id: String,
     pub content: String,
     pub model: String,
     pub reasoning_effort: String,
@@ -1783,6 +1830,14 @@ fn extract_tool_target(bare_name: &str, args: &Value) -> Option<String> {
             })
     } else if lower == "session_search" || lower == "tool_search" {
         non_empty_arg_str(args, &["query", "pattern"]).map(str::to_string)
+    } else if lower == learning_tools::TOOL_ASK_AGENT {
+        let ag = non_empty_arg_str(args, &["agent", "agent_id"]);
+        let task = non_empty_arg_str(args, &["task", "prompt"]);
+        match (ag, task) {
+            (Some(a), Some(t)) => Some(format!("{a} · {t}")),
+            (Some(a), None) => Some(a.to_string()),
+            _ => None,
+        }
     } else if lower == "memory_manage" {
         let action = non_empty_arg_str(args, &["action"]);
         let extra = non_empty_arg_str(args, &["content", "target", "tab", "query"]);
@@ -2309,6 +2364,44 @@ impl AssistantService {
         MemoryFilesStore::new(&self.hub_home)
     }
 
+    pub fn agents(&self) -> AgentsStore {
+        AgentsStore::new(&self.hub_home)
+    }
+
+    /// Lấy kho bộ nhớ 2 tầng theo phạm vi (`None` / `"shared"` = toàn cục; `Some(agent_id)` = `profile.md` chung + bộ nhớ riêng của chuyên gia).
+    pub fn memory_for_scope(&self, scope: Option<&str>) -> Result<MemoryFilesStore, HubError> {
+        let Some(raw) = scope
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("shared"))
+        else {
+            return Ok(self.memory());
+        };
+        if let Some(agent) = self.agents().find(raw)? {
+            MemoryFilesStore::for_agent(&self.hub_home, &agent.id, &agent.name)
+        } else {
+            let clean = sanitize_agent_id(raw)?;
+            MemoryFilesStore::for_agent(&self.hub_home, &clean, &clean)
+        }
+    }
+
+    pub fn delete_agent(&self, agent_id: &str) -> Result<bool, HubError> {
+        let clean = sanitize_agent_id(agent_id)?;
+        let deleted = self.agents().delete(&clean)?;
+        if deleted {
+            if let Some(st) = &self.store {
+                let _ = st.clear_deleted_agent_references(&clean);
+            }
+            let _ = self.schedules().clear_deleted_agent_references(&clean);
+            self.append_audit(
+                "admin",
+                "delete_agent",
+                &format!("Xóa chuyên gia {clean}"),
+                true,
+            );
+        }
+        Ok(deleted)
+    }
+
     pub fn personalization(&self) -> PersonalizationStore {
         PersonalizationStore::new(&self.hub_home)
     }
@@ -2354,8 +2447,34 @@ impl AssistantService {
         model: &str,
         reasoning_effort: Option<&str>,
     ) {
+        self.record_thread_with_source_and_agent(
+            thread_id,
+            title,
+            source,
+            model,
+            reasoning_effort,
+            None,
+        );
+    }
+
+    pub fn record_thread_with_source_and_agent(
+        &self,
+        thread_id: &str,
+        title: &str,
+        source: &str,
+        model: &str,
+        reasoning_effort: Option<&str>,
+        agent_id: Option<&str>,
+    ) {
         if let Some(store) = &self.store {
-            let _ = store.upsert_thread(thread_id, title, source, model, reasoning_effort);
+            let _ = store.upsert_thread_with_agent(
+                thread_id,
+                title,
+                source,
+                model,
+                reasoning_effort,
+                agent_id,
+            );
             return;
         }
         let mut list = self.list_threads();
@@ -2363,6 +2482,9 @@ impl AssistantService {
         if let Some(existing) = list.iter_mut().find(|t| t.thread_id == thread_id) {
             existing.message_count = existing.message_count.saturating_add(1);
             existing.last_model = model.to_string();
+            if existing.agent_id.is_none() {
+                existing.agent_id = agent_id.map(str::to_string);
+            }
             existing.updated_at_ms = now_ms;
         } else {
             list.push(AssistantThreadSummary {
@@ -2377,6 +2499,7 @@ impl AssistantService {
                 parent_thread_id: None,
                 forked_from_message_id: None,
                 forked_from_model: None,
+                agent_id: agent_id.map(str::to_string),
                 created_at_ms: now_ms,
                 updated_at_ms: now_ms,
             });
@@ -2596,7 +2719,15 @@ impl AssistantService {
     }
 
     /// Chuẩn hóa payload request theo cấu hình Assistant và cô lập `thread_id` với prefix `assistant:`.
-    pub fn prepare_payload(&self, mut raw: Value) -> Value {
+    pub fn prepare_payload(&self, raw: Value) -> Value {
+        self.prepare_payload_for_agent(raw, None)
+    }
+
+    pub fn prepare_payload_for_agent(
+        &self,
+        mut raw: Value,
+        agent_opt: Option<&AgentProfile>,
+    ) -> Value {
         let cfg = self.get_config().unwrap_or_default();
         if let Some(obj) = raw.as_object_mut() {
             let needs_model = obj
@@ -2605,16 +2736,26 @@ impl AssistantService {
                 .map(|s| s.trim().is_empty())
                 .unwrap_or(true);
             if needs_model {
+                let fallback_model = agent_opt
+                    .and_then(|a| a.default_model.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&cfg.default_model);
                 obj.insert(
                     "model".to_string(),
-                    Value::String(cfg.default_model.clone()),
+                    Value::String(fallback_model.to_string()),
                 );
             }
-            if let Some(default_effort) = cfg
-                .default_reasoning_effort
-                .as_deref()
+            if let Some(default_effort) = agent_opt
+                .and_then(|a| a.default_reasoning_effort.as_deref())
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    cfg.default_reasoning_effort
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                })
             {
                 let has_effort = obj
                     .get("reasoning")
@@ -2639,10 +2780,12 @@ impl AssistantService {
                 .get("tools")
                 .and_then(Value::as_array)
                 .is_some_and(|arr| !arr.is_empty());
+            let agent_allows_exec = agent_opt.is_none_or(|a| a.allow_exec);
+            let full_exec_active = cfg.security_full_access && agent_allows_exec;
             let mut instruction_parts = Vec::new();
             let os_label = local_os_label();
             let workspace = local_tools::resolve_assistant_workspace(&self.hub_home);
-            let tool_scope_note = if cfg.security_full_access {
+            let tool_scope_note = if full_exec_active {
                 "Mình đang bật Full access: bạn có thể dùng `exec_command`, `apply_patch`, `read_file` và các công cụ MCP đã khai báo / mở khóa qua `tool_search`."
             } else if has_tools {
                 "Phiên này chỉ được gọi đúng các công cụ đã khai báo (hoặc mở khóa qua `tool_search`)."
@@ -2660,7 +2803,7 @@ impl AssistantService {
                 std::env::consts::ARCH,
                 workspace.display()
             ));
-            if has_tools || cfg.security_full_access {
+            if has_tools || full_exec_active {
                 instruction_parts.push(
                     "Vùng cấm cứng (TUYỆT ĐỐI không đọc/sửa/gửi ra ngoài): ~/.ssh, ~/.gnupg, ~/.aws, ~/.kube, ~/.codex (trừ ~/.codex/skills), ~/.codex-hub/telegram.json, ~/Library/Keychains, .env*, *.pem, *.key, id_rsa*."
                         .to_string(),
@@ -2673,9 +2816,22 @@ impl AssistantService {
             {
                 instruction_parts.push(persona.trim().to_string());
             }
+            if let Some(agent) = agent_opt {
+                if !agent.instructions.trim().is_empty() {
+                    instruction_parts.push(format!(
+                        "[CHUYÊN GIA ĐANG PHỤ TRÁCH: {} {} ({})]\n{}",
+                        agent.icon,
+                        agent.name,
+                        agent.handle,
+                        agent.instructions.trim()
+                    ));
+                }
+            }
             if cfg.memory_enabled {
-                // Luồng Assistant cách ly khỏi Global Personalization của Codex IDE; chỉ nạp memory riêng.
-                if let Some(mem_section) = self.memory().build_memory_section() {
+                let mem_store = agent_opt
+                    .and_then(|a| MemoryFilesStore::for_agent(&self.hub_home, &a.id, &a.name).ok())
+                    .unwrap_or_else(|| self.memory());
+                if let Some(mem_section) = mem_store.build_memory_section() {
                     instruction_parts.push(mem_section);
                 }
             }
@@ -2718,6 +2874,60 @@ impl AssistantService {
         raw
     }
 
+    fn resolve_active_agent_for_turn<'a>(
+        &self,
+        scoped_thread_id: &str,
+        prompt: &'a str,
+        source_label: &str,
+        opts: &AssistantChatOptions<'_>,
+    ) -> (AgentProfile, &'a str, bool) {
+        let agents_store = self.agents();
+        if opts.delegation_depth == 0 && !opts.silent_user_prompt {
+            if let Ok(Some((mentioned, stripped))) = agents_store.extract_leading_mention(prompt) {
+                return (mentioned, stripped, true);
+            }
+        }
+        if let Some(explicit) = opts
+            .agent_id_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if let Ok(Some(found)) = agents_store.find(explicit) {
+                return (found, prompt, false);
+            }
+        }
+        if let Some(st) = &self.store {
+            if let Ok(Some(th)) = st.get_thread(scoped_thread_id) {
+                if let Some(aid) = th.agent_id.as_deref() {
+                    if let Ok(Some(found)) = agents_store.find(aid) {
+                        return (found, prompt, false);
+                    }
+                }
+                if let Some(pid) = th.project_id.as_deref() {
+                    if let Ok(Some(proj)) = st.get_project(pid) {
+                        if let Some(paid) = proj.default_agent_id.as_deref() {
+                            if let Ok(Some(found)) = agents_store.find(paid) {
+                                return (found, prompt, false);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let fallback = if source_label.eq_ignore_ascii_case("telegram") {
+            agents_store.default_telegram_agent()
+        } else {
+            agents_store.default_desktop_agent()
+        }
+        .unwrap_or_else(|_| {
+            default_specialist_agents()
+                .into_iter()
+                .next()
+                .expect("seed")
+        });
+        (fallback, prompt, false)
+    }
+
     /// Thực thi lượt chat văn bản với đầy đủ tùy chọn (`turn_id`, `reasoning_effort`, `extra_instructions`).
     pub async fn run_text_chat_with_options(
         &self,
@@ -2726,16 +2936,47 @@ impl AssistantService {
         opts: AssistantChatOptions<'_>,
     ) -> Result<AssistantChatResult, HubError> {
         let cfg = self.get_config()?;
+        let source_label = opts
+            .source
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("api");
+        let scoped_thread_id = if chat_key.starts_with("assistant:") {
+            chat_key.to_string()
+        } else {
+            format!("assistant:{chat_key}")
+        };
+        let (active_agent, effective_prompt_text, is_one_shot_mention) =
+            self.resolve_active_agent_for_turn(&scoped_thread_id, prompt, source_label, &opts);
+        let active_agent_memory =
+            MemoryFilesStore::for_agent(&self.hub_home, &active_agent.id, &active_agent.name)
+                .unwrap_or_else(|_| self.memory());
+        let all_agents = self.agents().list().unwrap_or_default();
+
         let model = opts
             .model_override
             .map(str::trim)
             .filter(|s| !s.is_empty())
+            .or_else(|| {
+                active_agent
+                    .default_model
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
             .unwrap_or(&cfg.default_model)
             .to_string();
         let effort_opt = opts
             .reasoning_effort
             .map(str::trim)
             .filter(|s| !s.is_empty())
+            .or_else(|| {
+                active_agent
+                    .default_reasoning_effort
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
             .or_else(|| {
                 cfg.default_reasoning_effort
                     .as_deref()
@@ -2765,7 +3006,7 @@ impl AssistantService {
             .map(str::trim)
             .filter(|s| !s.is_empty());
         // User-first (đối chiếu ConversationScenarioBuilder): đặt yêu cầu thật lên đầu, ngữ cảnh @mention & skill kích hoạt theo sau.
-        let mut turn_input = prompt.to_string();
+        let mut turn_input = effective_prompt_text.to_string();
         if let Some(ref_ctx) = ref_ctx_block {
             turn_input.push_str("\n\n");
             turn_input.push_str(ref_ctx);
@@ -2775,7 +3016,7 @@ impl AssistantService {
             turn_input.push_str(extra);
         }
 
-        let base_catalog = if cfg.codex_mcp_enabled {
+        let raw_base_catalog = if cfg.codex_mcp_enabled {
             if let Some(rx) = cancel_rx.as_mut() {
                 if *rx.borrow() {
                     return Err(cancel_err());
@@ -2803,14 +3044,22 @@ impl AssistantService {
         } else {
             McpToolCatalog::default()
         };
-        let effective_allow_exec = opts.allow_exec_override.unwrap_or(cfg.security_full_access);
-        let enable_learning = cfg.learning_tools_enabled && !opts.disable_learning_tools;
-        let allow_memory_write = !opts.disable_memory_write;
-        let scoped_thread_id = if chat_key.starts_with("assistant:") {
-            chat_key.to_string()
-        } else {
-            format!("assistant:{chat_key}")
+        let base_catalog = match active_agent.enabled_mcps.as_deref() {
+            Some(allow) => raw_base_catalog.filter_by_allowlist(allow),
+            None => raw_base_catalog,
         };
+        let is_mcp_allowed = |srv_id: &str| -> bool {
+            active_agent
+                .enabled_mcps
+                .as_ref()
+                .is_none_or(|allow| allow.iter().any(|x| x.trim().eq_ignore_ascii_case(srv_id)))
+        };
+        let effective_allow_exec = match opts.allow_exec_override {
+            Some(explicit) => explicit,
+            None => cfg.security_full_access && active_agent.allow_exec,
+        };
+        let enable_learning = cfg.learning_tools_enabled && !opts.disable_learning_tools;
+        let allow_memory_write = !opts.disable_memory_write && !opts.ephemeral_subturn;
         let resolved_project_workspace: Option<(Option<String>, PathBuf)> =
             if let Some(ws) = opts.workspace_override.clone() {
                 if ws.is_dir() {
@@ -2852,17 +3101,17 @@ impl AssistantService {
             active_builtins.push(builtin);
         }
         if !opts.disable_learning_tools {
-            if sys_cfg.media_enabled {
+            if sys_cfg.media_enabled && is_mcp_allowed(system_tools::SYSTEM_MCP_MEDIA_ID) {
                 active_builtins.push(Arc::new(system_tools::HubMediaBuiltinTools::new(
                     &self.hub_home,
                     self.engine.clone(),
                     opts.progress_tx.clone(),
                 )));
             }
-            if sys_cfg.web_enabled {
+            if sys_cfg.web_enabled && is_mcp_allowed(system_tools::SYSTEM_MCP_WEB_ID) {
                 active_builtins.push(Arc::new(system_tools::HubWebBuiltinTools::new()));
             }
-            if sys_cfg.self_enabled {
+            if sys_cfg.self_enabled && is_mcp_allowed(system_tools::SYSTEM_MCP_SELF_ID) {
                 active_builtins.push(Arc::new(self_tools::HubSelfBuiltinTools::new(
                     self.clone(),
                     active_project_root.clone(),
@@ -2894,17 +3143,24 @@ impl AssistantService {
             }
         }
         let has_deferred = !mcp_catalog.deferred_servers.is_empty();
-        let learning_tool_schemas = if enable_learning {
+        let mut learning_tool_schemas = if enable_learning {
             learning_tools::build_learning_tool_schemas(
                 cfg.memory_enabled,
                 allow_memory_write,
                 cfg.skills_enabled,
                 self.store.is_some(),
-                true,
+                !opts.ephemeral_subturn,
             )
         } else {
             Vec::new()
         };
+        if enable_learning && active_agent.allow_delegate && opts.delegation_depth == 0 {
+            if let Some(ask_schema) =
+                learning_tools::build_ask_agent_tool_schema(&active_agent.id, &all_agents)
+            {
+                learning_tool_schemas.push(ask_schema);
+            }
+        }
         let enable_tools_mode = mcp_catalog.has_active_or_deferred()
             || effective_allow_exec
             || !learning_tool_schemas.is_empty();
@@ -2933,7 +3189,7 @@ impl AssistantService {
                 obj.insert("tools".to_string(), Value::Array(initial_tools_json));
             }
         }
-        let mut payload = self.prepare_payload(base_payload);
+        let mut payload = self.prepare_payload_for_agent(base_payload, Some(&active_agent));
         if let Some(obj) = payload.as_object_mut() {
             let mut extra_sys_parts = Vec::new();
             if let Some(ch) = opts
@@ -3025,11 +3281,6 @@ impl AssistantService {
                 .collect();
         }
         let is_text_only = !enable_tools_mode;
-        let source_label = opts
-            .source
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("api");
         let thread_title = opts
             .thread_title_override
             .map(str::trim)
@@ -3038,14 +3289,32 @@ impl AssistantService {
         if is_pre_cancelled(&cancel_rx) {
             return Err(cancel_err());
         }
-        self.record_thread_with_source(
-            &scoped_thread_id,
-            thread_title,
-            source_label,
-            &model,
-            effort_opt.as_deref(),
-        );
-        let loaded_checkpoint = if is_resume_prompt(prompt) {
+        if !opts.ephemeral_subturn {
+            let thread_agent_to_record = if is_one_shot_mention {
+                // Nếu luồng chưa tồn tại thì gắn chuyên gia được @mention; nếu đã có luồng thì giữ nguyên chuyên gia gốc của luồng.
+                self.store
+                    .as_ref()
+                    .and_then(|st| st.get_thread(&scoped_thread_id).ok().flatten())
+                    .and_then(|th| th.agent_id)
+                    .unwrap_or_else(|| active_agent.id.clone())
+            } else {
+                active_agent.id.clone()
+            };
+            self.record_thread_with_source_and_agent(
+                &scoped_thread_id,
+                thread_title,
+                source_label,
+                &model,
+                effort_opt.as_deref(),
+                Some(&thread_agent_to_record),
+            );
+            if !is_one_shot_mention && opts.agent_id_override.is_some() {
+                if let Some(st) = &self.store {
+                    let _ = st.set_thread_agent(&scoped_thread_id, Some(&active_agent.id));
+                }
+            }
+        }
+        let loaded_checkpoint = if !opts.ephemeral_subturn && is_resume_prompt(prompt) {
             self.store
                 .as_ref()
                 .and_then(|s| s.list_messages(&scoped_thread_id, None, 10).ok())
@@ -3059,12 +3328,15 @@ impl AssistantService {
                 .eq_ignore_ascii_case(learning_tools::TOOL_SESSION_SEARCH)
         });
         let history_recent_limit = if has_session_search_tool { 40 } else { 200 };
-        let prior_history =
-            self.load_thread_prior_history_with_limit(&scoped_thread_id, history_recent_limit);
+        let prior_history = if opts.ephemeral_subturn {
+            Vec::new()
+        } else {
+            self.load_thread_prior_history_with_limit(&scoped_thread_id, history_recent_limit)
+        };
         if !prior_history.is_empty() && normalized.prior_history.is_empty() {
             normalized.prior_history = prior_history;
         }
-        if has_session_search_tool {
+        if has_session_search_tool && !opts.ephemeral_subturn {
             normalized.handoff_context_summary =
                 self.build_thread_handoff_graph_summary(&scoped_thread_id);
         }
@@ -3107,7 +3379,7 @@ impl AssistantService {
         if is_pre_cancelled(&cancel_rx) {
             return Err(cancel_err());
         }
-        let user_message_record = if opts.silent_user_prompt {
+        let user_message_record = if opts.silent_user_prompt || opts.ephemeral_subturn {
             None
         } else {
             self.store.as_ref().and_then(|s| {
@@ -3134,24 +3406,28 @@ impl AssistantService {
             .filter(|s| !s.is_empty())
             .map(str::to_string);
         let user_message_id = user_message_record.as_ref().map(|r| r.id);
-        let turn_guard = ActiveTurnGuard::start(
-            self.active_turns.clone(),
-            self.realtime_tx.clone(),
-            ActiveAssistantTurnSnapshot {
-                thread_id: scoped_thread_id.clone(),
-                turn_id: turn_id.clone(),
-                source: source_label.to_string(),
-                model: model.clone(),
-                started_at_ms: unix_now_ms(),
-                phase: None,
-                focus: initial_focus,
-                steps: active_steps.clone(),
-                tools: Vec::new(),
-                running_tool: None,
-                attachments: Vec::new(),
-            },
-            user_message_record,
-        );
+        let turn_guard = if opts.ephemeral_subturn {
+            ActiveTurnGuard::noop(self.active_turns.clone(), self.realtime_tx.clone())
+        } else {
+            ActiveTurnGuard::start(
+                self.active_turns.clone(),
+                self.realtime_tx.clone(),
+                ActiveAssistantTurnSnapshot {
+                    thread_id: scoped_thread_id.clone(),
+                    turn_id: turn_id.clone(),
+                    source: source_label.to_string(),
+                    model: model.clone(),
+                    started_at_ms: unix_now_ms(),
+                    phase: None,
+                    focus: initial_focus,
+                    steps: active_steps.clone(),
+                    tools: Vec::new(),
+                    running_tool: None,
+                    attachments: Vec::new(),
+                },
+                user_message_record,
+            )
+        };
         if !active_steps.is_empty() {
             if let Some(tx) = &opts.progress_tx {
                 let _ = tx.send(AssistantTurnEvent::StepsUpdated {
@@ -3165,6 +3441,8 @@ impl AssistantService {
             || (opts.silent_user_prompt && !allow_memory_write && !is_async_job_turn);
         let max_mcp_steps = if is_text_only {
             1usize
+        } else if opts.ephemeral_subturn {
+            12usize
         } else if is_automated_cron {
             MAX_CRON_ASSISTANT_TOOL_STEPS
         } else {
@@ -3251,7 +3529,7 @@ impl AssistantService {
                 });
                 let res = self
                     .engine
-                    .execute_turn(
+                    .execute_turn_with_options(
                         TurnExecutionRequest {
                             turn_id: turn_id.clone(),
                             normalized: current_normalized.clone(),
@@ -3261,6 +3539,11 @@ impl AssistantService {
                             raw_passthrough: false,
                             client_type: TurnClientType::Assistant,
                             project_root: active_project_root.clone(),
+                        },
+                        TurnExecutionOptions {
+                            force_ephemeral: opts.ephemeral_subturn,
+                            prefer_idle_profile: opts.ephemeral_subturn,
+                            allowed_skills: active_agent.enabled_skills.clone(),
                         },
                         None,
                     )
@@ -3295,7 +3578,7 @@ impl AssistantService {
                         || !collected_assistant_atts.is_empty();
                     // Lưu lại thông báo dừng chủ động (hoặc tiến độ tool/steps dở dang) vào SQLite
                     // để UI luôn hiển thị rõ "Bạn đã dừng câu trả lời." kể cả sau khi tải lại thread.
-                    if is_cancel || has_partial {
+                    if !opts.ephemeral_subturn && (is_cancel || has_partial) {
                         let partial_changed_files = if !tool_events.is_empty() {
                             git_snap_before.as_ref().and_then(|before| {
                                 capture_workspace_git_snapshot(&workspace)
@@ -3617,7 +3900,7 @@ impl AssistantService {
                             } else if bare_name.eq_ignore_ascii_case("memory_manage") {
                                 if let Some(st) = &self.store {
                                     match learning_tools::execute_memory_manage_with_thread(
-                                        &self.memory(),
+                                        &active_agent_memory,
                                         st,
                                         &call.arguments,
                                         allow_memory_write,
@@ -3628,6 +3911,102 @@ impl AssistantService {
                                     }
                                 } else {
                                     (false, "Error: assistant.db chưa sẵn sàng.".to_string())
+                                }
+                            } else if bare_name.eq_ignore_ascii_case(learning_tools::TOOL_ASK_AGENT)
+                            {
+                                if opts.delegation_depth > 0 || !active_agent.allow_delegate {
+                                    (
+                                        false,
+                                        "Error: Không cho phép gọi `ask_agent` lồng nhau hoặc chuyên gia hiện tại chưa bật quyền ủy quyền.".to_string(),
+                                    )
+                                } else {
+                                    let target_raw = call
+                                        .arguments
+                                        .get("agent")
+                                        .or_else(|| call.arguments.get("agent_id"))
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("")
+                                        .trim();
+                                    let task_raw = call
+                                        .arguments
+                                        .get("task")
+                                        .or_else(|| call.arguments.get("prompt"))
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("")
+                                        .trim();
+                                    if target_raw.is_empty() || task_raw.is_empty() {
+                                        (
+                                            false,
+                                            "Error: Cần truyền đầy đủ `agent` và `task` cho `ask_agent`.".to_string(),
+                                        )
+                                    } else {
+                                        match self.agents().find(target_raw) {
+                                            Ok(Some(peer)) if peer.id != active_agent.id => {
+                                                let sub_key = format!(
+                                                    "delegate_{}_{}",
+                                                    peer.id,
+                                                    &Uuid::new_v4().simple().to_string()[..10]
+                                                );
+                                                let sub_turn_id =
+                                                    format!("{turn_id}_sub_{}", peer.id);
+                                                let sub_prompt = format!(
+                                                    "[Yêu cầu phối hợp nội bộ từ {} {}]:\n{task_raw}\n\nHãy xử lý theo đúng chuyên môn và bộ nhớ riêng của bạn, trả về kết quả súc tích, chính xác để mình tổng hợp cho người dùng.",
+                                                    active_agent.icon, active_agent.name
+                                                );
+                                                let sub_res = Box::pin(self.run_text_chat_with_options(
+                                                    &sub_key,
+                                                    &sub_prompt,
+                                                    AssistantChatOptions {
+                                                        turn_id: Some(sub_turn_id),
+                                                        agent_id_override: Some(&peer.id),
+                                                        delegation_depth: opts
+                                                            .delegation_depth
+                                                            .saturating_add(1),
+                                                        ephemeral_subturn: true,
+                                                        silent_user_prompt: true,
+                                                        source: Some("delegate"),
+                                                        workspace_override: Some(workspace.clone()),
+                                                        cancel_rx: cancel_rx.clone(),
+                                                        ..AssistantChatOptions::default()
+                                                    },
+                                                ))
+                                                .await;
+                                                self.engine.clear_conversation(&format!(
+                                                    "assistant:{sub_key}"
+                                                ));
+                                                match sub_res {
+                                                    Ok(ans) => (
+                                                        true,
+                                                        format!(
+                                                            "[Báo cáo từ {} {} ({})]:\n{}",
+                                                            peer.icon,
+                                                            peer.name,
+                                                            ans.model,
+                                                            ans.content.trim()
+                                                        ),
+                                                    ),
+                                                    Err(e) => (
+                                                        false,
+                                                        format!(
+                                                            "Error từ {} {}: {e}",
+                                                            peer.icon, peer.name
+                                                        ),
+                                                    ),
+                                                }
+                                            }
+                                            Ok(Some(_)) => (
+                                                false,
+                                                "Error: Không tự ủy quyền `ask_agent` cho chính mình.".to_string(),
+                                            ),
+                                            Ok(None) => (
+                                                false,
+                                                format!(
+                                                    "Error: Không tìm thấy chuyên gia `{target_raw}`."
+                                                ),
+                                            ),
+                                            Err(e) => (false, format!("Error: {e}")),
+                                        }
+                                    }
                                 }
                             } else if bare_name.eq_ignore_ascii_case("session_search") {
                                 if let Some(st) = &self.store {
@@ -4199,40 +4578,44 @@ impl AssistantService {
             }),
             (!async_meta.is_empty()).then_some(async_meta),
         );
-        let assistant_message_record = self.store.as_ref().and_then(|s| {
-            let rec = s
-                .append_message(NewAssistantMessage {
-                    thread_id: &scoped_thread_id,
-                    role: "assistant",
-                    source: source_label,
-                    content: &content,
-                    tool_summary: tool_summary_json.as_deref(),
-                    attachments: &collected_assistant_atts,
-                    model: Some(&model),
-                    reasoning_effort: Some(&used_effort),
-                    worked_ms: Some(worked_ms),
-                    input_tokens: (total_input_tokens > 0).then_some(total_input_tokens),
-                    output_tokens: (total_output_tokens > 0).then_some(total_output_tokens),
-                    generation_ms: (total_generation_ms > 0).then_some(total_generation_ms),
-                })
-                .ok()?;
-            let raw_edges = extract_context_edges_from_tool_events(
-                &tool_events,
-                session_changed_files.as_deref(),
-            );
-            if !raw_edges.is_empty() {
-                let edge_refs: Vec<store::ContextEdgeInput<'_>> = raw_edges
-                    .iter()
-                    .map(|(et, tk, dt)| store::ContextEdgeInput {
-                        edge_type: et.as_str(),
-                        target_key: tk.as_str(),
-                        detail: dt.as_deref(),
+        let assistant_message_record = if opts.ephemeral_subturn {
+            None
+        } else {
+            self.store.as_ref().and_then(|s| {
+                let rec = s
+                    .append_message(NewAssistantMessage {
+                        thread_id: &scoped_thread_id,
+                        role: "assistant",
+                        source: source_label,
+                        content: &content,
+                        tool_summary: tool_summary_json.as_deref(),
+                        attachments: &collected_assistant_atts,
+                        model: Some(&model),
+                        reasoning_effort: Some(&used_effort),
+                        worked_ms: Some(worked_ms),
+                        input_tokens: (total_input_tokens > 0).then_some(total_input_tokens),
+                        output_tokens: (total_output_tokens > 0).then_some(total_output_tokens),
+                        generation_ms: (total_generation_ms > 0).then_some(total_generation_ms),
                     })
-                    .collect();
-                let _ = s.record_context_edges(&scoped_thread_id, Some(rec.id), &edge_refs);
-            }
-            Some(rec)
-        });
+                    .ok()?;
+                let raw_edges = extract_context_edges_from_tool_events(
+                    &tool_events,
+                    session_changed_files.as_deref(),
+                );
+                if !raw_edges.is_empty() {
+                    let edge_refs: Vec<store::ContextEdgeInput<'_>> = raw_edges
+                        .iter()
+                        .map(|(et, tk, dt)| store::ContextEdgeInput {
+                            edge_type: et.as_str(),
+                            target_key: tk.as_str(),
+                            detail: dt.as_deref(),
+                        })
+                        .collect();
+                    let _ = s.record_context_edges(&scoped_thread_id, Some(rec.id), &edge_refs);
+                }
+                Some(rec)
+            })
+        };
         let assistant_message_id = assistant_message_record.as_ref().map(|r| r.id);
         if !pending_async_ids.is_empty() || self.async_jobs.has_jobs_for_origin_turn(&turn_id) {
             self.async_jobs.update_origin_turn_continuation(
@@ -4246,6 +4629,7 @@ impl AssistantService {
 
         Ok(AssistantChatResult {
             turn_id,
+            agent_id: active_agent.id,
             content,
             model,
             reasoning_effort: used_effort,
@@ -7206,6 +7590,135 @@ mod tests {
         assert!(!cap[1].1);
         assert!(cap[1].0.contains("Còn latency thì sao?"));
         assert!(cap[1].0.contains("Đây là giải thích cô đọng."));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn specialist_agents_isolate_two_tier_memory_and_delegate_via_ask_agent() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Mutex as StdMutex;
+
+        struct SpecialistDelegateProvider {
+            step: AtomicUsize,
+            prompts: Arc<StdMutex<Vec<String>>>,
+        }
+        #[async_trait::async_trait]
+        impl WebTextTurnProvider for SpecialistDelegateProvider {
+            fn provider_id(&self) -> ProviderId {
+                ProviderId::Gemini
+            }
+            fn origin_url(&self) -> &'static str {
+                "https://gemini.google.com"
+            }
+            async fn run_text_turn(
+                &self,
+                _surface: &AcquiredSurfaceDescriptor,
+                input: WebTextTurnInput,
+            ) -> Result<WebTextTurnOutput, HubError> {
+                self.prompts.lock().unwrap().push(input.prompt);
+                let raw = match self.step.fetch_add(1, Ordering::SeqCst) {
+                    // Lượt 0: Tổng quản gọi ask_agent nhờ Kỹ sư
+                    0 => "[[RESP]]\n[[CALL]]{\"name\":\"ask_agent\",\"arguments\":{\"agent\":\"@kysu\",\"task\":\"Kiểm tra quy tắc Rust trong playbook riêng\"}}[[/CALL]]\n[[/RESP]]",
+                    // Lượt 1: Kỹ sư xử lý subturn với bộ nhớ riêng của Kỹ sư
+                    1 => "[[RESP]]Báo cáo Kỹ sư: Đã kiểm tra playbook Rust, cấm unwrap runtime.[[/RESP]]",
+                    // Lượt 2: Tổng quản tổng hợp báo cáo cho người dùng
+                    _ => "[[RESP]]Tổng quản đã nhận báo cáo từ Kỹ sư và hoàn tất.[[/RESP]]",
+                };
+                Ok(WebTextTurnOutput {
+                    raw_response: raw.to_string(),
+                    conversation_id: Some("conv_spec".to_string()),
+                    extraction_source: "mock".to_string(),
+                    elapsed_ms: 5,
+                    timing: Default::default(),
+                })
+            }
+        }
+
+        let tmp = std::env::temp_dir().join(format!("codex-hub-specialists-{}", Uuid::new_v4()));
+        fs::create_dir_all(&tmp).expect("mkdir");
+        let profiles = ProfileStore::new(&tmp);
+        profiles
+            .create_profile(ProviderId::Gemini, "p1", None)
+            .expect("p1");
+        let limits = LimitStore::new(&tmp);
+        let failover =
+            ProfileFailoverCoordinator::new(profiles, limits.clone(), FailoverSettings::default());
+        let engine = Arc::new(WebTurnEngine::new(
+            Arc::new(MockHost),
+            failover,
+            limits,
+            ModelCatalogStore::new(&tmp),
+            TelemetryStore::new(&tmp),
+            TurnEngineConfig::default(),
+        ));
+        let prompts = Arc::new(StdMutex::new(Vec::new()));
+        engine.register_text_provider(Arc::new(SpecialistDelegateProvider {
+            step: AtomicUsize::new(0),
+            prompts: prompts.clone(),
+        }));
+        let svc = AssistantService::new(&tmp, engine);
+        let store = svc.store().expect("store");
+
+        // Ghi bộ nhớ riêng cho Kỹ sư và Studio -> kiểm tra cô lập tuyệt đối khỏi nhau và khỏi Tổng quản.
+        let kysu_mem = svc.memory_for_scope(Some("kysu")).expect("kysu mem");
+        kysu_mem
+            .add_entry(
+                MemoryTab::Preferences,
+                "Cấm tuyệt đối unwrap trên luồng runtime Rust",
+                Some("rust"),
+            )
+            .expect("add kysu playbook");
+        let studio_mem = svc.memory_for_scope(Some("studio")).expect("studio mem");
+        studio_mem
+            .add_entry(
+                MemoryTab::Notes,
+                "Kịch bản podcast mở đầu dưới 25 từ",
+                Some("podcast"),
+            )
+            .expect("add studio note");
+        store.sync_memory_index(true).expect("sync fts");
+
+        let hits_kysu = store
+            .search_memory_fts_scoped("unwrap podcast", Some("kysu"), None, None, 10)
+            .expect("fts kysu");
+        assert!(hits_kysu.iter().any(|h| h.content.contains("unwrap")));
+        assert!(!hits_kysu.iter().any(|h| h.content.contains("podcast")));
+
+        let hits_studio = store
+            .search_memory_fts_scoped("unwrap podcast", Some("studio"), None, None, 10)
+            .expect("fts studio");
+        assert!(hits_studio.iter().any(|h| h.content.contains("podcast")));
+        assert!(!hits_studio.iter().any(|h| h.content.contains("unwrap")));
+
+        // Thực thi luồng Tổng quản -> ủy quyền ask_agent sang Kỹ sư.
+        let out = svc
+            .run_text_chat_with_options(
+                "desk_main_delegate",
+                "Nhờ kiểm tra quy tắc code Rust giúp mình",
+                AssistantChatOptions {
+                    source: Some("desktop"),
+                    ..AssistantChatOptions::default()
+                },
+            )
+            .await
+            .expect("delegate chat");
+        assert_eq!(out.agent_id, "tongquan");
+        assert!(out.content.contains("Tổng quản đã nhận báo cáo"));
+
+        // Đảm bảo subturn tạm thời không tạo thread rác trong SQLite.
+        let threads = store.list_threads(None, None, 20);
+        assert_eq!(threads.len(), 1);
+        assert_eq!(threads[0].thread_id, "assistant:desk_main_delegate");
+        assert_eq!(threads[0].agent_id.as_deref(), Some("tongquan"));
+
+        // Kiểm tra prompt lượt 0 (Tổng quản) KHÔNG bị nhiễu bởi playbook riêng của Kỹ sư,
+        // nhưng prompt lượt 1 (subturn Kỹ sư) CÓ nạp playbook riêng của Kỹ sư và KHÔNG lộ ask_agent đệ quy.
+        let captured = prompts.lock().unwrap().clone();
+        assert_eq!(captured.len(), 3);
+        assert!(!captured[0].contains("Cấm tuyệt đối unwrap"));
+        assert!(captured[1].contains("Cấm tuyệt đối unwrap"));
+        assert!(captured[2].contains("Báo cáo từ 🦀 Kỹ sư"));
+
         let _ = fs::remove_dir_all(&tmp);
     }
 }

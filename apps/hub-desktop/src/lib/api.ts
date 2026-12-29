@@ -757,9 +757,15 @@ export const hubApi = {
       method: "POST",
       body: JSON.stringify({ path }),
     }),
-  listAssistantThreads: (opts?: { source?: string; q?: string; limit?: number }) => {
+  listAssistantThreads: (opts?: {
+    source?: string;
+    agentId?: string;
+    q?: string;
+    limit?: number;
+  }) => {
     const params = new URLSearchParams();
     if (opts?.source && opts.source !== "all") params.set("source", opts.source);
+    if (opts?.agentId && opts.agentId !== "all") params.set("agentId", opts.agentId);
     if (opts?.q && opts.q.trim()) params.set("q", opts.q.trim());
     if (opts?.limit) params.set("limit", String(opts.limit));
     const qs = params.toString();
@@ -770,6 +776,7 @@ export const hubApi = {
     model?: string;
     reasoningEffort?: string | null;
     projectId?: string | null;
+    agentId?: string | null;
   }) =>
     request<AssistantThread>("/admin/assistant/threads", {
       method: "POST",
@@ -783,12 +790,30 @@ export const hubApi = {
       reasoningEffort?: string | null;
       pinned?: boolean;
       projectId?: string | null;
+      agentId?: string | null;
     },
   ) =>
     request<AssistantThread>(`/admin/assistant/threads/${encodeURIComponent(threadId)}`, {
       method: "PATCH",
       body: JSON.stringify(payload),
     }),
+  listAssistantAgents: () =>
+    request<{ object: string; data: AgentProfileItem[] }>("/admin/assistant/agents"),
+  createAssistantAgent: (payload: UpsertAgentPayload) =>
+    request<AgentProfileItem>("/admin/assistant/agents", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  updateAssistantAgent: (agentId: string, payload: UpsertAgentPayload) =>
+    request<AgentProfileItem>(`/admin/assistant/agents/${encodeURIComponent(agentId)}`, {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    }),
+  deleteAssistantAgent: (agentId: string) =>
+    request<{ ok: boolean; message: string }>(
+      `/admin/assistant/agents/${encodeURIComponent(agentId)}`,
+      { method: "DELETE" },
+    ),
   forkAssistantThread: (
     threadId: string,
     payload?: { title?: string; upToMessageId?: number; model?: string },
@@ -803,14 +828,24 @@ export const hubApi = {
       body: JSON.stringify(payload),
     }),
   listProjects: () => request<{ object: string; data: AssistantProjectItem[] }>("/admin/projects"),
-  createProject: (payload: { name?: string; rootPath: string; defaultModel?: string | null }) =>
+  createProject: (payload: {
+    name?: string;
+    rootPath: string;
+    defaultModel?: string | null;
+    defaultAgentId?: string | null;
+  }) =>
     request<AssistantProjectItem>("/admin/projects", {
       method: "POST",
       body: JSON.stringify(payload),
     }),
   updateProject: (
     projectId: string,
-    payload: { name?: string; pinned?: boolean; defaultModel?: string | null },
+    payload: {
+      name?: string;
+      pinned?: boolean;
+      defaultModel?: string | null;
+      defaultAgentId?: string | null;
+    },
   ) =>
     request<AssistantProjectItem>(`/admin/projects/${encodeURIComponent(projectId)}`, {
       method: "PATCH",
@@ -916,16 +951,27 @@ export const hubApi = {
       method: "POST",
       body: JSON.stringify({ turnId }),
     }),
-  rememberAssistantNote: (note: string, tag?: string) =>
+  rememberAssistantNote: (note: string, tag?: string, agentId?: string | null) =>
     request<{ ok: boolean; message: string; count?: number }>("/admin/assistant/memory/remember", {
       method: "POST",
-      body: JSON.stringify({ note, tag: tag ?? null }),
+      body: JSON.stringify({
+        note,
+        tag: tag ?? null,
+        agentId: agentId && agentId !== "shared" ? agentId : null,
+      }),
     }),
-  searchAssistantMemory: (q?: string, tab?: string, tag?: string, limit = 25) => {
+  searchAssistantMemory: (
+    q?: string,
+    tab?: string,
+    tag?: string,
+    limit = 25,
+    agentId?: string | null,
+  ) => {
     const params = new URLSearchParams();
     if (q && q.trim()) params.set("q", q.trim());
     if (tab && tab !== "all") params.set("tab", tab);
     if (tag && tag.trim()) params.set("tag", tag.trim());
+    if (agentId && agentId !== "all") params.set("agentId", agentId);
     if (limit) params.set("limit", String(limit));
     const qs = params.toString();
     return request<MemorySearchResponse>(`/admin/assistant/memory/search${qs ? `?${qs}` : ""}`);
@@ -972,11 +1018,19 @@ export const hubApi = {
       `/admin/assistant/threads/${encodeURIComponent(threadId)}`,
       { method: "DELETE" },
     ),
-  getAssistantMemory: () => request<AssistantMemoryFiles>("/admin/assistant/memory"),
-  saveAssistantMemory: (tab: "profile" | "preferences" | "notes", content: string) =>
+  getAssistantMemory: (scope?: string | null) => {
+    const clean = scope?.trim();
+    const qs = clean ? `?scope=${encodeURIComponent(clean)}` : "";
+    return request<AssistantMemoryFiles>(`/admin/assistant/memory${qs}`);
+  },
+  saveAssistantMemory: (
+    tab: "profile" | "preferences" | "playbook" | "notes",
+    content: string,
+    scope?: string | null,
+  ) =>
     request<AssistantMemoryFiles>("/admin/assistant/memory", {
       method: "PUT",
-      body: JSON.stringify({ tab, content }),
+      body: JSON.stringify({ tab, content, scope: scope ?? null }),
     }),
   listAssistantAudit: () => request<{ data: AssistantAuditEntry[] }>("/admin/assistant/audit"),
   startTelegramPairing: () =>
@@ -1081,7 +1135,44 @@ export interface AssistantMemoryFiles {
   profile: string;
   preferences: string;
   notes: string;
+  archive?: string;
+  scope?: string;
   memoryDir: string;
+}
+
+export interface AgentProfileItem {
+  id: string;
+  name: string;
+  icon: string;
+  handle: string;
+  description: string;
+  instructions: string;
+  defaultModel?: string | null;
+  defaultReasoningEffort?: string | null;
+  allowExec: boolean;
+  allowDelegate: boolean;
+  enabledSkills?: string[] | null;
+  enabledMcps?: string[] | null;
+  isDefault: boolean;
+  telegramDefault: boolean;
+  builtin: boolean;
+}
+
+export interface UpsertAgentPayload {
+  id?: string | null;
+  name: string;
+  icon?: string | null;
+  handle?: string | null;
+  description?: string | null;
+  instructions?: string | null;
+  defaultModel?: string | null;
+  defaultReasoningEffort?: string | null;
+  allowExec?: boolean;
+  allowDelegate?: boolean;
+  enabledSkills?: string[] | null;
+  enabledMcps?: string[] | null;
+  isDefault?: boolean;
+  telegramDefault?: boolean;
 }
 
 export interface McpToolSummary {
@@ -1239,6 +1330,7 @@ export interface AssistantThread {
   parentThreadId?: string | null;
   forkedFromMessageId?: number | null;
   forkedFromModel?: string | null;
+  agentId?: string | null;
   createdAtMs?: number;
   updatedAtMs: number;
 }
@@ -1248,6 +1340,7 @@ export interface AssistantProjectItem {
   name: string;
   rootPath: string;
   defaultModel?: string | null;
+  defaultAgentId?: string | null;
   pinned: boolean;
   exists: boolean;
   gitBranch?: string | null;
@@ -1399,6 +1492,7 @@ export interface DesktopChatSendPayload {
   skillNames?: string[];
   images?: DesktopImageInput[];
   projectId?: string | null;
+  agentId?: string | null;
   referencedFiles?: string[];
   referencedThreads?: string[];
   quotes?: DesktopChatQuoteInput[];
@@ -1454,6 +1548,7 @@ export interface PromoteSideQuestionPayload {
 export interface DesktopChatFinalEvent {
   turnId: string;
   threadId: string;
+  agentId?: string;
   userMessageId?: number | null;
   messageId?: number | null;
   content: string;
@@ -1586,6 +1681,7 @@ export interface ScheduleEntryItem {
   prompt: string;
   enabled: boolean;
   model?: string | null;
+  agentId?: string | null;
   preScript?: string | null;
   preCommand?: string | null;
   targetThreadId?: string | null;
@@ -1608,6 +1704,7 @@ export interface UpsertSchedulePayload {
   timezone?: string | null;
   prompt: string;
   model?: string | null;
+  agentId?: string | null;
   preScript?: string | null;
   preCommand?: string | null;
   targetThreadId?: string | null;

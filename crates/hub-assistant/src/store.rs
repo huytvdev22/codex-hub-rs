@@ -31,6 +31,8 @@ pub struct AssistantProjectRecord {
     #[serde(default)]
     pub default_model: Option<String>,
     #[serde(default)]
+    pub default_agent_id: Option<String>,
+    #[serde(default)]
     pub pinned: bool,
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
@@ -303,6 +305,7 @@ impl AssistantStore {
                  name TEXT NOT NULL,
                  root_path TEXT NOT NULL UNIQUE,
                  default_model TEXT,
+                 default_agent_id TEXT,
                  pinned INTEGER NOT NULL DEFAULT 0,
                  created_at_ms INTEGER NOT NULL,
                  updated_at_ms INTEGER NOT NULL
@@ -320,6 +323,7 @@ impl AssistantStore {
                  parent_thread_id TEXT,
                  forked_from_message_id INTEGER,
                  forked_from_model TEXT,
+                 agent_id TEXT,
                  created_at_ms INTEGER NOT NULL,
                  updated_at_ms INTEGER NOT NULL
              );
@@ -401,7 +405,23 @@ impl AssistantStore {
              CREATE INDEX IF NOT EXISTS idx_async_jobs_origin_turn ON async_jobs(origin_turn_id, started_at_ms ASC);",
         )
         .map_err(map_sqlite_err)?;
-        // Migration an toàn cho DB cũ chưa có cột project_id / các cột phả hệ Fork trên bảng threads.
+        let project_cols: std::collections::HashSet<String> = conn
+            .prepare("PRAGMA table_info(projects)")
+            .and_then(|mut stmt| {
+                let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+                let mut cols = std::collections::HashSet::new();
+                for name in rows.flatten() {
+                    cols.insert(name);
+                }
+                Ok(cols)
+            })
+            .map_err(map_sqlite_err)?;
+        if !project_cols.contains("default_agent_id") {
+            conn.execute("ALTER TABLE projects ADD COLUMN default_agent_id TEXT", [])
+                .map_err(map_sqlite_err)?;
+        }
+
+        // Migration an toàn cho DB cũ chưa có cột project_id / agent_id / các cột phả hệ Fork trên bảng threads.
         let thread_cols: std::collections::HashSet<String> = conn
             .prepare("PRAGMA table_info(threads)")
             .and_then(|mut stmt| {
@@ -430,6 +450,7 @@ impl AssistantStore {
                 "forked_from_model",
                 "ALTER TABLE threads ADD COLUMN forked_from_model TEXT",
             ),
+            ("agent_id", "ALTER TABLE threads ADD COLUMN agent_id TEXT"),
         ] {
             if !thread_cols.contains(col) {
                 conn.execute(ddl, []).map_err(map_sqlite_err)?;
@@ -437,6 +458,11 @@ impl AssistantStore {
         }
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_threads_project_id ON threads(project_id, updated_at_ms DESC)",
+            [],
+        )
+        .map_err(map_sqlite_err)?;
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_threads_agent_id ON threads(agent_id, updated_at_ms DESC)",
             [],
         )
         .map_err(map_sqlite_err)?;
@@ -545,11 +571,37 @@ impl AssistantStore {
         Ok(())
     }
 
-    fn compute_memory_fingerprint(&self) -> String {
+    fn collect_memory_sources(&self) -> Vec<(String, PathBuf)> {
         let mem = MemoryFilesStore::new(&self.hub_home);
+        let mut sources = vec![
+            ("profile".to_string(), mem.file_path(MemoryTab::Profile)),
+            (
+                "preferences".to_string(),
+                mem.file_path(MemoryTab::Preferences),
+            ),
+            ("notes".to_string(), mem.file_path(MemoryTab::Notes)),
+        ];
+        let agents_root = self.hub_home.join(crate::agents::AGENTS_DIR_NAME);
+        if let Ok(entries) = fs::read_dir(&agents_root) {
+            let mut agent_ids: Vec<String> = entries
+                .flatten()
+                .filter(|e| e.path().is_dir())
+                .filter_map(|e| e.file_name().into_string().ok())
+                .filter(|name| crate::agents::sanitize_agent_id(name).is_ok())
+                .collect();
+            agent_ids.sort();
+            for aid in agent_ids {
+                let dir = agents_root.join(&aid).join(crate::memory::MEMORY_DIR_NAME);
+                sources.push((format!("{aid}:playbook"), dir.join("playbook.md")));
+                sources.push((format!("{aid}:notes"), dir.join("notes.md")));
+            }
+        }
+        sources
+    }
+
+    fn compute_memory_fingerprint(&self) -> String {
         let mut parts = Vec::new();
-        for tab in [MemoryTab::Profile, MemoryTab::Preferences, MemoryTab::Notes] {
-            let p = mem.file_path(tab);
+        for (tab_key, p) in self.collect_memory_sources() {
             match fs::metadata(&p) {
                 Ok(m) => {
                     let mtime = m
@@ -558,18 +610,18 @@ impl AssistantStore {
                         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
                         .map(|d| d.as_nanos())
                         .unwrap_or(0);
-                    parts.push(format!("{}:{}:{mtime}", tab.file_name(), m.len()));
+                    parts.push(format!("{tab_key}:{}:{mtime}", m.len()));
                 }
-                Err(_) => parts.push(format!("{}:missing", tab.file_name())),
+                Err(_) => parts.push(format!("{tab_key}:missing")),
             }
         }
         parts.join("|")
     }
 
-    /// Đồng bộ chỉ mục dẫn xuất `memory_index` + `memory_fts` từ 3 tệp Markdown nguồn chân lý.
+    /// Đồng bộ chỉ mục dẫn xuất `memory_index` + `memory_fts` từ các tệp Markdown (cả tầng chung lẫn từng chuyên gia).
     pub fn sync_memory_index(&self, force: bool) -> Result<(), HubError> {
         let fp = self.compute_memory_fingerprint();
-        let mem = MemoryFilesStore::new(&self.hub_home);
+        let sources = self.collect_memory_sources();
         let mut conn = self
             .conn
             .lock()
@@ -595,18 +647,12 @@ impl AssistantStore {
         tx.execute("DELETE FROM memory_index", [])
             .map_err(map_sqlite_err)?;
 
-        for tab in [MemoryTab::Profile, MemoryTab::Preferences, MemoryTab::Notes] {
-            let p = mem.file_path(tab);
+        for (tab_str, p) in sources {
             if !p.is_file() {
                 continue;
             }
             let Ok(raw) = fs::read_to_string(&p) else {
                 continue;
-            };
-            let tab_str = match tab {
-                MemoryTab::Profile => "profile",
-                MemoryTab::Preferences => "preferences",
-                MemoryTab::Notes => "notes",
             };
             for line in raw.lines() {
                 let t = line.trim();
@@ -654,21 +700,35 @@ impl AssistantStore {
         model: &str,
         reasoning_effort: Option<&str>,
     ) -> Result<AssistantThreadSummary, HubError> {
+        self.upsert_thread_with_agent(thread_id, title, source, model, reasoning_effort, None)
+    }
+
+    pub fn upsert_thread_with_agent(
+        &self,
+        thread_id: &str,
+        title: &str,
+        source: &str,
+        model: &str,
+        reasoning_effort: Option<&str>,
+        agent_id: Option<&str>,
+    ) -> Result<AssistantThreadSummary, HubError> {
         let now = unix_now_ms() as i64;
         let effective_title = derive_thread_title_from_text(title, 80)
             .unwrap_or_else(|| "Cuộc trò chuyện mới".to_string());
+        let clean_agent = agent_id.map(str::trim).filter(|s| !s.is_empty());
         let conn = self
             .conn
             .lock()
             .map_err(|_| HubError::Internal("Khóa assistant.db bị poison.".into()))?;
         conn.execute(
-            "INSERT INTO threads (thread_id, title, source, last_model, reasoning_effort, pinned, message_count, unlocked_tools_json, created_at_ms, updated_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, 0, 0, '[]', ?6, ?6)
+            "INSERT INTO threads (thread_id, title, source, last_model, reasoning_effort, pinned, message_count, unlocked_tools_json, agent_id, created_at_ms, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, 0, 0, '[]', ?6, ?7, ?7)
              ON CONFLICT(thread_id) DO UPDATE SET
                  last_model = excluded.last_model,
                  reasoning_effort = COALESCE(excluded.reasoning_effort, threads.reasoning_effort),
+                 agent_id = COALESCE(excluded.agent_id, threads.agent_id),
                  updated_at_ms = excluded.updated_at_ms",
-            params![thread_id, effective_title, source, model, reasoning_effort, now],
+            params![thread_id, effective_title, source, model, reasoning_effort, clean_agent, now],
         )
         .map_err(map_sqlite_err)?;
         if !is_default_thread_title(&effective_title) {
@@ -782,6 +842,60 @@ impl AssistantStore {
         Ok(Some(row_to_thread(&conn, thread_id)?))
     }
 
+    /// Gắn hoặc gỡ chuyên gia (`agent_id`) cho một thread.
+    pub fn set_thread_agent(
+        &self,
+        thread_id: &str,
+        agent_id: Option<&str>,
+    ) -> Result<Option<AssistantThreadSummary>, HubError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| HubError::Internal("Khóa assistant.db bị poison.".into()))?;
+        let exists: Option<String> = conn
+            .query_row(
+                "SELECT thread_id FROM threads WHERE thread_id = ?1",
+                params![thread_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(map_sqlite_err)?;
+        if exists.is_none() {
+            return Ok(None);
+        }
+        let clean_aid = agent_id.map(str::trim).filter(|s| !s.is_empty());
+        conn.execute(
+            "UPDATE threads SET agent_id = ?1 WHERE thread_id = ?2",
+            params![clean_aid, thread_id],
+        )
+        .map_err(map_sqlite_err)?;
+        Ok(Some(row_to_thread(&conn, thread_id)?))
+    }
+
+    /// Dọn tham chiếu khi người dùng xóa một chuyên gia tùy chỉnh.
+    pub fn clear_deleted_agent_references(&self, agent_id: &str) -> Result<(), HubError> {
+        let clean = agent_id.trim();
+        if clean.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| HubError::Internal("Khóa assistant.db bị poison.".into()))?;
+        let tx = conn.transaction().map_err(map_sqlite_err)?;
+        tx.execute(
+            "UPDATE projects SET default_agent_id = NULL WHERE default_agent_id = ?1",
+            params![clean],
+        )
+        .map_err(map_sqlite_err)?;
+        tx.execute(
+            "UPDATE threads SET agent_id = NULL WHERE agent_id = ?1",
+            params![clean],
+        )
+        .map_err(map_sqlite_err)?;
+        tx.commit().map_err(map_sqlite_err)
+    }
+
     pub fn list_projects(&self) -> Result<Vec<AssistantProjectRecord>, HubError> {
         let conn = self
             .conn
@@ -789,7 +903,7 @@ impl AssistantStore {
             .map_err(|_| HubError::Internal("Khóa assistant.db bị poison.".into()))?;
         let mut stmt = conn
             .prepare(
-                "SELECT id, name, root_path, default_model, pinned, created_at_ms, updated_at_ms
+                "SELECT id, name, root_path, default_model, default_agent_id, pinned, created_at_ms, updated_at_ms
                  FROM projects
                  ORDER BY pinned DESC, updated_at_ms DESC",
             )
@@ -810,7 +924,7 @@ impl AssistantStore {
             .lock()
             .map_err(|_| HubError::Internal("Khóa assistant.db bị poison.".into()))?;
         conn.query_row(
-            "SELECT id, name, root_path, default_model, pinned, created_at_ms, updated_at_ms
+            "SELECT id, name, root_path, default_model, default_agent_id, pinned, created_at_ms, updated_at_ms
              FROM projects WHERE id = ?1",
             params![id],
             map_project_row,
@@ -824,6 +938,16 @@ impl AssistantStore {
         name: &str,
         root_path: &str,
         default_model: Option<&str>,
+    ) -> Result<AssistantProjectRecord, HubError> {
+        self.create_project_with_agent(name, root_path, default_model, None)
+    }
+
+    pub fn create_project_with_agent(
+        &self,
+        name: &str,
+        root_path: &str,
+        default_model: Option<&str>,
+        default_agent_id: Option<&str>,
     ) -> Result<AssistantProjectRecord, HubError> {
         let clean_root = root_path.trim();
         if clean_root.is_empty() {
@@ -843,6 +967,7 @@ impl AssistantStore {
             trimmed_name.chars().take(80).collect()
         };
         let model_opt = default_model.map(str::trim).filter(|s| !s.is_empty());
+        let agent_opt = default_agent_id.map(str::trim).filter(|s| !s.is_empty());
         let id = format!("proj_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
         let now = unix_now_ms() as i64;
         let conn = self
@@ -863,9 +988,9 @@ impl AssistantStore {
             )));
         }
         conn.execute(
-            "INSERT INTO projects (id, name, root_path, default_model, pinned, created_at_ms, updated_at_ms)
-             VALUES (?1, ?2, ?3, ?4, 0, ?5, ?5)",
-            params![id, final_name, clean_root, model_opt, now],
+            "INSERT INTO projects (id, name, root_path, default_model, default_agent_id, pinned, created_at_ms, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?6)",
+            params![id, final_name, clean_root, model_opt, agent_opt, now],
         )
         .map_err(map_sqlite_err)?;
         row_to_project(&conn, &id)
@@ -877,6 +1002,17 @@ impl AssistantStore {
         name: Option<&str>,
         pinned: Option<bool>,
         default_model: Option<Option<&str>>,
+    ) -> Result<Option<AssistantProjectRecord>, HubError> {
+        self.update_project_with_agent(id, name, pinned, default_model, None)
+    }
+
+    pub fn update_project_with_agent(
+        &self,
+        id: &str,
+        name: Option<&str>,
+        pinned: Option<bool>,
+        default_model: Option<Option<&str>>,
+        default_agent_id: Option<Option<&str>>,
     ) -> Result<Option<AssistantProjectRecord>, HubError> {
         let now = unix_now_ms() as i64;
         let conn = self
@@ -915,6 +1051,14 @@ impl AssistantStore {
             )
             .map_err(map_sqlite_err)?;
         }
+        if let Some(agent_patch) = default_agent_id {
+            let clean = agent_patch.map(str::trim).filter(|s| !s.is_empty());
+            conn.execute(
+                "UPDATE projects SET default_agent_id = ?1, updated_at_ms = ?2 WHERE id = ?3",
+                params![clean, now, id],
+            )
+            .map_err(map_sqlite_err)?;
+        }
         Ok(Some(row_to_project(&conn, id)?))
     }
 
@@ -943,7 +1087,7 @@ impl AssistantStore {
             .lock()
             .map_err(|_| HubError::Internal("Khóa assistant.db bị poison.".into()))?;
         conn.query_row(
-            "SELECT thread_id, title, source, last_model, reasoning_effort, pinned, message_count, project_id, parent_thread_id, forked_from_message_id, forked_from_model, created_at_ms, updated_at_ms
+            "SELECT thread_id, title, source, last_model, reasoning_effort, pinned, message_count, project_id, parent_thread_id, forked_from_message_id, forked_from_model, agent_id, created_at_ms, updated_at_ms
              FROM threads WHERE thread_id = ?1",
             params![thread_id],
             map_thread_row,
@@ -983,7 +1127,7 @@ impl AssistantStore {
                 }
             }
             let Ok(mut stmt) = conn.prepare(
-                "SELECT thread_id, title, source, last_model, reasoning_effort, pinned, message_count, project_id, parent_thread_id, forked_from_message_id, forked_from_model, created_at_ms, updated_at_ms
+                "SELECT thread_id, title, source, last_model, reasoning_effort, pinned, message_count, project_id, parent_thread_id, forked_from_message_id, forked_from_model, agent_id, created_at_ms, updated_at_ms
                  FROM threads
                  ORDER BY pinned DESC, updated_at_ms DESC",
             ) else {
@@ -1015,11 +1159,11 @@ impl AssistantStore {
         }
 
         let sql = if src.is_some() {
-            "SELECT thread_id, title, source, last_model, reasoning_effort, pinned, message_count, project_id, parent_thread_id, forked_from_message_id, forked_from_model, created_at_ms, updated_at_ms
+            "SELECT thread_id, title, source, last_model, reasoning_effort, pinned, message_count, project_id, parent_thread_id, forked_from_message_id, forked_from_model, agent_id, created_at_ms, updated_at_ms
              FROM threads WHERE LOWER(source) = LOWER(?1)
              ORDER BY pinned DESC, updated_at_ms DESC LIMIT ?2"
         } else {
-            "SELECT thread_id, title, source, last_model, reasoning_effort, pinned, message_count, project_id, parent_thread_id, forked_from_message_id, forked_from_model, created_at_ms, updated_at_ms
+            "SELECT thread_id, title, source, last_model, reasoning_effort, pinned, message_count, project_id, parent_thread_id, forked_from_message_id, forked_from_model, agent_id, created_at_ms, updated_at_ms
              FROM threads ORDER BY pinned DESC, updated_at_ms DESC LIMIT ?1"
         };
         let Ok(mut stmt) = conn.prepare(sql) else {
@@ -1075,19 +1219,41 @@ impl AssistantStore {
             .map_err(|_| HubError::Internal("Khóa assistant.db bị poison.".into()))?;
         let tx = conn.transaction().map_err(map_sqlite_err)?;
 
-        type SourceThreadMeta = (String, String, Option<String>, String, Option<String>);
+        type SourceThreadMeta = (
+            String,
+            String,
+            Option<String>,
+            String,
+            Option<String>,
+            Option<String>,
+        );
         let src_row: Option<SourceThreadMeta> = tx
             .query_row(
-                "SELECT title, last_model, reasoning_effort, unlocked_tools_json, project_id
+                "SELECT title, last_model, reasoning_effort, unlocked_tools_json, project_id, agent_id
                  FROM threads WHERE thread_id = ?1",
                 params![source_thread_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                },
             )
             .optional()
             .map_err(map_sqlite_err)?;
 
-        let Some((src_title, last_model, reasoning_effort, unlocked_tools_json, project_id)) =
-            src_row
+        let Some((
+            src_title,
+            last_model,
+            reasoning_effort,
+            unlocked_tools_json,
+            project_id,
+            agent_id,
+        )) = src_row
         else {
             return Err(HubError::InvalidRequest(
                 "Không tìm thấy cuộc trò chuyện nguồn.".into(),
@@ -1186,8 +1352,8 @@ impl AssistantStore {
         let count = copied.len() as i64;
 
         tx.execute(
-            "INSERT INTO threads (thread_id, title, source, last_model, reasoning_effort, pinned, message_count, unlocked_tools_json, project_id, parent_thread_id, forked_from_message_id, forked_from_model, created_at_ms, updated_at_ms)
-             VALUES (?1, ?2, 'desktop', ?3, ?4, 0, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11)",
+            "INSERT INTO threads (thread_id, title, source, last_model, reasoning_effort, pinned, message_count, unlocked_tools_json, project_id, parent_thread_id, forked_from_message_id, forked_from_model, agent_id, created_at_ms, updated_at_ms)
+             VALUES (?1, ?2, 'desktop', ?3, ?4, 0, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12)",
             params![
                 new_thread_id,
                 new_title,
@@ -1199,6 +1365,7 @@ impl AssistantStore {
                 source_thread_id,
                 effective_fork_msg_id,
                 effective_fork_model,
+                agent_id,
                 now
             ],
         )
@@ -1544,7 +1711,7 @@ impl AssistantStore {
             }
             let Ok(Some(th)) = conn
                 .query_row(
-                    "SELECT thread_id, title, source, last_model, reasoning_effort, pinned, message_count, project_id, parent_thread_id, forked_from_message_id, forked_from_model, created_at_ms, updated_at_ms
+                    "SELECT thread_id, title, source, last_model, reasoning_effort, pinned, message_count, project_id, parent_thread_id, forked_from_message_id, forked_from_model, agent_id, created_at_ms, updated_at_ms
                      FROM threads WHERE thread_id = ?1",
                     params![cur_id],
                     map_thread_row,
@@ -1789,36 +1956,73 @@ impl AssistantStore {
         tag_filter: Option<&str>,
         limit: usize,
     ) -> Result<Vec<MemorySearchHit>, HubError> {
+        self.search_memory_fts_scoped(query, None, tab_filter, tag_filter, limit)
+    }
+
+    /// Tìm kiếm FTS5 trong bộ nhớ 2 tầng, có cô lập theo `agent_id` (`None` / `"all"` = toàn cục, `"shared"` = chỉ `profile`, `<agent_id>` = `profile` + bộ nhớ riêng của chuyên gia đó).
+    pub fn search_memory_fts_scoped(
+        &self,
+        query: &str,
+        agent_id: Option<&str>,
+        tab_filter: Option<MemoryTab>,
+        tag_filter: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<MemorySearchHit>, HubError> {
         self.sync_memory_index(false)?;
         let cap = limit.clamp(1, 30);
-        let tab_str = tab_filter.map(|t| match t {
-            MemoryTab::Profile => "profile",
-            MemoryTab::Preferences => "preferences",
-            MemoryTab::Notes => "notes",
-        });
+        let scope_clean = agent_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
+            .map(str::to_ascii_lowercase);
         let tag_clean = tag_filter
             .map(|s| s.trim().trim_start_matches('#').to_ascii_lowercase())
             .filter(|s| !s.is_empty());
+
+        let tab_matches = |row_tab: &str| -> bool {
+            let rt = row_tab.trim().to_ascii_lowercase();
+            if let Some(ref sc) = scope_clean {
+                if sc == "shared" {
+                    if rt != "profile" {
+                        return false;
+                    }
+                } else {
+                    let prefix = format!("{sc}:");
+                    let is_default_legacy = sc == crate::agents::DEFAULT_AGENT_ID
+                        && (rt == "notes" || rt == "preferences");
+                    if rt != "profile" && !rt.starts_with(&prefix) && !is_default_legacy {
+                        return false;
+                    }
+                }
+            }
+            if let Some(tf) = tab_filter {
+                match tf {
+                    MemoryTab::Profile => rt == "profile",
+                    MemoryTab::Preferences => rt == "preferences" || rt.ends_with(":playbook"),
+                    MemoryTab::Notes => rt == "notes" || rt.ends_with(":notes"),
+                }
+            } else {
+                true
+            }
+        };
 
         let conn = self
             .conn
             .lock()
             .map_err(|_| HubError::Internal("Khóa assistant.db bị poison.".into()))?;
 
+        let fetch_cap = (cap * 6).max(60) as i64;
         let Some(fts_q) = build_safe_fts_query(query) else {
-            // Query rỗng -> liệt kê các mục mới nhất theo filter.
             let mut stmt = conn
                 .prepare(
                     "SELECT id, tab, tag, status, content_raw, updated_at_ms
                      FROM memory_index
-                     WHERE (?1 IS NULL OR tab = ?1)
-                       AND (?2 IS NULL OR tag = ?2)
-                     ORDER BY id DESC LIMIT ?3",
+                     WHERE (?1 IS NULL OR tag = ?1)
+                     ORDER BY id DESC LIMIT ?2",
                 )
                 .map_err(map_sqlite_err)?;
             let mut out = Vec::new();
             let rows = stmt
-                .query_map(params![tab_str, tag_clean, cap as i64], |r| {
+                .query_map(params![tag_clean, fetch_cap], |r| {
                     Ok(MemorySearchHit {
                         entry_id: r.get(0)?,
                         tab: r.get(1)?,
@@ -1830,7 +2034,12 @@ impl AssistantStore {
                 })
                 .map_err(map_sqlite_err)?;
             for item in rows.flatten() {
-                out.push(item);
+                if tab_matches(&item.tab) {
+                    out.push(item);
+                    if out.len() >= cap {
+                        break;
+                    }
+                }
             }
             return Ok(out);
         };
@@ -1841,15 +2050,14 @@ impl AssistantStore {
                  FROM memory_fts
                  JOIN memory_index m ON m.id = memory_fts.rowid
                  WHERE memory_fts MATCH ?1
-                   AND (?2 IS NULL OR m.tab = ?2)
-                   AND (?3 IS NULL OR m.tag = ?3)
+                   AND (?2 IS NULL OR m.tag = ?2)
                  ORDER BY CASE WHEN m.status = 'active' THEN 0 ELSE 1 END ASC, rank ASC, m.id DESC
-                 LIMIT ?4",
+                 LIMIT ?3",
             )
             .map_err(map_sqlite_err)?;
         let mut out = Vec::new();
         let rows = stmt
-            .query_map(params![fts_q, tab_str, tag_clean, cap as i64], |r| {
+            .query_map(params![fts_q, tag_clean, fetch_cap], |r| {
                 Ok(MemorySearchHit {
                     entry_id: r.get(0)?,
                     tab: r.get(1)?,
@@ -1861,7 +2069,12 @@ impl AssistantStore {
             })
             .map_err(map_sqlite_err)?;
         for item in rows.flatten() {
-            out.push(item);
+            if tab_matches(&item.tab) {
+                out.push(item);
+                if out.len() >= cap {
+                    break;
+                }
+            }
         }
         Ok(out)
     }
@@ -2144,15 +2357,16 @@ fn map_project_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<AssistantProjectRe
         name: r.get(1)?,
         root_path: r.get(2)?,
         default_model: r.get(3)?,
-        pinned: r.get::<_, i64>(4)? != 0,
-        created_at_ms: r.get::<_, i64>(5)?.max(0) as u64,
-        updated_at_ms: r.get::<_, i64>(6)?.max(0) as u64,
+        default_agent_id: r.get(4)?,
+        pinned: r.get::<_, i64>(5)? != 0,
+        created_at_ms: r.get::<_, i64>(6)?.max(0) as u64,
+        updated_at_ms: r.get::<_, i64>(7)?.max(0) as u64,
     })
 }
 
 fn row_to_project(conn: &Connection, id: &str) -> Result<AssistantProjectRecord, HubError> {
     conn.query_row(
-        "SELECT id, name, root_path, default_model, pinned, created_at_ms, updated_at_ms
+        "SELECT id, name, root_path, default_model, default_agent_id, pinned, created_at_ms, updated_at_ms
          FROM projects WHERE id = ?1",
         params![id],
         map_project_row,
@@ -2173,14 +2387,15 @@ fn map_thread_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<AssistantThreadSumm
         parent_thread_id: r.get(8)?,
         forked_from_message_id: r.get(9)?,
         forked_from_model: r.get(10)?,
-        created_at_ms: r.get::<_, i64>(11)?.max(0) as u64,
-        updated_at_ms: r.get::<_, i64>(12)?.max(0) as u64,
+        agent_id: r.get(11)?,
+        created_at_ms: r.get::<_, i64>(12)?.max(0) as u64,
+        updated_at_ms: r.get::<_, i64>(13)?.max(0) as u64,
     })
 }
 
 fn row_to_thread(conn: &Connection, thread_id: &str) -> Result<AssistantThreadSummary, HubError> {
     conn.query_row(
-        "SELECT thread_id, title, source, last_model, reasoning_effort, pinned, message_count, project_id, parent_thread_id, forked_from_message_id, forked_from_model, created_at_ms, updated_at_ms
+        "SELECT thread_id, title, source, last_model, reasoning_effort, pinned, message_count, project_id, parent_thread_id, forked_from_message_id, forked_from_model, agent_id, created_at_ms, updated_at_ms
          FROM threads WHERE thread_id = ?1",
         params![thread_id],
         map_thread_row,

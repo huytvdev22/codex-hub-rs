@@ -98,9 +98,9 @@ styles/
 ## 5. Đặc tả 4 khu vực màn hình chính
 
 ### 5.1. **Chat** *(màn mặc định, luôn giữ mounted để không mất live/SSE)*
-- **Cột trái (ẩn/hiện bằng `⌘B / Ctrl+B`):** tìm kiếm FTS5, tạo Draft Chat (`+`), gom nhóm theo Project (chuột phải `ProjectContextMenu`) và danh sách thread (chuột phải `ThreadContextMenu`).
+- **Cột trái (ẩn/hiện bằng `⌘B / Ctrl+B`):** tìm kiếm FTS5, nút phễu lọc kênh nguồn (`Desktop` / `Telegram` / `Cron`) gọn cạnh ô tìm kiếm, tạo Draft Chat (`+`), **dải Pill lọc theo Chuyên gia** (`Tất cả` / `⚡ Tổng quản` / `🦀 Kỹ sư` / `🎙️ Studio` / `🔎 Nghiên cứu`...), gom nhóm theo Project (hỗ trợ gắn Chuyên gia mặc định qua `ProjectContextMenu`) và danh sách thread hiển thị biểu tượng chuyên gia phụ trách.
 - **Luồng tin nhắn (`max-width: 820px`, lazy load `before_id`):** Assistant phẳng không khung hộp, Unified Stepper Timeline, Markdown đầy đủ (bảng cuộn ngang, copy code, mention chip `@file:L1-L2`).
-- **Composer 1 hàng:** đính kèm ảnh/tệp, chọn Model & Thinking theo năng lực backend (`supported_reasoning_levels`), chế độ Temporary/Saved chat, palette `/`, `@`, `$`, hàng đợi `Queue`/`Steer`.
+- **Composer 1 hàng:** đính kèm ảnh/tệp, **chip chọn Chuyên gia trực tiếp** (hoặc gọi chéo bằng `@handle` ở đầu câu / công cụ `ask_agent`), chọn Model & Thinking theo năng lực backend (`supported_reasoning_levels`), chế độ Temporary/Saved chat, palette `/`, `@`, `$`, hàng đợi `Queue`/`Steer`.
 - **Trích dẫn (`Quote ⌘L`) & Hỏi bên lề (`Side Question ⌘E`):**
   - Bôi đen văn bản `>= 2` ký tự trong tin nhắn Chat hiện thanh pill nổi **`Trích dẫn ⌘L | Hỏi bên lề ⌘E`** (render qua portal, tích hợp đồng bộ vào `DesktopContextMenu`).
   - **Multi-Quote (`⌘L`):** xếp tối đa 5 **Quote Pill 1 dòng** (`.chat-quote-pill` gọn kiểu `❝ Đoạn trích ngắn...`, hover hiện `.chat-quote-preview-popover` xem đầy đủ, bấm nhảy tới tin nhắn gốc, nút `×` gỡ) cùng hàng với các chip `@file`/`@thread`/`$skill` trong `.chat-chips-row`; lưu `kind = "quote_ref"` và hiển thị pill 1 dòng gọn trong bong bóng User (bấm để cuộn & highlight tin gốc).
@@ -111,7 +111,7 @@ styles/
 - Hợp nhất các tab **`Dashboard`** (Action Required, KPI, Live Turns, Profiles Health, sự kiện gần nhất), **`Usage`** (tách Chat/Image/TTS), **`Performance`** (`performance.jsonl`) và **`Diagnostics`** (`rp_...` raw vs extracted).
 
 ### 5.3. **Assistant**
-- Quản lý **`Bộ nhớ`** (Markdown + FTS5 + `archive.md`), **`Lịch chạy (Cron)`** (hỗ trợ `preScript`/`preCommand`/`allowExec`/nhảy về thread Chat) và liên kết tới cài đặt Telegram.
+- Quản lý **`Chuyên gia (Agents)`** (CRUD đội ngũ chuyên gia, bản sắc/instructions riêng, model mặc định và cô lập Skills/MCP bằng `.ui-switch`), **`Bộ nhớ 2 tầng`** (tách `profile.md` chung với `playbook.md` + `notes.md` + `archive.md` riêng từng chuyên gia + tìm kiếm FTS5 theo scope), **`Lịch chạy (Cron)`** (giao chuyên gia phụ trách, hỗ trợ `preScript`/`preCommand`/`allowExec`/nhảy về thread Chat) và liên kết tới cài đặt Telegram (`/agents`, `/use <handle>`).
 
 ### 5.4. **Settings** *(Master–Detail)*
 - **Ứng dụng:** `Chung`, `Giao diện` (6 màu nhấn, 3 nền, font, cỡ chữ), `Cá nhân hóa`.

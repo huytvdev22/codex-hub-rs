@@ -9,9 +9,9 @@ Dùng skill này khi người dùng hỏi về trạng thái, cách hoạt độ
 
 ## Hai công cụ tự thân (`hub_self`, chạy in-process)
 1. **`hub_help(topic)`** — tra cứu hướng dẫn + snapshot runtime thật + mẫu `[[CALL]]` theo chủ đề:
-   - `overview` (mặc định) · `protocol` · `appearance` · `mcp` · `skills` · `settings` · `automation` · `troubleshooting`.
+   - `overview` (mặc định) · `protocol` · `appearance` · `agents` · `mcp` · `skills` · `settings` · `automation` · `troubleshooting`.
 2. **`hub_control(action, ...)`** — xem và điều khiển trực tiếp Codex Hub:
-   - Đọc trạng thái: `get_status`, `list_mcp`, `list_skills`, `list_profiles`.
+   - Đọc trạng thái: `get_status`, `list_agents`, `list_mcp`, `list_skills`, `list_profiles`.
    - Điều khiển (cần phiên ghi): `set_appearance`, `update_settings`, `toggle_mcp`, `set_mcp_policy`, `test_mcp`, `toggle_skill`.
 
 ## Giá trị giao diện hợp lệ (`set_appearance`)
@@ -22,6 +22,11 @@ Dùng skill này khi người dùng hỏi về trạng thái, cách hoạt độ
 - `fontScale`: `compact` | `default` | `comfortable`.
 - `language`: `vi` | `en` · `sidebarOpen`: `true`/`false` · `sidebarWidth`: `240..420` · `reset`: `true`.
 *(Thay đổi giao diện được lưu vào `~/.codex-hub/config.json` và đồng bộ realtime qua SSE lên cửa sổ Desktop.)*
+
+## Đội ngũ Chuyên gia (`Specialist Agents`) & Bộ nhớ 2 tầng
+- Cấu hình đội ngũ lưu tại `~/.codex-hub/agents.json` (4 chuyên gia gốc: `tongquan` ⚡, `kysu` 🦀, `studio` 🎙️, `nghiencuu` 🔎 + chuyên gia tùy chỉnh).
+- **Bộ nhớ 2 tầng chống ô nhiễm ngữ cảnh:** mọi chuyên gia đều đọc `~/.codex-hub/memory/profile.md` chung, nhưng chỉ đọc & ghi `playbook.md` + `notes.md` riêng trong `~/.codex-hub/agents/<agent_id>/memory/` (`tongquan` giữ thư mục `memory/` gốc để tương thích ngược).
+- **Cô lập đồ nghề & Giao việc chéo:** mỗi chuyên gia có thể giới hạn Skills/MCP riêng, gắn mặc định cho từng Project hoặc từng lịch Cron, gọi nhanh bằng `@handle` ở đầu câu chat, lệnh `/use <handle>` trên Telegram, hoặc nhờ đồng nghiệp qua `ask_agent(agent, task)`.
 
 ## Kiến trúc MCP & Skills cần nhớ
 - **3 System MCP (in-process bằng Rust):** `hub_media` (tạo ảnh Gemini Image & TTS AI Studio), `hub_web` (đọc URL sang Markdown an toàn), `hub_self` (`hub_help`, `hub_control`). Không tự tắt `hub_self`.

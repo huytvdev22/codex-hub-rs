@@ -55,7 +55,8 @@ pub use codex_routes::{
 };
 pub use dashboard_routes::{ROUTE_ADMIN_DASHBOARD_EVENTS, ROUTE_ADMIN_DASHBOARD_SNAPSHOT};
 pub use ecosystem_routes::{
-    ROUTE_ADMIN_ASSISTANT_AUDIT, ROUTE_ADMIN_ASSISTANT_MEMORY, ROUTE_ADMIN_ASSISTANT_THREADS,
+    ROUTE_ADMIN_ASSISTANT_AGENTS, ROUTE_ADMIN_ASSISTANT_AGENT_ITEM, ROUTE_ADMIN_ASSISTANT_AUDIT,
+    ROUTE_ADMIN_ASSISTANT_MEMORY, ROUTE_ADMIN_ASSISTANT_THREADS,
     ROUTE_ADMIN_ASSISTANT_THREAD_DELETE, ROUTE_ADMIN_CODEX_AUTO_COMPACT, ROUTE_ADMIN_DOCTOR,
     ROUTE_ADMIN_MCP, ROUTE_ADMIN_MCP_DELETE, ROUTE_ADMIN_MCP_EXTERNAL, ROUTE_ADMIN_MCP_IMPORT,
     ROUTE_ADMIN_MCP_IMPORT_SOURCE, ROUTE_ADMIN_MCP_OAUTH_COMPLETE, ROUTE_ADMIN_MCP_OAUTH_LOGOUT,
@@ -669,6 +670,16 @@ pub fn build_router(state: ApiAppState) -> Router {
             ROUTE_ADMIN_ASSISTANT_MEMORY,
             get(ecosystem_routes::admin_get_assistant_memory)
                 .put(ecosystem_routes::admin_save_assistant_memory),
+        )
+        .route(
+            ROUTE_ADMIN_ASSISTANT_AGENTS,
+            get(ecosystem_routes::admin_list_assistant_agents)
+                .post(ecosystem_routes::admin_create_assistant_agent),
+        )
+        .route(
+            ROUTE_ADMIN_ASSISTANT_AGENT_ITEM,
+            put(ecosystem_routes::admin_update_assistant_agent)
+                .delete(ecosystem_routes::admin_delete_assistant_agent),
         )
         .route(
             ROUTE_ADMIN_ASSISTANT_AUDIT,

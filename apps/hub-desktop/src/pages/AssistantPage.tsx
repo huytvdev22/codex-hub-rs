@@ -17,12 +17,15 @@ import {
   StickyNote,
   Trash2,
   UserRound,
+  Users,
   X,
 } from "lucide-react";
+import { AssistantAgentsTab } from "../components/AssistantAgentsTab";
 import { AssistantSchedulesTab } from "../components/AssistantSchedulesTab";
 import { MarkdownView } from "../components/MarkdownView";
 import { PaginationBar } from "../components/PaginationBar";
 import {
+  AgentProfileItem,
   AssistantAuditEntry,
   AssistantConfig,
   AssistantMemoryFiles,
@@ -34,7 +37,7 @@ import {
 } from "../lib/api";
 import { useI18n } from "../lib/i18n";
 
-type PageTab = "memory" | "schedules" | "settings";
+type PageTab = "agents" | "memory" | "schedules" | "settings";
 type MemoryTab = "profile" | "preferences" | "notes";
 type MemoryViewTab = MemoryTab | "archive";
 
@@ -129,6 +132,10 @@ export function AssistantPage({
     securityFullAccess: false,
   });
   const [models, setModels] = useState<ModelItem[]>([]);
+  const [agents, setAgents] = useState<AgentProfileItem[]>([]);
+  const [memoryScope, setMemoryScope] = useState<string>("shared");
+  const memoryScopeRef = useRef(memoryScope);
+  memoryScopeRef.current = memoryScope;
   const [memory, setMemory] = useState<AssistantMemoryFiles | null>(null);
   const [activeMemTab, setActiveMemTab] = useState<MemoryViewTab>("profile");
   const [memDraft, setMemDraft] = useState<Record<MemoryTab, string>>({
@@ -172,18 +179,42 @@ export function AssistantPage({
     return audit.slice(start, start + 8);
   }, [audit, auditPage]);
 
+  const loadMemoryForScope = useCallback(
+    async (scope: string) => {
+      try {
+        const mem = await hubApi.getAssistantMemory(scope);
+        setMemory(mem);
+        setMemDraft({
+          profile: mem.profile,
+          preferences: mem.preferences,
+          notes: mem.notes,
+        });
+        setMemArchive(mem.archive || "");
+      } catch (e) {
+        notify(t("assistant.memoryErr").replace("{e}", (e as Error).message));
+      }
+    },
+    [notify, t],
+  );
+
+  const loadAgents = useCallback(async () => {
+    const res = await hubApi.listAssistantAgents().catch(() => ({ data: [] }));
+    setAgents(res.data);
+  }, []);
+
   const load = async () => {
     try {
-      const [a, tg, p, th, au, mdl, mem, memMeta, schedRes] = await Promise.all([
+      const curScope = memoryScopeRef.current;
+      const [a, tg, p, th, au, mdl, mem, schedRes, agRes] = await Promise.all([
         hubApi.getAssistant(),
         hubApi.getTelegram(),
         hubApi.getTelegramPairingStatus().catch(() => null),
         hubApi.listAssistantThreads().catch(() => ({ data: [] })),
         hubApi.listAssistantAudit().catch(() => ({ data: [] })),
         hubApi.listModels().catch(() => ({ data: [] })),
-        hubApi.getAssistantMemory().catch(() => null),
-        hubApi.searchAssistantMemory("", undefined, undefined, 10).catch(() => null),
+        hubApi.getAssistantMemory(curScope).catch(() => null),
         hubApi.listSchedules().catch(() => ({ data: [] })),
+        hubApi.listAssistantAgents().catch(() => ({ data: [] })),
       ]);
       setCfg({
         enabled: a.enabled,
@@ -198,6 +229,7 @@ export function AssistantPage({
         securityFullAccess: Boolean(a.securityFullAccess),
       });
       setModels(mdl.data);
+      setAgents(agRes.data);
       if (mem) {
         setMemory(mem);
         setMemDraft({
@@ -205,9 +237,7 @@ export function AssistantPage({
           preferences: mem.preferences,
           notes: mem.notes,
         });
-      }
-      if (memMeta) {
-        setMemArchive(memMeta.archive || "");
+        setMemArchive(mem.archive || "");
       }
       setTgEnabled(tg.enabled);
       setTgRunning(tg.running);
@@ -238,7 +268,7 @@ export function AssistantPage({
       return;
     }
     if (!initialTab) return;
-    if (initialTab === "memory" || initialTab === "schedules") {
+    if (initialTab === "agents" || initialTab === "memory" || initialTab === "schedules") {
       setActiveTab(initialTab);
     }
     onConsumeInitialTab?.();
@@ -261,7 +291,60 @@ export function AssistantPage({
     return Array.from(ids.entries()).map(([id, label]) => ({ id, label }));
   }, [models, cfg.defaultModel]);
 
-  const activeMemMeta = MEMORY_TABS.find((tab) => tab.id === activeMemTab) ?? MEMORY_TABS[0];
+  const scopedMemoryTabs = useMemo<
+    Array<{ id: MemoryViewTab; file: string; labelVi: string; labelEn: string }>
+  >(() => {
+    if (memoryScope === "shared") {
+      return [
+        {
+          id: "profile",
+          file: "profile.md",
+          labelVi: "Hồ sơ cá nhân (Chung)",
+          labelEn: "Shared Profile",
+        },
+      ];
+    }
+    const isDefaultAgent = memoryScope === "tongquan";
+    return [
+      {
+        id: "preferences",
+        file: isDefaultAgent ? "preferences.md" : "playbook.md",
+        labelVi: isDefaultAgent ? "Quy tắc & Điều phối" : "Kinh nghiệm & Quy tắc nghề",
+        labelEn: isDefaultAgent ? "Preferences" : "Specialist Playbook",
+      },
+      {
+        id: "notes",
+        file: "notes.md",
+        labelVi: "Ghi chú dài hạn riêng",
+        labelEn: "Scoped Notes",
+      },
+      {
+        id: "archive",
+        file: "archive.md",
+        labelVi: "Lưu trữ riêng",
+        labelEn: "Scoped Archive",
+      },
+    ];
+  }, [memoryScope]);
+
+  const handleSelectMemoryScope = useCallback(
+    (nextScope: string) => {
+      setMemoryScope(nextScope);
+      setActiveTab("memory");
+      if (nextScope === "shared") {
+        setActiveMemTab("profile");
+      } else if (activeMemTab === "profile") {
+        setActiveMemTab("preferences");
+      }
+      void loadMemoryForScope(nextScope);
+    },
+    [activeMemTab, loadMemoryForScope],
+  );
+
+  const activeMemMeta =
+    scopedMemoryTabs.find((tab) => tab.id === activeMemTab) ??
+    scopedMemoryTabs[0] ??
+    MEMORY_TABS[0];
   const activeMemFile = activeMemMeta.file;
   const activeMemLabel = isVi ? activeMemMeta.labelVi : activeMemMeta.labelEn;
 
@@ -300,14 +383,20 @@ export function AssistantPage({
         return;
       }
       try {
-        const res = await hubApi.searchAssistantMemory(q);
+        const res = await hubApi.searchAssistantMemory(
+          q,
+          undefined,
+          undefined,
+          25,
+          memoryScope === "shared" ? "all" : memoryScope,
+        );
         setMemSearchHits(res.data);
-        setMemArchive(res.archive || "");
+        if (res.archive) setMemArchive(res.archive);
       } catch (e) {
         notify(t("assistant.memoryErr").replace("{e}", (e as Error).message));
       }
     },
-    [memSearchQuery, notify, t],
+    [memSearchQuery, memoryScope, notify, t],
   );
 
   // Tìm kiếm FTS5 debounce khi gõ trong sidebar.
@@ -328,20 +417,25 @@ export function AssistantPage({
     if (activeMemTab === "archive" || savingMem) return;
     setSavingMem(true);
     try {
-      const saved = await hubApi.saveAssistantMemory(activeMemTab, memDraft[activeMemTab]);
+      const saved = await hubApi.saveAssistantMemory(
+        activeMemTab,
+        memDraft[activeMemTab],
+        memoryScope,
+      );
       setMemory(saved);
       setMemDraft({
         profile: saved.profile,
         preferences: saved.preferences,
         notes: saved.notes,
       });
+      if (saved.archive !== undefined) setMemArchive(saved.archive);
       notify(t("assistant.memorySaved").replace("{file}", activeMemFile));
     } catch (e) {
       notify(t("assistant.memoryErr").replace("{e}", (e as Error).message));
     } finally {
       setSavingMem(false);
     }
-  }, [activeMemTab, activeMemFile, memDraft, notify, savingMem, t]);
+  }, [activeMemTab, activeMemFile, memDraft, memoryScope, notify, savingMem, t]);
 
   // Hỗ trợ phím tắt ⌘S / Ctrl+S để lưu tệp bộ nhớ đang mở.
   useEffect(() => {
@@ -359,12 +453,17 @@ export function AssistantPage({
   const handleQuickRemember = async () => {
     const note = quickNote.trim();
     if (!note) return;
+    const targetAgent = memoryScope === "shared" ? "tongquan" : memoryScope;
     try {
-      await hubApi.rememberAssistantNote(note);
+      await hubApi.rememberAssistantNote(note, undefined, targetAgent);
       setQuickNote("");
       setQuickOpen(false);
       notify(t("assistant.chat.rememberOk"));
-      await load();
+      if (memoryScope === "shared") {
+        handleSelectMemoryScope("tongquan");
+      } else {
+        await loadMemoryForScope(memoryScope);
+      }
       if (memSearchQuery.trim()) await runMemorySearch(memSearchQuery.trim());
     } catch (e) {
       notify(t("assistant.memoryErr").replace("{e}", (e as Error).message));
@@ -436,9 +535,51 @@ export function AssistantPage({
           <div className="assistant-nav-groups">
             <div className="assistant-nav-group">
               <div className="assistant-nav-group-label">
-                {isVi ? "Bộ nhớ dài hạn" : "Long-term memory"}
+                {isVi ? "Đội ngũ" : "Specialists"}
               </div>
-              {MEMORY_TABS.map((tab) => {
+              <button
+                type="button"
+                className={`assistant-nav-item ${activeTab === "agents" ? "active" : ""}`}
+                onClick={() => setActiveTab("agents")}
+              >
+                <Users size={15} className="assistant-nav-icon" />
+                <span className="assistant-nav-text">
+                  <span className="assistant-nav-title">
+                    {isVi ? "Chuyên gia (Agents)" : "Specialists (Agents)"}
+                  </span>
+                  <span className="assistant-nav-sub">
+                    {isVi ? "Bộ nhớ & đồ nghề riêng" : "Scoped memory & tools"}
+                  </span>
+                </span>
+                <span className="assistant-count-pill">{agents.length}</span>
+              </button>
+            </div>
+
+            <div className="assistant-nav-group">
+              <div className="assistant-nav-group-label">
+                {isVi ? "Bộ nhớ 2 tầng" : "2-Tier Memory"}
+              </div>
+              <div className="assistant-scope-pills">
+                <button
+                  type="button"
+                  className={`assistant-scope-pill ${memoryScope === "shared" && activeTab === "memory" ? "active" : ""}`}
+                  onClick={() => handleSelectMemoryScope("shared")}
+                >
+                  👤 {isVi ? "Chung" : "Shared"}
+                </button>
+                {agents.map((ag) => (
+                  <button
+                    key={ag.id}
+                    type="button"
+                    className={`assistant-scope-pill ${memoryScope === ag.id && activeTab === "memory" ? "active" : ""}`}
+                    title={`${ag.name} (${ag.handle})`}
+                    onClick={() => handleSelectMemoryScope(ag.id)}
+                  >
+                    {ag.icon} {ag.name}
+                  </button>
+                ))}
+              </div>
+              {scopedMemoryTabs.map((tab) => {
                 const content = tab.id === "archive" ? memArchive : memDraft[tab.id];
                 const isActive = activeTab === "memory" && activeMemTab === tab.id;
                 const isDirty = tab.id !== "archive" && dirtyByTab[tab.id];
@@ -448,7 +589,7 @@ export function AssistantPage({
                     : `${tab.file} · ${countLines(content)} ${isVi ? "dòng" : "lines"}`;
                 return (
                   <button
-                    key={tab.id}
+                    key={`${memoryScope}-${tab.id}`}
                     type="button"
                     className={`assistant-nav-item ${isActive ? "active" : ""}`}
                     onClick={() => {
@@ -520,10 +661,25 @@ export function AssistantPage({
         {/* Cột phải: Canvas tài liệu / Lịch chạy */}
         <section className="assistant-main">
           <header className="assistant-doc-header">
-            {activeTab === "memory" ? (
+            {activeTab === "agents" ? (
+              <div className="assistant-doc-title-group">
+                <h1 className="assistant-doc-title">
+                  {isVi ? "Đội ngũ Chuyên gia (Specialist Agents)" : "Specialist Agents"}
+                </h1>
+                <span className="assistant-file-pill">~/.codex-hub/agents.json</span>
+              </div>
+            ) : activeTab === "memory" ? (
               <>
                 <div className="assistant-doc-title-group">
                   <h1 className="assistant-doc-title">{activeMemLabel}</h1>
+                  {memoryScope !== "shared" && (() => {
+                    const ag = agents.find((a) => a.id === memoryScope);
+                    return ag ? (
+                      <span className="badge ready">
+                        {ag.icon} {ag.name}
+                      </span>
+                    ) : null;
+                  })()}
                   <span className="assistant-file-pill">{activeMemFile}</span>
                   {activeMemTab === "archive" ? (
                     <span className="badge neutral">{isVi ? "Chỉ đọc" : "Read-only"}</span>
@@ -647,22 +803,26 @@ export function AssistantPage({
                 ) : (
                   <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
                     {memSearchHits.map((hit) => {
+                      const colonIdx = hit.tab.indexOf(":");
+                      const hitScope = colonIdx > 0 ? hit.tab.slice(0, colonIdx) : hit.tab === "profile" ? "shared" : "tongquan";
+                      const rawFileKey = colonIdx > 0 ? hit.tab.slice(colonIdx + 1) : hit.tab;
                       const targetTab: MemoryViewTab =
-                        hit.tab === "profile" ||
-                        hit.tab === "preferences" ||
-                        hit.tab === "notes" ||
-                        hit.tab === "archive"
-                          ? hit.tab
-                          : "notes";
+                        rawFileKey === "profile"
+                          ? "profile"
+                          : rawFileKey === "preferences" || rawFileKey === "playbook"
+                            ? "preferences"
+                            : "notes";
                       return (
                         <button
                           key={`${hit.tab}-${hit.entryId}`}
                           type="button"
                           className="assistant-search-hit"
                           onClick={() => {
+                            setMemoryScope(hitScope);
                             setActiveTab("memory");
                             setActiveMemTab(targetTab);
                             setMemViewMode("preview");
+                            void loadMemoryForScope(hitScope);
                           }}
                         >
                           <div className="row" style={{ gap: 6 }}>
@@ -681,7 +841,24 @@ export function AssistantPage({
               </div>
             )}
 
-            {activeTab === "memory" ? (
+            {activeTab === "agents" ? (
+              <div className="assistant-doc-card wide">
+                <AssistantAgentsTab
+                  agents={agents}
+                  models={models}
+                  defaultModel={cfg.defaultModel}
+                  isVi={isVi}
+                  onAgentsChanged={loadAgents}
+                  onOpenAgentMemory={(agentId) => {
+                    setMemoryScope(agentId);
+                    setActiveMemTab("preferences");
+                    setActiveTab("memory");
+                    void loadMemoryForScope(agentId);
+                  }}
+                  notify={notify}
+                />
+              </div>
+            ) : activeTab === "memory" ? (
               <div className="assistant-doc-card">
                 {memViewMode === "preview" || activeMemTab === "archive" ? (
                   <div className="assistant-doc-body">
@@ -733,6 +910,7 @@ export function AssistantPage({
                 <AssistantSchedulesTab
                   embedded
                   models={models}
+                  agents={agents}
                   defaultModel={cfg.defaultModel}
                   onCountChange={(enabled, total) => setSchedulesCount({ enabled, total })}
                   onOpenCronThread={(scheduleId) => {

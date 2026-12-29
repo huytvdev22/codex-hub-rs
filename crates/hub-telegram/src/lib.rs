@@ -887,6 +887,120 @@ async fn handle_slash_command(
             send_threads_view(inner, api, token, chat_id, topic_id, None).await;
             true
         }
+        "/use" | "/agent" | "/agents" => {
+            let rest = raw_text
+                .split_once(char::is_whitespace)
+                .map(|(_, r)| r.trim())
+                .unwrap_or("");
+            if rest.is_empty() || cmd == "/agents" {
+                let agents = inner.assistant.agents().list().unwrap_or_default();
+                let current_id = thread
+                    .agent_id
+                    .as_deref()
+                    .and_then(|id| inner.assistant.agents().find(id).ok().flatten())
+                    .or_else(|| inner.assistant.agents().default_telegram_agent().ok())
+                    .map(|a| a.id)
+                    .unwrap_or_else(|| "tongquan".to_string());
+                let lines: Vec<String> = agents
+                    .iter()
+                    .map(|a| {
+                        let mark = if a.id == current_id { "✓ " } else { "" };
+                        format!(
+                            "• {mark}{} <b>{}</b> (<code>{}</code>) — {}",
+                            escape_telegram_html(&a.icon),
+                            escape_telegram_html(&a.name),
+                            escape_telegram_html(&a.handle),
+                            escape_telegram_html(&a.description)
+                        )
+                    })
+                    .collect();
+                let html = format!(
+                    "👥 <b>Đội ngũ Chuyên gia</b>\n{}\n\n<i>Gõ <code>/use kysu</code> để chuyển chuyên gia mặc định cho cuộc trò chuyện này, hoặc gắn <code>@studio ...</code> ở đầu câu để mời xử lý 1 lượt.</i>",
+                    lines.join("\n")
+                );
+                let _ = api
+                    .send_message(
+                        token,
+                        chat_id,
+                        topic_id,
+                        &html,
+                        Some(TelegramParseMode::Html),
+                        Some("Danh sách Đội ngũ Chuyên gia"),
+                        None,
+                        None,
+                    )
+                    .await;
+            } else if rest.eq_ignore_ascii_case("default") || rest.eq_ignore_ascii_case("reset") {
+                if let Ok(mut s) = inner.state_store.lock() {
+                    s.set_agent_id(&thread.thread_key, None);
+                }
+                let def = inner
+                    .assistant
+                    .agents()
+                    .default_telegram_agent()
+                    .map(|a| format!("{} {}", a.icon, a.name))
+                    .unwrap_or_else(|_| "⚡ Tổng quản".to_string());
+                let _ = api
+                    .send_message(
+                        token,
+                        chat_id,
+                        topic_id,
+                        &format!(
+                            "✅ Đã đưa luồng này về chuyên gia mặc định Telegram: <b>{}</b>",
+                            escape_telegram_html(&def)
+                        ),
+                        Some(TelegramParseMode::Html),
+                        Some("Đã đưa về chuyên gia mặc định"),
+                        None,
+                        None,
+                    )
+                    .await;
+            } else {
+                match inner.assistant.agents().find(rest) {
+                    Ok(Some(ag)) => {
+                        if let Ok(mut s) = inner.state_store.lock() {
+                            s.set_agent_id(&thread.thread_key, Some(&ag.id));
+                        }
+                        let _ = api
+                            .send_message(
+                                token,
+                                chat_id,
+                                topic_id,
+                                &format!(
+                                    "✅ Đã chuyển cuộc trò chuyện sang chuyên gia <b>{} {}</b> (<code>{}</code>).\n<i>Bộ nhớ riêng: <code>agents/{}/memory/</code></i>",
+                                    escape_telegram_html(&ag.icon),
+                                    escape_telegram_html(&ag.name),
+                                    escape_telegram_html(&ag.handle),
+                                    escape_telegram_html(&ag.id),
+                                ),
+                                Some(TelegramParseMode::Html),
+                                Some(&format!("Đã chuyển sang chuyên gia {}", ag.name)),
+                                None,
+                                None,
+                            )
+                            .await;
+                    }
+                    _ => {
+                        let _ = api
+                            .send_message(
+                                token,
+                                chat_id,
+                                topic_id,
+                                &format!(
+                                    "⚠️ Không tìm thấy chuyên gia <code>{}</code>. Gõ <code>/agents</code> để xem danh sách.",
+                                    escape_telegram_html(rest)
+                                ),
+                                Some(TelegramParseMode::Html),
+                                Some("Không tìm thấy chuyên gia"),
+                                None,
+                                None,
+                            )
+                            .await;
+                    }
+                }
+            }
+            true
+        }
         "/model" | "/models" => {
             let rest = raw_text
                 .split_once(char::is_whitespace)
@@ -2602,6 +2716,18 @@ async fn run_assistant_turn(
         chat_id,
         topic_id,
     ));
+    let explicit_model_override = thread
+        .model_override
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let effective_model_override = if explicit_model_override.is_some() {
+        explicit_model_override
+    } else if thread.agent_id.is_some() || prompt_text.trim_start().starts_with('@') {
+        None
+    } else {
+        Some(model.as_str())
+    };
     let outcome = inner
         .assistant
         .run_text_chat_with_options(
@@ -2609,8 +2735,9 @@ async fn run_assistant_turn(
             &prompt_text,
             AssistantChatOptions {
                 turn_id: Some(turn_id.clone()),
-                model_override: Some(&model),
+                model_override: effective_model_override,
                 reasoning_effort: effort.as_deref(),
+                agent_id_override: thread.agent_id.as_deref(),
                 extra_instructions: skill_instructions.as_deref(),
                 channel_context: Some(&channel_context),
                 source: Some("telegram"),
@@ -3113,6 +3240,7 @@ fn get_or_create_thread(
             title: "Trợ lý cá nhân".into(),
             model_override: None,
             reasoning_effort: None,
+            agent_id: None,
             epoch: 0,
             created_at_ms: unix_now_ms(),
             updated_at_ms: unix_now_ms(),
