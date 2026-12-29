@@ -31,7 +31,7 @@ import {
 } from "../lib/api";
 import { MessageKey, useI18n } from "../lib/i18n";
 
-export type AppRoute = "chat" | "monitor" | "assistant" | "settings";
+export type AppRoute = "chat" | "agents" | "cron" | "monitor" | "settings";
 
 const TURN_PHASES = [
   "queued",
@@ -739,7 +739,7 @@ export function DashboardPage({
               type="button"
               className="btn eco-compact-btn"
               onClick={() =>
-                onOpenSettings ? onOpenSettings("assistant") : onNavigate("assistant")
+                onOpenSettings ? onOpenSettings("assistant") : onNavigate("agents")
               }
             >
               {isVi ? "Mở Trợ lý" : t("dash.res.openAssistant")} <ArrowRight size={12} />

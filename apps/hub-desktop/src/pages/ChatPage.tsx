@@ -6,6 +6,8 @@ export function ChatPage({
   isActive = true,
   initialThreadId,
   onConsumeInitialThread,
+  initialAgentId,
+  onConsumeInitialAgent,
   onNavigateAssistantTab,
   onBusyChange,
   notify,
@@ -13,6 +15,8 @@ export function ChatPage({
   isActive?: boolean;
   initialThreadId?: string | null;
   onConsumeInitialThread?: () => void;
+  initialAgentId?: string | null;
+  onConsumeInitialAgent?: () => void;
   onNavigateAssistantTab?: (tab: "agents" | "memory" | "schedules" | "settings") => void;
   onBusyChange?: (busy: boolean) => void;
   notify: (msg: string) => void;
@@ -77,6 +81,8 @@ export function ChatPage({
       securityFullAccess={Boolean(cfg.securityFullAccess)}
       initialThreadId={initialThreadId}
       onConsumeInitialThread={onConsumeInitialThread}
+      initialAgentId={initialAgentId}
+      onConsumeInitialAgent={onConsumeInitialAgent}
       onNavigateAssistantTab={onNavigateAssistantTab}
       onRefreshConfig={loadMeta}
       notify={notify}

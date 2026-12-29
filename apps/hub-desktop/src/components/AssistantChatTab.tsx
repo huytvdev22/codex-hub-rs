@@ -1324,6 +1324,8 @@ export function AssistantChatTab({
   isActive = true,
   initialThreadId,
   onConsumeInitialThread,
+  initialAgentId,
+  onConsumeInitialAgent,
   onNavigateAssistantTab,
   onBusyChange,
   onRefreshConfig,
@@ -1337,6 +1339,8 @@ export function AssistantChatTab({
   isActive?: boolean;
   initialThreadId?: string | null;
   onConsumeInitialThread?: () => void;
+  initialAgentId?: string | null;
+  onConsumeInitialAgent?: () => void;
   onNavigateAssistantTab?: (tab: "agents" | "memory" | "schedules" | "settings") => void;
   onBusyChange?: (busy: boolean) => void;
   onRefreshConfig?: () => Promise<void> | void;
@@ -2929,6 +2933,23 @@ export function AssistantChatTab({
     setActiveThreadId(initialThreadId);
     onConsumeInitialThread?.();
   }, [initialThreadId, onConsumeInitialThread]);
+
+  // Deep-link từ trang Chuyên gia (mở draft chat mới gắn đúng chuyên gia).
+  useEffect(() => {
+    if (!initialAgentId) return;
+    setSourceFilter("all");
+    setAgentFilter("all");
+    setSelectedProjectId(null);
+    setSelectedAgentId(initialAgentId);
+    setActiveThreadId(null);
+    setMessages([]);
+    setLocalCards([]);
+    setHasMoreHistory(false);
+    setShowScrollBottom(false);
+    setSidePaneFullView(false);
+    window.requestAnimationFrame(() => textareaRef.current?.focus());
+    onConsumeInitialAgent?.();
+  }, [initialAgentId, onConsumeInitialAgent]);
 
   // Tải tin nhắn khi đổi thread.
   useEffect(() => {

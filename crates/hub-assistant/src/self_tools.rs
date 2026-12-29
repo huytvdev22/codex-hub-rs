@@ -263,7 +263,7 @@ impl HubSelfBuiltinTools {
                 json!({
                     "topic": "agents",
                     "guide": [
-                        "Đội ngũ Chuyên gia (Specialist Agents) lưu tại ~/.codex-hub/agents.json; mỗi chuyên gia sở hữu bản sắc, model mặc định, allowlist Skills/MCP và Bộ nhớ 2 tầng riêng (~/.codex-hub/memory/profile.md chung + ~/.codex-hub/agents/<id>/memory/{playbook.md,notes.md} cô lập).",
+                        "Đội ngũ Chuyên gia (Specialist Agents) lưu tại ~/.codex-hub/agents.json, quản lý tại menu riêng `Chuyên gia` trên thanh trái 5 mục (Chat, Chuyên gia, Lịch chạy, Giám sát, Settings); mỗi chuyên gia sở hữu bản sắc, model mặc định, allowlist Skills/MCP 3 chế độ (Kế thừa = null, Chọn lọc = mảng, Tắt hết = []) và Bộ nhớ 2 tầng riêng (~/.codex-hub/memory/profile.md chung + ~/.codex-hub/agents/<id>/memory/{playbook.md,notes.md} cô lập).",
                         "Gọi chéo chuyên gia bằng @handle ở đầu câu (vd @kysu ..., @studio ...), lệnh /use <handle> trên Telegram, hoặc công cụ nội bộ ask_agent(agent, task, background?) khi chuyên gia đang bật allowDelegate (đặt background: true để chạy nền không chặn luồng chính, tự gom fan-in về lại thread cha)."
                     ],
                     "agents": agents,

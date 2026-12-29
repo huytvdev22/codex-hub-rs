@@ -2,12 +2,13 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import {
   Activity,
   AlertTriangle,
-  Bot,
+  CalendarClock,
   MessageSquare,
   Monitor,
   Moon,
   Settings,
   Sun,
+  Users,
   X,
 } from "lucide-react";
 import { DesktopContextMenu } from "./components/DesktopContextMenu";
@@ -30,8 +31,9 @@ import {
   loadThemeMode,
   useThemeMode,
 } from "./lib/theme";
-import { AssistantPage } from "./pages/AssistantPage";
+import { AgentsPage, AgentsDeepLink } from "./pages/AgentsPage";
 import { ChatPage } from "./pages/ChatPage";
+import { CronPage } from "./pages/CronPage";
 import type { AppRoute } from "./pages/DashboardPage";
 import { MonitorPage, MonitorTab } from "./pages/MonitorPage";
 import { SettingsPage, SettingsSectionId } from "./pages/SettingsPage";
@@ -83,13 +85,17 @@ function AppShell() {
   }, []);
   const [chatBusy, setChatBusy] = useState(false);
   const [chatDeepLinkThreadId, setChatDeepLinkThreadId] = useState<string | null>(null);
-  const [assistantDeepLinkTab, setAssistantDeepLinkTab] = useState<
-    "agents" | "memory" | "schedules" | "settings" | null
-  >(null);
+  const [chatDeepLinkAgentId, setChatDeepLinkAgentId] = useState<string | null>(null);
+  const [agentsDeepLink, setAgentsDeepLink] = useState<AgentsDeepLink | null>(null);
   const consumeChatDeepLink = useCallback(() => setChatDeepLinkThreadId(null), []);
-  const consumeAssistantDeepLink = useCallback(() => setAssistantDeepLinkTab(null), []);
+  const consumeChatAgentDeepLink = useCallback(() => setChatDeepLinkAgentId(null), []);
+  const consumeAgentsDeepLink = useCallback(() => setAgentsDeepLink(null), []);
   const openChatThread = useCallback((threadId: string) => {
     setChatDeepLinkThreadId(threadId);
+    setRoute("chat");
+  }, []);
+  const openChatWithAgent = useCallback((agentId: string) => {
+    setChatDeepLinkAgentId(agentId);
     setRoute("chat");
   }, []);
   const openAssistantTab = useCallback(
@@ -98,8 +104,17 @@ function AppShell() {
         openSettingsSection("assistant");
         return;
       }
-      setAssistantDeepLinkTab(tab);
-      setRoute("assistant");
+      if (tab === "schedules") {
+        setRoute("cron");
+        return;
+      }
+      if (tab === "memory") {
+        setAgentsDeepLink({ subTab: "memory" });
+        setRoute("agents");
+        return;
+      }
+      setAgentsDeepLink({ subTab: "equip" });
+      setRoute("agents");
     },
     [openSettingsSection],
   );
@@ -363,8 +378,9 @@ function AppShell() {
 
   const navItems: Array<{ id: Route; label: string; icon: React.ReactNode }> = [
     { id: "chat", label: t("nav.chat"), icon: <MessageSquare size={18} /> },
+    { id: "agents", label: t("nav.agents"), icon: <Users size={18} /> },
+    { id: "cron", label: t("nav.cron"), icon: <CalendarClock size={18} /> },
     { id: "monitor", label: t("nav.monitor"), icon: <Activity size={18} /> },
-    { id: "assistant", label: t("nav.assistant"), icon: <Bot size={18} /> },
     { id: "settings", label: t("nav.settings"), icon: <Settings size={18} /> },
   ];
 
@@ -493,6 +509,8 @@ function AppShell() {
               isActive={route === "chat"}
               initialThreadId={chatDeepLinkThreadId}
               onConsumeInitialThread={consumeChatDeepLink}
+              initialAgentId={chatDeepLinkAgentId}
+              onConsumeInitialAgent={consumeChatAgentDeepLink}
               onNavigateAssistantTab={openAssistantTab}
               onBusyChange={setChatBusy}
               notify={notify}
@@ -502,9 +520,26 @@ function AppShell() {
           {route !== "chat" && (
             <div
               className={`page-scroll ${
-                route === "settings" || route === "assistant" ? "page-scroll-settings" : ""
+                route === "settings" || route === "agents" || route === "cron"
+                  ? "page-scroll-settings"
+                  : ""
               }`}
             >
+              {route === "agents" && (
+                <AgentsPage
+                  deepLink={agentsDeepLink}
+                  onConsumeDeepLink={consumeAgentsDeepLink}
+                  onOpenChatWithAgent={openChatWithAgent}
+                  onOpenSettings={openSettingsSection}
+                  notify={notify}
+                />
+              )}
+              {route === "cron" && (
+                <CronPage
+                  onOpenCronThread={(scheduleId) => openChatThread(`assistant:cron:${scheduleId}`)}
+                  notify={notify}
+                />
+              )}
               {route === "monitor" && (
                 <MonitorPage
                   notify={notify}
@@ -513,15 +548,6 @@ function AppShell() {
                   onConsumeDeepLink={consumeDeepLink}
                   onNavigate={setRoute}
                   onOpenSettings={openSettingsSection}
-                />
-              )}
-              {route === "assistant" && (
-                <AssistantPage
-                  mode="workspace"
-                  initialTab={assistantDeepLinkTab}
-                  onConsumeInitialTab={consumeAssistantDeepLink}
-                  onOpenChatThread={openChatThread}
-                  notify={notify}
                 />
               )}
               {route === "settings" && (

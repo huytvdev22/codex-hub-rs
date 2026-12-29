@@ -24,7 +24,7 @@ Dùng skill này khi người dùng hỏi về trạng thái, cách hoạt độ
 *(Thay đổi giao diện được lưu vào `~/.codex-hub/config.json` và đồng bộ realtime qua SSE lên cửa sổ Desktop.)*
 
 ## Đội ngũ Chuyên gia (`Specialist Agents`) & Bộ nhớ 2 tầng
-- Cấu hình đội ngũ lưu tại `~/.codex-hub/agents.json` (tùy chỉnh icon Lucide/monogram, tên, `@handle`, model, allowlist Skills/MCP và xóa tự do miễn còn ≥ 1 chuyên gia).
+- Cấu hình đội ngũ lưu tại `~/.codex-hub/agents.json`, quản lý tại menu riêng **`Chuyên gia`** trên thanh Icon Rail trái (`Chat`, `Chuyên gia`, `Lịch chạy`, `Giám sát`, `Settings`) — gồm 3 tab **`Skills & MCP`** (3 chế độ `Kế thừa` / `Chọn lọc` / `Tắt hết`), **`Hồ sơ & Hành vi`** và **`Bộ nhớ riêng`** (còn `Lịch chạy` là màn hình độc lập).
 - **Bộ nhớ 2 tầng chống ô nhiễm ngữ cảnh:** mọi chuyên gia đều đọc `~/.codex-hub/memory/profile.md` chung, nhưng chỉ đọc & ghi `playbook.md` + `notes.md` riêng trong `~/.codex-hub/agents/<agent_id>/memory/` (chuyên gia có `useRootMemory: true` giữ thư mục `memory/` gốc để bảo toàn dữ liệu cũ).
 - **Cô lập đồ nghề & Giao việc chéo:** mỗi chuyên gia có thể giới hạn Skills/MCP riêng, gắn mặc định cho từng Project hoặc từng lịch Cron, gọi nhanh bằng `@handle` ở đầu câu chat, lệnh `/use <handle>` trên Telegram, hoặc nhờ đồng nghiệp qua `ask_agent(agent, task, background?)` (mặc định đồng bộ; đặt `background: true` để chạy nền không chặn luồng chính và tự gom **Fan-in** về đúng thread cha khi xong; vẫn giữ mạch tab Temporary theo phiên).
 
