@@ -1026,6 +1026,11 @@ async fn run_profiles(action: ProfileCommands) -> anyhow::Result<()> {
         } => {
             let prov = parse_provider_arg(&provider)?;
             let removed = store.delete_profile(prov, &profile_id)?;
+            if removed {
+                let _ = LimitStore::new(&hub_home).delete_record(prov, &profile_id);
+                let _ = hub_turn_engine::ModelCatalogStore::new(&hub_home)
+                    .remove_profile(prov, &profile_id);
+            }
             if json {
                 println!(
                     "{}",

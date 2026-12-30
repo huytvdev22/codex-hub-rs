@@ -244,7 +244,7 @@ fn extract_plist_string_value(plist_xml: &str, key: &str) -> Option<String> {
 }
 
 #[cfg(target_os = "macos")]
-fn resolve_macos_webkit_cookie_file(
+fn resolve_macos_webkit_store_dir(
     provider: ProviderId,
     profile_id: &str,
 ) -> Option<std::path::PathBuf> {
@@ -271,10 +271,17 @@ fn resolve_macos_webkit_cookie_file(
             .join("WebKit")
             .join(app_key)
             .join("WebsiteDataStore")
-            .join(uuid)
-            .join("Cookies")
-            .join("Cookies.binarycookies"),
+            .join(uuid),
     )
+}
+
+#[cfg(target_os = "macos")]
+fn resolve_macos_webkit_cookie_file(
+    provider: ProviderId,
+    profile_id: &str,
+) -> Option<std::path::PathBuf> {
+    resolve_macos_webkit_store_dir(provider, profile_id)
+        .map(|dir| dir.join("Cookies").join("Cookies.binarycookies"))
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -577,6 +584,55 @@ fn windows_import_cookies(
 
     rx.recv_timeout(Duration::from_secs(12))
         .map_err(|e| HubError::Upstream(format!("Quá thời gian chờ import cookie WebView2: {e}")))?
+        .map_err(HubError::Upstream)
+}
+
+#[cfg(target_os = "windows")]
+fn windows_delete_all_cookies(win: &tauri::WebviewWindow) -> Result<(), HubError> {
+    use webview2_com::{
+        GetCookiesCompletedHandler, Microsoft::Web::WebView2::Win32::ICoreWebView2_2,
+    };
+    use windows_core::{Interface, PCWSTR};
+
+    let (tx, rx) = std::sync::mpsc::channel::<Result<(), String>>();
+    let tx_outer = tx.clone();
+    win.with_webview(move |platform_wv| {
+        let init_res: Result<(), String> = (|| unsafe {
+            let core = platform_wv
+                .controller()
+                .CoreWebView2()
+                .map_err(|e| format!("CoreWebView2 lỗi: {e}"))?;
+            let core2 = core
+                .cast::<ICoreWebView2_2>()
+                .map_err(|e| format!("ICoreWebView2_2 không khả dụng: {e}"))?;
+            let mgr = core2
+                .CookieManager()
+                .map_err(|e| format!("CookieManager lỗi: {e}"))?;
+            mgr.DeleteAllCookies()
+                .map_err(|e| format!("DeleteAllCookies lỗi: {e}"))?;
+            let tx_cb = tx.clone();
+            mgr.GetCookies(
+                PCWSTR::null(),
+                &GetCookiesCompletedHandler::create(Box::new(move |hr, _list| {
+                    if let Err(err) = hr {
+                        let _ = tx_cb.send(Err(format!("Cookie clear barrier lỗi: {err}")));
+                    } else {
+                        let _ = tx_cb.send(Ok(()));
+                    }
+                    Ok(())
+                })),
+            )
+            .map_err(|e| format!("Gọi cookie clear barrier GetCookies thất bại: {e}"))?;
+            Ok(())
+        })();
+        if let Err(err) = init_res {
+            let _ = tx_outer.send(Err(err));
+        }
+    })
+    .map_err(|e| HubError::Upstream(format!("Không chạy được with_webview để xóa cookie: {e}")))?;
+
+    rx.recv_timeout(Duration::from_secs(12))
+        .map_err(|e| HubError::Upstream(format!("Quá thời gian chờ xóa cookie WebView2: {e}")))?
         .map_err(HubError::Upstream)
 }
 
@@ -2166,6 +2222,62 @@ impl ManagedBrowserController for TauriWebviewHost {
         }
     }
 
+    async fn purge_profile_data(
+        &self,
+        provider: ProviderId,
+        profile_id: &str,
+    ) -> Result<(), HubError> {
+        self.stop_profile(provider, profile_id).await;
+
+        if self.require_app_handle().is_ok() {
+            let clear_res = self
+                .with_profile_cookie_window(provider, profile_id, true, |win| {
+                    if let Err(err) = win.clear_all_browsing_data() {
+                        eprintln!(
+                            "[codex-hub-desktop] clear_all_browsing_data lỗi khi xóa profile: {err}"
+                        );
+                    }
+                    #[cfg(target_os = "windows")]
+                    if let Err(err) = windows_delete_all_cookies(win) {
+                        eprintln!(
+                            "[codex-hub-desktop] windows_delete_all_cookies lỗi khi xóa profile: {err}"
+                        );
+                    }
+                    Ok(())
+                })
+                .await;
+            if let Err(err) = clear_res {
+                eprintln!(
+                    "[codex-hub-desktop] Không mở được cửa sổ dọn dữ liệu WebView cho {}/{}: {err}",
+                    provider.as_slug(),
+                    profile_id
+                );
+            }
+        }
+
+        #[cfg(target_os = "macos")]
+        if let Some(store_dir) = resolve_macos_webkit_store_dir(provider, profile_id) {
+            let uuid = webview_profile_uuid_string(provider, profile_id);
+            let safe_target = store_dir.file_name() == Some(std::ffi::OsStr::new(&uuid))
+                && store_dir.parent().and_then(|p| p.file_name())
+                    == Some(std::ffi::OsStr::new("WebsiteDataStore"));
+            if safe_target && store_dir.exists() {
+                tokio::task::spawn_blocking(move || {
+                    std::fs::remove_dir_all(&store_dir).map_err(|e| {
+                        HubError::Upstream(format!(
+                            "Không xóa được thư mục WebsiteDataStore '{}': {e}",
+                            store_dir.display()
+                        ))
+                    })
+                })
+                .await
+                .map_err(|e| HubError::Internal(format!("Lỗi task xóa WebsiteDataStore: {e}")))??;
+            }
+        }
+
+        Ok(())
+    }
+
     async fn shutdown(&self) {
         let (pages, logins) = {
             let mut st = self.state.lock().await;
@@ -2401,6 +2513,16 @@ impl ManagedBrowserController for HybridDesktopHost {
         self.webview
             .import_profile_webview_cookies(provider, profile_id, cookies)
             .await
+    }
+
+    async fn purge_profile_data(
+        &self,
+        provider: ProviderId,
+        profile_id: &str,
+    ) -> Result<(), HubError> {
+        let wv_res = self.webview.purge_profile_data(provider, profile_id).await;
+        self.chrome.stop_profile(provider, profile_id).await;
+        wv_res
     }
 
     async fn shutdown(&self) {
@@ -2740,6 +2862,28 @@ mod tests {
         assert_eq!(
             build_cookie_header_for_url("https://notgoogle.com/app", &cookies),
             None
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn resolves_macos_webkit_store_dir_under_website_data_store() {
+        let uuid = webview_profile_uuid_string(ProviderId::Gemini, "MyProfile");
+        let uuid_lower = webview_profile_uuid_string(ProviderId::Gemini, "myprofile");
+        assert_eq!(uuid, uuid_lower);
+
+        let dir =
+            resolve_macos_webkit_store_dir(ProviderId::Gemini, "MyProfile").expect("store dir");
+        assert_eq!(dir.file_name(), Some(std::ffi::OsStr::new(&uuid)));
+        assert_eq!(
+            dir.parent().and_then(|p| p.file_name()),
+            Some(std::ffi::OsStr::new("WebsiteDataStore"))
+        );
+        let cookie_file =
+            resolve_macos_webkit_cookie_file(ProviderId::Gemini, "MyProfile").expect("cookie file");
+        assert_eq!(
+            cookie_file,
+            dir.join("Cookies").join("Cookies.binarycookies")
         );
     }
 }

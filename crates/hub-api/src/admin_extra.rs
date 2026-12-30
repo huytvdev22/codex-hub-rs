@@ -13,7 +13,7 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use hub_browser_host::{
     default_login_url, detect_available_browsers, download_chrome_for_testing,
-    is_active_blocked_record, is_active_signed_out_record, CftPlatform, LimitStatus,
+    is_active_blocked_record, is_active_signed_out_record, CftPlatform, LimitStatus, LimitStore,
     ProfileAuthStatus, ProfileLimitRecord, ProfileMeta, ProfileStore,
 };
 use hub_core::{BrowserWindowMode, HubConfig, HubError, ProviderId};
@@ -294,20 +294,34 @@ pub async fn admin_delete_profile(
         Err(err) => return error_response(&err),
     };
     if let Some(host) = &state.chrome_host {
-        host.stop_profile(provider, &profile_id).await;
+        if let Err(err) = host.purge_profile_data(provider, &profile_id).await {
+            tracing::warn!(
+                provider = provider.as_slug(),
+                profile_id = %profile_id,
+                %err,
+                "Không thể xóa hoàn toàn dữ liệu WebView khi xóa profile"
+            );
+        }
     }
     let store = ProfileStore::new(&state.hub_home);
     match store.delete_profile(provider, &profile_id) {
-        Ok(removed) => Json(AdminActionResponse {
-            ok: removed,
-            message: if removed {
-                format!("Đã xóa sạch profile '{provider}/{profile_id}'.")
-            } else {
-                format!("Không tìm thấy profile '{provider}/{profile_id}'.")
-            },
-            count: None,
-        })
-        .into_response(),
+        Ok(removed) => {
+            if removed {
+                let _ = LimitStore::new(&state.hub_home).delete_record(provider, &profile_id);
+                let _ = hub_turn_engine::ModelCatalogStore::new(&state.hub_home)
+                    .remove_profile(provider, &profile_id);
+            }
+            Json(AdminActionResponse {
+                ok: removed,
+                message: if removed {
+                    format!("Đã xóa sạch profile '{provider}/{profile_id}'.")
+                } else {
+                    format!("Không tìm thấy profile '{provider}/{profile_id}'.")
+                },
+                count: None,
+            })
+            .into_response()
+        }
         Err(err) => error_response(&err),
     }
 }

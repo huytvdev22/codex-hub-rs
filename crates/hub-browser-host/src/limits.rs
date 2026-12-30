@@ -663,6 +663,20 @@ impl LimitStore {
             .is_some_and(|r| r.status == LimitStatus::SignedOut))
     }
 
+    /// Xóa bản ghi giới hạn/trạng thái đăng nhập của 1 profile khi xóa tài khoản.
+    pub fn delete_record(&self, provider: ProviderId, profile_id: &str) -> Result<bool, HubError> {
+        let mut state = self.load_file()?;
+        let removed = state
+            .entries
+            .remove(&entry_key(provider, profile_id))
+            .is_some();
+        if removed {
+            state.updated_at_ms = unix_now_ms();
+            self.save_file(&state)?;
+        }
+        Ok(removed)
+    }
+
     fn load_file(&self) -> Result<LimitsStateFile, HubError> {
         let path = self.file_path();
         if !path.exists() {
@@ -924,5 +938,33 @@ mod tests {
         let mut ok_rec = signed_out_rec;
         ok_rec.status = LimitStatus::Ok;
         assert!(!is_active_signed_out_record(&ok_rec, &newer_signed_in));
+    }
+
+    #[test]
+    fn delete_record_removes_only_target_profile() {
+        let tmp = std::env::temp_dir().join(format!("hub_limits_del_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&tmp).expect("mkdir");
+        let store = LimitStore::new(&tmp);
+        store
+            .record_auth_signed_out(ProviderId::Gemini, "p1", "signed out", 1_000)
+            .expect("p1");
+        store
+            .record_auth_signed_out(ProviderId::Gemini, "p2", "signed out", 2_000)
+            .expect("p2");
+
+        assert!(store.delete_record(ProviderId::Gemini, "P1").expect("del"));
+        assert!(!store
+            .delete_record(ProviderId::Gemini, "p1")
+            .expect("del again"));
+        assert!(store
+            .get_record(ProviderId::Gemini, "p1")
+            .expect("get p1")
+            .is_none());
+        assert!(store
+            .get_record(ProviderId::Gemini, "p2")
+            .expect("get p2")
+            .is_some());
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

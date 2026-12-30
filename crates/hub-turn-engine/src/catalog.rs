@@ -542,6 +542,63 @@ impl ModelCatalogStore {
         Ok(default.models)
     }
 
+    /// Gỡ bỏ toàn bộ metadata model/reasoning của 1 profile khi xóa tài khoản.
+    pub fn remove_profile(&self, provider: ProviderId, profile_id: &str) -> Result<bool, HubError> {
+        let mut file = self.load_or_default()?;
+        let pid_lower = profile_id.trim().to_ascii_lowercase();
+        let target_key = format!("{}:{pid_lower}", provider.as_slug());
+        let mut changed = false;
+
+        let keys_to_remove: Vec<String> = file
+            .profile_models
+            .keys()
+            .filter(|k| k.eq_ignore_ascii_case(&target_key))
+            .cloned()
+            .collect();
+        for key in keys_to_remove {
+            file.profile_models.remove(&key);
+            changed = true;
+        }
+
+        for entry in &mut file.models {
+            if entry.provider != provider {
+                continue;
+            }
+            let prev_len = entry.supported_profiles.len();
+            entry
+                .supported_profiles
+                .retain(|p| !p.trim().eq_ignore_ascii_case(&pid_lower));
+            if entry.supported_profiles.len() != prev_len {
+                changed = true;
+            }
+
+            let level_keys: Vec<String> = entry
+                .profile_reasoning_levels
+                .keys()
+                .filter(|k| k.trim().eq_ignore_ascii_case(&pid_lower))
+                .cloned()
+                .collect();
+            if !level_keys.is_empty() {
+                for lk in level_keys {
+                    entry.profile_reasoning_levels.remove(&lk);
+                }
+                if !entry.profile_reasoning_levels.is_empty() {
+                    let next_levels =
+                        normalize_reasoning_levels_union(entry.profile_reasoning_levels.values());
+                    entry.supports_reasoning = !next_levels.is_empty();
+                    entry.supported_reasoning_levels = next_levels;
+                }
+                changed = true;
+            }
+        }
+
+        if changed {
+            self.save(&file)?;
+            let _ = self.sync_codex_catalog_file();
+        }
+        Ok(changed)
+    }
+
     fn load_or_default(&self) -> Result<CatalogFile, HubError> {
         let path = self.file_path();
         if !path.exists() {
@@ -839,6 +896,20 @@ mod tests {
             .expect("pref neon");
         assert_eq!(pref_neon.len(), 1);
         assert!(pref_neon.contains("huytvdev26"));
+
+        assert!(store
+            .remove_profile(ProviderId::Gemini, "huytvdev26")
+            .expect("remove p26"));
+        let helium_after = store
+            .get_model("gemini/helium")
+            .expect("get helium")
+            .expect("exists");
+        assert_eq!(helium_after.supported_profiles, vec!["huytvdev25"]);
+        assert!(!helium_after
+            .profile_reasoning_levels
+            .contains_key("huytvdev26"));
+        assert!(helium_after.supported_reasoning_levels.is_empty());
+        assert!(!helium_after.supports_reasoning);
 
         let _ = fs::remove_dir_all(&tmp);
     }

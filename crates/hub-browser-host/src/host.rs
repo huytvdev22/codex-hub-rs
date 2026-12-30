@@ -136,6 +136,16 @@ pub trait ManagedBrowserController: BrowserSurfaceHost + Send + Sync {
 
     async fn stop_profile(&self, provider: ProviderId, profile_id: &str);
 
+    /// Xóa sạch toàn bộ dữ liệu phiên (cookies, storage, cache WebView) của 1 profile khi xóa tài khoản.
+    async fn purge_profile_data(
+        &self,
+        provider: ProviderId,
+        profile_id: &str,
+    ) -> Result<(), HubError> {
+        self.stop_profile(provider, profile_id).await;
+        Ok(())
+    }
+
     async fn profile_runtime_stats(&self) -> HashMap<(ProviderId, String), ProfileRuntimeInfo>;
 
     async fn all_managed_pids(&self) -> Vec<u32>;
