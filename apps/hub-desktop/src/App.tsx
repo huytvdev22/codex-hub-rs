@@ -416,7 +416,7 @@ function AppShell() {
               onClick={() => setRoute("monitor")}
             >
               <span className="topbar-health-dot" aria-hidden="true" />
-              <span className="mono topbar-version">v{health?.version ?? "1.8.20"}</span>
+              <span className="mono topbar-version">v{health?.version ?? "1.8.21"}</span>
             </button>
           ) : (
             <>
@@ -429,7 +429,7 @@ function AppShell() {
               >
                 <span className="dot-live" /> {gwStatusText}
               </button>
-              <span className="mono topbar-version">v{health?.version ?? "1.8.20"}</span>
+              <span className="mono topbar-version">v{health?.version ?? "1.8.21"}</span>
             </>
           )}
           {!isMac && <WindowControls lang={lang} />}

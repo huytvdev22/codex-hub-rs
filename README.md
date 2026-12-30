@@ -1,4 +1,4 @@
-# codex-hub-rs (v1.8.20 — Tác vụ nền Fan-in Continuation, nối mạch UI & sửa lỗi ảnh Gemini .zip)
+# codex-hub-rs (v1.8.21 — Đội ngũ Chuyên gia, `ask_agent` chạy nền Fan-in & Giao diện Chuyên gia / Lịch chạy mới)
 
 Phiên bản **Rust thế hệ mới** của **Codex Hub** — cổng chuyển tiếp OpenAI Responses API cục bộ điều khiển **6 Web AI adapters**, **Image API**, **AI Studio Parallel TTS**, **Desktop Tauri v2 Control Center**, và **Assistant / Telegram in-process** thông qua **Rust CDP** và **Managed Chrome/Edge Multi-Profile**.
 
@@ -33,6 +33,7 @@ Phiên bản **Rust thế hệ mới** của **Codex Hub** — cổng chuyển t
 - [ARCHITECTURE.md](./ARCHITECTURE.md) — Kiến trúc tổng thể, sơ đồ Mermaid, HTTP API contract.
 - [DESIGN.md](./DESIGN.md) — Design Tokens, bố cục Desktop Tauri v2, CLI UX.
 - [docs/plans/ROADMAP.md](./docs/plans/ROADMAP.md) — Lộ trình 6 chặng (6/6 hoàn tất).
+- [docs/releases/v1.8.21.md](./docs/releases/v1.8.21.md) — Release Notes v1.8.21.
 - [docs/releases/v1.8.20.md](./docs/releases/v1.8.20.md) — Release Notes v1.8.20.
 - [docs/releases/v1.8.19.md](./docs/releases/v1.8.19.md) — Release Notes v1.8.19.
 - [docs/releases/v1.8.18.md](./docs/releases/v1.8.18.md) — Release Notes v1.8.18.
