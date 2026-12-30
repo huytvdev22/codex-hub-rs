@@ -1471,9 +1471,9 @@ pub async fn admin_assistant_threads(
         .map(str::trim)
         .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
         .map(str::to_ascii_lowercase);
-    let requested_limit = q.limit.unwrap_or(100);
+    let requested_limit = q.limit.unwrap_or(500).clamp(1, 2000);
     let fetch_limit = if agent_filter.is_some() {
-        200
+        requested_limit.max(2000)
     } else {
         requested_limit
     };

@@ -455,7 +455,7 @@ impl AssistantService {
 
     pub fn list_threads(&self) -> Vec<AssistantThreadSummary> {
         if let Some(store) = &self.store {
-            return store.list_threads(None, None, 100);
+            return store.list_threads(None, None, 2000);
         }
         let p = self.hub_home.join(ASSISTANT_THREADS_FILE);
         let Ok(raw) = fs::read_to_string(&p) else {

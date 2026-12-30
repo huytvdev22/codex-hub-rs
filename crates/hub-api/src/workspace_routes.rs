@@ -801,7 +801,7 @@ pub async fn admin_list_projects(State(state): State<ApiAppState>) -> Response {
         Ok(p) => p,
         Err(err) => return err_resp(&err),
     };
-    let threads = store.list_threads(None, None, 200);
+    let threads = store.list_threads(None, None, 2000);
     let mut counts: HashMap<String, u64> = HashMap::new();
     for th in threads {
         if let Some(pid) = th.project_id {
@@ -940,7 +940,7 @@ pub async fn admin_update_project(
         agent_patch.as_ref().map(|o| o.as_deref()),
     ) {
         Ok(Some(proj)) => {
-            let threads = store.list_threads(None, None, 200);
+            let threads = store.list_threads(None, None, 2000);
             let mut counts: HashMap<String, u64> = HashMap::new();
             for th in threads {
                 if let Some(pid) = th.project_id {

@@ -2052,7 +2052,7 @@ export function AssistantChatTab({
         source: sourceFilter,
         agentId: agentFilter !== "all" ? agentFilter : undefined,
         q: debouncedQuery || undefined,
-        limit: 100,
+        limit: 1000,
       });
       setThreads(res.data);
       return res.data;
@@ -5522,6 +5522,9 @@ export function AssistantChatTab({
                           setExpandedProjects(
                             Object.fromEntries(projects.map((p) => [p.id, nextExpanded])),
                           );
+                          if (!nextExpanded) {
+                            setShowAllProjThreads({});
+                          }
                         }}
                       >
                         {allCollapsed ? <ChevronsUpDown size={13} /> : <ChevronsDownUp size={13} />}
@@ -5572,6 +5575,11 @@ export function AssistantChatTab({
                         if (isEditingProj) return;
                         setSelectedProjectId(p.id);
                         setExpandedProjects((prev) => ({ ...prev, [p.id]: !isExpanded }));
+                        if (isExpanded) {
+                          setShowAllProjThreads((prev) =>
+                            prev[p.id] ? { ...prev, [p.id]: false } : prev,
+                          );
+                        }
                       }}
                       onContextMenu={(e) => {
                         e.preventDefault();
@@ -5726,17 +5734,30 @@ export function AssistantChatTab({
                     {isExpanded && pThreads.length > 0 && (
                       <div className="chat-project-threads">
                         {visibleThreads.map((th) => renderThreadRow(th))}
-                        {pThreads.length > 5 && !showAll && (
-                          <button
-                            type="button"
-                            className="chat-show-more-btn"
-                            onClick={() =>
-                              setShowAllProjThreads((prev) => ({ ...prev, [p.id]: true }))
-                            }
-                          >
-                            {t("ws.showMore").replace("{n}", String(pThreads.length - 5))}
-                          </button>
-                        )}
+                        {pThreads.length > 5 &&
+                          (!showAll ? (
+                            <button
+                              key="show-more"
+                              type="button"
+                              className="chat-show-more-btn"
+                              onClick={() =>
+                                setShowAllProjThreads((prev) => ({ ...prev, [p.id]: true }))
+                              }
+                            >
+                              {t("ws.showMore").replace("{n}", String(pThreads.length - 5))}
+                            </button>
+                          ) : (
+                            <button
+                              key="show-less"
+                              type="button"
+                              className="chat-show-more-btn"
+                              onClick={() =>
+                                setShowAllProjThreads((prev) => ({ ...prev, [p.id]: false }))
+                              }
+                            >
+                              {t("ws.showLess")}
+                            </button>
+                          ))}
                       </div>
                     )}
                   </div>

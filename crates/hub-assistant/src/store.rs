@@ -1102,7 +1102,7 @@ impl AssistantStore {
         query: Option<&str>,
         limit: usize,
     ) -> Vec<AssistantThreadSummary> {
-        let cap = limit.clamp(1, 200) as i64;
+        let cap = limit.clamp(1, 2000) as i64;
         let Ok(conn) = self.conn.lock() else {
             return Vec::new();
         };
@@ -1117,7 +1117,7 @@ impl AssistantStore {
             let mut ids_from_fts = Vec::new();
             if let Some(fts_q) = build_safe_fts_query(q_raw) {
                 if let Ok(mut stmt) = conn.prepare(
-                    "SELECT DISTINCT thread_id FROM messages_fts WHERE messages_fts MATCH ?1 LIMIT 200",
+                    "SELECT DISTINCT thread_id FROM messages_fts WHERE messages_fts MATCH ?1 LIMIT 500",
                 ) {
                     if let Ok(rows) = stmt.query_map(params![fts_q], |r| r.get::<_, String>(0)) {
                         for id in rows.flatten() {
@@ -3303,6 +3303,22 @@ mod tests {
             .expect("idempotent mark");
         assert_eq!(changed_again, 0);
 
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn list_threads_supports_more_than_200_threads() {
+        let tmp = std::env::temp_dir().join(format!("codex-hub-many-threads-{}", Uuid::new_v4()));
+        let store = AssistantStore::open(&tmp).expect("open store");
+        for i in 0..210 {
+            let tid = format!("assistant:t_{i:03}");
+            let title = format!("Thread {i}");
+            store
+                .upsert_thread(&tid, &title, "desktop", "gemini/auto", None)
+                .expect("upsert thread");
+        }
+        let threads = store.list_threads(None, None, 1000);
+        assert_eq!(threads.len(), 210);
         let _ = fs::remove_dir_all(&tmp);
     }
 }
