@@ -75,7 +75,7 @@ styles/
 
 ```text
 ┌─────────────────────────────────────────────────────────────────────────────┐
-│ ● ● ●   [CH] Codex Hub / Chat                              ● v1.8.21       │  <- window-topbar (38px, Overlay drag region)
+│ ● ● ●   [CH] Codex Hub / Chat                              ● v1.8.22       │  <- window-topbar (38px, Overlay drag region)
 ├───────┬──────────────────┬───────────────────────────┬──────────────────────┤
 │ Rail  │ Secondary Panel  │                           │  Right Side Pane     │
 │ 52px  │ (ẩn/hiện ⌘B)     │     Chat Canvas           │  (Files / Changes /  │
