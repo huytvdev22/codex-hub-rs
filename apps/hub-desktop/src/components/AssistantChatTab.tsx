@@ -3394,6 +3394,7 @@ export function AssistantChatTab({
     const bd = textareaBackdropRef.current;
     if (bd) {
       bd.style.width = `${el.clientWidth}px`;
+      bd.style.height = `${el.clientHeight}px`;
       bd.scrollTop = el.scrollTop;
     }
   }, [composerText, hasComposerMention, sidePaneOpen]);
@@ -3406,6 +3407,7 @@ export function AssistantChatTab({
       const bd = textareaBackdropRef.current;
       if (bd && textareaRef.current) {
         bd.style.width = `${textareaRef.current.clientWidth}px`;
+        bd.style.height = `${textareaRef.current.clientHeight}px`;
         bd.scrollTop = textareaRef.current.scrollTop;
       }
     };

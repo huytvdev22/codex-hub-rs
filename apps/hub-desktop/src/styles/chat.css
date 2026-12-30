@@ -1664,16 +1664,22 @@
 .chat-textarea {
   box-sizing: border-box;
   margin: 0;
+  border: 0;
   font-family: var(--font-ui);
   font-size: var(--text-base);
   font-weight: 400;
   font-style: normal;
   font-kerning: none;
   font-variant-ligatures: none;
+  font-feature-settings: "kern" 0, "liga" 0, "calt" 0;
+  font-optical-sizing: none;
   text-rendering: auto;
   tab-size: 4;
   line-height: 1.5;
   letter-spacing: normal;
+  word-spacing: normal;
+  text-indent: 0;
+  text-align: left;
   padding: 2px 3px;
   width: 100%;
   word-break: break-word;
@@ -1683,7 +1689,9 @@
 
 .chat-textarea-backdrop {
   position: absolute;
-  inset: 0;
+  top: 0;
+  left: 0;
+  bottom: 0;
   pointer-events: none;
   overflow: hidden;
   color: var(--text-primary);
@@ -1721,13 +1729,23 @@
 }
 
 .chat-inline-mention {
+  display: inline;
   color: inherit;
-  font: inherit;
+  font-family: inherit;
+  font-size: inherit;
+  font-weight: inherit;
+  font-style: inherit;
+  line-height: inherit;
   letter-spacing: inherit;
+  word-spacing: inherit;
+  font-kerning: inherit;
+  font-variant-ligatures: inherit;
+  font-feature-settings: inherit;
+  font-optical-sizing: inherit;
   border-radius: 4px;
   padding: 0;
-  border: none;
-  font-weight: inherit;
+  margin: 0;
+  border: 0;
 }
 
 .chat-inline-mention.is-skill {
