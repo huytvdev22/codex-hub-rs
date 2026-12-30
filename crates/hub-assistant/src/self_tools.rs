@@ -572,6 +572,7 @@ impl HubSelfBuiltinTools {
                 engine.set_window_mode(if cfg.show_browser_during_turns {
                     BrowserWindowMode::Headed
                 } else {
+                    let _ = ProfileStore::new(hub_home).clear_all_prefer_headed();
                     BrowserWindowMode::HeadlessNew
                 });
                 engine.set_max_concurrent_turns_per_profile(cfg.max_concurrent_turns_per_profile);

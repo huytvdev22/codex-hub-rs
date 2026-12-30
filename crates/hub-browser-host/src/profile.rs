@@ -295,6 +295,18 @@ impl ProfileStore {
         })
     }
 
+    /// Đặt lại `prefer_headed = false` cho toàn bộ profile đang bật cờ Headed.
+    pub fn clear_all_prefer_headed(&self) -> Result<usize, HubError> {
+        let mut count = 0usize;
+        for profile in self.list_profiles(None)? {
+            if profile.prefer_headed {
+                self.set_prefer_headed(profile.provider, &profile.id, false)?;
+                count += 1;
+            }
+        }
+        Ok(count)
+    }
+
     pub fn touch_last_used(
         &self,
         provider: ProviderId,
@@ -445,5 +457,54 @@ mod tests {
         }"#;
         let meta: ProfileMeta = serde_json::from_str(raw).expect("deserialize legacy meta");
         assert!(!meta.prefer_headed);
+    }
+
+    #[test]
+    fn clear_all_prefer_headed_resets_only_flagged_profiles() {
+        let tmp = std::env::temp_dir().join(format!("hub_clear_headed_{}", Uuid::new_v4()));
+        fs::create_dir_all(&tmp).expect("mkdir");
+        let store = ProfileStore::new(&tmp);
+        store
+            .create_profile(ProviderId::Gemini, "a", Some("A"))
+            .expect("create a");
+        store
+            .create_profile(ProviderId::Gemini, "b", Some("B"))
+            .expect("create b");
+        store
+            .create_profile(ProviderId::M365Copilot, "c", Some("C"))
+            .expect("create c");
+        store
+            .set_prefer_headed(ProviderId::Gemini, "a", true)
+            .expect("flag a");
+        store
+            .set_prefer_headed(ProviderId::M365Copilot, "c", true)
+            .expect("flag c");
+
+        let cleared = store.clear_all_prefer_headed().expect("clear");
+        assert_eq!(cleared, 2);
+        assert!(
+            !store
+                .get_profile(ProviderId::Gemini, "a")
+                .expect("get a")
+                .expect("exists")
+                .prefer_headed
+        );
+        assert!(
+            !store
+                .get_profile(ProviderId::Gemini, "b")
+                .expect("get b")
+                .expect("exists")
+                .prefer_headed
+        );
+        assert!(
+            !store
+                .get_profile(ProviderId::M365Copilot, "c")
+                .expect("get c")
+                .expect("exists")
+                .prefer_headed
+        );
+        assert_eq!(store.clear_all_prefer_headed().expect("clear again"), 0);
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

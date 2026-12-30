@@ -473,6 +473,9 @@ fn build_gemini_runtime(
         hub_home, hub_config,
     )));
     let profiles = ProfileStore::new(hub_home);
+    if !effective_headed {
+        let _ = profiles.clear_all_prefer_headed();
+    }
     let limits = LimitStore::new(hub_home);
     let failover = ProfileFailoverCoordinator::with_hub_home(hub_home, profiles, limits.clone());
     let engine = Arc::new(WebTurnEngine::new(

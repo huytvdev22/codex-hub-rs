@@ -603,8 +603,37 @@ pub async fn admin_update_settings(
                 .set_fresh_conversation_per_turn(cfg.experimental_fresh_conversation_per_turn);
             state.engine.set_use_saved_chats(cfg.use_saved_chats);
             if let Some(host) = &state.chrome_host {
+                if !cfg.show_browser_during_turns {
+                    let mut targets: Vec<(ProviderId, String)> = Vec::new();
+                    let profiles_store = ProfileStore::new(&state.hub_home);
+                    if let Ok(list) = profiles_store.list_profiles(None) {
+                        for p in list {
+                            if p.prefer_headed {
+                                targets.push((p.provider, p.id));
+                            }
+                        }
+                    }
+                    let stats = host.profile_runtime_stats().await;
+                    for ((prov, pid), info) in stats {
+                        if info.mode == BrowserWindowMode::Headed
+                            && !targets
+                                .iter()
+                                .any(|(tp, tid)| *tp == prov && tid.eq_ignore_ascii_case(&pid))
+                        {
+                            targets.push((prov, pid));
+                        }
+                    }
+                    for (prov, pid) in targets {
+                        let _ = host
+                            .set_window_mode(prov, &pid, BrowserWindowMode::HeadlessNew)
+                            .await;
+                    }
+                    let _ = profiles_store.clear_all_prefer_headed();
+                }
                 host.set_browser_engine(cfg.browser_engine).await;
                 host.update_low_resource(cfg.low_resource.clone()).await;
+            } else if !cfg.show_browser_during_turns {
+                let _ = ProfileStore::new(&state.hub_home).clear_all_prefer_headed();
             }
             Json(to_settings_dto(&cfg)).into_response()
         }

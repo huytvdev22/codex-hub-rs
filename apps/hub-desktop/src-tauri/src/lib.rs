@@ -466,6 +466,9 @@ pub fn run() {
             let initial_engine_mode = config.browser_engine;
 
             let profiles = ProfileStore::new(&hub_home);
+            if !config.show_browser_during_turns {
+                let _ = profiles.clear_all_prefer_headed();
+            }
             let limits = LimitStore::new(&hub_home);
             let failover =
                 ProfileFailoverCoordinator::with_hub_home(&hub_home, profiles, limits.clone());

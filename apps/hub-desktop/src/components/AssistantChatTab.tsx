@@ -5138,17 +5138,6 @@ export function AssistantChatTab({
             </span>
           )}
           {th.pinned && <Pin size={11} className="chat-pin-mark" />}
-          {!isEditing && (() => {
-            const thAgent = agents.find((a) => a.id === (th.agentId || defaultAgentId));
-            return thAgent ? (
-              <span
-                className="chat-thread-agent-mark"
-                title={`${thAgent.name} (${thAgent.handle})`}
-              >
-                <AgentIcon icon={thAgent.icon} size={12} />
-              </span>
-            ) : null;
-          })()}
           {isEditing ? (
             <div className="row" style={{ flex: 1, gap: 4, flexWrap: "nowrap" }}>
               <input

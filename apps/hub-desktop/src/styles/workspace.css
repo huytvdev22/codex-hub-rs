@@ -435,28 +435,36 @@
   color: var(--warning);
 }
 
-/* Clickable file link trong Markdown */
+/* Clickable file link trong Markdown (tối giản: bôi đậm + icon file, không bo viền/nền pill) */
 .md-file-link {
   display: inline-flex;
   align-items: center;
-  gap: 3px;
-  border: 1px solid var(--chat-user-border);
-  background: var(--primary-soft);
-  color: var(--primary);
-  border-radius: 5px;
-  padding: 0 5px;
-  margin: 0 1px;
-  font-family: var(--font-mono);
-  font-size: 12px;
-  line-height: 1.5;
+  gap: 4px;
+  border: none;
+  background: transparent;
+  color: var(--text-primary);
+  padding: 0;
+  margin: 0;
+  font-family: inherit;
+  font-size: inherit;
+  font-weight: 600;
+  line-height: inherit;
+  text-decoration: none;
   cursor: pointer;
   vertical-align: baseline;
-  transition: background var(--duration-micro) var(--ease-enter);
+  transition: color var(--duration-micro) var(--ease-enter);
 }
 
 .md-file-link:hover {
-  background: var(--primary);
-  color: var(--primary-fg);
+  color: var(--primary);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.md-file-link:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--primary) 45%, transparent);
+  outline-offset: 2px;
+  border-radius: 3px;
 }
 
 .md-file-link-icon {

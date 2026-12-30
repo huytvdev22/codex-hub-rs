@@ -373,16 +373,30 @@ export function WorkspaceSidePane({
   const [treePromptBusy, setTreePromptBusy] = useState(false);
   const treePromptInputRef = useRef<HTMLInputElement | null>(null);
 
+  const treePromptSessionKey = treePrompt
+    ? `${treePrompt.mode}:${treePrompt.parentDir}:${treePrompt.targetPath ?? ""}`
+    : null;
+
   useEffect(() => {
-    if (treePrompt) {
-      const id = window.requestAnimationFrame(() => {
-        treePromptInputRef.current?.focus();
-        treePromptInputRef.current?.select();
-      });
-      return () => window.cancelAnimationFrame(id);
-    }
-    return undefined;
-  }, [treePrompt]);
+    if (!treePromptSessionKey) return undefined;
+    const mode = treePrompt?.mode;
+    const id = window.requestAnimationFrame(() => {
+      const el = treePromptInputRef.current;
+      if (!el) return;
+      el.focus();
+      if (mode === "rename") {
+        const val = el.value;
+        const dotIdx = val.lastIndexOf(".");
+        if (dotIdx > 0) {
+          el.setSelectionRange(0, dotIdx);
+        } else {
+          el.select();
+        }
+      }
+    });
+    return () => window.cancelAnimationFrame(id);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [treePromptSessionKey]);
 
   // File viewer cache by relative path
   const [fileCache, setFileCache] = useState<Record<string, ProjectFileResponse>>({});
@@ -1638,7 +1652,9 @@ export function WorkspaceSidePane({
                   value={treePrompt.value}
                   disabled={treePromptBusy}
                   placeholder={treePrompt.mode === "new-folder" ? "folder-name" : "file.ts"}
-                  onChange={(e) => setTreePrompt({ ...treePrompt, value: e.target.value })}
+                  onChange={(e) =>
+                    setTreePrompt((prev) => (prev ? { ...prev, value: e.target.value } : prev))
+                  }
                   onKeyDown={(e) => {
                     if (e.key === "Escape") {
                       e.preventDefault();
