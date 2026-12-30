@@ -951,13 +951,50 @@ impl WebTurnEngine {
                     provider.as_slug()
                 ))
             })?;
-        let mut profile_id = self.pick_profile(
-            provider,
-            input.model_slug.as_deref().unwrap_or("image"),
-            input.profile_id.as_deref(),
-            None,
-        )?;
-        let mut tried = HashSet::new();
+        let model_slug = input.model_slug.as_deref().unwrap_or("image");
+        let image_excluded: HashSet<String> = self
+            .failover
+            .profiles()
+            .list_profiles(Some(provider))
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|p| p.disable_image_generation)
+            .map(|p| p.id)
+            .collect();
+        let mut profile_id = if input.profile_id.is_some() {
+            self.pick_profile(provider, model_slug, input.profile_id.as_deref(), None)?
+        } else {
+            let resolution = self.failover.resolve_initial_profile_excluding(
+                provider,
+                model_slug,
+                None,
+                None,
+                &image_excluded,
+                unix_now_ms(),
+            )?;
+            resolution.profile_id.ok_or_else(|| {
+                let message = if !image_excluded.is_empty() {
+                    format!(
+                        "Không có tài khoản {provider} nào đang bật tạo ảnh khả dụng (tài khoản Free đang tắt tạo ảnh hoặc đang tạm dừng/cooldown)."
+                    )
+                } else {
+                    format!(
+                        "Chưa có profile {provider} khả dụng (chưa đăng nhập, đang Paused hoặc đang cooldown). Hãy chạy: codex-hub profiles login {} main",
+                        provider.as_slug()
+                    )
+                };
+                HubError::AuthRequired {
+                    provider,
+                    profile_id: "none".to_string(),
+                    message,
+                }
+            })?
+        };
+        let mut tried = if input.profile_id.is_none() {
+            image_excluded
+        } else {
+            HashSet::new()
+        };
         for _ in 0..=self.config.max_failover_hops {
             tried.insert(profile_id.clone());
             let surface = self
@@ -5373,6 +5410,106 @@ mod tests {
             "poisoned remote_conversation_id must be cleared, got: {saved_conv:?}"
         );
         let _ = fs::remove_dir_all(&tmp_single);
+    }
+
+    struct RecordingImageAdapter {
+        used_profiles: Mutex<Vec<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl ImageGenerationProvider for RecordingImageAdapter {
+        async fn generate_image(
+            &self,
+            surface: &AcquiredSurfaceDescriptor,
+            _input: ImageTurnInput,
+        ) -> Result<ImageTurnOutput, HubError> {
+            if let Ok(mut g) = self.used_profiles.lock() {
+                g.push(surface.profile_id.clone());
+            }
+            Ok(ImageTurnOutput {
+                mime_type: "image/png".into(),
+                bytes: vec![0x89, 0x50, 0x4E, 0x47],
+                width: Some(2688),
+                height: Some(1512),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn generate_image_skips_profiles_with_image_generation_disabled() {
+        let tmp = std::env::temp_dir().join(format!("codex-hub-img-skip-{}", Uuid::new_v4()));
+        let profiles = ProfileStore::new(&tmp);
+        profiles
+            .create_profile(ProviderId::Gemini, "a-free", None)
+            .expect("create a-free");
+        profiles
+            .create_profile(ProviderId::Gemini, "b-pro", None)
+            .expect("create b-pro");
+        profiles
+            .set_image_generation_disabled(ProviderId::Gemini, "a-free", true)
+            .expect("disable img on a-free");
+
+        let limits = LimitStore::new(&tmp);
+        let failover = ProfileFailoverCoordinator::new(
+            profiles.clone(),
+            limits.clone(),
+            FailoverSettings::default(),
+        );
+        let engine = WebTurnEngine::new(
+            Arc::new(DummyHost),
+            failover,
+            limits,
+            ModelCatalogStore::new(&tmp),
+            TelemetryStore::new(&tmp),
+            TurnEngineConfig::default(),
+        );
+        let adapter = Arc::new(RecordingImageAdapter {
+            used_profiles: Mutex::new(Vec::new()),
+        });
+        engine.register_image_provider(ProviderId::Gemini, adapter.clone());
+
+        let out = engine
+            .generate_image(
+                ProviderId::Gemini,
+                ImageTurnInput {
+                    prompt: "Vietnam 2100".into(),
+                    profile_id: None,
+                    size: None,
+                    aspect_ratio: Some("16:9".into()),
+                    reference_images: Vec::new(),
+                    model_slug: Some("image".into()),
+                },
+            )
+            .await
+            .expect("should pick b-pro");
+        assert_eq!(out.width, Some(2688));
+        assert_eq!(
+            adapter.used_profiles.lock().unwrap().as_slice(),
+            &["b-pro".to_string()]
+        );
+
+        profiles
+            .set_image_generation_disabled(ProviderId::Gemini, "b-pro", true)
+            .expect("disable img on b-pro");
+        let err = engine
+            .generate_image(
+                ProviderId::Gemini,
+                ImageTurnInput {
+                    prompt: "Vietnam 2100".into(),
+                    profile_id: None,
+                    size: None,
+                    aspect_ratio: Some("16:9".into()),
+                    reference_images: Vec::new(),
+                    model_slug: Some("image".into()),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("đang bật tạo ảnh"),
+            "unexpected error: {err}"
+        );
+        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[tokio::test]

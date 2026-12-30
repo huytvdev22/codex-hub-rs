@@ -4,8 +4,9 @@
 use crate::schema::{
     hub_error_to_http, AdminActionResponse, BrowsersListResponse, CreateProfileRequest,
     DetectedBrowserDto, DiagnosticEntryDto, DiagnosticsListResponse, HubSettingsDto,
-    LowResourceDto, NotificationSettingsDto, OpenAiErrorEnvelope, PerformanceEntryDto,
-    PerformanceListResponse, ProfileItemDto, ProfilesListResponse, WindowModeRequest,
+    ImageGenerationToggleRequest, LowResourceDto, NotificationSettingsDto, OpenAiErrorEnvelope,
+    PerformanceEntryDto, PerformanceListResponse, ProfileItemDto, ProfilesListResponse,
+    WindowModeRequest,
 };
 use crate::ApiAppState;
 use axum::extract::{Path, Query, State};
@@ -29,6 +30,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub const ROUTE_ADMIN_PROFILES: &str = "/admin/profiles";
 pub const ROUTE_ADMIN_PROFILE_PAUSE: &str = "/admin/profiles/{provider}/{profile_id}/pause";
 pub const ROUTE_ADMIN_PROFILE_RESUME: &str = "/admin/profiles/{provider}/{profile_id}/resume";
+pub const ROUTE_ADMIN_PROFILE_IMAGE_GEN: &str =
+    "/admin/profiles/{provider}/{profile_id}/image-generation";
 pub const ROUTE_ADMIN_PROFILE_DELETE: &str = "/admin/profiles/{provider}/{profile_id}";
 pub const ROUTE_ADMIN_PROFILE_LOGIN: &str = "/admin/profiles/{provider}/{profile_id}/login";
 pub const ROUTE_ADMIN_PROFILE_LOGIN_COMPLETE: &str =
@@ -175,6 +178,7 @@ pub async fn admin_list_profiles(State(state): State<ApiAppState>) -> Response {
             session_refresh_due,
             window_mode,
             prefer_headed: p.prefer_headed,
+            disable_image_generation: p.disable_image_generation,
         });
     }
     Json(ProfilesListResponse {
@@ -220,6 +224,7 @@ pub async fn admin_create_profile(
                 session_refresh_due: false,
                 window_mode: None,
                 prefer_headed: meta.prefer_headed,
+                disable_image_generation: meta.disable_image_generation,
             })
             .into_response()
         }
@@ -275,6 +280,38 @@ pub async fn admin_resume_profile(
         Ok(_) => Json(AdminActionResponse {
             ok: true,
             message: format!("Đã kích hoạt lại profile '{provider}/{profile_id}'."),
+            count: None,
+        })
+        .into_response(),
+        Err(err) => error_response(&err),
+    }
+}
+
+#[utoipa::path(
+    put,
+    path = "/admin/profiles/{provider}/{profile_id}/image-generation",
+    params(("provider" = String, Path), ("profile_id" = String, Path)),
+    request_body = ImageGenerationToggleRequest,
+    responses((status = 200, body = AdminActionResponse), (status = 400, body = OpenAiErrorEnvelope))
+)]
+pub async fn admin_set_profile_image_generation(
+    State(state): State<ApiAppState>,
+    Path((provider_raw, profile_id)): Path<(String, String)>,
+    Json(req): Json<ImageGenerationToggleRequest>,
+) -> Response {
+    let provider = match parse_provider(&provider_raw) {
+        Ok(p) => p,
+        Err(err) => return error_response(&err),
+    };
+    let store = ProfileStore::new(&state.hub_home);
+    match store.set_image_generation_disabled(provider, &profile_id, req.disabled) {
+        Ok(_) => Json(AdminActionResponse {
+            ok: true,
+            message: if req.disabled {
+                format!("Đã tắt tạo ảnh cho '{provider}/{profile_id}'.")
+            } else {
+                format!("Đã cho phép tạo ảnh cho '{provider}/{profile_id}'.")
+            },
             count: None,
         })
         .into_response(),
@@ -765,6 +802,7 @@ mod tests {
             display_name: "Test".to_string(),
             disabled: false,
             prefer_headed: false,
+            disable_image_generation: false,
             auth_status: ProfileAuthStatus::SignedIn,
             created_at_ms: 0,
             updated_at_ms: 0,

@@ -895,6 +895,7 @@ mod tests {
             last_used_at_ms: None,
             session_refresh_reminder_at_ms: None,
             prefer_headed: false,
+            disable_image_generation: false,
         };
         let signed_out_rec = ProfileLimitRecord {
             provider: ProviderId::Gemini,

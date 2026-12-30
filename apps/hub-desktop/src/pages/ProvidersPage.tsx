@@ -10,10 +10,10 @@ import {
   FileArchive,
   FileInput,
   FileOutput,
+  Image as ImageIcon,
+  ImageOff,
   LogIn,
   MoreHorizontal,
-  Pause,
-  Play,
   Plus,
   RefreshCw,
   RotateCcw,
@@ -104,7 +104,7 @@ function ProfileOverflowMenu({
   onClose,
   onToggleBrowser,
   onFetchModels,
-  onTogglePause,
+  onToggleImageGen,
   onDelete,
 }: {
   anchorRect: DOMRect;
@@ -115,7 +115,7 @@ function ProfileOverflowMenu({
   onClose: () => void;
   onToggleBrowser: () => void;
   onFetchModels: () => void;
-  onTogglePause: () => void;
+  onToggleImageGen: () => void;
   onDelete: () => void;
 }) {
   const menuRef = useRef<HTMLDivElement>(null);
@@ -223,29 +223,31 @@ function ProfileOverflowMenu({
         </span>
       </button>
 
-      <button
-        type="button"
-        role="menuitem"
-        className="thread-ctx-item"
-        disabled={busyKey === `toggle:${key}`}
-        onClick={() => {
-          onTogglePause();
-          onClose();
-        }}
-      >
-        <span className="thread-ctx-item-left">
-          {profile.disabled ? <Play size={14} /> : <Pause size={14} />}
-          <span>
-            {profile.disabled
-              ? isVi
-                ? "Kích hoạt tài khoản"
-                : "Resume account"
-              : isVi
-                ? "Tạm dừng tài khoản"
-                : "Pause account"}
+      {profile.provider === "gemini" && (
+        <button
+          type="button"
+          role="menuitem"
+          className="thread-ctx-item"
+          disabled={busyKey === `img:${key}`}
+          onClick={() => {
+            onToggleImageGen();
+            onClose();
+          }}
+        >
+          <span className="thread-ctx-item-left">
+            {profile.disableImageGeneration ? <ImageIcon size={14} /> : <ImageOff size={14} />}
+            <span>
+              {profile.disableImageGeneration
+                ? isVi
+                  ? "Cho phép tạo ảnh"
+                  : "Allow image generation"
+                : isVi
+                  ? "Tắt tạo ảnh"
+                  : "Disable image generation"}
+            </span>
           </span>
-        </span>
-      </button>
+        </button>
+      )}
 
       <div className="thread-ctx-sep" role="separator" />
 
@@ -1524,7 +1526,7 @@ export function ProvidersPage({
                       return (
                         <div
                           key={key}
-                          className="providers-account-row"
+                          className={`providers-account-row${p.disabled ? " is-paused" : ""}`}
                           onContextMenu={(e) => {
                             e.preventDefault();
                             setMenuState({
@@ -1578,6 +1580,11 @@ export function ProvidersPage({
                                     </span>
                                   </span>
                                 ) : null}
+                                {p.provider === "gemini" && p.disableImageGeneration && (
+                                  <span className="badge neutral">
+                                    {isVi ? "Không tạo ảnh" : "No images"}
+                                  </span>
+                                )}
                                 {p.preferHeaded && (
                                   <span className="badge neutral" style={{ fontSize: 10 }}>
                                     Headed
@@ -1654,24 +1661,7 @@ export function ProvidersPage({
                                   <LogIn size={13} />
                                   <span>{t("setup.signInAgain")}</span>
                                 </button>
-                              ) : p.disabled ? (
-                                <button
-                                  key="resume"
-                                  type="button"
-                                  className="btn"
-                                  disabled={busy === `toggle:${key}`}
-                                  onClick={() =>
-                                    void runAction(
-                                      `toggle:${key}`,
-                                      () => hubApi.resumeProfile(p.provider, p.id),
-                                      isVi ? `Đã kích hoạt ${key}` : `Resumed ${key}`,
-                                    )
-                                  }
-                                >
-                                  <Play size={13} />
-                                  <span>{t("setup.resume")}</span>
-                                </button>
-                              ) : (
+                              ) : !p.disabled ? (
                                 <button
                                   key="browser-toggle"
                                   type="button"
@@ -1702,7 +1692,51 @@ export function ProvidersPage({
                                     {isHeaded ? t("setup.hideBrowser") : t("setup.showBrowser")}
                                   </span>
                                 </button>
-                              )}
+                              ) : null}
+
+                              <button
+                                type="button"
+                                role="switch"
+                                aria-checked={!p.disabled}
+                                aria-label={
+                                  p.disabled
+                                    ? isVi
+                                      ? `Bật tài khoản ${p.displayName}`
+                                      : `Enable account ${p.displayName}`
+                                    : isVi
+                                      ? `Tắt tài khoản ${p.displayName}`
+                                      : `Disable account ${p.displayName}`
+                                }
+                                title={
+                                  p.disabled
+                                    ? isVi
+                                      ? "Bật lại tài khoản"
+                                      : "Enable account"
+                                    : isVi
+                                      ? "Tắt tài khoản (giữ phiên đăng nhập)"
+                                      : "Disable account (keep session)"
+                                }
+                                className={`ui-switch ${!p.disabled ? "checked" : ""}`}
+                                disabled={busy === `toggle:${key}`}
+                                onClick={() =>
+                                  void runAction(
+                                    `toggle:${key}`,
+                                    () =>
+                                      p.disabled
+                                        ? hubApi.resumeProfile(p.provider, p.id)
+                                        : hubApi.pauseProfile(p.provider, p.id),
+                                    p.disabled
+                                      ? isVi
+                                        ? `Đã bật lại ${key}`
+                                        : `Enabled ${key}`
+                                      : isVi
+                                        ? `Đã tắt ${key} (giữ phiên)`
+                                        : `Disabled ${key} (session kept)`,
+                                  )
+                                }
+                              >
+                                <span className="ui-switch-thumb" />
+                              </button>
 
                               <button
                                 type="button"
@@ -1913,21 +1947,24 @@ export function ProvidersPage({
               activeMenuProfile.id,
             );
           }}
-          onTogglePause={() => {
+          onToggleImageGen={() => {
             const key = menuState.key;
+            const nextDisabled = !activeMenuProfile.disableImageGeneration;
             void runAction(
-              `toggle:${key}`,
+              `img:${key}`,
               () =>
-                activeMenuProfile.disabled
-                  ? hubApi.resumeProfile(activeMenuProfile.provider, activeMenuProfile.id)
-                  : hubApi.pauseProfile(activeMenuProfile.provider, activeMenuProfile.id),
-              activeMenuProfile.disabled
+                hubApi.setProfileImageGeneration(
+                  activeMenuProfile.provider,
+                  activeMenuProfile.id,
+                  nextDisabled,
+                ),
+              nextDisabled
                 ? isVi
-                  ? `Đã kích hoạt ${key}`
-                  : `Resumed ${key}`
+                  ? `Đã tắt tạo ảnh cho ${key}`
+                  : `Disabled image generation for ${key}`
                 : isVi
-                  ? `Đã tạm dừng ${key}`
-                  : `Paused ${key}`,
+                  ? `Đã cho phép tạo ảnh cho ${key}`
+                  : `Enabled image generation for ${key}`,
             );
           }}
           onDelete={() => {

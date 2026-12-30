@@ -31,6 +31,7 @@ export interface ProfileItem {
   sessionRefreshDue?: boolean;
   windowMode?: "headed" | "headless-new" | null;
   preferHeaded?: boolean;
+  disableImageGeneration?: boolean;
 }
 
 export interface ModelItem {
@@ -360,6 +361,14 @@ export const hubApi = {
     request<{ ok: boolean; message: string }>(`/admin/profiles/${provider}/${profileId}/resume`, {
       method: "POST",
     }),
+  setProfileImageGeneration: (provider: string, profileId: string, disabled: boolean) =>
+    request<{ ok: boolean; message: string }>(
+      `/admin/profiles/${provider}/${profileId}/image-generation`,
+      {
+        method: "PUT",
+        body: JSON.stringify({ disabled }),
+      },
+    ),
   deleteProfile: (provider: string, profileId: string) =>
     request<{ ok: boolean; message: string }>(`/admin/profiles/${provider}/${profileId}`, {
       method: "DELETE",
@@ -2002,6 +2011,7 @@ export interface DashboardProfileHealth {
   sessionRefreshDue: boolean;
   windowMode?: "headed" | "headless-new" | null;
   preferHeaded?: boolean;
+  disableImageGeneration?: boolean;
 }
 
 export interface DashboardResources {

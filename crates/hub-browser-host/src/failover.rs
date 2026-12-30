@@ -158,6 +158,10 @@ impl ProfileFailoverCoordinator {
         self.quota_cycles.as_ref()
     }
 
+    pub fn profiles(&self) -> &ProfileStore {
+        &self.profiles
+    }
+
     pub fn acquire_in_flight(
         &self,
         provider: ProviderId,
@@ -207,6 +211,28 @@ impl ProfileFailoverCoordinator {
         )
     }
 
+    /// Chọn profile khả dụng đầu lượt, bỏ qua toàn bộ profile nằm trong `excluded_ids`.
+    pub fn resolve_initial_profile_excluding(
+        &self,
+        provider: ProviderId,
+        model_slug: &str,
+        explicit_profile_id: Option<&str>,
+        sticky_profile_id: Option<&str>,
+        excluded_ids: &HashSet<String>,
+        now_ms: u64,
+    ) -> Result<InitialProfileResolution, HubError> {
+        self.resolve_initial_profile_internal(
+            provider,
+            model_slug,
+            explicit_profile_id,
+            sticky_profile_id,
+            None,
+            excluded_ids,
+            false,
+            now_ms,
+        )
+    }
+
     /// Chọn profile khả dụng đầu lượt, ưu tiên giao với `preferred_profiles` (hỗ trợ model/thinking) nếu có.
     pub fn resolve_initial_profile_with_candidates(
         &self,
@@ -217,12 +243,14 @@ impl ProfileFailoverCoordinator {
         preferred_profiles: Option<&HashSet<String>>,
         now_ms: u64,
     ) -> Result<InitialProfileResolution, HubError> {
+        let empty = HashSet::new();
         self.resolve_initial_profile_internal(
             provider,
             model_slug,
             explicit_profile_id,
             sticky_profile_id,
             preferred_profiles,
+            &empty,
             false,
             now_ms,
         )
@@ -239,12 +267,14 @@ impl ProfileFailoverCoordinator {
         preferred_profiles: Option<&HashSet<String>>,
         now_ms: u64,
     ) -> Result<InitialProfileResolution, HubError> {
+        let empty = HashSet::new();
         self.resolve_initial_profile_internal(
             provider,
             model_slug,
             explicit_profile_id,
             sticky_profile_id,
             preferred_profiles,
+            &empty,
             true,
             now_ms,
         )
@@ -258,6 +288,7 @@ impl ProfileFailoverCoordinator {
         explicit_profile_id: Option<&str>,
         sticky_profile_id: Option<&str>,
         preferred_profiles: Option<&HashSet<String>>,
+        excluded_ids: &HashSet<String>,
         prefer_idle: bool,
         now_ms: u64,
     ) -> Result<InitialProfileResolution, HubError> {
@@ -271,7 +302,7 @@ impl ProfileFailoverCoordinator {
             });
         }
 
-        let eligible = self.eligible_profiles(provider, model_slug, &HashSet::new(), now_ms)?;
+        let eligible = self.eligible_profiles(provider, model_slug, excluded_ids, now_ms)?;
         let mut eligible_ids: Vec<String> = eligible.iter().map(|m| m.id.clone()).collect();
         if let Some(preferred) = preferred_profiles {
             if !preferred.is_empty() {
@@ -870,6 +901,47 @@ mod tests {
             .expect("get p1")
             .expect("exists");
         assert_ne!(p1.auth_status, ProfileAuthStatus::SignedOut);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn resolves_initial_profile_excluding_specified_ids() {
+        let tmp = std::env::temp_dir().join(format!("codex-hub-excl-{}", Uuid::new_v4()));
+        let profiles = ProfileStore::new(&tmp);
+        let limits = LimitStore::new(&tmp);
+        profiles
+            .create_profile(ProviderId::Gemini, "a", None)
+            .expect("a");
+        profiles
+            .create_profile(ProviderId::Gemini, "b", None)
+            .expect("b");
+        let coord = ProfileFailoverCoordinator::new(profiles, limits, FailoverSettings::default());
+        let mut excluded = HashSet::new();
+        excluded.insert("a".to_string());
+        let picked = coord
+            .resolve_initial_profile_excluding(
+                ProviderId::Gemini,
+                "image",
+                None,
+                None,
+                &excluded,
+                1_000,
+            )
+            .expect("pick");
+        assert_eq!(picked.profile_id.as_deref(), Some("b"));
+
+        excluded.insert("b".to_string());
+        let none_picked = coord
+            .resolve_initial_profile_excluding(
+                ProviderId::Gemini,
+                "image",
+                None,
+                None,
+                &excluded,
+                1_000,
+            )
+            .expect("pick none");
+        assert!(none_picked.profile_id.is_none());
         let _ = fs::remove_dir_all(&tmp);
     }
 }

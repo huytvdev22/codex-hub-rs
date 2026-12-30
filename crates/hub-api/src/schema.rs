@@ -371,6 +371,15 @@ pub struct ProfileItemDto {
     /// Profile đang ghim ưu tiên chạy ở chế độ cửa sổ thật (`Headed`).
     #[serde(default)]
     pub prefer_headed: bool,
+    /// Đã tắt tạo ảnh cho riêng profile này (bỏ qua khi auto chọn & failover ảnh).
+    #[serde(default)]
+    pub disable_image_generation: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ImageGenerationToggleRequest {
+    pub disabled: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]

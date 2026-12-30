@@ -886,6 +886,7 @@ impl HubSelfBuiltinTools {
                             "disabled": p.disabled,
                             "authStatus": format!("{:?}", p.auth_status),
                             "preferHeaded": p.prefer_headed,
+                            "disableImageGeneration": p.disable_image_generation,
                             "limitStatus": lim.map(|l| l.status.as_slug()),
                             "planName": lim.and_then(|l| l.plan_name.clone()),
                             "resetAtMs": lim.and_then(|l| l.reset_at_ms),

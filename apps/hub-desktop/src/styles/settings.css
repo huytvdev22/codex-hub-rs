@@ -1109,6 +1109,16 @@
   background: var(--bg-control);
 }
 
+.providers-account-row.is-paused .providers-account-info {
+  opacity: 0.62;
+}
+
+.providers-account-row .providers-account-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
 .providers-browser-btn {
   opacity: 0;
   pointer-events: none;

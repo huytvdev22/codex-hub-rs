@@ -46,8 +46,9 @@ use tower_http::cors::{Any, CorsLayer};
 pub use admin_extra::{
     ROUTE_ADMIN_BROWSERS, ROUTE_ADMIN_BROWSERS_INSTALL, ROUTE_ADMIN_DIAGNOSTICS,
     ROUTE_ADMIN_PERFORMANCE, ROUTE_ADMIN_PROFILES, ROUTE_ADMIN_PROFILE_DELETE,
-    ROUTE_ADMIN_PROFILE_LOGIN, ROUTE_ADMIN_PROFILE_LOGIN_COMPLETE, ROUTE_ADMIN_PROFILE_PAUSE,
-    ROUTE_ADMIN_PROFILE_RESUME, ROUTE_ADMIN_PROFILE_WINDOW_MODE, ROUTE_ADMIN_SETTINGS,
+    ROUTE_ADMIN_PROFILE_IMAGE_GEN, ROUTE_ADMIN_PROFILE_LOGIN, ROUTE_ADMIN_PROFILE_LOGIN_COMPLETE,
+    ROUTE_ADMIN_PROFILE_PAUSE, ROUTE_ADMIN_PROFILE_RESUME, ROUTE_ADMIN_PROFILE_WINDOW_MODE,
+    ROUTE_ADMIN_SETTINGS,
 };
 pub use codex_routes::{
     ROUTE_ADMIN_CODEX_CONNECT, ROUTE_ADMIN_CODEX_DISCONNECT, ROUTE_ADMIN_CODEX_STATUS,
@@ -365,6 +366,10 @@ pub fn build_router(state: ApiAppState) -> Router {
         .route(
             ROUTE_ADMIN_PROFILE_RESUME,
             post(admin_extra::admin_resume_profile),
+        )
+        .route(
+            ROUTE_ADMIN_PROFILE_IMAGE_GEN,
+            put(admin_extra::admin_set_profile_image_generation),
         )
         .route(
             ROUTE_ADMIN_PROFILE_DELETE,
@@ -2524,6 +2529,7 @@ mod tests {
             session_refresh_due: false,
             window_mode: None,
             prefer_headed: false,
+            disable_image_generation: false,
         }];
         let blocked = vec![(
             "gemini".to_string(),

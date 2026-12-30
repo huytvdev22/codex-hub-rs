@@ -100,6 +100,9 @@ pub struct DashboardProfileHealthDto {
     /// Profile đang ghim ưu tiên chạy ở chế độ cửa sổ thật (`Headed`).
     #[serde(default)]
     pub prefer_headed: bool,
+    /// Đã tắt tạo ảnh cho riêng profile này.
+    #[serde(default)]
+    pub disable_image_generation: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema, Default)]
@@ -639,6 +642,7 @@ pub async fn build_dashboard_snapshot(state: &ApiAppState) -> DashboardSnapshotD
             session_refresh_due: p.is_session_refresh_due(now_ms),
             window_mode,
             prefer_headed: p.prefer_headed,
+            disable_image_generation: p.disable_image_generation,
         });
     }
 

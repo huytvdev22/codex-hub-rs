@@ -35,6 +35,8 @@ pub struct ProfileMeta {
     pub session_refresh_reminder_at_ms: Option<u64>,
     #[serde(default)]
     pub prefer_headed: bool,
+    #[serde(default)]
+    pub disable_image_generation: bool,
 }
 
 impl ProfileMeta {
@@ -153,6 +155,7 @@ impl ProfileStore {
             last_used_at_ms: None,
             session_refresh_reminder_at_ms: None,
             prefer_headed: false,
+            disable_image_generation: false,
         };
         self.save_meta(&meta_path, &meta)?;
         Ok(meta)
@@ -291,6 +294,20 @@ impl ProfileStore {
         let now = unix_now_ms();
         self.update_meta(provider, profile_id, |meta| {
             meta.prefer_headed = prefer_headed;
+            meta.updated_at_ms = now;
+        })
+    }
+
+    /// Lưu tùy chọn tắt tạo ảnh cho riêng profile (vd tài khoản Free bị giới hạn `1344×756`).
+    pub fn set_image_generation_disabled(
+        &self,
+        provider: ProviderId,
+        profile_id: &str,
+        disabled: bool,
+    ) -> Result<ProfileMeta, HubError> {
+        let now = unix_now_ms();
+        self.update_meta(provider, profile_id, |meta| {
+            meta.disable_image_generation = disabled;
             meta.updated_at_ms = now;
         })
     }
@@ -457,6 +474,34 @@ mod tests {
         }"#;
         let meta: ProfileMeta = serde_json::from_str(raw).expect("deserialize legacy meta");
         assert!(!meta.prefer_headed);
+        assert!(!meta.disable_image_generation);
+    }
+
+    #[test]
+    fn persists_disable_image_generation_flag() {
+        let tmp = std::env::temp_dir().join(format!("hub_img_gen_flag_{}", Uuid::new_v4()));
+        fs::create_dir_all(&tmp).expect("mkdir");
+        let store = ProfileStore::new(&tmp);
+        store
+            .create_profile(ProviderId::Gemini, "free", Some("Free"))
+            .expect("create free");
+        assert!(
+            !store
+                .get_profile(ProviderId::Gemini, "free")
+                .expect("get")
+                .expect("exists")
+                .disable_image_generation
+        );
+        let updated = store
+            .set_image_generation_disabled(ProviderId::Gemini, "free", true)
+            .expect("disable img");
+        assert!(updated.disable_image_generation);
+        let reloaded = store
+            .get_profile(ProviderId::Gemini, "free")
+            .expect("reload")
+            .expect("exists");
+        assert!(reloaded.disable_image_generation);
+        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]
