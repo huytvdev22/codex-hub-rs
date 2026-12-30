@@ -1662,8 +1662,16 @@
 
 .chat-textarea-backdrop,
 .chat-textarea {
+  box-sizing: border-box;
+  margin: 0;
   font-family: var(--font-ui);
   font-size: var(--text-base);
+  font-weight: 400;
+  font-style: normal;
+  font-kerning: none;
+  font-variant-ligatures: none;
+  text-rendering: auto;
+  tab-size: 4;
   line-height: 1.5;
   letter-spacing: normal;
   padding: 2px 3px;
@@ -1714,6 +1722,8 @@
 
 .chat-inline-mention {
   color: inherit;
+  font: inherit;
+  letter-spacing: inherit;
   border-radius: 4px;
   padding: 0;
   border: none;

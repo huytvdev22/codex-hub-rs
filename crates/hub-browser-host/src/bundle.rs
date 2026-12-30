@@ -154,7 +154,7 @@ pub struct PortableWebviewCookie {
 /// Chuẩn hóa và lọc cookie hợp lệ, loại bỏ domain cục bộ và tránh panic `NSHTTPCookie` trên macOS.
 pub fn sanitize_portable_cookie(cookie: &PortableWebviewCookie) -> Option<PortableWebviewCookie> {
     let name = cookie.name.trim();
-    let domain = cookie.domain.trim();
+    let mut domain = cookie.domain.trim();
     if name.is_empty() || domain.is_empty() {
         return None;
     }
@@ -168,11 +168,23 @@ pub fn sanitize_portable_cookie(cookie: &PortableWebviewCookie) -> Option<Portab
     {
         return None;
     }
+    // Tuân thủ RFC 6265bis cho cookie tiền tố `__Host-` và `__Secure-`
+    // để Chromium/WebView2 không từ chối cookie xác thực Google (`__Host-1PLSID`, `__Host-GAPS`, ...).
+    let is_host_prefix = name.starts_with("__Host-");
+    let is_secure_prefix = name.starts_with("__Secure-");
+    if is_host_prefix {
+        domain = domain.trim_start_matches('.');
+    }
     let path_trimmed = cookie.path.trim();
-    let path = if path_trimmed.is_empty() {
+    let path = if is_host_prefix || path_trimmed.is_empty() {
         "/".to_string()
     } else {
         path_trimmed.to_string()
+    };
+    let secure = if is_host_prefix || is_secure_prefix {
+        true
+    } else {
+        cookie.secure
     };
     let mut same_site = cookie
         .same_site
@@ -183,7 +195,7 @@ pub fn sanitize_portable_cookie(cookie: &PortableWebviewCookie) -> Option<Portab
             _ => None,
         });
     // Chromium/WebView2 từ chối cookie SameSite=None nếu không có cờ Secure.
-    if same_site.as_deref() == Some("none") && !cookie.secure {
+    if same_site.as_deref() == Some("none") && !secure {
         same_site = None;
     }
     Some(PortableWebviewCookie {
@@ -192,7 +204,7 @@ pub fn sanitize_portable_cookie(cookie: &PortableWebviewCookie) -> Option<Portab
         domain: domain.to_string(),
         path,
         expires_unix: cookie.expires_unix,
-        secure: cookie.secure,
+        secure,
         http_only: cookie.http_only,
         same_site,
     })
@@ -1458,5 +1470,36 @@ mod tests {
         let cleaned_secure = sanitize_portable_cookie(&dot_secure).expect("valid secure");
         assert_eq!(cleaned_secure.domain, ".google.com");
         assert_eq!(cleaned_secure.same_site.as_deref(), Some("none"));
+
+        // RFC 6265bis: `__Host-` phải không có dấu `.` đầu domain, path="/", secure=true.
+        let host_prefixed = PortableWebviewCookie {
+            name: "__Host-1PLSID".to_string(),
+            value: "tok".to_string(),
+            domain: ".accounts.google.com".to_string(),
+            path: "/app".to_string(),
+            expires_unix: None,
+            secure: false,
+            http_only: true,
+            same_site: Some("lax".to_string()),
+        };
+        let cleaned_host = sanitize_portable_cookie(&host_prefixed).expect("valid host prefix");
+        assert_eq!(cleaned_host.domain, "accounts.google.com");
+        assert_eq!(cleaned_host.path, "/");
+        assert!(cleaned_host.secure);
+
+        // RFC 6265bis: `__Secure-` phải ép secure=true.
+        let secure_prefixed = PortableWebviewCookie {
+            name: "__Secure-1PSID".to_string(),
+            value: "sid".to_string(),
+            domain: ".google.com".to_string(),
+            path: "/".to_string(),
+            expires_unix: None,
+            secure: false,
+            http_only: true,
+            same_site: Some("none".to_string()),
+        };
+        let cleaned_sec = sanitize_portable_cookie(&secure_prefixed).expect("valid secure prefix");
+        assert!(cleaned_sec.secure);
+        assert_eq!(cleaned_sec.same_site.as_deref(), Some("none"));
     }
 }

@@ -19,8 +19,8 @@ use base64::Engine;
 use hub_assistant::AssistantConfig;
 use hub_browser_host::{
     export_profiles_bundle_with_options, import_profiles_bundle_with_options,
-    inspect_profiles_bundle, parse_selected_profile_keys, BundleExportOptions,
-    PortableWebviewCookie, ProfileStore,
+    inspect_profiles_bundle, parse_selected_profile_keys, BundleExportOptions, LimitStore,
+    PortableWebviewCookie, ProfileAuthStatus, ProfileStore,
 };
 use hub_core::{HubError, ProviderId};
 use serde::{Deserialize, Serialize};
@@ -282,12 +282,31 @@ async fn run_import_bundle(
 
     let mut webview_cookies_imported = 0usize;
     if let Some(ctrl) = state.chrome_host.as_ref() {
+        let store = ProfileStore::new(&state.hub_home);
+        let limits_store = LimitStore::new(&state.hub_home);
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
         for (provider, profile_id, cookies) in cookie_batches {
+            // Đóng tab cũ (nếu đang kẹt ở ServiceLogin) trước khi nạp cookie mới.
+            ctrl.stop_profile(provider, &profile_id).await;
             match ctrl
                 .import_profile_webview_cookies(provider, &profile_id, &cookies)
                 .await
             {
-                Ok(n) => webview_cookies_imported += n,
+                Ok(n) => {
+                    webview_cookies_imported += n;
+                    if n > 0 {
+                        let _ = store.set_auth_status(
+                            provider,
+                            &profile_id,
+                            ProfileAuthStatus::SignedIn,
+                        );
+                        let _ = store.touch_last_used(provider, &profile_id);
+                        let _ = limits_store.clear_auth_signed_out(provider, &profile_id, now_ms);
+                    }
+                }
                 Err(err) => {
                     tracing::warn!(
                         provider = provider.as_slug(),

@@ -2078,6 +2078,8 @@ export function ProvidersPage({
                     </button>
                   </div>
 
+                  <p className="providers-detail-desc">{t("setup.backupGoogleSessionHint")}</p>
+
                   <div className="providers-modal-actions">
                     <button type="button" className="btn" onClick={closeBackupModal}>
                       {t("setup.backupCancel")}

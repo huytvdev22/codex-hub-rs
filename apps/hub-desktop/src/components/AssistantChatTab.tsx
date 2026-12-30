@@ -1879,16 +1879,7 @@ export function AssistantChatTab({
     }
   }, [activePopover]);
 
-  // Tự co giãn chiều cao textarea theo nội dung (28px – 180px).
-  useLayoutEffect(() => {
-    const el = textareaRef.current;
-    if (!el) return;
-    el.style.height = "auto";
-    el.style.height = `${Math.min(180, Math.max(28, el.scrollHeight))}px`;
-    if (textareaBackdropRef.current) {
-      textareaBackdropRef.current.scrollTop = el.scrollTop;
-    }
-  }, [composerText]);
+  // (useLayoutEffect resize textarea + ResizeObserver đồng bộ backdrop mention đặt ngay sau `hasComposerMention`)
 
   const loadAgents = useCallback(async () => {
     try {
@@ -2155,6 +2146,10 @@ export function AssistantChatTab({
     referencedFiles: string[];
     referencedThreads: string[];
     quotes: DesktopChatQuoteInput[];
+    model?: string;
+    reasoningEffort?: string;
+    projectId?: string | null;
+    agentId?: string | null;
     createdAtMs: number;
   };
   const [queuedByThread, setQueuedByThread] = useState<Record<string, QueuedDraft[]>>({});
@@ -2162,10 +2157,8 @@ export function AssistantChatTab({
   queuedByThreadRef.current = queuedByThread;
   const steerNextRef = useRef<Record<string, QueuedDraft | undefined>>({});
   const manualStopThreadsRef = useRef<Set<string>>(new Set());
-  const prevActiveRunningRef = useRef<{ tid: string | null; running: boolean }>({
-    tid: null,
-    running: false,
-  });
+  const drainingThreadsRef = useRef<Set<string>>(new Set());
+  const drainTimersRef = useRef<Map<string, number>>(new Map());
 
   const activeQueueItems = useMemo(
     () => (activeThreadId ? queuedByThread[activeThreadId] ?? [] : []),
@@ -3392,6 +3385,36 @@ export function AssistantChatTab({
     [composerMentionSegments],
   );
 
+  // Tự co giãn chiều cao textarea theo nội dung (28px – 180px) và đồng bộ kích thước backdrop mention.
+  useLayoutEffect(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = `${Math.min(180, Math.max(28, el.scrollHeight))}px`;
+    const bd = textareaBackdropRef.current;
+    if (bd) {
+      bd.style.width = `${el.clientWidth}px`;
+      bd.scrollTop = el.scrollTop;
+    }
+  }, [composerText, hasComposerMention, sidePaneOpen]);
+
+  useEffect(() => {
+    if (!hasComposerMention) return;
+    const el = textareaRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    const syncBackdrop = () => {
+      const bd = textareaBackdropRef.current;
+      if (bd && textareaRef.current) {
+        bd.style.width = `${textareaRef.current.clientWidth}px`;
+        bd.scrollTop = textareaRef.current.scrollTop;
+      }
+    };
+    syncBackdrop();
+    const ro = new ResizeObserver(syncBackdrop);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [hasComposerMention]);
+
   const activeSkillMention = useMemo(() => {
     if (skillMentionDismissed) return null;
     return findActiveSkillMention(composerText, composerCaret);
@@ -3570,7 +3593,7 @@ export function AssistantChatTab({
       const nextCaret = before.length + token.length;
       setComposerText(nextText);
       setComposerCaret(nextCaret);
-      setSkillMentionDismissed(false);
+      setSkillMentionDismissed(true);
       window.setTimeout(() => {
         const el = textareaRef.current;
         if (!el) return;
@@ -4329,6 +4352,10 @@ export function AssistantChatTab({
       referencedThreadsOverride?: string[];
       quotesOverride?: DesktopChatQuoteInput[];
       targetThreadOverride?: string;
+      modelOverride?: string;
+      reasoningEffortOverride?: string;
+      projectIdOverride?: string | null;
+      agentIdOverride?: string | null;
       isRetry?: boolean;
     },
   ) => {
@@ -4376,6 +4403,10 @@ export function AssistantChatTab({
         referencedFiles: [...filesDraft],
         referencedThreads: [...threadsDraft],
         quotes: [...quotesDraft],
+        model: selectedModel,
+        reasoningEffort: selectedEffort,
+        projectId: activeProject?.id ?? null,
+        agentId: selectedAgentId || null,
         createdAtMs: Date.now(),
       };
       manualStopThreadsRef.current.delete(targetThreadId);
@@ -4395,6 +4426,17 @@ export function AssistantChatTab({
     }
 
     manualStopThreadsRef.current.delete(targetThreadId);
+    const effectiveModel = opts?.modelOverride ?? selectedModel;
+    const effectiveEffort = opts?.reasoningEffortOverride ?? selectedEffort;
+    const effectiveProjectId =
+      opts?.projectIdOverride !== undefined
+        ? opts.projectIdOverride
+        : (activeProject?.id ?? null);
+    const effectiveAgentId =
+      opts?.agentIdOverride !== undefined
+        ? opts.agentIdOverride
+        : (selectedAgentId || null);
+    const isViewingTarget = activeThreadIdRef.current === targetThreadId;
     const imagesToSend = [...imagesDraft];
     const filesToSend = [...filesDraft];
     const threadsToSend = [...threadsDraft];
@@ -4467,8 +4509,8 @@ export function AssistantChatTab({
             ? "Hãy xem các ngữ cảnh đính kèm."
             : "Please inspect the attached context."),
       attachments: optimisticAttachments,
-      model: selectedModel,
-      reasoningEffort: selectedEffort || null,
+      model: effectiveModel,
+      reasoningEffort: effectiveEffort || null,
       createdAtMs: Date.now(),
       sendStatus: imagesToSend.length > 0 ? "sending" : undefined,
       sendError: null,
@@ -4488,6 +4530,7 @@ export function AssistantChatTab({
     );
 
     const markOptimisticError = (msg: string) => {
+      if (activeThreadIdRef.current !== targetThreadId) return;
       setMessages((prev) =>
         prev.map((item) =>
           item.id === optimisticId
@@ -4528,8 +4571,10 @@ export function AssistantChatTab({
       });
     };
 
-    scrollToBottomOnNextRenderRef.current = true;
-    setMessages((prev) => [...prev, optimisticUser]);
+    if (isViewingTarget) {
+      scrollToBottomOnNextRenderRef.current = true;
+      setMessages((prev) => [...prev, optimisticUser]);
+    }
     if (raw) {
       const normalized = raw.replace(/\s+/g, " ").trim();
       const autoTitle =
@@ -4547,7 +4592,7 @@ export function AssistantChatTab({
         }),
       );
     }
-    if (!opts?.isRetry) {
+    if (!opts?.isRetry && !opts?.bypassQueue) {
       setComposerText("");
       setSlashDismissed(false);
       setContextMentionDismissed(false);
@@ -4561,7 +4606,7 @@ export function AssistantChatTab({
       [targetThreadId]: {
         turnId: "",
         source: "desktop",
-        model: selectedModel,
+        model: effectiveModel,
         startedAtMs: Date.now(),
         phase: isVi ? "Đang gửi yêu cầu..." : "Submitting...",
         focus: "",
@@ -4580,12 +4625,12 @@ export function AssistantChatTab({
         {
           threadId: targetThreadId,
           message: raw,
-          model: selectedModel || null,
-          reasoningEffort: selectedEffort || null,
+          model: effectiveModel || null,
+          reasoningEffort: effectiveEffort || null,
           skillNames: skillsToSend,
           images: imagesToSend,
-          projectId: activeProject?.id ?? null,
-          agentId: selectedAgentId || null,
+          projectId: effectiveProjectId,
+          agentId: effectiveAgentId,
           referencedFiles: filesToSend,
           referencedThreads: threadsToSend,
           quotes: quotesToSend,
@@ -4619,6 +4664,7 @@ export function AssistantChatTab({
             }));
           },
           onUserAttachments: (atts) => {
+            if (activeThreadIdRef.current !== targetThreadId) return;
             setMessages((prev) =>
               prev.map((item) => {
                 if (item.id !== optimisticId) return item;
@@ -4661,11 +4707,13 @@ export function AssistantChatTab({
           },
           onError: (msg) => {
             if (manualStopThreadsRef.current.has(targetThreadId)) {
-              setMessages((prev) =>
-                prev.map((item) =>
-                  item.id === optimisticId ? { ...item, sendStatus: undefined, sendError: null } : item,
-                ),
-              );
+              if (activeThreadIdRef.current === targetThreadId) {
+                setMessages((prev) =>
+                  prev.map((item) =>
+                    item.id === optimisticId ? { ...item, sendStatus: undefined, sendError: null } : item,
+                  ),
+                );
+              }
               return;
             }
             void syncCheckpointOrMarkError(msg);
@@ -4676,25 +4724,30 @@ export function AssistantChatTab({
     } catch (e) {
       if ((e as Error).name !== "AbortError") {
         if (manualStopThreadsRef.current.has(targetThreadId)) {
-          setMessages((prev) =>
-            prev.map((item) =>
-              item.id === optimisticId ? { ...item, sendStatus: undefined, sendError: null } : item,
-            ),
-          );
+          if (activeThreadIdRef.current === targetThreadId) {
+            setMessages((prev) =>
+              prev.map((item) =>
+                item.id === optimisticId ? { ...item, sendStatus: undefined, sendError: null } : item,
+              ),
+            );
+          }
         } else {
           const errMsg = (e as Error).message;
           void syncCheckpointOrMarkError(errMsg);
         }
       } else if (manualStopThreadsRef.current.has(targetThreadId)) {
-        setMessages((prev) =>
-          prev.map((item) =>
-            item.id === optimisticId ? { ...item, sendStatus: undefined, sendError: null } : item,
-          ),
-        );
+        if (activeThreadIdRef.current === targetThreadId) {
+          setMessages((prev) =>
+            prev.map((item) =>
+              item.id === optimisticId ? { ...item, sendStatus: undefined, sendError: null } : item,
+            ),
+          );
+        }
       } else {
         markOptimisticError(isVi ? "Đã hủy gửi." : "Send cancelled.");
       }
     } finally {
+      drainingThreadsRef.current.delete(targetThreadId);
       abortByThreadRef.current.delete(targetThreadId);
       setLocalLiveByThread((prev) => {
         if (!prev[targetThreadId]) return prev;
@@ -4703,6 +4756,22 @@ export function AssistantChatTab({
         return next;
       });
     }
+  };
+
+  const dispatchQueuedDraft = (tid: string, draft: QueuedDraft) => {
+    void handleSend(draft.text, {
+      bypassQueue: true,
+      imagesOverride: draft.images,
+      skillsOverride: draft.skills,
+      referencedFilesOverride: draft.referencedFiles,
+      referencedThreadsOverride: draft.referencedThreads,
+      quotesOverride: draft.quotes,
+      targetThreadOverride: tid,
+      modelOverride: draft.model,
+      reasoningEffortOverride: draft.reasoningEffort,
+      projectIdOverride: draft.projectId,
+      agentIdOverride: draft.agentId,
+    });
   };
 
   const handleSteerQueued = useCallback(
@@ -4723,15 +4792,8 @@ export function AssistantChatTab({
         const next = steerNextRef.current[activeThreadId];
         delete steerNextRef.current[activeThreadId];
         if (next) {
-          void handleSend(next.text, {
-            bypassQueue: true,
-            imagesOverride: next.images,
-            skillsOverride: next.skills,
-            referencedFilesOverride: next.referencedFiles,
-            referencedThreadsOverride: next.referencedThreads,
-            quotesOverride: next.quotes,
-            targetThreadOverride: activeThreadId,
-          });
+          drainingThreadsRef.current.add(activeThreadId);
+          dispatchQueuedDraft(activeThreadId, next);
         }
       }
     },
@@ -4739,49 +4801,58 @@ export function AssistantChatTab({
     [activeThreadId, remoteLiveByThread, handleStop],
   );
 
-  // Tự động xả hàng đợi (Steer ưu tiên trước, sau đó FIFO) ngay khi thread chuyển từ đang chạy -> rảnh.
+  // Dọn timer xả queue khi unmount component (không hủy timer khi người dùng đổi thread).
   useEffect(() => {
-    const prev = prevActiveRunningRef.current;
-    prevActiveRunningRef.current = { tid: activeThreadId, running: isActiveThreadRunning };
-    if (!activeThreadId || isActiveThreadRunning) return;
-    if (prev.tid !== activeThreadId || !prev.running) return;
+    const timers = drainTimersRef.current;
+    return () => {
+      timers.forEach((timerId) => window.clearTimeout(timerId));
+      timers.clear();
+    };
+  }, []);
 
-    const steered = steerNextRef.current[activeThreadId];
-    if (steered) {
-      delete steerNextRef.current[activeThreadId];
-      const timer = window.setTimeout(() => {
-        void handleSend(steered.text, {
-          bypassQueue: true,
-          imagesOverride: steered.images,
-          skillsOverride: steered.skills,
-          referencedFilesOverride: steered.referencedFiles,
-          referencedThreadsOverride: steered.referencedThreads,
-          quotesOverride: steered.quotes,
-          targetThreadOverride: activeThreadId,
-        });
-      }, 120);
-      return () => window.clearTimeout(timer);
+  // Tự động xả hàng đợi toàn cục theo từng threadId (Steer ưu tiên trước, sau đó FIFO)
+  // ngay cả khi người dùng đã chuyển sang cuộc trò chuyện khác.
+  useEffect(() => {
+    const candidateIds = new Set<string>();
+    for (const tid of Object.keys(steerNextRef.current)) {
+      if (steerNextRef.current[tid]) candidateIds.add(tid);
+    }
+    for (const [tid, list] of Object.entries(queuedByThreadRef.current)) {
+      if (list && list.length > 0) candidateIds.add(tid);
     }
 
-    if (manualStopThreadsRef.current.has(activeThreadId)) return;
-    const list = queuedByThreadRef.current[activeThreadId] ?? [];
-    if (list.length === 0) return;
-    const [head, ...rest] = list;
-    setQueuedByThread((p) => ({ ...p, [activeThreadId]: rest }));
-    const timer = window.setTimeout(() => {
-      void handleSend(head.text, {
-        bypassQueue: true,
-        imagesOverride: head.images,
-        skillsOverride: head.skills,
-        referencedFilesOverride: head.referencedFiles,
-        referencedThreadsOverride: head.referencedThreads,
-        quotesOverride: head.quotes,
-        targetThreadOverride: activeThreadId,
-      });
-    }, 150);
-    return () => window.clearTimeout(timer);
+    for (const tid of candidateIds) {
+      const isBusy = Boolean(localLiveByThread[tid] || remoteLiveByThread[tid]);
+      if (isBusy || drainingThreadsRef.current.has(tid) || drainTimersRef.current.has(tid)) {
+        continue;
+      }
+
+      const steered = steerNextRef.current[tid];
+      if (steered) {
+        delete steerNextRef.current[tid];
+        drainingThreadsRef.current.add(tid);
+        const timerId = window.setTimeout(() => {
+          drainTimersRef.current.delete(tid);
+          dispatchQueuedDraft(tid, steered);
+        }, 120);
+        drainTimersRef.current.set(tid, timerId);
+        continue;
+      }
+
+      if (manualStopThreadsRef.current.has(tid)) continue;
+      const list = queuedByThreadRef.current[tid] ?? [];
+      if (list.length === 0) continue;
+      const [head, ...rest] = list;
+      setQueuedByThread((p) => ({ ...p, [tid]: rest }));
+      drainingThreadsRef.current.add(tid);
+      const timerId = window.setTimeout(() => {
+        drainTimersRef.current.delete(tid);
+        dispatchQueuedDraft(tid, head);
+      }, 150);
+      drainTimersRef.current.set(tid, timerId);
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeThreadId, isActiveThreadRunning]);
+  }, [localLiveByThread, remoteLiveByThread, queuedByThread, activeThreadId]);
 
   const handleKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
     if (activeContextMention && slashSuggestions.length === 0) {

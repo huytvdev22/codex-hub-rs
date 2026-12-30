@@ -492,17 +492,36 @@ fn windows_import_cookies(
 
             let fallback_exp = (now_unix + 30 * 86_400) as f64;
             let mut added = 0usize;
+            let mut failed = 0usize;
             for c in &sanitized {
+                let is_host_prefix = c.name.starts_with("__Host-");
+                let is_secure_prefix = c.name.starts_with("__Secure-");
+                let domain_str = if is_host_prefix {
+                    c.domain.trim_start_matches('.')
+                } else {
+                    c.domain.as_str()
+                };
+                let path_str = if is_host_prefix {
+                    "/"
+                } else {
+                    c.path.as_str()
+                };
+                let is_secure = if is_host_prefix || is_secure_prefix {
+                    true
+                } else {
+                    c.secure
+                };
                 let name = HSTRING::from(c.name.as_str());
                 let value = HSTRING::from(c.value.as_str());
-                let domain = HSTRING::from(c.domain.as_str());
-                let path = HSTRING::from(c.path.as_str());
+                let domain = HSTRING::from(domain_str);
+                let path = HSTRING::from(path_str);
                 let win32_cookie = match mgr.CreateCookie(&name, &value, &domain, &path) {
                     Ok(ck) => ck,
                     Err(err) => {
+                        failed += 1;
                         eprintln!(
                             "[codex-hub-desktop] Bỏ qua cookie '{}' domain '{}': CreateCookie lỗi: {err}",
-                            c.name, c.domain
+                            c.name, domain_str
                         );
                         continue;
                     }
@@ -510,20 +529,28 @@ fn windows_import_cookies(
                 let exp = c.expires_unix.map(|ts| ts as f64).unwrap_or(fallback_exp);
                 let _ = win32_cookie.SetExpires(exp);
                 let _ = win32_cookie.SetIsHttpOnly(c.http_only);
-                let _ = win32_cookie.SetIsSecure(c.secure);
+                let _ = win32_cookie.SetIsSecure(is_secure);
                 let same_site = match c.same_site.as_deref() {
                     Some("strict") => COREWEBVIEW2_COOKIE_SAME_SITE_KIND_STRICT,
-                    Some("none") if c.secure => COREWEBVIEW2_COOKIE_SAME_SITE_KIND_NONE,
+                    Some("none") if is_secure => COREWEBVIEW2_COOKIE_SAME_SITE_KIND_NONE,
                     _ => COREWEBVIEW2_COOKIE_SAME_SITE_KIND_LAX,
                 };
                 let _ = win32_cookie.SetSameSite(same_site);
                 match mgr.AddOrUpdateCookie(&win32_cookie) {
                     Ok(()) => added += 1,
-                    Err(err) => eprintln!(
-                        "[codex-hub-desktop] AddOrUpdateCookie thất bại cho '{}' ({}): {err}",
-                        c.name, c.domain
-                    ),
+                    Err(err) => {
+                        failed += 1;
+                        eprintln!(
+                            "[codex-hub-desktop] AddOrUpdateCookie thất bại cho '{}' ({}): {err}",
+                            c.name, domain_str
+                        );
+                    }
                 }
+            }
+            if failed > 0 {
+                eprintln!(
+                    "[codex-hub-desktop] WebView2 import cookie hoàn tất: {added} thành công, {failed} thất bại."
+                );
             }
 
             // Barrier đồng bộ Mojo pipe: đảm bảo Chromium NetworkService đã xử lý xong mọi AddOrUpdateCookie.
@@ -1383,7 +1410,12 @@ impl TauriWebviewHost {
                 HubError::Upstream(format!("Không tạo được WebView tạm để đồng bộ cookie: {e}"))
             })?;
 
-        tokio::time::sleep(Duration::from_millis(120)).await;
+        let warmup = if cfg!(target_os = "windows") {
+            Duration::from_millis(250)
+        } else {
+            Duration::from_millis(120)
+        };
+        tokio::time::sleep(warmup).await;
         let op_win = temp_win.clone();
         let res = tokio::task::spawn_blocking(move || op(&op_win))
             .await

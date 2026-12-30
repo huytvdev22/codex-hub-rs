@@ -83,7 +83,8 @@
   gap: 6px;
 }
 
-.chat-layout.with-side-pane .chat-textarea {
+.chat-layout.with-side-pane .chat-textarea,
+.chat-layout.with-side-pane .chat-textarea-backdrop {
   min-height: 36px;
   font-size: 13px;
 }
