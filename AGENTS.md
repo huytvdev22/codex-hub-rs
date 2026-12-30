@@ -102,6 +102,7 @@ cargo test --manifest-path apps/hub-desktop/src-tauri/Cargo.toml
 
 ## 14. Quy trình Tự kiểm thử UI & Bảng Trello dự án
 - Sau khi sửa UI Desktop, chủ động chạy cổng kiểm định + `cargo build --release`, khởi động lại `hub-desktop` và tự kiểm thử trực quan cả **Light & Dark Mode** bằng `cua-driver` (không cần hỏi lại user). Trước khi đổi theme để test, hãy đọc & lưu lại `GET /admin/ui-state` và **khôi phục nguyên trạng** toàn bộ preset gốc của user (`themeMode`, `accent`, `surface`, `font`, `fontScale`, `language`) sau khi test xong.
+- Khi tự kiểm thử E2E Assistant live, **không tự động xóa các thread test tạm (hoặc thread fork)** — mặc định giữ nguyên để user mở xem trực tiếp trên Desktop UI (chỉ xóa khi user yêu cầu rõ).
 - Khi user yêu cầu kiểm tra/xử lý thẻ Trello cho `codex-hub-rs`, chỉ tập trung board **`opensource`**, list **`codex-hub`** (xử lý & tự test xong thì chuyển thẻ sang **`chờ review`**).
 
 ## 15. Đồng bộ Kiến trúc & Tự nhận thức (`hub_self`) khi thêm/đổi tính năng
