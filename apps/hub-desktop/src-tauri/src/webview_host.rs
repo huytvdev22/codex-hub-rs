@@ -98,6 +98,22 @@ const WEBVIEW_BG_KEEPALIVE_INIT_SCRIPT: &str = r#"(() => {
   defineVisibleGetter('webkitVisibilityState', 'visible');
 
   try {
+    const origHasFocus = typeof Document.prototype.hasFocus === 'function'
+      ? Document.prototype.hasFocus
+      : null;
+    if (origHasFocus) {
+      Object.defineProperty(Document.prototype, 'hasFocus', {
+        configurable: true,
+        writable: true,
+        value: function hasFocus() {
+          if (isNativelyHidden()) return true;
+          return origHasFocus.call(this);
+        },
+      });
+    }
+  } catch {}
+
+  try {
     document.addEventListener(
       'visibilitychange',
       (e) => {
@@ -1015,13 +1031,17 @@ impl NativeWebviewPage for TauriWebviewPage {
   const inSlider = Boolean(typeof rawEl.closest === 'function' && rawEl.closest('[role="slider"], [data-reasoning-slider="true"]'));
   const el = inSlider
     ? ((typeof rawEl.closest === 'function' && rawEl.closest('[role="slider"], [data-orientation="horizontal"], input')) || rawEl)
-    : ((typeof rawEl.closest === 'function' && rawEl.closest('button, a, [role="button"], [role="option"], [role="menuitem"], [role="menuitemradio"], [role="radio"], gem-menu-item, input, textarea, [contenteditable="true"]')) || rawEl);
+    : ((typeof rawEl.closest === 'function' && rawEl.closest('button, a, [role="button"], [role="option"], [role="menuitem"], [role="menuitemradio"], [role="menuitemcheckbox"], [role="radio"], gem-menu-item, input, textarea, [contenteditable="true"]')) || rawEl);
   if (el.disabled || (typeof el.getAttribute === 'function' && el.getAttribute('aria-disabled') === 'true')) return false;
   if (typeof el.scrollIntoView === 'function') el.scrollIntoView({{ block: 'nearest', inline: 'nearest' }});
-  const opts = {{ bubbles: true, cancelable: true, view: window, button: 0, pointerId: 1, isPrimary: true, clientX: {x}, clientY: {y} }};
+  const opts = {{ bubbles: true, cancelable: true, composed: true, view: window, button: 0, pointerId: 1, pointerType: 'mouse', isPrimary: true, clientX: {x}, clientY: {y} }};
   try {{ el.dispatchEvent(new PointerEvent('pointerdown', {{ ...opts, buttons: 1 }})); }} catch {{}}
   el.dispatchEvent(new MouseEvent('mousedown', {{ ...opts, buttons: 1 }}));
   if (typeof el.focus === 'function') el.focus();
+  if (document.activeElement === el && (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT' || el.getAttribute?.('contenteditable') === 'true')) {{
+    try {{ el.dispatchEvent(new FocusEvent('focus', {{ bubbles: false, composed: true }})); }} catch {{}}
+    try {{ el.dispatchEvent(new FocusEvent('focusin', {{ bubbles: true, composed: true }})); }} catch {{}}
+  }}
   try {{ el.dispatchEvent(new PointerEvent('pointerup', {{ ...opts, buttons: 0 }})); }} catch {{}}
   el.dispatchEvent(new MouseEvent('mouseup', {{ ...opts, buttons: 0 }}));
   if (!inSlider) {{
@@ -2735,6 +2755,8 @@ fn build_webview_insert_text_js(text_json: &str) -> String {
   const __ensureCaret = () => {{
     try {{
       if (typeof el.focus === 'function') el.focus({{ preventScroll: true }});
+      try {{ el.dispatchEvent(new FocusEvent('focus', {{ bubbles: false, composed: true }})); }} catch {{}}
+      try {{ el.dispatchEvent(new FocusEvent('focusin', {{ bubbles: true, composed: true }})); }} catch {{}}
       const selObj = window.getSelection();
       if (selObj) {{
         const target = el.querySelector('p') || el;

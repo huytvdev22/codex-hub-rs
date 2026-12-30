@@ -1008,7 +1008,14 @@ impl WebTurnEngine {
                 })
                 .await?;
             let res = adapter.generate_image(&surface, input.clone()).await;
-            let _ = self.host.release_surface(&surface.surface_id, false).await;
+            let release_dirty = res.as_ref().is_err_and(|err| {
+                is_retryable_image_failover_error(err)
+                    || matches!(err, HubError::BrowserHardTimeout { .. })
+            });
+            let _ = self
+                .host
+                .release_surface(&surface.surface_id, release_dirty)
+                .await;
             match res {
                 Ok(out) => {
                     let _ = self.telemetry.record_image_usage(provider, 1);
@@ -1024,6 +1031,31 @@ impl WebTurnEngine {
                     ) {
                         profile_id = next_id;
                         continue;
+                    }
+                    return Err(err);
+                }
+                Err(err)
+                    if input.profile_id.is_none() && is_retryable_image_failover_error(&err) =>
+                {
+                    if let Ok(resolution) = self.failover.resolve_initial_profile_excluding(
+                        provider,
+                        model_slug,
+                        None,
+                        None,
+                        &tried,
+                        unix_now_ms(),
+                    ) {
+                        if let Some(next_id) = resolution.profile_id {
+                            eprintln!(
+                                "[hub-turn-engine][image] failover sau lỗi tạm trên {}/{}: chuyển sang {} (err={})",
+                                provider.as_slug(),
+                                profile_id,
+                                next_id,
+                                preview_text(&err.to_string(), 160),
+                            );
+                            profile_id = next_id;
+                            continue;
+                        }
                     }
                     return Err(err);
                 }
@@ -4235,6 +4267,13 @@ fn validate_assistant_tool_calls(
     None
 }
 
+fn is_retryable_image_failover_error(err: &HubError) -> bool {
+    matches!(
+        err,
+        HubError::Upstream(_) | HubError::BrowserIdleTimeout { .. }
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5509,6 +5548,180 @@ mod tests {
             err.to_string().contains("đang bật tạo ảnh"),
             "unexpected error: {err}"
         );
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    struct RecordingReleaseHost {
+        released: Mutex<Vec<(String, bool)>>,
+    }
+
+    #[async_trait::async_trait]
+    impl BrowserSurfaceHost for RecordingReleaseHost {
+        async fn acquire_surface(
+            &self,
+            req: SurfaceAcquireRequest,
+        ) -> Result<AcquiredSurfaceDescriptor, HubError> {
+            Ok(AcquiredSurfaceDescriptor {
+                surface_id: format!("s-{}", req.profile_id),
+                provider: req.provider,
+                profile_id: req.profile_id,
+                cdp_ws_url: "ws://127.0.0.1:1/mock".into(),
+                target_url: "https://gemini.google.com/app".into(),
+                reused: false,
+                acquire_ms: 0,
+            })
+        }
+
+        async fn release_surface(&self, surface_id: &str, dirty: bool) -> Result<(), HubError> {
+            if let Ok(mut g) = self.released.lock() {
+                g.push((surface_id.to_string(), dirty));
+            }
+            Ok(())
+        }
+
+        async fn set_window_mode(
+            &self,
+            _provider: ProviderId,
+            _profile_id: &str,
+            _mode: BrowserWindowMode,
+        ) -> Result<(), HubError> {
+            Ok(())
+        }
+    }
+
+    struct FailoverImageAdapter {
+        used_profiles: Mutex<Vec<String>>,
+        mode: &'static str,
+    }
+
+    #[async_trait::async_trait]
+    impl ImageGenerationProvider for FailoverImageAdapter {
+        async fn generate_image(
+            &self,
+            surface: &AcquiredSurfaceDescriptor,
+            _input: ImageTurnInput,
+        ) -> Result<ImageTurnOutput, HubError> {
+            if let Ok(mut g) = self.used_profiles.lock() {
+                g.push(surface.profile_id.clone());
+            }
+            if self.mode == "safeguard" {
+                return Err(HubError::SafeguardBlocked {
+                    provider: ProviderId::Gemini,
+                    message: "safety policy".into(),
+                });
+            }
+            if surface.profile_id == "b-stuck" {
+                return Err(HubError::Upstream(
+                    "Không thể xác nhận prompt tạo ảnh đã gửi lên Gemini (clickAttempted=false)"
+                        .into(),
+                ));
+            }
+            Ok(ImageTurnOutput {
+                mime_type: "image/png".into(),
+                bytes: vec![0x89, 0x50, 0x4E, 0x47],
+                width: Some(2688),
+                height: Some(1512),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn generate_image_fails_over_on_upstream_submit_error_and_respects_disabled_flag() {
+        let tmp = std::env::temp_dir().join(format!("codex-hub-img-fo-{}", Uuid::new_v4()));
+        let profiles = ProfileStore::new(&tmp);
+        profiles
+            .create_profile(ProviderId::Gemini, "a-disabled", None)
+            .expect("create a-disabled");
+        profiles
+            .create_profile(ProviderId::Gemini, "b-stuck", None)
+            .expect("create b-stuck");
+        profiles
+            .create_profile(ProviderId::Gemini, "c-ok", None)
+            .expect("create c-ok");
+        profiles
+            .set_image_generation_disabled(ProviderId::Gemini, "a-disabled", true)
+            .expect("disable img on a-disabled");
+
+        let limits = LimitStore::new(&tmp);
+        let failover = ProfileFailoverCoordinator::new(
+            profiles.clone(),
+            limits.clone(),
+            FailoverSettings::default(),
+        );
+        let host = Arc::new(RecordingReleaseHost {
+            released: Mutex::new(Vec::new()),
+        });
+        let engine = WebTurnEngine::new(
+            host.clone(),
+            failover,
+            limits.clone(),
+            ModelCatalogStore::new(&tmp),
+            TelemetryStore::new(&tmp),
+            TurnEngineConfig {
+                max_failover_hops: 2,
+                ..TurnEngineConfig::default()
+            },
+        );
+        let adapter = Arc::new(FailoverImageAdapter {
+            used_profiles: Mutex::new(Vec::new()),
+            mode: "upstream",
+        });
+        engine.register_image_provider(ProviderId::Gemini, adapter.clone());
+
+        let out = engine
+            .generate_image(
+                ProviderId::Gemini,
+                ImageTurnInput {
+                    prompt: "Vietnam 2050".into(),
+                    profile_id: None,
+                    size: None,
+                    aspect_ratio: Some("16:9".into()),
+                    reference_images: Vec::new(),
+                    model_slug: Some("image".into()),
+                },
+            )
+            .await
+            .expect("should failover from b-stuck to c-ok");
+        assert_eq!(out.width, Some(2688));
+        assert_eq!(
+            adapter.used_profiles.lock().unwrap().as_slice(),
+            &["b-stuck".to_string(), "c-ok".to_string()]
+        );
+        assert_eq!(
+            host.released.lock().unwrap().as_slice(),
+            &[
+                ("s-b-stuck".to_string(), true),
+                ("s-c-ok".to_string(), false),
+            ]
+        );
+        // Không phạt oan cooldown/auth lên profile gặp lỗi UI tạm thời.
+        assert!(limits
+            .get_record(ProviderId::Gemini, "b-stuck")
+            .unwrap()
+            .is_none());
+
+        // SafeguardBlocked phải trả lỗi ngay, không failover.
+        let safe_adapter = Arc::new(FailoverImageAdapter {
+            used_profiles: Mutex::new(Vec::new()),
+            mode: "safeguard",
+        });
+        engine.register_image_provider(ProviderId::Gemini, safe_adapter.clone());
+        let err = engine
+            .generate_image(
+                ProviderId::Gemini,
+                ImageTurnInput {
+                    prompt: "blocked".into(),
+                    profile_id: None,
+                    size: None,
+                    aspect_ratio: None,
+                    reference_images: Vec::new(),
+                    model_slug: Some("image".into()),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, HubError::SafeguardBlocked { .. }));
+        assert_eq!(safe_adapter.used_profiles.lock().unwrap().len(), 1);
         let _ = fs::remove_dir_all(&tmp);
     }
 

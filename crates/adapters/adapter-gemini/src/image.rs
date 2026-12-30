@@ -85,7 +85,7 @@ pub fn classify_image_text_error(profile_id: &str, text: &str) -> Option<HubErro
     if trimmed.is_empty() {
         return None;
     }
-    let lower = trimmed.to_ascii_lowercase();
+    let lower = trimmed.to_lowercase();
     let quota_markers = [
         "limit reached",
         "limit resets",
@@ -125,6 +125,23 @@ pub fn classify_image_text_error(profile_id: &str, text: &str) -> Option<HubErro
             provider: ProviderId::Gemini,
             message: trimmed.to_string(),
         });
+    }
+    let transient_error_markers = [
+        "encountering an error",
+        "encountered an error",
+        "something went wrong",
+        "can i try something else",
+        "couldn't generate",
+        "could not generate",
+        "đã xảy ra lỗi",
+        "tôi đang gặp lỗi",
+        "gặp sự cố",
+        "không thể tạo hình ảnh lúc này",
+    ];
+    if transient_error_markers.iter().any(|m| lower.contains(m)) {
+        return Some(HubError::Upstream(format!(
+            "Gemini gặp lỗi tạm khi tạo ảnh ({profile_id}): {trimmed}"
+        )));
     }
     None
 }
@@ -190,17 +207,121 @@ async fn is_open_menu_overlay_visible(session: &CdpPageSession) -> bool {
         .unwrap_or(false)
 }
 
-async fn dismiss_open_menu_overlay_if_any(session: &CdpPageSession) {
-    if !is_open_menu_overlay_visible(session).await {
-        return;
-    }
-    // 1. Bắn Escape lên chính các phần tử [role="menu"] / [role="listbox"] đang mở, document và window.
-    dispatch_escape_key(session).await;
+async fn flush_menu_exit_animations(session: &CdpPageSession) {
     let _ = session
         .eval_value(
             r#"(() => {
-                const init = { key: 'Escape', code: 'Escape', keyCode: 27, which: 27, bubbles: true, cancelable: true };
-                for (const el of Array.from(document.querySelectorAll('[role="menu"], [role="listbox"], [data-base-ui-portal] [role="menu"]'))) {
+                const targetSel = '[role="menu"], [role="listbox"], [data-base-ui-portal], [data-ending-style], [data-closed], .cdk-overlay-pane';
+                const targets = Array.from(document.querySelectorAll(targetSel));
+                const finishAnim = (anim) => {
+                    try { anim.finish(); } catch {
+                        try { anim.cancel(); } catch {}
+                    }
+                };
+                for (const el of targets) {
+                    try {
+                        if (typeof el.getAnimations === 'function') {
+                            for (const anim of el.getAnimations({ subtree: true })) {
+                                finishAnim(anim);
+                            }
+                        }
+                    } catch {}
+                }
+                try {
+                    if (typeof document.getAnimations === 'function') {
+                        for (const anim of document.getAnimations()) {
+                            const tgt = anim && anim.effect && anim.effect.target;
+                            if (!tgt || typeof tgt.closest !== 'function') continue;
+                            if (tgt.closest(targetSel)) finishAnim(anim);
+                        }
+                    }
+                } catch {}
+                for (const el of targets) {
+                    try { el.dispatchEvent(new TransitionEvent('transitionend', { bubbles: true, composed: true })); } catch {}
+                    try { el.dispatchEvent(new AnimationEvent('animationend', { bubbles: true, composed: true })); } catch {}
+                }
+                return targets.length;
+            })()"#,
+            Duration::from_secs(1),
+        )
+        .await;
+}
+
+async fn clear_stale_inert_if_no_menu(session: &CdpPageSession) {
+    let comp_sel_json =
+        serde_json::to_string(GEMINI_COMPOSER).unwrap_or_else(|_| "\"\"".to_string());
+    let cleared: u32 = session
+        .eval_json(
+            &format!(
+                r#"(() => {{
+                    if (document.querySelectorAll('[role="dialog"]').length > 0) return 0;
+                    const comps = Array.from(document.querySelectorAll({comp_sel_json}));
+                    const isVis = (el) => {{
+                        if (!el || !el.isConnected) return false;
+                        const r = el.getBoundingClientRect();
+                        return r.width > 0 && r.height > 0;
+                    }};
+                    const comp = comps.find(isVis) || comps[0];
+                    if (!comp) return 0;
+                    let n = 0;
+                    let cur = comp;
+                    while (cur && cur !== document.documentElement) {{
+                        if (cur.hasAttribute && cur.hasAttribute('inert')) {{
+                            cur.removeAttribute('inert');
+                            n++;
+                        }}
+                        cur = cur.parentElement;
+                    }}
+                    return n;
+                }})()"#
+            ),
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap_or(0);
+    if cleared > 0 {
+        eprintln!("[adapter-gemini][image] cleared_stale_inert={cleared}");
+    }
+}
+
+async fn dismiss_open_menu_overlay_if_any(session: &CdpPageSession) {
+    if !is_open_menu_overlay_visible(session).await {
+        clear_stale_inert_if_no_menu(session).await;
+        return;
+    }
+    // 0. Trên macOS WKWebView ẩn, CoreAnimation đóng băng CSS transition nên getAnimations().finished
+    //    của React Base UI không bao giờ resolve — ép finish/cancel và bắn transitionend/animationend ngay.
+    flush_menu_exit_animations(session).await;
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    if !is_open_menu_overlay_visible(session).await {
+        clear_stale_inert_if_no_menu(session).await;
+        return;
+    }
+
+    // 1. Focus vào phần tử bên trong [role="menu"] / [role="listbox"] rồi bắn Escape (composed: true).
+    let _ = session
+        .eval_value(
+            r#"(() => {
+                const isVis = (el) => {
+                    if (!el || !el.isConnected) return false;
+                    const r = el.getBoundingClientRect();
+                    if (r.width <= 0 || r.height <= 0) return false;
+                    const st = getComputedStyle(el);
+                    return st.display !== 'none' && st.visibility !== 'hidden' && st.opacity !== '0';
+                };
+                const menus = Array.from(document.querySelectorAll('[role="menu"], [role="listbox"], [data-base-ui-portal] [role="menu"]')).filter(isVis);
+                const focusTarget = menus
+                    .map((m) => m.querySelector('[role="menuitemcheckbox"], [role="menuitem"], [role="option"], button') || m)
+                    .find(Boolean);
+                if (focusTarget && typeof focusTarget.focus === 'function') {
+                    try { focusTarget.focus({ preventScroll: true }); } catch {}
+                }
+                const init = { key: 'Escape', code: 'Escape', keyCode: 27, which: 27, bubbles: true, cancelable: true, composed: true };
+                if (focusTarget) {
+                    try { focusTarget.dispatchEvent(new KeyboardEvent('keydown', init)); } catch {}
+                    try { focusTarget.dispatchEvent(new KeyboardEvent('keyup', init)); } catch {}
+                }
+                for (const el of menus) {
                     try { el.dispatchEvent(new KeyboardEvent('keydown', init)); } catch {}
                     try { el.dispatchEvent(new KeyboardEvent('keyup', init)); } catch {}
                 }
@@ -213,41 +334,109 @@ async fn dismiss_open_menu_overlay_if_any(session: &CdpPageSession) {
             Duration::from_secs(1),
         )
         .await;
-    tokio::time::sleep(Duration::from_millis(220)).await;
+    dispatch_escape_key(session).await;
+    flush_menu_exit_animations(session).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
     if !is_open_menu_overlay_visible(session).await {
         return;
     }
 
-    // 2. Click đầy đủ Pointer+Mouse vào backdrop hoặc vùng trống bên phải (KHÔNG toggle lại nút trigger tránh mở lại menu).
-    let backdrop_pt: Option<DownloadTargetPoint> = session
+    // 2. Bắn outside pointerdown (pointerType: 'mouse', composed: true) lên backdrop và document.body
+    //    ở tọa độ chắc chắn nằm ngoài bounding rect của mọi [role="menu"] đang mở (tránh bị [inert] chặn).
+    let outside_pt: Option<DownloadTargetPoint> = session
         .eval_json(
             r#"(() => {
-                const bd = Array.from(document.querySelectorAll('.cdk-overlay-backdrop, [data-base-ui-backdrop], [data-radix-popper-content-wrapper]'))
-                    .find((el) => {
-                        const r = el.getBoundingClientRect();
-                        return r.width > 0 && r.height > 0;
-                    });
-                const x = bd ? (bd.getBoundingClientRect().left + bd.getBoundingClientRect().width - 24) : Math.max(24, window.innerWidth - 24);
-                const y = bd ? (bd.getBoundingClientRect().top + Math.max(120, Math.floor(bd.getBoundingClientRect().height * 0.25))) : Math.max(120, Math.floor(window.innerHeight * 0.25));
-                const hit = document.elementFromPoint(x, y);
-                if (hit) {
-                    const opts = { bubbles: true, cancelable: true, view: window, button: 0, pointerId: 1, isPrimary: true, clientX: x, clientY: y };
-                    try { hit.dispatchEvent(new PointerEvent('pointerdown', { ...opts, buttons: 1 })); } catch {}
-                    hit.dispatchEvent(new MouseEvent('mousedown', { ...opts, buttons: 1 }));
-                    try { hit.dispatchEvent(new PointerEvent('pointerup', { ...opts, buttons: 0 })); } catch {}
-                    hit.dispatchEvent(new MouseEvent('mouseup', { ...opts, buttons: 0 }));
-                    if (typeof hit.click === 'function') hit.click();
-                }
-                return { x, y, found: Boolean(hit) };
+                const isVis = (el) => {
+                    if (!el || !el.isConnected) return false;
+                    const r = el.getBoundingClientRect();
+                    if (r.width <= 0 || r.height <= 0) return false;
+                    const st = getComputedStyle(el);
+                    return st.display !== 'none' && st.visibility !== 'hidden' && st.opacity !== '0';
+                };
+                const menuRects = Array.from(document.querySelectorAll('[role="menu"], [role="listbox"], .cdk-overlay-pane gem-menu, [data-base-ui-portal] [role="menu"]'))
+                    .filter(isVis)
+                    .map((el) => el.getBoundingClientRect());
+                const inAnyMenu = (x, y) => menuRects.some((r) => x >= r.left - 8 && x <= r.right + 8 && y >= r.top - 8 && y <= r.bottom + 8);
+                const candidates = [
+                    { x: 12, y: 12 },
+                    { x: Math.max(24, window.innerWidth - 16), y: 16 },
+                    { x: Math.max(24, window.innerWidth - 24), y: Math.max(120, Math.floor(window.innerHeight * 0.25)) },
+                    { x: 16, y: Math.max(120, Math.floor(window.innerHeight * 0.5)) },
+                ];
+                const pt = candidates.find((c) => !inAnyMenu(c.x, c.y)) || candidates[0];
+                const fireOutside = (target) => {
+                    if (!target) return;
+                    const opts = { bubbles: true, cancelable: true, composed: true, view: window, button: 0, pointerId: 1, pointerType: 'mouse', isPrimary: true, clientX: pt.x, clientY: pt.y };
+                    try { target.dispatchEvent(new PointerEvent('pointerdown', { ...opts, buttons: 1 })); } catch {}
+                    try { target.dispatchEvent(new MouseEvent('mousedown', { ...opts, buttons: 1 })); } catch {}
+                    try { target.dispatchEvent(new PointerEvent('pointerup', { ...opts, buttons: 0 })); } catch {}
+                    try { target.dispatchEvent(new MouseEvent('mouseup', { ...opts, buttons: 0 })); } catch {}
+                    if (typeof target.click === 'function') {
+                        try { target.click(); } catch {}
+                    }
+                };
+                const bd = Array.from(document.querySelectorAll('.cdk-overlay-backdrop, [data-base-ui-backdrop], [data-radix-popper-content-wrapper]')).find(isVis);
+                if (bd) fireOutside(bd);
+                fireOutside(document.body || document.documentElement);
+                fireOutside(document.documentElement);
+                return { x: pt.x, y: pt.y, found: true };
             })()"#,
             Duration::from_secs(2),
         )
         .await
         .ok()
         .flatten();
-    if let Some(pt) = backdrop_pt {
+    if let Some(pt) = outside_pt {
         let _ = dispatch_mouse_click_at(session, ClickPoint { x: pt.x, y: pt.y }).await;
     }
+    flush_menu_exit_animations(session).await;
+    tokio::time::sleep(Duration::from_millis(220)).await;
+    if !is_open_menu_overlay_visible(session).await {
+        return;
+    }
+
+    // 3. Fallback cuối: chỉ bấm lại đúng trigger GEMINI_UPLOAD_AND_TOOLS_BUTTON đang có aria-expanded="true"
+    //    (không quét chung button[aria-expanded="true"] để tránh bấm nhầm Aspect ratio / Format / Resolution).
+    let trigger_json = serde_json::to_string(GEMINI_UPLOAD_AND_TOOLS_BUTTON)
+        .unwrap_or_else(|_| "\"\"".to_string());
+    let trigger_pt: Option<DownloadTargetPoint> = session
+        .eval_json(
+            &format!(
+                r#"(() => {{
+                    const isVis = (el) => {{
+                        if (!el || !el.isConnected) return false;
+                        const r = el.getBoundingClientRect();
+                        if (r.width <= 0 || r.height <= 0) return false;
+                        const st = getComputedStyle(el);
+                        return st.display !== 'none' && st.visibility !== 'hidden' && st.opacity !== '0';
+                    }};
+                    const isOutsideMenu = (el) => !el.closest('[role="menu"], [role="listbox"]');
+                    const btn = Array.from(document.querySelectorAll({trigger_json}))
+                        .find((el) => isVis(el) && isOutsideMenu(el) && el.getAttribute('aria-expanded') === 'true');
+                    if (!btn) return null;
+                    const r = btn.getBoundingClientRect();
+                    const cx = r.left + r.width / 2;
+                    const cy = r.top + r.height / 2;
+                    const opts = {{ bubbles: true, cancelable: true, composed: true, view: window, button: 0, pointerId: 1, pointerType: 'mouse', isPrimary: true, clientX: cx, clientY: cy }};
+                    try {{ btn.dispatchEvent(new PointerEvent('pointerdown', {{ ...opts, buttons: 1 }})); }} catch {{}}
+                    try {{ btn.dispatchEvent(new MouseEvent('mousedown', {{ ...opts, buttons: 1 }})); }} catch {{}}
+                    try {{ btn.dispatchEvent(new PointerEvent('pointerup', {{ ...opts, buttons: 0 }})); }} catch {{}}
+                    try {{ btn.dispatchEvent(new MouseEvent('mouseup', {{ ...opts, buttons: 0 }})); }} catch {{}}
+                    if (typeof btn.click === 'function') btn.click();
+                    return {{ x: cx, y: cy, found: true }};
+                }})()"#
+            ),
+            Duration::from_secs(2),
+        )
+        .await
+        .ok()
+        .flatten();
+    if let Some(pt) = trigger_pt {
+        if is_open_menu_overlay_visible(session).await {
+            let _ = dispatch_mouse_click_at(session, ClickPoint { x: pt.x, y: pt.y }).await;
+        }
+    }
+    flush_menu_exit_animations(session).await;
     tokio::time::sleep(Duration::from_millis(220)).await;
 
     if is_open_menu_overlay_visible(session).await {
@@ -266,10 +455,15 @@ async fn dismiss_open_menu_overlay_if_any(session: &CdpPageSession) {
                         if (!isVis(el)) continue;
                         const r = el.getBoundingClientRect();
                         const cls = String(el.className || '').slice(0, 32);
-                        hits.push(`[${String(el.tagName||'').toLowerCase()} role=${el.getAttribute('role')||''} ariaExpanded=${el.getAttribute('aria-expanded')||''} cls=${cls} ${Math.round(r.width)}x${Math.round(r.height)}]`);
+                        const dOpen = el.hasAttribute('data-open') ? '1' : '0';
+                        const dClosed = el.hasAttribute('data-closed') ? '1' : '0';
+                        const dEnd = el.hasAttribute('data-ending-style') ? '1' : '0';
+                        const anims = typeof el.getAnimations === 'function' ? el.getAnimations({ subtree: true }).length : -1;
+                        hits.push(`[${String(el.tagName||'').toLowerCase()} role=${el.getAttribute('role')||''} dataOpen=${dOpen} dataClosed=${dClosed} dataEnding=${dEnd} animCount=${anims} cls=${cls} ${Math.round(r.width)}x${Math.round(r.height)}]`);
                     }
                     const inertCount = document.querySelectorAll('[inert]').length;
-                    return `inertCount=${inertCount} openMenus=${hits.slice(0, 5).join(' ')}`;
+                    const expandedTriggers = document.querySelectorAll('button[aria-expanded="true"]').length;
+                    return `inertCount=${inertCount} expandedTriggers=${expandedTriggers} openMenus=${hits.slice(0, 5).join(' ')}`;
                 })()"#,
                 Duration::from_secs(2),
             )
@@ -367,6 +561,12 @@ async fn ensure_create_image_mode(session: &CdpPageSession) {
                         const items = Array.from(document.querySelectorAll({item_json}));
                         const target = items.find(el => /create\s+image|tạo\s+hình\s+ảnh/i.test((el.innerText || el.textContent || '')));
                         if (!target) return false;
+                        const r = target.getBoundingClientRect();
+                        const opts = {{ bubbles: true, cancelable: true, composed: true, view: window, button: 0, pointerId: 1, pointerType: 'mouse', isPrimary: true, clientX: r.left + r.width / 2, clientY: r.top + r.height / 2 }};
+                        try {{ target.dispatchEvent(new PointerEvent('pointerdown', {{ ...opts, buttons: 1 }})); }} catch {{}}
+                        try {{ target.dispatchEvent(new MouseEvent('mousedown', {{ ...opts, buttons: 1 }})); }} catch {{}}
+                        try {{ target.dispatchEvent(new PointerEvent('pointerup', {{ ...opts, buttons: 0 }})); }} catch {{}}
+                        try {{ target.dispatchEvent(new MouseEvent('mouseup', {{ ...opts, buttons: 0 }})); }} catch {{}}
                         target.click();
                         return true;
                     }})()"#
@@ -2145,6 +2345,8 @@ async fn reinsert_prompt_via_paste_event(session: &CdpPageSession, prompt: &str)
   const ensureCaret = () => {{
     try {{
       if (typeof el.focus === 'function') el.focus({{ preventScroll: true }});
+      try {{ el.dispatchEvent(new FocusEvent('focus', {{ bubbles: false, composed: true }})); }} catch {{}}
+      try {{ el.dispatchEvent(new FocusEvent('focusin', {{ bubbles: true, composed: true }})); }} catch {{}}
       const selObj = window.getSelection();
       if (selObj) {{
         const target = el.querySelector('p') || el;
@@ -2159,17 +2361,23 @@ async fn reinsert_prompt_via_paste_event(session: &CdpPageSession, prompt: &str)
   }};
   const before = readVis();
   ensureCaret();
+  let pasteHandled = false;
   try {{
     const dt = new DataTransfer();
     dt.setData('text/plain', val);
-    el.dispatchEvent(new ClipboardEvent('paste', {{ bubbles: true, cancelable: true, clipboardData: dt }}));
+    pasteHandled = !el.dispatchEvent(new ClipboardEvent('paste', {{ bubbles: true, cancelable: true, clipboardData: dt }}));
   }} catch {{}}
-  if (readVis() !== before) return true;
+  if (pasteHandled || readVis() !== before) return true;
   ensureCaret();
   try {{
     const dt = new DataTransfer();
     dt.setData('text/plain', val);
     el.dispatchEvent(new InputEvent('beforeinput', {{ bubbles: true, cancelable: true, inputType: 'insertFromPaste', data: val, dataTransfer: dt }}));
+  }} catch {{}}
+  if (readVis() !== before) return true;
+  ensureCaret();
+  try {{
+    el.dispatchEvent(new InputEvent('beforeinput', {{ bubbles: true, cancelable: true, inputType: 'insertText', data: val }}));
   }} catch {{}}
   if (readVis() !== before) return true;
   ensureCaret();
@@ -2215,6 +2423,7 @@ pub(crate) async fn submit_image_prompt(
     let mut dom_click_fallback_used = false;
     let mut enter_fallback_used = false;
     let mut lexical_reinsert_attempted = false;
+    let mut submit_menu_dismiss_attempted = false;
     let mut used_send_source = String::from("none");
     let mut last_probe = ImageSubmitProbeState {
         stop_visible: false,
@@ -2278,6 +2487,25 @@ pub(crate) async fn submit_image_prompt(
                 last_probe.response_count,
                 last_probe.pending_visible,
             )));
+        }
+
+        if !click_attempted
+            && !last_probe.send_clickable
+            && last_probe.composer_len > 0
+            && !submit_menu_dismiss_attempted
+            && is_open_menu_overlay_visible(session).await
+        {
+            submit_menu_dismiss_attempted = true;
+            dismiss_open_menu_overlay_if_any(session).await;
+            let remaining = is_open_menu_overlay_visible(session).await;
+            eprintln!(
+                "[adapter-gemini][image] profile={profile_id} submit_dismissed_stuck_menu remaining={remaining}"
+            );
+            if !remaining && !prompt.trim().is_empty() {
+                let _ = reinsert_prompt_via_paste_event(session, prompt).await;
+            }
+            tokio::time::sleep(Duration::from_millis(280)).await;
+            continue;
         }
 
         if !click_attempted
@@ -2369,6 +2597,48 @@ pub(crate) async fn submit_image_prompt(
                     .await;
             }
             tokio::time::sleep(Duration::from_millis(260)).await;
+            continue;
+        }
+
+        if !click_attempted
+            && !last_probe.send_clickable
+            && last_probe.composer_len > 0
+            && lexical_reinsert_attempted
+            && post_reinsert_wake_used
+            && !enter_fallback_used
+            && started.elapsed() >= Duration::from_secs(9)
+            && !is_open_menu_overlay_visible(session).await
+        {
+            enter_fallback_used = true;
+            click_attempted = true;
+            click_attempted_at = Some(Instant::now());
+            used_send_source = "enter-no-send-btn".to_string();
+            let _ = driver
+                .focus_selector(session, GEMINI_COMPOSER, Duration::from_secs(2))
+                .await;
+            let comp_sel_json =
+                serde_json::to_string(GEMINI_COMPOSER).unwrap_or_else(|_| "\"\"".to_string());
+            let _ = session
+                .eval_value(
+                    &format!(
+                        r#"(() => {{
+                            const all = Array.from(document.querySelectorAll({comp_sel_json}));
+                            const el = all.find((n) => {{
+                                const r = n.getBoundingClientRect();
+                                return r.width > 0 && r.height > 0;
+                            }}) || all[0];
+                            if (!el) return false;
+                            if (typeof el.focus === 'function') el.focus({{ preventScroll: true }});
+                            try {{ el.dispatchEvent(new FocusEvent('focus', {{ bubbles: false, composed: true }})); }} catch {{}}
+                            try {{ el.dispatchEvent(new FocusEvent('focusin', {{ bubbles: true, composed: true }})); }} catch {{}}
+                            return true;
+                        }})()"#
+                    ),
+                    Duration::from_secs(1),
+                )
+                .await;
+            let _ = press_enter_once(session).await;
+            tokio::time::sleep(Duration::from_millis(250)).await;
             continue;
         }
 
@@ -2804,10 +3074,40 @@ pub async fn run_gemini_image_turn(
         .await?;
     if let Ok(probe) = read_image_submit_probe_state(&session, true).await {
         let menu_open = is_open_menu_overlay_visible(&session).await;
-        eprintln!(
-            "[adapter-gemini][image] profile={} after_insert compLen={} sendClickable={} menuOpen={menu_open}",
-            surface.profile_id, probe.composer_len, probe.send_clickable
-        );
+        if probe.send_clickable {
+            eprintln!(
+                "[adapter-gemini][image] profile={} after_insert compLen={} sendClickable=true menuOpen={menu_open}",
+                surface.profile_id, probe.composer_len
+            );
+        } else {
+            let comp_sel_json =
+                serde_json::to_string(GEMINI_COMPOSER).unwrap_or_else(|_| "\"\"".to_string());
+            let extra: String = session
+                .eval_json(
+                    &format!(
+                        r#"(() => {{
+                            const all = Array.from(document.querySelectorAll({comp_sel_json}));
+                            const comp = all.find((n) => {{
+                                const r = n.getBoundingClientRect();
+                                return r.width > 0 && r.height > 0;
+                            }}) || all[0];
+                            if (!comp) return 'comp=none';
+                            const inertOnComp = Boolean(comp.closest && comp.closest('[inert]'));
+                            const activeIsComp = document.activeElement === comp || (comp.contains && comp.contains(document.activeElement));
+                            const compTag = String(comp.tagName || '').toLowerCase();
+                            const hasLexical = Boolean(comp.getAttribute && comp.getAttribute('data-lexical-editor') === 'true') || Boolean(comp.__lexicalEditor);
+                            return `inertOnComp=${{inertOnComp}} activeIsComp=${{activeIsComp}} compTag=${{compTag}} hasLexical=${{hasLexical}}`;
+                        }})()"#
+                    ),
+                    Duration::from_secs(1),
+                )
+                .await
+                .unwrap_or_else(|_| "diag_err".to_string());
+            eprintln!(
+                "[adapter-gemini][image] profile={} after_insert compLen={} sendClickable=false menuOpen={menu_open} {extra}",
+                surface.profile_id, probe.composer_len
+            );
+        }
     }
     submit_image_prompt(
         &session,
@@ -3126,6 +3426,17 @@ mod tests {
         assert!(matches!(
             classify_image_text_error("main", "Không thể tạo ảnh này do vi phạm chính sách"),
             Some(HubError::SafeguardBlocked { .. })
+        ));
+        assert!(matches!(
+            classify_image_text_error(
+                "huytvdev26",
+                "I seem to be encountering an error. Can I try something else for you?"
+            ),
+            Some(HubError::Upstream(_))
+        ));
+        assert!(matches!(
+            classify_image_text_error("main", "Đã xảy ra lỗi, vui lòng thử lại."),
+            Some(HubError::Upstream(_))
         ));
         assert!(classify_image_text_error("main", "Đây là bức ảnh bạn yêu cầu").is_none());
     }
