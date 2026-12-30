@@ -118,6 +118,7 @@ import { FileTypeIcon } from "./FileTypeIcon";
 import { ThreadContextMenu } from "./ThreadContextMenu";
 import { ProjectContextMenu } from "./ProjectContextMenu";
 import { FileLinkTarget, MarkdownView } from "./MarkdownView";
+import { ImageContextMenu, ImageLightbox } from "./ImageLightbox";
 import { ModelThinkingPicker } from "./ModelThinkingPicker";
 import { RunningToolInfo, ToolActivityCard } from "./ToolActivityCard";
 import { WorkspaceSidePane } from "./WorkspaceSidePane";
@@ -470,6 +471,7 @@ function mergeMessagesById(
 const MediaAttachment = memo(function MediaAttachment({
   att,
   onPreview,
+  onImageContextMenu,
   onOpenFileRef,
   onOpenThreadRef,
   uploading = false,
@@ -477,6 +479,7 @@ const MediaAttachment = memo(function MediaAttachment({
 }: {
   att: ChatAttachmentItem;
   onPreview: (url: string, name: string) => void;
+  onImageContextMenu?: (e: React.MouseEvent, url: string, name: string) => void;
   onOpenFileRef?: (ref: { path: string; startLine?: number; endLine?: number }) => void;
   onOpenThreadRef?: (threadId: string) => void;
   uploading?: boolean;
@@ -574,6 +577,12 @@ const MediaAttachment = memo(function MediaAttachment({
       type="button"
       className={`chat-img-thumb-btn${error ? " is-error" : ""}`}
       onClick={() => displayUrl && onPreview(displayUrl, att.fileName)}
+      onContextMenu={(e) => {
+        if (!displayUrl || !onImageContextMenu) return;
+        e.preventDefault();
+        e.stopPropagation();
+        onImageContextMenu(e, displayUrl, att.fileName);
+      }}
       title={att.caption ?? att.fileName}
     >
       {displayUrl ? (
@@ -638,6 +647,7 @@ const MessageRow = memo(function MessageRow({
   onCancelBgJob,
   onSendQuickPrompt,
   onPreview,
+  onImageContextMenu,
   onRegenerate,
   onReusePrompt,
   onRetrySend,
@@ -671,6 +681,7 @@ const MessageRow = memo(function MessageRow({
   onCancelBgJob?: (jobId: string) => void;
   onSendQuickPrompt?: (text: string, threadId: string) => void;
   onPreview: (url: string, name: string) => void;
+  onImageContextMenu?: (e: React.MouseEvent, url: string, name: string) => void;
   onRegenerate: (messageId: number) => void;
   onReusePrompt: (text: string) => void;
   onRetrySend?: (msg: AssistantMessageItem) => void;
@@ -944,6 +955,7 @@ const MessageRow = memo(function MessageRow({
                   key={`${att.relativePath || att.fileName}-${idx}`}
                   att={att}
                   onPreview={onPreview}
+                  onImageContextMenu={onImageContextMenu}
                   onOpenFileRef={(ref) => onOpenFileLink(ref)}
                   onOpenThreadRef={onOpenThreadRef}
                   uploading={m.sendStatus === "sending"}
@@ -1170,6 +1182,7 @@ const MessageRow = memo(function MessageRow({
                   key={`${att.relativePath}-${idx}`}
                   att={att}
                   onPreview={onPreview}
+                  onImageContextMenu={onImageContextMenu}
                 />
               ))}
             </div>
@@ -1762,6 +1775,15 @@ export function AssistantChatTab({
     x: number;
     y: number;
   } | null>(null);
+  const [isFileDropOver, setIsFileDropOver] = useState(false);
+  const [pointerDraggedFile, setPointerDraggedFile] = useState<{
+    path: string;
+    name: string;
+    isDir?: boolean;
+    x: number;
+    y: number;
+  } | null>(null);
+  const suppressNextFileDragClickRef = useRef(false);
   const suppressNextThreadClickRef = useRef(false);
   const draggingThreadRef = useRef<{
     threadId: string;
@@ -1810,10 +1832,83 @@ export function AssistantChatTab({
   activeThreadIdRef.current = activeThreadId;
 
   const [lightbox, setLightbox] = useState<{ url: string; name: string } | null>(null);
+  const [imgCtxMenu, setImgCtxMenu] = useState<{
+    x: number;
+    y: number;
+    url: string;
+    name: string;
+  } | null>(null);
 
   const handlePreview = useCallback((url: string, name: string) => {
     setLightbox({ url, name });
   }, []);
+
+  const handleImageContextMenu = useCallback(
+    (e: React.MouseEvent, url: string, name: string) => {
+      setImgCtxMenu({ x: e.clientX, y: e.clientY, url, name });
+    },
+    [],
+  );
+
+  const handleStartRightPaneFileDrag = useCallback(
+    (
+      e: React.PointerEvent,
+      payload: { path: string; name: string; isDir?: boolean },
+    ) => {
+      if (e.button !== 0 || !payload.path) return;
+      const startX = e.clientX;
+      const startY = e.clientY;
+      let startedDrag = false;
+      const prevUserSelect = document.body.style.userSelect;
+      const isOverChatMain = (cx: number, cy: number) => {
+        const rect = chatMainRef.current?.getBoundingClientRect();
+        if (!rect) return false;
+        return cx >= rect.left && cx <= rect.right && cy >= rect.top && cy <= rect.bottom;
+      };
+      const cleanup = () => {
+        window.removeEventListener("pointermove", onMove);
+        window.removeEventListener("pointerup", onUp);
+        window.removeEventListener("pointercancel", onCancel);
+        document.body.style.userSelect = prevUserSelect;
+        setPointerDraggedFile(null);
+        setIsFileDropOver(false);
+      };
+      const onMove = (ev: PointerEvent) => {
+        const dist = Math.hypot(ev.clientX - startX, ev.clientY - startY);
+        if (!startedDrag && dist > 6) {
+          startedDrag = true;
+          document.body.style.userSelect = "none";
+        }
+        if (!startedDrag) return;
+        setPointerDraggedFile({ ...payload, x: ev.clientX, y: ev.clientY });
+        setIsFileDropOver(isOverChatMain(ev.clientX, ev.clientY));
+      };
+      const onUp = (ev: PointerEvent) => {
+        const overMain = startedDrag && isOverChatMain(ev.clientX, ev.clientY);
+        cleanup();
+        if (startedDrag) {
+          suppressNextFileDragClickRef.current = true;
+          window.setTimeout(() => {
+            suppressNextFileDragClickRef.current = false;
+          }, 150);
+          if (overMain) {
+            setSidePaneFullView(false);
+            setReferencedFiles((prev) =>
+              prev.includes(payload.path) ? prev : [...prev, payload.path],
+            );
+            window.setTimeout(() => textareaRef.current?.focus(), 20);
+          }
+        }
+      };
+      const onCancel = () => {
+        cleanup();
+      };
+      window.addEventListener("pointermove", onMove);
+      window.addEventListener("pointerup", onUp);
+      window.addEventListener("pointercancel", onCancel);
+    },
+    [],
+  );
 
   useEffect(() => {
     setSelectedModel(defaultModel || "gemini/auto");
@@ -5822,6 +5917,7 @@ export function AssistantChatTab({
                     void handleSend(text, { targetThreadOverride: tid });
                   }}
                   onPreview={handlePreview}
+                  onImageContextMenu={handleImageContextMenu}
                   onRegenerate={handleRegenerate}
                   onReusePrompt={handleReusePrompt}
                   onRetrySend={(failedMsg) => {
@@ -5959,6 +6055,7 @@ export function AssistantChatTab({
                           key={`live-${att.relativePath}-${idx}`}
                           att={att}
                           onPreview={handlePreview}
+                          onImageContextMenu={handleImageContextMenu}
                         />
                       ))}
                     </div>
@@ -6261,7 +6358,7 @@ export function AssistantChatTab({
                     </div>
                   )}
                   <div
-                    className={`chat-composer-card${activeQueueItems.length > 0 ? " has-queue" : ""}${showProjectContextBar ? " has-top-bar" : ""}${isThreadDropOver ? " is-thread-drop-over" : ""}`}
+                    className={`chat-composer-card${activeQueueItems.length > 0 ? " has-queue" : ""}${showProjectContextBar ? " has-top-bar" : ""}${isThreadDropOver || isFileDropOver ? " is-thread-drop-over" : ""}`}
                   >
             {isThreadDropOver && (
               <div className="chat-thread-drop-banner">
@@ -6271,6 +6368,12 @@ export function AssistantChatTab({
                     ? "Thả để đính kèm ngữ cảnh cuộc trò chuyện này"
                     : "Drop to attach this conversation as context"}
                 </span>
+              </div>
+            )}
+            {isFileDropOver && pointerDraggedFile && (
+              <div className="chat-thread-drop-banner">
+                <FileTypeIcon name={pointerDraggedFile.name} size={13} />
+                <span className="mono">@{pointerDraggedFile.path}</span>
               </div>
             )}
             {(pendingQuotes.length > 0 ||
@@ -6883,6 +6986,8 @@ export function AssistantChatTab({
                   el.focus();
                 }, 0);
               }}
+              onStartFileDrag={handleStartRightPaneFileDrag}
+              suppressClickAfterDragRef={suppressNextFileDragClickRef}
               onAskAi={(promptText) => {
                 setSidePaneFullView(false);
                 setComposerText((prev) => {
@@ -7248,23 +7353,43 @@ export function AssistantChatTab({
         </div>
       )}
 
-      {/* Lightbox phóng to ảnh */}
-      {lightbox && (
-        <div className="chat-lightbox" onClick={() => setLightbox(null)}>
-          <div className="chat-lightbox-inner" onClick={(e) => e.stopPropagation()}>
-            <button
-              type="button"
-              className="btn chat-lightbox-close"
-              onClick={() => setLightbox(null)}
-            >
-              <X size={16} />
-            </button>
-            <img src={lightbox.url} alt={lightbox.name} className="chat-lightbox-img" />
-            <div className="mono chat-muted" style={{ fontSize: 12, textAlign: "center" }}>
-              {lightbox.name}
-            </div>
-          </div>
+      {/* Ghost badge nổi khi đang kéo tệp từ Right Tab thả vào khung chat */}
+      {pointerDraggedFile && (
+        <div
+          className="chat-thread-drag-ghost"
+          style={{
+            left: pointerDraggedFile.x + 12,
+            top: pointerDraggedFile.y + 12,
+          }}
+        >
+          <FileTypeIcon name={pointerDraggedFile.name} size={13} />
+          <span className="mono">@{pointerDraggedFile.name}</span>
         </div>
+      )}
+
+      {/* Context menu chuột phải cho ảnh thu nhỏ */}
+      {imgCtxMenu && (
+        <ImageContextMenu
+          x={imgCtxMenu.x}
+          y={imgCtxMenu.y}
+          url={imgCtxMenu.url}
+          name={imgCtxMenu.name}
+          isVi={isVi}
+          onClose={() => setImgCtxMenu(null)}
+          onOpenPreview={() => handlePreview(imgCtxMenu.url, imgCtxMenu.name)}
+          notify={notify}
+        />
+      )}
+
+      {/* Lightbox phóng to ảnh tối giản (native <dialog>, chủ yếu icon buttons) */}
+      {lightbox && (
+        <ImageLightbox
+          url={lightbox.url}
+          name={lightbox.name}
+          isVi={isVi}
+          onClose={() => setLightbox(null)}
+          notify={notify}
+        />
       )}
     </div>
   );

@@ -1456,6 +1456,220 @@ pub async fn admin_project_file_raw(
         .into_response()
 }
 
+fn strip_windows_verbatim_prefix(path: &str) -> String {
+    path.strip_prefix(r"\\?\UNC\")
+        .map(|rest| format!(r"\\{rest}"))
+        .or_else(|| path.strip_prefix(r"\\?\").map(str::to_string))
+        .unwrap_or_else(|| path.to_string())
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn build_editor_uri(kind: &str, clean_path: &str, line: Option<u32>) -> Option<String> {
+    let scheme = match kind {
+        "vscode" => "vscode",
+        "cursor" => "cursor",
+        _ => return None,
+    };
+    let normalized = clean_path.replace('\\', "/");
+    let mut encoded = String::with_capacity(normalized.len() + 16);
+    for (idx, b) in normalized.bytes().enumerate() {
+        let is_drive_colon =
+            b == b':' && idx == 1 && normalized.as_bytes()[0].is_ascii_alphabetic();
+        let keep = b.is_ascii_alphanumeric()
+            || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~')
+            || is_drive_colon;
+        if keep {
+            encoded.push(b as char);
+        } else {
+            encoded.push_str(&format!("%{b:02X}"));
+        }
+    }
+    let path_with_slash = if encoded.starts_with('/') {
+        encoded
+    } else {
+        format!("/{encoded}")
+    };
+    let line_suffix = line
+        .filter(|l| *l > 0)
+        .map(|l| format!(":{l}"))
+        .unwrap_or_default();
+    Some(format!("{scheme}://file{path_with_slash}{line_suffix}"))
+}
+
+fn find_editor_executable_in_paths(names: &[&str], search_dirs: &[PathBuf]) -> Option<PathBuf> {
+    for dir in search_dirs {
+        for name in names {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn open_in_editor(kind: &str, target_path: &std::path::Path, line: Option<u32>) -> bool {
+    let raw_target = target_path.to_string_lossy();
+    let clean_target = strip_windows_verbatim_prefix(&raw_target);
+    let go_arg = line
+        .filter(|l| *l > 0)
+        .map(|l| format!("{clean_target}:{l}"));
+
+    #[cfg(target_os = "windows")]
+    {
+        let mut install_exes: Vec<PathBuf> = Vec::new();
+        let mut bin_dirs: Vec<PathBuf> = Vec::new();
+        let local_app_data = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+        let program_files = std::env::var_os("ProgramFiles").map(PathBuf::from);
+        let program_files_x86 = std::env::var_os("ProgramFiles(x86)").map(PathBuf::from);
+
+        let (exe_names, cli_names, app_rel, bin_rel) = match kind {
+            "vscode" => (
+                &["Code.exe"][..],
+                &["code.exe", "code.cmd", "code.bat"][..],
+                "Microsoft VS Code",
+                "Microsoft VS Code\\bin",
+            ),
+            "cursor" => (
+                &["Cursor.exe"][..],
+                &["cursor.exe", "cursor.cmd", "cursor.bat"][..],
+                "cursor",
+                "cursor\\resources\\app\\bin",
+            ),
+            _ => return false,
+        };
+
+        if let Some(ref base) = local_app_data {
+            install_exes.push(base.join("Programs").join(app_rel));
+            bin_dirs.push(base.join("Programs").join(bin_rel));
+            if kind == "cursor" {
+                install_exes.push(base.join("Programs").join("Cursor"));
+                bin_dirs.push(base.join("Programs").join("Cursor\\resources\\app\\bin"));
+            }
+        }
+        if let Some(ref base) = program_files {
+            install_exes.push(base.join(app_rel));
+            bin_dirs.push(base.join(bin_rel));
+            if kind == "cursor" {
+                install_exes.push(base.join("Cursor"));
+            }
+        }
+        if let Some(ref base) = program_files_x86 {
+            install_exes.push(base.join(app_rel));
+            bin_dirs.push(base.join(bin_rel));
+        }
+
+        // 1. Ưu tiên .exe cài đặt chuẩn (spawn trực tiếp, không qua cmd.exe).
+        if let Some(exe) = find_editor_executable_in_paths(exe_names, &install_exes) {
+            let mut cmd = hub_core::silent_command(exe);
+            if let Some(ref ga) = go_arg {
+                cmd.arg("-g").arg(ga);
+            } else {
+                cmd.arg(&clean_target);
+            }
+            if cmd.spawn().is_ok() {
+                return true;
+            }
+        }
+
+        // 2. Quét PATH (và bin chuẩn nếu thiếu trong PATH).
+        let mut path_dirs: Vec<PathBuf> = std::env::var_os("PATH")
+            .map(|val| std::env::split_paths(&val).collect())
+            .unwrap_or_default();
+        path_dirs.extend(bin_dirs);
+        if let Some(cli) = find_editor_executable_in_paths(cli_names, &path_dirs) {
+            let ext = cli
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let mut cmd = if ext == "cmd" || ext == "bat" {
+                let mut c = hub_core::silent_command("cmd");
+                c.arg("/C").arg(&cli);
+                c
+            } else {
+                hub_core::silent_command(&cli)
+            };
+            if let Some(ref ga) = go_arg {
+                cmd.arg("-g").arg(ga);
+            } else {
+                cmd.arg(&clean_target);
+            }
+            if cmd.spawn().is_ok() {
+                return true;
+            }
+        }
+
+        // 3. Fallback cuối qua protocol URI (`vscode://file/...` hoặc `cursor://file/...`).
+        if let Some(uri) = build_editor_uri(kind, &clean_target, line) {
+            if hub_core::silent_command("cmd")
+                .args(["/C", "start", "", &uri])
+                .spawn()
+                .is_ok()
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let (cli_name, app_name, bundle_bin_dir) = match kind {
+            "vscode" => (
+                "code",
+                "Visual Studio Code",
+                "/Applications/Visual Studio Code.app/Contents/Resources/app/bin",
+            ),
+            "cursor" => (
+                "cursor",
+                "Cursor",
+                "/Applications/Cursor.app/Contents/Resources/app/bin",
+            ),
+            _ => return false,
+        };
+        let mut cmd = hub_core::silent_command(cli_name);
+        if let Some(ref ga) = go_arg {
+            cmd.arg("-g").arg(ga);
+        } else {
+            cmd.arg(&clean_target);
+        }
+        if cmd.spawn().is_ok() {
+            return true;
+        }
+        if let Some(bundle_cli) =
+            find_editor_executable_in_paths(&[cli_name], &[PathBuf::from(bundle_bin_dir)])
+        {
+            let mut bcmd = hub_core::silent_command(bundle_cli);
+            if let Some(ref ga) = go_arg {
+                bcmd.arg("-g").arg(ga);
+            } else {
+                bcmd.arg(&clean_target);
+            }
+            if bcmd.spawn().is_ok() {
+                return true;
+            }
+        }
+        open_macos_app(app_name, &clean_target)
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let cli_name = match kind {
+            "vscode" => "code",
+            "cursor" => "cursor",
+            _ => return false,
+        };
+        let mut cmd = hub_core::silent_command(cli_name);
+        if let Some(ref ga) = go_arg {
+            cmd.arg("-g").arg(ga);
+        } else {
+            cmd.arg(&clean_target);
+        }
+        cmd.spawn().is_ok()
+    }
+}
+
 fn open_macos_app(app_name: &str, target: &str) -> bool {
     #[cfg(target_os = "macos")]
     {
@@ -1500,24 +1714,7 @@ pub async fn admin_project_open_ide(
     let kind = req.target.trim().to_ascii_lowercase();
 
     let spawn_ok = match kind.as_str() {
-        "vscode" => {
-            let mut cmd = hub_core::silent_command("code");
-            if let Some(line) = req.line.filter(|l| *l > 0) {
-                cmd.arg("-g").arg(format!("{target_str}:{line}"));
-            } else {
-                cmd.arg(&target_str);
-            }
-            cmd.spawn().is_ok() || open_macos_app("Visual Studio Code", &target_str)
-        }
-        "cursor" => {
-            let mut cmd = hub_core::silent_command("cursor");
-            if let Some(line) = req.line.filter(|l| *l > 0) {
-                cmd.arg("-g").arg(format!("{target_str}:{line}"));
-            } else {
-                cmd.arg(&target_str);
-            }
-            cmd.spawn().is_ok() || open_macos_app("Cursor", &target_str)
-        }
+        "vscode" | "cursor" => open_in_editor(&kind, &target_path, req.line),
         "finder" => {
             #[cfg(target_os = "macos")]
             {
@@ -1534,11 +1731,7 @@ pub async fn admin_project_open_ide(
             {
                 use std::os::windows::process::CommandExt;
                 // Windows canonicalize() trả về tiền tố verbatim `\\?\` khiến explorer.exe báo lỗi.
-                let clean = target_str
-                    .strip_prefix(r"\\?\UNC\")
-                    .map(|rest| format!(r"\\{rest}"))
-                    .or_else(|| target_str.strip_prefix(r"\\?\").map(str::to_string))
-                    .unwrap_or_else(|| target_str.clone());
+                let clean = strip_windows_verbatim_prefix(&target_str);
                 let mut cmd = hub_core::silent_command("explorer.exe");
                 if target_path.is_file() {
                     cmd.raw_arg(format!("/select,\"{clean}\""));
@@ -2462,5 +2655,57 @@ mod tests {
         assert!(!canon.join("notes").exists());
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn strip_windows_verbatim_prefix_handles_drive_and_unc() {
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"\\?\C:\Users\dev\DESIGN.md"),
+            r"C:\Users\dev\DESIGN.md"
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"\\?\UNC\server\share\file.rs"),
+            r"\\server\share\file.rs"
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix("/Users/dev/DESIGN.md"),
+            "/Users/dev/DESIGN.md"
+        );
+    }
+
+    #[test]
+    fn build_editor_uri_encodes_spaces_unicode_and_line() {
+        assert_eq!(
+            build_editor_uri("vscode", r"C:\My Projects\ghi chú.md", Some(42)).as_deref(),
+            Some("vscode://file/C:/My%20Projects/ghi%20ch%C3%BA.md:42")
+        );
+        assert_eq!(
+            build_editor_uri("cursor", "/Users/dev/app dir/main.rs", None).as_deref(),
+            Some("cursor://file/Users/dev/app%20dir/main.rs")
+        );
+        assert_eq!(build_editor_uri("finder", "/tmp/a.txt", None), None);
+    }
+
+    #[test]
+    fn find_editor_executable_prefers_exe_over_cmd_in_search_dirs() {
+        let dir = std::env::temp_dir().join(format!("codex-hub-editor-find-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).expect("mkdir");
+        let cmd_file = dir.join("code.cmd");
+        let exe_file = dir.join("code.exe");
+        fs::write(&cmd_file, "@echo off").expect("write cmd");
+        let found_cmd = find_editor_executable_in_paths(
+            &["code.exe", "code.cmd", "code.bat"],
+            std::slice::from_ref(&dir),
+        );
+        assert_eq!(found_cmd.as_deref(), Some(cmd_file.as_path()));
+
+        fs::write(&exe_file, "bin").expect("write exe");
+        let found_exe = find_editor_executable_in_paths(
+            &["code.exe", "code.cmd", "code.bat"],
+            std::slice::from_ref(&dir),
+        );
+        assert_eq!(found_exe.as_deref(), Some(exe_file.as_path()));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

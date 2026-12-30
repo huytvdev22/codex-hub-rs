@@ -624,13 +624,13 @@ pub fn build_local_tool_schemas(allow_exec_command: bool, include_tool_search: b
         tools.push(json!({
             "type": "function",
             "name": "tool_search",
-            "description": "Mở khóa các công cụ Deferred MCP theo tên server hoặc từ khóa capability tiếng Anh (1 server mỗi lần).",
+            "description": "Mở khóa các công cụ Deferred MCP theo tên server hoặc `<tên-server> <từ-khóa>` (vd `trello update`) để lọc chính xác khi server có nhiều công cụ.",
             "parameters": {
                 "type": "object",
                 "required": ["query"],
                 "properties": {
-                    "query": { "type": "string", "description": "Tên server (vd agent-desktop, canva) hoặc từ khóa tiếng Anh (vd desktop screenshot)." },
-                    "limit": { "type": "integer", "description": "Số tool tối đa muốn mở khóa (1..12)." }
+                    "query": { "type": "string", "description": "Tên server (vd agent-desktop, trello) hoặc `<server> <từ-khóa>` tiếng Anh (vd `trello update`, `desktop screenshot`)." },
+                    "limit": { "type": "integer", "description": "Số tool tối đa muốn mở khóa (1..24)." }
                 }
             }
         }));

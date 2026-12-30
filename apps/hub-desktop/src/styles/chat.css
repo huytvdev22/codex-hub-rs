@@ -1869,42 +1869,162 @@
   margin-top: 2px;
 }
 
-/* Lightbox */
-.chat-lightbox {
-  position: fixed;
-  inset: 0;
-  background: var(--bg-backdrop);
-  z-index: 120;
+/* Image Lightbox tối giản (native <dialog>, chủ yếu icon button) */
+dialog.img-lb-dialog {
+  padding: 0;
+  border: none;
+  background: transparent;
+  max-width: none;
+  max-height: none;
+  overflow: visible;
+  margin: auto;
+}
+
+dialog.img-lb-dialog:not([open]) {
+  display: none;
+}
+
+dialog.img-lb-dialog[open] {
   display: flex;
   align-items: center;
   justify-content: center;
-  padding: 24px;
 }
 
-.chat-lightbox-inner {
-  position: relative;
-  max-width: 92vw;
-  max-height: 90vh;
+dialog.img-lb-dialog:modal {
+  overscroll-behavior: contain;
+}
+
+dialog.img-lb-dialog::backdrop {
+  overflow: hidden;
+  overscroll-behavior: contain;
+  background: var(--bg-backdrop);
+  backdrop-filter: blur(4px);
+}
+
+.img-lb-modal {
+  width: min(94vw, 1240px);
+  height: min(88vh, 780px);
   display: flex;
   flex-direction: column;
-  gap: 8px;
-}
-
-.chat-lightbox-close {
-  position: absolute;
-  top: -12px;
-  right: -12px;
-  width: 32px;
-  height: 32px;
-  padding: 0;
-  border-radius: var(--radius-round);
-}
-
-.chat-lightbox-img {
-  max-width: 88vw;
-  max-height: 82vh;
   border-radius: var(--radius-md);
   border: 1px solid var(--border-heavy);
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-popover);
+  overflow: hidden;
+}
+
+.img-lb-toolbar {
+  min-height: 42px;
+  padding: 6px 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  background: var(--bg-code-head);
+  border-bottom: 1px solid var(--border-light);
+  flex-shrink: 0;
+}
+
+.img-lb-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.img-lb-title {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.img-lb-dims {
+  font-size: 11px;
+  color: var(--text-tertiary);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.img-lb-actions {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  flex-shrink: 0;
+}
+
+.img-lb-icon-btn {
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border-radius: var(--radius-xs);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-secondary);
+  display: inline-grid;
+  place-items: center;
+  cursor: pointer;
+  transition: all var(--duration-micro) var(--ease-enter);
+}
+
+.img-lb-icon-btn:hover {
+  background: var(--bg-control-hover);
+  border-color: var(--border-light);
+  color: var(--text-primary);
+}
+
+.img-lb-zoom-pct {
+  font-size: 11px;
+  min-width: 40px;
+  text-align: center;
+  color: var(--text-secondary);
+  user-select: none;
+}
+
+.img-lb-sep {
+  width: 1px;
+  height: 16px;
+  background: var(--border);
+  margin: 0 4px;
+}
+
+.img-lb-stage {
+  flex: 1;
+  position: relative;
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: grab;
+  user-select: none;
+  touch-action: none;
+  background-color: var(--bg-surface);
+  background-image: radial-gradient(color-mix(in srgb, var(--text-primary) 6%, transparent) 1px, transparent 1px);
+  background-size: 18px 18px;
+}
+
+.img-lb-stage.is-panning {
+  cursor: grabbing;
+}
+
+.img-lb-stage-inner {
+  transform-origin: center center;
+  transition: transform 80ms ease-out;
+}
+
+.img-lb-stage.is-panning .img-lb-stage-inner {
+  transition: none;
+}
+
+.img-lb-img {
+  display: block;
+  max-width: 88vw;
+  max-height: calc(88vh - 64px);
+  object-fit: contain;
+  border-radius: var(--radius-xs);
 }
 
 /* Markdown — WCAG AA trên cả Light & Dark */

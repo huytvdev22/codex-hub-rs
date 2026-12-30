@@ -331,6 +331,8 @@ export function WorkspaceSidePane({
   onClosePane,
   onAskAi,
   onMentionFileRef,
+  onStartFileDrag,
+  suppressClickAfterDragRef,
   onGitStatsChange,
   notify,
 }: {
@@ -354,6 +356,11 @@ export function WorkspaceSidePane({
   onClosePane: () => void;
   onAskAi: (promptText: string) => void;
   onMentionFileRef?: (refSpec: string) => void;
+  onStartFileDrag?: (
+    e: React.PointerEvent,
+    payload: { path: string; name: string; isDir?: boolean },
+  ) => void;
+  suppressClickAfterDragRef?: React.MutableRefObject<boolean>;
   onGitStatsChange?: (stats: {
     isGitRepo: boolean;
     dirtyCount: number;
@@ -1482,7 +1489,20 @@ export function WorkspaceSidePane({
                   role="tab"
                   aria-selected={isActive}
                   className="ws-tab-btn"
+                  onPointerDown={(e) => {
+                    if (tab.kind === "file" && tab.filePath) {
+                      onStartFileDrag?.(e, {
+                        path: tab.filePath,
+                        name: tab.title,
+                        isDir: false,
+                      });
+                    }
+                  }}
                   onClick={() => {
+                    if (suppressClickAfterDragRef?.current) {
+                      suppressClickAfterDragRef.current = false;
+                      return;
+                    }
                     setActiveTabId(tab.id);
                     if (project) {
                       if (tab.kind === "changes") void loadGitDiff(project.id);
@@ -1664,7 +1684,20 @@ export function WorkspaceSidePane({
                     key={entry.path}
                     type="button"
                     className="ws-home-result-row"
+                    onPointerDown={(e) => {
+                      if (!entry.isDir) {
+                        onStartFileDrag?.(e, {
+                          path: entry.path,
+                          name: entry.name,
+                          isDir: false,
+                        });
+                      }
+                    }}
                     onClick={() => {
+                      if (suppressClickAfterDragRef?.current) {
+                        suppressClickAfterDragRef.current = false;
+                        return;
+                      }
                       openFileTab(entry.path);
                       setHomeQuery("");
                     }}
@@ -1842,7 +1875,18 @@ export function WorkspaceSidePane({
                       style={{ paddingLeft: 10 + (isSearchMode ? 0 : entry.depth) * 14 }}
                       aria-expanded={entry.isDir ? isExpanded : undefined}
                       title={entry.path}
+                      onPointerDown={(e) => {
+                        onStartFileDrag?.(e, {
+                          path: entry.path,
+                          name: entry.name,
+                          isDir: entry.isDir,
+                        });
+                      }}
                       onClick={() => {
+                        if (suppressClickAfterDragRef?.current) {
+                          suppressClickAfterDragRef.current = false;
+                          return;
+                        }
                         if (entry.isDir) toggleDirExpanded(entry.path);
                         else openFileTab(entry.path);
                       }}

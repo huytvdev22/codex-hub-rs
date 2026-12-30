@@ -16,9 +16,11 @@ pub const MAX_MCP_TOOLS_PER_TURN: usize = 64;
 /// Ngưỡng tool mỗi MCP server để giữ eager; vượt quá sẽ tự động đưa vào `Deferred` (mở khóa qua `tool_search`).
 pub const EAGER_MCP_SERVER_MAX_TOOLS: usize = 8;
 /// Số tool tối đa lưu cache cho mỗi deferred server.
-pub const MAX_TOOLS_PER_DEFERRED_SERVER: usize = 80;
+pub const MAX_TOOLS_PER_DEFERRED_SERVER: usize = 120;
 /// Số tool tối đa mở khóa trong 1 lần gọi `tool_search`.
-pub const TOOL_SEARCH_MAX_UNLOCK: usize = 12;
+pub const TOOL_SEARCH_MAX_UNLOCK: usize = 24;
+/// Số tên tool chưa mở khóa tối đa liệt kê kèm trong thông báo trả về của `tool_search`.
+const TOOL_SEARCH_MAX_REMAINING_LIST: usize = 60;
 /// Timeout mặc định gọn khi discovery `tools/list` cho Assistant.
 pub const MCP_DISCOVERY_TIMEOUT_SECS: u64 = 5;
 
@@ -232,13 +234,27 @@ impl McpToolCatalog {
             );
         }
 
-        let mut scored: Vec<(i32, &str, &(Value, McpToolBinding))> = Vec::new();
+        let mut scored_exact: Vec<(i32, &str, &(Value, McpToolBinding))> = Vec::new();
+        let mut scored_strict: Vec<(i32, &str, &(Value, McpToolBinding))> = Vec::new();
+        let mut scored_server_fallback: Vec<(i32, &str, &(Value, McpToolBinding))> = Vec::new();
+        let mut already_unlocked_server_matched = false;
+
         for (srv_name, entries) in &self.deferred_server_tools {
             let srv_norm = srv_name.to_ascii_lowercase().replace('-', "_");
+            let srv_tokens: Vec<&str> = srv_norm
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .filter(|t| !t.is_empty())
+                .collect();
             let srv_exact = srv_norm == q_norm
                 || format!("mcp__{srv_norm}") == q_norm
                 || srv_norm.contains(&q_norm)
                 || q_norm.contains(&srv_norm);
+            let non_server_tokens: Vec<&str> = q_tokens
+                .iter()
+                .map(String::as_str)
+                .filter(|tok| !srv_tokens.contains(tok) && !srv_norm.contains(tok))
+                .collect();
+            let has_kw_filter = !non_server_tokens.is_empty();
             let srv_token_hits = q_tokens
                 .iter()
                 .filter(|tok| srv_norm.contains(tok.as_str()))
@@ -250,25 +266,67 @@ impl McpToolCatalog {
                     continue;
                 };
                 if self.bindings.contains_key(wire_name) {
+                    if srv_exact || srv_token_hits > 0 {
+                        already_unlocked_server_matched = true;
+                    }
                     continue;
                 }
                 let t_norm = binding.tool_name.to_ascii_lowercase().replace('-', "_");
+                let w_norm = wire_name.to_ascii_lowercase().replace('-', "_");
                 let desc_norm = binding.description.to_ascii_lowercase();
-                let mut score = 0i32;
+
+                if t_norm == q_norm || w_norm == q_norm {
+                    scored_exact.push((1000, srv_name.as_str(), entry));
+                    continue;
+                }
+
+                let mut kw_score = 0i32;
+                let kw_tokens = if has_kw_filter {
+                    &non_server_tokens
+                } else {
+                    &[] as &[&str]
+                };
+                for tok in kw_tokens {
+                    if t_norm == *tok || w_norm == *tok {
+                        kw_score += 50;
+                    } else if t_norm.contains(tok) {
+                        kw_score += 24;
+                    } else if desc_norm.contains(tok) {
+                        kw_score += 8;
+                    }
+                }
+                if !has_kw_filter && !srv_exact {
+                    for tok in &q_tokens {
+                        if t_norm == *tok || w_norm == *tok {
+                            kw_score += 50;
+                        } else if t_norm.contains(tok.as_str()) {
+                            kw_score += 20;
+                        } else if desc_norm.contains(tok.as_str()) {
+                            kw_score += 6;
+                        }
+                    }
+                }
+
+                let mut score = kw_score;
                 if srv_exact {
                     score += 40;
                 }
                 score += srv_token_hits * 12;
-                for tok in &q_tokens {
-                    if t_norm.contains(tok.as_str()) {
-                        score += 20;
-                    } else if desc_norm.contains(tok.as_str()) {
-                        score += 6;
+
+                // Khi user truyền `<server> <keyword>` (vd `trello update`), chỉ ưu tiên tool thật sự khớp keyword.
+                if has_kw_filter && (srv_exact || srv_token_hits > 0) {
+                    if kw_score > 0 {
+                        scored_strict.push((score, srv_name.as_str(), entry));
+                    } else {
+                        scored_server_fallback.push((score, srv_name.as_str(), entry));
                     }
+                    continue;
                 }
+
                 if score > 0 {
                     // Ưu tiên nhẹ các tool cốt lõi hay dùng khi mở khóa cả server.
                     if srv_exact
+                        && !has_kw_filter
                         && [
                             "screenshot",
                             "list_windows",
@@ -279,18 +337,74 @@ impl McpToolCatalog {
                             "snapshot",
                             "send",
                             "read",
+                            "update",
+                            "edit",
+                            "move",
+                            "create",
+                            "list",
+                            "get",
+                            "search",
+                            "comment",
                         ]
                         .iter()
                         .any(|kw| t_norm.contains(kw))
                     {
                         score += 8;
                     }
-                    scored.push((score, srv_name.as_str(), entry));
+                    scored_strict.push((score, srv_name.as_str(), entry));
                 }
             }
         }
 
+        let mut scored = if !scored_exact.is_empty() {
+            scored_exact
+        } else if !scored_strict.is_empty() {
+            scored_strict
+        } else {
+            scored_server_fallback
+        };
+
         if scored.is_empty() {
+            if already_unlocked_server_matched {
+                let mut remaining_same_server = Vec::new();
+                for (srv_name, entries) in &self.deferred_server_tools {
+                    let srv_norm = srv_name.to_ascii_lowercase().replace('-', "_");
+                    if srv_norm == q_norm
+                        || format!("mcp__{srv_norm}") == q_norm
+                        || srv_norm.contains(&q_norm)
+                        || q_norm.contains(&srv_norm)
+                    {
+                        for (schema, _) in entries {
+                            if let Some(wn) = schema.get("name").and_then(Value::as_str) {
+                                if !self.bindings.contains_key(wn) {
+                                    remaining_same_server.push(wn.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+                if !remaining_same_server.is_empty() {
+                    let preview: Vec<&str> = remaining_same_server
+                        .iter()
+                        .take(TOOL_SEARCH_MAX_REMAINING_LIST)
+                        .map(String::as_str)
+                        .collect();
+                    let extra = remaining_same_server.len().saturating_sub(preview.len());
+                    let suffix = if extra > 0 {
+                        format!(", ... (+{extra} more)")
+                    } else {
+                        String::new()
+                    };
+                    return (
+                        format!(
+                            "Các công cụ khớp trực tiếp \"{raw_q}\" đã được mở khóa từ trước.\nRemaining matching tools NOT yet loaded ({}): {}{suffix}. Call tool_search again with a specific keyword (e.g. \"<server> update\" or the exact tool name) to load them.",
+                            remaining_same_server.len(),
+                            preview.join(", ")
+                        ),
+                        Vec::new(),
+                    );
+                }
+            }
             let avail: Vec<String> = self
                 .deferred_servers
                 .iter()
@@ -315,30 +429,61 @@ impl McpToolCatalog {
         });
 
         let mut unlocked_names = Vec::new();
-        for (_, srv_name, (schema, binding)) in scored.into_iter().take(max_unlock) {
+        let mut remaining_names = Vec::new();
+        let mut primary_server: Option<String> = None;
+        for (idx, (_, srv_name, (schema, binding))) in scored.into_iter().enumerate() {
             let Some(wire_name) = schema.get("name").and_then(Value::as_str) else {
                 continue;
             };
             if self.bindings.contains_key(wire_name) {
                 continue;
             }
-            self.tools_json.push(schema.clone());
-            self.bindings.insert(wire_name.to_string(), binding.clone());
-            if !self
-                .active_servers
-                .iter()
-                .any(|s| s.eq_ignore_ascii_case(srv_name))
-            {
-                self.active_servers.push(srv_name.to_string());
+            if idx < max_unlock {
+                if primary_server.is_none() {
+                    primary_server = Some(srv_name.to_string());
+                }
+                self.tools_json.push(schema.clone());
+                self.bindings.insert(wire_name.to_string(), binding.clone());
+                if !self
+                    .active_servers
+                    .iter()
+                    .any(|s| s.eq_ignore_ascii_case(srv_name))
+                {
+                    self.active_servers.push(srv_name.to_string());
+                }
+                unlocked_names.push(wire_name.to_string());
+            } else {
+                remaining_names.push(wire_name.to_string());
             }
-            unlocked_names.push(wire_name.to_string());
         }
 
+        let remaining_hint = if !remaining_names.is_empty() {
+            let preview: Vec<&str> = remaining_names
+                .iter()
+                .take(TOOL_SEARCH_MAX_REMAINING_LIST)
+                .map(String::as_str)
+                .collect();
+            let extra = remaining_names.len().saturating_sub(preview.len());
+            let more_suffix = if extra > 0 {
+                format!(", ... (+{extra} more)")
+            } else {
+                String::new()
+            };
+            let example_srv = primary_server.as_deref().unwrap_or("<server>");
+            format!(
+                "\nRemaining matching tools NOT yet loaded ({}): {}{more_suffix}. Call tool_search again with a specific keyword (e.g. \"{example_srv} update\" or the exact tool name) to load them.",
+                remaining_names.len(),
+                preview.join(", ")
+            )
+        } else {
+            String::new()
+        };
+
         let msg = if unlocked_names.is_empty() {
-            format!("Các công cụ khớp \"{raw_q}\" đã được mở khóa từ trước.")
+            format!("Các công cụ khớp \"{raw_q}\" đã được mở khóa từ trước.{remaining_hint}")
         } else {
             format!(
-                "Tool search loaded these tools — they are now available (full inputSchema is in [TOOL DELTA] above; call directly by EXACT name without calling tools.describe): {}.",
+                "Tool search loaded these tools — they are now available (full inputSchema is in [TOOL DELTA] above; call directly by EXACT name without calling tools.describe): {}.{remaining_hint}",
                 unlocked_names.join(", ")
             )
         };
@@ -951,15 +1096,104 @@ mod tests {
 
         assert_eq!(catalog.deferred_namespaces(), vec!["mcp__agent-desktop"]);
         let (msg1, unlocked1) = catalog.unlock_tools_by_search("desktop screenshot", 4);
-        assert!(unlocked1.contains(&"mcp__agent-desktop__desktop_screenshot".to_string()));
+        assert_eq!(
+            unlocked1,
+            vec!["mcp__agent-desktop__desktop_screenshot".to_string()]
+        );
         assert!(msg1.contains("[TOOL DELTA]"));
         assert!(catalog
             .bindings
             .contains_key("mcp__agent-desktop__desktop_screenshot"));
 
-        // Mở khóa nốt bằng tên server
+        // Mở khóa nốt 9 tool còn lại bằng tên server
         let (_, unlocked2) = catalog.unlock_tools_by_search("agent_desktop", 12);
-        assert_eq!(unlocked2.len(), 6);
+        assert_eq!(unlocked2.len(), 9);
         assert!(catalog.deferred_namespaces().is_empty());
+    }
+
+    #[test]
+    fn tool_search_exposes_remaining_index_and_filters_trello_update_precisely() {
+        let mut catalog = McpToolCatalog::default();
+        let srv = McpServerConfig {
+            name: "trello".into(),
+            enabled: true,
+            transport: McpTransport::Stdio,
+            command: Some("trello-mcp".into()),
+            args: Vec::new(),
+            cwd: None,
+            url: None,
+            env: BTreeMap::new(),
+            headers: BTreeMap::new(),
+            bearer_token_env_var: None,
+            timeout_sec: Some(5),
+            policy: McpToolPolicy::Allow,
+            managed_by_hub: false,
+        };
+        let mut tool_names: Vec<String> = vec![
+            "add_card_to_list",
+            "add_comment",
+            "archive_board",
+            "get_card",
+            "list_boards",
+            "move_card",
+            "update_card_details",
+            "update_list",
+            "update_label",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        while tool_names.len() < 57 {
+            tool_names.push(format!("add_item_{:02}", tool_names.len()));
+        }
+        let entries: Vec<(Value, McpToolBinding)> = tool_names
+            .into_iter()
+            .map(|tool_name| {
+                let wire = make_wire_tool_name("trello", &tool_name);
+                let desc = format!("Trello tool {tool_name}");
+                (
+                    json!({
+                        "type": "function",
+                        "name": wire,
+                        "description": desc,
+                        "parameters": { "type": "object", "properties": {} }
+                    }),
+                    McpToolBinding {
+                        server: srv.clone(),
+                        tool_name,
+                        description: desc,
+                    },
+                )
+            })
+            .collect();
+        catalog.deferred_servers.push(srv);
+        catalog
+            .deferred_server_tools
+            .insert("trello".into(), entries);
+
+        let (msg1, unlocked1) = catalog.unlock_tools_by_search("mcp__trello", 24);
+        assert_eq!(unlocked1.len(), 24);
+        assert!(msg1.contains("Remaining matching tools NOT yet loaded (33)"));
+
+        // Kiểm tra lọc chính xác `trello update` chỉ lấy các tool `update_*`.
+        let mut catalog2 = catalog.clone();
+        catalog2.bindings.clear();
+        catalog2.tools_json.clear();
+        let (_, unlocked_upd) = catalog2.unlock_tools_by_search("trello update", 24);
+        assert!(unlocked_upd.contains(&"mcp__trello__update_card_details".to_string()));
+        assert!(unlocked_upd.contains(&"mcp__trello__update_list".to_string()));
+        assert!(unlocked_upd.contains(&"mcp__trello__update_label".to_string()));
+        assert!(!unlocked_upd.contains(&"mcp__trello__archive_board".to_string()));
+        assert!(!unlocked_upd.contains(&"mcp__trello__add_comment".to_string()));
+
+        // Kiểm tra tìm trực tiếp tên tool.
+        let mut catalog3 = catalog.clone();
+        catalog3.bindings.clear();
+        catalog3.tools_json.clear();
+        let (_, unlocked_exact) = catalog3.unlock_tools_by_search("update_card_details", 12);
+        assert_eq!(
+            unlocked_exact,
+            vec!["mcp__trello__update_card_details".to_string()]
+        );
     }
 }

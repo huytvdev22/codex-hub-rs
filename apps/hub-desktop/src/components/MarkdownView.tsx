@@ -1,9 +1,11 @@
-import { Fragment, memo, ReactNode, useEffect, useId, useMemo, useRef, useState } from "react";
+import { Fragment, memo, ReactNode, useEffect, useMemo, useState } from "react";
 import { createPortal } from "react-dom";
 import { Check, ChevronDown, ChevronRight, Copy, ImageOff, Maximize2, Minimize2, X } from "lucide-react";
 import { openExternalUrl } from "../lib/api";
 import { HighlightedCodeBlock, langToSampleFilename } from "../lib/codeHighlight";
+import { useI18n } from "../lib/i18n";
 import { FileTypeIcon } from "./FileTypeIcon";
+import { ImageContextMenu, ImageLightbox } from "./ImageLightbox";
 import { MermaidBlock } from "./MermaidBlock";
 
 export type ResolveImageSrcFn = (rawSrc: string) => Promise<string | null> | string | null;
@@ -179,15 +181,14 @@ function MarkdownImage({
   block?: boolean;
   resolveImageSrc?: ResolveImageSrcFn;
 }) {
+  const { lang } = useI18n();
+  const isVi = lang === "vi";
   const [resolvedUrl, setResolvedUrl] = useState<string | null>(() =>
     isSafeHref(src) ? src : null,
   );
   const [failed, setFailed] = useState(false);
   const [lightboxOpen, setLightboxOpen] = useState(false);
-  const dialogRef = useRef<HTMLDialogElement | null>(null);
-  const boxRef = useRef<HTMLDivElement | null>(null);
-  const pressedOutsideRef = useRef(false);
-  const labelId = useId();
+  const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number } | null>(null);
 
   useEffect(() => {
     setFailed(false);
@@ -225,22 +226,7 @@ function MarkdownImage({
     };
   }, [src, resolveImageSrc]);
 
-  useEffect(() => {
-    const dialog = dialogRef.current;
-    if (!dialog) return;
-    if (lightboxOpen) {
-      if (!dialog.open) dialog.showModal();
-    } else if (dialog.open) {
-      dialog.close();
-    }
-  }, [lightboxOpen]);
-
-  const isOutside = (ev: React.PointerEvent<HTMLDialogElement>) => {
-    const box = boxRef.current;
-    if (!box) return false;
-    const r = box.getBoundingClientRect();
-    return ev.clientX < r.left || ev.clientX > r.right || ev.clientY < r.top || ev.clientY > r.bottom;
-  };
+  const displayName = (alt || src.split(/[\\/]/).pop() || "image.png").trim();
 
   if (failed) {
     return (
@@ -261,14 +247,42 @@ function MarkdownImage({
 
   if (!block) {
     return (
-      <img
-        src={resolvedUrl}
-        alt={alt}
-        title={title}
-        loading="lazy"
-        className="md-inline-image"
-        onError={() => setFailed(true)}
-      />
+      <>
+        <img
+          src={resolvedUrl}
+          alt={alt}
+          title={title}
+          loading="lazy"
+          className="md-inline-image"
+          style={{ cursor: "zoom-in" }}
+          onClick={() => setLightboxOpen(true)}
+          onContextMenu={(ev) => {
+            ev.preventDefault();
+            ev.stopPropagation();
+            setCtxMenu({ x: ev.clientX, y: ev.clientY });
+          }}
+          onError={() => setFailed(true)}
+        />
+        {ctxMenu && (
+          <ImageContextMenu
+            x={ctxMenu.x}
+            y={ctxMenu.y}
+            url={resolvedUrl}
+            name={displayName}
+            isVi={isVi}
+            onClose={() => setCtxMenu(null)}
+            onOpenPreview={() => setLightboxOpen(true)}
+          />
+        )}
+        {lightboxOpen && (
+          <ImageLightbox
+            url={resolvedUrl}
+            name={displayName}
+            isVi={isVi}
+            onClose={() => setLightboxOpen(false)}
+          />
+        )}
+      </>
     );
   }
 
@@ -279,6 +293,11 @@ function MarkdownImage({
         className="md-image-btn"
         title={alt || src}
         onClick={() => setLightboxOpen(true)}
+        onContextMenu={(ev) => {
+          ev.preventDefault();
+          ev.stopPropagation();
+          setCtxMenu({ x: ev.clientX, y: ev.clientY });
+        }}
       >
         <img
           src={resolvedUrl}
@@ -290,46 +309,25 @@ function MarkdownImage({
         />
       </button>
       {alt && <figcaption className="md-image-caption">{alt}</figcaption>}
-      {lightboxOpen &&
-        createPortal(
-          <dialog
-            ref={dialogRef}
-            className="md-image-dialog"
-            aria-labelledby={labelId}
-            onClose={() => setLightboxOpen(false)}
-            onPointerDown={(ev) => {
-              pressedOutsideRef.current = isOutside(ev);
-            }}
-            onPointerUp={(ev) => {
-              if (pressedOutsideRef.current && isOutside(ev)) {
-                dialogRef.current?.close();
-              }
-              pressedOutsideRef.current = false;
-            }}
-            onContextMenu={(ev) => ev.preventDefault()}
-          >
-            <div ref={boxRef} className="md-image-modal" onClick={(ev) => ev.stopPropagation()}>
-              <div className="md-image-modal-head">
-                <h1 id={labelId} className="md-image-modal-title mono">
-                  {alt || src}
-                </h1>
-                <button
-                  type="button"
-                  className="md-table-expand-btn"
-                  aria-label="Đóng"
-                  onClick={() => dialogRef.current?.close()}
-                >
-                  <X size={13} />
-                  <span>Đóng</span>
-                </button>
-              </div>
-              <div className="md-image-modal-body">
-                <img src={resolvedUrl} alt={alt} className="md-image-modal-img" />
-              </div>
-            </div>
-          </dialog>,
-          document.body,
-        )}
+      {ctxMenu && (
+        <ImageContextMenu
+          x={ctxMenu.x}
+          y={ctxMenu.y}
+          url={resolvedUrl}
+          name={displayName}
+          isVi={isVi}
+          onClose={() => setCtxMenu(null)}
+          onOpenPreview={() => setLightboxOpen(true)}
+        />
+      )}
+      {lightboxOpen && (
+        <ImageLightbox
+          url={resolvedUrl}
+          name={displayName}
+          isVi={isVi}
+          onClose={() => setLightboxOpen(false)}
+        />
+      )}
     </figure>
   );
 }
