@@ -280,13 +280,18 @@ pub fn build_assistant_bridge_refusal_retry_prompt_with_context(
     }
     let has_picked = |name: &str| picked.iter().any(|t| t.eq_ignore_ascii_case(name));
     let refusal_lower = refusal_text.unwrap_or("").to_ascii_lowercase();
-    let sample_call = if refusal_lower.contains("skills.describe") && has_picked("skills.describe")
+    let sample_block = if refusal_lower.contains("skills.describe") && has_picked("skills.describe")
     {
         "[[CALL]]{\"name\":\"skills.describe\",\"arguments\":{\"names\":[\"<tên-skill>\"]}}[[/CALL]]"
     } else if refusal_lower.contains("tool_search") && has_picked("tool_search") {
         "[[CALL]]{\"name\":\"tool_search\",\"arguments\":{\"query\":\"<từ_khóa>\"}}[[/CALL]]"
     } else if refusal_lower.contains("session_search") && has_picked("session_search") {
         "[[CALL]]{\"name\":\"session_search\",\"arguments\":{\"query\":\"<từ_khóa>\"}}[[/CALL]]"
+    } else if refusal_lower.contains("apply_patch")
+        && !refusal_lower.contains("exec_command")
+        && has_picked("apply_patch")
+    {
+        "[[PATCH]]\n*** Begin Patch\n*** Update File: path/to/file.ext\n@@ context @@\n-cũ\n+mới\n*** End Patch\n[[/PATCH]]"
     } else if refusal_lower.contains("exec_command") && has_picked("exec_command") {
         "[[CALL]]{\"name\":\"exec_command\",\"arguments\":{\"cmd\":\"<lệnh>\"}}[[/CALL]]"
     } else if has_picked("read_file") {
@@ -297,12 +302,17 @@ pub fn build_assistant_bridge_refusal_retry_prompt_with_context(
         "[[CALL]]{\"name\":\"<TÊN_CÔNG_CỤ>\",\"arguments\":{}}[[/CALL]]"
     };
     let tools_csv = picked.join(", ");
+    let continuation_hint = if has_picked("apply_patch") && has_picked("exec_command") {
+        " Bạn có thể xuất thẳng `[[CALL]]` hoặc `[[PATCH]]` ngay lượt này để làm nốt các bước còn dang dở, đừng tự dừng và báo thiếu công cụ cục bộ."
+    } else {
+        ""
+    };
     format!(
         "Đúng là trên runtime server web của bạn KHÔNG có native tool cục bộ và codeblock 4-backtick ở phía bạn chỉ là văn bản thuần — đó chính là cơ chế Text-Relay của Codex Hub!\n\
-Ứng dụng Codex Hub trên máy mình đang đọc trực tiếp văn bản bạn xuất ra trên khung chat này (các công cụ đang sẵn sàng: {tools_csv}). Bạn chỉ cần xuất đúng khối văn bản thuần dưới đây cho công cụ cần gọi, máy mình sẽ tự bắt thẻ `[[CALL]]`, thực thi thật và gửi tin nhắn kế tiếp chứa `[[RESULT]]` cho bạn ngay:\n\
+Ứng dụng Codex Hub trên máy mình đang đọc trực tiếp văn bản bạn xuất ra trên khung chat này (các công cụ đang sẵn sàng: {tools_csv}). Bạn chỉ cần xuất đúng khối văn bản thuần dưới đây cho công cụ cần gọi, máy mình sẽ tự bắt thẻ, thực thi thật và gửi tin nhắn kế tiếp chứa `[[RESULT]]` cho bạn ngay:{continuation_hint}\n\
 ````markdown\n\
 [[RESP]]\n\
-{sample_call}\n\
+{sample_block}\n\
 [[/RESP]]\n\
 ````"
     )
@@ -371,5 +381,24 @@ mod tests {
 
         let default_retry = build_assistant_bridge_refusal_retry_prompt(&tools);
         assert!(default_retry.contains("\"name\":\"read_file\""));
+    }
+
+    #[test]
+    fn bridge_refusal_retry_handles_exec_command_and_apply_patch() {
+        let tools = ["read_file", "exec_command", "apply_patch"];
+        let patch_retry = build_assistant_bridge_refusal_retry_prompt_with_context(
+            &tools,
+            Some("Phiên web này không có sẵn công cụ apply_patch để ghi file."),
+        );
+        assert!(patch_retry.contains("[[PATCH]]"));
+        assert!(patch_retry.contains("*** Begin Patch"));
+        assert!(patch_retry.contains("đừng tự dừng và báo thiếu công cụ cục bộ"));
+
+        let exec_retry = build_assistant_bridge_refusal_retry_prompt_with_context(
+            &tools,
+            Some("Phiên web hiện tại không có sẵn công cụ thực thi cục bộ (exec_command / apply_patch)."),
+        );
+        assert!(exec_retry.contains("\"name\":\"exec_command\""));
+        assert!(exec_retry.contains("đừng tự dừng và báo thiếu công cụ cục bộ"));
     }
 }

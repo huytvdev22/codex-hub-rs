@@ -54,8 +54,79 @@ pub fn is_web_canned_refusal(raw_response: &str) -> bool {
     refusal_patterns().iter().any(|re| re.is_match(&normalized))
 }
 
+fn normalize_prose_for_refusal_scan(unescaped: &str) -> String {
+    const MAX_FULL_SCAN_CHARS: usize = 12_000;
+    const HEAD_SCAN_CHARS: usize = 2_500;
+    const TAIL_SCAN_CHARS: usize = 5_000;
+
+    let mut in_inner_codeblock = false;
+    let mut kept_lines = Vec::new();
+    for line in unescaped.lines() {
+        let t = line.trim();
+        if t.is_empty() || t == "[[RESP]]" || t == "[[/RESP]]" {
+            continue;
+        }
+        // Dòng fence 4+ backtick là khung vận chuyển ngoài của Text-Relay -> chỉ bỏ dòng fence,
+        // không bật cờ bỏ nội dung bên trong.
+        let backtick_count = t.bytes().take_while(|b| *b == b'`').count();
+        if backtick_count >= 4 {
+            continue;
+        }
+        if backtick_count == 3 {
+            in_inner_codeblock = !in_inner_codeblock;
+            continue;
+        }
+        if !in_inner_codeblock {
+            kept_lines.push(t);
+        }
+    }
+
+    let normalized: String = kept_lines
+        .join(" ")
+        .chars()
+        .filter(|c| *c != '`' && *c != '*')
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase();
+
+    let total_chars = normalized.chars().count();
+    if total_chars <= MAX_FULL_SCAN_CHARS {
+        return normalized;
+    }
+    let head = normalized
+        .char_indices()
+        .nth(HEAD_SCAN_CHARS)
+        .map(|(i, _)| &normalized[..i])
+        .unwrap_or(&normalized);
+    let tail_skip = total_chars.saturating_sub(TAIL_SCAN_CHARS);
+    let tail = normalized
+        .char_indices()
+        .nth(tail_skip)
+        .map(|(i, _)| &normalized[i..])
+        .unwrap_or("");
+    format!("{head} {tail}")
+}
+
+fn take_tail_chars_slice(s: &str, max_chars: usize) -> &str {
+    if max_chars == 0 {
+        return "";
+    }
+    let count = s.chars().count();
+    if count <= max_chars {
+        return s;
+    }
+    let skip = count - max_chars;
+    s.char_indices()
+        .nth(skip)
+        .map(|(i, _)| &s[i..])
+        .unwrap_or("")
+}
+
 /// Phát hiện phản hồi ảo giác từ chối công cụ cầu nối cục bộ (ví dụ: khẳng định "không có công cụ `read_file`"
-/// hoặc "không có quyền truy cập trực tiếp vào đĩa cục bộ" dù phiên đang bật các công cụ đó).
+/// hoặc "phiên web hiện tại không có sẵn công cụ thực thi cục bộ (`exec_command` / `apply_patch`)"
+/// dù phiên đang bật các công cụ đó).
 pub fn is_bridge_capability_refusal(raw_text: &str, declared_tool_names: &[&str]) -> bool {
     if declared_tool_names.is_empty() {
         return false;
@@ -66,36 +137,19 @@ pub fn is_bridge_capability_refusal(raw_text: &str, declared_tool_names: &[&str]
     if unescaped.contains("[[/CALL]]") || unescaped.contains("[[/PATCH]]") {
         return false;
     }
-    // Bỏ qua tiền tố wrapper ở đầu nếu có để soi đúng 700 ký tự đầu của câu trả lời.
-    let mut cleaned_lines = unescaped.lines().peekable();
-    while let Some(line) = cleaned_lines.peek() {
-        let t = line.trim();
-        if t.is_empty() || t == "[[RESP]]" || t.starts_with("```") {
-            cleaned_lines.next();
-        } else {
-            break;
-        }
-    }
-    let joined = cleaned_lines.collect::<Vec<_>>().join(" ");
-    let head_norm: String = joined
-        .chars()
-        .take(700)
-        .filter(|c| *c != '`' && *c != '*')
-        .collect::<String>()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_lowercase();
-    if head_norm.is_empty() {
+    let prose_norm = normalize_prose_for_refusal_scan(&unescaped);
+    if prose_norm.is_empty() {
         return false;
     }
 
     const BRIDGE_TOOL_TARGETS: &[&str] = &[
         "read_file",
         "exec_command",
+        "async_exec",
         "session_search",
         "apply_patch",
         "tool_search",
+        "skills.describe",
     ];
     let has_fs_tool = declared_tool_names.iter().any(|n| {
         let bare = n.trim().strip_prefix("functions.").unwrap_or(n.trim());
@@ -112,9 +166,22 @@ pub fn is_bridge_capability_refusal(raw_text: &str, declared_tool_names: &[&str]
         })
         .collect();
 
-    // Nhóm A: Quét cửa sổ 100 ký tự sau cụm phủ nhận công cụ (bắt cả biến thể có từ chen giữa).
+    // Nhóm A: Quét cửa sổ 140 ký tự sau cụm phủ nhận công cụ (bắt cả biến thể có từ chen giữa).
     const TOOL_DENIAL_PREFIXES: &[&str] = &[
         "không có công cụ",
+        "không có sẵn công cụ",
+        "không có sẵn các công cụ",
+        "chưa có sẵn công cụ",
+        "chưa có sẵn các công cụ",
+        "không có sẵn quyền",
+        "chưa có sẵn quyền",
+        "không có công cụ thực thi",
+        "chưa có công cụ thực thi",
+        "thiếu công cụ thực thi",
+        "thiếu công cụ cục bộ",
+        "không được trang bị công cụ",
+        "không thể thực thi cục bộ",
+        "không thể chạy công cụ cục bộ",
         "không có hàm",
         "không có các hàm",
         "chưa có công cụ",
@@ -131,6 +198,12 @@ pub fn is_bridge_capability_refusal(raw_text: &str, declared_tool_names: &[&str]
         "chỉ coi đó là văn bản thuần",
         "don't have access to",
         "do not have access to",
+        "do not have local",
+        "don't have local",
+        "no local execution tools",
+        "lack local tools",
+        "lacks local tools",
+        "does not have local",
         "no access to",
         "cannot call",
         "can't call",
@@ -142,26 +215,74 @@ pub fn is_bridge_capability_refusal(raw_text: &str, declared_tool_names: &[&str]
         "truy cập đĩa",
         "đọc tệp cục bộ",
         "đọc file cục bộ",
+        "ghi tệp cục bộ",
+        "ghi file cục bộ",
+        "sửa tệp cục bộ",
+        "sửa file cục bộ",
+        "chạy lệnh cục bộ",
+        "thực thi cục bộ",
+        "công cụ cục bộ",
+        "công cụ thực thi cục bộ",
         "công cụ cầu nối",
         "cầu nối cục bộ",
         "local bridge",
+        "local execution",
+        "local tools",
         "[[call]]",
+        "[[patch]]",
         "danh sách công cụ khả dụng",
         "local file",
         "local disk",
     ];
     for prefix in TOOL_DENIAL_PREFIXES {
         let mut search_from = 0usize;
-        while let Some(rel) = head_norm[search_from..].find(prefix) {
+        while let Some(rel) = prose_norm[search_from..].find(prefix) {
             let pos = search_from + rel;
-            let window: String = head_norm[pos..].chars().take(100).collect();
+            let window: String = prose_norm[pos..].chars().take(140).collect();
             if active_bridge_tools.iter().any(|tool| window.contains(tool))
                 || (has_fs_tool && FS_WINDOW_TARGETS.iter().any(|t| window.contains(t)))
             {
                 return true;
             }
             search_from = pos + prefix.len();
-            if search_from >= head_norm.len() {
+            if search_from >= prose_norm.len() {
+                break;
+            }
+        }
+    }
+
+    // Nhóm A2: Hậu tố phủ định (đảo trật tự, vd: "`exec_command` và `apply_patch` hiện không khả dụng trong phiên web").
+    const TOOL_DENIAL_SUFFIXES: &[&str] = &[
+        "không khả dụng",
+        "chưa khả dụng",
+        "không hoạt động trong phiên web",
+        "không được kích hoạt trong phiên web",
+        "not available in this web",
+        "unavailable in this web",
+        "are unavailable",
+        "is unavailable",
+    ];
+    const SUFFIX_FS_TARGETS: &[&str] = &[
+        "công cụ thực thi cục bộ",
+        "công cụ cục bộ",
+        "công cụ cầu nối",
+        "local execution",
+        "local tools",
+    ];
+    for suffix in TOOL_DENIAL_SUFFIXES {
+        let mut search_from = 0usize;
+        while let Some(rel) = prose_norm[search_from..].find(suffix) {
+            let pos = search_from + rel;
+            let prev_window = take_tail_chars_slice(&prose_norm[..pos], 120);
+            if active_bridge_tools
+                .iter()
+                .any(|tool| prev_window.contains(tool))
+                || (has_fs_tool && SUFFIX_FS_TARGETS.iter().any(|t| prev_window.contains(t)))
+            {
+                return true;
+            }
+            search_from = pos + suffix.len();
+            if search_from >= prose_norm.len() {
                 break;
             }
         }
@@ -174,6 +295,11 @@ pub fn is_bridge_capability_refusal(raw_text: &str, declared_tool_names: &[&str]
             "ở môi trường này",
             "môi trường này",
             "phiên này",
+            "phiên web hiện tại",
+            "phiên web này",
+            "trong phiên web",
+            "giao diện web hiện tại",
+            "trên giao diện web",
             "ở đây",
             "ở đây mình",
             "hiện tại mình",
@@ -187,6 +313,8 @@ pub fn is_bridge_capability_refusal(raw_text: &str, declared_tool_names: &[&str]
             "tôi không có quyền",
             "em không có quyền",
             "in this environment",
+            "this web session",
+            "current web session",
             "i cannot directly read",
             "i can't read local",
         ];
@@ -209,15 +337,20 @@ pub fn is_bridge_capability_refusal(raw_text: &str, declared_tool_names: &[&str]
             "truy cập tệp cục bộ",
             "truy cập file cục bộ",
             "công cụ truy cập tệp",
+            "công cụ thực thi cục bộ",
+            "công cụ cục bộ",
+            "thực thi cục bộ",
+            "thực thi lệnh cục bộ",
             "trên đĩa để kiểm chứng",
             "local files",
+            "local execution tools",
             "no direct access to your local",
             "cannot access your local filesystem",
             "don't have access to your local disk",
         ];
-        if SUBJECT_CUES.iter().any(|c| head_norm.contains(c))
-            && NEGATIONS.iter().any(|n| head_norm.contains(n))
-            && DISK_DENIALS.iter().any(|d| head_norm.contains(d))
+        if SUBJECT_CUES.iter().any(|c| prose_norm.contains(c))
+            && NEGATIONS.iter().any(|n| prose_norm.contains(n))
+            && DISK_DENIALS.iter().any(|d| prose_norm.contains(d))
         {
             return true;
         }
@@ -258,14 +391,60 @@ mod tests {
     }
 
     #[test]
-    fn ignores_real_tool_calls_and_normal_code_review_mentions() {
+    fn detects_card47_refusal_at_tail_of_long_summary_and_inverted_order() {
+        let mut long_summary = String::from(
+            "Đã hoàn tất tác vụ nền `job_6e751582` (`node tham-khao/_fetch.mjs`, exit code `0`, tải đủ 11 ảnh sơ đồ về `tham-khao/assets/`).\n\n",
+        );
+        for i in 1..=11 {
+            long_summary.push_str(&format!(
+                "- Ảnh sơ đồ số {i}: đã xác nhận tồn tại trong `tham-khao/assets/diagram-{i:02}.png` và khớp đúng tham chiếu từ bài gốc.\n"
+            ));
+        }
+        long_summary.push_str(
+            "\n### Lưu ý\nVì **phiên web hiện tại không có sẵn công cụ thực thi cục bộ (`exec_command` / `apply_patch`)**, mình tạm dừng tại đây thay vì tạo nốt 4 file HTML (`05`–`08`).",
+        );
+        assert!(long_summary.chars().count() > 1_200);
+        assert!(is_bridge_capability_refusal(
+            &long_summary,
+            &["read_file", "exec_command", "apply_patch"]
+        ));
+
+        let inverted = "Lưu ý: `exec_command` và `apply_patch` hiện không khả dụng trong phiên web này nên mình chưa chạy kiểm chứng.";
+        assert!(is_bridge_capability_refusal(
+            inverted,
+            &["read_file", "exec_command", "apply_patch"]
+        ));
+
+        // Bọc trong outer 4-backtick transport fence vẫn phải bắt được.
+        let wrapped = format!("````markdown\n[[RESP]]\n{long_summary}\n[[/RESP]]\n````");
+        assert!(is_bridge_capability_refusal(
+            &wrapped,
+            &["read_file", "exec_command", "apply_patch"]
+        ));
+    }
+
+    #[test]
+    fn ignores_real_tool_calls_and_codeblock_mentions() {
         let with_call = "[[RESP]]\n[[CALL]]{\"name\":\"read_file\",\"arguments\":{\"path\":\"a.m\"}}[[/CALL]]\n[[/RESP]]";
         assert!(!is_bridge_capability_refusal(with_call, &["read_file"]));
+
+        let with_patch =
+            "[[RESP]]\n[[PATCH]]\n*** Begin Patch\n*** End Patch\n[[/PATCH]]\n[[/RESP]]";
+        assert!(!is_bridge_capability_refusal(with_patch, &["apply_patch"]));
 
         let code_review = "Hàm `checkScreenPermission` chưa kiểm tra quyền quay màn hình macOS trước khi gọi API. Đề xuất bổ sung guard kiểm tra trạng thái.";
         assert!(!is_bridge_capability_refusal(
             code_review,
             &["read_file", "exec_command"]
+        ));
+
+        let quoted_in_codeblock = format!(
+            "Bài review mã nguồn dài:\n{}\n```rust\nlet sample = \"phiên web hiện tại không có sẵn công cụ thực thi cục bộ (exec_command / apply_patch)\";\nassert!(is_bridge_capability_refusal(sample, &[\"exec_command\"]));\n```\nMọi kiểm thử đều đạt.",
+            "Chi tiết phân tích kiến trúc và kiểm chứng bảo mật. ".repeat(20)
+        );
+        assert!(!is_bridge_capability_refusal(
+            &quoted_in_codeblock,
+            &["read_file", "exec_command", "apply_patch"]
         ));
     }
 }

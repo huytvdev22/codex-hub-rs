@@ -839,7 +839,14 @@ impl AssistantPromptCompiler {
                             .map(str::trim)
                             .filter(|s| !s.is_empty())
                         {
-                            let bridge_reminder = if input.has_tool_executor && has_any_tools {
+                            let bridge_reminder = if input.has_tool_executor
+                                && has_coding_tools
+                                && has_apply_patch
+                            {
+                                "\n\n(Gợi ý công cụ Codex Hub: Bạn ĐANG có đầy đủ cầu nối Text-Relay cục bộ (`exec_command`, `apply_patch` qua `[[PATCH]]`, `read_file`, `session_search`, …) hoạt động trực tiếp trên máy mình trong phiên này — không tự kết luận phiên web thiếu công cụ cục bộ. Cứ gửi `[[CALL]]` hoặc `[[PATCH]]` bên trong codeblock 4-backtick ````markdown chứa `[[RESP]]...[[/RESP]]` để ứng dụng thực thi thật và trả `[[RESULT]]` ngay lượt kế tiếp.)"
+                            } else if input.has_tool_executor && has_coding_tools {
+                                "\n\n(Gợi ý công cụ Codex Hub: Bạn ĐANG có sẵn `exec_command`, `read_file` và `session_search` hoạt động trực tiếp qua cầu nối Text-Relay trong phiên này — không tự kết luận phiên web thiếu công cụ cục bộ. Cứ gửi `[[CALL]]` bên trong codeblock 4-backtick ````markdown chứa `[[RESP]]...[[/RESP]]` để ứng dụng thực thi thật và trả `[[RESULT]]` ngay lượt kế tiếp.)"
+                            } else if input.has_tool_executor && has_any_tools {
                                 "\n\n(Gợi ý công cụ Codex Hub: Bạn ĐANG có sẵn `read_file` và `session_search` hoạt động trực tiếp trong phiên này. Nếu cần đối chiếu mã nguồn hoặc lịch sử gốc trên máy mình trước khi kết luận, hãy gửi `[[CALL]]{\"name\":\"read_file\",\"arguments\":{\"path\":\"...\"}}[[/CALL]]` bên trong codeblock 4-backtick ````markdown chứa `[[RESP]]...[[/RESP]]` — ứng dụng sẽ trả nội dung tệp thật trong `[[RESULT]]` ngay lượt kế tiếp.)"
                             } else {
                                 ""
@@ -1869,6 +1876,46 @@ mod tests {
             .find("(Gợi ý công cụ Codex Hub:")
             .expect("missing bridge reminder");
         assert!(followup_pos < bridge_pos);
+    }
+
+    #[test]
+    fn handoff_with_full_coding_tools_reminds_exec_and_apply_patch_relay() {
+        let mut req = base_req();
+        req.tools.push(fn_tool(
+            "exec_command",
+            "Run shell command",
+            json!({"type": "object", "properties": {"cmd": {"type": "string"}}}),
+        ));
+        req.tools.push(fn_tool(
+            "apply_patch",
+            "Patch files",
+            json!({"type": "object", "properties": {"patch": {"type": "string"}}}),
+        ));
+        req.tools.push(fn_tool(
+            "read_file",
+            "Read a file",
+            json!({"type": "object", "properties": {"path": {"type": "string"}}}),
+        ));
+        req.prior_history = vec![NormalizedTurn {
+            id: Some("1".into()),
+            role: NormalizedTurnRole::User,
+            content: "Tạo chuỗi file HTML".into(),
+            tool_name: None,
+            call_id: None,
+            is_user_text: true,
+        }];
+        req.latest_user_instruction = Some("Làm tiếp 4 file còn lại.".into());
+        req.handoff_context_summary = Some("FORKED_FROM desk_origin".into());
+
+        let input = AssistantPromptCompileInput::new(&req, true);
+        let out = AssistantPromptCompiler::compile(&input);
+
+        assert!(out.final_prompt.contains("(Gợi ý công cụ Codex Hub:"));
+        assert!(out.final_prompt.contains("`exec_command`"));
+        assert!(out.final_prompt.contains("`apply_patch` qua `[[PATCH]]`"));
+        assert!(out
+            .final_prompt
+            .contains("không tự kết luận phiên web thiếu công cụ cục bộ"));
     }
 
     #[test]

@@ -1088,8 +1088,12 @@ impl AsyncExecManager {
         };
 
         let dispatched_job_ids: Vec<String> = batch_records.iter().map(|r| r.id.clone()).collect();
-        let callback_prompt =
-            build_async_callback_prompt(&batch_records, &still_running_jobs, &continuation);
+        let callback_prompt = build_async_callback_prompt(
+            &batch_records,
+            &still_running_jobs,
+            &continuation,
+            ctx.allow_exec,
+        );
         let focus_text = if still_running_jobs.is_empty() {
             if batch_records.len() == 1 {
                 format!(
@@ -1181,6 +1185,7 @@ fn build_async_callback_prompt(
     batch_records: &[AsyncJobRecord],
     still_running_jobs: &[AsyncJobRecord],
     continuation: &TaskContinuationContext,
+    allow_exec: bool,
 ) -> String {
     let per_job_budget = if batch_records.is_empty() {
         MAX_OUTPUT_TAIL_CHARS
@@ -1260,17 +1265,36 @@ fn build_async_callback_prompt(
         ));
     }
 
+    let relay_note = if allow_exec {
+        "Lưu ý cầu nối Text-Relay: Cầu nối cục bộ của Codex Hub **vẫn đang mở trực tiếp** trong lượt tiếp nối này (có sẵn `exec_command`, `apply_patch` qua `[[PATCH]]`, `read_file`, `async_exec`, MCP…). **TUYỆT ĐỐI KHÔNG** tự kết luận \"phiên web không có sẵn công cụ thực thi cục bộ\" hay dừng giữa chừng."
+    } else {
+        "Lưu ý cầu nối Text-Relay: Cầu nối cục bộ của Codex Hub cho các công cụ khả dụng (`read_file`, MCP…) **vẫn đang hoạt động trực tiếp** trong lượt tiếp nối này qua thẻ `[[CALL]]`."
+    };
+
     let has_goal = !continuation.original_goal.trim().is_empty();
     let instruction = if still_running_jobs.is_empty() {
         if has_goal {
-            "Đây là tín hiệu hệ thống tiếp nối kế hoạch gốc (không hiển thị như tin nhắn người dùng). Toàn bộ tác vụ nền đã hoàn tất — hãy đối chiếu `[MỤC TIÊU ĐANG LÀM]` và checklist phía trên để:\n1. Thực hiện nốt mọi bước hậu xử lý còn dang dở (ví dụ: gửi thông báo, cập nhật tệp, chạy kiểm chứng) bằng công cụ phù hợp nếu còn.\n2. Cập nhật checklist `[[STEP]]` đầy đủ và viết **một phản hồi tổng kết trọn vẹn, mạch lạc đáp ứng toàn bộ yêu cầu ban đầu** của người dùng bằng tiếng Việt tự nhiên (không lặp lại khung thô `[TÍN HIỆU TIẾP NỐI ...]`)."
+            format!(
+                "Đây là tín hiệu hệ thống tiếp nối kế hoạch gốc (không hiển thị như tin nhắn người dùng). Toàn bộ tác vụ nền đã hoàn tất — hãy đối chiếu `[MỤC TIÊU ĐANG LÀM]` và checklist phía trên:\n\
+{relay_note}\n\
+- **Nếu còn bước dang dở cần thao tác trên máy** (tạo/sửa tệp, chạy lệnh kiểm chứng, gửi thông báo…): **xuất ngay `[[CALL]]` / `[[PATCH]]`** (kèm cập nhật `[[STEP]]`) bên trong đúng 1 codeblock 4-backtick ```` ```markdown ```` chứa `[[RESP]]...[[/RESP]]` để máy chạy hộ ngay lượt kế tiếp — **KHÔNG** viết bài tổng kết kết thúc sớm khi còn việc chưa làm xong.\n\
+- **Chỉ khi toàn bộ mục tiêu gốc và kiểm chứng đã hoàn tất**: cập nhật `[[STEP]]` đầy đủ và viết **một phản hồi tổng kết trọn vẹn, mạch lạc đáp ứng toàn bộ yêu cầu ban đầu** của người dùng bằng tiếng Việt tự nhiên (không lặp lại khung thô `[TÍN HIỆU TIẾP NỐI ...]`)."
+            )
         } else {
-            "Đây là tín hiệu hệ thống xử lý ngầm (không hiển thị như tin nhắn của người dùng). Hãy tổng hợp gọn gàng và mạch lạc kết quả của toàn bộ tác vụ nền trên bằng tiếng Việt tự nhiên, không lặp lại khung thô `[TÍN HIỆU TIẾP NỐI ...]`."
+            format!(
+                "Đây là tín hiệu hệ thống xử lý ngầm (không hiển thị như tin nhắn của người dùng).\n\
+{relay_note}\n\
+Nếu còn bước thao tác tiếp theo trên máy thì gọi ngay `[[CALL]]` / `[[PATCH]]` trong codeblock 4-backtick ```` ```markdown ```` chứa `[[RESP]]...[[/RESP]]`; nếu đã xong hết thì tổng hợp gọn gàng và mạch lạc kết quả của toàn bộ tác vụ nền trên bằng tiếng Việt tự nhiên, không lặp lại khung thô `[TÍN HIỆU TIẾP NỐI ...]`."
+            )
         }
     } else {
-        "Đây là cập nhật sớm từ hệ thống (chưa phải tất cả tác vụ nền đều xong — có job lỗi/timeout hoặc bật `notify_each`). Hãy báo rõ trạng thái/vướng mắc của job vừa kết thúc, nhắc còn tác vụ nào đang chạy nền, và tiếp tục xử lý hoặc đề xuất bước khắc phục theo `[MỤC TIÊU ĐANG LÀM]` (không lặp lại khung thô `[CẬP NHẬT TÁC VỤ NỀN ...]`)."
+        format!(
+            "Đây là cập nhật sớm từ hệ thống (chưa phải tất cả tác vụ nền đều xong — có job lỗi/timeout hoặc bật `notify_each`).\n\
+{relay_note}\n\
+Hãy báo rõ trạng thái/vướng mắc của job vừa kết thúc, nhắc còn tác vụ nào đang chạy nền, và tiếp tục xử lý hoặc đề xuất bước khắc phục theo `[MỤC TIÊU ĐANG LÀM]` (không lặp lại khung thô `[CẬP NHẬT TÁC VỤ NỀN ...]`)."
+        )
     };
-    sections.push(instruction.to_string());
+    sections.push(instruction);
     sections.join("\n\n")
 }
 
@@ -1865,5 +1889,45 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 0);
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn build_async_callback_prompt_preserves_text_relay_context_for_both_exec_modes() {
+        let rec = AsyncJobRecord {
+            id: "job_6e751582".into(),
+            thread_id: "assistant:desk_test".into(),
+            cmd: "node tham-khao/_fetch.mjs".into(),
+            workdir: "/tmp/demo".into(),
+            status: AsyncJobStatus::Completed,
+            pid: None,
+            exit_code: Some(0),
+            output_tail: "Fetched 11 diagram images".into(),
+            started_at_ms: 1000,
+            finished_at_ms: Some(4500),
+            elapsed_ms: Some(3500),
+            origin_turn_id: "turn_1".into(),
+            purpose: Some("Tải 11 ảnh sơ đồ".into()),
+            notify_each: false,
+            timeout_secs: 600,
+        };
+        let cont = TaskContinuationContext {
+            origin_turn_id: "turn_1".into(),
+            original_goal: "Sinh đủ 8 file HTML và kiểm chứng link/img".into(),
+            checklist_steps: Vec::new(),
+            reasoning_effort: None,
+            origin_message_id: None,
+        };
+
+        let with_exec = build_async_callback_prompt(std::slice::from_ref(&rec), &[], &cont, true);
+        assert!(with_exec.contains("Lưu ý cầu nối Text-Relay"));
+        assert!(with_exec.contains("exec_command"));
+        assert!(with_exec.contains("apply_patch"));
+        assert!(with_exec.contains("[[PATCH]]"));
+        assert!(with_exec.contains("KHÔNG** viết bài tổng kết kết thúc sớm"));
+
+        let safe_mode = build_async_callback_prompt(&[rec], &[], &cont, false);
+        assert!(safe_mode.contains("Lưu ý cầu nối Text-Relay"));
+        assert!(safe_mode.contains("read_file"));
+        assert!(!safe_mode.contains("có sẵn `exec_command`"));
     }
 }
