@@ -559,6 +559,40 @@ impl CdpPageSession {
         Ok(())
     }
 
+    /// Chặn tải xuống tự động trên backend Native WebView.
+    pub async fn webview_block_downloads(&self) -> Result<(), HubError> {
+        if let PageBackend::Webview { page, .. } = &self.backend {
+            return page.block_downloads().await;
+        }
+        Ok(())
+    }
+
+    /// Cho phép tải xuống vào thư mục tạm `dir` trên backend Native WebView.
+    pub async fn webview_allow_downloads_to(&self, dir: &std::path::Path) -> Result<(), HubError> {
+        if let PageBackend::Webview { page, .. } = &self.backend {
+            return page.allow_downloads_to(dir).await;
+        }
+        Ok(())
+    }
+
+    /// Lấy đường dẫn tệp tải xuống vừa hoàn tất trên backend Native WebView.
+    pub async fn webview_take_completed_download(
+        &self,
+    ) -> Result<Option<std::path::PathBuf>, HubError> {
+        if let PageBackend::Webview { page, .. } = &self.backend {
+            return page.take_completed_download().await;
+        }
+        Ok(None)
+    }
+
+    /// Kiểm tra hook `on_download` trên Native WebView đã nhận sự kiện bắt đầu tải hay chưa.
+    pub async fn webview_has_download_started(&self) -> Result<bool, HubError> {
+        if let PageBackend::Webview { page, .. } = &self.backend {
+            return page.has_download_started().await;
+        }
+        Ok(false)
+    }
+
     /// Đăng ký lắng nghe sự kiện CDP từ kết nối gốc (với Native WebView trả kênh rỗng).
     pub fn subscribe_events(&self) -> broadcast::Receiver<CdpEvent> {
         match &self.backend {

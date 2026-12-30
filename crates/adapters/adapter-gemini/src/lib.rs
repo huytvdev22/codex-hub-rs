@@ -1332,12 +1332,17 @@ mod tests {
             .expect("nav");
         let driver = HumanInteractionDriver::new(HumanInteractionProfileName::Instant);
         let started = Instant::now();
+        let app_url = format!("{base_url}/app");
         let err = image::submit_image_prompt(
             &session,
             &driver,
-            0,
-            0,
-            &format!("{base_url}/app"),
+            "test-profile",
+            "Tạo ảnh test",
+            image::ImageSubmitBaseline {
+                img_count: 0,
+                response_count: 0,
+                url: &app_url,
+            },
             Duration::from_millis(2_600),
         )
         .await

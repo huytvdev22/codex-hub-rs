@@ -7,6 +7,8 @@
  * - Sanitize SVG qua `DOMParser` (không dùng `dangerouslySetInnerHTML`).
  */
 
+import { saveBlobWithDesktopDialog } from "./imageActions";
+
 type MermaidApi = typeof import("mermaid").default;
 
 export interface MermaidThemeContext {
@@ -483,15 +485,7 @@ function buildStandaloneSvgString(svgString: string, bgHex?: string): string {
 }
 
 function triggerBlobDownload(blob: Blob, filename: string): void {
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  // Trì hoãn thu hồi URL để WKWebView / WebView2 kịp tải xong tệp.
-  window.setTimeout(() => URL.revokeObjectURL(url), 1500);
+  void saveBlobWithDesktopDialog(blob, filename, "Chọn nơi lưu biểu đồ");
 }
 
 export function downloadMermaidSvg(svgString: string, filename: string, bgHex?: string): void {

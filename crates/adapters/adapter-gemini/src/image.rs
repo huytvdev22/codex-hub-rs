@@ -1,11 +1,10 @@
 //! Hiện thực `ImageGenerationProvider` trên Google Gemini Web (`Create image` / `Tạo hình ảnh`).
 
 use crate::selectors::{
-    GEMINI_ANY_FILE_INPUT, GEMINI_ASPECT_RATIO_CHIP, GEMINI_ASSISTANT_RESPONSE,
-    GEMINI_COMPANION_RADIO_ITEM, GEMINI_COMPOSER, GEMINI_CREATE_IMAGE_MENU_ITEM,
-    GEMINI_DESELECT_IMAGES_CHIP, GEMINI_DOWNLOAD_FULL_SIZE_BUTTON, GEMINI_ERROR_BANNER,
-    GEMINI_GENERATED_IMAGE, GEMINI_GENERATION_PENDING, GEMINI_IMAGE_FILE_INPUT,
-    GEMINI_OPEN_MENU_OVERLAY, GEMINI_SEND_BUTTON, GEMINI_STOP_BUTTON,
+    GEMINI_ANY_FILE_INPUT, GEMINI_ASSISTANT_RESPONSE, GEMINI_COMPOSER,
+    GEMINI_CREATE_IMAGE_MENU_ITEM, GEMINI_DESELECT_IMAGES_CHIP, GEMINI_DOWNLOAD_FULL_SIZE_BUTTON,
+    GEMINI_ERROR_BANNER, GEMINI_GENERATED_IMAGE, GEMINI_GENERATION_PENDING,
+    GEMINI_IMAGE_FILE_INPUT, GEMINI_OPEN_MENU_OVERLAY, GEMINI_SEND_BUTTON, GEMINI_STOP_BUTTON,
     GEMINI_UPLOAD_AND_TOOLS_BUTTON,
 };
 use crate::url::{
@@ -16,9 +15,10 @@ use crate::{press_enter_once, wait_for_composer, GeminiAdapter};
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine;
 use hub_cdp::{
-    allow_downloads_to, attach_in_memory_files, block_downloads, CdpPageSession, ClickPoint,
-    FileAttachMode, HumanInteractionDriver, InMemoryFile, InsertTextOptions, MouseEventInput,
-    VerifiedCdpClick, VerifiedClickPolicy, VerifiedClickState,
+    allow_downloads_to, attach_in_memory_files, block_downloads, has_webview_download_started,
+    take_webview_completed_download, CdpPageSession, ClickPoint, FileAttachMode,
+    HumanInteractionDriver, InMemoryFile, InsertTextOptions, MouseEventInput, VerifiedCdpClick,
+    VerifiedClickPolicy, VerifiedClickState,
 };
 use hub_core::{
     AcquiredSurfaceDescriptor, HubError, ImageTurnInput, ImageTurnOutput, ProviderId,
@@ -44,6 +44,39 @@ pub fn resolve_gemini_aspect_ratio(
         "3:4" | "768x1024" => Some("3:4".to_string()),
         _ => None,
     }
+}
+
+fn contains_ratio_token(prompt: &str, ratio: &str) -> bool {
+    let mut search_from = 0usize;
+    while let Some(rel) = prompt[search_from..].find(ratio) {
+        let start = search_from + rel;
+        let end = start + ratio.len();
+        let prev_is_digit = prompt[..start]
+            .chars()
+            .next_back()
+            .is_some_and(|c| c.is_ascii_digit());
+        let next_is_digit = prompt[end..]
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_digit());
+        if !prev_is_digit && !next_is_digit {
+            return true;
+        }
+        search_from = end;
+    }
+    false
+}
+
+/// Nối gợi ý tỉ lệ khung hình vào cuối prompt (tránh mở popup Aspect ratio gây chồng overlay).
+pub fn build_prompt_with_aspect_ratio_hint(prompt: &str, aspect_ratio: Option<&str>) -> String {
+    let trimmed_prompt = prompt.trim();
+    let Some(ratio) = aspect_ratio.map(str::trim).filter(|s| !s.is_empty()) else {
+        return trimmed_prompt.to_string();
+    };
+    if ratio == "1:1" || contains_ratio_token(trimmed_prompt, ratio) {
+        return trimmed_prompt.to_string();
+    }
+    format!("{trimmed_prompt}\n\nPreferred aspect ratio: {ratio}.")
 }
 
 /// Kiểm tra nội dung phản hồi văn bản xem Gemini có từ chối tạo ảnh hay báo hết hạn mức không.
@@ -138,6 +171,114 @@ pub fn decode_data_url(data_url: &str) -> Result<(String, Vec<u8>), HubError> {
     Ok((mime_type, bytes))
 }
 
+async fn is_open_menu_overlay_visible(session: &CdpPageSession) -> bool {
+    session
+        .eval_read_state(
+            r#"(() => {
+                const isVis = (el) => {
+                    if (!el || !el.isConnected) return false;
+                    const r = el.getBoundingClientRect();
+                    if (r.width <= 0 || r.height <= 0) return false;
+                    const st = getComputedStyle(el);
+                    return st.display !== 'none' && st.visibility !== 'hidden' && st.opacity !== '0';
+                };
+                const nodes = Array.from(document.querySelectorAll('[role="menu"], [role="listbox"], .cdk-overlay-pane gem-menu, [data-base-ui-portal] [role="menu"]'));
+                return nodes.some(isVis);
+            })()"#,
+        )
+        .await
+        .unwrap_or(false)
+}
+
+async fn dismiss_open_menu_overlay_if_any(session: &CdpPageSession) {
+    if !is_open_menu_overlay_visible(session).await {
+        return;
+    }
+    // 1. Bắn Escape lên chính các phần tử [role="menu"] / [role="listbox"] đang mở, document và window.
+    dispatch_escape_key(session).await;
+    let _ = session
+        .eval_value(
+            r#"(() => {
+                const init = { key: 'Escape', code: 'Escape', keyCode: 27, which: 27, bubbles: true, cancelable: true };
+                for (const el of Array.from(document.querySelectorAll('[role="menu"], [role="listbox"], [data-base-ui-portal] [role="menu"]'))) {
+                    try { el.dispatchEvent(new KeyboardEvent('keydown', init)); } catch {}
+                    try { el.dispatchEvent(new KeyboardEvent('keyup', init)); } catch {}
+                }
+                try { document.dispatchEvent(new KeyboardEvent('keydown', init)); } catch {}
+                try { document.dispatchEvent(new KeyboardEvent('keyup', init)); } catch {}
+                try { window.dispatchEvent(new KeyboardEvent('keydown', init)); } catch {}
+                try { window.dispatchEvent(new KeyboardEvent('keyup', init)); } catch {}
+                return true;
+            })()"#,
+            Duration::from_secs(1),
+        )
+        .await;
+    tokio::time::sleep(Duration::from_millis(220)).await;
+    if !is_open_menu_overlay_visible(session).await {
+        return;
+    }
+
+    // 2. Click đầy đủ Pointer+Mouse vào backdrop hoặc vùng trống bên phải (KHÔNG toggle lại nút trigger tránh mở lại menu).
+    let backdrop_pt: Option<DownloadTargetPoint> = session
+        .eval_json(
+            r#"(() => {
+                const bd = Array.from(document.querySelectorAll('.cdk-overlay-backdrop, [data-base-ui-backdrop], [data-radix-popper-content-wrapper]'))
+                    .find((el) => {
+                        const r = el.getBoundingClientRect();
+                        return r.width > 0 && r.height > 0;
+                    });
+                const x = bd ? (bd.getBoundingClientRect().left + bd.getBoundingClientRect().width - 24) : Math.max(24, window.innerWidth - 24);
+                const y = bd ? (bd.getBoundingClientRect().top + Math.max(120, Math.floor(bd.getBoundingClientRect().height * 0.25))) : Math.max(120, Math.floor(window.innerHeight * 0.25));
+                const hit = document.elementFromPoint(x, y);
+                if (hit) {
+                    const opts = { bubbles: true, cancelable: true, view: window, button: 0, pointerId: 1, isPrimary: true, clientX: x, clientY: y };
+                    try { hit.dispatchEvent(new PointerEvent('pointerdown', { ...opts, buttons: 1 })); } catch {}
+                    hit.dispatchEvent(new MouseEvent('mousedown', { ...opts, buttons: 1 }));
+                    try { hit.dispatchEvent(new PointerEvent('pointerup', { ...opts, buttons: 0 })); } catch {}
+                    hit.dispatchEvent(new MouseEvent('mouseup', { ...opts, buttons: 0 }));
+                    if (typeof hit.click === 'function') hit.click();
+                }
+                return { x, y, found: Boolean(hit) };
+            })()"#,
+            Duration::from_secs(2),
+        )
+        .await
+        .ok()
+        .flatten();
+    if let Some(pt) = backdrop_pt {
+        let _ = dispatch_mouse_click_at(session, ClickPoint { x: pt.x, y: pt.y }).await;
+    }
+    tokio::time::sleep(Duration::from_millis(220)).await;
+
+    if is_open_menu_overlay_visible(session).await {
+        let diag: String = session
+            .eval_json(
+                r#"(() => {
+                    const isVis = (el) => {
+                        if (!el || !el.isConnected) return false;
+                        const r = el.getBoundingClientRect();
+                        if (r.width <= 0 || r.height <= 0) return false;
+                        const st = getComputedStyle(el);
+                        return st.display !== 'none' && st.visibility !== 'hidden' && st.opacity !== '0';
+                    };
+                    const hits = [];
+                    for (const el of Array.from(document.querySelectorAll('[role="menu"], [role="listbox"], .cdk-overlay-pane gem-menu, [data-base-ui-portal] [role="menu"]'))) {
+                        if (!isVis(el)) continue;
+                        const r = el.getBoundingClientRect();
+                        const cls = String(el.className || '').slice(0, 32);
+                        hits.push(`[${String(el.tagName||'').toLowerCase()} role=${el.getAttribute('role')||''} ariaExpanded=${el.getAttribute('aria-expanded')||''} cls=${cls} ${Math.round(r.width)}x${Math.round(r.height)}]`);
+                    }
+                    const inertCount = document.querySelectorAll('[inert]').length;
+                    return `inertCount=${inertCount} openMenus=${hits.slice(0, 5).join(' ')}`;
+                })()"#,
+                Duration::from_secs(2),
+            )
+            .await
+            .unwrap_or_else(|_| "diag_failed".to_string());
+        eprintln!("[adapter-gemini][image] menu_still_open_diag={diag}");
+    }
+}
+
 async fn ensure_create_image_mode(session: &CdpPageSession) {
     let deselect_json =
         serde_json::to_string(GEMINI_DESELECT_IMAGES_CHIP).unwrap_or_else(|_| "\"\"".to_string());
@@ -148,6 +289,7 @@ async fn ensure_create_image_mode(session: &CdpPageSession) {
         .await
         .unwrap_or(false);
     if active {
+        dismiss_open_menu_overlay_if_any(session).await;
         return;
     }
 
@@ -190,62 +332,70 @@ async fn ensure_create_image_mode(session: &CdpPageSession) {
 
     let item_json =
         serde_json::to_string(GEMINI_CREATE_IMAGE_MENU_ITEM).unwrap_or_else(|_| "\"\"".to_string());
-    let _ = session
-        .eval_value(
+    // Dùng full pointer click (`dispatch_mouse_click_at`) vào tâm item để React Base UI tự tick và đóng menu sạch.
+    let item_pt: Option<DownloadTargetPoint> = session
+        .eval_json(
             &format!(
                 r#"(() => {{
                     const items = Array.from(document.querySelectorAll({item_json}));
                     const target = items.find(el => /create\s+image|tạo\s+hình\s+ảnh/i.test((el.innerText || el.textContent || '')));
-                    if (!target) return false;
-                    target.click();
-                    return true;
+                    if (!target) return null;
+                    if (typeof target.scrollIntoView === 'function') {{
+                        target.scrollIntoView({{ block: 'nearest', inline: 'nearest', behavior: 'instant' }});
+                    }}
+                    const r = target.getBoundingClientRect();
+                    if (r.width <= 0 || r.height <= 0) return null;
+                    return {{ x: r.left + r.width / 2, y: r.top + r.height / 2, found: true }};
                 }})()"#
             ),
             Duration::from_secs(3),
         )
-        .await;
-}
-
-async fn select_aspect_ratio_if_available(session: &CdpPageSession, ratio: &str) {
-    let chip_json =
-        serde_json::to_string(GEMINI_ASPECT_RATIO_CHIP).unwrap_or_else(|_| "\"\"".to_string());
-    let opened: bool = session
-        .eval_value(
-            &format!(
-                r#"(() => {{
-                    const btn = document.querySelector({chip_json});
-                    if (!btn) return false;
-                    btn.click();
-                    return true;
-                }})()"#
-            ),
-            Duration::from_secs(2),
-        )
         .await
         .ok()
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    if !opened {
-        return;
+        .flatten();
+    let mut selected = false;
+    if let Some(pt) = item_pt {
+        selected = dispatch_mouse_click_at(session, ClickPoint { x: pt.x, y: pt.y })
+            .await
+            .is_ok();
     }
-    let ratio_json = serde_json::to_string(ratio).unwrap_or_else(|_| "\"\"".to_string());
-    let radio_json =
-        serde_json::to_string(GEMINI_COMPANION_RADIO_ITEM).unwrap_or_else(|_| "\"\"".to_string());
-    let _ = session
-        .eval_value(
-            &format!(
-                r#"(() => {{
-                    const want = {ratio_json}.toLowerCase();
-                    const items = Array.from(document.querySelectorAll({radio_json}));
-                    const hit = items.find(el => (el.innerText || el.textContent || '').toLowerCase().includes(want));
-                    if (!hit) return false;
-                    hit.click();
-                    return true;
-                }})()"#
-            ),
-            Duration::from_secs(2),
-        )
-        .await;
+    if !selected {
+        let _ = session
+            .eval_value(
+                &format!(
+                    r#"(() => {{
+                        const items = Array.from(document.querySelectorAll({item_json}));
+                        const target = items.find(el => /create\s+image|tạo\s+hình\s+ảnh/i.test((el.innerText || el.textContent || '')));
+                        if (!target) return false;
+                        target.click();
+                        return true;
+                    }})()"#
+                ),
+                Duration::from_secs(3),
+            )
+            .await;
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    dismiss_open_menu_overlay_if_any(session).await;
+    let menu_open = is_open_menu_overlay_visible(session).await;
+    let chip_after: bool = session
+        .eval_read_state(&format!(
+            "(() => Boolean(document.querySelector({deselect_json})))()"
+        ))
+        .await
+        .unwrap_or(false);
+    eprintln!(
+        "[adapter-gemini][image] after_create_mode menuOpen={menu_open} deselectChip={chip_after}"
+    );
+}
+
+/// Kiểm tra magic bytes có thực sự là ảnh `PNG`, `JPEG`, `WEBP`, hoặc `GIF` hay không.
+pub fn has_valid_image_magic_bytes(bytes: &[u8]) -> bool {
+    bytes.starts_with(&[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+        || bytes.starts_with(&[0xFF, 0xD8, 0xFF])
+        || (bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP")
+        || bytes.starts_with(b"GIF87a")
+        || bytes.starts_with(b"GIF89a")
 }
 
 /// Suy đoán MIME type ảnh từ magic bytes thực tế (tránh tin mù đuôi file tải về).
@@ -260,6 +410,47 @@ pub fn detect_image_mime_from_bytes(bytes: &[u8]) -> &'static str {
         "image/gif"
     } else {
         "image/png"
+    }
+}
+
+/// Tách URL chuyển tiếp dạng plain-text do Google Fife (`?alr=yes`) trả về (HTTP 200 chứa 1 dòng `https://...`).
+pub fn extract_fife_alr_redirect_url(bytes: &[u8]) -> Option<String> {
+    if bytes.is_empty() || bytes.len() > 4096 {
+        return None;
+    }
+    let text = std::str::from_utf8(bytes).ok()?.trim();
+    if text.is_empty() || !text.starts_with("https://") {
+        return None;
+    }
+    if text.chars().any(char::is_whitespace) {
+        return None;
+    }
+    if !is_allowed_gemini_image_url(text) {
+        return None;
+    }
+    Some(text.to_string())
+}
+
+/// Che token path dài và bỏ query/fragment để ghi log an toàn (`scheme://host/<first>/...=<suffix>`).
+fn sanitize_image_url_for_log(raw: &str) -> String {
+    let Ok(parsed) = reqwest::Url::parse(raw.trim()) else {
+        return "<invalid-url>".to_string();
+    };
+    let Some(host) = parsed.host_str() else {
+        return "<no-host>".to_string();
+    };
+    let path = parsed.path();
+    let mut segs = path.split('/').filter(|s| !s.is_empty());
+    let first = segs.next().unwrap_or("");
+    let last = path.rsplit('/').next().unwrap_or("");
+    let suffix = last
+        .rsplit_once('=')
+        .map(|(_, s)| format!("={s}"))
+        .unwrap_or_default();
+    if first.is_empty() {
+        format!("{}://{host}/", parsed.scheme())
+    } else {
+        format!("{}://{host}/{first}/...{suffix}", parsed.scheme())
     }
 }
 
@@ -290,65 +481,1173 @@ pub fn pick_completed_download_file(dir: &std::path::Path) -> Option<std::path::
     None
 }
 
+#[derive(Debug, Deserialize)]
+struct DownloadTargetPoint {
+    x: f64,
+    y: f64,
+    found: bool,
+    #[serde(default)]
+    label: String,
+}
+
+fn js_download_button_resolver(
+    dl_sel_json: &str,
+    img_sel_json: &str,
+    resp_sel_json: &str,
+) -> String {
+    format!(
+        r#"const __isDlVisible = (el) => {{
+            if (!el || !el.isConnected) return false;
+            const r = el.getBoundingClientRect();
+            if (r.width <= 0 || r.height <= 0) return false;
+            const st = getComputedStyle(el);
+            return st.display !== 'none' && st.visibility !== 'hidden' && st.opacity !== '0';
+        }};
+        const __isDownloadControl = (el) => {{
+            if (!el) return false;
+            if (el.tagName === 'A' && el.hasAttribute('download')) return true;
+            const al = String(el.getAttribute('aria-label') || '');
+            const ti = String(el.getAttribute('title') || '');
+            if (/download|tải\s*(?:xuống|về|ảnh|hình)/i.test(`${{al}} ${{ti}}`)) return true;
+            const txt = String(el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
+            if (/^(?:download|download_2|file_download|save_alt|tải\s*(?:xuống|về))$/i.test(txt)) return true;
+            return false;
+        }};
+        const __pickFromRoot = (root) => {{
+            if (!root) return null;
+            const matched = Array.from(root.querySelectorAll({dl_sel_json}));
+            if (matched.length > 0) {{
+                return matched.find(__isDlVisible) || matched[matched.length - 1] || null;
+            }}
+            const loose = Array.from(root.querySelectorAll('button, a')).filter(__isDownloadControl);
+            if (loose.length > 0) {{
+                return loose.find(__isDlVisible) || loose[loose.length - 1] || null;
+            }}
+            return null;
+        }};
+        const __findDownloadButton = () => {{
+            const imgs = Array.from(document.querySelectorAll({img_sel_json}));
+            const latestImg = imgs[imgs.length - 1];
+            if (latestImg && typeof latestImg.closest === 'function') {{
+                const card = latestImg.closest('generated-image, single-image, [data-testid="image-media-container"]');
+                const inCard = __pickFromRoot(card);
+                if (inCard) return inCard;
+                let parent = latestImg.parentElement;
+                for (let i = 0; i < 4 && parent && parent !== document.body; i++) {{
+                    const hit = __pickFromRoot(parent);
+                    if (hit) return hit;
+                    parent = parent.parentElement;
+                }}
+            }}
+            const resps = Array.from(document.querySelectorAll({resp_sel_json}));
+            const inResp = __pickFromRoot(resps[resps.length - 1]);
+            if (inResp) return inResp;
+            const all = Array.from(document.querySelectorAll({dl_sel_json}));
+            return all.reverse().find(__isDlVisible) || all[0] || null;
+        }};"#
+    )
+}
+
+async fn dispatch_escape_key(session: &CdpPageSession) {
+    let _ = session
+        .dispatch_key_event(
+            "keyDown",
+            "Escape",
+            "Escape",
+            Some(27),
+            None,
+            Duration::from_millis(500),
+        )
+        .await;
+    let _ = session
+        .dispatch_key_event(
+            "keyUp",
+            "Escape",
+            "Escape",
+            Some(27),
+            None,
+            Duration::from_millis(500),
+        )
+        .await;
+}
+
+async fn hover_latest_generated_image(session: &CdpPageSession, img_sel_json: &str) {
+    let img_center: Option<DownloadTargetPoint> = session
+        .eval_json(
+            &format!(
+                r#"(() => {{
+                    const imgs = Array.from(document.querySelectorAll({img_sel_json}));
+                    const img = imgs[imgs.length - 1];
+                    if (!img) return null;
+                    if (typeof img.scrollIntoView === 'function') {{
+                        img.scrollIntoView({{ block: 'center', inline: 'center', behavior: 'instant' }});
+                    }}
+                    const r = img.getBoundingClientRect();
+                    if (r.width <= 0 || r.height <= 0) return null;
+                    const cx = r.left + r.width / 2;
+                    const cy = r.top + r.height / 2;
+                    const targets = [img];
+                    const card = typeof img.closest === 'function'
+                        ? img.closest('single-image, generated-image, [data-testid="image-media-container"]')
+                        : null;
+                    if (card) targets.push(card);
+                    for (const el of targets) {{
+                        const opts = {{ bubbles: true, cancelable: true, view: window, clientX: cx, clientY: cy }};
+                        try {{ el.dispatchEvent(new PointerEvent('pointerover', opts)); }} catch {{}}
+                        try {{ el.dispatchEvent(new PointerEvent('pointerenter', {{ ...opts, bubbles: false }})); }} catch {{}}
+                        try {{ el.dispatchEvent(new MouseEvent('mouseover', opts)); }} catch {{}}
+                        try {{ el.dispatchEvent(new MouseEvent('mouseenter', {{ ...opts, bubbles: false }})); }} catch {{}}
+                    }}
+                    return {{ x: cx, y: cy, found: true }};
+                }})()"#
+            ),
+            Duration::from_secs(2),
+        )
+        .await
+        .ok()
+        .flatten();
+    if let Some(pt) = img_center {
+        let _ = session
+            .dispatch_mouse_event(
+                MouseEventInput {
+                    event_type: "mouseMoved",
+                    x: pt.x,
+                    y: pt.y,
+                    button: "none",
+                    buttons: 0,
+                    click_count: 0,
+                },
+                Duration::from_secs(2),
+            )
+            .await;
+        tokio::time::sleep(Duration::from_millis(220)).await;
+    }
+}
+
+async fn log_missing_download_button_diagnostic(
+    session: &CdpPageSession,
+    profile_id: &str,
+    img_sel_json: &str,
+    resp_sel_json: &str,
+) {
+    let diag: String = session
+        .eval_json(
+            &format!(
+                r#"(() => {{
+                    const imgs = Array.from(document.querySelectorAll({img_sel_json}));
+                    const img = imgs[imgs.length - 1];
+                    let imgSrcKind = 'none';
+                    let natural = '0x0';
+                    let ancestors = '';
+                    const btns = [];
+                    const cardHtml = [];
+                    const overlayBtns = [];
+                    if (img) {{
+                        natural = `${{img.naturalWidth || 0}}x${{img.naturalHeight || 0}}`;
+                        const raw = String(img.currentSrc || img.getAttribute('src') || '');
+                        if (raw.startsWith('data:')) imgSrcKind = 'data:' + raw.slice(5, raw.indexOf(';') > 5 ? raw.indexOf(';') : 25);
+                        else if (raw.startsWith('blob:')) imgSrcKind = 'blob:';
+                        else if (/^https?:\/\//i.test(raw)) {{
+                            try {{
+                                const u = new URL(raw);
+                                const last = (u.pathname.split('/').pop() || '');
+                                const eq = last.includes('=') ? last.slice(last.lastIndexOf('=')) : '';
+                                imgSrcKind = `${{u.protocol}}//${{u.host}}${{eq}}`;
+                            }} catch {{ imgSrcKind = 'http-parse-err'; }}
+                        }} else {{
+                            imgSrcKind = raw ? 'other' : 'empty';
+                        }}
+                        const anc = [];
+                        let p = img.parentElement;
+                        for (let i = 0; i < 4 && p && p !== document.body; i++) {{
+                            anc.push(String(p.tagName || '').toLowerCase());
+                            p = p.parentElement;
+                        }}
+                        ancestors = anc.join('>');
+                        const card = typeof img.closest === 'function'
+                            ? img.closest('single-image, generated-image, [data-testid="image-media-container"]')
+                            : null;
+                        if (card) {{
+                            for (const el of Array.from(card.querySelectorAll('button, a')).slice(0, 3)) {{
+                                const h = String(el.outerHTML || '').replace(/\s+/g, ' ').trim().slice(0, 140);
+                                cardHtml.push(h);
+                            }}
+                        }}
+                        let scope = img.parentElement;
+                        for (let i = 0; i < 3 && scope && scope.parentElement && scope.parentElement !== document.body; i++) {{
+                            scope = scope.parentElement;
+                        }}
+                        const found = new Set();
+                        if (scope) {{
+                            for (const el of scope.querySelectorAll('button, a')) found.add(el);
+                        }}
+                        const resps = Array.from(document.querySelectorAll({resp_sel_json}));
+                        const resp = resps[resps.length - 1];
+                        if (resp) {{
+                            for (const el of resp.querySelectorAll('button, a')) found.add(el);
+                        }}
+                        for (const el of Array.from(found).slice(0, 10)) {{
+                            const r = el.getBoundingClientRect();
+                            const st = getComputedStyle(el);
+                            const vis = r.width > 0 && r.height > 0 && st.display !== 'none' && st.visibility !== 'hidden' ? 'vis' : 'hid';
+                            const al = String(el.getAttribute('aria-label') || '').slice(0, 32);
+                            const tid = String(el.getAttribute('data-testid') || el.getAttribute('data-test-id') || '').slice(0, 24);
+                            const txt = String(el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 24);
+                            btns.push(`[${{String(el.tagName||'').toLowerCase()}} ${{vis}} al=${{al}} tid=${{tid}} txt=${{txt}}]`);
+                        }}
+                    }}
+                    for (const el of Array.from(document.querySelectorAll('.cdk-overlay-pane button, .cdk-overlay-pane [role="menuitem"], [role="dialog"] button, [role="dialog"] a, [role="menu"] button, [role="menu"] [role="menuitem"]')).slice(0, 10)) {{
+                        const r = el.getBoundingClientRect();
+                        const st = getComputedStyle(el);
+                        if (r.width <= 0 || r.height <= 0 || st.display === 'none' || st.visibility === 'hidden') continue;
+                        const al = String(el.getAttribute('aria-label') || '').slice(0, 32);
+                        const txt = String(el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 24);
+                        overlayBtns.push(`[${{String(el.tagName||'').toLowerCase()}} al=${{al}} txt=${{txt}}]`);
+                    }}
+                    return `imgSrcKind=${{imgSrcKind}} natural=${{natural}} imgAncestors=${{ancestors}} nearbyImgBtns=${{btns.join(' ')}} cardBtnsHtml=${{cardHtml.join(' | ')}} overlayBtns=${{overlayBtns.join(' ')}}`;
+                }})()"#
+            ),
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap_or_else(|_| "diag_eval_failed".to_string());
+    eprintln!("[adapter-gemini][image] profile={profile_id} download_button_not_found=true {diag}");
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CapturedDownloadState {
+    state: String,
+    #[serde(default)]
+    data_url: Option<String>,
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    note: Option<String>,
+}
+
+async fn install_download_capture_hook(session: &CdpPageSession, img_sel_json: &str) {
+    let js = format!(
+        r#"(() => {{
+            try {{
+                const prev = window.__codexHubImgDlCap;
+                if (prev && prev.installed) {{
+                    if (prev.origCreateObjectURL) URL.createObjectURL = prev.origCreateObjectURL;
+                    if (prev.hasOwnAnchorClick && prev.origAnchorClick) HTMLAnchorElement.prototype.click = prev.origAnchorClick;
+                    if (prev.origHtmlElClick) HTMLElement.prototype.click = prev.origHtmlElClick;
+                    if (prev.origDispatchEvent) EventTarget.prototype.dispatchEvent = prev.origDispatchEvent;
+                    if (prev.origFetch) window.fetch = prev.origFetch;
+                    if (prev.origXhrOpen) XMLHttpRequest.prototype.open = prev.origXhrOpen;
+                    if (prev.origXhrSend) XMLHttpRequest.prototype.send = prev.origXhrSend;
+                    if (prev.origWindowOpen) window.open = prev.origWindowOpen;
+                    if (prev.blobCache && typeof prev.blobCache.clear === 'function') prev.blobCache.clear();
+                    if (prev.seenPerfUrls && typeof prev.seenPerfUrls.clear === 'function') prev.seenPerfUrls.clear();
+                }}
+                const sanitizeUrl = (raw) => {{
+                    const s = String(raw || '');
+                    if (!s) return '';
+                    if (s.startsWith('data:')) return 'data:' + s.slice(5, Math.min(24, s.indexOf(';') > 5 ? s.indexOf(';') : 24));
+                    if (s.startsWith('blob:')) return 'blob:';
+                    try {{
+                        const u = new URL(s, location.href);
+                        return (u.origin + u.pathname).slice(0, 80);
+                    }} catch {{
+                        return s.split('?')[0].split('#')[0].slice(0, 80);
+                    }}
+                }};
+                const pushSample = (kind, raw) => {{
+                    if (st.stats.samples.length < 12) {{
+                        st.stats.samples.push(`${{kind}}:${{sanitizeUrl(raw)}}`);
+                    }}
+                }};
+                const imgs = Array.from(document.querySelectorAll({img_sel_json}));
+                const latestImg = imgs[imgs.length - 1];
+                const previewImgSrc = latestImg ? String(latestImg.currentSrc || latestImg.getAttribute('src') || '') : '';
+                const perfBaselineLen = (typeof performance !== 'undefined' && typeof performance.getEntriesByType === 'function')
+                    ? performance.getEntriesByType('resource').length
+                    : 0;
+                const origCreateObjectURL = URL.createObjectURL.bind(URL);
+                const hasOwnAnchorClick = Object.prototype.hasOwnProperty.call(HTMLAnchorElement.prototype, 'click');
+                const origAnchorClick = hasOwnAnchorClick ? HTMLAnchorElement.prototype.click : null;
+                const origHtmlElClick = HTMLElement.prototype.click;
+                const origDispatchEvent = EventTarget.prototype.dispatchEvent;
+                const origFetch = typeof window.fetch === 'function' ? window.fetch.bind(window) : null;
+                const origXhrOpen = XMLHttpRequest.prototype.open;
+                const origXhrSend = XMLHttpRequest.prototype.send;
+                const origWindowOpen = window.open;
+                const xhrUrlMap = new WeakMap();
+
+                const st = {{
+                    installed: true,
+                    state: 'idle',
+                    dataUrl: null,
+                    url: null,
+                    filename: null,
+                    note: null,
+                    previewImgSrc,
+                    previewSrcKind: sanitizeUrl(previewImgSrc),
+                    perfBaselineLen,
+                    seenPerfUrls: new Set(),
+                    lastCreatedBlob: null,
+                    stats: {{
+                        createObjectUrl: 0,
+                        anchorClick: 0,
+                        fetchTotal: 0,
+                        fetchImg: 0,
+                        xhrImg: 0,
+                        windowOpen: 0,
+                        samples: [],
+                    }},
+                    blobCache: new Map(),
+                    origCreateObjectURL,
+                    hasOwnAnchorClick,
+                    origAnchorClick,
+                    origHtmlElClick,
+                    origDispatchEvent,
+                    origFetch,
+                    origXhrOpen,
+                    origXhrSend,
+                    origWindowOpen,
+                }};
+
+                const isGeminiImgUrl = (s) =>
+                    /(?:googleusercontent\.com|\/rd-gg|\/gg-dl|upsampled_img)/i.test(String(s || ''));
+                const isPreviewSizeUrl = (s) =>
+                    /=(?:s|w|h)[1-9]\d*(?:[-?&#]|$)|-rw(?:[?&#]|$)/i.test(String(s || ''));
+                const isDownloadImgUrl = (s) =>
+                    !isPreviewSizeUrl(s)
+                    && /(?:\/gg-dl\/|upsampled_img|=s0-d|=d(?:-I)?(?:[?&#-]|$))/i.test(String(s || ''));
+
+                const readBlob = (blob, filename, note) => {{
+                    st.state = 'reading';
+                    st.note = note;
+                    try {{
+                        const reader = new FileReader();
+                        reader.onloadend = () => {{
+                            const res = String(reader.result || '');
+                            if (res.startsWith('data:')) {{
+                                st.dataUrl = res;
+                                st.filename = filename || null;
+                                st.note = note;
+                                st.state = 'ready';
+                            }} else {{
+                                st.state = 'idle';
+                            }}
+                        }};
+                        reader.onerror = () => {{
+                            st.state = 'idle';
+                        }};
+                        reader.readAsDataURL(blob);
+                    }} catch {{
+                        st.state = 'idle';
+                    }}
+                }};
+
+                const handleAnchor = (el, sourceNote) => {{
+                    try {{
+                        if (!el || el.tagName !== 'A') return;
+                        st.stats.anchorClick += 1;
+                        const href = String((el.getAttribute && el.getAttribute('href')) || el.href || '');
+                        const dl = el.getAttribute ? el.getAttribute('download') : null;
+                        pushSample(sourceNote, href || 'no-href');
+                        const isDlIntent =
+                            (el.hasAttribute && el.hasAttribute('download'))
+                            || href.startsWith('blob:')
+                            || href.startsWith('data:image/')
+                            || isGeminiImgUrl(href);
+                        if (!isDlIntent || st.state !== 'idle') return;
+                        if (href.startsWith('data:image/')) {{
+                            st.dataUrl = href;
+                            st.filename = dl || null;
+                            st.note = `${{sourceNote}}-data`;
+                            st.state = 'ready';
+                        }} else if (href.startsWith('blob:')) {{
+                            const cached = st.blobCache.get(href);
+                            if (cached) {{
+                                readBlob(cached, dl, `${{sourceNote}}-blob-cache`);
+                            }} else {{
+                                st.state = 'reading';
+                                st.note = `${{sourceNote}}-blob-fetch`;
+                                (origFetch || window.fetch)(href)
+                                    .then((r) => r.blob())
+                                    .then((b) => readBlob(b, dl, `${{sourceNote}}-blob-fetch`))
+                                    .catch(() => {{ st.state = 'idle'; }});
+                            }}
+                        }} else if (/^https?:\/\//i.test(href)) {{
+                            st.url = href;
+                            st.filename = dl || null;
+                            st.note = `${{sourceNote}}-remote`;
+                            st.state = 'remote_url';
+                        }}
+                    }} catch {{}}
+                }};
+
+                URL.createObjectURL = function (obj) {{
+                    const out = origCreateObjectURL(obj);
+                    try {{
+                        st.stats.createObjectUrl += 1;
+                        if (typeof Blob !== 'undefined' && obj instanceof Blob) {{
+                            const mime = String(obj.type || '').toLowerCase();
+                            const isImg = mime.startsWith('image/');
+                            pushSample('objurl', `${{mime || 'blob'}}:${{obj.size}}`);
+                            if (isImg || obj.size >= 100 * 1024) {{
+                                if (st.blobCache.size >= 16) {{
+                                    const oldest = st.blobCache.keys().next().value;
+                                    if (oldest !== undefined) st.blobCache.delete(oldest);
+                                }}
+                                st.blobCache.set(out, obj);
+                            }}
+                            if (obj.size >= 100 * 1024 && (isImg || obj.size >= 200 * 1024)) {{
+                                st.lastCreatedBlob = {{
+                                    blob: obj,
+                                    ts: Date.now(),
+                                    size: obj.size,
+                                    type: mime,
+                                }};
+                            }}
+                        }}
+                    }} catch {{}}
+                    return out;
+                }};
+
+                if (hasOwnAnchorClick && origAnchorClick) {{
+                    HTMLAnchorElement.prototype.click = function (...args) {{
+                        handleAnchor(this, 'anchor');
+                        return origAnchorClick.apply(this, args);
+                    }};
+                }}
+
+                HTMLElement.prototype.click = function (...args) {{
+                    if (this && this.tagName === 'A') {{
+                        handleAnchor(this, 'htmlel-a');
+                    }}
+                    return origHtmlElClick.apply(this, args);
+                }};
+
+                EventTarget.prototype.dispatchEvent = function (ev) {{
+                    try {{
+                        if (this && this.tagName === 'A' && ev && ev.type === 'click') {{
+                            handleAnchor(this, 'dispatch-a');
+                        }}
+                    }} catch {{}}
+                    return origDispatchEvent.call(this, ev);
+                }};
+
+                if (origFetch) {{
+                    window.fetch = function (input, init) {{
+                        let reqUrl = '';
+                        try {{
+                            reqUrl = typeof input === 'string'
+                                ? input
+                                : (input && typeof input.url === 'string' ? input.url : String(input || ''));
+                        }} catch {{}}
+                        st.stats.fetchTotal += 1;
+                        if (isGeminiImgUrl(reqUrl) || isDownloadImgUrl(reqUrl)) {{
+                            pushSample('fetch', reqUrl);
+                        }}
+                        const p = origFetch(input, init);
+                        try {{
+                            p.then((resp) => {{
+                                try {{
+                                    if (!resp) return;
+                                    const finalUrl = String(resp.url || reqUrl || '');
+                                    const ctype = String((resp.headers && resp.headers.get('content-type')) || '').toLowerCase();
+                                    const cdisp = String((resp.headers && resp.headers.get('content-disposition')) || '').toLowerCase();
+                                    const isImg = ctype.startsWith('image/');
+                                    if (isImg) {{
+                                        st.stats.fetchImg += 1;
+                                        pushSample('fetch-img', finalUrl);
+                                    }}
+                                    if (st.state !== 'idle') return;
+                                    if (resp.type === 'opaque' && isGeminiImgUrl(finalUrl) && isDownloadImgUrl(finalUrl)) {{
+                                        st.url = finalUrl;
+                                        st.note = 'fetch-opaque-remote';
+                                        st.state = 'remote_url';
+                                        return;
+                                    }}
+                                    if (resp.status === 200 && isImg && !isPreviewSizeUrl(finalUrl) && (cdisp.includes('attachment') || isDownloadImgUrl(finalUrl))) {{
+                                        const cloned = resp.clone();
+                                        cloned.blob()
+                                            .then((b) => {{
+                                                if (b && b.size >= 100 * 1024 && st.state === 'idle') {{
+                                                    readBlob(b, null, 'fetch-clone');
+                                                }}
+                                            }})
+                                            .catch(() => {{}});
+                                    }}
+                                }} catch {{}}
+                            }}).catch(() => {{}});
+                        }} catch {{}}
+                        return p;
+                    }};
+                }}
+
+                XMLHttpRequest.prototype.open = function (method, url, ...rest) {{
+                    try {{
+                        xhrUrlMap.set(this, String(url || ''));
+                    }} catch {{}}
+                    return origXhrOpen.apply(this, [method, url, ...rest]);
+                }};
+
+                XMLHttpRequest.prototype.send = function (...args) {{
+                    try {{
+                        const xhr = this;
+                        xhr.addEventListener('load', () => {{
+                            try {{
+                                if (xhr.status !== 200) return;
+                                const finalUrl = String(xhr.responseURL || xhrUrlMap.get(xhr) || '');
+                                const ctype = String((typeof xhr.getResponseHeader === 'function' && xhr.getResponseHeader('content-type')) || '').toLowerCase();
+                                const cdisp = String((typeof xhr.getResponseHeader === 'function' && xhr.getResponseHeader('content-disposition')) || '').toLowerCase();
+                                const isImg = ctype.startsWith('image/');
+                                if (isImg || isDownloadImgUrl(finalUrl)) {{
+                                    st.stats.xhrImg += 1;
+                                    pushSample('xhr', finalUrl);
+                                }}
+                                if (st.state !== 'idle') return;
+                                if (isPreviewSizeUrl(finalUrl)) return;
+                                if (!(isImg || cdisp.includes('attachment') || isDownloadImgUrl(finalUrl))) return;
+                                const res = xhr.response;
+                                if (typeof Blob !== 'undefined' && res instanceof Blob && res.size >= 100 * 1024) {{
+                                    readBlob(res, null, 'xhr-blob');
+                                }} else if (typeof ArrayBuffer !== 'undefined' && res instanceof ArrayBuffer && res.byteLength >= 100 * 1024) {{
+                                    readBlob(new Blob([res], {{ type: ctype || 'image/png' }}), null, 'xhr-buf');
+                                }} else if (/^https?:\/\//i.test(finalUrl) && isGeminiImgUrl(finalUrl) && isDownloadImgUrl(finalUrl)) {{
+                                    st.url = finalUrl;
+                                    st.note = 'xhr-remote';
+                                    st.state = 'remote_url';
+                                }}
+                            }} catch {{}}
+                        }});
+                    }} catch {{}}
+                    return origXhrSend.apply(this, args);
+                }};
+
+                window.open = function (url, ...args) {{
+                    try {{
+                        const s = String(url || '');
+                        st.stats.windowOpen += 1;
+                        pushSample('winopen', s);
+                        if (s && isGeminiImgUrl(s)) {{
+                            if (st.state === 'idle') {{
+                                st.url = s;
+                                st.note = 'window-open';
+                                st.state = 'remote_url';
+                            }}
+                            return null;
+                        }}
+                    }} catch {{}}
+                    return origWindowOpen.apply(this, [url, ...args]);
+                }};
+
+                window.__codexHubImgDlCap = st;
+                return true;
+            }} catch {{
+                return false;
+            }}
+        }})()"#
+    );
+    let _ = session.eval_value(&js, Duration::from_secs(2)).await;
+}
+
+async fn poll_download_capture_hook(session: &CdpPageSession) -> Option<CapturedDownloadState> {
+    let status: Option<CapturedDownloadState> = session
+        .eval_json(
+            r#"(() => {
+                const st = window.__codexHubImgDlCap;
+                if (!st) return null;
+                if (st.state === 'idle' && st.lastCreatedBlob && (Date.now() - st.lastCreatedBlob.ts) >= 600) {
+                    const entry = st.lastCreatedBlob;
+                    st.lastCreatedBlob = null;
+                    if (entry && entry.blob && entry.blob.size > 0) {
+                        st.state = 'reading';
+                        st.note = 'createObjectURL-fallback';
+                        try {
+                            const reader = new FileReader();
+                            reader.onloadend = () => {
+                                const res = String(reader.result || '');
+                                if (res.startsWith('data:')) {
+                                    st.dataUrl = res;
+                                    st.note = 'createObjectURL-fallback';
+                                    st.state = 'ready';
+                                } else {
+                                    st.state = 'idle';
+                                }
+                            };
+                            reader.onerror = () => { st.state = 'idle'; };
+                            reader.readAsDataURL(entry.blob);
+                        } catch {
+                            st.state = 'idle';
+                        }
+                    }
+                }
+                if (st.state === 'idle' && typeof performance !== 'undefined' && typeof performance.getEntriesByType === 'function') {
+                    const entries = performance.getEntriesByType('resource').slice(st.perfBaselineLen || 0);
+                    const isPreviewSize = /=(?:s|w|h)[1-9]\d*(?:[-?&#]|$)|-rw(?:[?&#]|$)/i;
+                    const isRealDownload = /(?:\/gg-dl\/|upsampled_img|=s0-d|=d(?:-I)?(?:[?&#-]|$))/i;
+                    for (const e of entries) {
+                        const name = String((e && e.name) || '');
+                        if (!name || name === st.previewImgSrc || st.seenPerfUrls.has(name)) continue;
+                        if (isRealDownload.test(name) && !isPreviewSize.test(name)) {
+                            st.seenPerfUrls.add(name);
+                            st.url = name;
+                            st.note = 'perf-resource';
+                            st.state = 'remote_url';
+                            break;
+                        }
+                    }
+                }
+                if (st.state === 'ready' || st.state === 'remote_url') {
+                    return { state: st.state, url: st.url || null, note: st.note || null };
+                }
+                return { state: st.state || 'idle' };
+            })()"#,
+            Duration::from_secs(2),
+        )
+        .await
+        .ok()
+        .flatten();
+    let status = status?;
+    if status.state == "remote_url" {
+        return Some(status);
+    }
+    if status.state == "ready" {
+        let payload: Option<CapturedDownloadState> = session
+            .eval_json(
+                r#"(() => {
+                    const st = window.__codexHubImgDlCap;
+                    if (!st || st.state !== 'ready') return null;
+                    return {
+                        state: 'ready',
+                        dataUrl: st.dataUrl || null,
+                        url: st.url || null,
+                        note: st.note || null,
+                    };
+                })()"#,
+                Duration::from_secs(15),
+            )
+            .await
+            .ok()
+            .flatten();
+        return payload;
+    }
+    None
+}
+
+async fn read_download_hook_diag(session: &CdpPageSession, click_x: f64, click_y: f64) -> String {
+    let menu_open_now = is_open_menu_overlay_visible(session).await;
+    let js = format!(
+        r#"(() => {{
+            const st = window.__codexHubImgDlCap;
+            const perfNew = (typeof performance !== 'undefined' && typeof performance.getEntriesByType === 'function')
+                ? performance.getEntriesByType('resource').slice(st ? (st.perfBaselineLen || 0) : 0).length
+                : 0;
+            const vp = `${{window.innerWidth}}x${{window.innerHeight}}`;
+            const pt = `{click_x:.1},{click_y:.1}`;
+            if (!st) return `installed=false perfNew=${{perfNew}} menuOpenNow={menu_open_now} viewport=${{vp}} clickPt=${{pt}}`;
+            const s = st.stats || {{}};
+            const samples = Array.isArray(s.samples) ? s.samples.join('|') : '';
+            return `installed=${{Boolean(st.installed)}} state=${{st.state}} createObjectUrl=${{s.createObjectUrl||0}} blobCacheSize=${{st.blobCache?st.blobCache.size:0}} anchorClick=${{s.anchorClick||0}} fetchTotal=${{s.fetchTotal||0}} fetchImg=${{s.fetchImg||0}} xhrImg=${{s.xhrImg||0}} windowOpen=${{s.windowOpen||0}} perfNew=${{perfNew}} menuOpenNow={menu_open_now} viewport=${{vp}} clickPt=${{pt}} previewSrcKind=${{st.previewSrcKind||''}} samples=${{samples}}`;
+        }})()"#
+    );
+    session
+        .eval_json(&js, Duration::from_secs(2))
+        .await
+        .unwrap_or_else(|_| "diag_eval_failed".to_string())
+}
+
+async fn reset_download_capture_hook_state(session: &CdpPageSession) {
+    let _ = session
+        .eval_value(
+            r#"(() => {
+                const st = window.__codexHubImgDlCap;
+                if (st) {
+                    st.state = 'idle';
+                    st.dataUrl = null;
+                    st.url = null;
+                    st.filename = null;
+                    st.note = null;
+                }
+                return true;
+            })()"#,
+            Duration::from_secs(1),
+        )
+        .await;
+}
+
+async fn cleanup_download_capture_hook(session: &CdpPageSession) {
+    let _ = session
+        .eval_value(
+            r#"(() => {
+                try {
+                    const st = window.__codexHubImgDlCap;
+                    if (st && st.installed) {
+                        if (st.origCreateObjectURL) URL.createObjectURL = st.origCreateObjectURL;
+                        if (st.hasOwnAnchorClick && st.origAnchorClick) HTMLAnchorElement.prototype.click = st.origAnchorClick;
+                        if (st.origHtmlElClick) HTMLElement.prototype.click = st.origHtmlElClick;
+                        if (st.origDispatchEvent) EventTarget.prototype.dispatchEvent = st.origDispatchEvent;
+                        if (st.origFetch) window.fetch = st.origFetch;
+                        if (st.origXhrOpen) XMLHttpRequest.prototype.open = st.origXhrOpen;
+                        if (st.origXhrSend) XMLHttpRequest.prototype.send = st.origXhrSend;
+                        if (st.origWindowOpen) window.open = st.origWindowOpen;
+                        if (st.blobCache && typeof st.blobCache.clear === 'function') st.blobCache.clear();
+                        if (st.seenPerfUrls && typeof st.seenPerfUrls.clear === 'function') st.seenPerfUrls.clear();
+                    }
+                    delete window.__codexHubImgDlCap;
+                } catch {}
+                return true;
+            })()"#,
+            Duration::from_secs(2),
+        )
+        .await;
+}
+
 async fn try_download_full_size_image(
     session: &CdpPageSession,
+    profile_id: &str,
     timeout: Duration,
 ) -> Option<(String, Vec<u8>)> {
     let dl_sel_json = serde_json::to_string(GEMINI_DOWNLOAD_FULL_SIZE_BUTTON).ok()?;
-    let has_btn: bool = session
-        .eval_read_state(&format!(
-            "(() => Boolean(document.querySelector({dl_sel_json})))()"
-        ))
-        .await
-        .unwrap_or(false);
-    if !has_btn {
-        return None;
+    let img_sel_json = serde_json::to_string(GEMINI_GENERATED_IMAGE).ok()?;
+    let resp_sel_json = serde_json::to_string(GEMINI_ASSISTANT_RESPONSE).ok()?;
+    let helper = js_download_button_resolver(&dl_sel_json, &img_sel_json, &resp_sel_json);
+
+    let resolve_btn_js = format!(
+        r#"(() => {{
+            {helper}
+            const btn = __findDownloadButton();
+            if (!btn) return null;
+            if (typeof btn.scrollIntoView === 'function') {{
+                btn.scrollIntoView({{ block: 'nearest', inline: 'nearest', behavior: 'instant' }});
+            }}
+            const r = btn.getBoundingClientRect();
+            const vis = __isDlVisible(btn) && r.width > 0 && r.height > 0;
+            const label = String(btn.getAttribute('aria-label') || btn.innerText || btn.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 32);
+            return {{ x: r.left + r.width / 2, y: r.top + r.height / 2, found: vis, label }};
+        }})()"#
+    );
+
+    let resolve_overlay_dl_js = format!(
+        r#"(() => {{
+            {helper}
+            const pickLabel = (el) => String(el.getAttribute('aria-label') || el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 32);
+            const buildTarget = (el) => {{
+                if (typeof el.scrollIntoView === 'function') {{
+                    el.scrollIntoView({{ block: 'center', inline: 'nearest', behavior: 'instant' }});
+                }}
+                const r = el.getBoundingClientRect();
+                const cx = r.left + r.width / 2;
+                const cy = r.top + r.height / 2;
+                const inViewport = r.width > 0 && r.height > 0 && cx >= 0 && cy >= 0 && cx <= window.innerWidth && cy <= window.innerHeight;
+                const hitEl = inViewport ? document.elementFromPoint(cx, cy) : null;
+                const hitOk = Boolean(hitEl && (hitEl === el || el.contains(hitEl) || hitEl.contains(el)));
+                return {{ x: cx, y: cy, found: inViewport && hitOk, label: pickLabel(el) }};
+            }};
+            const scopes = Array.from(document.querySelectorAll('.cdk-overlay-pane, [role="dialog"], [aria-modal="true"], image-viewer, generated-image-viewer'));
+            for (const sc of scopes) {{
+                const hit = __pickFromRoot(sc);
+                if (hit && __isDlVisible(hit)) {{
+                    return buildTarget(hit);
+                }}
+            }}
+            const menuItems = Array.from(document.querySelectorAll('[role="menuitem"], [role="menu"] button, .cdk-overlay-pane button, .cdk-overlay-pane a'));
+            const mi = menuItems.find((el) => {{
+                if (!__isDlVisible(el)) return false;
+                if (__isDownloadControl(el)) return true;
+                const meta = `${{el.getAttribute('aria-label') || ''}} ${{el.getAttribute('title') || ''}} ${{el.innerText || el.textContent || ''}}`;
+                return /download|tải\s*(?:xuống|về|ảnh|hình)/i.test(meta);
+            }});
+            if (mi) {{
+                return buildTarget(mi);
+            }}
+            const docBtn = Array.from(document.querySelectorAll({dl_sel_json})).reverse().find(__isDlVisible);
+            if (docBtn) {{
+                return buildTarget(docBtn);
+            }}
+            return null;
+        }})()"#
+    );
+
+    let mut overlay_opened = false;
+    let mut btn_source = "card";
+
+    // Bước B: Hover thật (DOM + chuột) và poll ngắn trên card (3 vòng ~900ms).
+    let mut btn_target: Option<DownloadTargetPoint> = None;
+    hover_latest_generated_image(session, &img_sel_json).await;
+    for attempt in 0..3u32 {
+        btn_target = session
+            .eval_json(&resolve_btn_js, Duration::from_secs(2))
+            .await
+            .ok()
+            .flatten();
+        if btn_target.is_some() {
+            break;
+        }
+        if attempt < 2 {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
     }
+
+    // Bước C1: Nếu chưa thấy trên card -> mở Lightbox ảnh rồi dò nút Download trong overlay.
+    if btn_target.is_none() {
+        let opened_lightbox: bool = session
+            .eval_json(
+                &format!(
+                    r#"(() => {{
+                        const imgs = Array.from(document.querySelectorAll({img_sel_json}));
+                        const img = imgs[imgs.length - 1];
+                        if (!img) return false;
+                        const trigger = (typeof img.closest === 'function' && img.closest('button')) || img;
+                        if (typeof trigger.click === 'function') {{
+                            trigger.click();
+                            return true;
+                        }}
+                        return false;
+                    }})()"#
+                ),
+                Duration::from_secs(2),
+            )
+            .await
+            .unwrap_or(false);
+        if opened_lightbox {
+            overlay_opened = true;
+            tokio::time::sleep(Duration::from_millis(550)).await;
+            btn_target = session
+                .eval_json(&resolve_overlay_dl_js, Duration::from_secs(2))
+                .await
+                .ok()
+                .flatten();
+            if btn_target.is_some() {
+                btn_source = "lightbox";
+            }
+        }
+    }
+
+    // Bước C2: Nếu Lightbox vẫn không thấy -> đóng Lightbox, mở menu "More options" trong card ảnh.
+    if btn_target.is_none() {
+        if overlay_opened {
+            dispatch_escape_key(session).await;
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            overlay_opened = false;
+        }
+        let open_more_js = format!(
+            r#"(() => {{
+                const imgs = Array.from(document.querySelectorAll({img_sel_json}));
+                const img = imgs[imgs.length - 1];
+                const card = img && typeof img.closest === 'function'
+                    ? img.closest('single-image, generated-image, [data-testid="image-media-container"]')
+                    : null;
+                if (!card) return false;
+                const btns = Array.from(card.querySelectorAll('button'));
+                const more = btns.find((el) => {{
+                    const al = String(el.getAttribute('aria-label') || '');
+                    const ti = String(el.getAttribute('title') || '');
+                    if (/more\s*options|thêm\s*tùy\s*chọn|lựa\s*chọn\s*khác|tùy\s*chọn\s*khác|\bmore\b/i.test(`${{al}} ${{ti}}`)) return true;
+                    if (el.querySelector('mat-icon[fonticon="more_vert"], [data-mat-icon-name="more_vert"]')) return true;
+                    const txt = String(el.innerText || el.textContent || '').trim();
+                    return txt === 'more_vert';
+                }});
+                if (!more || typeof more.click !== 'function') return false;
+                more.click();
+                return true;
+            }})()"#
+        );
+        let opened_more: bool = session
+            .eval_json(&open_more_js, Duration::from_secs(2))
+            .await
+            .unwrap_or(false);
+        if opened_more {
+            overlay_opened = true;
+            tokio::time::sleep(Duration::from_millis(550)).await;
+            btn_target = session
+                .eval_json(&resolve_overlay_dl_js, Duration::from_secs(2))
+                .await
+                .ok()
+                .flatten();
+            if btn_target.is_some() {
+                btn_source = "more_options";
+            }
+        }
+    }
+
+    let Some(target) = btn_target else {
+        log_missing_download_button_diagnostic(session, profile_id, &img_sel_json, &resp_sel_json)
+            .await;
+        if overlay_opened {
+            dispatch_escape_key(session).await;
+        }
+        return None;
+    };
 
     let tmp_dir = std::env::temp_dir().join(format!(
         "codex-hub-gem-dl-{}",
         uuid::Uuid::new_v4().simple()
     ));
-    std::fs::create_dir_all(&tmp_dir).ok()?;
+    let Some(_) = std::fs::create_dir_all(&tmp_dir).ok() else {
+        if overlay_opened {
+            dispatch_escape_key(session).await;
+        }
+        return None;
+    };
 
     let _ = allow_downloads_to(session, &tmp_dir, Duration::from_secs(2)).await;
+    install_download_capture_hook(session, &img_sel_json).await;
 
-    let clicked: bool = session
-        .eval_value(
-            &format!(
-                r#"(() => {{
-                    const buttons = Array.from(document.querySelectorAll({dl_sel_json}));
-                    const btn = buttons[buttons.length - 1];
-                    if (!btn) return false;
-                    btn.click();
-                    return true;
-                }})()"#
-            ),
-            Duration::from_secs(3),
+    let dom_click_overlay_js = format!(
+        r#"(() => {{
+            {helper}
+            const menuItems = Array.from(document.querySelectorAll('[role="menuitem"], [role="menu"] button, .cdk-overlay-pane button, .cdk-overlay-pane a, [role="dialog"] button, [role="dialog"] a'));
+            const hit = menuItems.find((el) => {{
+                if (!__isDlVisible(el)) return false;
+                if (__isDownloadControl(el)) return true;
+                const meta = `${{el.getAttribute('aria-label') || ''}} ${{el.getAttribute('title') || ''}} ${{el.innerText || el.textContent || ''}}`;
+                return /download|tải\s*(?:xuống|về|ảnh|hình)/i.test(meta);
+            }}) || __findDownloadButton();
+            if (!hit) return false;
+            if (typeof hit.scrollIntoView === 'function') {{
+                hit.scrollIntoView({{ block: 'center', inline: 'nearest', behavior: 'instant' }});
+            }}
+            const r = hit.getBoundingClientRect();
+            const cx = r.left + r.width / 2;
+            const cy = r.top + r.height / 2;
+            const opts = {{ bubbles: true, cancelable: true, view: window, button: 0, pointerId: 1, isPrimary: true, clientX: cx, clientY: cy }};
+            try {{ hit.dispatchEvent(new PointerEvent('pointerdown', {{ ...opts, buttons: 1 }})); }} catch {{}}
+            hit.dispatchEvent(new MouseEvent('mousedown', {{ ...opts, buttons: 1 }}));
+            if (typeof hit.focus === 'function') hit.focus();
+            try {{ hit.dispatchEvent(new PointerEvent('pointerup', {{ ...opts, buttons: 0 }})); }} catch {{}}
+            hit.dispatchEvent(new MouseEvent('mouseup', {{ ...opts, buttons: 0 }}));
+            if (typeof hit.click === 'function') hit.click();
+            else hit.dispatchEvent(new MouseEvent('click', opts));
+            return true;
+        }})()"#
+    );
+    let dom_click_card_js = format!(
+        r#"(() => {{
+            {helper}
+            const btn = __findDownloadButton();
+            if (!btn) return false;
+            btn.click();
+            return true;
+        }})()"#
+    );
+    let click_js = if btn_source == "card" {
+        dom_click_card_js.as_str()
+    } else {
+        dom_click_overlay_js.as_str()
+    };
+
+    eprintln!(
+        "[adapter-gemini][image] profile={profile_id} click_download_btn source={btn_source} label={}",
+        target.label
+    );
+
+    // Ưu tiên `dispatch_mouse_click_at` trước cho mọi `btn_source` vì trên WKWebView
+    // chuỗi pointerdown/mousedown/focus/pointerup/mouseup/click kích hoạt user-activation cho `on_download`
+    // ổn định hơn DOM `hit.click()` thuần.
+    let mut clicked = false;
+    let mut used_dispatch_click = false;
+    if target.found {
+        clicked = dispatch_mouse_click_at(
+            session,
+            ClickPoint {
+                x: target.x,
+                y: target.y,
+            },
         )
         .await
-        .ok()
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
+        .is_ok();
+        used_dispatch_click = clicked;
+    }
+    if !clicked {
+        clicked = session
+            .eval_value(click_js, Duration::from_secs(3))
+            .await
+            .ok()
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+    } else if btn_source == "more_options" && used_dispatch_click {
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        let menu_still_open = is_open_menu_overlay_visible(session).await;
+        let dl_started = if session.is_webview() {
+            has_webview_download_started(session).await
+        } else {
+            false
+        };
+        let hook_idle: bool = session
+            .eval_read_state("(() => Boolean(window.__codexHubImgDlCap && window.__codexHubImgDlCap.state === 'idle'))()")
+            .await
+            .unwrap_or(false);
+        if menu_still_open && hook_idle && !dl_started {
+            let _ = session
+                .eval_value(&dom_click_overlay_js, Duration::from_secs(3))
+                .await;
+            eprintln!("[adapter-gemini][image] profile={profile_id} menu_fallback_dom_click=true");
+        }
+    }
 
     let result = if clicked {
-        let deadline = Instant::now() + timeout;
+        let clicked_at = Instant::now();
+        let mut deadline = clicked_at + timeout;
+        let mut extended_after_start = false;
+        let mut failed_hook_urls = std::collections::HashSet::<String>::new();
         let mut found = None;
+        let mut stable_candidate: Option<(std::path::PathBuf, u64, Instant)> = None;
+        let required_stable = if session.is_webview() {
+            Duration::from_millis(600)
+        } else {
+            Duration::from_millis(250)
+        };
         while Instant::now() < deadline {
-            if let Some(path) = pick_completed_download_file(&tmp_dir) {
-                if let Ok(bytes) = std::fs::read(&path) {
-                    let mime = detect_image_mime_from_bytes(&bytes).to_string();
-                    found = Some((mime, bytes));
-                    break;
+            if session.is_webview() {
+                if let Some(done_path) = take_webview_completed_download(session).await {
+                    if let Ok(bytes) = std::fs::read(&done_path) {
+                        if !bytes.is_empty()
+                            && !looks_like_html_payload(&bytes)
+                            && has_valid_image_magic_bytes(&bytes)
+                        {
+                            let mime = detect_image_mime_from_bytes(&bytes).to_string();
+                            eprintln!(
+                                "[adapter-gemini][image] profile={profile_id} source=download_button({btn_source}) mime={mime} bytes={}",
+                                bytes.len()
+                            );
+                            found = Some((mime, bytes));
+                            break;
+                        }
+                    }
                 }
             }
-            tokio::time::sleep(Duration::from_millis(200)).await;
+            if let Some(path) = pick_completed_download_file(&tmp_dir) {
+                let len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                if len > 0 {
+                    match &stable_candidate {
+                        Some((prev_path, prev_len, since))
+                            if prev_path == &path && *prev_len == len =>
+                        {
+                            if since.elapsed() >= required_stable {
+                                if let Ok(bytes) = std::fs::read(&path) {
+                                    if !bytes.is_empty()
+                                        && !looks_like_html_payload(&bytes)
+                                        && has_valid_image_magic_bytes(&bytes)
+                                    {
+                                        let mime = detect_image_mime_from_bytes(&bytes).to_string();
+                                        eprintln!(
+                                            "[adapter-gemini][image] profile={profile_id} source=download_button({btn_source}) mime={mime} bytes={}",
+                                            bytes.len()
+                                        );
+                                        found = Some((mime, bytes));
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        _ => {
+                            stable_candidate = Some((path, len, Instant::now()));
+                        }
+                    }
+                }
+            } else if session.is_webview()
+                && !extended_after_start
+                && deadline.saturating_duration_since(Instant::now()) <= Duration::from_secs(2)
+                && has_webview_download_started(session).await
+            {
+                extended_after_start = true;
+                deadline = Instant::now() + Duration::from_secs(15);
+            }
+            if let Some(captured) = poll_download_capture_hook(session).await {
+                let note = captured.note.as_deref().unwrap_or("unknown");
+                if captured.state == "ready" {
+                    if let Some(data_url) = captured.data_url.as_deref() {
+                        if let Ok((_raw_mime, bytes)) = decode_data_url(data_url) {
+                            if !bytes.is_empty()
+                                && !looks_like_html_payload(&bytes)
+                                && has_valid_image_magic_bytes(&bytes)
+                            {
+                                if bytes.len() < 100_000 {
+                                    eprintln!(
+                                        "[adapter-gemini][image] profile={profile_id} download_hook_too_small=true note={note} bytes={}",
+                                        bytes.len()
+                                    );
+                                } else {
+                                    let mime = detect_image_mime_from_bytes(&bytes).to_string();
+                                    eprintln!(
+                                        "[adapter-gemini][image] profile={profile_id} source=download_hook({btn_source}) note={note} mime={mime} bytes={}",
+                                        bytes.len()
+                                    );
+                                    found = Some((mime, bytes));
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    reset_download_capture_hook_state(session).await;
+                } else if captured.state == "remote_url" {
+                    if let Some(remote_url) = captured
+                        .url
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        if !failed_hook_urls.contains(remote_url) {
+                            match download_best_remote_image_with_session_cookies(
+                                session,
+                                profile_id,
+                                remote_url,
+                                Duration::from_secs(30),
+                                true,
+                            )
+                            .await
+                            {
+                                Ok((mime, bytes)) => {
+                                    if bytes.len() < 100_000 {
+                                        eprintln!(
+                                            "[adapter-gemini][image] profile={profile_id} download_hook_too_small=true note={note} bytes={} url={}",
+                                            bytes.len(),
+                                            sanitize_image_url_for_log(remote_url)
+                                        );
+                                        failed_hook_urls.insert(remote_url.to_string());
+                                        reset_download_capture_hook_state(session).await;
+                                    } else {
+                                        eprintln!(
+                                            "[adapter-gemini][image] profile={profile_id} source=download_hook_remote({btn_source}) note={note} mime={mime} bytes={} url={}",
+                                            bytes.len(),
+                                            sanitize_image_url_for_log(remote_url)
+                                        );
+                                        found = Some((mime, bytes));
+                                        break;
+                                    }
+                                }
+                                Err(err) => {
+                                    eprintln!(
+                                        "[adapter-gemini][image] profile={profile_id} download_hook_remote_failed=true note={note} url={} err={err}",
+                                        sanitize_image_url_for_log(remote_url)
+                                    );
+                                    failed_hook_urls.insert(remote_url.to_string());
+                                    reset_download_capture_hook_state(session).await;
+                                }
+                            }
+                        }
+                    } else {
+                        reset_download_capture_hook_state(session).await;
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        if found.is_none() {
+            let diag = read_download_hook_diag(session, target.x, target.y).await;
+            eprintln!(
+                "[adapter-gemini][image] profile={profile_id} download_button_timeout=true btnSource={btn_source}"
+            );
+            eprintln!("[adapter-gemini][image] profile={profile_id} download_hook_diag={diag}");
         }
         found
     } else {
         None
     };
 
+    cleanup_download_capture_hook(session).await;
+    if overlay_opened {
+        dispatch_escape_key(session).await;
+    }
     let _ = block_downloads(session, Duration::from_secs(2)).await;
     let _ = std::fs::remove_dir_all(&tmp_dir);
     result
@@ -356,6 +1655,7 @@ async fn try_download_full_size_image(
 
 const IMAGE_SUBMIT_TIMEOUT: Duration = Duration::from_secs(15);
 const IMAGE_SUBMIT_FALLBACK_WAIT: Duration = Duration::from_millis(900);
+const IMAGE_LEXICAL_REINSERT_WAIT: Duration = Duration::from_millis(3_500);
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -604,21 +1904,100 @@ async fn dispatch_mouse_click_at(
         .await
 }
 
+async fn reinsert_prompt_via_paste_event(session: &CdpPageSession, prompt: &str) -> bool {
+    let Ok(comp_sel) = serde_json::to_string(GEMINI_COMPOSER) else {
+        return false;
+    };
+    let Ok(prompt_json) = serde_json::to_string(prompt) else {
+        return false;
+    };
+    let _ = session.select_all_and_delete(Duration::from_secs(2)).await;
+    let js = format!(
+        r#"(() => {{
+  const isVisible = (el) => {{
+    if (!el || !el.isConnected) return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
+  }};
+  const all = Array.from(document.querySelectorAll({comp_sel}));
+  const el = all.find(isVisible) || all[0];
+  if (!el) return false;
+  const val = {prompt_json};
+  const normVis = (s) => String(s || '').replace(/[\r\n\u200B\uFEFF]/g, '');
+  const readVis = () => normVis(el.textContent || el.innerText || '');
+  const ensureCaret = () => {{
+    try {{
+      if (typeof el.focus === 'function') el.focus({{ preventScroll: true }});
+      const selObj = window.getSelection();
+      if (selObj) {{
+        const target = el.querySelector('p') || el;
+        const range = document.createRange();
+        range.selectNodeContents(target);
+        range.collapse(false);
+        selObj.removeAllRanges();
+        selObj.addRange(range);
+      }}
+      document.dispatchEvent(new Event('selectionchange'));
+    }} catch {{}}
+  }};
+  const before = readVis();
+  ensureCaret();
+  try {{
+    const dt = new DataTransfer();
+    dt.setData('text/plain', val);
+    el.dispatchEvent(new ClipboardEvent('paste', {{ bubbles: true, cancelable: true, clipboardData: dt }}));
+  }} catch {{}}
+  if (readVis() !== before) return true;
+  ensureCaret();
+  try {{
+    const dt = new DataTransfer();
+    dt.setData('text/plain', val);
+    el.dispatchEvent(new InputEvent('beforeinput', {{ bubbles: true, cancelable: true, inputType: 'insertFromPaste', data: val, dataTransfer: dt }}));
+  }} catch {{}}
+  if (readVis() !== before) return true;
+  ensureCaret();
+  try {{
+    document.execCommand('insertText', false, val);
+  }} catch {{}}
+  return readVis() !== before;
+}})()"#
+    );
+    session
+        .eval_json::<bool>(&js, Duration::from_secs(2))
+        .await
+        .unwrap_or(false)
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ImageSubmitBaseline<'a> {
+    pub img_count: usize,
+    pub response_count: usize,
+    pub url: &'a str,
+}
+
 /// Gửi prompt tạo ảnh trên Gemini Web (hỗ trợ Dual-UI & Image Studio mới),
 /// xác nhận post-condition chống gửi đúp và fail-fast thay vì treo 180s.
 pub(crate) async fn submit_image_prompt(
     session: &CdpPageSession,
     driver: &HumanInteractionDriver,
-    baseline_img_count: usize,
-    baseline_response_count: usize,
-    baseline_url: &str,
+    profile_id: &str,
+    prompt: &str,
+    baseline: ImageSubmitBaseline<'_>,
     timeout: Duration,
 ) -> Result<(), HubError> {
-    let deadline = Instant::now() + timeout;
+    let baseline_img_count = baseline.img_count;
+    let baseline_response_count = baseline.response_count;
+    let baseline_url = baseline.url;
+    let started = Instant::now();
+    let deadline = started + timeout;
+    let mut attempt: u32 = 0;
+    let mut wake_attempts: u32 = 0;
+    let mut post_reinsert_wake_used = false;
     let mut click_attempted = false;
     let mut click_attempted_at: Option<Instant> = None;
     let mut dom_click_fallback_used = false;
     let mut enter_fallback_used = false;
+    let mut lexical_reinsert_attempted = false;
     let mut used_send_source = String::from("none");
     let mut last_probe = ImageSubmitProbeState {
         stop_visible: false,
@@ -635,6 +2014,7 @@ pub(crate) async fn submit_image_prompt(
     let mut last_click_error: Option<String> = None;
 
     loop {
+        attempt = attempt.saturating_add(1);
         if let Ok(probe) = read_image_submit_probe_state(session, true).await {
             last_probe = probe;
         }
@@ -673,7 +2053,7 @@ pub(crate) async fn submit_image_prompt(
                 used_send_source.as_str()
             };
             return Err(HubError::Upstream(format!(
-                "Không thể xác nhận prompt tạo ảnh đã gửi lên Gemini (clickAttempted={click_attempted}, sendSource={send_source_diag}, domClickFallback={dom_click_fallback_used}, enterFallback={enter_fallback_used}, stopVisible={}, composerLen={}, sendDisabled={}, imgCount={}, respCount={}, pending={}{err_suffix}{btns_suffix})",
+                "Không thể xác nhận prompt tạo ảnh đã gửi lên Gemini (profile={profile_id}, clickAttempted={click_attempted}, sendSource={send_source_diag}, domClickFallback={dom_click_fallback_used}, enterFallback={enter_fallback_used}, lexicalReinsert={lexical_reinsert_attempted}, stopVisible={}, composerLen={}, sendDisabled={}, imgCount={}, respCount={}, pending={}{err_suffix}{btns_suffix})",
                 last_probe.stop_visible,
                 last_probe.composer_len,
                 last_probe.send_disabled,
@@ -681,6 +2061,98 @@ pub(crate) async fn submit_image_prompt(
                 last_probe.response_count,
                 last_probe.pending_visible,
             )));
+        }
+
+        if !click_attempted
+            && !last_probe.send_clickable
+            && last_probe.composer_len > 0
+            && !lexical_reinsert_attempted
+            && !prompt.trim().is_empty()
+            && started.elapsed() >= IMAGE_LEXICAL_REINSERT_WAIT
+        {
+            lexical_reinsert_attempted = true;
+            let _ = reinsert_prompt_via_paste_event(session, prompt).await;
+            tokio::time::sleep(Duration::from_millis(350)).await;
+            continue;
+        }
+
+        if !click_attempted
+            && !last_probe.send_clickable
+            && last_probe.composer_len > 0
+            && attempt >= 2
+            && attempt.is_multiple_of(2)
+            && (wake_attempts < 3 || (lexical_reinsert_attempted && !post_reinsert_wake_used))
+        {
+            if lexical_reinsert_attempted {
+                post_reinsert_wake_used = true;
+            } else {
+                wake_attempts = wake_attempts.saturating_add(1);
+            }
+            let _ = driver
+                .focus_selector(session, GEMINI_COMPOSER, Duration::from_secs(2))
+                .await;
+            let comp_sel_json =
+                serde_json::to_string(GEMINI_COMPOSER).unwrap_or_else(|_| "\"\"".to_string());
+            let read_raw_len_js = format!(
+                r#"(() => {{
+                    const all = Array.from(document.querySelectorAll({comp_sel_json}));
+                    const el = all.find((n) => {{
+                        const r = n.getBoundingClientRect();
+                        return r.width > 0 && r.height > 0;
+                    }}) || all[0];
+                    return el ? String(el.textContent || '').length : 0;
+                }})()"#
+            );
+            let before_len: usize = session.eval_read_state(&read_raw_len_js).await.unwrap_or(0);
+            let _ = session
+                .dispatch_key_event(
+                    "keyDown",
+                    " ",
+                    "Space",
+                    Some(32),
+                    Some(" "),
+                    Duration::from_millis(500),
+                )
+                .await;
+            let _ = session
+                .dispatch_key_event(
+                    "keyUp",
+                    " ",
+                    "Space",
+                    Some(32),
+                    None,
+                    Duration::from_millis(500),
+                )
+                .await;
+            let after_len: usize = session
+                .eval_read_state(&read_raw_len_js)
+                .await
+                .unwrap_or(before_len);
+            // Chỉ gửi Backspace nếu Space thực sự được chèn vào composer (tránh cắt ký tự cuối prompt).
+            if after_len > before_len {
+                let _ = session
+                    .dispatch_key_event(
+                        "keyDown",
+                        "Backspace",
+                        "Backspace",
+                        Some(8),
+                        None,
+                        Duration::from_millis(500),
+                    )
+                    .await;
+                let _ = session
+                    .dispatch_key_event(
+                        "keyUp",
+                        "Backspace",
+                        "Backspace",
+                        Some(8),
+                        None,
+                        Duration::from_millis(500),
+                    )
+                    .await;
+            }
+            tokio::time::sleep(Duration::from_millis(260)).await;
+            continue;
         }
 
         if click_attempted {
@@ -766,6 +2238,111 @@ pub fn is_allowed_gemini_image_url(raw: &str) -> bool {
         "http" => host == "127.0.0.1" || host == "localhost",
         _ => false,
     }
+}
+
+fn is_google_usercontent_https_url(raw: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(raw.trim()) else {
+        return false;
+    };
+    if parsed.scheme() != "https" {
+        return false;
+    }
+    parsed.host_str().is_some_and(|h| {
+        let lower = h.to_ascii_lowercase();
+        lower == "googleusercontent.com" || lower.ends_with(".googleusercontent.com")
+    })
+}
+
+fn is_google_image_size_suffix(suffix: &str) -> bool {
+    let mut chars = suffix.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !matches!(first, 's' | 'w' | 'h' | 'S' | 'W' | 'H') {
+        return false;
+    }
+    chars.next().is_some_and(|c| c.is_ascii_digit())
+}
+
+/// Tạo danh sách ứng viên URL ưu tiên bản gốc full-size (`=s0`) cho ảnh `*.googleusercontent.com`.
+pub fn build_full_size_image_candidate_urls(raw: &str) -> Vec<String> {
+    let trimmed = raw.trim();
+    if !is_google_usercontent_https_url(trimmed) {
+        return vec![trimmed.to_string()];
+    }
+    let (without_frag, frag) = match trimmed.split_once('#') {
+        Some((b, f)) => (b, Some(f)),
+        None => (trimmed, None),
+    };
+    let (base, query) = match without_frag.split_once('?') {
+        Some((b, q)) => (b, Some(q)),
+        None => (without_frag, None),
+    };
+    let Some((prefix, last_seg)) = base.rsplit_once('/') else {
+        return vec![trimmed.to_string()];
+    };
+    let Some((seg_head, seg_suffix)) = last_seg.rsplit_once('=') else {
+        return vec![trimmed.to_string()];
+    };
+    let lower_suffix = seg_suffix.to_ascii_lowercase();
+    if lower_suffix == "s0"
+        || lower_suffix.starts_with("s0-")
+        || !is_google_image_size_suffix(seg_suffix)
+    {
+        return vec![trimmed.to_string()];
+    }
+
+    let mut upgraded = format!("{prefix}/{seg_head}=s0");
+    if let Some(q) = query {
+        upgraded.push('?');
+        upgraded.push_str(q);
+    }
+    if let Some(f) = frag {
+        upgraded.push('#');
+        upgraded.push_str(f);
+    }
+    vec![upgraded, trimmed.to_string()]
+}
+
+async fn download_best_remote_image_with_session_cookies(
+    session: &CdpPageSession,
+    profile_id: &str,
+    initial_url: &str,
+    timeout: Duration,
+    prefer_original: bool,
+) -> Result<(String, Vec<u8>), HubError> {
+    let mut candidates = build_full_size_image_candidate_urls(initial_url);
+    if prefer_original && candidates.len() > 1 {
+        candidates.swap(0, 1);
+    }
+    let mut last_err: Option<HubError> = None;
+    for (idx, url) in candidates.iter().enumerate() {
+        let upgraded = if prefer_original {
+            idx == 1 && candidates.len() > 1
+        } else {
+            idx == 0 && candidates.len() > 1
+        };
+        let safe_url = sanitize_image_url_for_log(url);
+        match download_remote_image_with_session_cookies(session, url, timeout).await {
+            Ok((mime, bytes)) => {
+                eprintln!(
+                    "[adapter-gemini][image] profile={profile_id} source=remote_url upgraded={upgraded} preferOriginal={prefer_original} mime={mime} bytes={} url={safe_url}",
+                    bytes.len()
+                );
+                return Ok((mime, bytes));
+            }
+            Err(err) => {
+                if upgraded || prefer_original {
+                    eprintln!(
+                        "[adapter-gemini][image] profile={profile_id} remote_url_candidate_failed=true upgraded={upgraded} url={safe_url} err={err}"
+                    );
+                }
+                last_err = Some(err);
+            }
+        }
+    }
+    Err(last_err
+        .unwrap_or_else(|| HubError::Upstream("Không tải được ảnh Gemini từ xa.".to_string())))
 }
 
 fn looks_like_html_payload(bytes: &[u8]) -> bool {
@@ -860,6 +2437,15 @@ async fn download_remote_image_with_session_cookies(
             return Err(HubError::Upstream(
                 "Phản hồi tải ảnh Gemini rỗng hoặc trả về HTML thay vì ảnh (có thể thiếu phiên đăng nhập)."
                     .to_string(),
+            ));
+        }
+        if !has_valid_image_magic_bytes(&bytes) {
+            if let Some(fife_next) = extract_fife_alr_redirect_url(&bytes) {
+                current_url = fife_next;
+                continue;
+            }
+            return Err(HubError::Upstream(
+                "Phản hồi tải ảnh Gemini không có magic bytes ảnh hợp lệ.".to_string(),
             ));
         }
         let mime = header_mime.unwrap_or_else(|| detect_image_mime_from_bytes(&bytes).to_string());
@@ -960,11 +2546,10 @@ pub async fn run_gemini_image_turn(
     }
 
     ensure_create_image_mode(&session).await;
-    if let Some(ratio) =
-        resolve_gemini_aspect_ratio(input.aspect_ratio.as_deref(), input.size.as_deref())
-    {
-        select_aspect_ratio_if_available(&session, &ratio).await;
-    }
+    let resolved_ratio =
+        resolve_gemini_aspect_ratio(input.aspect_ratio.as_deref(), input.size.as_deref());
+    let prompt_to_send =
+        build_prompt_with_aspect_ratio_hint(&input.prompt, resolved_ratio.as_deref());
 
     let img_sel_json =
         serde_json::to_string(GEMINI_GENERATED_IMAGE).unwrap_or_else(|_| "\"\"".to_string());
@@ -993,23 +2578,36 @@ pub async fn run_gemini_image_turn(
         .insert_text(
             &session,
             GEMINI_COMPOSER,
-            &input.prompt,
+            &prompt_to_send,
             InsertTextOptions::default(),
             Duration::from_secs(10),
         )
         .await?;
+    if let Ok(probe) = read_image_submit_probe_state(&session, true).await {
+        let menu_open = is_open_menu_overlay_visible(&session).await;
+        eprintln!(
+            "[adapter-gemini][image] profile={} after_insert compLen={} sendClickable={} menuOpen={menu_open}",
+            surface.profile_id, probe.composer_len, probe.send_clickable
+        );
+    }
     submit_image_prompt(
         &session,
         &driver,
-        baseline_count,
-        baseline_response_count,
-        &baseline_url,
+        &surface.profile_id,
+        &prompt_to_send,
+        ImageSubmitBaseline {
+            img_count: baseline_count,
+            response_count: baseline_response_count,
+            url: &baseline_url,
+        },
         IMAGE_SUBMIT_TIMEOUT,
     )
     .await?;
 
     let hard_timeout = Duration::from_millis(adapter.config().hard_timeout_ms.min(180_000));
     let started = Instant::now();
+    let mut full_size_download_attempted = false;
+    let mut first_img_seen_at: Option<Instant> = None;
     let err_sel_json =
         serde_json::to_string(GEMINI_ERROR_BANNER).unwrap_or_else(|_| "\"\"".to_string());
 
@@ -1021,27 +2619,60 @@ pub async fn run_gemini_image_turn(
             });
         }
 
-        let img_ready: bool = session
-            .eval_read_state(&format!(
-                r#"(() => {{
-                    const imgs = Array.from(document.querySelectorAll({img_sel_json}));
-                    if (imgs.length <= {baseline_count}) return false;
-                    const img = imgs[imgs.length - 1];
-                    const src = img.currentSrc || img.getAttribute('src') || '';
-                    if (!src || !img.complete) return false;
-                    if (!src.startsWith('data:')) {{
-                        const w = img.naturalWidth || img.width || 0;
-                        const h = img.naturalHeight || img.height || 0;
-                        if (w < 64 && h < 64) return false;
-                    }}
-                    return true;
-                }})()"#
-            ))
+        let img_ready_state: String = session
+            .eval_json(
+                &format!(
+                    r#"(() => {{
+                        const isVisible = (el) => {{
+                            if (!el || !el.isConnected) return false;
+                            const r = el.getBoundingClientRect();
+                            if (r.width <= 0 || r.height <= 0) return false;
+                            const st = getComputedStyle(el);
+                            return st.display !== 'none' && st.visibility !== 'hidden' && st.opacity !== '0';
+                        }};
+                        const imgs = Array.from(document.querySelectorAll({img_sel_json}));
+                        if (imgs.length <= {baseline_count}) return 'none';
+                        const img = imgs[imgs.length - 1];
+                        const src = img.currentSrc || img.getAttribute('src') || '';
+                        if (!src || !img.complete) return 'generating';
+                        if (!src.startsWith('data:')) {{
+                            const w = img.naturalWidth || img.width || 0;
+                            const h = img.naturalHeight || img.height || 0;
+                            if (w < 64 && h < 64) return 'generating';
+                        }}
+                        const stopVisible = Array.from(document.querySelectorAll({stop_sel_json})).some(isVisible);
+                        if (stopVisible) return 'generating';
+                        const resps = Array.from(document.querySelectorAll({resp_sel_json}));
+                        const latestResp = resps[resps.length - 1];
+                        if (latestResp) {{
+                            const turnEl = latestResp.closest('[data-turn-status]');
+                            const turnStatus = latestResp.getAttribute('data-turn-status')
+                                || (turnEl ? turnEl.getAttribute('data-turn-status') : null);
+                            if (turnStatus !== null && turnStatus !== 'settled') return 'generating';
+                            const panel = latestResp.getAttribute('aria-busy') === 'true'
+                                ? latestResp
+                                : latestResp.querySelector('[aria-busy="true"]');
+                            if (panel) return 'generating';
+                        }}
+                        return 'ready';
+                    }})()"#
+                ),
+                Duration::from_secs(3),
+            )
             .await
-            .unwrap_or(false);
-        if img_ready && !session.is_webview() {
+            .unwrap_or_else(|_| "none".to_string());
+        if img_ready_state == "generating" {
+            let seen_at = *first_img_seen_at.get_or_insert_with(Instant::now);
+            if !full_size_download_attempted && seen_at.elapsed() < Duration::from_secs(18) {
+                tokio::time::sleep(Duration::from_millis(350)).await;
+                continue;
+            }
+        }
+        if img_ready_state == "ready" && !full_size_download_attempted {
+            full_size_download_attempted = true;
             if let Some((mime_type, bytes)) =
-                try_download_full_size_image(&session, Duration::from_secs(6)).await
+                try_download_full_size_image(&session, &surface.profile_id, Duration::from_secs(28))
+                    .await
             {
                 return Ok(ImageTurnOutput {
                     mime_type,
@@ -1075,6 +2706,15 @@ pub async fn run_gemini_image_turn(
                     if (src.startsWith('data:')) {{
                         return {{ state: 'ready', dataUrl: src, width: w || null, height: h || null }};
                     }}
+                    // Với URL Google remote (*.googleusercontent.com), ưu tiên trả về tầng Rust
+                    // để nâng cấp `=s<n>-rw` -> `=s0` trước khi fallback sang preview/canvas.
+                    try {{
+                        const parsed = new URL(src, location.href);
+                        const host = parsed.hostname.toLowerCase();
+                        if (parsed.protocol === 'https:' && (host === 'googleusercontent.com' || host.endsWith('.googleusercontent.com'))) {{
+                            return {{ state: 'remote_url', src: parsed.toString(), width: w || null, height: h || null }};
+                        }}
+                    }} catch (_) {{}}
                     const readBlobAsDataUrl = async (resp) => {{
                         const blob = await resp.blob();
                         return await new Promise((resolve, reject) => {{
@@ -1150,10 +2790,12 @@ pub async fn run_gemini_image_turn(
                 let src = val.get("src").and_then(|v| v.as_str()).unwrap_or_default();
                 let width = val.get("width").and_then(|v| v.as_u64()).map(|n| n as u32);
                 let height = val.get("height").and_then(|v| v.as_u64()).map(|n| n as u32);
-                let (mime_type, bytes) = download_remote_image_with_session_cookies(
+                let (mime_type, bytes) = download_best_remote_image_with_session_cookies(
                     &session,
+                    &surface.profile_id,
                     src,
                     Duration::from_secs(30),
+                    false,
                 )
                 .await?;
                 return Ok(ImageTurnOutput {
@@ -1186,6 +2828,13 @@ pub async fn run_gemini_image_turn(
     };
 
     let (mime_type, bytes) = decode_data_url(&extracted.data_url)?;
+    eprintln!(
+        "[adapter-gemini][image] profile={} source=dom_ready mime={mime_type} bytes={} w={:?} h={:?}",
+        surface.profile_id,
+        bytes.len(),
+        extracted.width,
+        extracted.height
+    );
     Ok(ImageTurnOutput {
         mime_type,
         bytes,
@@ -1215,6 +2864,30 @@ mod tests {
         assert_eq!(
             resolve_gemini_aspect_ratio(Some("4:3"), Some("1024x1024")).as_deref(),
             Some("4:3")
+        );
+    }
+
+    #[test]
+    fn appends_aspect_ratio_hint_only_when_needed() {
+        assert_eq!(
+            build_prompt_with_aspect_ratio_hint("Một chú mèo", Some("16:9")),
+            "Một chú mèo\n\nPreferred aspect ratio: 16:9."
+        );
+        assert_eq!(
+            build_prompt_with_aspect_ratio_hint("Một chú mèo", Some("1:1")),
+            "Một chú mèo"
+        );
+        assert_eq!(
+            build_prompt_with_aspect_ratio_hint("Một chú mèo", None),
+            "Một chú mèo"
+        );
+        assert_eq!(
+            build_prompt_with_aspect_ratio_hint("Chụp tỉ lệ 16:9 đẹp", Some("16:9")),
+            "Chụp tỉ lệ 16:9 đẹp"
+        );
+        assert_eq!(
+            build_prompt_with_aspect_ratio_hint("Tỉ lệ 21:9", Some("1:9")),
+            "Tỉ lệ 21:9\n\nPreferred aspect ratio: 1:9."
         );
     }
 
@@ -1297,5 +2970,79 @@ mod tests {
         ));
         assert!(looks_like_html_payload(b"  <!DOCTYPE html><html>"));
         assert!(!looks_like_html_payload(&[0x89, 0x50, 0x4E, 0x47, 0x0D]));
+    }
+
+    #[test]
+    fn builds_full_size_s0_candidate_urls_for_googleusercontent() {
+        assert_eq!(
+            build_full_size_image_candidate_urls(
+                "https://lh3.googleusercontent.com/gg-dl/abc123=s1024-rw"
+            ),
+            vec![
+                "https://lh3.googleusercontent.com/gg-dl/abc123=s0".to_string(),
+                "https://lh3.googleusercontent.com/gg-dl/abc123=s1024-rw".to_string(),
+            ]
+        );
+        assert_eq!(
+            build_full_size_image_candidate_urls(
+                "https://lh3.googleusercontent.com/rd-gg/xyz=w1344-h756-rw?authuser=0#top"
+            ),
+            vec![
+                "https://lh3.googleusercontent.com/rd-gg/xyz=s0?authuser=0#top".to_string(),
+                "https://lh3.googleusercontent.com/rd-gg/xyz=w1344-h756-rw?authuser=0#top"
+                    .to_string(),
+            ]
+        );
+        assert_eq!(
+            build_full_size_image_candidate_urls(
+                "https://lh3.googleusercontent.com/gg-dl/abc123=s0"
+            ),
+            vec!["https://lh3.googleusercontent.com/gg-dl/abc123=s0".to_string()]
+        );
+        assert_eq!(
+            build_full_size_image_candidate_urls(
+                "https://lh3.googleusercontent.com/gg-dl/abc123=s0-d"
+            ),
+            vec!["https://lh3.googleusercontent.com/gg-dl/abc123=s0-d".to_string()]
+        );
+        assert_eq!(
+            build_full_size_image_candidate_urls(
+                "https://lh3.googleusercontent.com/gg-dl/abc123=s0-d-I?alr=yes"
+            ),
+            vec!["https://lh3.googleusercontent.com/gg-dl/abc123=s0-d-I?alr=yes".to_string()]
+        );
+        assert_eq!(
+            build_full_size_image_candidate_urls("https://evil.example/a=s1024-rw"),
+            vec!["https://evil.example/a=s1024-rw".to_string()]
+        );
+    }
+
+    #[test]
+    fn validates_magic_bytes_and_extracts_fife_alr_redirect() {
+        assert!(has_valid_image_magic_bytes(&[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A
+        ]));
+        assert!(has_valid_image_magic_bytes(&[0xFF, 0xD8, 0xFF, 0xE0]));
+        assert!(has_valid_image_magic_bytes(b"RIFF1234WEBPxxxx"));
+        assert!(has_valid_image_magic_bytes(b"GIF89a1234"));
+        assert!(!has_valid_image_magic_bytes(b""));
+        assert!(!has_valid_image_magic_bytes(b"<!DOCTYPE html><html>"));
+        let fife_url = "https://work.fife.usercontent.google.com/rd-gg-dl/abc123xyz";
+        assert!(!has_valid_image_magic_bytes(fife_url.as_bytes()));
+        assert!(is_allowed_gemini_image_url(fife_url));
+        assert_eq!(
+            extract_fife_alr_redirect_url(fife_url.as_bytes()).as_deref(),
+            Some(fife_url)
+        );
+        assert!(extract_fife_alr_redirect_url(b"https://evil.example/a").is_none());
+        assert!(extract_fife_alr_redirect_url(
+            b"https://work.fife.usercontent.google.com/a\nline2"
+        )
+        .is_none());
+        assert!(extract_fife_alr_redirect_url(b"<!DOCTYPE html>").is_none());
+        assert!(
+            extract_fife_alr_redirect_url(&[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+                .is_none()
+        );
     }
 }

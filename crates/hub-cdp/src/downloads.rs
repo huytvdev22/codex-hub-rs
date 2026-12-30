@@ -9,7 +9,7 @@ use std::time::Duration;
 /// Chặn toàn bộ hành vi tải xuống để tránh bật hộp thoại hệ điều hành hoặc ghi file rác.
 pub async fn block_downloads(session: &CdpPageSession, timeout: Duration) -> Result<(), HubError> {
     if session.is_webview() {
-        return Ok(());
+        return session.webview_block_downloads().await;
     }
     let browser_res = session
         .send_with_timeout(
@@ -45,7 +45,7 @@ pub async fn allow_downloads_to(
     timeout: Duration,
 ) -> Result<(), HubError> {
     if session.is_webview() {
-        return Ok(());
+        return session.webview_allow_downloads_to(download_dir).await;
     }
     let path_str = download_dir.to_string_lossy().to_string();
     let browser_res = session
@@ -75,4 +75,29 @@ pub async fn allow_downloads_to(
         )
         .await?;
     Ok(())
+}
+
+/// Lấy đường dẫn tệp tải xuống vừa hoàn tất từ hook `on_download` trên Native WebView.
+pub async fn take_webview_completed_download(
+    session: &CdpPageSession,
+) -> Option<std::path::PathBuf> {
+    if !session.is_webview() {
+        return None;
+    }
+    session
+        .webview_take_completed_download()
+        .await
+        .ok()
+        .flatten()
+}
+
+/// Kiểm tra hook `on_download` trên Native WebView đã nhận sự kiện bắt đầu tải (`Requested`) hay chưa.
+pub async fn has_webview_download_started(session: &CdpPageSession) -> bool {
+    if !session.is_webview() {
+        return false;
+    }
+    session
+        .webview_has_download_started()
+        .await
+        .unwrap_or(false)
 }

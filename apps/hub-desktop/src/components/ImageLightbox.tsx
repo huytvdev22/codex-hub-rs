@@ -87,8 +87,18 @@ export function ImageContextMenu({
 
   const handleDownload = async () => {
     onClose();
-    await downloadImageFromUrl(url, name);
-    notify?.(isVi ? `Đang tải xuống ${name}.` : `Downloading ${name}.`);
+    const res = await downloadImageFromUrl(
+      url,
+      name,
+      isVi ? "Chọn nơi lưu ảnh" : "Save image as",
+    );
+    if (res.status === "saved") {
+      notify?.(isVi ? `Đã lưu ảnh tại ${res.path}` : `Saved image to ${res.path}`);
+    } else if (res.status === "error") {
+      notify?.(isVi ? `Không thể lưu ảnh: ${res.message}` : `Failed to save image: ${res.message}`);
+    } else if (res.status === "fallback") {
+      notify?.(isVi ? `Đang tải xuống ${name}.` : `Downloading ${name}.`);
+    }
   };
 
   return createPortal(
@@ -236,8 +246,18 @@ export function ImageLightbox({
   };
 
   const handleDownload = async () => {
-    await downloadImageFromUrl(url, name);
-    notify?.(isVi ? `Đang tải xuống ${name}.` : `Downloading ${name}.`);
+    const res = await downloadImageFromUrl(
+      url,
+      name,
+      isVi ? "Chọn nơi lưu ảnh" : "Save image as",
+    );
+    if (res.status === "saved") {
+      notify?.(isVi ? `Đã lưu ảnh tại ${res.path}` : `Saved image to ${res.path}`);
+    } else if (res.status === "error") {
+      notify?.(isVi ? `Không thể lưu ảnh: ${res.message}` : `Failed to save image: ${res.message}`);
+    } else if (res.status === "fallback") {
+      notify?.(isVi ? `Đang tải xuống ${name}.` : `Downloading ${name}.`);
+    }
   };
 
   return createPortal(

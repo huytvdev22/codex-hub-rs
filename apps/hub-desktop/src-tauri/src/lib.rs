@@ -334,6 +334,294 @@ async fn pick_save_bundle_path(default_name: &str) -> Result<Option<PathBuf>, St
     .map_err(|e| format!("Lỗi tác vụ chọn nơi lưu tệp: {e}"))?
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopSaveFileResult {
+    pub canceled: bool,
+    pub saved_path: Option<String>,
+    pub byte_len: usize,
+}
+
+fn decode_percent_utf8(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            ) {
+                out.push(((hi << 4) | lo) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+fn sanitize_generic_filename(raw: Option<&str>) -> String {
+    let base = raw
+        .unwrap_or("")
+        .trim()
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    let filtered: String = base
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '/' | '\\' | '<' | '>' | ':' | '"' | '|' | '?' | '*') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let trimmed = filtered
+        .trim_matches([' ', '.'])
+        .chars()
+        .take(140)
+        .collect::<String>();
+    if trimmed.is_empty() {
+        "image.png".to_string()
+    } else {
+        trimmed
+    }
+}
+
+fn extract_file_extension(name: &str) -> Option<String> {
+    let ext = Path::new(name).extension()?.to_str()?.trim();
+    if ext.is_empty() || ext.len() > 10 || !ext.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return None;
+    }
+    Some(ext.to_ascii_lowercase())
+}
+
+fn ensure_extension_if_missing(path: &Path, default_ext: Option<&str>) -> PathBuf {
+    if path.extension().is_some_and(|e| !e.is_empty()) {
+        return path.to_path_buf();
+    }
+    let Some(ext) = default_ext.map(str::trim).filter(|s| !s.is_empty()) else {
+        return path.to_path_buf();
+    };
+    PathBuf::from(format!("{}.{ext}", path.to_string_lossy()))
+}
+
+#[cfg(target_os = "macos")]
+fn escape_applescript_string(raw: &str) -> String {
+    raw.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+#[cfg(target_os = "windows")]
+fn escape_powershell_single_quoted(raw: &str) -> String {
+    raw.replace('\'', "''")
+}
+
+async fn pick_save_generic_file_path(
+    default_name: &str,
+    prompt: &str,
+) -> Result<Option<PathBuf>, String> {
+    let safe_name = sanitize_generic_filename(Some(default_name));
+    let default_ext = extract_file_extension(&safe_name);
+    let safe_prompt = if prompt.trim().is_empty() {
+        "Chọn nơi lưu tệp".to_string()
+    } else {
+        prompt.trim().chars().take(120).collect()
+    };
+    tokio::task::spawn_blocking(move || {
+        #[cfg(target_os = "macos")]
+        {
+            let script = format!(
+                r#"POSIX path of (choose file name with prompt "{}" default name "{}")"#,
+                escape_applescript_string(&safe_prompt),
+                escape_applescript_string(&safe_name)
+            );
+            let output = std::process::Command::new("osascript")
+                .args(["-e", &script])
+                .output()
+                .map_err(|e| format!("Không thể mở hộp thoại lưu Finder: {e}"))?;
+            if output.status.success() {
+                let raw = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                if raw.is_empty() {
+                    return Ok(None);
+                }
+                return Ok(Some(ensure_extension_if_missing(
+                    Path::new(&raw),
+                    default_ext.as_deref(),
+                )));
+            }
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            if stderr.contains("-128") || stderr.to_ascii_lowercase().contains("canceled") {
+                return Ok(None);
+            }
+            Err(format!("Không thể chọn nơi lưu tệp: {}", stderr.trim()))
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let ext_filter = match default_ext.as_deref() {
+                Some("png") => "PNG Image (*.png)|*.png|All files (*.*)|*.*",
+                Some("jpg") | Some("jpeg") => "JPEG Image (*.jpg;*.jpeg)|*.jpg;*.jpeg|All files (*.*)|*.*",
+                Some("webp") => "WebP Image (*.webp)|*.webp|All files (*.*)|*.*",
+                Some("svg") => "SVG Image (*.svg)|*.svg|All files (*.*)|*.*",
+                _ => "Images (*.png;*.jpg;*.jpeg;*.webp;*.gif;*.svg)|*.png;*.jpg;*.jpeg;*.webp;*.gif;*.svg|All files (*.*)|*.*",
+            };
+            let ext_ps = default_ext
+                .as_deref()
+                .map(|e| {
+                    format!(
+                        "$d.DefaultExt = '{}'; $d.AddExtension = $true; ",
+                        escape_powershell_single_quoted(e)
+                    )
+                })
+                .unwrap_or_default();
+            let script = format!(
+                "Add-Type -AssemblyName System.Windows.Forms; \
+                 $d = New-Object System.Windows.Forms.SaveFileDialog; \
+                 $d.Title = '{}'; \
+                 $d.Filter = '{}'; \
+                 {} \
+                 $d.FileName = '{}'; \
+                 if ($d.ShowDialog() -eq 'OK') {{ Write-Output $d.FileName }}",
+                escape_powershell_single_quoted(&safe_prompt),
+                escape_powershell_single_quoted(ext_filter),
+                ext_ps,
+                escape_powershell_single_quoted(&safe_name)
+            );
+            let output = hub_core::silent_command("powershell")
+                .args(["-NoProfile", "-STA", "-Command", &script])
+                .output()
+                .map_err(|e| format!("Không thể mở hộp thoại lưu tệp: {e}"))?;
+            if output.status.success() {
+                let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                return Ok((!path.is_empty()).then(|| {
+                    ensure_extension_if_missing(Path::new(&path), default_ext.as_deref())
+                }));
+            }
+            Ok(None)
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            let try_zenity = std::process::Command::new("zenity")
+                .args([
+                    "--file-selection",
+                    "--save",
+                    "--confirm-overwrite",
+                    &format!("--title={safe_prompt}"),
+                    &format!("--filename={safe_name}"),
+                ])
+                .output();
+            if let Ok(output) = try_zenity {
+                if output.status.success() {
+                    let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                    return Ok((!path.is_empty()).then(|| {
+                        ensure_extension_if_missing(Path::new(&path), default_ext.as_deref())
+                    }));
+                }
+                if output.status.code() == Some(1) {
+                    return Ok(None);
+                }
+            }
+            let try_kdialog = std::process::Command::new("kdialog")
+                .args([
+                    "--getsavefilename",
+                    &safe_name,
+                    "*|All files",
+                    "--title",
+                    &safe_prompt,
+                ])
+                .output();
+            if let Ok(output) = try_kdialog {
+                if output.status.success() {
+                    let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                    return Ok((!path.is_empty()).then(|| {
+                        ensure_extension_if_missing(Path::new(&path), default_ext.as_deref())
+                    }));
+                }
+                return Ok(None);
+            }
+            Err("Không tìm thấy hộp thoại lưu tệp hệ thống (zenity/kdialog).".to_string())
+        }
+    })
+    .await
+    .map_err(|e| format!("Lỗi tác vụ chọn nơi lưu tệp: {e}"))?
+}
+
+fn write_file_atomic_standard(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let tmp_name = format!(
+        ".{}.tmp-{}",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("download"),
+        std::process::id()
+    );
+    let tmp_path = path.with_file_name(tmp_name);
+    if let Err(err) = std::fs::write(&tmp_path, bytes) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    if let Err(err) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn save_binary_file_with_dialog(
+    request: tauri::ipc::Request<'_>,
+) -> Result<DesktopSaveFileResult, String> {
+    let bytes = match request.body() {
+        tauri::ipc::InvokeBody::Raw(data) => data.clone(),
+        tauri::ipc::InvokeBody::Json(_) => {
+            return Err("Yêu cầu lưu tệp phải truyền dữ liệu nhị phân (Raw bytes).".to_string());
+        }
+    };
+    let raw_filename = request
+        .headers()
+        .get("x-save-filename")
+        .and_then(|v| v.to_str().ok())
+        .map(decode_percent_utf8);
+    let raw_prompt = request
+        .headers()
+        .get("x-save-prompt")
+        .and_then(|v| v.to_str().ok())
+        .map(decode_percent_utf8)
+        .unwrap_or_else(|| "Chọn nơi lưu tệp".to_string());
+    let filename = sanitize_generic_filename(raw_filename.as_deref());
+
+    let Some(output_path) = pick_save_generic_file_path(&filename, &raw_prompt).await? else {
+        return Ok(DesktopSaveFileResult {
+            canceled: true,
+            saved_path: None,
+            byte_len: 0,
+        });
+    };
+
+    let byte_len = bytes.len();
+    let path_for_write = output_path.clone();
+    tokio::task::spawn_blocking(move || {
+        write_file_atomic_standard(&path_for_write, &bytes)
+            .map_err(|e| format!("Không thể ghi tệp đã chọn: {e}"))
+    })
+    .await
+    .map_err(|e| format!("Lỗi tác vụ ghi tệp: {e}"))??;
+
+    Ok(DesktopSaveFileResult {
+        canceled: false,
+        saved_path: Some(output_path.to_string_lossy().to_string()),
+        byte_len,
+    })
+}
+
 #[tauri::command]
 async fn export_profiles_with_save_dialog(
     state: State<'_, DesktopRuntimeState>,
@@ -513,6 +801,7 @@ pub fn run() {
             get_gateway_info,
             pick_project_folder,
             export_profiles_with_save_dialog,
+            save_binary_file_with_dialog,
             get_notification_permission,
             request_notification_permission,
             open_notification_system_settings,
@@ -876,6 +1165,31 @@ mod tests {
         assert_eq!(
             ensure_bundle_extension(Path::new("/tmp/my-backup.CODEXPROFILES")),
             PathBuf::from("/tmp/my-backup.CODEXPROFILES")
+        );
+    }
+
+    #[test]
+    fn decodes_sanitizes_and_preserves_generic_save_filenames() {
+        assert_eq!(
+            decode_percent_utf8("Ch%E1%BB%8Dn%20n%C6%A1i%20l%C6%B0u%20%E1%BA%A3nh"),
+            "Chọn nơi lưu ảnh"
+        );
+        assert_eq!(sanitize_generic_filename(None), "image.png");
+        assert_eq!(
+            sanitize_generic_filename(Some("../dir/ảnh:2026*.png")),
+            "ảnh_2026_.png"
+        );
+        assert_eq!(
+            extract_file_extension("future_2100.PNG"),
+            Some("png".to_string())
+        );
+        assert_eq!(
+            ensure_extension_if_missing(Path::new("/tmp/output"), Some("png")),
+            PathBuf::from("/tmp/output.png")
+        );
+        assert_eq!(
+            ensure_extension_if_missing(Path::new("/tmp/output.webp"), Some("png")),
+            PathBuf::from("/tmp/output.webp")
         );
     }
 }

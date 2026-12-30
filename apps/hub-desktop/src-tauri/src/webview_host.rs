@@ -20,12 +20,13 @@ use hub_core::{
 };
 use serde_json::Value;
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::webview::cookie::time::OffsetDateTime;
 use tauri::webview::cookie::{Cookie, Expiration, SameSite};
-use tauri::webview::PageLoadEvent;
+use tauri::webview::{DownloadEvent, PageLoadEvent};
 use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 use tokio::sync::{oneshot, Mutex as AsyncMutex};
 
@@ -755,6 +756,54 @@ fn sanitize_label_segment(raw: &str) -> String {
     }
 }
 
+#[derive(Debug, Default)]
+struct WebviewDownloadState {
+    allowed_dir: Option<PathBuf>,
+    pending_path: Option<PathBuf>,
+    completed_path: Option<PathBuf>,
+    failed: bool,
+}
+
+fn sanitize_download_filename(raw: &str) -> String {
+    let trimmed = raw
+        .replace(['/', '\\', '\0'], "_")
+        .trim_matches(['.', ' '])
+        .to_string();
+    let cleaned: String = trimmed
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
+        "gemini-download.bin".to_string()
+    } else {
+        cleaned.chars().take(120).collect()
+    }
+}
+
+fn resolve_safe_download_destination(
+    dir: &Path,
+    suggested_dest: &Path,
+    url: &tauri::Url,
+) -> PathBuf {
+    let candidate = suggested_dest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            url.path_segments()
+                .and_then(|mut segs| segs.next_back())
+                .filter(|s| !s.trim().is_empty())
+        })
+        .unwrap_or("gemini-download.bin");
+    dir.join(sanitize_download_filename(candidate))
+}
+
 /// Triển khai `NativeWebviewPage` gắn với 1 cửa sổ `tauri::WebviewWindow`.
 pub struct TauriWebviewPage {
     app: AppHandle,
@@ -762,6 +811,7 @@ pub struct TauriWebviewPage {
     closed: Arc<AtomicBool>,
     loaded: Arc<AtomicBool>,
     eval_lock: AsyncMutex<()>,
+    download_state: Arc<Mutex<WebviewDownloadState>>,
 }
 
 impl TauriWebviewPage {
@@ -1011,13 +1061,23 @@ impl NativeWebviewPage for TauriWebviewPage {
   const key = {key_json};
   const code = {code_json};
   const txt = {text_json};
-  const keyCodeMap = {{ Enter: 13, Escape: 27, ArrowLeft: 37, ArrowUp: 38, ArrowRight: 39, ArrowDown: 40, Home: 36, End: 35 }};
+  const keyCodeMap = {{ Enter: 13, Escape: 27, Backspace: 8, ArrowLeft: 37, ArrowUp: 38, ArrowRight: 39, ArrowDown: 40, Home: 36, End: 35 }};
   const keyCode = keyCodeMap[key] || 0;
   const init = {{ key, code, keyCode, which: keyCode, bubbles: true, cancelable: true }};
+  const readLen = () => {{
+    if (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT') return String(el.value || '').length;
+    return String(el.textContent || '').length;
+  }};
+  const beforeLen = key === 'Backspace' ? readLen() : 0;
   el.dispatchEvent(new KeyboardEvent('keydown', init));
   if (key === 'Enter' && el.tagName === 'TEXTAREA') {{
     const form = el.closest('form');
     if (form && typeof form.requestSubmit === 'function') form.requestSubmit();
+  }} else if (key === 'Backspace') {{
+    // Chỉ gọi execCommand('delete') nếu keydown chưa tự xóa ký tự (chống xóa đúp 2 ký tự trên React Lexical).
+    if (readLen() >= beforeLen) {{
+      try {{ document.execCommand('delete'); }} catch {{}}
+    }}
   }} else if (txt && (key.length === 1)) {{
     try {{ document.execCommand('insertText', false, txt); }} catch {{}}
   }}
@@ -1073,6 +1133,52 @@ impl NativeWebviewPage for TauriWebviewPage {
         let portable: Vec<PortableWebviewCookie> =
             raw.iter().filter_map(tauri_cookie_to_portable).collect();
         Ok(build_cookie_header_for_url(url, &portable))
+    }
+
+    async fn block_downloads(&self) -> Result<(), HubError> {
+        if let Ok(mut st) = self.download_state.lock() {
+            st.allowed_dir = None;
+            st.pending_path = None;
+            st.completed_path = None;
+            st.failed = false;
+        }
+        Ok(())
+    }
+
+    async fn allow_downloads_to(&self, download_dir: &Path) -> Result<(), HubError> {
+        if let Ok(mut st) = self.download_state.lock() {
+            st.allowed_dir = Some(download_dir.to_path_buf());
+            st.pending_path = None;
+            st.completed_path = None;
+            st.failed = false;
+        }
+        Ok(())
+    }
+
+    async fn take_completed_download(&self) -> Result<Option<PathBuf>, HubError> {
+        let candidate = self
+            .download_state
+            .lock()
+            .ok()
+            .and_then(|st| st.completed_path.clone());
+        let Some(path) = candidate else {
+            return Ok(None);
+        };
+        if std::fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() > 0) {
+            if let Ok(mut st) = self.download_state.lock() {
+                st.completed_path = None;
+                st.pending_path = None;
+            }
+            return Ok(Some(path));
+        }
+        Ok(None)
+    }
+
+    async fn has_download_started(&self) -> Result<bool, HubError> {
+        Ok(self
+            .download_state
+            .lock()
+            .is_ok_and(|st| st.pending_path.is_some() || st.completed_path.is_some()))
     }
 }
 
@@ -1505,6 +1611,7 @@ impl TauriWebviewHost {
         let store_id = webview_profile_uuid_bytes(provider, profile_id);
         let closed = Arc::new(AtomicBool::new(false));
         let loaded = Arc::new(AtomicBool::new(false));
+        let download_state = Arc::new(Mutex::new(WebviewDownloadState::default()));
         let title = if !hide_on_close {
             format!(
                 "Đăng nhập {} ({}) — Đóng cửa sổ khi hoàn tất",
@@ -1546,7 +1653,60 @@ impl TauriWebviewHost {
                 "{WEBVIEW_BG_KEEPALIVE_INIT_SCRIPT}\n{}",
                 hub_cdp::build_clipboard_salvage_script(true)
             );
-            builder = builder.initialization_script(&init_script);
+            let dl_state_cb = Arc::clone(&download_state);
+            let label_dl = label_owned.clone();
+            builder = builder
+                .initialization_script(&init_script)
+                .on_download(move |_wv, event| match event {
+                    DownloadEvent::Requested { url, destination } => {
+                        let Ok(mut st) = dl_state_cb.lock() else {
+                            return false;
+                        };
+                        let Some(dir) = st.allowed_dir.clone() else {
+                            eprintln!(
+                                "[webview_host][download] label={} blocked url_host={}",
+                                label_dl,
+                                url.host_str().unwrap_or("")
+                            );
+                            return false;
+                        };
+                        let target = resolve_safe_download_destination(&dir, destination, &url);
+                        *destination = target.clone();
+                        st.pending_path = Some(target.clone());
+                        st.completed_path = None;
+                        st.failed = false;
+                        eprintln!(
+                            "[webview_host][download] label={} requested host={} dest={}",
+                            label_dl,
+                            url.host_str().unwrap_or(""),
+                            target
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("unknown")
+                        );
+                        true
+                    }
+                    DownloadEvent::Finished { path, success, .. } => {
+                        if let Ok(mut st) = dl_state_cb.lock() {
+                            if success {
+                                // Trên macOS WKWebView, `path` luôn là `None` nên fallback về `pending_path` đã gán ở `Requested`.
+                                let resolved = path
+                                    .filter(|p| !p.as_os_str().is_empty())
+                                    .or_else(|| st.pending_path.clone());
+                                st.completed_path = resolved;
+                                st.failed = false;
+                            } else {
+                                st.failed = true;
+                            }
+                        }
+                        eprintln!(
+                            "[webview_host][download] label={} finished success={}",
+                            label_dl, success
+                        );
+                        true
+                    }
+                    _ => true,
+                });
         }
         let win = builder
             .build()
@@ -1606,6 +1766,7 @@ impl TauriWebviewHost {
             closed,
             loaded,
             eval_lock: AsyncMutex::new(()),
+            download_state,
         });
         register_webview_page(label.to_string(), page.clone());
         Ok(page)
@@ -2566,10 +2727,28 @@ fn build_webview_insert_text_js(text_json: &str) -> String {
   const isProseMirror = Boolean(el.classList && el.classList.contains('ProseMirror'))
     || (el.getAttribute && el.getAttribute('data-testid') === 'chat-input')
     || Boolean(el.closest && el.closest('.ProseMirror'));
-  // Với React Lexical (non-Quill, non-ProseMirror) khi chèn văn bản dài / nhiều dòng, ưu tiên `paste` trước `execCommand`
-  // để tránh rơi ký tự khi editor reconcile. ProseMirror (Claude/ChatGPT) dùng `execCommand` trước để tránh biến thành thẻ Pasted.
-  const preferPasteFirst = !isQuill && !isProseMirror && (expectedVisGain >= 500 || (text.includes('\n') && expectedVisGain >= 120));
+  // Đặt Selection vào cuối `<p>` hoặc `el` và bắn `selectionchange` để React Lexical cập nhật `$getSelection()`.
+  const __ensureCaret = () => {{
+    try {{
+      if (typeof el.focus === 'function') el.focus({{ preventScroll: true }});
+      const selObj = window.getSelection();
+      if (selObj) {{
+        const target = el.querySelector('p') || el;
+        const range = document.createRange();
+        range.selectNodeContents(target);
+        range.collapse(false);
+        selObj.removeAllRanges();
+        selObj.addRange(range);
+      }}
+      document.dispatchEvent(new Event('selectionchange'));
+    }} catch {{}}
+  }};
+  // Với React Lexical (non-Quill, non-ProseMirror), luôn ưu tiên `paste` trước `execCommand`
+  // kể cả prompt 1 dòng ngắn/vừa (150-300 ký tự khi tạo ảnh) để Lexical cập nhật `EditorState` và bật nút Send.
+  // ProseMirror (Claude/ChatGPT) dùng `execCommand` trước để tránh biến thành thẻ Pasted.
+  const preferPasteFirst = !isQuill && !isProseMirror && expectedVisGain > 0;
   const tryExec = () => {{
+    __ensureCaret();
     let execOk = false;
     try {{ execOk = Boolean(document.execCommand('insertText', false, text)); }} catch {{}}
     const afterVis = readVis();
@@ -2581,6 +2760,7 @@ fn build_webview_insert_text_js(text_json: &str) -> String {
     }};
   }};
   const tryPaste = () => {{
+    __ensureCaret();
     let pasteHandled = false;
     try {{
       const dt = new DataTransfer();
@@ -2590,7 +2770,37 @@ fn build_webview_insert_text_js(text_json: &str) -> String {
     }} catch {{}}
     const afterVis = readVis();
     return {{
-      ok: pasteHandled || (expectedVisGain > 0 && afterVis.length >= beforeVis.length + minGain),
+      ok: expectedVisGain === 0
+        ? pasteHandled
+        : (afterVis.length >= beforeVis.length + minGain || (pasteHandled && afterVis !== beforeVis)),
+      changed: afterVis !== beforeVis,
+    }};
+  }};
+  const tryBeforeInput = () => {{
+    __ensureCaret();
+    try {{
+      const dt = new DataTransfer();
+      dt.setData('text/plain', text);
+      el.dispatchEvent(new InputEvent('beforeinput', {{
+        bubbles: true,
+        cancelable: true,
+        inputType: 'insertFromPaste',
+        data: text,
+        dataTransfer: dt,
+      }}));
+    }} catch {{
+      try {{
+        el.dispatchEvent(new InputEvent('beforeinput', {{
+          bubbles: true,
+          cancelable: true,
+          inputType: 'insertText',
+          data: text,
+        }}));
+      }} catch {{}}
+    }}
+    const afterVis = readVis();
+    return {{
+      ok: expectedVisGain > 0 && afterVis.length >= beforeVis.length + minGain,
       changed: afterVis !== beforeVis,
     }};
   }};
@@ -2598,8 +2808,14 @@ fn build_webview_insert_text_js(text_json: &str) -> String {
     const pasteRes = tryPaste();
     if (pasteRes.ok) return true;
     if (!pasteRes.changed) {{
-      const execRes = tryExec();
-      if (execRes.ok || execRes.changed) return true;
+      const biRes = tryBeforeInput();
+      if (biRes.ok) return true;
+      if (!biRes.changed) {{
+        const execRes = tryExec();
+        if (execRes.ok || execRes.changed) return true;
+      }} else {{
+        return true;
+      }}
     }} else {{
       return true;
     }}
@@ -2791,8 +3007,36 @@ mod tests {
             "const isQuill = Boolean(el.classList && el.classList.contains('ql-editor'))"
         ));
         assert!(js.contains("const isProseMirror ="));
-        assert!(js.contains("const preferPasteFirst = !isQuill && !isProseMirror && (expectedVisGain >= 500 || (text.includes('\\n') && expectedVisGain >= 120));"));
+        assert!(js.contains(
+            "const preferPasteFirst = !isQuill && !isProseMirror && expectedVisGain > 0;"
+        ));
+        assert!(js.contains("selectionchange"));
+        assert!(js.contains("beforeinput"));
         assert!(js.contains("range.collapse(false);"));
+    }
+
+    #[test]
+    fn resolves_safe_webview_download_destination_without_traversal() {
+        let dir = Path::new("/tmp/codex-hub-dl-unit");
+        let url = tauri::Url::parse("https://lh3.googleusercontent.com/rd-gg/sample_image.png?x=1")
+            .expect("url");
+
+        let from_suggested = resolve_safe_download_destination(
+            dir,
+            Path::new("../../etc/Gemini_Generated.png"),
+            &url,
+        );
+        assert_eq!(from_suggested, dir.join("Gemini_Generated.png"));
+
+        let from_url = resolve_safe_download_destination(dir, Path::new(""), &url);
+        assert_eq!(from_url, dir.join("sample_image.png"));
+
+        let traversal = resolve_safe_download_destination(
+            dir,
+            Path::new(".."),
+            &tauri::Url::parse("https://lh3.googleusercontent.com/").expect("root url"),
+        );
+        assert_eq!(traversal, dir.join("gemini-download.bin"));
     }
 
     #[test]

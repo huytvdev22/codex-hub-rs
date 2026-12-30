@@ -194,13 +194,22 @@ pub const GEMINI_USAGE_LIMIT_BANNER_TEXT: &str = ".inline-upgrade-banner-text";
 /// Hộp thoại giới thiệu tính năng (discovery card).
 pub const GEMINI_DISCOVERY_CARD_DIALOG: &str = "discovery-card-dialog";
 
-/// Nút tải ảnh kích thước đầy đủ (ưu tiên trước fallback canvas/fetch).
+/// Nút tải ảnh kích thước đầy đủ (ưu tiên trước fallback remote URL / canvas / fetch).
 pub const GEMINI_DOWNLOAD_FULL_SIZE_BUTTON: &str = concat!(
+    "download-generated-image-button button, ",
+    "generated-image button:has(mat-icon[data-mat-icon-name=\"download\"]), ",
+    "generated-image button:has(mat-icon[fonticon=\"download\"]), ",
+    "single-image button:has(mat-icon[data-mat-icon-name=\"download\"]), ",
+    "single-image button:has(mat-icon[fonticon=\"download\"]), ",
     "button[data-test-id*=\"download\" i], ",
-    "button[aria-label*=\"Download full size\" i], ",
+    "button[data-testid*=\"download\" i], ",
+    "button[aria-label*=\"Download full\" i], ",
     "button[aria-label*=\"Download image\" i], ",
+    "button[aria-label=\"Download\"], ",
     "button[aria-label*=\"Tải xuống kích thước đầy đủ\" i], ",
-    "button[aria-label*=\"Tải ảnh xuống\" i]"
+    "button[aria-label*=\"Tải hình ảnh\" i], ",
+    "button[aria-label*=\"Tải ảnh xuống\" i], ",
+    "button[aria-label=\"Tải xuống\"]"
 );
 pub const GEMINI_DISCOVERY_CARD_DISMISS_BUTTON: &str = concat!(
     "discovery-card-dialog mat-dialog-actions gem-button[type=\"onSurface\"] button, ",
@@ -213,6 +222,10 @@ pub const GEMINI_DISCOVERY_CARD_DISMISS_BUTTON: &str = concat!(
 pub const GEMINI_UPLOAD_AND_TOOLS_BUTTON: &str = concat!(
     "button[aria-label=\"Upload & tools\"], ",
     "button[aria-label=\"Tải lên và công cụ\"], ",
+    "button[aria-label*=\"Open input menu\" i], ",
+    "button[aria-label*=\"select tools\" i], ",
+    "button[aria-label*=\"mở menu nhập\" i], ",
+    "button[aria-label*=\"chọn công cụ\" i], ",
     "button[aria-label*=\"Open upload file menu\" i], ",
     "button[aria-label*=\"Mở trình đơn\" i], ",
     "uploader button.upload-card-button"
@@ -224,7 +237,7 @@ pub const GEMINI_OPEN_MENU_OVERLAY: &str =
 
 /// Mục Create image / Tạo hình ảnh trong menu.
 pub const GEMINI_CREATE_IMAGE_MENU_ITEM: &str =
-    "gem-menu-item[role=\"menuitemcheckbox\"], [role=\"menuitemcheckbox\"]";
+    "gem-menu-item[role=\"menuitemcheckbox\"], [role=\"menuitemcheckbox\"], [role=\"menu\"] [role=\"menuitem\"], [role=\"menu\"] button";
 
 /// Chip báo đang bật chế độ tạo ảnh (Images / Create images).
 pub const GEMINI_DESELECT_IMAGES_CHIP: &str = concat!(
@@ -239,8 +252,11 @@ pub const GEMINI_DESELECT_IMAGES_CHIP: &str = concat!(
 /// Nút chọn tỉ lệ khung hình (Aspect ratio).
 pub const GEMINI_ASPECT_RATIO_CHIP: &str = concat!(
     "button[aria-label^=\"Aspect ratio,\"], ",
+    "button[aria-label=\"Aspect ratio\"], ",
     "button[aria-label^=\"Tỷ lệ khung hình,\" i], ",
-    "button[aria-label^=\"Tỉ lệ khung hình,\" i]"
+    "button[aria-label=\"Tỷ lệ khung hình\" i], ",
+    "button[aria-label^=\"Tỉ lệ khung hình,\" i], ",
+    "button[aria-label=\"Tỉ lệ khung hình\" i]"
 );
 
 /// Radio item trong submenu companion (tỉ lệ khung hình / format).
@@ -265,17 +281,8 @@ pub const GEMINI_GENERATION_PENDING: &str = concat!(
     "[data-test-id=\"model-response\"] [role=\"progressbar\"]"
 );
 
-/// Nút tải xuống ảnh kích thước đầy đủ.
-pub const GEMINI_GENERATED_IMAGE_DOWNLOAD_BUTTON: &str = concat!(
-    "download-generated-image-button button, ",
-    "generated-image button:has(mat-icon[data-mat-icon-name=\"download\"]), ",
-    "generated-image button:has(mat-icon[fonticon=\"download\"]), ",
-    "single-image button:has(mat-icon[data-mat-icon-name=\"download\"]), ",
-    "single-image button:has(mat-icon[fonticon=\"download\"]), ",
-    "button[aria-label*=\"Download full\" i], ",
-    "button[aria-label*=\"Tải hình ảnh\" i], ",
-    "button[aria-label*=\"Tải xuống kích thước đầy đủ\" i]"
-);
+/// Nút tải xuống ảnh kích thước đầy đủ (alias đồng bộ với `GEMINI_DOWNLOAD_FULL_SIZE_BUTTON`).
+pub const GEMINI_GENERATED_IMAGE_DOWNLOAD_BUTTON: &str = GEMINI_DOWNLOAD_FULL_SIZE_BUTTON;
 
 /// Input đính kèm ảnh tham chiếu (chỉ khớp input ảnh, KHÔNG gộp CSV fallback để tránh trúng `webkitdirectory`).
 pub const GEMINI_IMAGE_FILE_INPUT: &str =

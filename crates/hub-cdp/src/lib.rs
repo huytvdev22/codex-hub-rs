@@ -18,7 +18,10 @@ pub use clipboard::{
     poll_salvaged_clipboard, read_salvaged_clipboard, JS_SCROLL_ELEMENT_TO_BOTTOM,
 };
 pub use connection::{CdpConnection, CdpEvent};
-pub use downloads::{allow_downloads_to, block_downloads};
+pub use downloads::{
+    allow_downloads_to, block_downloads, has_webview_download_started,
+    take_webview_completed_download,
+};
 pub use files::{attach_in_memory_files, FileAttachMode, InMemoryFile};
 pub use human::{
     compute_jittered_target_offset, compute_quadratic_bezier_points, sample_triangular_delay,

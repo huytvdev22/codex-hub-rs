@@ -40,6 +40,22 @@ pub trait NativeWebviewPage: Send + Sync {
     async fn cookie_header_for_url(&self, _url: &str) -> Result<Option<String>, HubError> {
         Ok(None)
     }
+    /// Chặn toàn bộ hành vi tải xuống tự động trên WebView.
+    async fn block_downloads(&self) -> Result<(), HubError> {
+        Ok(())
+    }
+    /// Cho phép WebView điều hướng tệp tải xuống vào thư mục tạm `download_dir`.
+    async fn allow_downloads_to(&self, _download_dir: &std::path::Path) -> Result<(), HubError> {
+        Ok(())
+    }
+    /// Lấy đường dẫn tệp tải xuống vừa hoàn tất (nếu có) và xóa trạng thái để không đọc trùng.
+    async fn take_completed_download(&self) -> Result<Option<std::path::PathBuf>, HubError> {
+        Ok(None)
+    }
+    /// Kiểm tra hook `on_download` trên WebView đã nhận sự kiện bắt đầu tải (`Requested`) hay chưa.
+    async fn has_download_started(&self) -> Result<bool, HubError> {
+        Ok(false)
+    }
 }
 
 fn webview_registry() -> &'static Mutex<HashMap<String, Arc<dyn NativeWebviewPage>>> {

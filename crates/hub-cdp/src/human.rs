@@ -979,6 +979,18 @@ impl HumanInteractionDriver {
   const val = {text_json};
   const strategy = {strat_json};
   el.focus({{ preventScroll: true }});
+  try {{
+    const selObj = window.getSelection();
+    if (selObj) {{
+      const target = el.querySelector('p') || el;
+      const range = document.createRange();
+      range.selectNodeContents(target);
+      range.collapse(false);
+      selObj.removeAllRanges();
+      selObj.addRange(range);
+    }}
+    document.dispatchEvent(new Event('selectionchange'));
+  }} catch (_e) {{}}
 
   if (strategy === 'quill_fragment') {{
     const fragment = document.createDocumentFragment();
@@ -1016,6 +1028,24 @@ impl HumanInteractionDriver {
         bubbles: true,
         cancelable: true,
         clipboardData: dt,
+      }});
+      const notCanceled = el.dispatchEvent(evt);
+      return !notCanceled;
+    }} catch (_e) {{
+      return false;
+    }}
+  }}
+
+  if (strategy === 'beforeinput_paste') {{
+    try {{
+      const dt = new DataTransfer();
+      dt.setData('text/plain', val);
+      const evt = new InputEvent('beforeinput', {{
+        bubbles: true,
+        cancelable: true,
+        inputType: 'insertFromPaste',
+        data: val,
+        dataTransfer: dt,
       }});
       const notCanceled = el.dispatchEvent(evt);
       return !notCanceled;
@@ -1118,9 +1148,10 @@ fn contenteditable_fallback_strategies(editor_kind: &str) -> &'static [(&'static
             ("paste_event", 100),
         ],
         // Trên non-Quill/non-ProseMirror contenteditable (vd React Lexical của Gemini mới), ưu tiên `paste_event`
-        // trước `execCommand('insertText')` để không bị mất ký tự cuối khi dán văn bản dài.
+        // -> `beforeinput_paste` -> `execCommand('insertText')` để Lexical cập nhật `EditorState` và không mất ký tự cuối.
         _ => &[
             ("paste_event", 100),
+            ("beforeinput_paste", 100),
             ("exec_command_insert", 80),
             ("raw_text_content", 40),
         ],
