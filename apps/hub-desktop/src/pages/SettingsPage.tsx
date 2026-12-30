@@ -1922,7 +1922,7 @@ export function SettingsPage({
                     <div className="settings-section-label">
                       <span className="row" style={{ gap: 6 }}>
                         <Cpu size={13} />
-                        <span>Codex Hub v{health?.version ?? "1.8.23"}</span>
+                        <span>Codex Hub v{health?.version ?? "1.8.24"}</span>
                       </span>
                     </div>
 
