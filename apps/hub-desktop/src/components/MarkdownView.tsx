@@ -1,10 +1,338 @@
-import { Fragment, memo, ReactNode, useEffect, useMemo, useState } from "react";
+import { Fragment, memo, ReactNode, useEffect, useId, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { Check, Copy, Maximize2, Minimize2, X } from "lucide-react";
+import { Check, ChevronDown, ChevronRight, Copy, ImageOff, Maximize2, Minimize2, X } from "lucide-react";
 import { openExternalUrl } from "../lib/api";
 import { HighlightedCodeBlock, langToSampleFilename } from "../lib/codeHighlight";
 import { FileTypeIcon } from "./FileTypeIcon";
 import { MermaidBlock } from "./MermaidBlock";
+
+export type ResolveImageSrcFn = (rawSrc: string) => Promise<string | null> | string | null;
+
+export interface FrontmatterEntry {
+  key: string;
+  value: string | string[];
+}
+
+function unquoteYamlScalar(raw: string): string {
+  const t = raw.trim();
+  if (t.length >= 2 && ((t.startsWith('"') && t.endsWith('"')) || (t.startsWith("'") && t.endsWith("'")))) {
+    return t.slice(1, -1);
+  }
+  return t;
+}
+
+/**
+ * Tách YAML frontmatter hợp lệ ở đầu tệp Markdown (O(n), giới hạn 60 dòng đầu).
+ * Trả về `null` nếu không có hoặc không parse được cặp `key: value` nào.
+ */
+function extractYamlFrontmatter(content: string): { entries: FrontmatterEntry[]; body: string } | null {
+  const normalized = content.replace(/^\uFEFF/, "").replace(/\r\n/g, "\n");
+  if (!normalized.startsWith("---\n")) return null;
+
+  const lines = normalized.split("\n");
+  let closeIdx = -1;
+  const maxScan = Math.min(lines.length, 62);
+  for (let i = 1; i < maxScan; i += 1) {
+    const t = lines[i].trim();
+    if (t === "---" || t === "...") {
+      closeIdx = i;
+      break;
+    }
+  }
+  if (closeIdx <= 1) return null;
+
+  const entries: FrontmatterEntry[] = [];
+  let i = 1;
+  while (i < closeIdx) {
+    const line = lines[i];
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("#")) {
+      i += 1;
+      continue;
+    }
+    const colonIdx = line.indexOf(":");
+    if (colonIdx <= 0 || /^\s/.test(line)) {
+      i += 1;
+      continue;
+    }
+    const key = line.slice(0, colonIdx).trim();
+    if (!/^[A-Za-z0-9_.-]+$/.test(key)) {
+      i += 1;
+      continue;
+    }
+    const rest = line.slice(colonIdx + 1).trim();
+    if (rest === "|" || rest === ">" || rest === "|-" || rest === ">-") {
+      const buf: string[] = [];
+      i += 1;
+      while (i < closeIdx && (lines[i].trim() === "" || /^\s+/.test(lines[i]))) {
+        buf.push(lines[i].trim());
+        i += 1;
+      }
+      entries.push({ key, value: buf.join(" ").trim() });
+      continue;
+    }
+    if (rest.startsWith("[") && rest.endsWith("]")) {
+      const inner = rest.slice(1, -1).trim();
+      const items = inner
+        ? inner
+            .split(",")
+            .map((part) => unquoteYamlScalar(part))
+            .filter(Boolean)
+        : [];
+      entries.push({ key, value: items });
+      i += 1;
+      continue;
+    }
+    if (!rest) {
+      const listItems: string[] = [];
+      let j = i + 1;
+      while (j < closeIdx) {
+        const nextLine = lines[j];
+        const nextTrim = nextLine.trim();
+        if (!nextTrim) {
+          j += 1;
+          continue;
+        }
+        const m = /^\s*-\s+(.+)$/.exec(nextLine);
+        if (m) {
+          listItems.push(unquoteYamlScalar(m[1]));
+          j += 1;
+          continue;
+        }
+        break;
+      }
+      if (listItems.length > 0) {
+        entries.push({ key, value: listItems });
+        i = j;
+        continue;
+      }
+      entries.push({ key, value: "" });
+      i += 1;
+      continue;
+    }
+    entries.push({ key, value: unquoteYamlScalar(rest) });
+    i += 1;
+  }
+
+  if (entries.length === 0) return null;
+  return {
+    entries,
+    body: lines.slice(closeIdx + 1).join("\n"),
+  };
+}
+
+function FrontmatterCard({ entries }: { entries: FrontmatterEntry[] }) {
+  const [open, setOpen] = useState(true);
+  return (
+    <div className="md-frontmatter-card">
+      <button
+        type="button"
+        className="md-frontmatter-head"
+        aria-expanded={open}
+        onClick={() => setOpen((prev) => !prev)}
+      >
+        <span>YAML FRONTMATTER</span>
+        <span className="md-frontmatter-toggle">
+          {open ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+        </span>
+      </button>
+      {open && (
+        <div className="md-frontmatter-grid">
+          {entries.map((entry) => (
+            <div key={entry.key} className="md-fm-row">
+              <div className="md-fm-key mono">{entry.key}</div>
+              <div className="md-fm-val">
+                {Array.isArray(entry.value) ? (
+                  <div className="md-fm-pills">
+                    {entry.value.length > 0 ? (
+                      entry.value.map((item, idx) => (
+                        <span key={`${entry.key}-${idx}`} className="md-fm-pill">
+                          {item}
+                        </span>
+                      ))
+                    ) : (
+                      <span className="md-fm-empty">[]</span>
+                    )}
+                  </div>
+                ) : (
+                  <span>{entry.value || "—"}</span>
+                )}
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function MarkdownImage({
+  alt,
+  src,
+  title,
+  block,
+  resolveImageSrc,
+}: {
+  alt: string;
+  src: string;
+  title?: string;
+  block?: boolean;
+  resolveImageSrc?: ResolveImageSrcFn;
+}) {
+  const [resolvedUrl, setResolvedUrl] = useState<string | null>(() =>
+    isSafeHref(src) ? src : null,
+  );
+  const [failed, setFailed] = useState(false);
+  const [lightboxOpen, setLightboxOpen] = useState(false);
+  const dialogRef = useRef<HTMLDialogElement | null>(null);
+  const boxRef = useRef<HTMLDivElement | null>(null);
+  const pressedOutsideRef = useRef(false);
+  const labelId = useId();
+
+  useEffect(() => {
+    setFailed(false);
+    if (isSafeHref(src)) {
+      setResolvedUrl(src);
+      return;
+    }
+    if (!resolveImageSrc) {
+      setResolvedUrl(null);
+      setFailed(true);
+      return;
+    }
+    let cancelled = false;
+    const result = resolveImageSrc(src);
+    if (typeof result === "string" || result === null) {
+      setResolvedUrl(result);
+      setFailed(!result);
+      return;
+    }
+    setResolvedUrl(null);
+    void result
+      .then((url) => {
+        if (cancelled) return;
+        setResolvedUrl(url);
+        setFailed(!url);
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setResolvedUrl(null);
+          setFailed(true);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [src, resolveImageSrc]);
+
+  useEffect(() => {
+    const dialog = dialogRef.current;
+    if (!dialog) return;
+    if (lightboxOpen) {
+      if (!dialog.open) dialog.showModal();
+    } else if (dialog.open) {
+      dialog.close();
+    }
+  }, [lightboxOpen]);
+
+  const isOutside = (ev: React.PointerEvent<HTMLDialogElement>) => {
+    const box = boxRef.current;
+    if (!box) return false;
+    const r = box.getBoundingClientRect();
+    return ev.clientX < r.left || ev.clientX > r.right || ev.clientY < r.top || ev.clientY > r.bottom;
+  };
+
+  if (failed) {
+    return (
+      <span className="md-image-fallback mono" title={src}>
+        <ImageOff size={12} />
+        <span>{alt || src}</span>
+      </span>
+    );
+  }
+
+  if (!resolvedUrl) {
+    return (
+      <span className={`md-image-loading${block ? " is-block" : ""}`}>
+        {alt || src}
+      </span>
+    );
+  }
+
+  if (!block) {
+    return (
+      <img
+        src={resolvedUrl}
+        alt={alt}
+        title={title}
+        loading="lazy"
+        className="md-inline-image"
+        onError={() => setFailed(true)}
+      />
+    );
+  }
+
+  return (
+    <figure className="md-image-figure">
+      <button
+        type="button"
+        className="md-image-btn"
+        title={alt || src}
+        onClick={() => setLightboxOpen(true)}
+      >
+        <img
+          src={resolvedUrl}
+          alt={alt}
+          title={title}
+          loading="lazy"
+          className="md-image-preview"
+          onError={() => setFailed(true)}
+        />
+      </button>
+      {alt && <figcaption className="md-image-caption">{alt}</figcaption>}
+      {lightboxOpen &&
+        createPortal(
+          <dialog
+            ref={dialogRef}
+            className="md-image-dialog"
+            aria-labelledby={labelId}
+            onClose={() => setLightboxOpen(false)}
+            onPointerDown={(ev) => {
+              pressedOutsideRef.current = isOutside(ev);
+            }}
+            onPointerUp={(ev) => {
+              if (pressedOutsideRef.current && isOutside(ev)) {
+                dialogRef.current?.close();
+              }
+              pressedOutsideRef.current = false;
+            }}
+            onContextMenu={(ev) => ev.preventDefault()}
+          >
+            <div ref={boxRef} className="md-image-modal" onClick={(ev) => ev.stopPropagation()}>
+              <div className="md-image-modal-head">
+                <h1 id={labelId} className="md-image-modal-title mono">
+                  {alt || src}
+                </h1>
+                <button
+                  type="button"
+                  className="md-table-expand-btn"
+                  aria-label="Đóng"
+                  onClick={() => dialogRef.current?.close()}
+                >
+                  <X size={13} />
+                  <span>Đóng</span>
+                </button>
+              </div>
+              <div className="md-image-modal-body">
+                <img src={resolvedUrl} alt={alt} className="md-image-modal-img" />
+              </div>
+            </div>
+          </dialog>,
+          document.body,
+        )}
+    </figure>
+  );
+}
 
 export interface FileLinkTarget {
   path: string;
@@ -93,6 +421,7 @@ function renderInline(
   text: string,
   keyPrefix: string,
   onOpenFileLink?: (target: FileLinkTarget) => void,
+  resolveImageSrc?: ResolveImageSrcFn,
 ): ReactNode[] {
   const nodes: ReactNode[] = [];
   let cursor = 0;
@@ -109,6 +438,24 @@ function renderInline(
           </code>,
         );
         cursor = end + 1;
+        continue;
+      }
+    }
+
+    // 1.5. Inline image: ![alt](src)
+    if (text[cursor] === "!" && text[cursor + 1] === "[") {
+      const imgMatch = /^!\[([^\]]*)\]\(([^)\s]+)(?:\s+"([^"]*)")?\)/.exec(text.slice(cursor));
+      if (imgMatch) {
+        nodes.push(
+          <MarkdownImage
+            key={`${keyPrefix}-img-${idx++}`}
+            alt={imgMatch[1]}
+            src={imgMatch[2]}
+            title={imgMatch[3]}
+            resolveImageSrc={resolveImageSrc}
+          />,
+        );
+        cursor += imgMatch[0].length;
         continue;
       }
     }
@@ -176,7 +523,7 @@ function renderInline(
         nodes.push(
           <strong key={`${keyPrefix}-bi-${idx++}`}>
             <em>
-              {renderInline(text.slice(cursor + 3, end), `${keyPrefix}-bi${idx}`, onOpenFileLink)}
+              {renderInline(text.slice(cursor + 3, end), `${keyPrefix}-bi${idx}`, onOpenFileLink, resolveImageSrc)}
             </em>
           </strong>,
         );
@@ -191,7 +538,7 @@ function renderInline(
       if (end !== -1 && end > cursor + 2) {
         nodes.push(
           <strong key={`${keyPrefix}-b-${idx++}`}>
-            {renderInline(text.slice(cursor + 2, end), `${keyPrefix}-b${idx}`, onOpenFileLink)}
+            {renderInline(text.slice(cursor + 2, end), `${keyPrefix}-b${idx}`, onOpenFileLink, resolveImageSrc)}
           </strong>,
         );
         cursor = end + 2;
@@ -205,7 +552,7 @@ function renderInline(
       if (end !== -1 && end > cursor + 2) {
         nodes.push(
           <del key={`${keyPrefix}-s-${idx++}`}>
-            {renderInline(text.slice(cursor + 2, end), `${keyPrefix}-s${idx}`, onOpenFileLink)}
+            {renderInline(text.slice(cursor + 2, end), `${keyPrefix}-s${idx}`, onOpenFileLink, resolveImageSrc)}
           </del>,
         );
         cursor = end + 2;
@@ -219,7 +566,7 @@ function renderInline(
       if (end !== -1 && end > cursor + 1) {
         nodes.push(
           <em key={`${keyPrefix}-i-${idx++}`}>
-            {renderInline(text.slice(cursor + 1, end), `${keyPrefix}-i${idx}`, onOpenFileLink)}
+            {renderInline(text.slice(cursor + 1, end), `${keyPrefix}-i${idx}`, onOpenFileLink, resolveImageSrc)}
           </em>,
         );
         cursor = end + 1;
@@ -239,7 +586,7 @@ function renderInline(
       if (end !== -1 && end > cursor + 1 && isBoundaryChar(text[end + 1])) {
         nodes.push(
           <em key={`${keyPrefix}-ui-${idx++}`}>
-            {renderInline(text.slice(cursor + 1, end), `${keyPrefix}-ui${idx}`, onOpenFileLink)}
+            {renderInline(text.slice(cursor + 1, end), `${keyPrefix}-ui${idx}`, onOpenFileLink, resolveImageSrc)}
           </em>,
         );
         cursor = end + 1;
@@ -280,6 +627,7 @@ function renderInline(
     while (
       next < text.length &&
       text[next] !== "`" &&
+      text[next] !== "!" &&
       text[next] !== "[" &&
       text[next] !== "*" &&
       text[next] !== "_" &&
@@ -300,11 +648,13 @@ function MarkdownTable({
   rows,
   blockKey,
   onOpenFileLink,
+  resolveImageSrc,
 }: {
   headers: string[];
   rows: string[][];
   blockKey: string;
   onOpenFileLink?: (target: FileLinkTarget) => void;
+  resolveImageSrc?: ResolveImageSrcFn;
 }) {
   const [expanded, setExpanded] = useState(false);
   const isWide = headers.length >= 4;
@@ -325,7 +675,7 @@ function MarkdownTable({
       <thead>
         <tr>
           {headers.map((h, ci) => (
-            <th key={`th-${ci}`}>{renderInline(h, `th-${blockKey}-${ci}`, onOpenFileLink)}</th>
+            <th key={`th-${ci}`}>{renderInline(h, `th-${blockKey}-${ci}`, onOpenFileLink, resolveImageSrc)}</th>
           ))}
         </tr>
       </thead>
@@ -334,7 +684,7 @@ function MarkdownTable({
           <tr key={`tr-${ri}`}>
             {headers.map((_, ci) => (
               <td key={`td-${ci}`}>
-                {renderInline(r[ci] ?? "", `td-${blockKey}-${ri}-${ci}`, onOpenFileLink)}
+                {renderInline(r[ci] ?? "", `td-${blockKey}-${ri}-${ci}`, onOpenFileLink, resolveImageSrc)}
               </td>
             ))}
           </tr>
@@ -627,6 +977,7 @@ function renderListTree(
   startIdx: number,
   keyPrefix: string,
   onOpenFileLink?: (target: FileLinkTarget) => void,
+  resolveImageSrc?: ResolveImageSrcFn,
 ): { nodes: ReactNode[]; nextIdx: number } {
   const nodes: ReactNode[] = [];
   let idx = startIdx;
@@ -635,7 +986,7 @@ function renderListTree(
 
   while (idx < items.length && items[idx].indent >= baseIndent) {
     if (items[idx].indent > baseIndent) {
-      const nested = renderListTree(items, idx, `${keyPrefix}-n${idx}`, onOpenFileLink);
+      const nested = renderListTree(items, idx, `${keyPrefix}-n${idx}`, onOpenFileLink, resolveImageSrc);
       nodes.push(...nested.nodes);
       idx = nested.nextIdx;
       continue;
@@ -660,6 +1011,7 @@ function renderListTree(
           idx,
           `${keyPrefix}-sub-${itemIdx}`,
           onOpenFileLink,
+          resolveImageSrc,
         );
         children = nested.nodes;
         idx = nested.nextIdx;
@@ -671,7 +1023,7 @@ function renderListTree(
             <input type="checkbox" checked={it.checked} readOnly disabled />
             <div className="md-task-body">
               <span className={it.checked ? "md-task-done" : undefined}>
-                {renderInline(it.text, `${keyPrefix}-tl-${itemIdx}`, onOpenFileLink)}
+                {renderInline(it.text, `${keyPrefix}-tl-${itemIdx}`, onOpenFileLink, resolveImageSrc)}
               </span>
               {children}
             </div>
@@ -680,7 +1032,7 @@ function renderListTree(
       } else {
         groupItems.push(
           <li key={`${keyPrefix}-li-${itemIdx}`}>
-            {renderInline(it.text, `${keyPrefix}-l-${itemIdx}`, onOpenFileLink)}
+            {renderInline(it.text, `${keyPrefix}-l-${itemIdx}`, onOpenFileLink, resolveImageSrc)}
             {children}
           </li>,
         );
@@ -711,6 +1063,7 @@ function renderListTree(
 function parseMarkdownBlocks(
   content: string,
   onOpenFileLink?: (target: FileLinkTarget) => void,
+  resolveImageSrc?: ResolveImageSrcFn,
 ): ReactNode[] {
   const lines = preprocessMarkdownContent(content).split("\n");
   const blocks: ReactNode[] = [];
@@ -750,6 +1103,23 @@ function parseMarkdownBlocks(
       continue;
     }
 
+    // Block image: ![alt](src "title")
+    const blockImgMatch = /^!\[([^\]]*)\]\(([^)\s]+)(?:\s+"([^"]*)")?\)$/.exec(trimmed);
+    if (blockImgMatch) {
+      blocks.push(
+        <MarkdownImage
+          key={`img-${i}`}
+          alt={blockImgMatch[1]}
+          src={blockImgMatch[2]}
+          title={blockImgMatch[3]}
+          block
+          resolveImageSrc={resolveImageSrc}
+        />,
+      );
+      i += 1;
+      continue;
+    }
+
     // Heading H1–H6
     const headingMatch = /^(#{1,6})\s+(.+)$/.exec(trimmed);
     if (headingMatch) {
@@ -758,7 +1128,7 @@ function parseMarkdownBlocks(
       const cls = `md-h md-h${level}`;
       blocks.push(
         <div key={`h-${i}`} className={cls}>
-          {renderInline(text, `h-${i}`, onOpenFileLink)}
+          {renderInline(text, `h-${i}`, onOpenFileLink, resolveImageSrc)}
         </div>,
       );
       i += 1;
@@ -788,6 +1158,7 @@ function parseMarkdownBlocks(
           rows={rows}
           blockKey={`${i}`}
           onOpenFileLink={onOpenFileLink}
+          resolveImageSrc={resolveImageSrc}
         />,
       );
       continue;
@@ -803,7 +1174,7 @@ function parseMarkdownBlocks(
       blocks.push(
         <blockquote key={`bq-${i}`} className="md-blockquote">
           {qLines.map((ql, qi) => (
-            <div key={`bql-${qi}`}>{renderInline(ql, `bq-${i}-${qi}`, onOpenFileLink)}</div>
+            <div key={`bql-${qi}`}>{renderInline(ql, `bq-${i}-${qi}`, onOpenFileLink, resolveImageSrc)}</div>
           ))}
         </blockquote>,
       );
@@ -821,7 +1192,7 @@ function parseMarkdownBlocks(
         items.push(parsed);
         i += 1;
       }
-      const { nodes } = renderListTree(items, 0, `list-${listStart}`, onOpenFileLink);
+      const { nodes } = renderListTree(items, 0, `list-${listStart}`, onOpenFileLink, resolveImageSrc);
       blocks.push(...nodes);
       continue;
     }
@@ -832,6 +1203,7 @@ function parseMarkdownBlocks(
       i < lines.length &&
       lines[i].trim() !== "" &&
       !lines[i].trim().startsWith("```") &&
+      !/^!\[([^\]]*)\]\(([^)\s]+)(?:\s+"([^"]*)")?\)$/.test(lines[i].trim()) &&
       !/^(#{1,6})\s+/.test(lines[i].trim()) &&
       !lines[i].trim().startsWith(">") &&
       !parseListLine(lines[i])
@@ -851,7 +1223,7 @@ function parseMarkdownBlocks(
         {pLines.map((pl, pi) => (
           <Fragment key={`pl-${pi}`}>
             {pi > 0 && <br />}
-            {renderInline(pl, `p-${i}-${pi}`, onOpenFileLink)}
+            {renderInline(pl, `p-${i}-${pi}`, onOpenFileLink, resolveImageSrc)}
           </Fragment>
         ))}
       </p>,
@@ -868,10 +1240,27 @@ function parseMarkdownBlocks(
 export const MarkdownView = memo(function MarkdownView({
   content,
   onOpenFileLink,
+  resolveImageSrc,
+  showFrontmatter,
 }: {
   content: string;
   onOpenFileLink?: (target: FileLinkTarget) => void;
+  resolveImageSrc?: ResolveImageSrcFn;
+  showFrontmatter?: boolean;
 }) {
-  const blocks = useMemo(() => parseMarkdownBlocks(content, onOpenFileLink), [content, onOpenFileLink]);
-  return <div className="md-root">{blocks}</div>;
+  const parsed = useMemo(() => {
+    const fm = showFrontmatter ? extractYamlFrontmatter(content) : null;
+    const body = fm ? fm.body : content;
+    return {
+      frontmatter: fm?.entries ?? null,
+      blocks: parseMarkdownBlocks(body, onOpenFileLink, resolveImageSrc),
+    };
+  }, [content, onOpenFileLink, resolveImageSrc, showFrontmatter]);
+
+  return (
+    <div className="md-root">
+      {parsed.frontmatter && <FrontmatterCard entries={parsed.frontmatter} />}
+      {parsed.blocks}
+    </div>
+  );
 });

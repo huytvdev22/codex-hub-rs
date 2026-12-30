@@ -2581,6 +2581,231 @@ dialog.md-mermaid-dialog::backdrop {
   overscroll-behavior: contain;
 }
 
+/* YAML Frontmatter Card (cho Preview .md / SKILL.md) */
+.md-frontmatter-card {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-elevated);
+  overflow: hidden;
+  margin-bottom: 8px;
+}
+
+.md-frontmatter-head {
+  width: 100%;
+  border: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 10px;
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  color: var(--text-secondary);
+  background: var(--bg-code-head);
+  border-bottom: 1px solid var(--border-light);
+  cursor: pointer;
+}
+
+.md-frontmatter-toggle {
+  display: inline-flex;
+  color: var(--text-tertiary);
+}
+
+.md-frontmatter-grid {
+  display: grid;
+  grid-template-columns: minmax(84px, 118px) minmax(0, 1fr);
+  font-size: 12px;
+}
+
+.md-fm-row {
+  display: contents;
+}
+
+.md-fm-key {
+  padding: 6px 10px;
+  font-size: 11px;
+  color: var(--text-tertiary);
+  border-bottom: 1px solid var(--border-light);
+  border-right: 1px solid var(--border-light);
+  overflow-wrap: anywhere;
+}
+
+.md-fm-val {
+  padding: 6px 10px;
+  color: var(--text-primary);
+  border-bottom: 1px solid var(--border-light);
+  overflow-wrap: anywhere;
+}
+
+.md-fm-row:last-child .md-fm-key,
+.md-fm-row:last-child .md-fm-val {
+  border-bottom: none;
+}
+
+.md-fm-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.md-fm-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: var(--radius-round);
+  font-size: 11px;
+  color: var(--text-secondary);
+  background: var(--bg-muted);
+  border: 1px solid var(--border);
+}
+
+.md-fm-empty {
+  color: var(--text-tertiary);
+  font-family: var(--font-mono);
+}
+
+/* Ảnh Markdown & Native <dialog> Lightbox */
+.md-image-figure {
+  margin: 4px 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.md-image-btn {
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-elevated);
+  overflow: hidden;
+  cursor: zoom-in;
+  display: block;
+  width: fit-content;
+  max-width: 100%;
+}
+
+.md-image-preview {
+  display: block;
+  max-width: 100%;
+  height: auto;
+}
+
+.md-inline-image {
+  max-width: 100%;
+  height: auto;
+  vertical-align: middle;
+  border-radius: 4px;
+}
+
+.md-image-caption {
+  font-size: 11.5px;
+  color: var(--text-tertiary);
+}
+
+.md-image-fallback {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border);
+  background: var(--bg-elevated);
+  color: var(--text-tertiary);
+  font-size: 11.5px;
+}
+
+.md-image-loading {
+  display: inline-block;
+  padding: 3px 8px;
+  border-radius: var(--radius-xs);
+  background: var(--bg-muted);
+  color: var(--text-tertiary);
+  font-size: 11.5px;
+}
+
+.md-image-loading.is-block {
+  padding: 16px;
+  text-align: center;
+  border: 1px dashed var(--border);
+}
+
+dialog.md-image-dialog {
+  padding: 0;
+  border: none;
+  background: transparent;
+  max-width: none;
+  max-height: none;
+  margin: auto;
+}
+
+dialog.md-image-dialog:not([open]) {
+  display: none;
+}
+
+dialog.md-image-dialog[open] {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+dialog.md-image-dialog:modal {
+  overscroll-behavior: contain;
+}
+
+dialog.md-image-dialog::backdrop {
+  overflow: hidden;
+  overscroll-behavior: contain;
+  background: var(--bg-backdrop);
+  backdrop-filter: blur(2px);
+}
+
+.md-image-modal {
+  max-width: min(92vw, 1180px);
+  max-height: 88vh;
+  display: flex;
+  flex-direction: column;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-heavy);
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-popover);
+  overflow: hidden;
+}
+
+.md-image-modal-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 12px;
+  background: var(--bg-code-head);
+  border-bottom: 1px solid var(--border-light);
+}
+
+.md-image-modal-title {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.md-image-modal-body {
+  padding: 16px;
+  overflow: auto;
+  overscroll-behavior: contain;
+  display: flex;
+  justify-content: center;
+  align-items: center;
+}
+
+.md-image-modal-img {
+  max-width: 100%;
+  max-height: calc(88vh - 80px);
+  object-fit: contain;
+}
+
 @media (max-width: 900px) {
   .chat-layout {
     grid-template-columns: 1fr;

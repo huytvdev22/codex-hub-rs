@@ -52,7 +52,43 @@ import { renderHighlightedLine, tokenizeCodeLines } from "../lib/codeHighlight";
 import { formatFileRefSpec } from "../lib/fileRef";
 import { FileContextMenu, FileContextTarget } from "./FileContextMenu";
 import { FileTypeIcon } from "./FileTypeIcon";
+import { FileLinkTarget, MarkdownView } from "./MarkdownView";
 import { PtyTerminalView } from "./PtyTerminalView";
+
+function isMarkdownFilePath(filePath?: string): boolean {
+  if (!filePath) return false;
+  return /\.(md|mdx|markdown)$/i.test(filePath.trim());
+}
+
+/**
+ * Chuẩn hóa đường dẫn tương đối (`./`, `../`, cùng thư mục) so với thư mục cha
+ * của file Markdown đang mở trong Right Tab; chặn leo vượt quá gốc dự án.
+ */
+function resolveRelativePathFromFile(currentFilePath: string, rawLinkPath: string): string {
+  const cleaned = rawLinkPath.replace(/\\/g, "/").trim();
+  if (!cleaned) return "";
+  // Đường dẫn tuyệt đối POSIX hoặc Windows (giữ nguyên để normalizeRelativeFilePath xử lý).
+  if (cleaned.startsWith("/") || /^[A-Za-z]:\//.test(cleaned)) {
+    return cleaned;
+  }
+  const baseDirParts = currentFilePath
+    .replace(/\\/g, "/")
+    .split("/")
+    .filter(Boolean);
+  baseDirParts.pop();
+
+  const relParts = cleaned.split("/");
+  const stack = [...baseDirParts];
+  for (const part of relParts) {
+    if (!part || part === ".") continue;
+    if (part === "..") {
+      if (stack.length > 0) stack.pop();
+    } else {
+      stack.push(part);
+    }
+  }
+  return stack.join("/");
+}
 
 export type WorkspaceTabKind = "new" | "files" | "changes" | "terminal" | "file";
 
@@ -408,11 +444,18 @@ export function WorkspaceSidePane({
   const [imageMeta, setImageMeta] = useState<Record<string, { w: number; h: number }>>({});
   const [imageZoom100, setImageZoom100] = useState(false);
   const [svgShowCode, setSvgShowCode] = useState(false);
+  const [mdViewModes, setMdViewModes] = useState<Record<string, "preview" | "source">>({});
+  const [mdAutoSourceHint, setMdAutoSourceHint] = useState<{
+    filePath: string;
+    startLine: number;
+    endLine?: number;
+  } | null>(null);
   const fileBlobUrlsRef = useRef<Record<string, string>>({});
   fileBlobUrlsRef.current = fileBlobUrls;
   const [openMenuOpen, setOpenMenuOpen] = useState(false);
   const [copiedPath, setCopiedPath] = useState(false);
   const codeScrollRef = useRef<HTMLDivElement | null>(null);
+  const mdPreviewScrollRef = useRef<HTMLDivElement | null>(null);
   const openMenuRef = useRef<HTMLDivElement | null>(null);
   const tabbarScrollRef = useRef<HTMLDivElement | null>(null);
 
@@ -492,6 +535,8 @@ export function WorkspaceSidePane({
     setImageMeta({});
     setImageZoom100(false);
     setSvgShowCode(false);
+    setMdViewModes({});
+    setMdAutoSourceHint(null);
     setGitDiff(null);
     setPinnedSessionFiles(null);
     setChangesScope("git");
@@ -745,6 +790,14 @@ export function WorkspaceSidePane({
       }
       const norm = normalizeRelativeFilePath(rawPath, project.rootPath);
       const tabId = `file:${norm}`;
+      if (isMarkdownFilePath(norm)) {
+        if (startLine && startLine > 0) {
+          setMdViewModes((prev) => ({ ...prev, [norm]: "source" }));
+          setMdAutoSourceHint({ filePath: norm, startLine, endLine });
+        } else {
+          setMdAutoSourceHint((prev) => (prev?.filePath === norm ? null : prev));
+        }
+      }
       setTabs((prev) => {
         const exists = prev.find((x) => x.id === tabId);
         if (exists) {
@@ -831,8 +884,69 @@ export function WorkspaceSidePane({
       : null;
   const activeBlobUrl = activeBlobKey ? fileBlobUrls[activeBlobKey] : undefined;
   const activeBlobError = activeBlobKey ? fileBlobErrors[activeBlobKey] : undefined;
+  const isActiveMarkdown =
+    activeTab?.kind === "file" &&
+    Boolean(activeTab.filePath) &&
+    isMarkdownFilePath(activeTab.filePath);
+  const activeMdMode: "preview" | "source" =
+    isActiveMarkdown && activeTab?.filePath
+      ? (mdViewModes[activeTab.filePath] ?? "preview")
+      : "source";
+  const wantsMarkdownPreview =
+    isActiveMarkdown &&
+    activeMdMode === "preview" &&
+    Boolean(activeFileData) &&
+    !activeFileData?.isBinary;
   const wantsMediaPreview =
     Boolean(activeMediaKind) && !(activeMediaKind === "svg" && svgShowCode);
+
+  const handleMdOpenFileLink = useCallback(
+    (target: FileLinkTarget) => {
+      if (!activeTab?.filePath) return;
+      const resolved = resolveRelativePathFromFile(activeTab.filePath, target.path);
+      if (resolved) {
+        openFileTab(resolved, target.startLine, target.endLine);
+      }
+    },
+    [activeTab?.filePath, openFileTab],
+  );
+
+  const handleMdResolveImageSrc = useCallback(
+    async (rawSrc: string): Promise<string | null> => {
+      if (!project || !activeTab?.filePath) return null;
+      const withoutQuery = rawSrc.split(/[?#]/)[0] || "";
+      let decoded = withoutQuery;
+      try {
+        decoded = decodeURIComponent(withoutQuery);
+      } catch {
+        // Giữ nguyên nếu decode lỗi.
+      }
+      const rel = resolveRelativePathFromFile(activeTab.filePath, decoded);
+      if (!rel) return null;
+      const norm = normalizeRelativeFilePath(rel, project.rootPath);
+      const key = `${project.id}:${norm}`;
+      const existing = fileBlobUrlsRef.current[key];
+      if (existing) return existing;
+      try {
+        const url = await fetchProjectFileBlobUrl(project.id, norm);
+        if (fileBlobUrlsRef.current[key]) {
+          URL.revokeObjectURL(url);
+          return fileBlobUrlsRef.current[key];
+        }
+        setFileBlobUrls((prev) => {
+          if (prev[key]) {
+            URL.revokeObjectURL(url);
+            return prev;
+          }
+          return { ...prev, [key]: url };
+        });
+        return url;
+      } catch {
+        return null;
+      }
+    },
+    [project, activeTab?.filePath],
+  );
 
   useEffect(() => {
     setImageZoom100(false);
@@ -885,13 +999,20 @@ export function WorkspaceSidePane({
 
   const highlightedLines = useMemo(
     () =>
-      activeFileData && !activeFileData.isBinary && !wantsMediaPreview
+      activeFileData && !activeFileData.isBinary && !wantsMediaPreview && !wantsMarkdownPreview
         ? tokenizeCodeLines(activeFileData.content, activeTab?.filePath)
         : null,
-    [activeFileData, activeTab?.filePath, wantsMediaPreview],
+    [activeFileData, activeTab?.filePath, wantsMediaPreview, wantsMarkdownPreview],
   );
   useEffect(() => {
-    if (activeTab?.kind !== "file" || !activeTab.startLine || !activeFileData) return;
+    if (
+      activeTab?.kind !== "file" ||
+      !activeTab.startLine ||
+      !activeFileData ||
+      wantsMarkdownPreview
+    ) {
+      return;
+    }
     const timer = window.setTimeout(() => {
       const targetEl = codeScrollRef.current?.querySelector(
         `[data-line-no="${activeTab.startLine}"]`,
@@ -901,7 +1022,7 @@ export function WorkspaceSidePane({
       }
     }, 60);
     return () => window.clearTimeout(timer);
-  }, [activeTab?.kind, activeTab?.filePath, activeTab?.startLine, activeFileData]);
+  }, [activeTab?.kind, activeTab?.filePath, activeTab?.startLine, activeFileData, wantsMarkdownPreview]);
 
   const handleAskAiSelection = useCallback(
     (sel: SelectionAskState) => {
@@ -1778,13 +1899,51 @@ export function WorkspaceSidePane({
                 {shortenPath(activeTab.filePath)}
               </div>
               <div className="ws-file-actions">
+                {isActiveMarkdown && activeFileData && !activeFileData.isBinary && activeTab.filePath && (
+                  <div
+                    className="ws-md-seg"
+                    role="tablist"
+                    aria-label={isVi ? "Chế độ xem tệp Markdown" : "Markdown view mode"}
+                  >
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={activeMdMode === "preview"}
+                      className={`ws-md-seg-btn${activeMdMode === "preview" ? " active" : ""}`}
+                      title={isVi ? "Xem trước" : "Preview"}
+                      onClick={() => {
+                        const fp = activeTab.filePath!;
+                        setMdViewModes((prev) => ({ ...prev, [fp]: "preview" }));
+                        setMdAutoSourceHint((prev) => (prev?.filePath === fp ? null : prev));
+                      }}
+                    >
+                      <Eye size={11} />
+                      <span>{isVi ? "Xem trước" : "Preview"}</span>
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={activeMdMode === "source"}
+                      className={`ws-md-seg-btn${activeMdMode === "source" ? " active" : ""}`}
+                      title={isVi ? "Mã nguồn" : "Source"}
+                      onClick={() => {
+                        const fp = activeTab.filePath!;
+                        setMdViewModes((prev) => ({ ...prev, [fp]: "source" }));
+                      }}
+                    >
+                      <Code2 size={11} />
+                      <span>{isVi ? "Mã nguồn" : "Source"}</span>
+                    </button>
+                  </div>
+                )}
                 <button
                   type="button"
                   className="btn ws-mini-btn"
+                  title={t("ws.showChanges")}
                   onClick={() => openKindTab("changes")}
                 >
                   <FileDiff size={12} />
-                  <span>{t("ws.showChanges")}</span>
+                  <span className="ws-hide-narrow">{t("ws.showChanges")}</span>
                 </button>
                 <button
                   type="button"
@@ -1803,10 +1962,11 @@ export function WorkspaceSidePane({
                   <button
                     type="button"
                     className="btn ws-mini-btn"
+                    title={t("ws.openIde")}
                     onClick={() => setOpenMenuOpen((p) => !p)}
                   >
                     <ExternalLink size={12} />
-                    <span>{t("ws.openIde")}</span>
+                    <span className="ws-hide-narrow">{t("ws.openIde")}</span>
                     <ChevronDown size={11} />
                   </button>
                   {openMenuOpen && (
@@ -1969,51 +2129,106 @@ export function WorkspaceSidePane({
                   </span>
                 </button>
               </div>
-            ) : activeFileData ? (
+            ) : activeFileData && wantsMarkdownPreview ? (
               <div
-                ref={codeScrollRef}
-                className="ws-code-scroll mono"
-                onMouseUp={() => syncSelectionAsk("file")}
-                onKeyUp={() => syncSelectionAsk("file")}
+                ref={mdPreviewScrollRef}
+                className="ws-md-preview-scroll"
+                onMouseUp={() =>
+                  syncSelectionAsk("file", activeTab.filePath, mdPreviewScrollRef.current)
+                }
+                onKeyUp={() =>
+                  syncSelectionAsk("file", activeTab.filePath, mdPreviewScrollRef.current)
+                }
                 onScroll={() => setSelectionAsk(null)}
               >
-                {activeMediaKind === "svg" && svgShowCode && (
-                  <div className="ws-media-meta-bar" style={{ borderTop: "none", borderBottom: "1px solid var(--border)" }}>
-                    <span className="mono">SVG</span>
-                    <button
-                      type="button"
-                      className="btn ws-mini-btn"
-                      onClick={() => setSvgShowCode(false)}
-                    >
-                      <Eye size={12} />
-                      <span>{t("ws.viewPreview")}</span>
-                    </button>
+                {activeFileData.truncated && (
+                  <div className="ws-truncated-banner" style={{ margin: "0 0 12px" }}>
+                    {t("ws.fileTruncated")}
                   </div>
                 )}
-                {activeFileData.truncated && (
-                  <div className="ws-truncated-banner">{t("ws.fileTruncated")}</div>
-                )}
-                {activeFileData.content.split(/\r?\n/).map((line, idx) => {
-                  const lineNo = idx + 1;
-                  const hlStart = activeTab.startLine ?? 0;
-                  const hlEnd = activeTab.endLine ?? hlStart;
-                  const isHighlighted = hlStart > 0 && lineNo >= hlStart && lineNo <= hlEnd;
-                  return (
-                    <div
-                      key={lineNo}
-                      data-line-no={lineNo}
-                      className={`ws-code-line ${isHighlighted ? "highlight" : ""}`}
-                    >
-                      <span className="ws-line-no">{lineNo}</span>
-                      <span className="ws-line-text">
-                        {highlightedLines && highlightedLines[idx]
-                          ? renderHighlightedLine(highlightedLines[idx], lineNo)
-                          : line || " "}
-                      </span>
-                    </div>
-                  );
-                })}
+                <MarkdownView
+                  content={activeFileData.content}
+                  showFrontmatter
+                  onOpenFileLink={handleMdOpenFileLink}
+                  resolveImageSrc={handleMdResolveImageSrc}
+                />
               </div>
+            ) : activeFileData ? (
+              <>
+                {isActiveMarkdown &&
+                  activeMdMode === "source" &&
+                  mdAutoSourceHint?.filePath === activeTab.filePath && (
+                    <div className="ws-auto-source-banner">
+                      <span>
+                        {isVi
+                          ? `Đã tự chuyển sang Mã nguồn để cuộn & đánh dấu dòng L${mdAutoSourceHint.startLine}${
+                              mdAutoSourceHint.endLine &&
+                              mdAutoSourceHint.endLine !== mdAutoSourceHint.startLine
+                                ? `–L${mdAutoSourceHint.endLine}`
+                                : ""
+                            } từ liên kết Chat.`
+                          : `Switched to Source view to jump to L${mdAutoSourceHint.startLine}${
+                              mdAutoSourceHint.endLine &&
+                              mdAutoSourceHint.endLine !== mdAutoSourceHint.startLine
+                                ? `–L${mdAutoSourceHint.endLine}`
+                                : ""
+                            } from Chat link.`}
+                      </span>
+                      <button
+                        type="button"
+                        className="ws-auto-source-close"
+                        aria-label={isVi ? "Đóng" : "Dismiss"}
+                        onClick={() => setMdAutoSourceHint(null)}
+                      >
+                        <X size={12} />
+                      </button>
+                    </div>
+                  )}
+                <div
+                  ref={codeScrollRef}
+                  className="ws-code-scroll mono"
+                  onMouseUp={() => syncSelectionAsk("file")}
+                  onKeyUp={() => syncSelectionAsk("file")}
+                  onScroll={() => setSelectionAsk(null)}
+                >
+                  {activeMediaKind === "svg" && svgShowCode && (
+                    <div className="ws-media-meta-bar" style={{ borderTop: "none", borderBottom: "1px solid var(--border)" }}>
+                      <span className="mono">SVG</span>
+                      <button
+                        type="button"
+                        className="btn ws-mini-btn"
+                        onClick={() => setSvgShowCode(false)}
+                      >
+                        <Eye size={12} />
+                        <span>{t("ws.viewPreview")}</span>
+                      </button>
+                    </div>
+                  )}
+                  {activeFileData.truncated && (
+                    <div className="ws-truncated-banner">{t("ws.fileTruncated")}</div>
+                  )}
+                  {activeFileData.content.split(/\r?\n/).map((line, idx) => {
+                    const lineNo = idx + 1;
+                    const hlStart = activeTab.startLine ?? 0;
+                    const hlEnd = activeTab.endLine ?? hlStart;
+                    const isHighlighted = hlStart > 0 && lineNo >= hlStart && lineNo <= hlEnd;
+                    return (
+                      <div
+                        key={lineNo}
+                        data-line-no={lineNo}
+                        className={`ws-code-line ${isHighlighted ? "highlight" : ""}`}
+                      >
+                        <span className="ws-line-no">{lineNo}</span>
+                        <span className="ws-line-text">
+                          {highlightedLines && highlightedLines[idx]
+                            ? renderHighlightedLine(highlightedLines[idx], lineNo)
+                            : line || " "}
+                        </span>
+                      </div>
+                    );
+                  })}
+                </div>
+              </>
             ) : null}
           </div>
         ) : project && activeTab?.kind === "changes" ? (
