@@ -1053,14 +1053,21 @@
 }
 
 .agents-header {
+  display: block;
+  padding: 14px 36px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-surface);
+  flex-shrink: 0;
+}
+
+.agents-header-inner {
+  width: 100%;
+  max-width: 960px;
+  margin: 0 auto;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 16px;
-  padding: 14px 24px;
-  border-bottom: 1px solid var(--border);
-  background: var(--bg-surface);
-  flex-shrink: 0;
 }
 
 .agents-header-left {
@@ -1121,14 +1128,21 @@
 }
 
 .agents-subtabs-bar {
+  display: block;
+  padding: 10px 36px;
+  border-bottom: 1px solid var(--border-light);
+  background: var(--bg-surface);
+  flex-shrink: 0;
+}
+
+.agents-subtabs-inner {
+  width: 100%;
+  max-width: 960px;
+  margin: 0 auto;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  padding: 10px 24px;
-  border-bottom: 1px solid var(--border-light);
-  background: var(--bg-surface);
-  flex-shrink: 0;
   flex-wrap: wrap;
 }
 
@@ -1145,11 +1159,14 @@
   min-height: 0;
   overflow-y: auto;
   overscroll-behavior: contain;
-  padding: 18px 24px 28px;
+  padding: 18px 36px 32px;
 }
 
 /* Tab 1: Skills & MCP */
 .equip-grid {
+  width: 100%;
+  max-width: 960px;
+  margin: 0 auto;
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 16px;
@@ -1490,7 +1507,9 @@
 
 /* Tab 2: Hồ sơ & Hành vi */
 .agents-profile-wrap {
-  max-width: 780px;
+  width: 100%;
+  max-width: 960px;
+  margin: 0 auto;
   display: flex;
   flex-direction: column;
   gap: 14px;
@@ -1530,13 +1549,15 @@
 
 /* Tab 3: Bộ nhớ riêng & Hồ sơ chung */
 .agents-memory-card {
+  width: 100%;
+  max-width: 960px;
+  margin: 0 auto;
   display: flex;
   flex-direction: column;
   border-radius: var(--radius-md);
   border: 1px solid var(--border);
   background: var(--bg-elevated);
   overflow: hidden;
-  max-width: 920px;
 }
 
 .agents-memory-card .assistant-preview-wrap {
@@ -1570,11 +1591,17 @@
   width: 100%;
   border: none;
   border-radius: 0;
+  box-shadow: none;
   padding: 16px;
   background: var(--bg-surface);
   font-size: 12.5px;
   line-height: 1.6;
   resize: vertical;
+}
+
+.agents-memory-editor:focus {
+  border-color: transparent;
+  box-shadow: none;
 }
 
 .agents-memory-empty-state {
@@ -1592,10 +1619,67 @@
   max-width: 600px;
 }
 
-/* CronPage: Màn hình Lịch chạy riêng */
-.cron-page-shell {
+/* Khóa cuộn 1 tầng cho tab Skills & MCP trên màn hình rộng */
+.agents-scroll.agents-scroll-locked {
+  overflow: hidden;
   display: flex;
   flex-direction: column;
+  padding-bottom: 16px;
+}
+
+.agents-scroll-locked .equip-grid {
+  flex: 1;
+  min-height: 0;
+  height: 100%;
+  align-items: stretch;
+}
+
+.agents-scroll-locked .equip-card {
+  height: 100%;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.agents-scroll-locked .equip-list {
+  flex: 1;
+  min-height: 0;
+  max-height: none;
+  overflow-y: auto;
+}
+
+.equip-chips-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
+}
+
+.equip-chip-more {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 9px;
+  border-radius: var(--radius-round);
+  border: 1px dashed var(--border-heavy);
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all var(--duration-micro) var(--ease-enter);
+}
+
+.equip-chip-more:hover {
+  color: var(--text-primary);
+  border-color: var(--primary);
+  background: var(--bg-control-hover);
+}
+
+/* =========================================================================
+   CronPage: Bố cục Master–Detail 2 cột đồng bộ với AgentsPage
+   ========================================================================= */
+.cron-workspace {
+  display: grid;
+  grid-template-columns: 296px minmax(0, 1fr);
   height: 100%;
   min-height: 0;
   width: 100%;
@@ -1603,78 +1687,464 @@
   background: var(--bg-surface);
 }
 
-.cron-page-header {
+.cron-rail {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  background: var(--bg-sidebar);
+  border-right: 1px solid var(--border);
+  overflow: hidden;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.cron-rail-top {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  padding: 12px 12px 10px;
+  border-bottom: 1px solid var(--border-light);
+}
+
+.cron-roster-list {
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  width: 100%;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 6px 10px 12px;
+  box-sizing: border-box;
+}
+
+.cron-roster-item {
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 10px 11px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  text-align: left;
+  cursor: pointer;
+  transition: background var(--duration-micro) var(--ease-enter), border-color var(--duration-micro) var(--ease-enter);
+}
+
+.cron-roster-item:hover {
+  background: var(--bg-elevated);
+  border-color: var(--border-heavy);
+}
+
+.cron-roster-item.active {
+  background: var(--primary-soft);
+  border-color: color-mix(in srgb, var(--primary) 35%, var(--border));
+}
+
+.cron-roster-title-row {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 16px;
-  padding: 16px 24px;
-  border-bottom: 1px solid var(--border);
-  background: var(--bg-surface);
+  gap: 6px;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.cron-roster-title-left {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex: 1 1 0%;
+  width: 0;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.cron-status-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
   flex-shrink: 0;
 }
 
-.cron-page-title-wrap {
-  display: flex;
-  align-items: flex-start;
-  gap: 12px;
+.cron-status-dot.ready {
+  background: var(--success);
 }
 
-.cron-page-icon {
-  width: 36px;
-  height: 36px;
-  border-radius: var(--radius-sm);
-  border: 1px solid var(--border);
-  background: var(--bg-elevated);
+.cron-status-dot.paused {
+  background: var(--text-tertiary);
+}
+
+.cron-status-dot.error {
+  background: var(--danger);
+}
+
+.cron-roster-name {
+  display: block;
+  flex: 1 1 0%;
+  width: 0;
+  min-width: 0;
+  font-size: 12.5px;
+  font-weight: 600;
   color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.cron-roster-sub {
+  width: 100%;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  padding-left: 14px;
+  box-sizing: border-box;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.cron-roster-meta {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+  padding-left: 14px;
+}
+
+.cron-meta-chip {
   display: inline-flex;
   align-items: center;
-  justify-content: center;
+  gap: 4px;
+  font-size: 10.5px;
+  padding: 1px 6px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border);
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+}
+
+.cron-meta-chip.muted {
+  color: var(--text-tertiary);
+}
+
+.cron-main {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  height: 100%;
+  overflow: hidden;
+  background: var(--bg-surface);
+}
+
+.cron-main .agents-header-left {
+  flex: 1;
+  min-width: 0;
+}
+
+.cron-main .agents-header-title-row {
+  flex-wrap: nowrap;
+  min-width: 0;
+}
+
+.cron-main .agents-header-title {
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-size: 16.5px;
+}
+
+.cron-main .agents-header-title-row .badge {
   flex-shrink: 0;
-  margin-top: 2px;
 }
 
-.cron-page-title {
-  margin: 0;
-  font-size: 18px;
-  font-weight: 650;
-  line-height: 1.25;
-  color: var(--text-primary);
+.cron-empty-wrap {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 32px;
 }
 
-.cron-page-sub {
-  margin: 4px 0 0;
+.cron-header-switch-wrap {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding-right: 10px;
+  margin-right: 2px;
+  border-right: 1px solid var(--border);
+}
+
+.cron-header-switch-label {
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  min-width: 52px;
+}
+
+.cron-detail-stack {
+  width: 100%;
+  max-width: 960px;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.cron-health-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+  padding: 11px 16px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  background: var(--bg-elevated);
   font-size: 12.5px;
   color: var(--text-secondary);
 }
 
-.cron-page-scroll {
-  flex: 1;
-  min-height: 0;
-  overflow-y: auto;
-  overscroll-behavior: contain;
-  padding: 18px 24px 32px;
+.cron-health-strip.error {
+  border-color: var(--danger-border);
+  background: var(--danger-bg);
 }
 
-.cron-page-inner {
-  max-width: 1120px;
+.cron-health-metrics {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+
+.cron-health-metrics strong {
+  color: var(--text-primary);
+}
+
+.cron-health-hint {
+  font-size: 12.5px;
+  color: var(--text-secondary);
+}
+
+.cron-health-error-body {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+
+.cron-health-error-title {
+  font-weight: 600;
+  color: var(--danger);
+}
+
+.cron-health-error-msg {
+  color: var(--text-primary);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.cron-health-stats {
+  font-size: 11px;
+  color: var(--text-secondary);
+  flex-shrink: 0;
+}
+
+.cron-card {
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+  padding: 16px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-elevated);
+}
+
+.cron-card .settings-section-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.cron-card .field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--text-secondary);
+  min-width: 0;
+}
+
+.cron-card .field .input,
+.cron-card .field .select {
+  width: 100%;
+  min-width: 0;
+}
+
+.cron-card-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.cron-card-sub {
+  font-size: 11.5px;
+  color: var(--text-tertiary);
+  margin-top: 2px;
+}
+
+.cron-preset-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.cron-timing-grid {
+  display: grid;
+  grid-template-columns: repeat(12, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.cron-span-6 {
+  grid-column: span 6 / span 6;
+}
+
+.cron-span-4 {
+  grid-column: span 4 / span 4;
+}
+
+.cron-span-2 {
+  grid-column: span 2 / span 2;
+}
+
+.cron-three-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.cron-human-preview {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-light);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font-size: 12.5px;
+  font-weight: 500;
+}
+
+.cron-adv-card {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-elevated);
+  overflow: hidden;
+}
+
+.cron-adv-toggle {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 13px 16px;
+  border: none;
+  background: transparent;
+  color: var(--text-primary);
+  text-align: left;
+  cursor: pointer;
+}
+
+.cron-adv-toggle:hover {
+  background: var(--bg-control-hover);
+}
+
+.cron-adv-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.cron-adv-summary {
+  font-size: 11px;
+  color: var(--text-tertiary);
+}
+
+.cron-adv-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 12px 16px 16px;
+  border-top: 1px solid var(--border-light);
+}
+
+.cron-adv-body .field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.cron-adv-body .field .input {
+  width: 100%;
 }
 
 @media (max-width: 1080px) {
   .equip-grid {
     grid-template-columns: 1fr;
   }
+  .agents-scroll.agents-scroll-locked {
+    overflow-y: auto;
+    display: block;
+  }
+  .agents-scroll-locked .equip-grid,
+  .agents-scroll-locked .equip-card {
+    height: auto;
+    overflow: visible;
+  }
+  .agents-scroll-locked .equip-list {
+    max-height: 460px;
+  }
+  .cron-three-grid,
+  .cron-timing-grid {
+    grid-template-columns: 1fr;
+  }
+  .cron-span-6,
+  .cron-span-4,
+  .cron-span-2 {
+    grid-column: span 1 / span 1;
+  }
 }
 
 @media (max-width: 900px) {
-  .agents-workspace {
+  .agents-workspace,
+  .cron-workspace {
     grid-template-columns: 224px minmax(0, 1fr);
   }
   .agents-header,
   .agents-subtabs-bar,
-  .agents-scroll,
-  .cron-page-header,
-  .cron-page-scroll {
+  .agents-scroll {
     padding-left: 14px;
     padding-right: 14px;
   }

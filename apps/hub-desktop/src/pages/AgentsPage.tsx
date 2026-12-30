@@ -39,10 +39,8 @@ export interface AgentsDeepLink {
 }
 
 type DetailSubTab = "equip" | "profile" | "memory";
-type EquipViewMode = "both" | "skills" | "mcp";
-type AllowlistMode = "inherit" | "custom" | "none";
-type SkillSourceFilter = "all" | "enabled" | "builtin" | "personal" | "project";
-type McpSourceFilter = "all" | "enabled" | "system" | "external";
+type SkillSourceFilter = "all" | "selected" | "builtin" | "personal" | "project";
+type McpSourceFilter = "all" | "selected" | "system" | "external";
 type MemoryFileTab = "profile" | "preferences" | "notes" | "archive";
 
 function SwitchControl({
@@ -98,16 +96,10 @@ function skillSourceLabel(kind: "builtin" | "personal" | "project", isVi: boolea
   return isVi ? "Cá nhân" : "Personal";
 }
 
-function deriveAllowlistMode(list?: string[] | null): AllowlistMode {
-  if (list == null) return "inherit";
-  if (list.length === 0) return "none";
-  return "custom";
-}
-
-function normalizeAllowlistForCompare(mode: AllowlistMode, list?: string[] | null): string {
-  if (mode === "inherit") return "__ALL__";
-  if (mode === "none") return "__NONE__";
-  return (list ?? [])
+function normalizeAllowlistForCompare(list?: string[] | null): string {
+  if (list == null) return "__ALL__";
+  if (list.length === 0) return "__NONE__";
+  return list
     .map((x) => x.trim().toLowerCase())
     .filter(Boolean)
     .sort()
@@ -116,10 +108,9 @@ function normalizeAllowlistForCompare(mode: AllowlistMode, list?: string[] | nul
 
 function formatSkillBudgetBadge(
   count: number,
-  mode: AllowlistMode,
   isVi: boolean,
 ): { cls: "ready" | "warning" | "neutral"; text: string } {
-  if (mode === "none" || count === 0) {
+  if (count === 0) {
     return {
       cls: "neutral",
       text: isVi ? "0 skill · Siêu gọn" : "0 skills · Minimal",
@@ -172,7 +163,6 @@ export function AgentsPage({
   const [selectedAgentId, setSelectedAgentId] = useState<string>("");
   const [isCreating, setIsCreating] = useState(false);
   const [subTab, setSubTab] = useState<DetailSubTab>("equip");
-  const [equipView, setEquipView] = useState<EquipViewMode>("both");
 
   // Bản nháp chỉnh sửa chuyên gia
   const [draft, setDraft] = useState<UpsertAgentPayload>({
@@ -190,8 +180,6 @@ export function AgentsPage({
     isDefault: false,
     telegramDefault: false,
   });
-  const [skillsMode, setSkillsMode] = useState<AllowlistMode>("inherit");
-  const [mcpsMode, setMcpsMode] = useState<AllowlistMode>("inherit");
   const [savingAgent, setSavingAgent] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
 
@@ -200,6 +188,8 @@ export function AgentsPage({
   const [skillSourceFilter, setSkillSourceFilter] = useState<SkillSourceFilter>("all");
   const [mcpQuery, setMcpQuery] = useState("");
   const [mcpSourceFilter, setMcpSourceFilter] = useState<McpSourceFilter>("all");
+  const [skillsChipsExpanded, setSkillsChipsExpanded] = useState(false);
+  const [mcpsChipsExpanded, setMcpsChipsExpanded] = useState(false);
 
   // Bộ nhớ 2 tầng (profile.md chung + playbook/notes/archive riêng)
   const [sharedProfileText, setSharedProfileText] = useState("");
@@ -326,8 +316,8 @@ export function AgentsPage({
       isDefault: ag.isDefault,
       telegramDefault: ag.telegramDefault,
     });
-    setSkillsMode(deriveAllowlistMode(ag.enabledSkills));
-    setMcpsMode(deriveAllowlistMode(ag.enabledMcps));
+    setSkillsChipsExpanded(false);
+    setMcpsChipsExpanded(false);
     setConfirmDelete(false);
   }, []);
 
@@ -432,35 +422,66 @@ export function AgentsPage({
     );
   }, [agents, rosterQuery]);
 
-  // Kiểm tra danh sách thiếu / đang tắt trong allowlist đang soạn
+  // Kiểm tra danh sách đang trang bị (nếu null = mặc định toàn bộ mục đang bật ở Settings)
   const equippedSkillNames = useMemo(() => {
-    if (skillsMode !== "custom") return [];
-    return draft.enabledSkills ?? [];
-  }, [skillsMode, draft.enabledSkills]);
+    if (draft.enabledSkills != null) return draft.enabledSkills;
+    return allSkills.filter((sk) => sk.enabled).map((sk) => sk.name);
+  }, [allSkills, draft.enabledSkills]);
 
   const missingSkills = useMemo(() => {
-    if (skillsMode !== "custom") return [];
-    return equippedSkillNames.filter(
+    if (draft.enabledSkills == null) return [];
+    return draft.enabledSkills.filter(
       (name) => !allSkills.some((sk) => sk.name.toLowerCase() === name.toLowerCase()),
     );
-  }, [skillsMode, equippedSkillNames, allSkills]);
+  }, [allSkills, draft.enabledSkills]);
 
   const equippedMcpIds = useMemo(() => {
-    if (mcpsMode !== "custom") return [];
-    return draft.enabledMcps ?? [];
-  }, [mcpsMode, draft.enabledMcps]);
+    if (draft.enabledMcps != null) return draft.enabledMcps;
+    return allMcps.filter((m) => m.enabled).map((m) => m.id);
+  }, [allMcps, draft.enabledMcps]);
 
   const missingMcps = useMemo(() => {
-    if (mcpsMode !== "custom") return [];
-    return equippedMcpIds.filter(
+    if (draft.enabledMcps == null) return [];
+    return draft.enabledMcps.filter(
       (id) => !allMcps.some((m) => m.id.toLowerCase() === id.toLowerCase()),
     );
-  }, [mcpsMode, equippedMcpIds, allMcps]);
+  }, [allMcps, draft.enabledMcps]);
+
+  const sortedEquippedSkills = useMemo(() => {
+    return [...equippedSkillNames].sort((a, b) => {
+      const ma = allSkills.find((s) => s.name.toLowerCase() === a.toLowerCase());
+      const mb = allSkills.find((s) => s.name.toLowerCase() === b.toLowerCase());
+      const warnA = !ma ? 0 : !ma.enabled ? 1 : 2;
+      const warnB = !mb ? 0 : !mb.enabled ? 1 : 2;
+      return warnA - warnB;
+    });
+  }, [equippedSkillNames, allSkills]);
+
+  const sortedEquippedMcps = useMemo(() => {
+    return [...equippedMcpIds].sort((a, b) => {
+      const ma = allMcps.find((m) => m.id.toLowerCase() === a.toLowerCase());
+      const mb = allMcps.find((m) => m.id.toLowerCase() === b.toLowerCase());
+      const warnA = !ma ? 0 : !ma.enabled ? 1 : 2;
+      const warnB = !mb ? 0 : !mb.enabled ? 1 : 2;
+      return warnA - warnB;
+    });
+  }, [equippedMcpIds, allMcps]);
+
+  const MAX_COLLAPSED_CHIPS = 6;
+  const visibleEquippedSkills = skillsChipsExpanded
+    ? sortedEquippedSkills
+    : sortedEquippedSkills.slice(0, MAX_COLLAPSED_CHIPS);
+  const hiddenSkillsCount = Math.max(0, sortedEquippedSkills.length - MAX_COLLAPSED_CHIPS);
+  const visibleEquippedMcps = mcpsChipsExpanded
+    ? sortedEquippedMcps
+    : sortedEquippedMcps.slice(0, MAX_COLLAPSED_CHIPS);
+  const hiddenMcpsCount = Math.max(0, sortedEquippedMcps.length - MAX_COLLAPSED_CHIPS);
 
   const filteredSkills = useMemo(() => {
     const q = skillQuery.trim().toLowerCase();
+    const selectedSet = new Set(equippedSkillNames.map((n) => n.toLowerCase()));
     return allSkills.filter((sk) => {
-      if (skillSourceFilter === "enabled" && !sk.enabled) return false;
+      if (skillSourceFilter === "selected" && !selectedSet.has(sk.name.toLowerCase())) return false;
       if (
         (skillSourceFilter === "builtin" ||
           skillSourceFilter === "personal" ||
@@ -476,12 +497,13 @@ export function AgentsPage({
         sk.source.toLowerCase().includes(q)
       );
     });
-  }, [allSkills, skillQuery, skillSourceFilter]);
+  }, [allSkills, equippedSkillNames, skillQuery, skillSourceFilter]);
 
   const filteredMcps = useMemo(() => {
     const q = mcpQuery.trim().toLowerCase();
+    const selectedSet = new Set(equippedMcpIds.map((id) => id.toLowerCase()));
     return allMcps.filter((m) => {
-      if (mcpSourceFilter === "enabled" && !m.enabled) return false;
+      if (mcpSourceFilter === "selected" && !selectedSet.has(m.id.toLowerCase())) return false;
       if (mcpSourceFilter === "system" && m.kind !== "system") return false;
       if (mcpSourceFilter === "external" && m.kind !== "external") return false;
       if (!q) return true;
@@ -491,14 +513,12 @@ export function AgentsPage({
         m.description.toLowerCase().includes(q)
       );
     });
-  }, [allMcps, mcpQuery, mcpSourceFilter]);
+  }, [allMcps, equippedMcpIds, mcpQuery, mcpSourceFilter]);
 
   // Tính toán trạng thái dirty cho chuyên gia & bộ nhớ
   const isAgentDirty = useMemo(() => {
     if (isCreating) return Boolean(draft.name.trim());
     if (!selectedAgent) return false;
-    const origSkillsMode = deriveAllowlistMode(selectedAgent.enabledSkills);
-    const origMcpsMode = deriveAllowlistMode(selectedAgent.enabledMcps);
     return (
       draft.name.trim() !== selectedAgent.name ||
       (draft.icon || "").trim() !== selectedAgent.icon ||
@@ -512,12 +532,12 @@ export function AgentsPage({
       Boolean(draft.allowDelegate) !== selectedAgent.allowDelegate ||
       Boolean(draft.isDefault) !== selectedAgent.isDefault ||
       Boolean(draft.telegramDefault) !== selectedAgent.telegramDefault ||
-      normalizeAllowlistForCompare(skillsMode, draft.enabledSkills) !==
-        normalizeAllowlistForCompare(origSkillsMode, selectedAgent.enabledSkills) ||
-      normalizeAllowlistForCompare(mcpsMode, draft.enabledMcps) !==
-        normalizeAllowlistForCompare(origMcpsMode, selectedAgent.enabledMcps)
+      normalizeAllowlistForCompare(draft.enabledSkills) !==
+        normalizeAllowlistForCompare(selectedAgent.enabledSkills) ||
+      normalizeAllowlistForCompare(draft.enabledMcps) !==
+        normalizeAllowlistForCompare(selectedAgent.enabledMcps)
     );
-  }, [draft, isCreating, mcpsMode, selectedAgent, skillsMode]);
+  }, [draft, isCreating, selectedAgent]);
 
   const isSharedProfileDirty = sharedProfileText !== sharedProfileSaved;
   const isAgentMemDirty = useMemo(() => {
@@ -525,45 +545,12 @@ export function AgentsPage({
     return agentMemDraft[agentMemTab] !== agentMemory[agentMemTab];
   }, [agentMemory, agentMemDraft, agentMemTab]);
 
-  // Chuyển đổi chế độ Allowlist Skills / MCP
-  const handleChangeSkillsMode = (nextMode: AllowlistMode) => {
-    setSkillsMode(nextMode);
-    if (nextMode === "inherit") {
-      setDraft((prev) => ({ ...prev, enabledSkills: null }));
-    } else if (nextMode === "none") {
-      setDraft((prev) => ({ ...prev, enabledSkills: [] }));
-    } else {
-      setDraft((prev) => ({
-        ...prev,
-        enabledSkills:
-          prev.enabledSkills != null
-            ? [...prev.enabledSkills]
-            : allSkills.filter((s) => s.enabled).map((s) => s.name),
-      }));
-    }
-  };
-
-  const handleChangeMcpsMode = (nextMode: AllowlistMode) => {
-    setMcpsMode(nextMode);
-    if (nextMode === "inherit") {
-      setDraft((prev) => ({ ...prev, enabledMcps: null }));
-    } else if (nextMode === "none") {
-      setDraft((prev) => ({ ...prev, enabledMcps: [] }));
-    } else {
-      setDraft((prev) => ({
-        ...prev,
-        enabledMcps:
-          prev.enabledMcps != null
-            ? [...prev.enabledMcps]
-            : allMcps.filter((m) => m.enabled).map((m) => m.id),
-      }));
-    }
-  };
-
   const toggleSkill = (skillName: string) => {
-    setSkillsMode("custom");
     setDraft((prev) => {
-      const cur = prev.enabledSkills ?? [];
+      const cur =
+        prev.enabledSkills != null
+          ? prev.enabledSkills
+          : allSkills.filter((s) => s.enabled).map((s) => s.name);
       const exists = cur.some((x) => x.toLowerCase() === skillName.toLowerCase());
       const next = exists
         ? cur.filter((x) => x.toLowerCase() !== skillName.toLowerCase())
@@ -573,9 +560,11 @@ export function AgentsPage({
   };
 
   const toggleMcp = (mcpId: string) => {
-    setMcpsMode("custom");
     setDraft((prev) => {
-      const cur = prev.enabledMcps ?? [];
+      const cur =
+        prev.enabledMcps != null
+          ? prev.enabledMcps
+          : allMcps.filter((m) => m.enabled).map((m) => m.id);
       const exists = cur.some((x) => x.toLowerCase() === mcpId.toLowerCase());
       const next = exists
         ? cur.filter((x) => x.toLowerCase() !== mcpId.toLowerCase())
@@ -616,8 +605,8 @@ export function AgentsPage({
     setIsCreating(true);
     setSubTab("equip");
     setConfirmDelete(false);
-    setSkillsMode("custom");
-    setMcpsMode("custom");
+    setSkillsChipsExpanded(false);
+    setMcpsChipsExpanded(false);
     setDraft({
       id: null,
       name: isVi ? `Chuyên gia #${idx}` : `Specialist #${idx}`,
@@ -652,18 +641,8 @@ export function AgentsPage({
         instructions: draft.instructions?.trim() || "",
         defaultModel: draft.defaultModel?.trim() || null,
         defaultReasoningEffort: draft.defaultReasoningEffort?.trim() || null,
-        enabledSkills:
-          skillsMode === "inherit"
-            ? null
-            : skillsMode === "none"
-              ? []
-              : (draft.enabledSkills ?? []),
-        enabledMcps:
-          mcpsMode === "inherit"
-            ? null
-            : mcpsMode === "none"
-              ? []
-              : (draft.enabledMcps ?? []),
+        enabledSkills: draft.enabledSkills ?? null,
+        enabledMcps: draft.enabledMcps ?? null,
       };
       const saved =
         isCreating || !selectedAgent
@@ -683,7 +662,7 @@ export function AgentsPage({
     } finally {
       setSavingAgent(false);
     }
-  }, [draft, isCreating, isVi, mcpsMode, notify, reloadAgentsAndEquipment, selectedAgent, skillsMode]);
+  }, [draft, isCreating, isVi, notify, reloadAgentsAndEquipment, selectedAgent]);
 
   const handleDeleteAgent = async () => {
     if (!selectedAgent) return;
@@ -788,25 +767,15 @@ export function AgentsPage({
   ]);
 
   // Tính số đếm hiển thị ở header & tab
-  const effectiveSkillsCount =
-    skillsMode === "inherit"
-      ? enabledGlobalSkillsCount
-      : skillsMode === "none"
-        ? 0
-        : equippedSkillNames.filter((name) =>
-            allSkills.some((s) => s.name.toLowerCase() === name.toLowerCase() && s.enabled),
-          ).length;
+  const effectiveSkillsCount = equippedSkillNames.filter((name) =>
+    allSkills.some((s) => s.name.toLowerCase() === name.toLowerCase() && s.enabled),
+  ).length;
 
-  const effectiveMcpsCount =
-    mcpsMode === "inherit"
-      ? enabledGlobalMcpsCount
-      : mcpsMode === "none"
-        ? 0
-        : equippedMcpIds.filter((id) =>
-            allMcps.some((m) => m.id.toLowerCase() === id.toLowerCase() && m.enabled),
-          ).length;
+  const effectiveMcpsCount = equippedMcpIds.filter((id) =>
+    allMcps.some((m) => m.id.toLowerCase() === id.toLowerCase() && m.enabled),
+  ).length;
 
-  const skillBudget = formatSkillBudgetBadge(effectiveSkillsCount, skillsMode, isVi);
+  const skillBudget = formatSkillBudgetBadge(effectiveSkillsCount, isVi);
 
   const memoryDirLabel = useMemo(() => {
     if (isCreating) {
@@ -1006,6 +975,7 @@ export function AgentsPage({
         {selectedView === "shared" ? (
           <>
             <header className="agents-header">
+              <div className="agents-header-inner">
               <div className="agents-header-left">
                 <span className="agents-header-icon-box" aria-hidden="true">
                   <UserRound size={18} strokeWidth={1.8} />
@@ -1063,6 +1033,7 @@ export function AgentsPage({
                   <span>{savingMem ? (isVi ? "Đang lưu..." : "Saving...") : isVi ? "Lưu (⌘S)" : "Save (⌘S)"}</span>
                 </button>
               </div>
+              </div>
             </header>
 
             <div className="agents-scroll">
@@ -1090,7 +1061,7 @@ export function AgentsPage({
                   </div>
                 ) : (
                   <textarea
-                    className="textarea mono agents-memory-editor"
+                    className="input mono agents-memory-editor"
                     value={sharedProfileText}
                     onChange={(e) => setSharedProfileText(e.target.value)}
                     placeholder={
@@ -1116,6 +1087,7 @@ export function AgentsPage({
           <>
             {/* Header sticky của Chuyên gia */}
             <header className="agents-header">
+              <div className="agents-header-inner">
               <div className="agents-header-left">
                 <AgentIconPicker
                   value={draft.icon || "bot"}
@@ -1200,10 +1172,12 @@ export function AgentsPage({
                   </span>
                 </button>
               </div>
+              </div>
             </header>
 
             {/* Thanh Segmented Sub-tabs ngang */}
             <div className="agents-subtabs-bar">
+              <div className="agents-subtabs-inner">
               <div className="asst-settings-tabs" role="tablist">
                 <button
                   type="button"
@@ -1215,23 +1189,7 @@ export function AgentsPage({
                   <Wrench size={13} />
                   <span>{isVi ? "Skills & MCP" : "Skills & MCP"}</span>
                   <span className="agents-tab-pill">
-                    {skillsMode === "inherit" && mcpsMode === "inherit"
-                      ? isVi
-                        ? "Kế thừa"
-                        : "Inherit"
-                      : `${
-                          skillsMode === "inherit"
-                            ? isVi
-                              ? "Kế thừa"
-                              : "All"
-                            : `${effectiveSkillsCount}/${allSkills.length}`
-                        } · ${
-                          mcpsMode === "inherit"
-                            ? isVi
-                              ? "Kế thừa"
-                              : "All"
-                            : `${effectiveMcpsCount}/${allMcps.length}`
-                        }`}
+                    {`${effectiveSkillsCount}/${allSkills.length} · ${effectiveMcpsCount}/${allMcps.length}`}
                   </span>
                 </button>
                 <button
@@ -1255,47 +1213,17 @@ export function AgentsPage({
                   <span>{isVi ? "Bộ nhớ riêng" : "Memory"}</span>
                 </button>
               </div>
-
-              {subTab === "equip" && (
-                <div className="asst-settings-tabs" role="tablist" aria-label="Equipment layout">
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={equipView === "both"}
-                    className={`asst-settings-tab ${equipView === "both" ? "active" : ""}`}
-                    onClick={() => setEquipView("both")}
-                  >
-                    {isVi ? "Cả hai" : "Both"}
-                  </button>
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={equipView === "skills"}
-                    className={`asst-settings-tab ${equipView === "skills" ? "active" : ""}`}
-                    onClick={() => setEquipView("skills")}
-                  >
-                    {isVi ? "Chỉ Skills" : "Skills"}
-                  </button>
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={equipView === "mcp"}
-                    className={`asst-settings-tab ${equipView === "mcp" ? "active" : ""}`}
-                    onClick={() => setEquipView("mcp")}
-                  >
-                    {isVi ? "Chỉ MCP" : "MCP"}
-                  </button>
-                </div>
-              )}
+              </div>
             </div>
 
-            <div className="agents-scroll">
+            <div
+              className={`agents-scroll ${subTab === "equip" ? "agents-scroll-locked" : ""}`}
+            >
               {/* TAB 1: SKILLS & MCP */}
               {subTab === "equip" && (
-                <div className={`equip-grid ${equipView !== "both" ? "single" : ""}`}>
+                <div className="equip-grid">
                   {/* Card Skills */}
-                  {equipView !== "mcp" && (
-                    <section className="equip-card">
+                  <section className="equip-card">
                       <div className="equip-card-head">
                         <div>
                           <h2 className="equip-card-title">
@@ -1312,67 +1240,7 @@ export function AgentsPage({
                         </span>
                       </div>
 
-                      {/* Segmented Control 3 chế độ */}
-                      <div className="equip-mode-seg" role="radiogroup" aria-label="Skills mode">
-                        <button
-                          type="button"
-                          role="radio"
-                          aria-checked={skillsMode === "inherit"}
-                          className={`equip-mode-btn ${skillsMode === "inherit" ? "active" : ""}`}
-                          onClick={() => handleChangeSkillsMode("inherit")}
-                        >
-                          {isVi ? "Kế thừa" : "Inherit"}
-                        </button>
-                        <button
-                          type="button"
-                          role="radio"
-                          aria-checked={skillsMode === "custom"}
-                          className={`equip-mode-btn ${skillsMode === "custom" ? "active" : ""}`}
-                          onClick={() => handleChangeSkillsMode("custom")}
-                        >
-                          {isVi ? "Chọn lọc" : "Custom"}
-                        </button>
-                        <button
-                          type="button"
-                          role="radio"
-                          aria-checked={skillsMode === "none"}
-                          className={`equip-mode-btn ${skillsMode === "none" ? "active" : ""}`}
-                          onClick={() => handleChangeSkillsMode("none")}
-                        >
-                          {isVi ? "Tắt hết" : "None"}
-                        </button>
-                      </div>
-
-                      {skillsMode === "inherit" && (
-                        <div className="equip-mode-banner">
-                          <span>
-                            {isVi
-                              ? `Tự động nạp mọi skill đang bật ở Settings → Skills (hiện ${enabledGlobalSkillsCount} skill).`
-                              : `Automatically inherits all skills enabled in Settings → Skills (currently ${enabledGlobalSkillsCount}).`}
-                          </span>
-                          <button
-                            type="button"
-                            className="btn eco-compact-btn"
-                            onClick={() => handleChangeSkillsMode("custom")}
-                          >
-                            {isVi ? "Tùy biến danh sách" : "Customize"}
-                          </button>
-                        </div>
-                      )}
-
-                      {skillsMode === "none" && (
-                        <div className="equip-mode-banner muted">
-                          <span>
-                            {isVi
-                              ? "Không nạp bất kỳ skill nào vào prompt Turn 1 để giữ ngữ cảnh sạch và phản hồi nhanh nhất."
-                              : "No skills are injected into Turn-1 prompt for minimum latency and clean context."}
-                          </span>
-                        </div>
-                      )}
-
-                      {skillsMode === "custom" && (
-                        <>
-                          {/* Equipped Chips */}
+                      {/* Equipped Chips */}
                           <div className="equip-chips-box">
                             <div className="equip-chips-head">
                               <span className="specialist-col-label">
@@ -1380,20 +1248,51 @@ export function AgentsPage({
                                   ? `ĐANG TRANG BỊ (${equippedSkillNames.length})`
                                   : `EQUIPPED (${equippedSkillNames.length})`}
                               </span>
-                              {missingSkills.length > 0 && (
-                                <button
-                                  type="button"
-                                  className="equip-clean-btn"
-                                  onClick={handleCleanMissingSkills}
-                                >
-                                  <AlertTriangle size={12} />
-                                  <span>
+                              <div className="equip-chips-actions">
+                                {missingSkills.length > 0 && (
+                                  <button
+                                    type="button"
+                                    className="equip-clean-btn"
+                                    onClick={handleCleanMissingSkills}
+                                  >
+                                    <AlertTriangle size={12} />
+                                    <span>
+                                      {isVi
+                                        ? `Dọn ${missingSkills.length} mục thiếu`
+                                        : `Clean ${missingSkills.length} missing`}
+                                    </span>
+                                  </button>
+                                )}
+                                {equippedSkillNames.length === 0 ? (
+                                  <button
+                                    type="button"
+                                    className="btn-link"
+                                    onClick={() =>
+                                      setDraft((prev) => ({
+                                        ...prev,
+                                        enabledSkills: allSkills
+                                          .filter((s) => s.enabled)
+                                          .map((s) => s.name),
+                                      }))
+                                    }
+                                  >
                                     {isVi
-                                      ? `Dọn ${missingSkills.length} mục thiếu`
-                                      : `Clean ${missingSkills.length} missing`}
-                                  </span>
-                                </button>
-                              )}
+                                      ? `Nạp tất cả đang bật (${enabledGlobalSkillsCount})`
+                                      : `Load all enabled (${enabledGlobalSkillsCount})`}
+                                  </button>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    className="btn-link"
+                                    onClick={() => {
+                                      setSkillsChipsExpanded(false);
+                                      setDraft((prev) => ({ ...prev, enabledSkills: [] }));
+                                    }}
+                                  >
+                                    {isVi ? "Bỏ chọn hết" : "Clear all"}
+                                  </button>
+                                )}
+                              </div>
                             </div>
                             {equippedSkillNames.length === 0 ? (
                               <div className="equip-chips-empty">
@@ -1403,7 +1302,7 @@ export function AgentsPage({
                               </div>
                             ) : (
                               <div className="equip-chips-list">
-                                {equippedSkillNames.map((name) => {
+                                {visibleEquippedSkills.map((name) => {
                                   const match = allSkills.find(
                                     (s) => s.name.toLowerCase() === name.toLowerCase(),
                                   );
@@ -1438,6 +1337,21 @@ export function AgentsPage({
                                     </span>
                                   );
                                 })}
+                                {hiddenSkillsCount > 0 && (
+                                  <button
+                                    type="button"
+                                    className="equip-chip-more"
+                                    onClick={() => setSkillsChipsExpanded((prev) => !prev)}
+                                  >
+                                    {skillsChipsExpanded
+                                      ? isVi
+                                        ? "Thu gọn"
+                                        : "Collapse"
+                                      : isVi
+                                        ? `+${hiddenSkillsCount} nữa`
+                                        : `+${hiddenSkillsCount} more`}
+                                  </button>
+                                )}
                               </div>
                             )}
                           </div>
@@ -1469,7 +1383,12 @@ export function AgentsPage({
                                 {(
                                   [
                                     ["all", isVi ? "Tất cả" : "All"],
-                                    ["enabled", isVi ? "Đang bật" : "Enabled"],
+                                    [
+                                      "selected",
+                                      isVi
+                                        ? `Đã chọn (${equippedSkillNames.length})`
+                                        : `Selected (${equippedSkillNames.length})`,
+                                    ],
                                     ["personal", isVi ? "Cá nhân" : "Personal"],
                                     ["builtin", "Built-in"],
                                     ["project", isVi ? "Dự án" : "Project"],
@@ -1491,9 +1410,15 @@ export function AgentsPage({
                                   className="btn-link"
                                   onClick={() => {
                                     setDraft((prev) => {
-                                      const cur = [...(prev.enabledSkills ?? [])];
+                                      const cur =
+                                        prev.enabledSkills != null
+                                          ? [...prev.enabledSkills]
+                                          : allSkills
+                                              .filter((s) => s.enabled)
+                                              .map((s) => s.name);
                                       for (const sk of filteredSkills) {
                                         if (
+                                          sk.enabled &&
                                           !cur.some(
                                             (x) => x.toLowerCase() === sk.name.toLowerCase(),
                                           )
@@ -1571,14 +1496,10 @@ export function AgentsPage({
                               </div>
                             )}
                           </div>
-                        </>
-                      )}
-                    </section>
-                  )}
+                  </section>
 
                   {/* Card MCP Servers */}
-                  {equipView !== "skills" && (
-                    <section className="equip-card">
+                  <section className="equip-card">
                       <div className="equip-card-head">
                         <div>
                           <h2 className="equip-card-title">
@@ -1591,94 +1512,62 @@ export function AgentsPage({
                           </div>
                         </div>
                         <span className="badge neutral mono" style={{ flexShrink: 0 }}>
-                          {mcpsMode === "inherit"
-                            ? isVi
-                              ? `${enabledGlobalMcpsCount}/${allMcps.length} · Kế thừa`
-                              : `${enabledGlobalMcpsCount}/${allMcps.length} · Inherit`
-                            : `${effectiveMcpsCount}/${allMcps.length} server`}
+                          {`${effectiveMcpsCount}/${allMcps.length} server`}
                         </span>
                       </div>
 
-                      <div className="equip-mode-seg" role="radiogroup" aria-label="MCP mode">
-                        <button
-                          type="button"
-                          role="radio"
-                          aria-checked={mcpsMode === "inherit"}
-                          className={`equip-mode-btn ${mcpsMode === "inherit" ? "active" : ""}`}
-                          onClick={() => handleChangeMcpsMode("inherit")}
-                        >
-                          {isVi ? "Kế thừa" : "Inherit"}
-                        </button>
-                        <button
-                          type="button"
-                          role="radio"
-                          aria-checked={mcpsMode === "custom"}
-                          className={`equip-mode-btn ${mcpsMode === "custom" ? "active" : ""}`}
-                          onClick={() => handleChangeMcpsMode("custom")}
-                        >
-                          {isVi ? "Chọn lọc" : "Custom"}
-                        </button>
-                        <button
-                          type="button"
-                          role="radio"
-                          aria-checked={mcpsMode === "none"}
-                          className={`equip-mode-btn ${mcpsMode === "none" ? "active" : ""}`}
-                          onClick={() => handleChangeMcpsMode("none")}
-                        >
-                          {isVi ? "Tắt hết" : "None"}
-                        </button>
-                      </div>
-
-                      {mcpsMode === "inherit" && (
-                        <div className="equip-mode-banner">
-                          <span>
-                            {isVi
-                              ? `Tự động nạp mọi System & External MCP đang bật ở Settings → MCP Servers (hiện ${enabledGlobalMcpsCount} server).`
-                              : `Automatically inherits all enabled System & External MCP servers (currently ${enabledGlobalMcpsCount}).`}
-                          </span>
-                          <button
-                            type="button"
-                            className="btn eco-compact-btn"
-                            onClick={() => handleChangeMcpsMode("custom")}
-                          >
-                            {isVi ? "Tùy biến danh sách" : "Customize"}
-                          </button>
-                        </div>
-                      )}
-
-                      {mcpsMode === "none" && (
-                        <div className="equip-mode-banner muted">
-                          <span>
-                            {isVi
-                              ? "Không cấp bất kỳ MCP server nào cho chuyên gia này."
-                              : "No MCP servers are exposed to this specialist."}
-                          </span>
-                        </div>
-                      )}
-
-                      {mcpsMode === "custom" && (
-                        <>
-                          <div className="equip-chips-box">
+                      <div className="equip-chips-box">
                             <div className="equip-chips-head">
                               <span className="specialist-col-label">
                                 {isVi
                                   ? `ĐANG TRANG BỊ (${equippedMcpIds.length})`
                                   : `EQUIPPED (${equippedMcpIds.length})`}
                               </span>
-                              {missingMcps.length > 0 && (
-                                <button
-                                  type="button"
-                                  className="equip-clean-btn"
-                                  onClick={handleCleanMissingMcps}
-                                >
-                                  <AlertTriangle size={12} />
-                                  <span>
+                              <div className="equip-chips-actions">
+                                {missingMcps.length > 0 && (
+                                  <button
+                                    type="button"
+                                    className="equip-clean-btn"
+                                    onClick={handleCleanMissingMcps}
+                                  >
+                                    <AlertTriangle size={12} />
+                                    <span>
+                                      {isVi
+                                        ? `Dọn ${missingMcps.length} mục thiếu`
+                                        : `Clean ${missingMcps.length} missing`}
+                                    </span>
+                                  </button>
+                                )}
+                                {equippedMcpIds.length === 0 ? (
+                                  <button
+                                    type="button"
+                                    className="btn-link"
+                                    onClick={() =>
+                                      setDraft((prev) => ({
+                                        ...prev,
+                                        enabledMcps: allMcps
+                                          .filter((m) => m.enabled)
+                                          .map((m) => m.id),
+                                      }))
+                                    }
+                                  >
                                     {isVi
-                                      ? `Dọn ${missingMcps.length} mục thiếu`
-                                      : `Clean ${missingMcps.length} missing`}
-                                  </span>
-                                </button>
-                              )}
+                                      ? `Nạp tất cả đang bật (${enabledGlobalMcpsCount})`
+                                      : `Load all enabled (${enabledGlobalMcpsCount})`}
+                                  </button>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    className="btn-link"
+                                    onClick={() => {
+                                      setMcpsChipsExpanded(false);
+                                      setDraft((prev) => ({ ...prev, enabledMcps: [] }));
+                                    }}
+                                  >
+                                    {isVi ? "Bỏ chọn hết" : "Clear all"}
+                                  </button>
+                                )}
+                              </div>
                             </div>
                             {equippedMcpIds.length === 0 ? (
                               <div className="equip-chips-empty">
@@ -1688,7 +1577,7 @@ export function AgentsPage({
                               </div>
                             ) : (
                               <div className="equip-chips-list">
-                                {equippedMcpIds.map((id) => {
+                                {visibleEquippedMcps.map((id) => {
                                   const match = allMcps.find(
                                     (m) => m.id.toLowerCase() === id.toLowerCase(),
                                   );
@@ -1723,6 +1612,21 @@ export function AgentsPage({
                                     </span>
                                   );
                                 })}
+                                {hiddenMcpsCount > 0 && (
+                                  <button
+                                    type="button"
+                                    className="equip-chip-more"
+                                    onClick={() => setMcpsChipsExpanded((prev) => !prev)}
+                                  >
+                                    {mcpsChipsExpanded
+                                      ? isVi
+                                        ? "Thu gọn"
+                                        : "Collapse"
+                                      : isVi
+                                        ? `+${hiddenMcpsCount} nữa`
+                                        : `+${hiddenMcpsCount} more`}
+                                  </button>
+                                )}
                               </div>
                             )}
                           </div>
@@ -1753,7 +1657,12 @@ export function AgentsPage({
                                 {(
                                   [
                                     ["all", isVi ? "Tất cả" : "All"],
-                                    ["enabled", isVi ? "Đang bật" : "Enabled"],
+                                    [
+                                      "selected",
+                                      isVi
+                                        ? `Đã chọn (${equippedMcpIds.length})`
+                                        : `Selected (${equippedMcpIds.length})`,
+                                    ],
                                     ["system", "System MCP"],
                                     ["external", "External MCP"],
                                   ] as Array<[McpSourceFilter, string]>
@@ -1774,9 +1683,13 @@ export function AgentsPage({
                                   className="btn-link"
                                   onClick={() => {
                                     setDraft((prev) => {
-                                      const cur = [...(prev.enabledMcps ?? [])];
+                                      const cur =
+                                        prev.enabledMcps != null
+                                          ? [...prev.enabledMcps]
+                                          : allMcps.filter((m) => m.enabled).map((m) => m.id);
                                       for (const m of filteredMcps) {
                                         if (
+                                          m.enabled &&
                                           !cur.some((x) => x.toLowerCase() === m.id.toLowerCase())
                                         ) {
                                           cur.push(m.id);
@@ -1858,10 +1771,7 @@ export function AgentsPage({
                               </div>
                             )}
                           </div>
-                        </>
-                      )}
-                    </section>
-                  )}
+                  </section>
                 </div>
               )}
 
@@ -1975,8 +1885,8 @@ export function AgentsPage({
                       {isVi ? "Chỉ dẫn chuyên môn (Instructions)" : "Specialist Instructions"}
                     </div>
                     <textarea
-                      className="textarea"
-                      style={{ minHeight: 150, lineHeight: 1.55 }}
+                      className="input"
+                      style={{ width: "100%", minHeight: 150, lineHeight: 1.55, resize: "vertical" }}
                       value={draft.instructions ?? ""}
                       placeholder={
                         isVi
@@ -2224,7 +2134,7 @@ export function AgentsPage({
                       </div>
                     ) : (
                       <textarea
-                        className="textarea mono agents-memory-editor"
+                        className="input mono agents-memory-editor"
                         value={agentMemDraft[agentMemTab]}
                         onChange={(e) =>
                           setAgentMemDraft((prev) => ({

@@ -111,12 +111,13 @@ styles/
 ### 5.2. **Chuyên gia (`AgentsPage`, Master–Detail 2 cột)**
 - **Cột trái (`264px`):** ô tìm kiếm nhanh (lọc chuyên gia + tìm kiếm bộ nhớ FTS5), mục ghim **`Hồ sơ cá nhân (Chung)`** (`profile.md · Tầng 1`), nhóm **`ĐỘI NGŨ (N)`** kèm nút `+ Tạo mới` và thẻ chuyên gia hiển thị Vector Icon Lucide đơn sắc, `@handle`, badge `Mặc định`/`TG` và tóm tắt đồ nghề (`N skill · M MCP`).
 - **Cột phải:** header sticky (`AgentIconPicker`, tên, `@handle`, đường dẫn bộ nhớ, nút **`Mở Chat`**, **`Xóa`** khi còn `> 1`, **`Lưu thay đổi`**) và 3 sub-tab ngang:
-  1. **`Skills & MCP`** (tùy chọn bố cục `Cả hai` / `Chỉ Skills` / `Chỉ MCP`): mỗi card có **Segmented 3 chế độ** (`Kế thừa` / `Chọn lọc` / `Tắt hết`), badge ngân sách prompt Turn 1 (`0 skill` / `≤ 8` Gọn / `> 8` Rút gọn), thanh **Equipped Chips** kèm nút `×` & `Dọn N mục thiếu`, tìm kiếm + lọc nguồn + chọn/bỏ chọn hàng loạt, và danh sách hàng thoáng hiển thị cả mục đang tắt ở Settings kèm cảnh báo **`Đang tắt ở Settings`** + nút `Bật` nhảy tới `Settings`.
+  1. **`Skills & MCP`** (mặc định 2 cột song song `Kỹ năng (Skills)` + `Máy chủ MCP`, khóa cuộn 1 tầng trên màn rộng `> 1080px`): mở thẳng danh sách chọn `.ui-switch` (tương thích `null` = toàn bộ đang bật ở Settings), badge ngân sách prompt Turn 1 (`0 skill` / `≤ 8` Gọn / `> 8` Rút gọn), thanh **Equipped Chips thu gọn tối đa 6 chip** (ưu tiên cảnh báo lên đầu, `+N nữa` / `Thu gọn`, `Bỏ chọn hết`, `Dọn N mục thiếu`), tìm kiếm + pill lọc `Đã chọn (N)` + nguồn + chọn/bỏ chọn hàng loạt, và hiển thị cả mục đang tắt ở Settings kèm cảnh báo **`Đang tắt ở Settings`** + nút `Bật`.
   2. **`Hồ sơ & Hành vi`**: bản sắc, model/effort mặc định, instructions và 4 công tắc `.ui-switch` (`allowExec`, `allowDelegate`, `isDefault`, `telegramDefault`).
   3. **`Bộ nhớ riêng`**: trình xem/sửa `preferences.md` (hoặc `playbook.md`), `notes.md`, `archive.md` + `+ Ghi nhớ nhanh` + phím tắt `⌘S`.
 
-### 5.3. **Lịch chạy (`CronPage`)**
-- Không gian độc lập toàn chiều rộng quản lý lịch chạy tự động (Cron 24/7), giao chuyên gia phụ trách, hỗ trợ `preScript` (Node.js) / `preCommand` / `allowExec` và nhảy thẳng về luồng Chat kết quả (`assistant:cron:<id>`).
+### 5.3. **Lịch chạy (`CronPage`, Master–Detail 2 cột)**
+- **Cột trái (`296px`):** ô tìm kiếm, pill lọc `Tất cả` / `Đang bật` / `Tạm dừng`, nút `+ Tạo mới`, thẻ lịch hiển thị chấm trạng thái, **giải nghĩa thời gian Tiếng Việt tự nhiên**, icon chuyên gia và kênh giao (`Telegram` / `Desktop`).
+- **Cột phải:** 1 header sticky duy nhất (switch bật/tắt trực tiếp, `Chạy ngay`, `Mở Chat`, `Xóa`, `Lưu thay đổi`), dải sức khỏe lần chạy gần nhất / lỗi, và 4 nhóm cấu hình phẳng (`Lịch biểu & Thời gian` kèm preset + giải nghĩa realtime, `Chuyên gia & Kênh giao`, `Nội dung Prompt`, và `Tiền xử lý & Quyền hạn` thu gọn được).
 
 ### 5.4. **Giám sát (`Monitor`)**
 - Hợp nhất các tab **`Dashboard`** (Action Required, KPI, Live Turns, Profiles Health, sự kiện gần nhất), **`Usage`** (tách Chat/Image/TTS), **`Performance`** (`performance.jsonl`) và **`Diagnostics`** (`rp_...` raw vs extracted).
