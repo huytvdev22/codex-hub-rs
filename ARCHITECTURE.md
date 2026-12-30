@@ -1,6 +1,6 @@
 # Kiến Trúc Hệ Thống `codex-hub-rs`
 
-> Tài liệu mô tả kiến trúc chuẩn hiện hành của **`codex-hub-rs`** (`v1.8.22` — 6 Adapters + Desktop Tauri v2 + Image/TTS + Assistant/Telegram + `hub_self`).
+> Tài liệu mô tả kiến trúc chuẩn hiện hành của **`codex-hub-rs`** (`v1.8.23` — 6 Adapters + Desktop Tauri v2 + Image/TTS + Assistant/Telegram + `hub_self`).
 
 ## 1. Triết lý cốt lõi
 

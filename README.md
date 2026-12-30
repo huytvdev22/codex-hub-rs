@@ -1,4 +1,4 @@
-# codex-hub-rs (v1.8.22 — Chuyên gia `@default` tự quản qua `hub_control`, sửa Text-Relay Fan-in & vá triệt để lệch con trỏ mention Windows)
+# codex-hub-rs (v1.8.23 — Vá denylist grep/rg, chống spam async_exec, bắt ảo giác mọi công cụ & sửa hiển thị Markdown/MDX)
 
 Phiên bản **Rust thế hệ mới** của **Codex Hub** — cổng chuyển tiếp OpenAI Responses API cục bộ điều khiển **6 Web AI adapters**, **Image API**, **AI Studio Parallel TTS**, **Desktop Tauri v2 Control Center**, và **Assistant / Telegram in-process** thông qua **Rust CDP** và **Managed Chrome/Edge Multi-Profile**.
 
@@ -33,6 +33,7 @@ Phiên bản **Rust thế hệ mới** của **Codex Hub** — cổng chuyển t
 - [ARCHITECTURE.md](./ARCHITECTURE.md) — Kiến trúc tổng thể, sơ đồ Mermaid, HTTP API contract.
 - [DESIGN.md](./DESIGN.md) — Design Tokens, bố cục Desktop Tauri v2, CLI UX.
 - [docs/plans/ROADMAP.md](./docs/plans/ROADMAP.md) — Lộ trình 6 chặng (6/6 hoàn tất).
+- [docs/releases/v1.8.23.md](./docs/releases/v1.8.23.md) — Release Notes v1.8.23.
 - [docs/releases/v1.8.22.md](./docs/releases/v1.8.22.md) — Release Notes v1.8.22.
 - [docs/releases/v1.8.21.md](./docs/releases/v1.8.21.md) — Release Notes v1.8.21.
 - [docs/releases/v1.8.20.md](./docs/releases/v1.8.20.md) — Release Notes v1.8.20.
