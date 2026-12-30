@@ -99,7 +99,7 @@ styles/
 ## 5. Đặc tả 5 khu vực màn hình chính
 
 ### 5.1. **Chat** *(màn mặc định, luôn giữ mounted để không mất live/SSE)*
-- **Cột trái (ẩn/hiện bằng `⌘B / Ctrl+B`):** tìm kiếm FTS5, nút phễu lọc kênh nguồn (`Desktop` / `Telegram` / `Cron`) gọn cạnh ô tìm kiếm, tạo Draft Chat (`+`), **dải Pill lọc theo Chuyên gia** (`Tất cả` + từng chuyên gia kèm Vector Icon Lucide đơn sắc / monogram tự ăn theo Light/Dark theme), gom nhóm theo Project (hỗ trợ gắn Chuyên gia mặc định qua `ProjectContextMenu`) và danh sách thread hiển thị biểu tượng chuyên gia phụ trách.
+- **Cột trái (ẩn/hiện bằng `⌘B / Ctrl+B`):** tìm kiếm FTS5, nút phễu lọc kênh nguồn (`Desktop` / `Telegram` / `Cron`) gọn cạnh ô tìm kiếm, tạo Draft Chat (`+`), **dải Pill lọc theo Chuyên gia** (`Tất cả` + từng chuyên gia kèm Vector Icon Lucide đơn sắc / monogram tự ăn theo Light/Dark theme), gom nhóm theo Project (hỗ trợ gắn Chuyên gia mặc định qua `ProjectContextMenu`) và danh sách thread hiển thị biểu tượng chuyên gia phụ trách kèm **chấm chưa đọc (`7px`, `--primary`)** khi có phản hồi mới ở nền (cùng badge đếm nhỏ trên icon `Chat` ở Icon Rail và Dock/Taskbar).
 - **Luồng tin nhắn (`max-width: 820px`, lazy load `before_id`):** Assistant phẳng không khung hộp, Unified Stepper Timeline, Markdown đầy đủ (bảng cuộn ngang, copy code, mention chip `@file:L1-L2`).
 - **Composer 1 hàng:** đính kèm ảnh/tệp, **chip chọn Chuyên gia trực tiếp** (hoặc gọi chéo bằng `@handle` ở đầu câu / công cụ `ask_agent`), chọn Model & Thinking theo năng lực backend (`supported_reasoning_levels`), chế độ Temporary/Saved chat, palette `/`, `@`, `$`, hàng đợi `Queue`/`Steer`.
 - **Trích dẫn (`Quote ⌘L`) & Hỏi bên lề (`Side Question ⌘E`):**
@@ -123,7 +123,7 @@ styles/
 - Hợp nhất các tab **`Dashboard`** (Action Required, KPI, Live Turns, Profiles Health, sự kiện gần nhất), **`Usage`** (tách Chat/Image/TTS), **`Performance`** (`performance.jsonl`) và **`Diagnostics`** (`rp_...` raw vs extracted).
 
 ### 5.5. **Settings** *(Master–Detail)*
-- **Ứng dụng:** `Chung`, `Giao diện` (6 màu nhấn, 3 nền, font, cỡ chữ), `Cá nhân hóa`.
+- **Ứng dụng:** `Chung`, `Giao diện` (6 màu nhấn, 3 nền, font, cỡ chữ), `Thông báo` *(tối giản theo chuẩn ChatGPT Desktop: 1 section `Thông báo trên máy tính`, dòng quyền OS phẳng, dropdown `Chỉ khi không tập trung` / `Luôn gửi` / `Tắt`, 3 switch lỗi / lịch Cron / chấm chưa đọc & badge, dropdown âm thanh)*, `Cá nhân hóa`.
 - **AI & Tài khoản:** `Nhà cung cấp AI` (icon `FileOutput`/`FileInput` cỡ `14px` cho Xuất/Nhập `.codexprofiles`, guard chống click nhầm `Show Browser` sau login, chuột phải dòng tài khoản mở `ProfileOverflowMenu`, mục **Điều phối & Failover**), `Trợ lý & Telegram`.
 - **Mở rộng:** `MCP Servers` (3 System MCP: `hub_media`, `hub_web`, **`hub_self`** + External MCP & OAuth2 PKCE + `onContextMenu` blocked), `Skills` (4 tầng ưu tiên + preview Turn 1).
 - **Hệ thống:** `Gateway & Hiệu năng`, `Trình duyệt & Nâng cao`, `Tích hợp & Codex`, `Cập nhật`.

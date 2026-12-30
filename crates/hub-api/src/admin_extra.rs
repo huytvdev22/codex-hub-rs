@@ -4,8 +4,8 @@
 use crate::schema::{
     hub_error_to_http, AdminActionResponse, BrowsersListResponse, CreateProfileRequest,
     DetectedBrowserDto, DiagnosticEntryDto, DiagnosticsListResponse, HubSettingsDto,
-    LowResourceDto, OpenAiErrorEnvelope, PerformanceEntryDto, PerformanceListResponse,
-    ProfileItemDto, ProfilesListResponse, WindowModeRequest,
+    LowResourceDto, NotificationSettingsDto, OpenAiErrorEnvelope, PerformanceEntryDto,
+    PerformanceListResponse, ProfileItemDto, ProfilesListResponse, WindowModeRequest,
 };
 use crate::ApiAppState;
 use axum::extract::{Path, Query, State};
@@ -16,7 +16,10 @@ use hub_browser_host::{
     is_active_blocked_record, is_active_signed_out_record, CftPlatform, LimitStatus, LimitStore,
     ProfileAuthStatus, ProfileLimitRecord, ProfileMeta, ProfileStore,
 };
-use hub_core::{BrowserWindowMode, HubConfig, HubError, ProviderId};
+use hub_core::{
+    BrowserWindowMode, HubConfig, HubError, NotificationCompletionMode, NotificationSoundMode,
+    ProviderId,
+};
 use hub_turn_engine::TurnTraceRecord;
 use serde::Deserialize;
 use std::fs;
@@ -586,8 +589,31 @@ pub async fn admin_update_settings(
         .min(cfg.low_resource.max_total_tabs);
     cfg.low_resource.min_free_ram_mb = req.low_resource.min_free_ram_mb.max(256);
 
+    let Some(completion_mode) =
+        NotificationCompletionMode::from_slug(&req.notifications.completion_mode)
+    else {
+        return error_response(&HubError::InvalidRequest(format!(
+            "notifications.completionMode '{}' không hợp lệ (dùng 'unfocused', 'always' hoặc 'never')",
+            req.notifications.completion_mode
+        )));
+    };
+    let Some(sound_mode) = NotificationSoundMode::from_slug(&req.notifications.sound) else {
+        return error_response(&HubError::InvalidRequest(format!(
+            "notifications.sound '{}' không hợp lệ (dùng 'default' hoặc 'none')",
+            req.notifications.sound
+        )));
+    };
+    cfg.notifications.completion_mode = completion_mode;
+    cfg.notifications.on_error_or_alert = req.notifications.on_error_or_alert;
+    cfg.notifications.on_cron_complete = req.notifications.on_cron_complete;
+    cfg.notifications.unread_badge = req.notifications.unread_badge;
+    cfg.notifications.sound = sound_mode;
+
     match cfg.save(&state.hub_home) {
         Ok(_) => {
+            state
+                .assistant
+                .broadcast_notifications_updated(&cfg.notifications);
             state
                 .engine
                 .set_window_mode(if cfg.show_browser_during_turns {
@@ -708,6 +734,13 @@ fn to_settings_dto(cfg: &HubConfig) -> HubSettingsDto {
         disable_codex_auto_compact: cfg.disable_codex_auto_compact,
         max_concurrent_turns_per_profile: cfg.max_concurrent_turns_per_profile.clamp(1, 4),
         browser_engine: cfg.browser_engine.as_slug().to_string(),
+        notifications: NotificationSettingsDto {
+            completion_mode: cfg.notifications.completion_mode.as_slug().to_string(),
+            on_error_or_alert: cfg.notifications.on_error_or_alert,
+            on_cron_complete: cfg.notifications.on_cron_complete,
+            unread_badge: cfg.notifications.unread_badge,
+            sound: cfg.notifications.sound.as_slug().to_string(),
+        },
     }
 }
 

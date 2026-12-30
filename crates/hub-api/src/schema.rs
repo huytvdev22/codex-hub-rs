@@ -458,6 +458,41 @@ pub struct LowResourceDto {
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
+pub struct NotificationSettingsDto {
+    #[serde(default = "default_notification_completion_dto")]
+    pub completion_mode: String,
+    #[serde(default = "default_true_dto")]
+    pub on_error_or_alert: bool,
+    #[serde(default = "default_true_dto")]
+    pub on_cron_complete: bool,
+    #[serde(default = "default_true_dto")]
+    pub unread_badge: bool,
+    #[serde(default = "default_notification_sound_dto")]
+    pub sound: String,
+}
+
+impl Default for NotificationSettingsDto {
+    fn default() -> Self {
+        Self {
+            completion_mode: default_notification_completion_dto(),
+            on_error_or_alert: true,
+            on_cron_complete: true,
+            unread_badge: true,
+            sound: default_notification_sound_dto(),
+        }
+    }
+}
+
+fn default_notification_completion_dto() -> String {
+    "unfocused".to_string()
+}
+
+fn default_notification_sound_dto() -> String {
+    "default".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
 pub struct HubSettingsDto {
     pub host: String,
     pub port: u16,
@@ -484,6 +519,9 @@ pub struct HubSettingsDto {
     /// Chế độ chọn engine trình duyệt (`auto` | `webview` | `chrome`).
     #[serde(default = "default_browser_engine_dto")]
     pub browser_engine: String,
+    /// Cấu hình thông báo Desktop tối giản.
+    #[serde(default)]
+    pub notifications: NotificationSettingsDto,
 }
 
 fn default_true_dto() -> bool {

@@ -1433,10 +1433,15 @@ pub enum AssistantRealtimeEvent {
         turn_id: String,
         source: String,
         ok: bool,
+        #[serde(default)]
+        cancelled: bool,
         #[serde(rename = "assistantMessage", skip_serializing_if = "Option::is_none")]
         assistant_message: Option<AssistantMessageRecord>,
         #[serde(skip_serializing_if = "Option::is_none")]
         error: Option<String>,
+    },
+    NotificationsUpdated {
+        notifications: hub_core::NotificationConfig,
     },
     AsyncJobUpdated {
         job: AsyncJobRecord,
@@ -1646,8 +1651,38 @@ impl ActiveTurnGuard {
             turn_id: self.turn_id.clone(),
             source: self.source.clone(),
             ok: true,
+            cancelled: false,
             assistant_message,
             error: None,
+        });
+    }
+
+    fn finish_err(
+        &mut self,
+        error: String,
+        cancelled: bool,
+        assistant_message: Option<AssistantMessageRecord>,
+    ) {
+        if self.finished {
+            return;
+        }
+        self.finished = true;
+        if let Ok(mut guard) = self.active_turns.lock() {
+            if guard
+                .get(&self.thread_id)
+                .is_some_and(|s| s.turn_id == self.turn_id)
+            {
+                guard.remove(&self.thread_id);
+            }
+        }
+        let _ = self.realtime_tx.send(AssistantRealtimeEvent::TurnFinished {
+            thread_id: self.thread_id.clone(),
+            turn_id: self.turn_id.clone(),
+            source: self.source.clone(),
+            ok: false,
+            cancelled,
+            assistant_message,
+            error: Some(error),
         });
     }
 }
@@ -1670,6 +1705,7 @@ impl Drop for ActiveTurnGuard {
             turn_id: self.turn_id.clone(),
             source: self.source.clone(),
             ok: false,
+            cancelled: false,
             assistant_message: None,
             error: Some("Lượt xử lý đã kết thúc hoặc bị hủy.".to_string()),
         });
@@ -2249,6 +2285,26 @@ impl AssistantService {
     /// Phát một sự kiện realtime tùy ý (ví dụ đồng bộ giao diện Desktop tức thì qua SSE).
     pub fn emit_realtime_event(&self, ev: AssistantRealtimeEvent) {
         let _ = self.realtime_tx.send(ev);
+    }
+
+    /// Phát sự kiện cập nhật cấu hình thông báo Desktop realtime (cho cả Tauri Rust & UI).
+    pub fn broadcast_notifications_updated(&self, cfg: &hub_core::NotificationConfig) {
+        let _ = self
+            .realtime_tx
+            .send(AssistantRealtimeEvent::NotificationsUpdated {
+                notifications: cfg.clone(),
+            });
+    }
+
+    /// Lấy tiêu đề hiển thị của một thread để dựng tiêu đề thông báo Desktop.
+    pub fn get_thread_title(&self, thread_id: &str) -> Option<String> {
+        self.store
+            .as_ref()?
+            .get_thread(thread_id)
+            .ok()
+            .flatten()
+            .map(|t| t.title.trim().to_string())
+            .filter(|s| !s.is_empty())
     }
 
     /// Trả về snapshot các lượt Assistant đang chạy để client vừa mở app đồng bộ ngay lập tức.
@@ -3522,7 +3578,7 @@ impl AssistantService {
             .filter(|s| !s.is_empty())
             .map(str::to_string);
         let user_message_id = user_message_record.as_ref().map(|r| r.id);
-        let turn_guard = if opts.ephemeral_subturn {
+        let mut turn_guard = if opts.ephemeral_subturn {
             ActiveTurnGuard::noop(self.active_turns.clone(), self.realtime_tx.clone())
         } else {
             ActiveTurnGuard::start(
@@ -3695,6 +3751,7 @@ impl AssistantService {
                         || !collected_assistant_atts.is_empty();
                     // Lưu lại thông báo dừng chủ động (hoặc tiến độ tool/steps dở dang) vào SQLite
                     // để UI luôn hiển thị rõ "Bạn đã dừng câu trả lời." kể cả sau khi tải lại thread.
+                    let mut saved_partial_msg: Option<AssistantMessageRecord> = None;
                     if !opts.ephemeral_subturn && (is_cancel || has_partial) {
                         let partial_changed_files = if !tool_events.is_empty() {
                             git_snap_before.as_ref().and_then(|before| {
@@ -3783,8 +3840,10 @@ impl AssistantService {
                                     &edge_refs,
                                 );
                             }
+                            saved_partial_msg = saved_msg;
                         }
                     }
+                    turn_guard.finish_err(err.to_string(), is_cancel, saved_partial_msg);
                     return Err(err);
                 }
             };

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { listen } from "@tauri-apps/api/event";
 import {
   Activity,
   AlertTriangle,
@@ -17,9 +18,12 @@ import { WindowControls } from "./components/WindowControls";
 import {
   getApiBaseUrl,
   getGatewayInfo,
+  getUnreadThreads,
   HealthzResponse,
   hubApi,
+  NotificationSettings,
   openExternalUrl,
+  setActiveChatContext,
   UiState,
   UiStateUpdatedRealtimeEvent,
 } from "./lib/api";
@@ -84,6 +88,13 @@ function AppShell() {
     setRoute("settings");
   }, []);
   const [chatBusy, setChatBusy] = useState(false);
+  const [activeChatThreadId, setActiveChatThreadId] = useState<string | null>(null);
+  const [unreadThreadIds, setUnreadThreadIds] = useState<string[]>([]);
+  const [unreadBadgeEnabled, setUnreadBadgeEnabled] = useState(true);
+  const routeRef = useRef<Route>(route);
+  routeRef.current = route;
+  const activeChatThreadIdRef = useRef<string | null>(activeChatThreadId);
+  activeChatThreadIdRef.current = activeChatThreadId;
   const [chatDeepLinkThreadId, setChatDeepLinkThreadId] = useState<string | null>(null);
   const [chatDeepLinkAgentId, setChatDeepLinkAgentId] = useState<string | null>(null);
   const [agentsDeepLink, setAgentsDeepLink] = useState<AgentsDeepLink | null>(null);
@@ -343,6 +354,71 @@ function AppShell() {
     };
   }, [setLang]);
 
+  // Đồng bộ trạng thái unread threads từ tầng Rust + cờ unreadBadge từ HubConfig/SSE.
+  useEffect(() => {
+    let cancelled = false;
+    void hubApi
+      .getSettings()
+      .then((s) => {
+        if (!cancelled && typeof s.notifications?.unreadBadge === "boolean") {
+          setUnreadBadgeEnabled(s.notifications.unreadBadge);
+        }
+      })
+      .catch(() => undefined);
+    void getUnreadThreads().then((ids) => {
+      if (!cancelled && Array.isArray(ids)) {
+        setUnreadThreadIds(ids);
+      }
+    });
+
+    const onNotiCfg = (ev: Event) => {
+      const detail = (ev as CustomEvent<NotificationSettings>).detail;
+      if (detail && typeof detail.unreadBadge === "boolean") {
+        setUnreadBadgeEnabled(detail.unreadBadge);
+      }
+    };
+    window.addEventListener("codex-hub:notifications-updated", onNotiCfg);
+
+    let unlisten: (() => void) | null = null;
+    void listen<string[]>("notifications-unread-changed", (event) => {
+      if (!cancelled && Array.isArray(event.payload)) {
+        setUnreadThreadIds(event.payload);
+      }
+    })
+      .then((fn) => {
+        if (cancelled) fn();
+        else unlisten = fn;
+      })
+      .catch(() => undefined);
+
+    const onFocus = () => {
+      void setActiveChatContext(routeRef.current, activeChatThreadIdRef.current, true).then(
+        (ids) => {
+          if (!cancelled && Array.isArray(ids)) setUnreadThreadIds(ids);
+        },
+      );
+    };
+    const onBlur = () => {
+      void setActiveChatContext(routeRef.current, activeChatThreadIdRef.current, false);
+    };
+    window.addEventListener("focus", onFocus);
+    window.addEventListener("blur", onBlur);
+
+    return () => {
+      cancelled = true;
+      window.removeEventListener("codex-hub:notifications-updated", onNotiCfg);
+      window.removeEventListener("focus", onFocus);
+      window.removeEventListener("blur", onBlur);
+      if (unlisten) unlisten();
+    };
+  }, []);
+
+  useEffect(() => {
+    void setActiveChatContext(route, activeChatThreadId, document.hasFocus()).then((ids) => {
+      if (Array.isArray(ids)) setUnreadThreadIds(ids);
+    });
+  }, [route, activeChatThreadId]);
+
   const handleLangChange = (nextLang: Lang) => {
     setLang(nextLang);
     persistUiState({ ...uiState, language: nextLang }, true);
@@ -446,18 +522,27 @@ function AppShell() {
                 type="button"
                 className={`rail-btn ${route === item.id ? "active" : ""}`}
                 title={
-                  item.id === "chat" && chatBusy && route !== "chat"
-                    ? `${item.label} (${lang === "vi" ? "đang chạy nền" : "running in background"})`
-                    : item.label
+                  item.id === "chat" && route !== "chat" && unreadBadgeEnabled && unreadThreadIds.length > 0
+                    ? `${item.label} (${unreadThreadIds.length} ${t("settings.notifications.unread")})`
+                    : item.id === "chat" && chatBusy && route !== "chat"
+                      ? `${item.label} (${lang === "vi" ? "đang chạy nền" : "running in background"})`
+                      : item.label
                 }
                 aria-label={item.label}
                 aria-current={route === item.id ? "page" : undefined}
                 onClick={() => setRoute(item.id)}
               >
                 {item.icon}
-                {item.id === "chat" && chatBusy && route !== "chat" && (
+                {item.id === "chat" &&
+                route !== "chat" &&
+                unreadBadgeEnabled &&
+                unreadThreadIds.length > 0 ? (
+                  <span className="rail-unread-pill" aria-hidden="true">
+                    {unreadThreadIds.length > 9 ? "9+" : unreadThreadIds.length}
+                  </span>
+                ) : item.id === "chat" && chatBusy && route !== "chat" ? (
                   <span className="rail-live-dot" aria-hidden="true" />
-                )}
+                ) : null}
               </button>
             ))}
           </nav>
@@ -513,6 +598,8 @@ function AppShell() {
               onConsumeInitialAgent={consumeChatAgentDeepLink}
               onNavigateAssistantTab={openAssistantTab}
               onBusyChange={setChatBusy}
+              onActiveThreadChange={setActiveChatThreadId}
+              unreadThreadIds={unreadBadgeEnabled ? unreadThreadIds : []}
               notify={notify}
             />
           </div>

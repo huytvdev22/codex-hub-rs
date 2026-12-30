@@ -199,6 +199,45 @@
   border-bottom: 1px solid var(--border-light);
 }
 
+.settings-section-label-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.settings-inline-pill-btn {
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--text-secondary);
+  height: 26px;
+  padding: 0 10px;
+  border-radius: var(--radius-round);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition:
+    background var(--duration-micro) var(--ease-enter),
+    color var(--duration-micro) var(--ease-enter),
+    border-color var(--duration-micro) var(--ease-enter);
+}
+
+.settings-inline-pill-btn:hover:not(:disabled) {
+  background: var(--bg-control-hover);
+  color: var(--text-primary);
+  border-color: var(--border-heavy);
+}
+
+.settings-inline-pill-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.settings-noti-options.is-muted {
+  opacity: 0.42;
+  pointer-events: none;
+}
+
 .settings-row {
   display: flex;
   align-items: center;

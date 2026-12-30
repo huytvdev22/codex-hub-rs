@@ -2,7 +2,10 @@
 //! Khi đóng cửa sổ chính xuống System Tray, hủy cửa sổ WebView chính để giải phóng RAM WebKit helper
 //! trong khi giữ nguyên Axum Gateway, `HybridDesktopHost` và `TelegramBridge` hoạt động 100%.
 
+mod notifications;
 mod webview_host;
+
+use notifications::DesktopNotificationManager;
 
 use adapter_ai_studio::AiStudioAdapter;
 use adapter_chatgpt::ChatGptAdapter;
@@ -51,8 +54,58 @@ struct DesktopRuntimeState {
     startup_error: Arc<std::sync::Mutex<Option<String>>>,
     browser_host: Arc<dyn ManagedBrowserController>,
     telegram: Arc<TelegramBridge>,
+    notifications: Arc<DesktopNotificationManager>,
     shutdown_tx: watch::Sender<bool>,
     quit_requested: Arc<AtomicBool>,
+}
+
+#[tauri::command]
+fn get_notification_permission(app: tauri::AppHandle) -> String {
+    notifications::check_permission(&app)
+}
+
+#[tauri::command]
+fn request_notification_permission(app: tauri::AppHandle) -> String {
+    notifications::ask_permission(&app)
+}
+
+#[tauri::command]
+fn open_notification_system_settings() -> Result<(), String> {
+    notifications::open_system_notification_settings()
+}
+
+#[tauri::command]
+fn send_test_notification(
+    app: tauri::AppHandle,
+    state: State<'_, DesktopRuntimeState>,
+) -> Result<(), String> {
+    let cfg = state.notifications.config_snapshot();
+    notifications::dispatch_os_notification(
+        &app,
+        "Codex Hub",
+        "Thông báo thử nghiệm: bạn sẽ nhận được cảnh báo khi trả lời xong.",
+        cfg.sound,
+    )
+}
+
+#[tauri::command]
+fn set_active_chat_context(
+    app: tauri::AppHandle,
+    state: State<'_, DesktopRuntimeState>,
+    route: String,
+    thread_id: Option<String>,
+    focused: Option<bool>,
+) -> Vec<String> {
+    let unread = state
+        .notifications
+        .set_active_context(&route, thread_id, focused);
+    notifications::sync_badge_and_emit(&app, &state.notifications, &unread);
+    unread
+}
+
+#[tauri::command]
+fn get_unread_threads(state: State<'_, DesktopRuntimeState>) -> Vec<String> {
+    state.notifications.unread_snapshot()
 }
 
 #[tauri::command]
@@ -389,12 +442,30 @@ fn configure_main_window_chrome(win: &tauri::WebviewWindow) {
     let _ = win;
 }
 
+fn sync_main_window_focus_listener(app_handle: &tauri::AppHandle, win: &tauri::WebviewWindow) {
+    let handle = app_handle.clone();
+    win.on_window_event(move |event| {
+        if let tauri::WindowEvent::Focused(focused) = event {
+            if let Some(st) = handle.try_state::<DesktopRuntimeState>() {
+                let (changed, unread) = st.notifications.set_window_focused(*focused);
+                if changed || *focused {
+                    notifications::sync_badge_and_emit(&handle, &st.notifications, &unread);
+                }
+            }
+        }
+    });
+}
+
 fn open_or_recreate_main_window(app_handle: &tauri::AppHandle) {
     if let Some(win) = app_handle.get_webview_window("main") {
         configure_main_window_chrome(&win);
         let _ = win.unminimize();
         let _ = win.show();
         let _ = win.set_focus();
+        if let Some(st) = app_handle.try_state::<DesktopRuntimeState>() {
+            let unread = st.notifications.unread_snapshot();
+            notifications::sync_badge_and_emit(app_handle, &st.notifications, &unread);
+        }
         return;
     }
     let built = match app_handle.config().app.windows.first() {
@@ -416,9 +487,14 @@ fn open_or_recreate_main_window(app_handle: &tauri::AppHandle) {
     };
     if let Ok(win) = built {
         configure_main_window_chrome(&win);
+        sync_main_window_focus_listener(app_handle, &win);
         let _ = win.unminimize();
         let _ = win.show();
         let _ = win.set_focus();
+        if let Some(st) = app_handle.try_state::<DesktopRuntimeState>() {
+            let unread = st.notifications.unread_snapshot();
+            notifications::sync_badge_and_emit(app_handle, &st.notifications, &unread);
+        }
     }
 }
 
@@ -430,12 +506,19 @@ pub fn run() {
                 open_or_recreate_main_window(&app_handle);
             });
         }))
+        .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .invoke_handler(tauri::generate_handler![
             get_gateway_info,
             pick_project_folder,
-            export_profiles_with_save_dialog
+            export_profiles_with_save_dialog,
+            get_notification_permission,
+            request_notification_permission,
+            open_notification_system_settings,
+            send_test_notification,
+            set_active_chat_context,
+            get_unread_threads
         ])
         .setup(move |app| {
             // Khởi tạo runtime sau khi single-instance plugin xác nhận đây là tiến trình duy nhất,
@@ -549,6 +632,9 @@ pub fn run() {
                 started_at: std::time::Instant::now(),
             };
 
+            let notifications_mgr = Arc::new(DesktopNotificationManager::new(
+                config.notifications.clone(),
+            ));
             let quit_requested = Arc::new(AtomicBool::new(false));
             let server_shutdown_tx = shutdown_tx.clone();
             let runtime_state = DesktopRuntimeState {
@@ -556,6 +642,7 @@ pub fn run() {
                 startup_error: startup_error.clone(),
                 browser_host: controller.clone(),
                 telegram: telegram.clone(),
+                notifications: notifications_mgr.clone(),
                 shutdown_tx,
                 quit_requested: quit_requested.clone(),
             };
@@ -565,6 +652,7 @@ pub fn run() {
             let server_wv = webview_host;
             let server_chrome = chrome_host;
             let server_tg = telegram;
+            let server_noti = notifications_mgr;
             let server_quit = quit_requested;
             let server_err = startup_error;
 
@@ -572,6 +660,7 @@ pub fn run() {
             server_wv.attach_app_handle(app.handle().clone());
             if let Some(main_win) = app.get_webview_window("main") {
                 configure_main_window_chrome(&main_win);
+                sync_main_window_focus_listener(app.handle(), &main_win);
             }
 
             let handle_for_exit = app.handle().clone();
@@ -656,6 +745,12 @@ pub fn run() {
                     let scheduler_asst = app_state.assistant.clone();
                     scheduler_asst.set_delivery_sink(Some(server_tg.clone()));
                     scheduler_asst.start_scheduler(Some(server_tg.clone()));
+                    notifications::spawn_notification_listener(
+                        handle_for_emit.clone(),
+                        scheduler_asst.clone(),
+                        server_noti,
+                        shutdown_rx.clone(),
+                    );
                     if let Ok(tg_cfg) = server_tg.get_config() {
                         if tg_cfg.enabled && !tg_cfg.bot_token.trim().is_empty() {
                             if let Err(err) = server_tg.start() {

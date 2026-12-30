@@ -1,6 +1,7 @@
 import { ReactNode, useEffect, useMemo, useState } from "react";
 import {
   ArrowLeft,
+  Bell,
   Bot,
   Check,
   ChevronDown,
@@ -31,11 +32,19 @@ import {
 import { relaunch } from "@tauri-apps/plugin-process";
 import { check as checkTauriUpdate } from "@tauri-apps/plugin-updater";
 import {
+  DEFAULT_NOTIFICATION_SETTINGS,
   DoctorReport,
+  getNotificationPermission,
   HealthzResponse,
   hubApi,
   HubSettings,
   ModelItem,
+  NotificationCompletionMode,
+  NotificationSettings,
+  NotificationSoundMode,
+  openNotificationSystemSettings,
+  requestNotificationPermission,
+  sendTestNotification,
   StorageReport,
   UiState,
   UpdateCheckResult,
@@ -58,6 +67,7 @@ import { ProvidersPage } from "./ProvidersPage";
 export type SettingsSectionId =
   | "general"
   | "appearance"
+  | "notifications"
   | "personalization"
   | "providers"
   | "profiles"
@@ -154,6 +164,14 @@ const SEARCH_INDEX: SearchIndexEntry[] = [
     descVi: "System, Sans, Mono · Gọn, Mặc định, Thoải mái",
     descEn: "System, Sans, Mono · Compact, Default, Comfortable",
     keywords: "font size text co chu phong chu mono",
+  },
+  {
+    section: "notifications",
+    titleVi: "Thông báo trên máy tính",
+    titleEn: "Desktop notifications",
+    descVi: "Thông báo khi trả lời xong, lỗi, lịch chạy tự động, âm thanh & huy hiệu",
+    descEn: "Turn completion, error alerts, scheduled jobs, sound & unread badge",
+    keywords: "notification noti thong bao desktop banner sound am thanh badge unread dock cron",
   },
   {
     section: "gateway",
@@ -477,6 +495,52 @@ export function SettingsPage({
   const [installingUpdate, setInstallingUpdate] = useState(false);
   const [downloadPct, setDownloadPct] = useState<number | null>(null);
   const [saving, setSaving] = useState(false);
+  const [notiPermission, setNotiPermission] = useState<"granted" | "denied" | "prompt" | "unknown">("unknown");
+  const [notiTesting, setNotiTesting] = useState(false);
+
+  const refreshNotiPermission = async () => {
+    setNotiPermission(await getNotificationPermission());
+  };
+
+  useEffect(() => {
+    void refreshNotiPermission();
+    const onFocus = () => void refreshNotiPermission();
+    const onNotiUpdated = (ev: Event) => {
+      const detail = (ev as CustomEvent<NotificationSettings>).detail;
+      if (!detail) return;
+      setSettings((prev) => (prev ? { ...prev, notifications: detail } : prev));
+      setSavedSettings((prev) => (prev ? { ...prev, notifications: detail } : prev));
+    };
+    window.addEventListener("focus", onFocus);
+    window.addEventListener("codex-hub:notifications-updated", onNotiUpdated);
+    return () => {
+      window.removeEventListener("focus", onFocus);
+      window.removeEventListener("codex-hub:notifications-updated", onNotiUpdated);
+    };
+  }, []);
+
+  const currentNoti: NotificationSettings = useMemo(
+    () => ({
+      ...DEFAULT_NOTIFICATION_SETTINGS,
+      ...(settings?.notifications ?? {}),
+    }),
+    [settings?.notifications],
+  );
+
+  const saveNotificationsPatch = async (patch: Partial<NotificationSettings>) => {
+    if (!settings) return;
+    const nextNoti: NotificationSettings = { ...currentNoti, ...patch };
+    const nextSettings: HubSettings = { ...settings, notifications: nextNoti };
+    setSettings(nextSettings);
+    try {
+      const saved = await hubApi.saveSettings(nextSettings);
+      setSettings(saved);
+      setSavedSettings(saved);
+    } catch (e) {
+      setSettings(settings);
+      notify(t("settings.saveErr").replace("{e}", (e as Error).message));
+    }
+  };
 
   const load = async () => {
     try {
@@ -586,6 +650,7 @@ export function SettingsPage({
       items: [
         { id: "general", label: t("settings.nav.general"), icon: <SlidersHorizontal size={15} /> },
         { id: "appearance", label: t("settings.nav.appearance"), icon: <Palette size={15} /> },
+        { id: "notifications", label: t("settings.nav.notifications"), icon: <Bell size={15} /> },
         {
           id: "personalization",
           label: t("settings.nav.personalization"),
@@ -621,6 +686,7 @@ export function SettingsPage({
   const sectionLabelMap: Record<SettingsSectionId, string> = {
     general: t("settings.nav.general"),
     appearance: t("settings.nav.appearance"),
+    notifications: t("settings.nav.notifications"),
     personalization: t("settings.nav.personalization"),
     providers: t("settings.nav.providers"),
     profiles: t("settings.nav.providers"),
@@ -888,6 +954,178 @@ export function SettingsPage({
                     </SettingRow>
                     <SettingRow title={t("settings.shortcutSlash")}>
                       <span className="settings-kbd">/</span>
+                    </SettingRow>
+                  </div>
+                </div>
+              </>
+            )}
+
+            {/* 2. Giao diện (Appearance) */}
+            {activeSection === "notifications" && (
+              <>
+                <div className="settings-page-head">
+                  <h1 className="settings-page-title">{t("settings.nav.notifications")}</h1>
+                  <p className="settings-page-desc">{t("settings.notifications.desc")}</p>
+                </div>
+
+                <div className="settings-section">
+                  <div className="settings-section-label settings-section-label-row">
+                    <span>{t("settings.notifications.sectionDesktop")}</span>
+                    {notiPermission !== "denied" && notiPermission !== "prompt" && (
+                      <button
+                        type="button"
+                        className="settings-inline-pill-btn"
+                        disabled={notiTesting}
+                        onClick={async () => {
+                          setNotiTesting(true);
+                          try {
+                            await sendTestNotification();
+                            notify(t("settings.notifications.testSent"));
+                          } catch (e) {
+                            notify(
+                              t("settings.notifications.testErr").replace(
+                                "{e}",
+                                (e as Error).message,
+                              ),
+                            );
+                          } finally {
+                            setNotiTesting(false);
+                          }
+                        }}
+                      >
+                        {t("settings.notifications.test")}
+                      </button>
+                    )}
+                  </div>
+
+                  {(notiPermission === "denied" || notiPermission === "prompt") && (
+                    <SettingRow
+                      title={t("settings.notifications.offTitle")}
+                      desc={t("settings.notifications.offDesc")}
+                    >
+                      {notiPermission === "prompt" ? (
+                        <button
+                          type="button"
+                          className="btn"
+                          onClick={async () => {
+                            const next = await requestNotificationPermission();
+                            setNotiPermission(next);
+                          }}
+                        >
+                          {t("settings.notifications.allowBtn")}
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          className="btn"
+                          onClick={async () => {
+                            try {
+                              await openNotificationSystemSettings();
+                            } catch (e) {
+                              notify(
+                                t("settings.notifications.openSystemSettingsErr").replace(
+                                  "{e}",
+                                  (e as Error).message,
+                                ),
+                              );
+                            }
+                          }}
+                        >
+                          {t("settings.notifications.openSystemSettings")}
+                        </button>
+                      )}
+                    </SettingRow>
+                  )}
+
+                  <div
+                    className={`settings-noti-options ${
+                      notiPermission === "denied" || notiPermission === "prompt" ? "is-muted" : ""
+                    }`}
+                  >
+                    <SettingRow
+                      title={t("settings.notifications.completionTitle")}
+                      desc={t("settings.notifications.completionDesc")}
+                    >
+                      <select
+                        className="select settings-control-select"
+                        value={currentNoti.completionMode}
+                        onChange={(e) =>
+                          void saveNotificationsPatch({
+                            completionMode: e.target.value as NotificationCompletionMode,
+                          })
+                        }
+                      >
+                        <option value="unfocused">
+                          {t("settings.notifications.completionUnfocused")}
+                        </option>
+                        <option value="always">
+                          {t("settings.notifications.completionAlways")}
+                        </option>
+                        <option value="never">
+                          {t("settings.notifications.completionNever")}
+                        </option>
+                      </select>
+                    </SettingRow>
+
+                    <SettingRow
+                      title={t("settings.notifications.errorsTitle")}
+                      desc={t("settings.notifications.errorsDesc")}
+                    >
+                      <ToggleSwitch
+                        checked={currentNoti.onErrorOrAlert}
+                        label={t("settings.notifications.errorsTitle")}
+                        onChange={(next) =>
+                          void saveNotificationsPatch({ onErrorOrAlert: next })
+                        }
+                      />
+                    </SettingRow>
+
+                    <SettingRow
+                      title={t("settings.notifications.cronTitle")}
+                      desc={t("settings.notifications.cronDesc")}
+                    >
+                      <ToggleSwitch
+                        checked={currentNoti.onCronComplete}
+                        label={t("settings.notifications.cronTitle")}
+                        onChange={(next) =>
+                          void saveNotificationsPatch({ onCronComplete: next })
+                        }
+                      />
+                    </SettingRow>
+
+                    <SettingRow
+                      title={t("settings.notifications.badgeTitle")}
+                      desc={t("settings.notifications.badgeDesc")}
+                    >
+                      <ToggleSwitch
+                        checked={currentNoti.unreadBadge}
+                        label={t("settings.notifications.badgeTitle")}
+                        onChange={(next) =>
+                          void saveNotificationsPatch({ unreadBadge: next })
+                        }
+                      />
+                    </SettingRow>
+
+                    <SettingRow
+                      title={t("settings.notifications.soundTitle")}
+                      desc={t("settings.notifications.soundDesc")}
+                    >
+                      <select
+                        className="select settings-control-select"
+                        value={currentNoti.sound}
+                        onChange={(e) =>
+                          void saveNotificationsPatch({
+                            sound: e.target.value as NotificationSoundMode,
+                          })
+                        }
+                      >
+                        <option value="default">
+                          {t("settings.notifications.soundDefault")}
+                        </option>
+                        <option value="none">
+                          {t("settings.notifications.soundNone")}
+                        </option>
+                      </select>
                     </SettingRow>
                   </div>
                 </div>

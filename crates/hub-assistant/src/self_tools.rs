@@ -15,6 +15,7 @@ use hub_codex_integration::{
 use hub_core::{
     normalize_accent_color, normalize_font_preset, normalize_font_scale, normalize_surface_preset,
     normalize_theme_mode, BrowserEngineMode, BrowserWindowMode, HubConfig,
+    NotificationCompletionMode, NotificationSoundMode,
 };
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -151,7 +152,7 @@ impl HubSelfBuiltinTools {
                             "skills": format!("{skills_enabled}/{skills_total}"),
                         }
                     },
-                    "topics": ["overview", "protocol", "appearance", "agents", "mcp", "skills", "settings", "automation", "troubleshooting"],
+                    "topics": ["overview", "protocol", "appearance", "notifications", "agents", "mcp", "skills", "settings", "automation", "troubleshooting"],
                     "quickSamples": [
                         "[[CALL]]{\"name\":\"hub_control\",\"arguments\":{\"action\":\"get_status\"}}[[/CALL]]",
                         "[[CALL]]{\"name\":\"hub_control\",\"arguments\":{\"action\":\"set_appearance\",\"themeMode\":\"dark\",\"accent\":\"blue\"}}[[/CALL]]",
@@ -254,7 +255,24 @@ impl HubSelfBuiltinTools {
                     "browserEngine": cfg.browser_engine.as_slug(),
                 },
                 "allowedBrowserEngines": ["webview", "auto", "chrome"],
+                "notifications": cfg.notifications,
                 "sample": "[[CALL]]{\"name\":\"hub_control\",\"arguments\":{\"action\":\"update_settings\",\"useSavedChats\":false,\"showBrowserDuringTurns\":true}}[[/CALL]]"
+            }),
+            "notifications" => json!({
+                "topic": "notifications",
+                "current": cfg.notifications,
+                "allowedValues": {
+                    "completionMode": ["unfocused", "always", "never"],
+                    "onErrorOrAlert": [true, false],
+                    "onCronComplete": [true, false],
+                    "unreadBadge": [true, false],
+                    "sound": ["default", "none"]
+                },
+                "sync": "Tự lưu vào ~/.codex-hub/config.json và đồng bộ realtime tới Desktop Notification Dispatcher (Rust) & UI qua SSE (notifications_updated).",
+                "samples": [
+                    "[[CALL]]{\"name\":\"hub_control\",\"arguments\":{\"action\":\"set_notifications\",\"completionMode\":\"always\"}}[[/CALL]]",
+                    "[[CALL]]{\"name\":\"hub_control\",\"arguments\":{\"action\":\"set_notifications\",\"sound\":\"none\"}}[[/CALL]]"
+                ]
             }),
             "automation" => json!({
                 "topic": "automation",
@@ -325,6 +343,7 @@ impl HubSelfBuiltinTools {
         let is_write_action = matches!(
             action.as_str(),
             "set_appearance"
+                | "set_notifications"
                 | "update_settings"
                 | "toggle_mcp"
                 | "set_mcp_policy"
@@ -394,6 +413,7 @@ impl HubSelfBuiltinTools {
                         "port": cfg.port,
                     },
                     "appearance": Self::current_appearance_json(&cfg),
+                    "notifications": cfg.notifications,
                     "settings": {
                         "defaultModel": cfg.default_model,
                         "browserEngine": cfg.browser_engine.as_slug(),
@@ -516,6 +536,54 @@ impl HubSelfBuiltinTools {
                     "ok": true,
                     "changed": changed,
                     "appearance": Self::current_appearance_json(&cfg),
+                    "realtimeSynced": true
+                })
+                .to_string())
+            }
+            "set_notifications" => {
+                let mut cfg = HubConfig::load_or_default(hub_home).map_err(|e| e.to_string())?;
+                let mut changed = Vec::new();
+                if let Some(raw) = args.get("completionMode").and_then(Value::as_str) {
+                    let mode = NotificationCompletionMode::from_slug(raw).ok_or_else(|| {
+                        format!(
+                            "`completionMode` không hợp lệ: `{raw}`. Giá trị hợp lệ: unfocused, always, never."
+                        )
+                    })?;
+                    cfg.notifications.completion_mode = mode;
+                    changed.push("completionMode");
+                }
+                if let Some(v) = args.get("onErrorOrAlert").and_then(Value::as_bool) {
+                    cfg.notifications.on_error_or_alert = v;
+                    changed.push("onErrorOrAlert");
+                }
+                if let Some(v) = args.get("onCronComplete").and_then(Value::as_bool) {
+                    cfg.notifications.on_cron_complete = v;
+                    changed.push("onCronComplete");
+                }
+                if let Some(v) = args.get("unreadBadge").and_then(Value::as_bool) {
+                    cfg.notifications.unread_badge = v;
+                    changed.push("unreadBadge");
+                }
+                if let Some(raw) = args.get("sound").and_then(Value::as_str) {
+                    let mode = NotificationSoundMode::from_slug(raw).ok_or_else(|| {
+                        format!("`sound` không hợp lệ: `{raw}`. Giá trị hợp lệ: default, none.")
+                    })?;
+                    cfg.notifications.sound = mode;
+                    changed.push("sound");
+                }
+                if changed.is_empty() {
+                    return Err(
+                        "Không có trường thông báo nào được cung cấp. Hỗ trợ: completionMode, onErrorOrAlert, onCronComplete, unreadBadge, sound."
+                            .to_string(),
+                    );
+                }
+                cfg.save(hub_home).map_err(|e| e.to_string())?;
+                self.assistant
+                    .broadcast_notifications_updated(&cfg.notifications);
+                Ok(json!({
+                    "ok": true,
+                    "changed": changed,
+                    "notifications": cfg.notifications,
                     "realtimeSynced": true
                 })
                 .to_string())
@@ -1242,7 +1310,7 @@ impl HubSelfBuiltinTools {
                 .to_string())
             }
             other => Err(format!(
-                "Action `hub_control` không hợp lệ: `{other}`. Hỗ trợ: get_status, set_appearance, update_settings, list_mcp, toggle_mcp, set_mcp_policy, test_mcp, list_skills, toggle_skill, list_profiles, list_agents, upsert_agent, delete_agent."
+                "Action `hub_control` không hợp lệ: `{other}`. Hỗ trợ: get_status, set_appearance, set_notifications, update_settings, list_mcp, toggle_mcp, set_mcp_policy, test_mcp, list_skills, toggle_skill, list_profiles, list_agents, upsert_agent, delete_agent."
             )),
         }
     }
@@ -1263,6 +1331,7 @@ impl BuiltinToolProvider for HubSelfBuiltinTools {
                 "enum": [
                     "get_status",
                     "set_appearance",
+                    "set_notifications",
                     "update_settings",
                     "list_mcp",
                     "toggle_mcp",
@@ -1307,6 +1376,26 @@ impl BuiltinToolProvider for HubSelfBuiltinTools {
             (
                 "reset",
                 json!({ "type": "boolean", "description": "Đặt lại giao diện về mặc định (set_appearance)." }),
+            ),
+            (
+                "completionMode",
+                json!({ "type": "string", "description": "unfocused | always | never (set_notifications)." }),
+            ),
+            (
+                "onErrorOrAlert",
+                json!({ "type": "boolean", "description": "Báo lỗi & cần can thiệp (set_notifications)." }),
+            ),
+            (
+                "onCronComplete",
+                json!({ "type": "boolean", "description": "Báo lịch chạy tự động (set_notifications)." }),
+            ),
+            (
+                "unreadBadge",
+                json!({ "type": "boolean", "description": "Hiện chấm chưa đọc & huy hiệu Dock (set_notifications)." }),
+            ),
+            (
+                "sound",
+                json!({ "type": "string", "description": "default | none (set_notifications)." }),
             ),
             (
                 "defaultModel",
@@ -1834,6 +1923,67 @@ mod tests {
             .expect("handled")
             .unwrap_err();
         assert!(last_err.contains("duy nhất"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn set_notifications_persists_and_broadcasts_realtime() {
+        let tmp =
+            std::env::temp_dir().join(format!("codex-hub-self-noti-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&tmp).expect("mkdir");
+        let engine = std::sync::Arc::new(hub_turn_engine::WebTurnEngine::new(
+            std::sync::Arc::new(hub_browser_host::ManagedChromeHost::new(
+                hub_browser_host::ManagedChromeHostConfig::new(&tmp, HubConfig::default()),
+            )),
+            hub_browser_host::ProfileFailoverCoordinator::with_hub_home(
+                &tmp,
+                ProfileStore::new(&tmp),
+                LimitStore::new(&tmp),
+            ),
+            LimitStore::new(&tmp),
+            hub_turn_engine::ModelCatalogStore::new(&tmp),
+            hub_turn_engine::TelemetryStore::new(&tmp),
+            hub_turn_engine::TurnEngineConfig::default(),
+        ));
+        let svc = AssistantService::new(&tmp, engine);
+        let mut rx = svc.subscribe_realtime();
+        let tools = HubSelfBuiltinTools::new(svc.clone(), None, true, false);
+
+        let raw = tools
+            .execute(
+                TOOL_HUB_CONTROL,
+                json!({
+                    "action": "set_notifications",
+                    "completionMode": "always",
+                    "sound": "none",
+                    "onCronComplete": false
+                }),
+            )
+            .await
+            .expect("handled")
+            .expect("ok");
+        let parsed: Value = serde_json::from_str(&raw).expect("json");
+        assert_eq!(parsed["ok"], true);
+        assert_eq!(parsed["notifications"]["completionMode"], "always");
+        assert_eq!(parsed["notifications"]["sound"], "none");
+        assert_eq!(parsed["notifications"]["onCronComplete"], false);
+
+        let saved = HubConfig::load_or_default(&tmp).expect("load");
+        assert_eq!(
+            saved.notifications.completion_mode,
+            NotificationCompletionMode::Always
+        );
+        assert_eq!(saved.notifications.sound, NotificationSoundMode::None);
+        assert!(!saved.notifications.on_cron_complete);
+
+        let ev = rx.try_recv().expect("notifications_updated");
+        assert!(matches!(
+            ev,
+            AssistantRealtimeEvent::NotificationsUpdated { ref notifications }
+                if notifications.completion_mode == NotificationCompletionMode::Always
+                    && notifications.sound == NotificationSoundMode::None
+        ));
 
         let _ = fs::remove_dir_all(&tmp);
     }

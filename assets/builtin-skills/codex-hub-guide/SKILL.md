@@ -9,10 +9,10 @@ Dùng skill này khi người dùng hỏi về trạng thái, cách hoạt độ
 
 ## Hai công cụ tự thân (`hub_self`, chạy in-process)
 1. **`hub_help(topic)`** — tra cứu hướng dẫn + snapshot runtime thật + mẫu `[[CALL]]` theo chủ đề:
-   - `overview` (mặc định) · `protocol` · `appearance` · `agents` · `mcp` · `skills` · `settings` · `automation` · `troubleshooting`.
+   - `overview` (mặc định) · `protocol` · `appearance` · `notifications` · `agents` · `mcp` · `skills` · `settings` · `automation` · `troubleshooting`.
 2. **`hub_control(action, ...)`** — xem và điều khiển trực tiếp Codex Hub:
    - Đọc trạng thái: `get_status`, `list_agents`, `list_mcp`, `list_skills`, `list_profiles`.
-   - Điều khiển (cần phiên ghi): `set_appearance`, `update_settings`, `toggle_mcp`, `set_mcp_policy`, `test_mcp`, `toggle_skill`, `upsert_agent`, `delete_agent`.
+   - Điều khiển (cần phiên ghi): `set_appearance`, `set_notifications`, `update_settings`, `toggle_mcp`, `set_mcp_policy`, `test_mcp`, `toggle_skill`, `upsert_agent`, `delete_agent`.
 
 ## Giá trị giao diện hợp lệ (`set_appearance`)
 - `themeMode`: `light` | `dark` | `system` (hỗ trợ tiếng Việt: `sáng`, `tối`, `hệ thống`).
@@ -22,6 +22,15 @@ Dùng skill này khi người dùng hỏi về trạng thái, cách hoạt độ
 - `fontScale`: `compact` | `default` | `comfortable`.
 - `language`: `vi` | `en` · `sidebarOpen`: `true`/`false` · `sidebarWidth`: `240..420` · `reset`: `true`.
 *(Thay đổi giao diện được lưu vào `~/.codex-hub/config.json` và đồng bộ realtime qua SSE lên cửa sổ Desktop.)*
+
+## Thông báo Desktop (`set_notifications`)
+- Cấu hình lưu trong `config.json` mục `notifications` (chỉnh trực tiếp tại **`Settings → Thông báo`** theo bố cục tối giản):
+  - `completionMode`: `unfocused` *(mặc định — chỉ khi mất focus hoặc ẩn xuống Tray)* | `always` | `never`.
+  - `onErrorOrAlert`: `true`/`false` (báo lỗi, gián đoạn hoặc cảnh báo tài khoản; tự cooldown 15 phút).
+  - `onCronComplete`: `true`/`false` (báo lịch chạy tự động hoàn tất/lỗi).
+  - `unreadBadge`: `true`/`false` (chấm chưa đọc trên sidebar Chat & số chưa đọc trên Dock/Taskbar).
+  - `sound`: `default` | `none`.
+- Thông báo hệ điều hành bắn trực tiếp từ tầng Rust (`src-tauri`) nên vẫn hoạt động khi đóng cửa sổ xuống Tray; tự bỏ qua lượt bấm Stop và nguồn Telegram.
 
 ## Đội ngũ Chuyên gia (`Specialist Agents`) & Bộ nhớ 2 tầng
 - Cấu hình đội ngũ lưu tại `~/.codex-hub/agents.json` (mặc định khởi tạo duy nhất 1 chuyên gia `default` / `@default` dùng chung `~/.codex-hub/memory/`), quản lý tại menu riêng **`Chuyên gia`** trên thanh Icon Rail trái (`Chat`, `Chuyên gia`, `Lịch chạy`, `Giám sát`, `Settings`) — gồm 3 tab **`Skills & MCP`** (danh sách chọn lọc 2 cột trực tiếp), **`Hồ sơ & Hành vi`** và **`Bộ nhớ riêng`** (còn `Lịch chạy` là màn hình độc lập).

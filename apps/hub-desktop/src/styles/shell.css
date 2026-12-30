@@ -247,6 +247,24 @@
   animation: rail-live-pulse 1.6s ease-in-out infinite;
 }
 
+.rail-unread-pill {
+  position: absolute;
+  top: 3px;
+  right: 3px;
+  min-width: 15px;
+  height: 15px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: var(--primary);
+  color: var(--primary-fg);
+  font-size: 9.5px;
+  font-weight: 700;
+  line-height: 1;
+  display: grid;
+  place-items: center;
+  border: 1.5px solid var(--bg-rail);
+}
+
 @keyframes rail-live-pulse {
   0%, 100% {
     opacity: 1;

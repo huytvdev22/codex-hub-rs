@@ -282,6 +282,18 @@
   white-space: nowrap;
 }
 
+.chat-thread-item.is-unread .chat-thread-title {
+  font-weight: 600;
+}
+
+.chat-thread-unread-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--primary);
+  flex-shrink: 0;
+}
+
 .chat-pin-mark {
   color: var(--primary);
   flex-shrink: 0;

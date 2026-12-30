@@ -152,6 +152,203 @@ fn default_max_concurrent_turns_per_profile() -> usize {
     1
 }
 
+/// Thời điểm gửi thông báo Desktop khi trợ lý trả lời xong.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum NotificationCompletionMode {
+    /// Chỉ bắn thông báo khi cửa sổ mất focus hoặc ẩn xuống System Tray (mặc định).
+    #[default]
+    Unfocused,
+    /// Luôn bắn thông báo khi xong lượt (trừ khi đang mở đúng cuộc trò chuyện).
+    Always,
+    /// Không bắn thông báo khi trả lời xong.
+    Never,
+}
+
+impl NotificationCompletionMode {
+    pub fn as_slug(self) -> &'static str {
+        match self {
+            Self::Unfocused => "unfocused",
+            Self::Always => "always",
+            Self::Never => "never",
+        }
+    }
+
+    pub fn from_slug(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "unfocused"
+            | "only_when_unfocused"
+            | "background"
+            | "khi không tập trung"
+            | "chỉ khi không tập trung"
+            | "chay nen"
+            | "chạy nền" => Some(Self::Unfocused),
+            "always" | "luôn gửi" | "luon gui" | "luôn bật" | "luon bat" | "on" => {
+                Some(Self::Always)
+            }
+            "never" | "off" | "none" | "tắt" | "tat" | "không" | "khong" => Some(Self::Never),
+            _ => None,
+        }
+    }
+}
+
+/// Kiểu âm thanh cho thông báo Desktop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum NotificationSoundMode {
+    /// Âm thanh thông báo mặc định của hệ điều hành.
+    #[default]
+    Default,
+    /// Không phát âm thanh.
+    None,
+}
+
+impl NotificationSoundMode {
+    pub fn as_slug(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::None => "none",
+        }
+    }
+
+    pub fn from_slug(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "default" | "on" | "mặc định" | "mac dinh" | "bật" | "bat" => {
+                Some(Self::Default)
+            }
+            "none" | "off" | "silent" | "mute" | "im lặng" | "im lang" | "tắt" | "tat" => {
+                Some(Self::None)
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Cấu hình thông báo Desktop tối giản (kiểu ChatGPT Desktop).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NotificationConfig {
+    /// Thời điểm bắn banner khi trả lời xong (`unfocused` | `always` | `never`).
+    #[serde(default)]
+    pub completion_mode: NotificationCompletionMode,
+    /// Báo khi phiên lỗi, bị gián đoạn hoặc tài khoản cần can thiệp.
+    #[serde(default = "default_true")]
+    pub on_error_or_alert: bool,
+    /// Báo khi lịch chạy tự động (Cron) hoàn tất hoặc lỗi.
+    #[serde(default = "default_true")]
+    pub on_cron_complete: bool,
+    /// Hiện chấm chưa đọc trên danh sách hội thoại và số chưa đọc trên Dock/Taskbar.
+    #[serde(default = "default_true")]
+    pub unread_badge: bool,
+    /// Âm thanh thông báo (`default` | `none`).
+    #[serde(default)]
+    pub sound: NotificationSoundMode,
+}
+
+impl Default for NotificationConfig {
+    fn default() -> Self {
+        Self {
+            completion_mode: NotificationCompletionMode::Unfocused,
+            on_error_or_alert: true,
+            on_cron_complete: true,
+            unread_badge: true,
+            sound: NotificationSoundMode::Default,
+        }
+    }
+}
+
+/// Làm sạch nội dung Markdown / tag nội bộ thành 1 dòng gọn để hiển thị trong OS Notification.
+pub fn sanitize_notification_preview(raw: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    // 1. Bỏ toàn bộ khối [[STEP]]...[[/STEP]] để không lộ checklist kỹ thuật.
+    let mut without_steps = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(start) = rest.find("[[STEP]]") {
+        without_steps.push_str(&rest[..start]);
+        let after_start = &rest[start + "[[STEP]]".len()..];
+        if let Some(end) = after_start.find("[[/STEP]]") {
+            rest = &after_start[end + "[[/STEP]]".len()..];
+        } else {
+            rest = "";
+            break;
+        }
+    }
+    without_steps.push_str(rest);
+
+    // 2. Xử lý theo dòng: bỏ dấu fence code block, heading `#`, quote `>`, bullet đầu dòng.
+    let mut cleaned_parts: Vec<String> = Vec::new();
+    for line in without_steps.lines() {
+        let mut s = line.trim();
+        if s.is_empty() || s.starts_with("```") {
+            continue;
+        }
+        while let Some(stripped) = s.strip_prefix('#') {
+            s = stripped.trim_start();
+        }
+        if let Some(stripped) = s.strip_prefix('>') {
+            s = stripped.trim_start();
+        }
+        if let Some(stripped) = s.strip_prefix("- ").or_else(|| s.strip_prefix("* ")) {
+            s = stripped.trim_start();
+        }
+        // Chuyển link Markdown [nhãn](url) -> nhãn.
+        let mut unlinked = String::with_capacity(s.len());
+        let mut cur = s;
+        while let Some(open_br) = cur.find('[') {
+            unlinked.push_str(&cur[..open_br]);
+            let after_open = &cur[open_br + 1..];
+            if let Some(mid) = after_open.find("](") {
+                let label = &after_open[..mid];
+                let after_mid = &after_open[mid + 2..];
+                if let Some(close_par) = after_mid.find(')') {
+                    unlinked.push_str(label);
+                    cur = &after_mid[close_par + 1..];
+                    continue;
+                }
+            }
+            unlinked.push('[');
+            cur = after_open;
+        }
+        unlinked.push_str(cur);
+        // Bỏ ký tự định dạng inline phổ biến.
+        let flat: String = unlinked
+            .replace("**", "")
+            .replace("__", "")
+            .replace("~~", "")
+            .replace('`', "");
+        let trimmed = flat.trim();
+        if !trimmed.is_empty() {
+            cleaned_parts.push(trimmed.to_string());
+        }
+    }
+
+    // 3. Gom khoảng trắng liên tiếp thành 1 dấu cách đơn.
+    let mut single_line = String::new();
+    for token in cleaned_parts.join(" ").split_whitespace() {
+        if !single_line.is_empty() {
+            single_line.push(' ');
+        }
+        single_line.push_str(token);
+    }
+
+    let char_count = single_line.chars().count();
+    if char_count <= max_chars {
+        return single_line;
+    }
+    let keep = max_chars.saturating_sub(1);
+    let mut out: String = single_line.chars().take(keep).collect();
+    if let Some(last_space) = out.rfind(' ') {
+        if last_space > keep / 2 {
+            out.truncate(last_space);
+        }
+    }
+    out = out.trim_end().to_string();
+    out.push('…');
+    out
+}
+
 /// Cấu hình trung tâm được lưu tại `~/.codex-hub/config.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -217,6 +414,9 @@ pub struct HubConfig {
     /// Cỡ chữ giao diện Desktop (`compact` | `default` | `comfortable`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub font_scale: Option<String>,
+    /// Cấu hình thông báo Desktop tối giản.
+    #[serde(default)]
+    pub notifications: NotificationConfig,
 }
 
 /// Chuẩn hóa chế độ màu giao diện (`light` | `dark` | `system`).
@@ -328,6 +528,7 @@ impl Default for HubConfig {
             surface_preset: None,
             font_preset: None,
             font_scale: None,
+            notifications: NotificationConfig::default(),
         }
     }
 }
@@ -594,5 +795,57 @@ mod tests {
         assert!(!legacy_json.contains("themeMode"));
         assert!(!legacy_json.contains("accentColor"));
         let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn notification_config_roundtrips_and_defaults_on_legacy_json() {
+        let legacy_raw = r#"{"version":1,"profile":"production","host":"127.0.0.1","port":17841,"defaultModel":"gemini/auto","lowResource":{"enabled":false,"maxTotalTabs":3,"maxIdleTabs":2,"minFreeRamMb":1024},"muteBrowserAudio":true,"stallTimeoutSec":180}"#;
+        let parsed: HubConfig = serde_json::from_str(legacy_raw).expect("parse legacy config");
+        assert_eq!(parsed.notifications, NotificationConfig::default());
+        assert_eq!(
+            parsed.notifications.completion_mode,
+            NotificationCompletionMode::Unfocused
+        );
+        assert!(parsed.notifications.on_error_or_alert);
+        assert!(parsed.notifications.on_cron_complete);
+        assert!(parsed.notifications.unread_badge);
+        assert_eq!(parsed.notifications.sound, NotificationSoundMode::Default);
+
+        assert_eq!(
+            NotificationCompletionMode::from_slug("chỉ khi không tập trung"),
+            Some(NotificationCompletionMode::Unfocused)
+        );
+        assert_eq!(
+            NotificationCompletionMode::from_slug("always"),
+            Some(NotificationCompletionMode::Always)
+        );
+        assert_eq!(
+            NotificationCompletionMode::from_slug("tắt"),
+            Some(NotificationCompletionMode::Never)
+        );
+        assert_eq!(
+            NotificationSoundMode::from_slug("im lặng"),
+            Some(NotificationSoundMode::None)
+        );
+        assert_eq!(
+            NotificationSoundMode::from_slug("default"),
+            Some(NotificationSoundMode::Default)
+        );
+    }
+
+    #[test]
+    fn sanitizes_notification_preview_for_vietnamese_and_markdown() {
+        let raw = "[[STEP]]\n- [ ] Bước 1\n[[/STEP]]\n## **Hoàn tất**\n\nĐã sửa [config.rs](file:///tmp/config.rs) với `NotificationConfig`.\n```rust\nlet x = 1;\n```\n> Mọi test đều đạt!";
+        let cleaned = sanitize_notification_preview(raw, 120);
+        assert_eq!(
+            cleaned,
+            "Hoàn tất Đã sửa config.rs với NotificationConfig. let x = 1; Mọi test đều đạt!"
+        );
+        let truncated = sanitize_notification_preview(
+            "Xin chào bạn mình đã kiểm tra toàn bộ hệ thống thông báo trên máy macOS",
+            32,
+        );
+        assert!(truncated.ends_with('…'));
+        assert!(truncated.chars().count() <= 32);
     }
 }

@@ -138,6 +138,25 @@ export interface DiagnosticEntry {
   rawResponsePreview: string;
   rawResponseChars: number;
 }
+export type NotificationCompletionMode = "unfocused" | "always" | "never";
+export type NotificationSoundMode = "default" | "none";
+
+export interface NotificationSettings {
+  completionMode: NotificationCompletionMode;
+  onErrorOrAlert: boolean;
+  onCronComplete: boolean;
+  unreadBadge: boolean;
+  sound: NotificationSoundMode;
+}
+
+export const DEFAULT_NOTIFICATION_SETTINGS: NotificationSettings = {
+  completionMode: "unfocused",
+  onErrorOrAlert: true,
+  onCronComplete: true,
+  unreadBadge: true,
+  sound: "default",
+};
+
 export interface HubSettings {
   host: string;
   port: number;
@@ -159,6 +178,7 @@ export interface HubSettings {
   disableCodexAutoCompact?: boolean;
   maxConcurrentTurnsPerProfile?: number;
   browserEngine?: "auto" | "webview" | "chrome";
+  notifications?: NotificationSettings;
 }
 
 export interface DetectedBrowser {
@@ -205,6 +225,58 @@ export async function getGatewayInfo(): Promise<GatewayInfoPayload | null> {
 export async function getApiBaseUrl(): Promise<string> {
   const { baseUrl } = await ensureGatewayInfo();
   return baseUrl;
+}
+
+export async function getNotificationPermission(): Promise<"granted" | "denied" | "prompt" | "unknown"> {
+  try {
+    const res = await invoke<string>("get_notification_permission");
+    if (res === "granted" || res === "denied" || res === "prompt") return res;
+    return "unknown";
+  } catch {
+    return "unknown";
+  }
+}
+
+export async function requestNotificationPermission(): Promise<"granted" | "denied" | "prompt" | "unknown"> {
+  try {
+    const res = await invoke<string>("request_notification_permission");
+    if (res === "granted" || res === "denied" || res === "prompt") return res;
+    return "unknown";
+  } catch {
+    return "unknown";
+  }
+}
+
+export async function openNotificationSystemSettings(): Promise<void> {
+  await invoke("open_notification_system_settings");
+}
+
+export async function sendTestNotification(): Promise<void> {
+  await invoke("send_test_notification");
+}
+
+export async function setActiveChatContext(
+  route: string,
+  threadId: string | null,
+  focused?: boolean,
+): Promise<string[] | null> {
+  try {
+    return await invoke<string[]>("set_active_chat_context", {
+      route,
+      threadId,
+      focused: typeof focused === "boolean" ? focused : null,
+    });
+  } catch {
+    return null;
+  }
+}
+
+export async function getUnreadThreads(): Promise<string[] | null> {
+  try {
+    return await invoke<string[]>("get_unread_threads");
+  } catch {
+    return null;
+  }
 }
 
 export interface InspectProfileItem {
@@ -1639,6 +1711,7 @@ export interface AssistantRealtimeCallbacks {
   onAsyncJobUpdated?: (ev: { job: AsyncJobItem }) => void;
   onUiStateUpdated?: (ev: UiStateUpdatedRealtimeEvent) => void;
   onAgentsUpdated?: (ev: AgentsUpdatedRealtimeEvent) => void;
+  onNotificationsUpdated?: (ev: NotificationSettings) => void;
   onPhase?: (ev: { threadId: string; turnId: string; phase: string; label: string }) => void;
   onFocus?: (ev: { threadId: string; turnId: string; text: string }) => void;
   onSteps?: (ev: { threadId: string; turnId: string; steps: StepChecklistItem[] }) => void;
@@ -1659,6 +1732,7 @@ export interface AssistantRealtimeCallbacks {
     turnId: string;
     source: string;
     ok: boolean;
+    cancelled?: boolean;
     assistantMessage?: AssistantMessageItem | null;
     error?: string | null;
   }) => void;
@@ -2385,6 +2459,12 @@ export function subscribeAssistantEvents(
                 case "agents_updated":
                   callbacks.onAgentsUpdated?.(obj as AgentsUpdatedRealtimeEvent);
                   window.dispatchEvent(new CustomEvent("codex-hub:agents-updated", { detail: obj }));
+                  break;
+                case "notifications_updated":
+                  callbacks.onNotificationsUpdated?.(obj as NotificationSettings);
+                  window.dispatchEvent(
+                    new CustomEvent("codex-hub:notifications-updated", { detail: obj }),
+                  );
                   break;
                 default:
                   break;

@@ -8,7 +8,7 @@
 
 | Thành phần | Công nghệ hiện hành | Lý do lựa chọn |
 | :--- | :--- | :--- |
-| **Desktop Shell** | Tauri v2 (`WKWebView` / `WebView2` / `WebKitGTK`) + `tauri-plugin-single-instance` + `RunEvent::Reopen` | Bộ cài **~15 MB**, chặn mở trùng tiến trình/cổng `17841`, hủy cửa sổ chính khi đóng xuống Tray để giải phóng RAM WebKit nhưng giữ nguyên Gateway/Telegram chạy nền |
+| **Desktop Shell** | Tauri v2 (`WKWebView` / `WebView2` / `WebKitGTK`) + `tauri-plugin-single-instance` + `tauri-plugin-notification` + `RunEvent::Reopen` | Bộ cài **~15 MB**, chặn mở trùng tiến trình/cổng `17841`, hủy cửa sổ chính khi đóng xuống Tray để giải phóng RAM WebKit nhưng giữ nguyên Gateway/Telegram/Notification Dispatcher chạy nền |
 | **HTTP/SSE/WS Gateway** | `axum` + `utoipa` (OpenAPI 3.0.3) | Đa luồng thật trên Tokio, SSE heartbeat & đồng bộ UI realtime (`ui_state_updated`), WebSocket PTY Terminal (`portable-pty`), 1 nguồn chân lý cho schema & Swagger |
 | **Browser Engine** | **`HybridDesktopHost`**: mặc định **`TauriWebviewHost`** (Native WebView `WKWebView`/`WebView2`) + **`ManagedChromeHost`** (Chrome/Edge/Brave/Chromium qua Rust CDP) ở chế độ `auto`/`chrome` | Chạy đa nền tảng macOS/Windows/Linux, cô lập cookie theo profile, hỗ trợ export/import `.codexprofiles` mã hóa và tự tải *Chrome for Testing* khi thiếu browser |
 | **Protocol & Prompt** | Pure Rust (`hub-protocol`) + `tiktoken-rs` + `htmd` | Giao thức 4-backtick ````markdown bọc `[[RESP]]` (`[[CALL]]`, `[[PATCH]]`, `[[STEP]]`), micro-anchor chống quên cú pháp ở vòng lặp sâu/lỗi tool |
@@ -140,8 +140,8 @@ Mặc định bind tại `http://127.0.0.1:17841` (các endpoint `/admin/*` bả
 ### Admin, Ecosystem, Realtime & OpenAPI Docs
 - `GET /healthz`, `GET /openapi.json` (`/swagger.json`), `GET /docs` (`/swagger`)
 - `POST /admin/drain`, `/admin/resume`, `/admin/shutdown`, `/admin/cancel-turn*`, `/admin/interrupt-turn`
-- `GET/PUT /admin/settings`, `GET/PUT /admin/ui-state` *(lưu & phát SSE `ui_state_updated` đồng bộ UI `0ms`)*
-- `GET /admin/assistant/events` *(SSE realtime: snapshot, turn, focus, steps, tool, attachment, `async_job_updated`, `ui_state_updated`)*
+- `GET/PUT /admin/settings`, `GET/PUT /admin/ui-state` *(lưu & phát SSE `ui_state_updated` / `notifications_updated` đồng bộ `0ms`)*
+- `GET /admin/assistant/events` *(SSE realtime: snapshot, turn, focus, steps, tool, attachment, `async_job_updated`, `ui_state_updated`, `notifications_updated`)*
 - `GET /admin/models`, `/admin/limits`, `/admin/browsers`, `/admin/profiles/*` *(kể cả export/import `.codexprofiles` dạng `application/octet-stream`)*
 - `POST /admin/assistant/chat/send` *(SSE, hỗ trợ `quotes` `quote_ref`, `agentId` & `@handle`)*, `POST /admin/assistant/side-question` *(SSE ephemeral, text-only, ưu tiên profile rảnh)*, `POST /admin/assistant/side-question/promote` *(lưu thành thread mới trong `assistant.db`)*
 - `GET/POST /admin/assistant/agents`, `PUT/DELETE /admin/assistant/agents/{agent_id}` *(CRUD Đội ngũ Chuyên gia)*, `GET/PUT /admin/assistant/memory?scope=<shared|agent_id>` *(Bộ nhớ 2 tầng)*
@@ -157,7 +157,7 @@ Có thể ghi đè qua biến môi trường `CODEX_HUB_HOME`. Quyền mặc đ�
 ```text
 ~/.codex-hub/
 ├── control-token                # Bearer token bảo vệ /admin/* (64 hex, 0600)
-├── config.json                  # HubConfig (host, port, browser_engine, appearance, low_resource...)
+├── config.json                  # HubConfig (host, port, browser_engine, appearance, notifications, low_resource...)
 ├── assistant.json               # Cấu hình Assistant (model, full access, memory, skills)
 ├── agents.json                  # Đội ngũ Chuyên gia (icon Lucide/monogram, cờ useRootMemory bảo toàn memory/ gốc, allowlist Skills/MCP, xóa tự do miễn còn ≥ 1)
 ├── assistant.db                 # SQLite: threads (gắn agent_id), projects (default_agent_id), messages, FTS5, Context Graph

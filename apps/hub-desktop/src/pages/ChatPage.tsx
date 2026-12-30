@@ -10,6 +10,8 @@ export function ChatPage({
   onConsumeInitialAgent,
   onNavigateAssistantTab,
   onBusyChange,
+  onActiveThreadChange,
+  unreadThreadIds,
   notify,
 }: {
   isActive?: boolean;
@@ -19,6 +21,8 @@ export function ChatPage({
   onConsumeInitialAgent?: () => void;
   onNavigateAssistantTab?: (tab: "agents" | "memory" | "schedules" | "settings") => void;
   onBusyChange?: (busy: boolean) => void;
+  onActiveThreadChange?: (threadId: string | null) => void;
+  unreadThreadIds?: string[];
   notify: (msg: string) => void;
 }) {
   const [cfg, setCfg] = useState<AssistantConfig>({
@@ -75,6 +79,8 @@ export function ChatPage({
       fullBleed
       isActive={isActive}
       onBusyChange={onBusyChange}
+      onActiveThreadChange={onActiveThreadChange}
+      unreadThreadIds={unreadThreadIds}
       models={models}
       defaultModel={cfg.defaultModel}
       defaultReasoningEffort={cfg.defaultReasoningEffort ?? null}

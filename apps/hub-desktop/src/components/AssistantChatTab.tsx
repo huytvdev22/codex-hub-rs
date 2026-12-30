@@ -1335,6 +1335,8 @@ export function AssistantChatTab({
   onConsumeInitialAgent,
   onNavigateAssistantTab,
   onBusyChange,
+  onActiveThreadChange,
+  unreadThreadIds,
   onRefreshConfig,
   notify,
 }: {
@@ -1350,6 +1352,8 @@ export function AssistantChatTab({
   onConsumeInitialAgent?: () => void;
   onNavigateAssistantTab?: (tab: "agents" | "memory" | "schedules" | "settings") => void;
   onBusyChange?: (busy: boolean) => void;
+  onActiveThreadChange?: (threadId: string | null) => void;
+  unreadThreadIds?: string[];
   onRefreshConfig?: () => Promise<void> | void;
   notify: (msg: string) => void;
 }) {
@@ -2679,6 +2683,10 @@ export function AssistantChatTab({
   useEffect(() => {
     onBusyChange?.(hasLocalLive || hasRemoteLive || hasRunningAsyncJobs);
   }, [hasLocalLive, hasRemoteLive, hasRunningAsyncJobs, onBusyChange]);
+
+  useEffect(() => {
+    onActiveThreadChange?.(activeThreadId);
+  }, [activeThreadId, onActiveThreadChange]);
 
   // Đếm thời gian sống cho các tác vụ nền đang chạy.
   useEffect(() => {
@@ -5040,6 +5048,10 @@ export function AssistantChatTab({
     const threadBgJobs = runningAsyncJobsByThread[th.threadId] ?? [];
     const hasThreadBgJobs = threadBgJobs.length > 0;
     const isThreadRunning = hasTurnLive || hasThreadBgJobs;
+    const isUnread =
+      !isSelected &&
+      !isThreadRunning &&
+      Boolean(unreadThreadIds?.includes(th.threadId));
     const bgTooltip = hasThreadBgJobs
       ? `${t("assistant.chat.bgTaskRunning")}: ${threadBgJobs.map((j) => j.cmd).join(" · ")}`
       : isVi
@@ -5108,6 +5120,8 @@ export function AssistantChatTab({
           window.addEventListener("pointercancel", onCancel);
         }}
         className={`chat-thread-item ${isSelected ? "active" : ""} ${
+          isUnread ? "is-unread" : ""
+        } ${
           pointerDraggedThread?.threadId === th.threadId ? "is-pointer-dragging" : ""
         } ${
           isThreadRunning ? "is-running" : ""
@@ -5189,6 +5203,13 @@ export function AssistantChatTab({
             >
               {th.title}
             </span>
+          )}
+          {!isEditing && isUnread && (
+            <span
+              className="chat-thread-unread-dot"
+              title={t("settings.notifications.unread")}
+              aria-hidden="true"
+            />
           )}
           {!isEditing && (
             <span className="chat-thread-time">{formatRelativeTime(th.updatedAtMs, isVi)}</span>

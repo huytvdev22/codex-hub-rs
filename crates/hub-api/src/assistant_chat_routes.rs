@@ -2406,6 +2406,7 @@ pub async fn admin_assistant_events(
                             turn_id,
                             source,
                             ok,
+                            cancelled,
                             assistant_message,
                             error,
                         }) => {
@@ -2414,10 +2415,30 @@ pub async fn admin_assistant_events(
                                 "turnId": turn_id,
                                 "source": source,
                                 "ok": ok,
+                                "cancelled": cancelled,
                                 "assistantMessage": assistant_message.map(msg_record_to_dto),
                                 "error": error,
                             });
                             if tx.send(Event::default().event("turn_finished").data(payload.to_string())).is_err() {
+                                break;
+                            }
+                        }
+                        Ok(AssistantRealtimeEvent::NotificationsUpdated { notifications }) => {
+                            let payload = json!({
+                                "completionMode": notifications.completion_mode.as_slug(),
+                                "onErrorOrAlert": notifications.on_error_or_alert,
+                                "onCronComplete": notifications.on_cron_complete,
+                                "unreadBadge": notifications.unread_badge,
+                                "sound": notifications.sound.as_slug(),
+                            });
+                            if tx
+                                .send(
+                                    Event::default()
+                                        .event("notifications_updated")
+                                        .data(payload.to_string()),
+                                )
+                                .is_err()
+                            {
                                 break;
                             }
                         }
