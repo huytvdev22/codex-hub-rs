@@ -258,6 +258,19 @@ export function CronPage({
     void loadAll();
   }, [loadAll]);
 
+  useEffect(() => {
+    const onAgentsUpdated = () => {
+      void hubApi
+        .listAssistantAgents()
+        .then((res) => setAgents(res.data))
+        .catch(() => {});
+    };
+    window.addEventListener("codex-hub:agents-updated", onAgentsUpdated);
+    return () => {
+      window.removeEventListener("codex-hub:agents-updated", onAgentsUpdated);
+    };
+  }, []);
+
   const selectedJob = useMemo(
     () => (isCreating ? null : jobs.find((j) => j.id === selectedId) ?? jobs[0] ?? null),
     [isCreating, jobs, selectedId],

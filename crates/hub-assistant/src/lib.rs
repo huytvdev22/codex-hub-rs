@@ -1408,6 +1408,11 @@ pub enum AssistantRealtimeEvent {
         #[serde(rename = "sidebarWidth")]
         sidebar_width: u16,
     },
+    AgentsUpdated {
+        action: String,
+        #[serde(rename = "agentId")]
+        agent_id: String,
+    },
 }
 
 /// RAII Guard bảo đảm `active_turns` luôn được dọn sạch và phát `TurnFinished` khi lượt kết thúc/lỗi/hủy.
@@ -2418,6 +2423,10 @@ impl AssistantService {
                 &format!("Xóa chuyên gia {clean}"),
                 true,
             );
+            self.emit_realtime_event(AssistantRealtimeEvent::AgentsUpdated {
+                action: "deleted".to_string(),
+                agent_id: clean.clone(),
+            });
         }
         Ok(deleted)
     }
@@ -3165,12 +3174,19 @@ impl AssistantService {
                 active_builtins.push(Arc::new(system_tools::HubWebBuiltinTools::new()));
             }
             if sys_cfg.self_enabled && is_mcp_allowed(system_tools::SYSTEM_MCP_SELF_ID) {
-                active_builtins.push(Arc::new(self_tools::HubSelfBuiltinTools::new(
-                    self.clone(),
-                    active_project_root.clone(),
-                    allow_memory_write,
-                    effective_allow_exec,
-                )));
+                let allow_agent_manage = allow_memory_write
+                    && opts.delegation_depth == 0
+                    && !opts.ephemeral_subturn
+                    && !source_label.eq_ignore_ascii_case("cron");
+                active_builtins.push(Arc::new(
+                    self_tools::HubSelfBuiltinTools::new(
+                        self.clone(),
+                        active_project_root.clone(),
+                        allow_memory_write,
+                        effective_allow_exec,
+                    )
+                    .with_agent_manage(allow_agent_manage),
+                ));
             }
         }
         let mut mcp_catalog = if active_builtins.is_empty() {
@@ -7783,8 +7799,30 @@ mod tests {
         }));
         let svc = AssistantService::new(&tmp, engine);
         let store = svc.store().expect("store");
+        svc.agents()
+            .upsert(UpsertAgentInput {
+                id: Some("kysu".into()),
+                name: "Kỹ sư".into(),
+                icon: Some("terminal".into()),
+                handle: Some("@kysu".into()),
+                allow_exec: Some(true),
+                allow_delegate: Some(true),
+                ..Default::default()
+            })
+            .expect("create kysu");
+        svc.agents()
+            .upsert(UpsertAgentInput {
+                id: Some("studio".into()),
+                name: "Studio".into(),
+                icon: Some("mic".into()),
+                handle: Some("@studio".into()),
+                allow_exec: Some(false),
+                allow_delegate: Some(false),
+                ..Default::default()
+            })
+            .expect("create studio");
 
-        // Ghi bộ nhớ riêng cho Kỹ sư và Studio -> kiểm tra cô lập tuyệt đối khỏi nhau và khỏi Tổng quản.
+        // Ghi bộ nhớ riêng cho Kỹ sư và Studio -> kiểm tra cô lập tuyệt đối khỏi nhau và khỏi Default.
         let kysu_mem = svc.memory_for_scope(Some("kysu")).expect("kysu mem");
         kysu_mem
             .add_entry(
@@ -7827,14 +7865,14 @@ mod tests {
             )
             .await
             .expect("delegate chat");
-        assert_eq!(out.agent_id, "tongquan");
+        assert_eq!(out.agent_id, "default");
         assert!(out.content.contains("Tổng quản đã nhận báo cáo"));
 
         // Đảm bảo subturn tạm thời không tạo thread rác trong SQLite.
         let threads = store.list_threads(None, None, 20);
         assert_eq!(threads.len(), 1);
         assert_eq!(threads[0].thread_id, "assistant:desk_main_delegate");
-        assert_eq!(threads[0].agent_id.as_deref(), Some("tongquan"));
+        assert_eq!(threads[0].agent_id.as_deref(), Some("default"));
 
         // Kiểm tra prompt lượt 0 (Tổng quản) KHÔNG bị nhiễu bởi playbook riêng của Kỹ sư,
         // nhưng prompt lượt 1 (subturn Kỹ sư) CÓ nạp playbook riêng của Kỹ sư và KHÔNG lộ ask_agent đệ quy.
@@ -7927,6 +7965,28 @@ mod tests {
 
         let svc = AssistantService::new(&tmp, engine);
         let store = svc.store().expect("store");
+        svc.agents()
+            .upsert(UpsertAgentInput {
+                id: Some("kysu".into()),
+                name: "Kỹ sư".into(),
+                icon: Some("terminal".into()),
+                handle: Some("@kysu".into()),
+                allow_exec: Some(true),
+                allow_delegate: Some(true),
+                ..Default::default()
+            })
+            .expect("create kysu");
+        svc.agents()
+            .upsert(UpsertAgentInput {
+                id: Some("studio".into()),
+                name: "Studio".into(),
+                icon: Some("mic".into()),
+                handle: Some("@studio".into()),
+                allow_exec: Some(false),
+                allow_delegate: Some(false),
+                ..Default::default()
+            })
+            .expect("create studio");
 
         let out = svc
             .run_text_chat_with_options(

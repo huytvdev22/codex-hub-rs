@@ -1692,6 +1692,12 @@ pub async fn admin_create_assistant_agent(
                 &format!("id={}, name={}", saved.id, saved.name),
                 true,
             );
+            state.assistant.emit_realtime_event(
+                hub_assistant::AssistantRealtimeEvent::AgentsUpdated {
+                    action: "created".to_string(),
+                    agent_id: saved.id.clone(),
+                },
+            );
             Json(AgentProfileDto::from(saved)).into_response()
         }
         Err(err) => err_resp(&err),
@@ -1736,6 +1742,12 @@ pub async fn admin_update_assistant_agent(
                 "agent_upsert",
                 &format!("id={}, name={}", saved.id, saved.name),
                 true,
+            );
+            state.assistant.emit_realtime_event(
+                hub_assistant::AssistantRealtimeEvent::AgentsUpdated {
+                    action: "updated".to_string(),
+                    agent_id: saved.id.clone(),
+                },
             );
             Json(AgentProfileDto::from(saved)).into_response()
         }

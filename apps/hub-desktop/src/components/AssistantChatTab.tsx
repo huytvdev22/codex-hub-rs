@@ -1904,6 +1904,16 @@ export function AssistantChatTab({
     void loadAgents();
   }, [loadAgents]);
 
+  useEffect(() => {
+    const onAgentsUpdated = () => {
+      void loadAgents();
+    };
+    window.addEventListener("codex-hub:agents-updated", onAgentsUpdated);
+    return () => {
+      window.removeEventListener("codex-hub:agents-updated", onAgentsUpdated);
+    };
+  }, [loadAgents]);
+
   const loadThreads = useCallback(async () => {
     try {
       const res = await hubApi.listAssistantThreads({

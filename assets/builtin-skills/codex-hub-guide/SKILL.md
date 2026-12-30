@@ -12,7 +12,7 @@ Dùng skill này khi người dùng hỏi về trạng thái, cách hoạt độ
    - `overview` (mặc định) · `protocol` · `appearance` · `agents` · `mcp` · `skills` · `settings` · `automation` · `troubleshooting`.
 2. **`hub_control(action, ...)`** — xem và điều khiển trực tiếp Codex Hub:
    - Đọc trạng thái: `get_status`, `list_agents`, `list_mcp`, `list_skills`, `list_profiles`.
-   - Điều khiển (cần phiên ghi): `set_appearance`, `update_settings`, `toggle_mcp`, `set_mcp_policy`, `test_mcp`, `toggle_skill`.
+   - Điều khiển (cần phiên ghi): `set_appearance`, `update_settings`, `toggle_mcp`, `set_mcp_policy`, `test_mcp`, `toggle_skill`, `upsert_agent`, `delete_agent`.
 
 ## Giá trị giao diện hợp lệ (`set_appearance`)
 - `themeMode`: `light` | `dark` | `system` (hỗ trợ tiếng Việt: `sáng`, `tối`, `hệ thống`).
@@ -24,7 +24,8 @@ Dùng skill này khi người dùng hỏi về trạng thái, cách hoạt độ
 *(Thay đổi giao diện được lưu vào `~/.codex-hub/config.json` và đồng bộ realtime qua SSE lên cửa sổ Desktop.)*
 
 ## Đội ngũ Chuyên gia (`Specialist Agents`) & Bộ nhớ 2 tầng
-- Cấu hình đội ngũ lưu tại `~/.codex-hub/agents.json`, quản lý tại menu riêng **`Chuyên gia`** trên thanh Icon Rail trái (`Chat`, `Chuyên gia`, `Lịch chạy`, `Giám sát`, `Settings`) — gồm 3 tab **`Skills & MCP`** (3 chế độ `Kế thừa` / `Chọn lọc` / `Tắt hết`), **`Hồ sơ & Hành vi`** và **`Bộ nhớ riêng`** (còn `Lịch chạy` là màn hình độc lập).
+- Cấu hình đội ngũ lưu tại `~/.codex-hub/agents.json` (mặc định khởi tạo duy nhất 1 chuyên gia `default` / `@default` dùng chung `~/.codex-hub/memory/`), quản lý tại menu riêng **`Chuyên gia`** trên thanh Icon Rail trái (`Chat`, `Chuyên gia`, `Lịch chạy`, `Giám sát`, `Settings`) — gồm 3 tab **`Skills & MCP`** (danh sách chọn lọc 2 cột trực tiếp), **`Hồ sơ & Hành vi`** và **`Bộ nhớ riêng`** (còn `Lịch chạy` là màn hình độc lập).
+- **Tạo/sửa/xóa chuyên gia qua `hub_control` (`upsert_agent`, `delete_agent`):** luôn tra `list_skills` và `list_mcp` trước để dùng đúng tên thật (không đoán tên). Chỉ tạo/sửa/xóa khi người dùng yêu cầu hoặc cho vai trò lặp lại rõ ràng — **không** tự ý đẻ chuyên gia mới cho tác vụ làm 1 lần. Không tự đổi `isDefault`/`telegramDefault` hay xóa chuyên gia khi người dùng không yêu cầu đích danh. Thao tác này bị chặn trong Cron, tác vụ nền hoặc phiên con ủy quyền, giới hạn 20 chuyên gia và không vượt quyền `allowExec` của phiên hiện tại.
 - **Bộ nhớ 2 tầng chống ô nhiễm ngữ cảnh:** mọi chuyên gia đều đọc `~/.codex-hub/memory/profile.md` chung, nhưng chỉ đọc & ghi `playbook.md` + `notes.md` riêng trong `~/.codex-hub/agents/<agent_id>/memory/` (chuyên gia có `useRootMemory: true` giữ thư mục `memory/` gốc để bảo toàn dữ liệu cũ).
 - **Cô lập đồ nghề & Giao việc chéo:** mỗi chuyên gia có thể giới hạn Skills/MCP riêng, gắn mặc định cho từng Project hoặc từng lịch Cron, gọi nhanh bằng `@handle` ở đầu câu chat, lệnh `/use <handle>` trên Telegram, hoặc nhờ đồng nghiệp qua `ask_agent(agent, task, background?)` (mặc định đồng bộ; đặt `background: true` để chạy nền không chặn luồng chính và tự gom **Fan-in** về đúng thread cha khi xong; vẫn giữ mạch tab Temporary theo phiên).
 
@@ -44,6 +45,7 @@ Dùng skill này khi người dùng hỏi về trạng thái, cách hoạt độ
 - Bật/tắt 1 MCP server: `[[CALL]]{"name":"hub_control","arguments":{"action":"toggle_mcp","name":"hub_web","enabled":true}}[[/CALL]]`
 - Liệt kê skills đang có: `[[CALL]]{"name":"hub_control","arguments":{"action":"list_skills"}}[[/CALL]]`
 - Bật/tắt 1 skill: `[[CALL]]{"name":"hub_control","arguments":{"action":"toggle_skill","name":"codebase-reviewer","enabled":true}}[[/CALL]]`
+- Tạo chuyên gia mới: `[[CALL]]{"name":"hub_control","arguments":{"action":"upsert_agent","id":"reviewer","name":"Code Reviewer","handle":"@reviewer","icon":"shield","description":"Review code Rust","instructions":"Chỉ review kỹ và dẫn file/dòng.","allowExec":false,"enabledSkills":["codebase-reviewer"],"enabledMcps":["hub_self"]}}[[/CALL]]`
 
 ## Lệnh CLI chẩn đoán
 - `codex-hub doctor` — kiểm tra sức khỏe gateway, trình duyệt và cấu hình.

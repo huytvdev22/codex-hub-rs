@@ -2453,6 +2453,18 @@ pub async fn admin_assistant_events(
                                 break;
                             }
                         }
+                        Ok(AssistantRealtimeEvent::AgentsUpdated { action, agent_id }) => {
+                            let payload = json!({
+                                "action": action,
+                                "agentId": agent_id,
+                            });
+                            if tx
+                                .send(Event::default().event("agents_updated").data(payload.to_string()))
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                             let snap = assistant.list_active_turns();
                             let jobs: Vec<AsyncJobDto> = assistant

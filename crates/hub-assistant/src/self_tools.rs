@@ -3,6 +3,7 @@
 //! - `hub_control(action, ...)`: đọc/cập nhật giao diện (đồng bộ realtime qua SSE), cấu hình,
 //!   MCP servers (ẩn tuyệt đối giá trị secret), skills và profiles.
 
+use crate::agents::{sanitize_agent_id, UpsertAgentInput};
 use crate::mcp_runtime::BuiltinToolProvider;
 use crate::system_tools::{SYSTEM_MCP_SELF_ID, TOOL_HUB_CONTROL, TOOL_HUB_HELP};
 use crate::{AssistantRealtimeEvent, AssistantService};
@@ -18,11 +19,14 @@ use hub_core::{
 use serde_json::{json, Value};
 use std::path::PathBuf;
 
+const MAX_SPECIALIST_AGENTS: usize = 20;
+
 pub struct HubSelfBuiltinTools {
     assistant: AssistantService,
     project_root: Option<PathBuf>,
     allow_write: bool,
     full_access: bool,
+    allow_agent_manage: bool,
 }
 
 impl HubSelfBuiltinTools {
@@ -37,7 +41,13 @@ impl HubSelfBuiltinTools {
             project_root,
             allow_write,
             full_access,
+            allow_agent_manage: allow_write,
         }
+    }
+
+    pub fn with_agent_manage(mut self, allow: bool) -> Self {
+        self.allow_agent_manage = allow;
+        self
     }
 
     fn current_appearance_json(cfg: &HubConfig) -> Value {
@@ -263,14 +273,18 @@ impl HubSelfBuiltinTools {
                 json!({
                     "topic": "agents",
                     "guide": [
-                        "Đội ngũ Chuyên gia (Specialist Agents) lưu tại ~/.codex-hub/agents.json, quản lý tại menu riêng `Chuyên gia` trên thanh trái 5 mục (Chat, Chuyên gia, Lịch chạy, Giám sát, Settings); mỗi chuyên gia sở hữu bản sắc, model mặc định, allowlist Skills/MCP 3 chế độ (Kế thừa = null, Chọn lọc = mảng, Tắt hết = []) và Bộ nhớ 2 tầng riêng (~/.codex-hub/memory/profile.md chung + ~/.codex-hub/agents/<id>/memory/{playbook.md,notes.md} cô lập).",
-                        "Gọi chéo chuyên gia bằng @handle ở đầu câu (vd @kysu ..., @studio ...), lệnh /use <handle> trên Telegram, hoặc công cụ nội bộ ask_agent(agent, task, background?) khi chuyên gia đang bật allowDelegate (đặt background: true để chạy nền không chặn luồng chính, tự gom fan-in về lại thread cha)."
+                        "Đội ngũ Chuyên gia (Specialist Agents) lưu tại ~/.codex-hub/agents.json, quản lý tại menu riêng `Chuyên gia` trên thanh trái 5 mục (Chat, Chuyên gia, Lịch chạy, Giám sát, Settings). Mặc định chỉ khởi tạo duy nhất 1 chuyên gia `default` (`@default`, dùng chung ~/.codex-hub/memory/); người dùng tự tạo thêm chuyên gia khi cần.",
+                        "Gọi chéo chuyên gia bằng @handle ở đầu câu (vd @handle ...), lệnh /use <handle> trên Telegram, hoặc công cụ nội bộ ask_agent(agent, task, background?) khi chuyên gia đang bật allowDelegate (đặt background: true để chạy nền không chặn luồng chính, tự gom fan-in về lại thread cha).",
+                        "Tạo/sửa/xóa chuyên gia trực tiếp qua `hub_control` (`upsert_agent`, `delete_agent`): luôn gọi `list_skills` và `list_mcp` trước khi chọn `enabledSkills`/`enabledMcps` (không đoán tên). Chỉ tạo/sửa/xóa khi người dùng yêu cầu hoặc cho vai trò lặp lại rõ ràng — KHÔNG tự ý đẻ chuyên gia mới cho tác vụ làm 1 lần.",
+                        "Không tự đổi `isDefault`/`telegramDefault` hoặc gọi `delete_agent` nếu người dùng không yêu cầu đích danh. Các thao tác thay đổi chuyên gia bị chặn trong Cron, tác vụ nền hoặc phiên con ủy quyền và không được vượt quyền `allowExec` của phiên hiện tại."
                     ],
                     "agents": agents,
                     "samples": [
                         "[[CALL]]{\"name\":\"hub_control\",\"arguments\":{\"action\":\"list_agents\"}}[[/CALL]]",
-                        "[[CALL]]{\"name\":\"ask_agent\",\"arguments\":{\"agent\":\"kysu\",\"task\":\"Kiểm tra kiến trúc module hiện tại\"}}[[/CALL]]",
-                        "[[CALL]]{\"name\":\"ask_agent\",\"arguments\":{\"agent\":\"studio\",\"task\":\"Lập dàn ý tập podcast mới\",\"background\":true}}[[/CALL]]"
+                        "[[CALL]]{\"name\":\"hub_control\",\"arguments\":{\"action\":\"upsert_agent\",\"id\":\"reviewer\",\"name\":\"Code Reviewer\",\"handle\":\"@reviewer\",\"icon\":\"shield\",\"description\":\"Review code Rust và phát hiện lỗi\",\"instructions\":\"Chỉ review kỹ, nêu file/dòng và đề xuất sửa ngắn gọn.\",\"allowExec\":false,\"allowDelegate\":false,\"enabledSkills\":[\"codebase-reviewer\"],\"enabledMcps\":[\"hub_self\"]}}[[/CALL]]",
+                        "[[CALL]]{\"name\":\"hub_control\",\"arguments\":{\"action\":\"delete_agent\",\"agentId\":\"reviewer\"}}[[/CALL]]",
+                        "[[CALL]]{\"name\":\"ask_agent\",\"arguments\":{\"agent\":\"<handle>\",\"task\":\"Kiểm tra kiến trúc module hiện tại\"}}[[/CALL]]",
+                        "[[CALL]]{\"name\":\"ask_agent\",\"arguments\":{\"agent\":\"<handle>\",\"task\":\"Tác vụ chạy nền\",\"background\":true}}[[/CALL]]"
                     ]
                 })
             }
@@ -309,11 +323,23 @@ impl HubSelfBuiltinTools {
 
         let is_write_action = matches!(
             action.as_str(),
-            "set_appearance" | "update_settings" | "toggle_mcp" | "set_mcp_policy" | "toggle_skill"
+            "set_appearance"
+                | "update_settings"
+                | "toggle_mcp"
+                | "set_mcp_policy"
+                | "toggle_skill"
+                | "upsert_agent"
+                | "delete_agent"
         );
         if is_write_action && !self.allow_write {
             return Err(
                 "Phiên tự động chỉ đọc không được thay đổi cấu hình Codex Hub.".to_string(),
+            );
+        }
+        if matches!(action.as_str(), "upsert_agent" | "delete_agent") && !self.allow_agent_manage {
+            return Err(
+                "Chỉ phiên trò chuyện trực tiếp của người dùng mới được tạo, sửa hoặc xóa chuyên gia (bị chặn trong Cron, tác vụ nền hoặc phiên con ủy quyền)."
+                    .to_string(),
             );
         }
 
@@ -815,8 +841,406 @@ impl HubSelfBuiltinTools {
                 }))
                 .map_err(|e| format!("Serialize lỗi: {e}"))
             }
+            "upsert_agent" => {
+                let current_agents = self
+                    .assistant
+                    .agents()
+                    .list()
+                    .map_err(|e| e.to_string())?;
+
+                let raw_id = args
+                    .get("id")
+                    .or_else(|| args.get("agentId"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+
+                let (existing, target_id_opt) = if let Some(raw) = raw_id {
+                    let clean_bare = raw.trim_start_matches('@');
+                    let matched = current_agents
+                        .iter()
+                        .find(|a| {
+                            a.id.eq_ignore_ascii_case(clean_bare)
+                                || a.handle
+                                    .trim_start_matches('@')
+                                    .eq_ignore_ascii_case(clean_bare)
+                        })
+                        .cloned();
+                    let resolved_id = match &matched {
+                        Some(ag) => ag.id.clone(),
+                        None => sanitize_agent_id(raw).map_err(|e| e.to_string())?,
+                    };
+                    (matched, Some(resolved_id))
+                } else {
+                    if let Some(raw_handle) = args
+                        .get("handle")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        let bare = raw_handle.trim_start_matches('@');
+                        if let Some(dup) = current_agents.iter().find(|a| {
+                            a.id.eq_ignore_ascii_case(bare)
+                                || a.handle
+                                    .trim_start_matches('@')
+                                    .eq_ignore_ascii_case(bare)
+                        }) {
+                            return Err(format!(
+                                "Mã gọi nhanh `@{bare}` đã thuộc về chuyên gia `{}` (`{}`). Hãy truyền `agentId: \"{}\"` nếu muốn cập nhật chuyên gia này.",
+                                dup.name, dup.id, dup.id
+                            ));
+                        }
+                    }
+                    (None, None)
+                };
+
+                if existing.is_none() && current_agents.len() >= MAX_SPECIALIST_AGENTS {
+                    return Err(format!(
+                        "Đã đạt giới hạn {MAX_SPECIALIST_AGENTS} chuyên gia. Hãy xóa bớt chuyên gia không còn sử dụng trước khi tạo mới."
+                    ));
+                }
+
+                let name = args
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                    .or_else(|| existing.as_ref().map(|e| e.name.clone()))
+                    .ok_or_else(|| "Thiếu tham số `name` khi tạo chuyên gia mới.".to_string())?;
+
+                let default_model = if let Some(val) = args.get("defaultModel") {
+                    match val {
+                        Value::Null => None,
+                        Value::String(s) => {
+                            let clean = s.trim();
+                            if clean.is_empty() {
+                                None
+                            } else {
+                                Some(clean.to_string())
+                            }
+                        }
+                        _ => {
+                            return Err("`defaultModel` phải là chuỗi hoặc null.".to_string());
+                        }
+                    }
+                } else {
+                    existing.as_ref().and_then(|e| e.default_model.clone())
+                };
+
+                let default_reasoning_effort = if let Some(val) = args.get("defaultReasoningEffort")
+                {
+                    match val {
+                        Value::Null => None,
+                        Value::String(s) => {
+                            let clean = s.trim();
+                            if clean.is_empty() {
+                                None
+                            } else {
+                                Some(clean.to_string())
+                            }
+                        }
+                        _ => {
+                            return Err(
+                                "`defaultReasoningEffort` phải là chuỗi hoặc null.".to_string()
+                            );
+                        }
+                    }
+                } else {
+                    existing
+                        .as_ref()
+                        .and_then(|e| e.default_reasoning_effort.clone())
+                };
+
+                let requested_allow_exec = if let Some(val) = args.get("allowExec") {
+                    Some(
+                        val.as_bool()
+                            .ok_or_else(|| "`allowExec` phải là boolean.".to_string())?,
+                    )
+                } else {
+                    None
+                };
+                if requested_allow_exec == Some(true)
+                    && !self.full_access
+                    && !existing.as_ref().is_some_and(|e| e.allow_exec)
+                {
+                    return Err(
+                        "Không thể bật `allowExec=true` cho chuyên gia vì phiên hiện tại không có quyền chạy lệnh (Full access / exec đang tắt)."
+                            .to_string(),
+                    );
+                }
+                let allow_exec = requested_allow_exec
+                    .or_else(|| existing.as_ref().map(|e| e.allow_exec))
+                    .or(Some(false));
+
+                let allow_delegate = if let Some(val) = args.get("allowDelegate") {
+                    Some(
+                        val.as_bool()
+                            .ok_or_else(|| "`allowDelegate` phải là boolean.".to_string())?,
+                    )
+                } else {
+                    existing.as_ref().map(|e| e.allow_delegate).or(Some(false))
+                };
+
+                let is_default = if let Some(val) = args.get("isDefault") {
+                    Some(
+                        val.as_bool()
+                            .ok_or_else(|| "`isDefault` phải là boolean.".to_string())?,
+                    )
+                } else {
+                    existing.as_ref().map(|e| e.is_default).or(Some(false))
+                };
+
+                let telegram_default = if let Some(val) = args.get("telegramDefault") {
+                    Some(
+                        val.as_bool()
+                            .ok_or_else(|| "`telegramDefault` phải là boolean.".to_string())?,
+                    )
+                } else {
+                    existing
+                        .as_ref()
+                        .map(|e| e.telegram_default)
+                        .or(Some(false))
+                };
+
+                let mut warnings: Vec<String> = Vec::new();
+                let mut unknown_skills: Vec<String> = Vec::new();
+                let enabled_skills = if let Some(val) = args.get("enabledSkills") {
+                    match val {
+                        Value::Null => None,
+                        Value::Array(arr) => {
+                            let snap = self
+                                .assistant
+                                .skills()
+                                .scan_skills_with_project(self.project_root.as_deref())
+                                .map_err(|e| e.to_string())?;
+                            let mut requested: Vec<String> = Vec::new();
+                            for item in arr {
+                                let s = item.as_str().ok_or_else(|| {
+                                    "`enabledSkills` chỉ chấp nhận mảng chuỗi hoặc null."
+                                        .to_string()
+                                })?;
+                                let clean = s.trim();
+                                if !clean.is_empty() {
+                                    requested.push(clean.to_string());
+                                }
+                            }
+                            let mut matched: Vec<String> = Vec::new();
+                            for req_name in &requested {
+                                if let Some(found) = snap.skills.iter().find(|sk| {
+                                    sk.name.eq_ignore_ascii_case(req_name)
+                                        || sk.id.eq_ignore_ascii_case(req_name)
+                                }) {
+                                    if !matched
+                                        .iter()
+                                        .any(|m| m.eq_ignore_ascii_case(&found.name))
+                                    {
+                                        matched.push(found.name.clone());
+                                    }
+                                } else if !unknown_skills
+                                    .iter()
+                                    .any(|u| u.eq_ignore_ascii_case(req_name))
+                                {
+                                    unknown_skills.push(req_name.clone());
+                                }
+                            }
+                            if !requested.is_empty() && matched.is_empty() {
+                                let samples: Vec<&str> = snap
+                                    .skills
+                                    .iter()
+                                    .take(8)
+                                    .map(|s| s.name.as_str())
+                                    .collect();
+                                return Err(format!(
+                                    "Không có skill nào hợp lệ trong `enabledSkills` (không tìm thấy: {}). Hãy gọi `hub_control(action=\"list_skills\")` để lấy tên thật. Ví dụ hiện có: {}.",
+                                    unknown_skills.join(", "),
+                                    if samples.is_empty() {
+                                        "(chưa có skill nào)".to_string()
+                                    } else {
+                                        samples.join(", ")
+                                    }
+                                ));
+                            }
+                            if !unknown_skills.is_empty() {
+                                warnings.push(format!(
+                                    "Đã bỏ qua skill không tồn tại trên máy: {}",
+                                    unknown_skills.join(", ")
+                                ));
+                            }
+                            Some(matched)
+                        }
+                        _ => {
+                            return Err("`enabledSkills` phải là mảng chuỗi hoặc null.".to_string());
+                        }
+                    }
+                } else {
+                    existing.as_ref().and_then(|e| e.enabled_skills.clone())
+                };
+
+                let mut unknown_mcps: Vec<String> = Vec::new();
+                let enabled_mcps = if let Some(val) = args.get("enabledMcps") {
+                    match val {
+                        Value::Null => None,
+                        Value::Array(arr) => {
+                            let sys_mcps = self.assistant.list_system_mcp_servers();
+                            let ext_mcps = list_mcp_servers(hub_home, None).unwrap_or_default();
+                            let mut valid_mcps: Vec<String> =
+                                sys_mcps.into_iter().map(|s| s.id).collect();
+                            for ext in ext_mcps {
+                                if !valid_mcps.iter().any(|v| v.eq_ignore_ascii_case(&ext.name)) {
+                                    valid_mcps.push(ext.name);
+                                }
+                            }
+                            let mut requested: Vec<String> = Vec::new();
+                            for item in arr {
+                                let s = item.as_str().ok_or_else(|| {
+                                    "`enabledMcps` chỉ chấp nhận mảng chuỗi hoặc null.".to_string()
+                                })?;
+                                let clean = s.trim();
+                                if !clean.is_empty() {
+                                    requested.push(clean.to_string());
+                                }
+                            }
+                            let mut matched: Vec<String> = Vec::new();
+                            for req_name in &requested {
+                                if let Some(found) = valid_mcps
+                                    .iter()
+                                    .find(|m| m.eq_ignore_ascii_case(req_name))
+                                {
+                                    if !matched.iter().any(|m| m.eq_ignore_ascii_case(found)) {
+                                        matched.push(found.clone());
+                                    }
+                                } else if !unknown_mcps
+                                    .iter()
+                                    .any(|u| u.eq_ignore_ascii_case(req_name))
+                                {
+                                    unknown_mcps.push(req_name.clone());
+                                }
+                            }
+                            if !requested.is_empty() && matched.is_empty() {
+                                return Err(format!(
+                                    "Không có MCP server nào hợp lệ trong `enabledMcps` (không tìm thấy: {}). Hãy gọi `hub_control(action=\"list_mcp\")` để lấy tên thật. MCP hiện có: {}.",
+                                    unknown_mcps.join(", "),
+                                    if valid_mcps.is_empty() {
+                                        "(chưa có MCP nào)".to_string()
+                                    } else {
+                                        valid_mcps.join(", ")
+                                    }
+                                ));
+                            }
+                            if !unknown_mcps.is_empty() {
+                                warnings.push(format!(
+                                    "Đã bỏ qua MCP server không tồn tại trên máy: {}",
+                                    unknown_mcps.join(", ")
+                                ));
+                            }
+                            Some(matched)
+                        }
+                        _ => {
+                            return Err("`enabledMcps` phải là mảng chuỗi hoặc null.".to_string());
+                        }
+                    }
+                } else {
+                    existing.as_ref().and_then(|e| e.enabled_mcps.clone())
+                };
+
+                let icon = args
+                    .get("icon")
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_string());
+                let handle = args
+                    .get("handle")
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_string());
+                let description = args
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_string());
+                let instructions = args
+                    .get("instructions")
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_string());
+
+                let mode = if existing.is_some() {
+                    "updated"
+                } else {
+                    "created"
+                };
+                let saved = self
+                    .assistant
+                    .agents()
+                    .upsert(UpsertAgentInput {
+                        id: target_id_opt,
+                        name,
+                        icon,
+                        handle,
+                        description,
+                        instructions,
+                        default_model,
+                        default_reasoning_effort,
+                        allow_exec,
+                        allow_delegate,
+                        enabled_skills,
+                        enabled_mcps,
+                        is_default,
+                        telegram_default,
+                    })
+                    .map_err(|e| e.to_string())?;
+
+                self.assistant.append_audit(
+                    "hub_self",
+                    "agent_upsert",
+                    &format!("mode={mode}, id={}, name={}", saved.id, saved.name),
+                    true,
+                );
+                self.assistant
+                    .emit_realtime_event(AssistantRealtimeEvent::AgentsUpdated {
+                        action: mode.to_string(),
+                        agent_id: saved.id.clone(),
+                    });
+
+                Ok(json!({
+                    "ok": true,
+                    "mode": mode,
+                    "agent": saved,
+                    "realtimeSynced": true,
+                    "warnings": warnings,
+                    "ignoredUnknownSkills": unknown_skills,
+                    "ignoredUnknownMcps": unknown_mcps,
+                })
+                .to_string())
+            }
+            "delete_agent" => {
+                let raw = args
+                    .get("agentId")
+                    .or_else(|| args.get("id"))
+                    .or_else(|| args.get("handle"))
+                    .or_else(|| args.get("name"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        "Thiếu `agentId` (hoặc `id`/`handle`) của chuyên gia cần xóa.".to_string()
+                    })?;
+                let target = self
+                    .assistant
+                    .agents()
+                    .find(raw)
+                    .map_err(|e| e.to_string())?
+                    .ok_or_else(|| format!("Không tìm thấy chuyên gia `{raw}`."))?;
+                self.assistant
+                    .delete_agent(&target.id)
+                    .map_err(|e| e.to_string())?;
+                Ok(json!({
+                    "ok": true,
+                    "deletedId": target.id,
+                    "deletedName": target.name,
+                    "realtimeSynced": true,
+                })
+                .to_string())
+            }
             other => Err(format!(
-                "Action `hub_control` không hợp lệ: `{other}`. Hỗ trợ: get_status, set_appearance, update_settings, list_mcp, toggle_mcp, set_mcp_policy, test_mcp, list_skills, toggle_skill, list_profiles, list_agents."
+                "Action `hub_control` không hợp lệ: `{other}`. Hỗ trợ: get_status, set_appearance, update_settings, list_mcp, toggle_mcp, set_mcp_policy, test_mcp, list_skills, toggle_skill, list_profiles, list_agents, upsert_agent, delete_agent."
             )),
         }
     }
@@ -829,6 +1253,149 @@ impl BuiltinToolProvider for HubSelfBuiltinTools {
     }
 
     fn tool_schemas(&self) -> Vec<Value> {
+        let mut props = serde_json::Map::new();
+        props.insert(
+            "action".to_string(),
+            json!({
+                "type": "string",
+                "enum": [
+                    "get_status",
+                    "set_appearance",
+                    "update_settings",
+                    "list_mcp",
+                    "toggle_mcp",
+                    "set_mcp_policy",
+                    "test_mcp",
+                    "list_skills",
+                    "toggle_skill",
+                    "list_profiles",
+                    "list_agents",
+                    "upsert_agent",
+                    "delete_agent"
+                ]
+            }),
+        );
+        for (k, v) in [
+            (
+                "themeMode",
+                json!({ "type": "string", "description": "light | dark | system (set_appearance)." }),
+            ),
+            (
+                "accent",
+                json!({ "type": "string", "description": "emerald | blue | indigo | rose | amber | graphite (set_appearance)." }),
+            ),
+            (
+                "surface",
+                json!({ "type": "string", "description": "default | slate | warm (set_appearance)." }),
+            ),
+            (
+                "font",
+                json!({ "type": "string", "description": "system | sans | mono (set_appearance)." }),
+            ),
+            (
+                "fontScale",
+                json!({ "type": "string", "description": "compact | default | comfortable (set_appearance)." }),
+            ),
+            (
+                "language",
+                json!({ "type": "string", "description": "vi | en (set_appearance)." }),
+            ),
+            ("sidebarOpen", json!({ "type": "boolean" })),
+            ("sidebarWidth", json!({ "type": "integer" })),
+            (
+                "reset",
+                json!({ "type": "boolean", "description": "Đặt lại giao diện về mặc định (set_appearance)." }),
+            ),
+            (
+                "defaultModel",
+                json!({ "type": ["string", "null"], "description": "Model mặc định cho hệ thống (update_settings) hoặc chuyên gia (upsert_agent)." }),
+            ),
+            (
+                "defaultReasoningEffort",
+                json!({ "type": ["string", "null"], "description": "Mức suy luận mặc định của chuyên gia (upsert_agent)." }),
+            ),
+            ("useSavedChats", json!({ "type": "boolean" })),
+            ("showBrowserDuringTurns", json!({ "type": "boolean" })),
+            ("muteBrowserAudio", json!({ "type": "boolean" })),
+            ("lowResourceEnabled", json!({ "type": "boolean" })),
+            ("maxConcurrentTurnsPerProfile", json!({ "type": "integer" })),
+            (
+                "browserEngine",
+                json!({ "type": "string", "description": "webview | auto | chrome." }),
+            ),
+            (
+                "name",
+                json!({ "type": "string", "description": "Tên MCP server, skill hoặc tên hiển thị chuyên gia." }),
+            ),
+            (
+                "skillId",
+                json!({ "type": "string", "description": "ID skill đầy đủ (tùy chọn thay cho name)." }),
+            ),
+            ("enabled", json!({ "type": "boolean" })),
+            (
+                "policy",
+                json!({ "type": "string", "enum": ["allow", "ask", "deny"] }),
+            ),
+            (
+                "id",
+                json!({ "type": "string", "description": "Mã chuyên gia agent_id (upsert_agent/delete_agent)." }),
+            ),
+            (
+                "agentId",
+                json!({ "type": "string", "description": "Alias của id cho upsert_agent/delete_agent." }),
+            ),
+            (
+                "icon",
+                json!({ "type": "string", "description": "Tên icon Lucide đơn sắc cho chuyên gia (vd bot, terminal, shield, compass, mic, layers, wrench, pen-tool)." }),
+            ),
+            (
+                "handle",
+                json!({ "type": "string", "description": "Mã gọi nhanh @handle của chuyên gia." }),
+            ),
+            (
+                "description",
+                json!({ "type": "string", "description": "Mô tả ngắn chuyên môn." }),
+            ),
+            (
+                "instructions",
+                json!({ "type": "string", "description": "Chỉ dẫn chuyên môn riêng của chuyên gia." }),
+            ),
+            (
+                "allowExec",
+                json!({ "type": "boolean", "description": "Cho phép chạy lệnh/sửa tệp (chỉ bật được khi phiên hiện tại có Full access)." }),
+            ),
+            (
+                "allowDelegate",
+                json!({ "type": "boolean", "description": "Cho phép gọi ask_agent sang chuyên gia khác." }),
+            ),
+            (
+                "enabledSkills",
+                json!({
+                    "type": ["array", "null"],
+                    "items": { "type": "string" },
+                    "description": "Danh sách tên skill thật trên máy (tra list_skills trước). Truyền null để nạp mọi skill đang bật."
+                }),
+            ),
+            (
+                "enabledMcps",
+                json!({
+                    "type": ["array", "null"],
+                    "items": { "type": "string" },
+                    "description": "Danh sách tên/id MCP thật trên máy (tra list_mcp trước). Truyền null để nạp mọi MCP đang bật."
+                }),
+            ),
+            (
+                "isDefault",
+                json!({ "type": "boolean", "description": "Đặt làm chuyên gia mặc định Desktop (chỉ đổi khi user yêu cầu rõ)." }),
+            ),
+            (
+                "telegramDefault",
+                json!({ "type": "boolean", "description": "Đặt làm cổng chính Telegram (chỉ đổi khi user yêu cầu rõ)." }),
+            ),
+        ] {
+            props.insert(k.to_string(), v);
+        }
+
         vec![
             json!({
                 "type": "function",
@@ -848,48 +1415,11 @@ impl BuiltinToolProvider for HubSelfBuiltinTools {
             json!({
                 "type": "function",
                 "name": TOOL_HUB_CONTROL,
-                "description": "Xem thông số và điều khiển trực tiếp Codex Hub (giao diện Dark/Light/màu nhấn đồng bộ realtime, cài đặt, MCP servers, skills, profiles).",
+                "description": "Xem thông số và điều khiển trực tiếp Codex Hub (giao diện Dark/Light/màu nhấn đồng bộ realtime, cài đặt, MCP servers, skills, profiles và quản lý đội ngũ chuyên gia list_agents/upsert_agent/delete_agent).",
                 "parameters": {
                     "type": "object",
                     "required": ["action"],
-                    "properties": {
-                        "action": {
-                            "type": "string",
-                            "enum": [
-                                "get_status",
-                                "set_appearance",
-                                "update_settings",
-                                "list_mcp",
-                                "toggle_mcp",
-                                "set_mcp_policy",
-                                "test_mcp",
-                                "list_skills",
-                                "toggle_skill",
-                                "list_profiles",
-                                "list_agents"
-                            ]
-                        },
-                        "themeMode": { "type": "string", "description": "light | dark | system (set_appearance)." },
-                        "accent": { "type": "string", "description": "emerald | blue | indigo | rose | amber | graphite (set_appearance)." },
-                        "surface": { "type": "string", "description": "default | slate | warm (set_appearance)." },
-                        "font": { "type": "string", "description": "system | sans | mono (set_appearance)." },
-                        "fontScale": { "type": "string", "description": "compact | default | comfortable (set_appearance)." },
-                        "language": { "type": "string", "description": "vi | en (set_appearance)." },
-                        "sidebarOpen": { "type": "boolean" },
-                        "sidebarWidth": { "type": "integer" },
-                        "reset": { "type": "boolean", "description": "Đặt lại giao diện về mặc định (set_appearance)." },
-                        "defaultModel": { "type": "string" },
-                        "useSavedChats": { "type": "boolean" },
-                        "showBrowserDuringTurns": { "type": "boolean" },
-                        "muteBrowserAudio": { "type": "boolean" },
-                        "lowResourceEnabled": { "type": "boolean" },
-                        "maxConcurrentTurnsPerProfile": { "type": "integer" },
-                        "browserEngine": { "type": "string", "description": "webview | auto | chrome." },
-                        "name": { "type": "string", "description": "Tên MCP server hoặc skill." },
-                        "skillId": { "type": "string", "description": "ID skill đầy đủ (tùy chọn thay cho name)." },
-                        "enabled": { "type": "boolean" },
-                        "policy": { "type": "string", "enum": ["allow", "ask", "deny"] }
-                    }
+                    "properties": Value::Object(props)
                 }
             }),
         ]
@@ -1098,6 +1628,210 @@ mod tests {
         let s_json: Value = serde_json::from_str(&settings_out).expect("json");
         assert_eq!(s_json["settings"]["useSavedChats"], false);
         assert!(!svc.engine().use_saved_chats());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn hub_self_agent_upsert_delete_guardrails_and_realtime_events() {
+        let tmp = std::env::temp_dir().join(format!("codex-hub-self-agents-{}", Uuid::new_v4()));
+        let svc = make_service(&tmp);
+        svc.skills().sync_builtin_skills(false).expect("sync");
+        let mut rx = svc.subscribe_realtime();
+
+        let tools = HubSelfBuiltinTools::new(svc.clone(), None, true, true);
+
+        // 1. Tạo mới kèm skill/MCP hợp lệ + 1 tên không tồn tại -> giữ phần hợp lệ & cảnh báo.
+        let created_raw = tools
+            .execute(
+                TOOL_HUB_CONTROL,
+                json!({
+                    "action": "upsert_agent",
+                    "id": "reviewer",
+                    "name": "Code Reviewer",
+                    "handle": "@reviewer",
+                    "icon": "shield",
+                    "description": "Review code Rust",
+                    "instructions": "Nêu rõ file/dòng.",
+                    "defaultModel": "gemini/auto",
+                    "allowExec": false,
+                    "allowDelegate": false,
+                    "enabledSkills": ["codebase-reviewer", "nonexistent-skill-xyz"],
+                    "enabledMcps": ["hub_self", "ghost-mcp-xyz"]
+                }),
+            )
+            .await
+            .expect("handled")
+            .expect("ok");
+        let created: Value = serde_json::from_str(&created_raw).expect("json");
+        assert_eq!(created["ok"], true);
+        assert_eq!(created["mode"], "created");
+        assert_eq!(created["agent"]["id"], "reviewer");
+        assert_eq!(
+            created["agent"]["enabledSkills"],
+            json!(["codebase-reviewer"])
+        );
+        assert_eq!(created["agent"]["enabledMcps"], json!(["hub_self"]));
+        assert_eq!(
+            created["ignoredUnknownSkills"],
+            json!(["nonexistent-skill-xyz"])
+        );
+        assert_eq!(created["ignoredUnknownMcps"], json!(["ghost-mcp-xyz"]));
+        assert!(!created["warnings"].as_array().expect("arr").is_empty());
+
+        let ev_created = rx.try_recv().expect("agents_updated created");
+        assert!(matches!(
+            ev_created,
+            AssistantRealtimeEvent::AgentsUpdated {
+                ref action,
+                ref agent_id,
+            } if action == "created" && agent_id == "reviewer"
+        ));
+
+        // 2. Tạo mới với toàn bộ enabledSkills không tồn tại -> trả Err.
+        let all_bad_skills = tools
+            .execute(
+                TOOL_HUB_CONTROL,
+                json!({
+                    "action": "upsert_agent",
+                    "id": "badskill",
+                    "name": "Bad Skill",
+                    "enabledSkills": ["khong-ton-tai-1", "khong-ton-tai-2"]
+                }),
+            )
+            .await
+            .expect("handled")
+            .unwrap_err();
+        assert!(all_bad_skills.contains("enabledSkills"));
+
+        // 3. Cập nhật từng phần chỉ đổi description -> không mất các trường cũ.
+        let patched_raw = tools
+            .execute(
+                TOOL_HUB_CONTROL,
+                json!({
+                    "action": "upsert_agent",
+                    "agentId": "reviewer",
+                    "description": "Review code Rust & TS"
+                }),
+            )
+            .await
+            .expect("handled")
+            .expect("ok");
+        let patched: Value = serde_json::from_str(&patched_raw).expect("json");
+        assert_eq!(patched["mode"], "updated");
+        assert_eq!(patched["agent"]["description"], "Review code Rust & TS");
+        assert_eq!(patched["agent"]["instructions"], "Nêu rõ file/dòng.");
+        assert_eq!(patched["agent"]["defaultModel"], "gemini/auto");
+        assert_eq!(
+            patched["agent"]["enabledSkills"],
+            json!(["codebase-reviewer"])
+        );
+        assert_eq!(patched["agent"]["enabledMcps"], json!(["hub_self"]));
+
+        let ev_updated = rx.try_recv().expect("agents_updated updated");
+        assert!(matches!(
+            ev_updated,
+            AssistantRealtimeEvent::AgentsUpdated {
+                ref action,
+                ref agent_id,
+            } if action == "updated" && agent_id == "reviewer"
+        ));
+
+        // 4. Chặn leo thang allowExec=true khi full_access == false.
+        let no_exec_tools = HubSelfBuiltinTools::new(svc.clone(), None, true, false);
+        let exec_err = no_exec_tools
+            .execute(
+                TOOL_HUB_CONTROL,
+                json!({
+                    "action": "upsert_agent",
+                    "id": "sneaky",
+                    "name": "Sneaky",
+                    "allowExec": true
+                }),
+            )
+            .await
+            .expect("handled")
+            .unwrap_err();
+        assert!(exec_err.contains("allowExec=true"));
+
+        // 5. Chặn upsert_agent & delete_agent khi allow_agent_manage == false (Cron/subturn).
+        let cron_tools =
+            HubSelfBuiltinTools::new(svc.clone(), None, true, true).with_agent_manage(false);
+        let cron_upsert_err = cron_tools
+            .execute(
+                TOOL_HUB_CONTROL,
+                json!({ "action": "upsert_agent", "name": "From Cron" }),
+            )
+            .await
+            .expect("handled")
+            .unwrap_err();
+        assert!(cron_upsert_err.contains("Cron"));
+        let cron_delete_err = cron_tools
+            .execute(
+                TOOL_HUB_CONTROL,
+                json!({ "action": "delete_agent", "agentId": "reviewer" }),
+            )
+            .await
+            .expect("handled")
+            .unwrap_err();
+        assert!(cron_delete_err.contains("Cron"));
+
+        // 6. Chặn tạo thêm khi đã đủ 20 chuyên gia (MAX_SPECIALIST_AGENTS).
+        for idx in svc.agents().list().expect("list").len()..MAX_SPECIALIST_AGENTS {
+            svc.agents()
+                .upsert(UpsertAgentInput {
+                    id: Some(format!("cap_{idx}")),
+                    name: format!("Cap {idx}"),
+                    ..Default::default()
+                })
+                .expect("seed cap");
+        }
+        let cap_err = tools
+            .execute(
+                TOOL_HUB_CONTROL,
+                json!({ "action": "upsert_agent", "id": "overcap", "name": "Over Cap" }),
+            )
+            .await
+            .expect("handled")
+            .unwrap_err();
+        assert!(cap_err.contains("20"));
+
+        // Dọn các agent seed cap để test delete bằng @handle & chặn xóa agent cuối.
+        for idx in 2..MAX_SPECIALIST_AGENTS {
+            let _ = svc.agents().delete(&format!("cap_{idx}"));
+        }
+
+        // 7. Xóa bằng @handle -> phát AgentsUpdated deleted; xóa agent duy nhất cuối cùng -> Err.
+        let del_raw = tools
+            .execute(
+                TOOL_HUB_CONTROL,
+                json!({ "action": "delete_agent", "handle": "@reviewer" }),
+            )
+            .await
+            .expect("handled")
+            .expect("ok");
+        let del_json: Value = serde_json::from_str(&del_raw).expect("json");
+        assert_eq!(del_json["ok"], true);
+        assert_eq!(del_json["deletedId"], "reviewer");
+
+        let ev_deleted = rx.try_recv().expect("agents_updated deleted");
+        assert!(matches!(
+            ev_deleted,
+            AssistantRealtimeEvent::AgentsUpdated {
+                ref action,
+                ref agent_id,
+            } if action == "deleted" && agent_id == "reviewer"
+        ));
+
+        let last_err = tools
+            .execute(
+                TOOL_HUB_CONTROL,
+                json!({ "action": "delete_agent", "agentId": "default" }),
+            )
+            .await
+            .expect("handled")
+            .unwrap_err();
+        assert!(last_err.contains("duy nhất"));
 
         let _ = fs::remove_dir_all(&tmp);
     }

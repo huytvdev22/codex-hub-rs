@@ -1096,6 +1096,11 @@ export interface UiStateUpdatedRealtimeEvent {
   sidebarWidth?: number;
 }
 
+export interface AgentsUpdatedRealtimeEvent {
+  action: "created" | "updated" | "deleted" | string;
+  agentId: string;
+}
+
 export interface UpdaterSettings {
   channel: "stable" | "beta" | string;
   autoCheck: boolean;
@@ -1633,6 +1638,7 @@ export interface AssistantRealtimeCallbacks {
   }) => void;
   onAsyncJobUpdated?: (ev: { job: AsyncJobItem }) => void;
   onUiStateUpdated?: (ev: UiStateUpdatedRealtimeEvent) => void;
+  onAgentsUpdated?: (ev: AgentsUpdatedRealtimeEvent) => void;
   onPhase?: (ev: { threadId: string; turnId: string; phase: string; label: string }) => void;
   onFocus?: (ev: { threadId: string; turnId: string; text: string }) => void;
   onSteps?: (ev: { threadId: string; turnId: string; steps: StepChecklistItem[] }) => void;
@@ -2375,6 +2381,10 @@ export function subscribeAssistantEvents(
                 case "ui_state_updated":
                   callbacks.onUiStateUpdated?.(obj as UiStateUpdatedRealtimeEvent);
                   window.dispatchEvent(new CustomEvent("codex-hub:ui-state-updated", { detail: obj }));
+                  break;
+                case "agents_updated":
+                  callbacks.onAgentsUpdated?.(obj as AgentsUpdatedRealtimeEvent);
+                  window.dispatchEvent(new CustomEvent("codex-hub:agents-updated", { detail: obj }));
                   break;
                 default:
                   break;

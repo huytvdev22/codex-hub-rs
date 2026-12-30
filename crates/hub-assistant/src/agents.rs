@@ -180,90 +180,27 @@ fn normalize_allowlist(opt: Option<Vec<String>>) -> Option<Vec<String>> {
     })
 }
 
-/// Bộ 4 chuyên gia cốt lõi khởi tạo sẵn lần đầu cho người dùng cá nhân.
+/// Chuyên gia mặc định duy nhất khởi tạo sẵn lần đầu.
 pub fn default_specialist_agents() -> Vec<AgentProfile> {
-    vec![
-        AgentProfile {
-            id: "tongquan".to_string(),
-            name: "Tổng quản".to_string(),
-            icon: "layers".to_string(),
-            handle: "@tongquan".to_string(),
-            description: "Trợ lý cá nhân điều phối việc hằng ngày, lịch chạy Cron và cổng chính Telegram.".to_string(),
-            instructions: "Bạn đóng vai trò Tổng quản cá nhân: điều phối công việc hằng ngày, nhắc lịch, tổng hợp thông tin nhanh gọn (đặc biệt dễ đọc trên Telegram) và chủ động dùng `ask_agent` nhờ Kỹ sư, Studio hoặc Nghiên cứu khi gặp tác vụ chuyên môn sâu. Khi cần kiểm chứng cấu hình hoặc skills thực tế của bản thân/đồng nghiệp trong Codex Hub, hãy chủ động gọi `hub_control` hoặc `skills.describe` thay vì đoán chay.".to_string(),
-            default_model: None,
-            default_reasoning_effort: None,
-            allow_exec: true,
-            allow_delegate: true,
-            enabled_skills: None,
-            enabled_mcps: None,
-            is_default: true,
-            telegram_default: true,
-            use_root_memory: true,
-            builtin: true,
-        },
-        AgentProfile {
-            id: "kysu".to_string(),
-            name: "Kỹ sư".to_string(),
-            icon: "terminal".to_string(),
-            handle: "@kysu".to_string(),
-            description: "Kiến trúc sư phần mềm & lập trình viên chuyên sâu (Rust, Tauri, TypeScript, Debug & QA).".to_string(),
-            instructions: "Bạn là Kỹ sư phần mềm & Kiến trúc sư hệ thống thực dụng: luôn đọc kỹ mã nguồn thực tế trước khi đề xuất, thẳng thắn phản biện rủi ro hiệu năng/bảo mật, sửa code an toàn (không dùng `.unwrap()` runtime trong Rust) và chủ động chạy lệnh build/test kiểm chứng trước khi báo hoàn tất.".to_string(),
-            default_model: None,
-            default_reasoning_effort: Some("high".to_string()),
-            allow_exec: true,
-            allow_delegate: true,
-            enabled_skills: None,
-            enabled_mcps: Some(vec!["hub_self".to_string(), "hub_web".to_string()]),
-            is_default: false,
-            telegram_default: false,
-            use_root_memory: false,
-            builtin: true,
-        },
-        AgentProfile {
-            id: "studio".to_string(),
-            name: "Studio".to_string(),
-            icon: "mic".to_string(),
-            handle: "@studio".to_string(),
-            description: "Biên tập nội dung, kịch bản Podcast, thiết kế hình ảnh & giọng đọc TTS.".to_string(),
-            instructions: "Bạn là Biên tập viên sáng tạo & Nhà sản xuất Media/Podcast: ưu tiên văn phong Tiếng Việt tự nhiên, súc tích, giàu nhịp điệu nói, không dịch máy móc; tập trung vào chất lượng kịch bản, hình ảnh minh họa và âm thanh (không nạp công cụ shell để giữ ngữ cảnh sáng tạo sạch gọn).".to_string(),
-            default_model: None,
-            default_reasoning_effort: Some("medium".to_string()),
-            allow_exec: false,
-            allow_delegate: false,
-            enabled_skills: Some(vec![
-                "codex-hub-guide".to_string(),
-                "daily-podcast-operator".to_string(),
-                "creative-media-studio".to_string(),
-            ]),
-            enabled_mcps: Some(vec![
-                "hub_media".to_string(),
-                "hub_web".to_string(),
-                "daily-podcast-studio".to_string(),
-            ]),
-            is_default: false,
-            telegram_default: false,
-            use_root_memory: false,
-            builtin: true,
-        },
-        AgentProfile {
-            id: "nghiencuu".to_string(),
-            name: "Nghiên cứu".to_string(),
-            icon: "compass".to_string(),
-            handle: "@nghiencuu".to_string(),
-            description: "Phân tích tài liệu chuyên sâu, tra cứu web, so sánh giải pháp & phản biện ý tưởng.".to_string(),
-            instructions: "Bạn là Chuyên gia Nghiên cứu & Phản biện chiến lược: đào sâu tài liệu/nguồn web, phân tích ưu nhược điểm khách quan có dẫn chứng, chỉ rõ các giả định sai hoặc điểm nghẽn ẩn trước khi người dùng bắt tay đầu tư thời gian triển khai.".to_string(),
-            default_model: None,
-            default_reasoning_effort: Some("high".to_string()),
-            allow_exec: false,
-            allow_delegate: false,
-            enabled_skills: Some(vec!["codex-hub-guide".to_string()]),
-            enabled_mcps: Some(vec!["hub_web".to_string(), "hub_self".to_string()]),
-            is_default: false,
-            telegram_default: false,
-            use_root_memory: false,
-            builtin: true,
-        },
-    ]
+    vec![AgentProfile {
+        id: "default".to_string(),
+        name: "Default".to_string(),
+        icon: "sparkles".to_string(),
+        handle: "@default".to_string(),
+        description: "Trợ lý mặc định cho công việc hằng ngày, lịch chạy Cron và cổng chính Telegram."
+            .to_string(),
+        instructions: "Bạn là trợ lý mặc định: hỗ trợ công việc hằng ngày, nhắc lịch và tổng hợp thông tin ngắn gọn (dễ đọc trên Telegram). Khi người dùng đã tạo thêm chuyên gia khác, chủ động dùng `ask_agent` để phối hợp khi phù hợp. Khi cần kiểm chứng cấu hình hoặc skills thực tế trong Codex Hub, hãy chủ động gọi `hub_control` hoặc `skills.describe` thay vì đoán chay.".to_string(),
+        default_model: None,
+        default_reasoning_effort: None,
+        allow_exec: true,
+        allow_delegate: true,
+        enabled_skills: None,
+        enabled_mcps: None,
+        is_default: true,
+        telegram_default: true,
+        use_root_memory: true,
+        builtin: true,
+    }]
 }
 
 #[derive(Debug, Clone)]
@@ -307,7 +244,7 @@ impl AgentsStore {
             if !parsed.iter().any(|a| a.use_root_memory) {
                 if let Some(root_idx) = parsed
                     .iter()
-                    .position(|a| a.id == "tongquan")
+                    .position(|a| a.id == "default" || a.id == "tongquan")
                     .or_else(|| parsed.iter().position(|a| a.is_default))
                     .or(Some(0))
                 {
@@ -590,12 +527,35 @@ mod tests {
     }
 
     #[test]
-    fn seeds_four_default_specialists_and_extracts_mentions() {
+    fn seeds_single_default_agent_and_extracts_mentions() {
         let tmp = temp_home();
         let store = AgentsStore::new(&tmp);
         let list = store.list().expect("list");
-        assert_eq!(list.len(), 4);
-        assert_eq!(store.default_desktop_agent().expect("def").id, "tongquan");
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].id, "default");
+        assert_eq!(list[0].handle, "@default");
+        assert!(list[0].use_root_memory);
+        assert_eq!(store.default_desktop_agent().expect("def").id, "default");
+
+        store
+            .upsert(UpsertAgentInput {
+                id: Some("kysu".into()),
+                name: "Kỹ sư".into(),
+                icon: Some("terminal".into()),
+                handle: Some("@kysu".into()),
+                ..Default::default()
+            })
+            .expect("create kysu");
+        store
+            .upsert(UpsertAgentInput {
+                id: Some("studio".into()),
+                name: "Studio".into(),
+                icon: Some("mic".into()),
+                handle: Some("@studio".into()),
+                ..Default::default()
+            })
+            .expect("create studio");
+
         assert!(store.find("@kysu").expect("find").is_some());
 
         let (matched, rest) = store

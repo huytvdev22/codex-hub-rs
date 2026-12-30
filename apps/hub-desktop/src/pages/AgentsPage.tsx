@@ -275,6 +275,19 @@ export function AgentsPage({
     void loadAll();
   }, [loadAll]);
 
+  const isAgentDirtyRef = useRef(false);
+  useEffect(() => {
+    const onAgentsUpdated = () => {
+      if (!isAgentDirtyRef.current) {
+        void reloadAgentsAndEquipment();
+      }
+    };
+    window.addEventListener("codex-hub:agents-updated", onAgentsUpdated);
+    return () => {
+      window.removeEventListener("codex-hub:agents-updated", onAgentsUpdated);
+    };
+  }, [reloadAgentsAndEquipment]);
+
   // Xử lý deep-link từ Chat hoặc nơi khác
   useEffect(() => {
     if (!deepLink) return;
@@ -539,6 +552,10 @@ export function AgentsPage({
     );
   }, [draft, isCreating, selectedAgent]);
 
+  useEffect(() => {
+    isAgentDirtyRef.current = isAgentDirty;
+  }, [isAgentDirty]);
+
   const isSharedProfileDirty = sharedProfileText !== sharedProfileSaved;
   const isAgentMemDirty = useMemo(() => {
     if (!agentMemory || agentMemTab === "archive") return false;
@@ -603,7 +620,7 @@ export function AgentsPage({
     const idx = agents.length + 1;
     setSelectedView("agent");
     setIsCreating(true);
-    setSubTab("equip");
+    setSubTab("profile");
     setConfirmDelete(false);
     setSkillsChipsExpanded(false);
     setMcpsChipsExpanded(false);

@@ -68,7 +68,7 @@ pub fn build_ask_agent_tool_schema(
             "properties": {
                 "agent": {
                     "type": "string",
-                    "description": "Mã chuyên gia hoặc @handle đích (ví dụ: kysu, studio, nghiencuu, tongquan)."
+                    "description": "Mã chuyên gia hoặc @handle đích đã tạo (dùng hub_control action list_agents để xem danh sách; mặc định có `default`)."
                 },
                 "task": {
                     "type": "string",
@@ -178,7 +178,7 @@ pub fn build_learning_tool_schemas(
                     "preCommand": { "type": "string", "description": "Lệnh shell/PowerShell inline chạy trước khi gọi AI (chỉ hoạt động khi allowExec=true)." },
                     "replyToCurrentThread": { "type": "boolean", "description": "Mặc định true khi tạo từ Desktop chat để gửi kết quả thẳng về luồng hiện tại; false để tách luồng CRON riêng." },
                     "targetThreadId": { "type": "string", "description": "ID thread đích cụ thể để gửi kết quả (tùy chọn)." },
-                    "agentId": { "type": "string", "description": "Mã chuyên gia phụ trách chạy lịch này (vd tongquan, kysu, studio, nghiencuu)." },
+                    "agentId": { "type": "string", "description": "Mã chuyên gia phụ trách chạy lịch này (tùy chọn; mặc định dùng chuyên gia default)." },
                     "allowExec": { "type": "boolean", "description": "Cho phép phiên Cron chạy exec_command / preCommand (chỉ bật được khi phiên hiện tại đang bật Full access; mặc định false)." },
                     "deliveryMode": { "type": "string", "enum": ["telegram", "desktop_only"] },
                     "graceMinutes": { "type": "integer", "description": "Cửa sổ chạy bù theo phút (0 = bỏ qua nếu lỡ)." }
