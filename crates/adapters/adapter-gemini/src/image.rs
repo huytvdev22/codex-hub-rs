@@ -811,7 +811,7 @@ async fn install_download_capture_hook(session: &CdpPageSession, img_sel_json: &
                 }};
 
                 const isGeminiImgUrl = (s) =>
-                    /(?:googleusercontent\.com|\/rd-gg|\/gg-dl|upsampled_img)/i.test(String(s || ''));
+                    /(?:googleusercontent\.com|lh\d+\.google\.com|\/rd-gg|\/gg-dl|\/gg\/|upsampled_img)/i.test(String(s || ''));
                 const isPreviewSizeUrl = (s) =>
                     /=(?:s|w|h)[1-9]\d*(?:[-?&#]|$)|-rw(?:[?&#]|$)/i.test(String(s || ''));
                 const isDownloadImgUrl = (s) =>
@@ -1242,14 +1242,14 @@ async fn try_download_full_size_image(
                 const hitOk = Boolean(hitEl && (hitEl === el || el.contains(hitEl) || hitEl.contains(el)));
                 return {{ x: cx, y: cy, found: inViewport && hitOk, label: pickLabel(el) }};
             }};
-            const scopes = Array.from(document.querySelectorAll('.cdk-overlay-pane, [role="dialog"], [aria-modal="true"], image-viewer, generated-image-viewer'));
+            const scopes = Array.from(document.querySelectorAll('.cdk-overlay-pane, [data-base-ui-portal], [role="dialog"], [aria-modal="true"], image-viewer, generated-image-viewer'));
             for (const sc of scopes) {{
                 const hit = __pickFromRoot(sc);
                 if (hit && __isDlVisible(hit)) {{
                     return buildTarget(hit);
                 }}
             }}
-            const menuItems = Array.from(document.querySelectorAll('[role="menuitem"], [role="menu"] button, .cdk-overlay-pane button, .cdk-overlay-pane a'));
+            const menuItems = Array.from(document.querySelectorAll('[role="menuitem"], [role="menu"] button, [data-base-ui-portal] [role="menuitem"], [data-base-ui-portal] button, [data-base-ui-portal] a, .cdk-overlay-pane button, .cdk-overlay-pane a'));
             const mi = menuItems.find((el) => {{
                 if (!__isDlVisible(el)) return false;
                 if (__isDownloadControl(el)) return true;
@@ -1266,6 +1266,164 @@ async fn try_download_full_size_image(
             return null;
         }})()"#
     );
+
+    let resolve_more_btn_js = format!(
+        r#"(() => {{
+            const isVis = (el) => {{
+                if (!el || !el.isConnected) return false;
+                const r = el.getBoundingClientRect();
+                if (r.width <= 0 || r.height <= 0) return false;
+                const st = getComputedStyle(el);
+                return st.display !== 'none' && st.visibility !== 'hidden' && st.opacity !== '0';
+            }};
+            const isExcludedRespMore = (el) => {{
+                const tid = String(el.getAttribute('data-test-id') || el.getAttribute('data-testid') || '').toLowerCase();
+                return tid === 'response-more-button';
+            }};
+            const isMoreMatch = (el) => {{
+                if (isExcludedRespMore(el)) return false;
+                const tid = String(el.getAttribute('data-test-id') || el.getAttribute('data-testid') || '').toLowerCase();
+                if (tid === 'image-overflow-menu-button') return true;
+                const al = String(el.getAttribute('aria-label') || '');
+                const ti = String(el.getAttribute('title') || '');
+                if (/more\s*options|thêm\s*tùy\s*chọn|lựa\s*chọn\s*khác|tùy\s*chọn\s*khác|\bmore\b/i.test(`${{al}} ${{ti}}`)) return true;
+                if (el.querySelector('mat-icon[fonticon="more_vert"], mat-icon[fonticon="more_horiz"], [data-mat-icon-name="more_vert"], [data-mat-icon-name="more_horiz"]')) return true;
+                const txt = String(el.innerText || el.textContent || '').trim();
+                return txt === 'more_vert' || txt === 'more_horiz';
+            }};
+            const pickFromRoot = (root) => {{
+                if (!root) return null;
+                const btns = Array.from(root.querySelectorAll('button, [role="button"]')).filter((el) => isVis(el) && !isExcludedRespMore(el));
+                const byTestId = btns.find((el) => {{
+                    const tid = String(el.getAttribute('data-test-id') || el.getAttribute('data-testid') || '').toLowerCase();
+                    return tid === 'image-overflow-menu-button';
+                }});
+                if (byTestId) return byTestId;
+                const byLabel = btns.find((el) => {{
+                    const al = String(el.getAttribute('aria-label') || '');
+                    const ti = String(el.getAttribute('title') || '');
+                    return /more\s*options|thêm\s*tùy\s*chọn|lựa\s*chọn\s*khác|tùy\s*chọn\s*khác|\bmore\b/i.test(`${{al}} ${{ti}}`);
+                }});
+                if (byLabel) return byLabel;
+                return btns.find(isMoreMatch) || null;
+            }};
+            const imgs = Array.from(document.querySelectorAll({img_sel_json}));
+            const latestImg = imgs[imgs.length - 1];
+            let target = null;
+            if (latestImg) {{
+                const card = typeof latestImg.closest === 'function'
+                    ? latestImg.closest('single-image, generated-image, [data-testid="image-media-container"]')
+                    : null;
+                target = pickFromRoot(card);
+                if (!target) {{
+                    let parent = latestImg.parentElement;
+                    for (let i = 0; i < 5 && parent && parent !== document.body && !target; i++) {{
+                        target = pickFromRoot(parent);
+                        parent = parent.parentElement;
+                    }}
+                }}
+            }}
+            if (!target) {{
+                const resps = Array.from(document.querySelectorAll({resp_sel_json}));
+                target = pickFromRoot(resps[resps.length - 1]);
+            }}
+            if (!target) return null;
+            if (typeof target.scrollIntoView === 'function') {{
+                target.scrollIntoView({{ block: 'center', inline: 'nearest', behavior: 'instant' }});
+            }}
+            const r = target.getBoundingClientRect();
+            const cx = r.left + r.width / 2;
+            const cy = r.top + r.height / 2;
+            const inViewport = r.width > 0 && r.height > 0 && cx >= 0 && cy >= 0 && cx <= window.innerWidth && cy <= window.innerHeight;
+            const hitEl = inViewport ? document.elementFromPoint(cx, cy) : null;
+            const hitOk = Boolean(hitEl && (hitEl === target || target.contains(hitEl) || hitEl.contains(target)));
+            const label = String(target.getAttribute('aria-label') || target.innerText || target.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 32);
+            return {{ x: cx, y: cy, found: inViewport && hitOk, label }};
+        }})()"#
+    );
+
+    let dom_click_more_btn_js = format!(
+        r#"(() => {{
+            const isVis = (el) => {{
+                if (!el || !el.isConnected) return false;
+                const r = el.getBoundingClientRect();
+                if (r.width <= 0 || r.height <= 0) return false;
+                const st = getComputedStyle(el);
+                return st.display !== 'none' && st.visibility !== 'hidden' && st.opacity !== '0';
+            }};
+            const isExcludedRespMore = (el) => {{
+                const tid = String(el.getAttribute('data-test-id') || el.getAttribute('data-testid') || '').toLowerCase();
+                return tid === 'response-more-button';
+            }};
+            const pickFromRoot = (root) => {{
+                if (!root) return null;
+                const btns = Array.from(root.querySelectorAll('button, [role="button"]')).filter((el) => isVis(el) && !isExcludedRespMore(el));
+                return btns.find((el) => String(el.getAttribute('data-test-id') || el.getAttribute('data-testid') || '').toLowerCase() === 'image-overflow-menu-button')
+                    || btns.find((el) => /more\s*options|thêm\s*tùy\s*chọn|lựa\s*chọn\s*khác|tùy\s*chọn\s*khác|\bmore\b/i.test(`${{el.getAttribute('aria-label') || ''}} ${{el.getAttribute('title') || ''}}`))
+                    || btns.find((el) => {{
+                        if (el.querySelector('mat-icon[fonticon="more_vert"], mat-icon[fonticon="more_horiz"], [data-mat-icon-name="more_vert"], [data-mat-icon-name="more_horiz"]')) return true;
+                        const txt = String(el.innerText || el.textContent || '').trim();
+                        return txt === 'more_vert' || txt === 'more_horiz';
+                    }})
+                    || null;
+            }};
+            const imgs = Array.from(document.querySelectorAll({img_sel_json}));
+            const latestImg = imgs[imgs.length - 1];
+            let target = null;
+            if (latestImg) {{
+                const card = typeof latestImg.closest === 'function'
+                    ? latestImg.closest('single-image, generated-image, [data-testid="image-media-container"]')
+                    : null;
+                target = pickFromRoot(card);
+                let parent = latestImg.parentElement;
+                for (let i = 0; i < 5 && parent && parent !== document.body && !target; i++) {{
+                    target = pickFromRoot(parent);
+                    parent = parent.parentElement;
+                }}
+            }}
+            if (!target) {{
+                const resps = Array.from(document.querySelectorAll({resp_sel_json}));
+                target = pickFromRoot(resps[resps.length - 1]);
+            }}
+            if (!target) return false;
+            const r = target.getBoundingClientRect();
+            const cx = r.left + r.width / 2;
+            const cy = r.top + r.height / 2;
+            const opts = {{ bubbles: true, cancelable: true, view: window, button: 0, pointerId: 1, isPrimary: true, clientX: cx, clientY: cy }};
+            try {{ target.dispatchEvent(new PointerEvent('pointerdown', {{ ...opts, buttons: 1 }})); }} catch {{}}
+            target.dispatchEvent(new MouseEvent('mousedown', {{ ...opts, buttons: 1 }}));
+            if (typeof target.focus === 'function') target.focus();
+            try {{ target.dispatchEvent(new PointerEvent('pointerup', {{ ...opts, buttons: 0 }})); }} catch {{}}
+            target.dispatchEvent(new MouseEvent('mouseup', {{ ...opts, buttons: 0 }}));
+            if (typeof target.click === 'function') target.click();
+            else target.dispatchEvent(new MouseEvent('click', opts));
+            return true;
+        }})()"#
+    );
+
+    let close_overlay_helper = async |session: &CdpPageSession| {
+        let _ = session
+            .eval_value(
+                r#"(() => {
+                    const isVis = (el) => {
+                        if (!el || !el.isConnected) return false;
+                        const r = el.getBoundingClientRect();
+                        if (r.width <= 0 || r.height <= 0) return false;
+                        const st = getComputedStyle(el);
+                        return st.display !== 'none' && st.visibility !== 'hidden' && st.opacity !== '0';
+                    };
+                    const closeBtn = Array.from(document.querySelectorAll('[role="dialog"] button[aria-label="Đóng"], [role="dialog"] button[aria-label="Close"], [aria-modal="true"] button[aria-label="Đóng"], [aria-modal="true"] button[aria-label="Close"], [data-base-ui-portal] button[aria-label="Đóng"], [data-base-ui-portal] button[aria-label="Close"], .cdk-overlay-pane button[aria-label="Đóng"], .cdk-overlay-pane button[aria-label="Close"]')).find(isVis);
+                    if (closeBtn && typeof closeBtn.click === 'function') {
+                        closeBtn.click();
+                        return true;
+                    }
+                    return false;
+                })()"#,
+                Duration::from_secs(1),
+            )
+            .await;
+        dispatch_escape_key(session).await;
+    };
 
     let mut overlay_opened = false;
     let mut btn_source = "card";
@@ -1287,8 +1445,59 @@ async fn try_download_full_size_image(
         }
     }
 
-    // Bước C1: Nếu chưa thấy trên card -> mở Lightbox ảnh rồi dò nút Download trong overlay.
+    // Bước C1 (ưu tiên): Mở menu "More options" / "Lựa chọn khác" ngay trên card TRƯỚC Lightbox
+    // (tránh Lightbox của React Base UI không đóng bằng Escape che khuất nút 3 chấm phía sau).
     if btn_target.is_none() {
+        let more_pt: Option<DownloadTargetPoint> = session
+            .eval_json(&resolve_more_btn_js, Duration::from_secs(2))
+            .await
+            .ok()
+            .flatten();
+        let mut opened_more = false;
+        if let Some(pt) = more_pt {
+            if pt.found {
+                opened_more = dispatch_mouse_click_at(session, ClickPoint { x: pt.x, y: pt.y })
+                    .await
+                    .is_ok();
+            }
+            if !opened_more {
+                opened_more = session
+                    .eval_value(&dom_click_more_btn_js, Duration::from_secs(2))
+                    .await
+                    .ok()
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+            }
+        }
+        if opened_more {
+            tokio::time::sleep(Duration::from_millis(350)).await;
+            if !is_open_menu_overlay_visible(session).await {
+                let _ = session
+                    .eval_value(&dom_click_more_btn_js, Duration::from_secs(2))
+                    .await;
+                tokio::time::sleep(Duration::from_millis(400)).await;
+            }
+            btn_target = session
+                .eval_json(&resolve_overlay_dl_js, Duration::from_secs(2))
+                .await
+                .ok()
+                .flatten();
+            if btn_target.is_some() {
+                overlay_opened = true;
+                btn_source = "more_options";
+            } else if is_open_menu_overlay_visible(session).await {
+                overlay_opened = true;
+            }
+        }
+    }
+
+    // Bước C2 (dự phòng): Mở Lightbox ảnh rồi dò nút Download (hoặc nút "Lựa chọn khác" trong dialog).
+    if btn_target.is_none() {
+        if overlay_opened {
+            close_overlay_helper(session).await;
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            overlay_opened = false;
+        }
         let opened_lightbox: bool = session
             .eval_json(
                 &format!(
@@ -1318,53 +1527,47 @@ async fn try_download_full_size_image(
                 .flatten();
             if btn_target.is_some() {
                 btn_source = "lightbox";
-            }
-        }
-    }
-
-    // Bước C2: Nếu Lightbox vẫn không thấy -> đóng Lightbox, mở menu "More options" trong card ảnh.
-    if btn_target.is_none() {
-        if overlay_opened {
-            dispatch_escape_key(session).await;
-            tokio::time::sleep(Duration::from_millis(250)).await;
-            overlay_opened = false;
-        }
-        let open_more_js = format!(
-            r#"(() => {{
-                const imgs = Array.from(document.querySelectorAll({img_sel_json}));
-                const img = imgs[imgs.length - 1];
-                const card = img && typeof img.closest === 'function'
-                    ? img.closest('single-image, generated-image, [data-testid="image-media-container"]')
-                    : null;
-                if (!card) return false;
-                const btns = Array.from(card.querySelectorAll('button'));
-                const more = btns.find((el) => {{
-                    const al = String(el.getAttribute('aria-label') || '');
-                    const ti = String(el.getAttribute('title') || '');
-                    if (/more\s*options|thêm\s*tùy\s*chọn|lựa\s*chọn\s*khác|tùy\s*chọn\s*khác|\bmore\b/i.test(`${{al}} ${{ti}}`)) return true;
-                    if (el.querySelector('mat-icon[fonticon="more_vert"], [data-mat-icon-name="more_vert"]')) return true;
-                    const txt = String(el.innerText || el.textContent || '').trim();
-                    return txt === 'more_vert';
-                }});
-                if (!more || typeof more.click !== 'function') return false;
-                more.click();
-                return true;
-            }})()"#
-        );
-        let opened_more: bool = session
-            .eval_json(&open_more_js, Duration::from_secs(2))
-            .await
-            .unwrap_or(false);
-        if opened_more {
-            overlay_opened = true;
-            tokio::time::sleep(Duration::from_millis(550)).await;
-            btn_target = session
-                .eval_json(&resolve_overlay_dl_js, Duration::from_secs(2))
-                .await
-                .ok()
-                .flatten();
-            if btn_target.is_some() {
-                btn_source = "more_options";
+            } else {
+                // Trong Lightbox của React Base UI, nút Download nằm bên trong menu "Lựa chọn khác".
+                let clicked_lb_more: bool = session
+                    .eval_value(
+                        r#"(() => {
+                            const isVis = (el) => {
+                                if (!el || !el.isConnected) return false;
+                                const r = el.getBoundingClientRect();
+                                if (r.width <= 0 || r.height <= 0) return false;
+                                const st = getComputedStyle(el);
+                                return st.display !== 'none' && st.visibility !== 'hidden' && st.opacity !== '0';
+                            };
+                            const btns = Array.from(document.querySelectorAll('[role="dialog"] button, [aria-modal="true"] button, [data-base-ui-portal] button')).filter(isVis);
+                            const more = btns.find((el) => /more\s*options|thêm\s*tùy\s*chọn|lựa\s*chọn\s*khác|tùy\s*chọn\s*khác/i.test(`${el.getAttribute('aria-label') || ''} ${el.getAttribute('title') || ''}`));
+                            if (!more) return false;
+                            const r = more.getBoundingClientRect();
+                            const opts = { bubbles: true, cancelable: true, view: window, button: 0, pointerId: 1, isPrimary: true, clientX: r.left + r.width / 2, clientY: r.top + r.height / 2 };
+                            try { more.dispatchEvent(new PointerEvent('pointerdown', { ...opts, buttons: 1 })); } catch {}
+                            more.dispatchEvent(new MouseEvent('mousedown', { ...opts, buttons: 1 }));
+                            try { more.dispatchEvent(new PointerEvent('pointerup', { ...opts, buttons: 0 })); } catch {}
+                            more.dispatchEvent(new MouseEvent('mouseup', { ...opts, buttons: 0 }));
+                            if (typeof more.click === 'function') more.click();
+                            return true;
+                        })()"#,
+                        Duration::from_secs(2),
+                    )
+                    .await
+                    .ok()
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                if clicked_lb_more {
+                    tokio::time::sleep(Duration::from_millis(450)).await;
+                    btn_target = session
+                        .eval_json(&resolve_overlay_dl_js, Duration::from_secs(2))
+                        .await
+                        .ok()
+                        .flatten();
+                    if btn_target.is_some() {
+                        btn_source = "lightbox_more";
+                    }
+                }
             }
         }
     }
@@ -1373,7 +1576,7 @@ async fn try_download_full_size_image(
         log_missing_download_button_diagnostic(session, profile_id, &img_sel_json, &resp_sel_json)
             .await;
         if overlay_opened {
-            dispatch_escape_key(session).await;
+            close_overlay_helper(session).await;
         }
         return None;
     };
@@ -1384,7 +1587,7 @@ async fn try_download_full_size_image(
     ));
     let Some(_) = std::fs::create_dir_all(&tmp_dir).ok() else {
         if overlay_opened {
-            dispatch_escape_key(session).await;
+            close_overlay_helper(session).await;
         }
         return None;
     };
@@ -1395,7 +1598,7 @@ async fn try_download_full_size_image(
     let dom_click_overlay_js = format!(
         r#"(() => {{
             {helper}
-            const menuItems = Array.from(document.querySelectorAll('[role="menuitem"], [role="menu"] button, .cdk-overlay-pane button, .cdk-overlay-pane a, [role="dialog"] button, [role="dialog"] a'));
+            const menuItems = Array.from(document.querySelectorAll('[role="menuitem"], [role="menu"] button, [data-base-ui-portal] [role="menuitem"], [data-base-ui-portal] button, [data-base-ui-portal] a, .cdk-overlay-pane button, .cdk-overlay-pane a, [role="dialog"] button, [role="dialog"] a'));
             const hit = menuItems.find((el) => {{
                 if (!__isDlVisible(el)) return false;
                 if (__isDownloadControl(el)) return true;
@@ -1488,6 +1691,7 @@ async fn try_download_full_size_image(
         let clicked_at = Instant::now();
         let mut deadline = clicked_at + timeout;
         let mut extended_after_start = false;
+        let mut dl_started_at: Option<Instant> = None;
         let mut failed_hook_urls = std::collections::HashSet::<String>::new();
         let mut found = None;
         let mut stable_candidate: Option<(std::path::PathBuf, u64, Instant)> = None;
@@ -1552,81 +1756,94 @@ async fn try_download_full_size_image(
                 extended_after_start = true;
                 deadline = Instant::now() + Duration::from_secs(15);
             }
-            if let Some(captured) = poll_download_capture_hook(session).await {
-                let note = captured.note.as_deref().unwrap_or("unknown");
-                if captured.state == "ready" {
-                    if let Some(data_url) = captured.data_url.as_deref() {
-                        if let Ok((_raw_mime, bytes)) = decode_data_url(data_url) {
-                            if !bytes.is_empty()
-                                && !looks_like_html_payload(&bytes)
-                                && has_valid_image_magic_bytes(&bytes)
-                            {
-                                if bytes.len() < 100_000 {
-                                    eprintln!(
+            let dl_started = if session.is_webview() {
+                has_webview_download_started(session).await
+            } else {
+                false
+            };
+            if dl_started {
+                dl_started_at.get_or_insert_with(Instant::now);
+            }
+            let allow_hook_poll = !session.is_webview()
+                || dl_started_at.is_some_and(|t| t.elapsed() >= Duration::from_secs(6))
+                || (dl_started_at.is_none() && clicked_at.elapsed() >= Duration::from_secs(2));
+            if allow_hook_poll {
+                if let Some(captured) = poll_download_capture_hook(session).await {
+                    let note = captured.note.as_deref().unwrap_or("unknown");
+                    if captured.state == "ready" {
+                        if let Some(data_url) = captured.data_url.as_deref() {
+                            if let Ok((_raw_mime, bytes)) = decode_data_url(data_url) {
+                                if !bytes.is_empty()
+                                    && !looks_like_html_payload(&bytes)
+                                    && has_valid_image_magic_bytes(&bytes)
+                                {
+                                    if bytes.len() < 100_000 {
+                                        eprintln!(
                                         "[adapter-gemini][image] profile={profile_id} download_hook_too_small=true note={note} bytes={}",
                                         bytes.len()
                                     );
-                                } else {
-                                    let mime = detect_image_mime_from_bytes(&bytes).to_string();
-                                    eprintln!(
+                                    } else {
+                                        let mime = detect_image_mime_from_bytes(&bytes).to_string();
+                                        eprintln!(
                                         "[adapter-gemini][image] profile={profile_id} source=download_hook({btn_source}) note={note} mime={mime} bytes={}",
                                         bytes.len()
                                     );
-                                    found = Some((mime, bytes));
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    reset_download_capture_hook_state(session).await;
-                } else if captured.state == "remote_url" {
-                    if let Some(remote_url) = captured
-                        .url
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    {
-                        if !failed_hook_urls.contains(remote_url) {
-                            match download_best_remote_image_with_session_cookies(
-                                session,
-                                profile_id,
-                                remote_url,
-                                Duration::from_secs(30),
-                                true,
-                            )
-                            .await
-                            {
-                                Ok((mime, bytes)) => {
-                                    if bytes.len() < 100_000 {
-                                        eprintln!(
-                                            "[adapter-gemini][image] profile={profile_id} download_hook_too_small=true note={note} bytes={} url={}",
-                                            bytes.len(),
-                                            sanitize_image_url_for_log(remote_url)
-                                        );
-                                        failed_hook_urls.insert(remote_url.to_string());
-                                        reset_download_capture_hook_state(session).await;
-                                    } else {
-                                        eprintln!(
-                                            "[adapter-gemini][image] profile={profile_id} source=download_hook_remote({btn_source}) note={note} mime={mime} bytes={} url={}",
-                                            bytes.len(),
-                                            sanitize_image_url_for_log(remote_url)
-                                        );
                                         found = Some((mime, bytes));
                                         break;
                                     }
                                 }
-                                Err(err) => {
-                                    eprintln!(
+                            }
+                        }
+                        reset_download_capture_hook_state(session).await;
+                    } else if captured.state == "remote_url" {
+                        if let Some(remote_url) = captured
+                            .url
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            if !failed_hook_urls.contains(remote_url) {
+                                match download_best_remote_image_with_session_cookies(
+                                    session,
+                                    profile_id,
+                                    remote_url,
+                                    Duration::from_secs(30),
+                                    true,
+                                )
+                                .await
+                                {
+                                    Ok((mime, bytes)) => {
+                                        if bytes.len() < 100_000 {
+                                            eprintln!(
+                                            "[adapter-gemini][image] profile={profile_id} download_hook_too_small=true note={note} bytes={} url={}",
+                                            bytes.len(),
+                                            sanitize_image_url_for_log(remote_url)
+                                        );
+                                            failed_hook_urls.insert(remote_url.to_string());
+                                            reset_download_capture_hook_state(session).await;
+                                        } else {
+                                            eprintln!(
+                                            "[adapter-gemini][image] profile={profile_id} source=download_hook_remote({btn_source}) note={note} mime={mime} bytes={} url={}",
+                                            bytes.len(),
+                                            sanitize_image_url_for_log(remote_url)
+                                        );
+                                            found = Some((mime, bytes));
+                                            break;
+                                        }
+                                    }
+                                    Err(err) => {
+                                        eprintln!(
                                         "[adapter-gemini][image] profile={profile_id} download_hook_remote_failed=true note={note} url={} err={err}",
                                         sanitize_image_url_for_log(remote_url)
                                     );
-                                    failed_hook_urls.insert(remote_url.to_string());
-                                    reset_download_capture_hook_state(session).await;
+                                        failed_hook_urls.insert(remote_url.to_string());
+                                        reset_download_capture_hook_state(session).await;
+                                    }
                                 }
                             }
+                        } else {
+                            reset_download_capture_hook_state(session).await;
                         }
-                    } else {
-                        reset_download_capture_hook_state(session).await;
                     }
                 }
             }
@@ -1646,7 +1863,7 @@ async fn try_download_full_size_image(
 
     cleanup_download_capture_hook(session).await;
     if overlay_opened {
-        dispatch_escape_key(session).await;
+        close_overlay_helper(session).await;
     }
     let _ = block_downloads(session, Duration::from_secs(2)).await;
     let _ = std::fs::remove_dir_all(&tmp_dir);
@@ -2249,7 +2466,9 @@ fn is_google_usercontent_https_url(raw: &str) -> bool {
     }
     parsed.host_str().is_some_and(|h| {
         let lower = h.to_ascii_lowercase();
-        lower == "googleusercontent.com" || lower.ends_with(".googleusercontent.com")
+        lower == "googleusercontent.com"
+            || lower.ends_with(".googleusercontent.com")
+            || (lower.starts_with("lh") && lower.ends_with(".google.com"))
     })
 }
 
@@ -3010,6 +3229,13 @@ mod tests {
                 "https://lh3.googleusercontent.com/gg-dl/abc123=s0-d-I?alr=yes"
             ),
             vec!["https://lh3.googleusercontent.com/gg-dl/abc123=s0-d-I?alr=yes".to_string()]
+        );
+        assert_eq!(
+            build_full_size_image_candidate_urls("https://lh3.google.com/gg/abc=s1344-rw"),
+            vec![
+                "https://lh3.google.com/gg/abc=s0".to_string(),
+                "https://lh3.google.com/gg/abc=s1344-rw".to_string(),
+            ]
         );
         assert_eq!(
             build_full_size_image_candidate_urls("https://evil.example/a=s1024-rw"),

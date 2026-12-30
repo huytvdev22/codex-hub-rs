@@ -1687,12 +1687,16 @@ impl TauriWebviewHost {
                         true
                     }
                     DownloadEvent::Finished { path, success, .. } => {
+                        let mut file_bytes = 0u64;
                         if let Ok(mut st) = dl_state_cb.lock() {
                             if success {
                                 // Trên macOS WKWebView, `path` luôn là `None` nên fallback về `pending_path` đã gán ở `Requested`.
                                 let resolved = path
                                     .filter(|p| !p.as_os_str().is_empty())
                                     .or_else(|| st.pending_path.clone());
+                                if let Some(ref p) = resolved {
+                                    file_bytes = std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+                                }
                                 st.completed_path = resolved;
                                 st.failed = false;
                             } else {
@@ -1700,8 +1704,8 @@ impl TauriWebviewHost {
                             }
                         }
                         eprintln!(
-                            "[webview_host][download] label={} finished success={}",
-                            label_dl, success
+                            "[webview_host][download] label={} finished success={} bytes={}",
+                            label_dl, success, file_bytes
                         );
                         true
                     }
