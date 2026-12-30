@@ -370,6 +370,33 @@ pub fn resolve_safe_inbox_file(hub_home: &Path, relative_path: &str) -> Result<P
     Ok(canonical_file)
 }
 
+/// Thêm hoặc gộp đính kèm theo `relative_path` chuẩn hóa để tránh nhân đôi cùng 1 tệp trong khung chat.
+/// Trả về `true` nếu thêm mới, `false` nếu đã gộp vào mục sẵn có.
+pub fn upsert_chat_attachment(list: &mut Vec<ChatAttachment>, incoming: ChatAttachment) -> bool {
+    let incoming_key = incoming.relative_path.trim().replace('\\', "/");
+    if !incoming_key.is_empty() {
+        if let Some(existing) = list
+            .iter_mut()
+            .find(|item| item.relative_path.trim().replace('\\', "/") == incoming_key)
+        {
+            if let Some(cap) = incoming
+                .caption
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                existing.caption = Some(cap.to_string());
+            }
+            if existing.size_bytes == 0 && incoming.size_bytes > 0 {
+                existing.size_bytes = incoming.size_bytes;
+            }
+            return false;
+        }
+    }
+    list.push(incoming);
+    true
+}
+
 fn unix_now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -425,5 +452,53 @@ mod tests {
         assert!(resolve_safe_inbox_file(&tmp, "2026-12-22/../../secret").is_err());
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn upserts_chat_attachments_without_duplicating_same_relative_path() {
+        let mut list = Vec::new();
+        let added_first = upsert_chat_attachment(
+            &mut list,
+            ChatAttachment {
+                relative_path: "2026-12-30/123_generated-image.png".into(),
+                file_name: "generated-image.png".into(),
+                kind: "image".into(),
+                mime_type: "image/png".into(),
+                caption: None,
+                size_bytes: 0,
+            },
+        );
+        assert!(added_first);
+        assert_eq!(list.len(), 1);
+
+        let added_dup = upsert_chat_attachment(
+            &mut list,
+            ChatAttachment {
+                relative_path: " 2026-12-30\\123_generated-image.png ".into(),
+                file_name: "123_generated-image.png".into(),
+                kind: "image".into(),
+                mime_type: "image/png".into(),
+                caption: Some("Ảnh Việt Nam 2100".into()),
+                size_bytes: 2_224_368,
+            },
+        );
+        assert!(!added_dup);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].caption.as_deref(), Some("Ảnh Việt Nam 2100"));
+        assert_eq!(list[0].size_bytes, 2_224_368);
+
+        let added_other = upsert_chat_attachment(
+            &mut list,
+            ChatAttachment {
+                relative_path: "2026-12-30/456_other.png".into(),
+                file_name: "other.png".into(),
+                kind: "image".into(),
+                mime_type: "image/png".into(),
+                caption: None,
+                size_bytes: 100,
+            },
+        );
+        assert!(added_other);
+        assert_eq!(list.len(), 2);
     }
 }

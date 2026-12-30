@@ -476,6 +476,38 @@ impl ProfileFailoverCoordinator {
         })
     }
 
+    /// Chọn profile dự phòng khác khi gặp lỗi tạm thời ở cấp hội thoại/mô hình (vd từ chối cầu nối)
+    /// mà **không** đánh dấu cooldown hay `SignedOut` lên profile hiện tại.
+    pub fn pick_alternate_profile_without_penalty(
+        &self,
+        provider: ProviderId,
+        current_profile_id: &str,
+        model_slug: &str,
+        excluded_ids: &HashSet<String>,
+        now_ms: u64,
+    ) -> Result<Option<String>, HubError> {
+        let settings = self.settings();
+        if !settings.allows_auto_switch(provider) {
+            return Ok(None);
+        }
+        let mut excluded = excluded_ids.clone();
+        excluded.insert(current_profile_id.trim().to_ascii_lowercase());
+        let next_ids: Vec<String> = self
+            .eligible_profiles(provider, model_slug, &excluded, now_ms)?
+            .into_iter()
+            .map(|p| p.id)
+            .collect();
+        if next_ids.is_empty() {
+            return Ok(None);
+        }
+        let picked = if settings.allows_load_balance(provider) {
+            self.pick_load_balanced_profile(provider, &next_ids)
+        } else {
+            next_ids.into_iter().next()
+        };
+        Ok(picked)
+    }
+
     fn eligible_profiles(
         &self,
         provider: ProviderId,
@@ -800,6 +832,44 @@ mod tests {
             )
             .expect("idle pick");
         assert_eq!(idle_pick.profile_id.as_deref(), Some("p2"));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn picks_alternate_profile_without_penalizing_current() {
+        let tmp = std::env::temp_dir().join(format!("codex-hub-alt-nopen-{}", Uuid::new_v4()));
+        let profiles = ProfileStore::new(&tmp);
+        let limits = LimitStore::new(&tmp);
+        profiles
+            .create_profile(ProviderId::Gemini, "p1", None)
+            .expect("p1");
+        profiles
+            .create_profile(ProviderId::Gemini, "p2", None)
+            .expect("p2");
+        let coord = ProfileFailoverCoordinator::new(
+            profiles.clone(),
+            limits.clone(),
+            FailoverSettings::default(),
+        );
+        let alt = coord
+            .pick_alternate_profile_without_penalty(
+                ProviderId::Gemini,
+                "p1",
+                "auto",
+                &HashSet::new(),
+                1_000,
+            )
+            .expect("alt ok");
+        assert_eq!(alt.as_deref(), Some("p2"));
+        assert!(!limits
+            .is_model_in_cooldown(ProviderId::Gemini, "p1", "auto", 1_000)
+            .expect("cooldown check"));
+        assert!(!limits.is_signed_out(ProviderId::Gemini, "p1").expect("so"));
+        let p1 = profiles
+            .get_profile(ProviderId::Gemini, "p1")
+            .expect("get p1")
+            .expect("exists");
+        assert_ne!(p1.auth_status, ProfileAuthStatus::SignedOut);
         let _ = fs::remove_dir_all(&tmp);
     }
 }

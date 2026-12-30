@@ -563,7 +563,10 @@ impl ActiveTurnGuard {
         if let Ok(mut guard) = self.active_turns.lock() {
             if let Some(snap) = guard.get_mut(&self.thread_id) {
                 if snap.turn_id == self.turn_id {
-                    snap.attachments.push(attachment.clone());
+                    crate::media_inbox::upsert_chat_attachment(
+                        &mut snap.attachments,
+                        attachment.clone(),
+                    );
                 }
             }
         }

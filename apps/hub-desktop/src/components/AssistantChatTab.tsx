@@ -160,6 +160,38 @@ function parseQuoteMessageId(relPath?: string | null): number | null {
   return Number.isFinite(num) && num > 0 ? num : null;
 }
 
+function dedupeChatAttachments(list: ChatAttachmentItem[]): ChatAttachmentItem[] {
+  if (list.length <= 1) return list;
+  const result: ChatAttachmentItem[] = [];
+  const indexByPath = new Map<string, number>();
+  for (const item of list) {
+    const normPath = (item.relativePath ?? "").trim().replace(/\\/g, "/");
+    if (!normPath) {
+      result.push(item);
+      continue;
+    }
+    const existingIdx = indexByPath.get(normPath);
+    if (existingIdx !== undefined) {
+      const existing = result[existingIdx];
+      const incomingCaption = typeof item.caption === "string" && item.caption.trim().length > 0
+        ? item.caption
+        : existing.caption;
+      const mergedPreview = existing.previewUrl ?? item.previewUrl ?? null;
+      const mergedSize = existing.sizeBytes > 0 ? existing.sizeBytes : item.sizeBytes;
+      result[existingIdx] = {
+        ...existing,
+        caption: incomingCaption,
+        previewUrl: mergedPreview,
+        sizeBytes: mergedSize,
+      };
+      continue;
+    }
+    indexByPath.set(normPath, result.length);
+    result.push(item);
+  }
+  return result;
+}
+
 function formatRelativeTime(tsMs: number, isVi: boolean): string {
   const diffSec = Math.max(0, Math.floor((Date.now() - tsMs) / 1000));
   if (diffSec < 60) return isVi ? "vừa xong" : "just now";
@@ -1175,18 +1207,21 @@ const MessageRow = memo(function MessageRow({
 
           <MarkdownView content={m.content} onOpenFileLink={onOpenFileLink} />
 
-          {m.attachments && m.attachments.length > 0 && (
-            <div className="chat-att-grid">
-              {m.attachments.map((att, idx) => (
-                <MediaAttachment
-                  key={`${att.relativePath}-${idx}`}
-                  att={att}
-                  onPreview={onPreview}
-                  onImageContextMenu={onImageContextMenu}
-                />
-              ))}
-            </div>
-          )}
+          {m.attachments && m.attachments.length > 0 && (() => {
+            const uniqueAtts = dedupeChatAttachments(m.attachments);
+            return (
+              <div className="chat-att-grid">
+                {uniqueAtts.map((att, idx) => (
+                  <MediaAttachment
+                    key={`${att.relativePath}-${idx}`}
+                    att={att}
+                    onPreview={onPreview}
+                    onImageContextMenu={onImageContextMenu}
+                  />
+                ))}
+              </div>
+            );
+          })()}
 
           {showChangesBar && projectGitStats && (
             <div
@@ -2978,7 +3013,7 @@ export function AssistantChatTab({
               ...prev,
               [ev.threadId]: {
                 ...cur,
-                attachments: [...cur.attachments, ev.attachment],
+                attachments: dedupeChatAttachments([...cur.attachments, ev.attachment]),
               },
             };
           });
@@ -4794,7 +4829,10 @@ export function AssistantChatTab({
             );
           },
           onAttachment: (att) => {
-            updateLocalTurn((cur) => ({ ...cur, attachments: [...cur.attachments, att] }));
+            updateLocalTurn((cur) => ({
+              ...cur,
+              attachments: dedupeChatAttachments([...cur.attachments, att]),
+            }));
           },
           onFinal: async () => {
             if (targetThreadId && activeThreadIdRef.current === targetThreadId) {
@@ -6048,18 +6086,21 @@ export function AssistantChatTab({
                         onOpenFileLink={handleOpenFileLink}
                       />
                     )}
-                  {activeLiveTurn.attachments.length > 0 && (
-                    <div className="chat-att-grid">
-                      {activeLiveTurn.attachments.map((att, idx) => (
-                        <MediaAttachment
-                          key={`live-${att.relativePath}-${idx}`}
-                          att={att}
-                          onPreview={handlePreview}
-                          onImageContextMenu={handleImageContextMenu}
-                        />
-                      ))}
-                    </div>
-                  )}
+                  {activeLiveTurn.attachments.length > 0 && (() => {
+                    const uniqueLiveAtts = dedupeChatAttachments(activeLiveTurn.attachments);
+                    return (
+                      <div className="chat-att-grid">
+                        {uniqueLiveAtts.map((att, idx) => (
+                          <MediaAttachment
+                            key={`live-${att.relativePath}-${idx}`}
+                            att={att}
+                            onPreview={handlePreview}
+                            onImageContextMenu={handleImageContextMenu}
+                          />
+                        ))}
+                      </div>
+                    );
+                  })()}
                 </div>
               </div>
             )}

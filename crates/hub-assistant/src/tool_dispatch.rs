@@ -473,7 +473,10 @@ impl AssistantService {
                                 size_bytes: v.get("sizeBytes").and_then(Value::as_u64).unwrap_or(0),
                             };
                             turn_guard.add_attachment(att.clone());
-                            state.collected_assistant_atts.push(att);
+                            media_inbox::upsert_chat_attachment(
+                                &mut state.collected_assistant_atts,
+                                att,
+                            );
                             if knd == "image"
                                 && v.get("sendToModel").and_then(Value::as_bool) == Some(true)
                                 && outcome.pending_step_images.len()

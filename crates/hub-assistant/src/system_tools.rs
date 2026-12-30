@@ -292,6 +292,8 @@ impl HubMediaBuiltinTools {
         Ok(json!({
             "ok": true,
             "attachedTo": "desktop_chat",
+            "alreadyAttachedToChat": true,
+            "note": "Ảnh đã được tự động đính kèm vào khung chat cho người dùng. Không cần gọi lại `assistant_send_photo` chỉ để gửi lại tệp này; nếu muốn tự quan sát ảnh, hãy gọi `view_image`.",
             "relativePath": att.relative_path,
             "fileName": att.file_name,
             "filePath": abs_path.display().to_string(),
@@ -391,6 +393,8 @@ impl HubMediaBuiltinTools {
         Ok(json!({
             "ok": true,
             "attachedTo": "desktop_chat",
+            "alreadyAttachedToChat": true,
+            "note": "Tệp âm thanh đã được tự động đính kèm vào khung chat cho người dùng. Không cần gọi lại `assistant_send_file` chỉ để gửi lại tệp này.",
             "relativePath": att.relative_path,
             "fileName": att.file_name,
             "filePath": abs_path.display().to_string(),

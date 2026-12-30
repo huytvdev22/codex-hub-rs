@@ -3,7 +3,7 @@
 
 use crate::local_tools::is_path_denied;
 use crate::mcp_runtime::BuiltinToolProvider;
-use crate::media_inbox::{stage_local_file_in_inbox, ChatAttachment};
+use crate::media_inbox::{stage_local_file_in_inbox, upsert_chat_attachment, ChatAttachment};
 use crate::AssistantTurnEvent;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -80,7 +80,7 @@ impl DesktopBuiltinTools {
         )?;
         let effective_send_to_model = send_to_model && staged.kind == "image";
         if let Ok(mut guard) = self.attachments.lock() {
-            guard.push(staged.clone());
+            upsert_chat_attachment(&mut guard, staged.clone());
         }
         if let Some(tx) = &self.progress_tx {
             let _ = tx.send(AssistantTurnEvent::Attachment(staged.clone()));
@@ -201,6 +201,23 @@ mod tests {
             rx.try_recv(),
             Ok(AssistantTurnEvent::Attachment(_))
         ));
+
+        let existing_rel = atts.lock().unwrap()[0].relative_path.clone();
+        let existing_abs = tmp.join("assistant-inbox").join(&existing_rel);
+        let out_dup = tool
+            .execute(
+                DESKTOP_SEND_PHOTO,
+                json!({ "filePath": existing_abs.display().to_string(), "caption": "Chú thích mới" }),
+            )
+            .await
+            .expect("handled")
+            .expect("ok");
+        assert!(out_dup.contains("desktop_chat"));
+        assert_eq!(atts.lock().unwrap().len(), 1);
+        assert_eq!(
+            atts.lock().unwrap()[0].caption.as_deref(),
+            Some("Chú thích mới")
+        );
 
         let denied = tool
             .execute(DESKTOP_SEND_FILE, json!({ "filePath": "~/.ssh/id_rsa" }))

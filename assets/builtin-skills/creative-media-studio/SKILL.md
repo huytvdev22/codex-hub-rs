@@ -21,4 +21,5 @@ Dùng skill này khi người dùng yêu cầu tạo ảnh minh họa, poster, c
 
 ## Mẹo cho kết quả đẹp
 - Luôn giữ prompt ảnh cụ thể, tránh nhồi quá nhiều yêu cầu mâu thuẫn; khi sửa ảnh từ `reference_images`, nêu rõ phần cần giữ nguyên và phần cần đổi.
+- Kết quả của `media_generate_image` và `media_synthesize_speech` đã được tự động đính kèm vào khung chat — **không** gọi thêm `assistant_send_photo` / `assistant_send_file` chỉ để gửi lại tệp đó (nếu cần tự xem ảnh vừa tạo, dùng `view_image`).
 - Nếu provider báo chưa đăng nhập hoặc hết hạn mức, thông báo rõ cho người dùng mở mục **Nhà cung cấp AI** để đăng nhập lại Gemini / AI Studio.

@@ -2086,6 +2086,7 @@ impl WebTurnEngine {
 
         let mut excluded_profiles = HashSet::new();
         let max_hops = self.config.max_failover_hops.max(1);
+        let mut bridge_refusal_failovers_used = 0u8;
         let mut trace_attempts: Vec<TurnTraceAttempt> = Vec::new();
         let mut prompt_preview_for_trace: Option<String> = None;
 
@@ -2419,6 +2420,8 @@ impl WebTurnEngine {
             let mut describe_rounds_used = 0u8;
             let mut internal_bridge_rounds_used = 0u8;
             let mut bridge_refusal_nudges_used = 0u8;
+            let mut bridge_refusal_reloads_used = 0u8;
+            let mut resend_docs_next = false;
             let mut declared_tool_names: Vec<&str> = req
                 .normalized
                 .tools
@@ -2448,13 +2451,16 @@ impl WebTurnEngine {
                     reasoning_effort: effective_effort.clone(),
                     conversation_key: conv_key.clone(),
                     existing_conversation_id: active_conv_id.clone(),
-                    documents: if proto_attempt == 0 && internal_bridge_rounds_used == 0 {
+                    documents: if (proto_attempt == 0 && internal_bridge_rounds_used == 0)
+                        || resend_docs_next
+                    {
                         docs.clone()
                     } else {
                         Vec::new()
                     },
-                    fallback_prompt_without_documents: if proto_attempt == 0
-                        && internal_bridge_rounds_used == 0
+                    fallback_prompt_without_documents: if (proto_attempt == 0
+                        && internal_bridge_rounds_used == 0)
+                        || resend_docs_next
                     {
                         fallback_prompt.clone()
                     } else {
@@ -2465,6 +2471,7 @@ impl WebTurnEngine {
                     use_saved_chats: effective_use_saved_chats,
                 };
                 force_reload_next = false;
+                resend_docs_next = false;
 
                 let heartbeat_ms = self.config.heartbeat_interval_ms.max(200);
                 let phase_sink: Arc<dyn TurnPhaseSink> = Arc::new(EnginePhaseSink {
@@ -2978,24 +2985,12 @@ impl WebTurnEngine {
                         has_envelope,
                         ..
                     } => {
-                        if is_assistant
+                        let is_bridge_refusal_answer = is_assistant
                             && has_tool_executor
                             && !req.normalized.structured_json_output
-                            && bridge_refusal_nudges_used == 0
-                            && proto_attempt < effective_max_retries
-                            && is_bridge_capability_refusal(&content, &declared_tool_names)
-                        {
+                            && is_bridge_capability_refusal(&content, &declared_tool_names);
+                        if is_bridge_refusal_answer {
                             let elapsed_so_far = turn_start.elapsed().as_millis() as u64;
-                            let msg = "Mô hình phủ nhận nhầm công cụ cầu nối cục bộ đang bật; nhắc gọi [[CALL]] trực tiếp.";
-                            trace_attempts.push(TurnTraceAttempt {
-                                attempt: proto_attempt.saturating_add(1),
-                                profile_id: profile_id.clone(),
-                                outcome: "protocol_error".into(),
-                                error_code: Some(WebProtocolErrorCode::CannedRefusal),
-                                extraction_source: Some(output.extraction_source.clone()),
-                                message: Some(msg.into()),
-                                elapsed_ms: elapsed_so_far,
-                            });
                             let (s_action, s_reason) = resolve_session_action_and_reason(
                                 initial_existing_conv_id_ref.as_deref(),
                                 active_conv_id.as_deref(),
@@ -3003,47 +2998,226 @@ impl WebTurnEngine {
                                 used_emergency_rollover,
                                 session_reset_reason.as_deref(),
                             );
-                            let _ = self
-                                .telemetry
-                                .append_response_parse(&ResponseParseLogRecord {
-                                    id: format!("rp_{}", Uuid::new_v4()),
-                                    timestamp_ms: unix_now_ms(),
-                                    provider,
+                            if bridge_refusal_nudges_used == 0
+                                && proto_attempt < effective_max_retries
+                            {
+                                let msg = "Mô hình phủ nhận nhầm công cụ cầu nối cục bộ đang bật; nhắc gọi [[CALL]] trực tiếp.";
+                                trace_attempts.push(TurnTraceAttempt {
+                                    attempt: proto_attempt.saturating_add(1),
                                     profile_id: profile_id.clone(),
-                                    model_slug: model_slug.clone(),
-                                    status: "protocol_error".into(),
+                                    outcome: "protocol_error".into(),
                                     error_code: Some(WebProtocolErrorCode::CannedRefusal),
-                                    raw_response_preview: preview_text(&output.raw_response, 400),
-                                    raw_response_chars: output.raw_response.chars().count(),
-                                    category: Some("canned_refusal".into()),
-                                    trace_id: Some(req.turn_id.clone()),
-                                    raw_response: Some(output.raw_response.clone()),
-                                    extracted_preview: Some(preview_text(&content, 800)),
-                                    extracted_response: Some(content.clone()),
-                                    conversation_id: active_conv_id.clone(),
-                                    thread_id: conv_key.clone(),
-                                    session_action: Some(s_action.to_string()),
-                                    session_reset_reason: s_reason,
-                                    total_ms: Some(elapsed_so_far),
                                     extraction_source: Some(output.extraction_source.clone()),
-                                    has_envelope: Some(has_envelope),
+                                    message: Some(msg.into()),
+                                    elapsed_ms: elapsed_so_far,
                                 });
-                            bridge_refusal_nudges_used += 1;
-                            proto_attempt += 1;
-                            if let Some(tx) = &status_tx {
-                                let _ = tx
-                                    .send(TurnStatusEvent::ProtocolRetry {
-                                        attempt: proto_attempt,
-                                        code: WebProtocolErrorCode::CannedRefusal,
-                                    })
-                                    .await;
+                                let _ =
+                                    self.telemetry
+                                        .append_response_parse(&ResponseParseLogRecord {
+                                            id: format!("rp_{}", Uuid::new_v4()),
+                                            timestamp_ms: unix_now_ms(),
+                                            provider,
+                                            profile_id: profile_id.clone(),
+                                            model_slug: model_slug.clone(),
+                                            status: "protocol_error".into(),
+                                            error_code: Some(WebProtocolErrorCode::CannedRefusal),
+                                            raw_response_preview: preview_text(
+                                                &output.raw_response,
+                                                400,
+                                            ),
+                                            raw_response_chars: output.raw_response.chars().count(),
+                                            category: Some("canned_refusal".into()),
+                                            trace_id: Some(req.turn_id.clone()),
+                                            raw_response: Some(output.raw_response.clone()),
+                                            extracted_preview: Some(preview_text(&content, 800)),
+                                            extracted_response: Some(content.clone()),
+                                            conversation_id: active_conv_id.clone(),
+                                            thread_id: conv_key.clone(),
+                                            session_action: Some(s_action.to_string()),
+                                            session_reset_reason: s_reason,
+                                            total_ms: Some(elapsed_so_far),
+                                            extraction_source: Some(
+                                                output.extraction_source.clone(),
+                                            ),
+                                            has_envelope: Some(has_envelope),
+                                        });
+                                bridge_refusal_nudges_used += 1;
+                                proto_attempt += 1;
+                                if let Some(tx) = &status_tx {
+                                    let _ = tx
+                                        .send(TurnStatusEvent::ProtocolRetry {
+                                            attempt: proto_attempt,
+                                            code: WebProtocolErrorCode::CannedRefusal,
+                                        })
+                                        .await;
+                                }
+                                current_prompt =
+                                    build_assistant_bridge_refusal_retry_prompt_with_context(
+                                        &declared_tool_names,
+                                        Some(&content),
+                                    );
+                                continue;
                             }
-                            current_prompt =
-                                build_assistant_bridge_refusal_retry_prompt_with_context(
-                                    &declared_tool_names,
-                                    Some(&content),
+                            if bridge_refusal_reloads_used == 0
+                                && proto_attempt < effective_max_retries
+                            {
+                                let msg = "Từ chối cầu nối lặp lại sau nudge; mở phiên web sạch trên cùng profile (Tầng 1).";
+                                trace_attempts.push(TurnTraceAttempt {
+                                    attempt: proto_attempt.saturating_add(1),
+                                    profile_id: profile_id.clone(),
+                                    outcome: "protocol_error".into(),
+                                    error_code: Some(WebProtocolErrorCode::CannedRefusal),
+                                    extraction_source: Some(output.extraction_source.clone()),
+                                    message: Some(msg.into()),
+                                    elapsed_ms: elapsed_so_far,
+                                });
+                                let _ =
+                                    self.telemetry
+                                        .append_response_parse(&ResponseParseLogRecord {
+                                            id: format!("rp_{}", Uuid::new_v4()),
+                                            timestamp_ms: unix_now_ms(),
+                                            provider,
+                                            profile_id: profile_id.clone(),
+                                            model_slug: model_slug.clone(),
+                                            status: "protocol_error".into(),
+                                            error_code: Some(WebProtocolErrorCode::CannedRefusal),
+                                            raw_response_preview: preview_text(
+                                                &output.raw_response,
+                                                400,
+                                            ),
+                                            raw_response_chars: output.raw_response.chars().count(),
+                                            category: Some("canned_refusal".into()),
+                                            trace_id: Some(req.turn_id.clone()),
+                                            raw_response: Some(output.raw_response.clone()),
+                                            extracted_preview: Some(preview_text(&content, 800)),
+                                            extracted_response: Some(content.clone()),
+                                            conversation_id: active_conv_id.clone(),
+                                            thread_id: conv_key.clone(),
+                                            session_action: Some(s_action.to_string()),
+                                            session_reset_reason: s_reason,
+                                            total_ms: Some(elapsed_so_far),
+                                            extraction_source: Some(
+                                                output.extraction_source.clone(),
+                                            ),
+                                            has_envelope: Some(has_envelope),
+                                        });
+                                bridge_refusal_reloads_used = 1;
+                                proto_attempt += 1;
+                                if let Some(tx) = &status_tx {
+                                    let _ = tx
+                                        .send(TurnStatusEvent::ProtocolRetry {
+                                            attempt: proto_attempt,
+                                            code: WebProtocolErrorCode::CannedRefusal,
+                                        })
+                                        .await;
+                                }
+                                active_conv_id = None;
+                                if let Some(k) = &conv_key {
+                                    self.conversations.clear_remote_conversation_id(k);
+                                }
+                                force_reload_next = true;
+                                resend_docs_next = true;
+                                session_reset_reason = Some("bridge_refusal_reload".into());
+                                let (p_rebuilt, d_rebuilt, fb_rebuilt) = compile_turn_prompt(
+                                    None,
+                                    true,
+                                    true,
+                                    &mut assistant_avail_skills_digest,
+                                    &mut assistant_sel_skills_digest,
+                                    &mut assistant_has_tool_errors,
                                 );
-                            continue;
+                                current_prompt = p_rebuilt;
+                                docs = d_rebuilt;
+                                fallback_prompt = fb_rebuilt;
+                                round_prompt = current_prompt.clone();
+                                if provider == ProviderId::Gemini {
+                                    let (min_ms, max_ms) = self.config.refusal_reload_backoff_ms;
+                                    if max_ms > 0 {
+                                        let delay_ms = if max_ms > min_ms {
+                                            use rand::Rng;
+                                            rand::thread_rng().gen_range(min_ms..=max_ms)
+                                        } else {
+                                            min_ms
+                                        };
+                                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                                    }
+                                }
+                                continue;
+                            }
+                            if bridge_refusal_reloads_used >= 1
+                                && bridge_refusal_failovers_used == 0
+                                && req.explicit_profile_id.is_none()
+                            {
+                                if let Some(next_id) =
+                                    self.failover.pick_alternate_profile_without_penalty(
+                                        provider,
+                                        &profile_id,
+                                        &model_slug,
+                                        &excluded_profiles,
+                                        unix_now_ms(),
+                                    )?
+                                {
+                                    let msg = "Từ chối cầu nối vẫn lặp lại sau khi mở phiên sạch; chuyển sang profile dự phòng không phạt (Tầng 2).";
+                                    trace_attempts.push(TurnTraceAttempt {
+                                        attempt: proto_attempt.saturating_add(1),
+                                        profile_id: profile_id.clone(),
+                                        outcome: "protocol_error".into(),
+                                        error_code: Some(WebProtocolErrorCode::CannedRefusal),
+                                        extraction_source: Some(output.extraction_source.clone()),
+                                        message: Some(msg.into()),
+                                        elapsed_ms: elapsed_so_far,
+                                    });
+                                    let _ = self.telemetry.append_response_parse(
+                                        &ResponseParseLogRecord {
+                                            id: format!("rp_{}", Uuid::new_v4()),
+                                            timestamp_ms: unix_now_ms(),
+                                            provider,
+                                            profile_id: profile_id.clone(),
+                                            model_slug: model_slug.clone(),
+                                            status: "protocol_error".into(),
+                                            error_code: Some(WebProtocolErrorCode::CannedRefusal),
+                                            raw_response_preview: preview_text(
+                                                &output.raw_response,
+                                                400,
+                                            ),
+                                            raw_response_chars: output.raw_response.chars().count(),
+                                            category: Some("canned_refusal".into()),
+                                            trace_id: Some(req.turn_id.clone()),
+                                            raw_response: Some(output.raw_response.clone()),
+                                            extracted_preview: Some(preview_text(&content, 800)),
+                                            extracted_response: Some(content.clone()),
+                                            conversation_id: active_conv_id.clone(),
+                                            thread_id: conv_key.clone(),
+                                            session_action: Some(s_action.to_string()),
+                                            session_reset_reason: s_reason,
+                                            total_ms: Some(elapsed_so_far),
+                                            extraction_source: Some(
+                                                output.extraction_source.clone(),
+                                            ),
+                                            has_envelope: Some(has_envelope),
+                                        },
+                                    );
+                                    bridge_refusal_failovers_used += 1;
+                                    if let Some(k) = &conv_key {
+                                        self.conversations.clear_remote_conversation_id(k);
+                                    }
+                                    surface_guard.disarm();
+                                    let _ =
+                                        self.host.release_surface(&surface.surface_id, false).await;
+                                    excluded_profiles.insert(profile_id.clone());
+                                    if let Some(tx) = &status_tx {
+                                        let _ = tx
+                                            .send(TurnStatusEvent::ProfileFailover {
+                                                from: profile_id.clone(),
+                                                to: next_id.clone(),
+                                                reason: "bridge_refusal".into(),
+                                            })
+                                            .await;
+                                    }
+                                    failover_next = Some(next_id);
+                                    break;
+                                }
+                            }
                         }
                         let output_tokens = count_tokens(&content);
                         let usage = TokenUsageEstimate {
@@ -3114,14 +3288,20 @@ impl WebTurnEngine {
                             }
                         }
                         if let Some(k) = &conv_key {
+                            let persisted_conv_id = if is_bridge_refusal_answer {
+                                self.conversations.clear_remote_conversation_id(k);
+                                None
+                            } else {
+                                active_conv_id.clone()
+                            };
                             self.conversations.record_turn(RecordConversationTurn {
                                 key: k,
                                 provider,
                                 profile_id: &profile_id,
-                                remote_conversation_id: active_conv_id.clone(),
+                                remote_conversation_id: persisted_conv_id,
                                 injected_refresh: include_refresh,
                                 turn_tokens: usage.total_tokens,
-                                had_protocol_warning: proto_attempt > 0,
+                                had_protocol_warning: proto_attempt > 0 || is_bridge_refusal_answer,
                             });
                             let _ = self.thread_profiles.bind(k, provider, &profile_id);
                             let _ = self.thread_providers.bind_with_model(
@@ -3470,6 +3650,49 @@ impl WebTurnEngine {
                                 has_envelope: Some(false),
                             });
 
+                        let is_bridge_refusal_err = is_assistant
+                            && has_tool_executor
+                            && !req.normalized.structured_json_output
+                            && code != WebProtocolErrorCode::CannedRefusal
+                            && is_bridge_capability_refusal(
+                                &output.raw_response,
+                                &declared_tool_names,
+                            );
+                        if is_bridge_refusal_err
+                            && bridge_refusal_reloads_used >= 1
+                            && bridge_refusal_failovers_used == 0
+                            && req.explicit_profile_id.is_none()
+                        {
+                            if let Some(next_id) =
+                                self.failover.pick_alternate_profile_without_penalty(
+                                    provider,
+                                    &profile_id,
+                                    &model_slug,
+                                    &excluded_profiles,
+                                    unix_now_ms(),
+                                )?
+                            {
+                                bridge_refusal_failovers_used += 1;
+                                if let Some(k) = &conv_key {
+                                    self.conversations.clear_remote_conversation_id(k);
+                                }
+                                surface_guard.disarm();
+                                let _ = self.host.release_surface(&surface.surface_id, false).await;
+                                excluded_profiles.insert(profile_id.clone());
+                                if let Some(tx) = &status_tx {
+                                    let _ = tx
+                                        .send(TurnStatusEvent::ProfileFailover {
+                                            from: profile_id.clone(),
+                                            to: next_id.clone(),
+                                            reason: "bridge_refusal".into(),
+                                        })
+                                        .await;
+                                }
+                                failover_next = Some(next_id);
+                                break;
+                            }
+                        }
+
                         if proto_attempt < effective_max_retries {
                             let attempt_idx = proto_attempt;
                             proto_attempt += 1;
@@ -3499,23 +3722,53 @@ impl WebTurnEngine {
                                 current_prompt = round_prompt.clone();
                                 continue;
                             }
-                            if is_assistant
-                                && has_tool_executor
-                                && !req.normalized.structured_json_output
-                                && code != WebProtocolErrorCode::CannedRefusal
-                                && bridge_refusal_nudges_used == 0
-                                && is_bridge_capability_refusal(
-                                    &output.raw_response,
-                                    &declared_tool_names,
-                                )
-                            {
-                                bridge_refusal_nudges_used += 1;
-                                current_prompt =
-                                    build_assistant_bridge_refusal_retry_prompt_with_context(
-                                        &declared_tool_names,
-                                        Some(&output.raw_response),
+                            if is_bridge_refusal_err {
+                                if bridge_refusal_nudges_used == 0 {
+                                    bridge_refusal_nudges_used += 1;
+                                    current_prompt =
+                                        build_assistant_bridge_refusal_retry_prompt_with_context(
+                                            &declared_tool_names,
+                                            Some(&output.raw_response),
+                                        );
+                                    continue;
+                                }
+                                if bridge_refusal_reloads_used == 0 {
+                                    bridge_refusal_reloads_used = 1;
+                                    active_conv_id = None;
+                                    if let Some(k) = &conv_key {
+                                        self.conversations.clear_remote_conversation_id(k);
+                                    }
+                                    force_reload_next = true;
+                                    resend_docs_next = true;
+                                    session_reset_reason = Some("bridge_refusal_reload".into());
+                                    let (p_rebuilt, d_rebuilt, fb_rebuilt) = compile_turn_prompt(
+                                        None,
+                                        true,
+                                        true,
+                                        &mut assistant_avail_skills_digest,
+                                        &mut assistant_sel_skills_digest,
+                                        &mut assistant_has_tool_errors,
                                     );
-                                continue;
+                                    current_prompt = p_rebuilt;
+                                    docs = d_rebuilt;
+                                    fallback_prompt = fb_rebuilt;
+                                    round_prompt = current_prompt.clone();
+                                    if provider == ProviderId::Gemini {
+                                        let (min_ms, max_ms) =
+                                            self.config.refusal_reload_backoff_ms;
+                                        if max_ms > 0 {
+                                            let delay_ms = if max_ms > min_ms {
+                                                use rand::Rng;
+                                                rand::thread_rng().gen_range(min_ms..=max_ms)
+                                            } else {
+                                                min_ms
+                                            };
+                                            tokio::time::sleep(Duration::from_millis(delay_ms))
+                                                .await;
+                                        }
+                                    }
+                                    continue;
+                                }
                             }
                             if is_assistant {
                                 let default_schema = serde_json::json!({ "type": "object" });
@@ -3583,22 +3836,28 @@ impl WebTurnEngine {
                             attempts: trace_attempts.clone(),
                             steps: Vec::new(),
                         });
-                        if let (Some(k), Some(cid)) = (&conv_key, active_conv_id.clone()) {
-                            self.conversations.record_turn(RecordConversationTurn {
-                                key: k,
-                                provider,
-                                profile_id: &profile_id,
-                                remote_conversation_id: Some(cid),
-                                injected_refresh: include_refresh,
-                                turn_tokens: input_tokens,
-                                had_protocol_warning: true,
-                            });
-                            let _ = self.thread_profiles.bind(k, provider, &profile_id);
-                            let _ = self.thread_providers.bind_with_model(
-                                k,
-                                provider,
-                                &req.normalized.model,
-                            );
+                        let is_poisoned_refusal =
+                            code == WebProtocolErrorCode::CannedRefusal || is_bridge_refusal_err;
+                        if let Some(k) = &conv_key {
+                            if is_poisoned_refusal {
+                                self.conversations.clear_remote_conversation_id(k);
+                            } else if let Some(cid) = active_conv_id.clone() {
+                                self.conversations.record_turn(RecordConversationTurn {
+                                    key: k,
+                                    provider,
+                                    profile_id: &profile_id,
+                                    remote_conversation_id: Some(cid),
+                                    injected_refresh: include_refresh,
+                                    turn_tokens: input_tokens,
+                                    had_protocol_warning: true,
+                                });
+                                let _ = self.thread_profiles.bind(k, provider, &profile_id);
+                                let _ = self.thread_providers.bind_with_model(
+                                    k,
+                                    provider,
+                                    &req.normalized.model,
+                                );
+                            }
                         }
                         surface_guard.disarm();
                         let _ = self
@@ -4892,6 +5151,228 @@ mod tests {
             assert!(!sent[1].force_reload_conversation);
             let _ = fs::remove_dir_all(&tmp);
         }
+    }
+
+    #[tokio::test]
+    async fn assistant_bridge_refusal_tier1_reloads_fresh_session_after_nudge_fails() {
+        let tmp = std::env::temp_dir().join(format!("codex-hub-asst-brt1-{}", Uuid::new_v4()));
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let adapter = Arc::new(ScriptedAssistantAdapter {
+            provider: ProviderId::Gemini,
+            responses: Mutex::new(std::collections::VecDeque::from([
+                // Attempt 1: từ chối bọc [[RESP]] -> nudge in-place
+                Ok("[[RESP]]\nMình không có công cụ `media_generate_image` trong phiên này.\n[[/RESP]]".into()),
+                // Attempt 2: sau nudge vẫn từ chối và thiếu [[RESP]] -> Tầng 1 reload phiên mới sạch
+                Ok("Mình không thể phát hành thẻ `[[CALL]]` hay `[[RESP]]` để thực thi cục bộ.".into()),
+                // Attempt 3: phiên sạch -> gọi tool thành công
+                Ok("[[RESP]]\n[[CALL]]{\"name\":\"media_generate_image\",\"arguments\":{\"prompt\":\"Vietnam 2100\"}}[[/CALL]]\n[[/RESP]]".into()),
+            ])),
+            captured: Arc::clone(&captured),
+        });
+        let engine = build_assistant_engine(&tmp, adapter);
+        let payload = json!({
+            "model": "gemini/auto",
+            "metadata": { "thread_id": "assistant:brt1-1" },
+            "tools": [
+                {
+                    "type": "function",
+                    "name": "media_generate_image",
+                    "description": "Tạo ảnh",
+                    "parameters": {
+                        "type": "object",
+                        "required": ["prompt"],
+                        "properties": { "prompt": { "type": "string" } }
+                    }
+                }
+            ],
+            "input": "Tạo ảnh Việt Nam năm 2100"
+        });
+        let normalized = hub_protocol::CodexPayloadNormalizer::normalize(&payload).expect("norm");
+        let out = engine
+            .execute_turn(
+                TurnExecutionRequest {
+                    turn_id: "t-brt1-1".into(),
+                    normalized,
+                    explicit_profile_id: None,
+                    reasoning_effort: None,
+                    retain_surface: true,
+                    raw_passthrough: false,
+                    project_root: None,
+                    client_type: TurnClientType::Assistant,
+                },
+                None,
+            )
+            .await
+            .expect("should recover on tier 1 reload");
+        match out {
+            TurnOutcome::ToolCalls { calls, .. } => {
+                assert_eq!(calls.len(), 1);
+                assert_eq!(calls[0].name, "media_generate_image");
+            }
+            other => panic!("expected ToolCalls(media_generate_image), got: {other:?}"),
+        }
+        let sent = captured.lock().unwrap().clone();
+        assert_eq!(sent.len(), 3);
+        assert!(!sent[1].force_reload_conversation);
+        assert!(sent[2].force_reload_conversation);
+        assert!(sent[2].existing_conversation_id.is_none());
+        assert!(sent[2].prompt.contains("Tạo ảnh Việt Nam năm 2100"));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn assistant_bridge_refusal_tier2_failovers_without_penalty_and_clears_poisoned_conv() {
+        // Phần A: 2 profile (p1, p2) -> p1 từ chối cả sau reload phiên sạch -> failover sang p2 không phạt p1.
+        let tmp = std::env::temp_dir().join(format!("codex-hub-asst-brt2-{}", Uuid::new_v4()));
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let adapter = Arc::new(ScriptedAssistantAdapter {
+            provider: ProviderId::Gemini,
+            responses: Mutex::new(std::collections::VecDeque::from([
+                // p1 attempt 1 -> nudge
+                Ok("[[RESP]]\nMình không xuất `[[CALL]]` để gọi công cụ cục bộ.\n[[/RESP]]".into()),
+                // p1 attempt 2 -> Tầng 1 reload
+                Ok("Mình vẫn không thể phát hành thẻ `[[CALL]]` hay `[[RESP]]`.".into()),
+                // p1 attempt 3 (sau reload sạch) -> vẫn từ chối -> Tầng 2 failover sang p2
+                Ok("Mình không xuất `[[CALL]]` hoặc `[[PATCH]]` trong phiên này.".into()),
+                // p2 attempt 1 (Turn 1 sạch) -> thành công
+                Ok("[[RESP]]\n[[CALL]]{\"name\":\"media_generate_image\",\"arguments\":{\"prompt\":\"Vietnam 2100\"}}[[/CALL]]\n[[/RESP]]".into()),
+            ])),
+            captured: Arc::clone(&captured),
+        });
+        let engine = build_assistant_engine(&tmp, adapter);
+        let payload = json!({
+            "model": "gemini/auto",
+            "metadata": { "thread_id": "assistant:brt2-1" },
+            "tools": [
+                {
+                    "type": "function",
+                    "name": "media_generate_image",
+                    "description": "Tạo ảnh",
+                    "parameters": {
+                        "type": "object",
+                        "required": ["prompt"],
+                        "properties": { "prompt": { "type": "string" } }
+                    }
+                }
+            ],
+            "input": "Tạo ảnh Việt Nam năm 2100"
+        });
+        let normalized = hub_protocol::CodexPayloadNormalizer::normalize(&payload).expect("norm");
+        let out = engine
+            .execute_turn(
+                TurnExecutionRequest {
+                    turn_id: "t-brt2-1".into(),
+                    normalized,
+                    explicit_profile_id: None,
+                    reasoning_effort: None,
+                    retain_surface: true,
+                    raw_passthrough: false,
+                    project_root: None,
+                    client_type: TurnClientType::Assistant,
+                },
+                None,
+            )
+            .await
+            .expect("should recover on tier 2 failover");
+        match out {
+            TurnOutcome::ToolCalls {
+                profile_id, calls, ..
+            } => {
+                assert_eq!(profile_id, "p2");
+                assert_eq!(calls[0].name, "media_generate_image");
+            }
+            other => panic!("expected ToolCalls on p2, got: {other:?}"),
+        }
+        assert!(!engine
+            .limits()
+            .is_model_in_cooldown(ProviderId::Gemini, "p1", "auto", unix_now_ms())
+            .expect("cooldown"));
+        assert!(!engine
+            .limits()
+            .is_signed_out(ProviderId::Gemini, "p1")
+            .expect("signed_out"));
+        let sent = captured.lock().unwrap().clone();
+        assert_eq!(sent.len(), 4);
+        assert!(sent[3].existing_conversation_id.is_none());
+        assert!(sent[3].prompt.contains("Tạo ảnh Việt Nam năm 2100"));
+        let _ = fs::remove_dir_all(&tmp);
+
+        // Phần B: chỉ có 1 profile từ chối toàn bộ -> xóa remote_conversation_id bị nhiễm độc.
+        let tmp_single =
+            std::env::temp_dir().join(format!("codex-hub-asst-brt2-single-{}", Uuid::new_v4()));
+        let profiles = ProfileStore::new(&tmp_single);
+        profiles
+            .create_profile(ProviderId::Gemini, "only", None)
+            .expect("only");
+        let limits = LimitStore::new(&tmp_single);
+        let failover =
+            ProfileFailoverCoordinator::new(profiles, limits.clone(), FailoverSettings::default());
+        let single_engine = WebTurnEngine::new(
+            Arc::new(DummyHost),
+            failover,
+            limits,
+            ModelCatalogStore::new(&tmp_single),
+            TelemetryStore::new(&tmp_single),
+            TurnEngineConfig {
+                heartbeat_interval_ms: 200,
+                refusal_reload_backoff_ms: (0, 0),
+                ..TurnEngineConfig::default()
+            },
+        );
+        let single_adapter = Arc::new(ScriptedAssistantAdapter {
+            provider: ProviderId::Gemini,
+            responses: Mutex::new(std::collections::VecDeque::from([
+                Ok("Mình không xuất `[[CALL]]` hay `[[RESP]]`.".into()),
+                Ok("Mình vẫn không thể phát hành `[[CALL]]` hay `[[RESP]]`.".into()),
+                Ok("Mình không xuất `[[CALL]]` hoặc `[[RESP]]`.".into()),
+            ])),
+            captured: Arc::new(Mutex::new(Vec::new())),
+        });
+        single_engine.register_text_provider(single_adapter);
+        let single_payload = json!({
+            "model": "gemini/auto",
+            "metadata": { "thread_id": "assistant:brt2-single" },
+            "tools": [
+                {
+                    "type": "function",
+                    "name": "media_generate_image",
+                    "description": "Tạo ảnh",
+                    "parameters": {
+                        "type": "object",
+                        "required": ["prompt"],
+                        "properties": { "prompt": { "type": "string" } }
+                    }
+                }
+            ],
+            "input": "Tạo ảnh Việt Nam năm 2100"
+        });
+        let norm_single =
+            hub_protocol::CodexPayloadNormalizer::normalize(&single_payload).expect("norm");
+        let res = single_engine
+            .execute_turn(
+                TurnExecutionRequest {
+                    turn_id: "t-brt2-single".into(),
+                    normalized: norm_single,
+                    explicit_profile_id: None,
+                    reasoning_effort: None,
+                    retain_surface: true,
+                    raw_passthrough: false,
+                    project_root: None,
+                    client_type: TurnClientType::Assistant,
+                },
+                None,
+            )
+            .await;
+        assert!(res.is_err());
+        let saved_conv = single_engine
+            .conversations
+            .get("assistant:brt2-single")
+            .and_then(|c| c.remote_conversation_id);
+        assert!(
+            saved_conv.is_none(),
+            "poisoned remote_conversation_id must be cleared, got: {saved_conv:?}"
+        );
+        let _ = fs::remove_dir_all(&tmp_single);
     }
 
     #[tokio::test]

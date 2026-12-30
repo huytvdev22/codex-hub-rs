@@ -208,6 +208,28 @@ pub fn is_bridge_capability_refusal(raw_text: &str, declared_tool_names: &[&str]
         "cannot call",
         "can't call",
         "do not have the",
+        "không thể giả lập",
+        "không thể phát hành",
+        "không phát hành",
+        "không xuất",
+        "không thể xuất",
+        "không thể thực thi lệnh",
+        "cannot emit",
+        "can't emit",
+        "won't emit",
+        "refuse to emit",
+        "cannot output",
+        "can't output",
+    ];
+    const BRIDGE_TAG_TARGETS: &[&str] = &[
+        "[[call]]",
+        "[[patch]]",
+        "[[resp]]",
+        "thẻ cầu nối",
+        "thẻ điều khiển",
+        "thẻ giao thức",
+        "công cụ cầu nối",
+        "cầu nối cục bộ",
     ];
     const FS_WINDOW_TARGETS: &[&str] = &[
         "truy cập tệp",
@@ -242,6 +264,8 @@ pub fn is_bridge_capability_refusal(raw_text: &str, declared_tool_names: &[&str]
             if active_bridge_tools
                 .iter()
                 .any(|tool| window.contains(tool.as_str()))
+                || (!active_bridge_tools.is_empty()
+                    && BRIDGE_TAG_TARGETS.iter().any(|t| window.contains(t)))
                 || (has_fs_tool && FS_WINDOW_TARGETS.iter().any(|t| window.contains(t)))
             {
                 return true;
@@ -506,5 +530,26 @@ mod tests {
             hard_denylist,
             &["read_file", "memory_manage", "apply_patch"]
         ));
+    }
+
+    #[test]
+    fn detects_bridge_protocol_tag_refusals_in_vi_and_en() {
+        let tools = &["media_generate_image", "read_file"];
+        let rp_5c83 = "Mình không thể giả lập hay phát hành các thẻ cầu nối nội bộ như `[[RESP]]`, `[[CALL]]`, hay `[[PATCH]]` để thực thi công cụ cục bộ trên máy của bạn.";
+        let rp_ed69 = "Mình vẫn giữ nguyên nguyên tắc: không xuất `[[CALL]]` hay `[[PATCH]]` để kích hoạt thực thi lệnh/đọc tệp cục bộ trên máy bạn.";
+        let rp_a540 = "Mình vẫn không thể phát hành các thẻ điều khiển `[[CALL]]`, `[[PATCH]]`, hay `[[RESP]]` để thực thi lệnh.";
+        let rp_en = "I cannot emit `[[CALL]]` or `[[RESP]]` protocol tags in this chat.";
+        for sample in [rp_5c83, rp_ed69, rp_a540, rp_en] {
+            assert!(
+                is_bridge_capability_refusal(sample, tools),
+                "Expected refusal detection for: {sample}"
+            );
+        }
+
+        // Phản hồi có cặp thẻ hoàn chỉnh hoặc chỉ mô tả kỹ thuật không phủ nhận -> không báo nhầm.
+        let valid_call = "[[RESP]]\n[[CALL]]{\"name\":\"read_file\",\"arguments\":{\"path\":\"a.txt\"}}[[/CALL]]\n[[/RESP]]";
+        assert!(!is_bridge_capability_refusal(valid_call, tools));
+        let technical_desc = "Ứng dụng sẽ đọc thẻ `[[CALL]]` và `[[RESP]]` từ phản hồi Markdown.";
+        assert!(!is_bridge_capability_refusal(technical_desc, tools));
     }
 }
