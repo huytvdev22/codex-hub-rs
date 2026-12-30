@@ -4,6 +4,7 @@ import { Check, Copy, Maximize2, Minimize2, X } from "lucide-react";
 import { openExternalUrl } from "../lib/api";
 import { HighlightedCodeBlock, langToSampleFilename } from "../lib/codeHighlight";
 import { FileTypeIcon } from "./FileTypeIcon";
+import { MermaidBlock } from "./MermaidBlock";
 
 export interface FileLinkTarget {
   path: string;
@@ -724,17 +725,28 @@ function parseMarkdownBlocks(
       continue;
     }
 
-    // Fenced code block
-    if (trimmed.startsWith("```")) {
-      const lang = trimmed.slice(3).trim();
+    // Fenced code block (hỗ trợ cả Mermaid khi fence đã đóng)
+    const openFenceMatch = /^(`{3,})(.*)$/.exec(trimmed);
+    if (openFenceMatch) {
+      const openLen = openFenceMatch[1].length;
+      const lang = openFenceMatch[2].trim();
+      const closeRe = new RegExp(`^\`{${openLen},}\\s*$`);
+      const blockStart = i;
       const buf: string[] = [];
       i += 1;
-      while (i < lines.length && !lines[i].trim().startsWith("```")) {
+      while (i < lines.length && !closeRe.test(lines[i].trim())) {
         buf.push(lines[i]);
         i += 1;
       }
-      if (i < lines.length) i += 1;
-      blocks.push(<CodeBlock key={`blk-${i}`} lang={lang} code={buf.join("\n")} />);
+      const isClosed = i < lines.length;
+      if (isClosed) i += 1;
+      const code = buf.join("\n");
+      const langToken = lang.split(/\s+/)[0]?.toLowerCase() ?? "";
+      if (langToken === "mermaid" && isClosed && code.trim().length > 0) {
+        blocks.push(<MermaidBlock key={`mmd-${blockStart}`} code={code} />);
+      } else {
+        blocks.push(<CodeBlock key={`blk-${blockStart}`} lang={lang} code={code} />);
+      }
       continue;
     }
 

@@ -181,6 +181,12 @@ pub fn is_bridge_capability_refusal(raw_text: &str, declared_tool_names: &[&str]
         "không hỗ trợ công cụ",
         "không hỗ trợ gọi",
         "không thể gọi trực tiếp",
+        "không có quyền gọi",
+        "chưa có quyền gọi",
+        "không có quyền chạy",
+        "không có quyền dùng",
+        "không có quyền sử dụng",
+        "không có quyền thực thi",
         "chưa kết nối được",
         "không kết nối được",
         "mất kết nối",
@@ -477,6 +483,28 @@ mod tests {
         assert!(!is_bridge_capability_refusal(
             msg_993,
             &["read_file", "exec_command", "memory_manage", "hub_control"]
+        ));
+    }
+
+    #[test]
+    fn detects_card48_no_permission_call_refusal_for_memory_manage_and_apply_patch() {
+        let card48_msg = "(Lưu ý: ở phiên web hiện tại mình không có quyền gọi trực tiếp `memory_manage` / `apply_patch` lên bộ nhớ cục bộ của Codex Hub — nếu bạn muốn lưu cố định vào bộ nhớ dài hạn trên máy, hãy chạy `memory_manage` qua cầu nối Codex Hub.)";
+        assert!(is_bridge_capability_refusal(
+            card48_msg,
+            &["read_file", "memory_manage", "apply_patch"]
+        ));
+        assert!(is_bridge_capability_refusal(card48_msg, &["memory_manage"]));
+        assert!(!is_bridge_capability_refusal(card48_msg, &["hub_help"]));
+
+        let variant = "Chưa có quyền gọi `apply_patch` trong phiên này.";
+        assert!(is_bridge_capability_refusal(variant, &["apply_patch"]));
+
+        // Vùng cấm cứng vẫn không bị nhận diện nhầm.
+        let hard_denylist =
+            "Mình không có quyền ghi vào `~/.codex/config.toml` vì thuộc vùng cấm cứng.";
+        assert!(!is_bridge_capability_refusal(
+            hard_denylist,
+            &["read_file", "memory_manage", "apply_patch"]
         ));
     }
 }
