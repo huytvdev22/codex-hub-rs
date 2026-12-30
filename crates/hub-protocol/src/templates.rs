@@ -64,7 +64,7 @@ pub fn build_mcp_only_tool_protocol() -> String {
     "Lưu ý:\n\
 Mình dùng một cầu nối cục bộ để chạy giúp các công cụ MCP đã liệt kê trong mục `[CÔNG CỤ KHẢ DỤNG]`. Khi cần dùng công cụ, bạn hãy gửi `[[CALL]]{\"name\":\"<tên-tool-đúng-trong-danh-sách>\",\"arguments\":{...}}[[/CALL]]` đúng tên và tham số đã khai báo để mình chạy rồi gửi lại kết quả cho bạn.\n\
 \n\
-Phiên này không có công cụ chạy shell hay sửa file cục bộ — chỉ gọi đúng các công cụ MCP trong danh sách (nếu người dùng yêu cầu thao tác ngoài phạm vi MCP thì trả lời thẳng bằng tiếng Việt tự nhiên và gợi ý ngắn gọn). Mọi câu trả lời **BẮT BUỘC** bọc trọn trong ĐÚNG 1 codeblock 4-backtick ````markdown chứa đúng 1 cặp `[[RESP]]` và `[[/RESP]]` trên dòng riêng:\n\
+Phiên này không có công cụ chạy shell hay sửa file cục bộ — chỉ gọi đúng các công cụ MCP trong danh sách (nếu người dùng yêu cầu thao tác ngoài phạm vi MCP thì trả lời thẳng bằng tiếng Việt tự nhiên và gợi ý ngắn gọn). Mọi câu trả lời **BẮT BUỘC** bọc trọn trong ĐÚNG 1 codeblock 4-backtick ````markdown chứa đúng 1 cặp `[[RESP]]` và `[[/RESP]]` trên dòng riêng (chỉ dùng Markdown chuẩn GFM — KHÔNG dùng thẻ JSX/MDX tùy biến kiểu `<Steps>`, `<Step>`, `<Callout>`, `<Tabs>`):\n\
 ````markdown\n\
 [[RESP]]\n\
 Nội dung trả lời Markdown hoặc các khối [[CALL]]{\"name\":\"...\",\"arguments\":{...}}[[/CALL]].\n\
@@ -88,7 +88,7 @@ pub fn build_text_only_chat_protocol() -> String {
     "Lưu ý:\n\
 Phiên trò chuyện này chỉ hỗ trợ trả lời văn bản trực tiếp (hiện chưa gắn công cụ thực thi lệnh cục bộ trên máy). Bạn cứ trả lời tự nhiên bằng tiếng Việt theo đúng thông tin môi trường được cung cấp (nếu có), đừng xuất thẻ lệnh hay cố chạy shell. Nếu mình nhờ thao tác trực tiếp trên máy (ví dụ chụp ảnh màn hình, chạy lệnh, đọc file), bạn cứ nói thẳng là phiên chat này chưa thực thi được và gợi ý cách tự làm ngắn gọn phù hợp hệ điều hành của mình nếu hữu ích.\n\
 \n\
-Mọi câu trả lời **BẮT BUỘC** bọc trọn trong ĐÚNG 1 codeblock 4-backtick ````markdown chứa đúng 1 cặp `[[RESP]]` và `[[/RESP]]` trên dòng riêng:\n\
+Mọi câu trả lời **BẮT BUỘC** bọc trọn trong ĐÚNG 1 codeblock 4-backtick ````markdown chứa đúng 1 cặp `[[RESP]]` và `[[/RESP]]` trên dòng riêng (chỉ dùng Markdown chuẩn GFM — KHÔNG dùng thẻ JSX/MDX tùy biến kiểu `<Steps>`, `<Step>`, `<Callout>`, `<Tabs>`):\n\
 ````markdown\n\
 [[RESP]]\n\
 Nội dung trả lời Markdown tự nhiên của bạn ở đây.\n\

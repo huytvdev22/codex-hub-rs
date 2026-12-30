@@ -505,8 +505,16 @@ impl AsyncExecManager {
                 } else {
                     rec.output_tail.clone()
                 };
+                let poll_hint = if rec.status == AsyncJobStatus::Running
+                    && !ctx.origin_turn_id.is_empty()
+                    && rec.origin_turn_id == ctx.origin_turn_id
+                {
+                    "\n\nLưu ý điều phối: Tác vụ nền vẫn đang chạy bình thường. **KHÔNG tiếp tục gọi lặp `async_exec(action: \"status\")`** để chờ trong cùng lượt này — hãy giữ bước hiện tại ở `[>]` và kết thúc phản hồi tạm thời ngay để hệ thống tự đánh thức kèm output khi job hoàn tất."
+                } else {
+                    ""
+                };
                 Ok(format!(
-                    "Tác vụ `{}`:\n{purpose_line}- Trạng thái: `{}`\n- Lệnh: `{}`\n- Mã thoát: {exit_text}\n- Thư mục: `{}`\n- Output cuối:\n{tail}",
+                    "Tác vụ `{}`:\n{purpose_line}- Trạng thái: `{}`\n- Lệnh: `{}`\n- Mã thoát: {exit_text}\n- Thư mục: `{}`\n- Output cuối:\n{tail}{poll_hint}",
                     rec.id,
                     rec.status.as_label(),
                     rec.cmd,
@@ -579,9 +587,9 @@ impl AsyncExecManager {
                     notify_each,
                 )?;
                 let mode_note = if job.notify_each {
-                    "App sẽ đánh thức ngay khi tác vụ này kết thúc (chế độ `notify_each: true`)."
+                    "App sẽ tự đánh thức lại đúng luồng chat kèm mục tiêu gốc, checklist và output ngay khi tác vụ này kết thúc (chế độ `notify_each: true`). **KHÔNG gọi lặp `async_exec(action: \"status\")` để chờ trong cùng lượt** — nếu các bước kế tiếp phụ thuộc vào kết quả job này, hãy giữ bước hiện tại ở `[>]` và kết thúc phản hồi tạm thời ngay."
                 } else {
-                    "Nếu bạn khởi chạy nhiều tác vụ nền trong cùng lượt này, app sẽ mặc định gom và chỉ đánh thức lại 1 lần sau khi tất cả hoàn tất (trừ khi có job lỗi/timeout) kèm mục tiêu gốc & checklist để tổng kết trọn vẹn."
+                    "Nếu bạn khởi chạy nhiều tác vụ nền trong cùng lượt này, app sẽ mặc định gom và chỉ tự đánh thức lại 1 lần sau khi tất cả hoàn tất (trừ khi có job lỗi/timeout) kèm mục tiêu gốc, checklist và output để tổng kết trọn vẹn. **KHÔNG gọi lặp `async_exec(action: \"status\")` để chờ trong cùng lượt** — nếu các bước kế tiếp phụ thuộc vào kết quả job này, hãy giữ bước hiện tại ở `[>]` và kết thúc phản hồi tạm thời ngay."
                 };
                 Ok(format!(
                     "Đã khởi chạy tác vụ nền `{}` (pid: {}, timeout: {}s, cwd: `{}`). {mode_note}",
@@ -1278,6 +1286,7 @@ fn build_async_callback_prompt(
                 "Đây là tín hiệu hệ thống tiếp nối kế hoạch gốc (không hiển thị như tin nhắn người dùng). Toàn bộ tác vụ nền đã hoàn tất — hãy đối chiếu `[MỤC TIÊU ĐANG LÀM]` và checklist phía trên:\n\
 {relay_note}\n\
 - **Nếu còn bước dang dở cần thao tác trên máy** (tạo/sửa tệp, chạy lệnh kiểm chứng, gửi thông báo…): **xuất ngay `[[CALL]]` / `[[PATCH]]`** (kèm cập nhật `[[STEP]]`) bên trong đúng 1 codeblock 4-backtick ```` ```markdown ```` chứa `[[RESP]]...[[/RESP]]` để máy chạy hộ ngay lượt kế tiếp — **KHÔNG** viết bài tổng kết kết thúc sớm khi còn việc chưa làm xong.\n\
+- **Không gọi `memory_manage` lưu quy tắc ưu tiên dài hạn quá sớm** nếu các điều kiện trong mục tiêu gốc (như kết nối MCP, kiểm thử thực tế hoặc so sánh đối chứng) chưa được kiểm chứng đầy đủ; chỉ lưu đúng trạng thái thực tế đã xác minh.\n\
 - **Chỉ khi toàn bộ mục tiêu gốc và kiểm chứng đã hoàn tất**: cập nhật `[[STEP]]` đầy đủ và viết **một phản hồi tổng kết trọn vẹn, mạch lạc đáp ứng toàn bộ yêu cầu ban đầu** của người dùng bằng tiếng Việt tự nhiên (không lặp lại khung thô `[TÍN HIỆU TIẾP NỐI ...]`)."
             )
         } else {
@@ -1929,5 +1938,68 @@ mod tests {
         assert!(safe_mode.contains("Lưu ý cầu nối Text-Relay"));
         assert!(safe_mode.contains("read_file"));
         assert!(!safe_mode.contains("có sẵn `exec_command`"));
+        assert!(with_exec.contains("memory_manage"));
+        assert!(with_exec.contains("chưa được kiểm chứng đầy đủ"));
+    }
+
+    #[tokio::test]
+    async fn async_exec_start_and_status_warn_against_polling_in_same_turn() {
+        let tmp =
+            std::env::temp_dir().join(format!("codex-hub-async-poll-hint-{}", Uuid::new_v4()));
+        fs::create_dir_all(&tmp).expect("mkdir");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let prompts = Arc::new(Mutex::new(Vec::new()));
+        let efforts = Arc::new(Mutex::new(Vec::new()));
+        let svc = make_test_assistant(&tmp, calls, prompts, efforts);
+
+        let tid = "assistant:desk_poll_hint_1";
+        let ctx = AsyncJobContext {
+            thread_id: tid.into(),
+            workspace: tmp.clone(),
+            allow_exec: true,
+            model: Some("gemini/auto".into()),
+            reasoning_effort: None,
+            origin_turn_id: "turn_poll_hint_1".into(),
+            original_goal: "Kiểm thử không poll lặp".into(),
+            active_steps: Vec::new(),
+            default_delivery_chat_id: None,
+            default_delivery_topic_id: None,
+        };
+        let start_out = svc
+            .async_jobs()
+            .execute_tool(
+                svc.clone(),
+                ctx.clone(),
+                &serde_json::json!({
+                    "action": "start",
+                    "cmd": "node -e \"setTimeout(() => console.log('DONE'), 5000)\""
+                }),
+            )
+            .await
+            .expect("start ok");
+        assert!(start_out.contains("KHÔNG gọi lặp `async_exec(action: \"status\")`"));
+        assert!(start_out.contains("kết thúc phản hồi tạm thời ngay"));
+
+        let job_id = svc.async_jobs().list(Some(tid))[0].id.clone();
+        let status_out = svc
+            .async_jobs()
+            .execute_tool(
+                svc.clone(),
+                ctx.clone(),
+                &serde_json::json!({ "action": "status", "job_id": job_id }),
+            )
+            .await
+            .expect("status ok");
+        assert!(status_out.contains("KHÔNG tiếp tục gọi lặp `async_exec(action: \"status\")`"));
+
+        let _ = svc
+            .async_jobs()
+            .execute_tool(
+                svc,
+                ctx,
+                &serde_json::json!({ "action": "cancel", "job_id": job_id }),
+            )
+            .await;
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

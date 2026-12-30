@@ -157,10 +157,8 @@ impl StrictResponseParser {
                         if let Some(salvaged) =
                             salvage_swallowed_closing_envelope_for_final_answer(trimmed, &unwrapped)
                         {
-                            let mut final_content = salvaged;
-                            if collaboration_mode == CollaborationMode::Default {
-                                final_content = strip_standalone_proposed_plan_tags(&final_content);
-                            }
+                            let final_content =
+                                finalize_answer_content(&salvaged, collaboration_mode);
                             return StrictWebResponseResult::FinalAnswer {
                                 content: final_content,
                                 raw_response: raw_response.to_string(),
@@ -197,10 +195,7 @@ impl StrictResponseParser {
                     if let Some(salvaged) =
                         salvage_swallowed_closing_envelope_for_final_answer(trimmed, &unwrapped)
                     {
-                        let mut final_content = salvaged;
-                        if collaboration_mode == CollaborationMode::Default {
-                            final_content = strip_standalone_proposed_plan_tags(&final_content);
-                        }
+                        let final_content = finalize_answer_content(&salvaged, collaboration_mode);
                         return StrictWebResponseResult::FinalAnswer {
                             content: final_content,
                             raw_response: raw_response.to_string(),
@@ -242,7 +237,7 @@ impl StrictResponseParser {
                 );
             }
             return StrictWebResponseResult::FinalAnswer {
-                content: unwrapped,
+                content: finalize_answer_content(&unwrapped, collaboration_mode),
                 raw_response: raw_response.to_string(),
                 has_envelope: false,
             };
@@ -344,11 +339,8 @@ impl StrictResponseParser {
             );
         }
 
-        // 8. Final Answer: xử lý thẻ `<proposed_plan>` lẻ khi không ở Plan Mode.
-        let mut final_content = body_without_notes.trim().to_string();
-        if collaboration_mode == CollaborationMode::Default {
-            final_content = strip_standalone_proposed_plan_tags(&final_content);
-        }
+        // 8. Final Answer: xử lý thẻ `<proposed_plan>` lẻ và rác `[cite: ...]` của Gemini Web.
+        let final_content = finalize_answer_content(&body_without_notes, collaboration_mode);
 
         StrictWebResponseResult::FinalAnswer {
             content: final_content,
@@ -1471,6 +1463,100 @@ fn strip_step_notes(body: &str) -> (String, Option<String>) {
     (cleaned, note)
 }
 
+fn strip_gemini_cite_markers_in_line(line: &str) -> String {
+    if !line.contains('[') {
+        return line.to_string();
+    }
+    let bytes = line.as_bytes();
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0;
+    let mut inline_ticks: usize = 0;
+
+    while i < bytes.len() {
+        if bytes[i] == b'`' {
+            let start = i;
+            while i < bytes.len() && bytes[i] == b'`' {
+                i += 1;
+            }
+            let tick_len = i - start;
+            if inline_ticks == 0 {
+                inline_ticks = tick_len;
+            } else if inline_ticks == tick_len {
+                inline_ticks = 0;
+            }
+            out.push_str(&line[start..i]);
+            continue;
+        }
+
+        if inline_ticks == 0 && bytes[i] == b'[' {
+            let rest = &line[i..];
+            if rest.len() >= 8 && rest[..6].eq_ignore_ascii_case("[cite:") {
+                if let Some(rel_close) = rest[6..].find(']') {
+                    let inner = &rest[6..6 + rel_close];
+                    let has_digit = inner.bytes().any(|b| b.is_ascii_digit());
+                    let valid_chars = inner.chars().all(|c| {
+                        c.is_ascii_digit()
+                            || c.is_ascii_whitespace()
+                            || matches!(c, ',' | '-' | '–')
+                    });
+                    if has_digit && valid_chars {
+                        let after_idx = i + 6 + rel_close + 1;
+                        let next_ch = line[after_idx..].chars().next();
+                        let trim_prev_space = next_ch.is_none()
+                            || matches!(next_ch, Some('.' | ',' | ';' | ':' | '!' | '?'));
+                        if trim_prev_space && out.ends_with(' ') {
+                            out.pop();
+                        }
+                        i = after_idx;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        let ch = line[i..].chars().next().unwrap_or('\0');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn strip_gemini_cite_markers(content: &str) -> String {
+    let mut out = Vec::new();
+    let mut active_fence: Option<(char, usize)> = None;
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if let Some(fence) = active_fence {
+            if is_closing_fence(trimmed, fence.0, fence.1) {
+                active_fence = None;
+            }
+            out.push(line.to_string());
+            continue;
+        }
+        if let Some(opened) = detect_opening_fence(trimmed) {
+            active_fence = Some(opened);
+            out.push(line.to_string());
+            continue;
+        }
+        let cleaned = strip_gemini_cite_markers_in_line(line);
+        if cleaned != line && cleaned.trim().is_empty() {
+            continue;
+        }
+        out.push(cleaned);
+    }
+    out.join("\n")
+}
+
+fn finalize_answer_content(content: &str, collaboration_mode: CollaborationMode) -> String {
+    let mut out = if collaboration_mode == CollaborationMode::Default {
+        strip_standalone_proposed_plan_tags(content)
+    } else {
+        content.to_string()
+    };
+    out = strip_gemini_cite_markers(&out);
+    out.trim().to_string()
+}
+
 fn strip_standalone_proposed_plan_tags(content: &str) -> String {
     static RE: OnceLock<Option<Regex>> = OnceLock::new();
     let Some(re) = RE
@@ -2208,11 +2294,12 @@ mod tests {
             matches!(
                 res1,
                 StrictWebResponseResult::FinalAnswer {
+                    ref content,
                     has_envelope: true,
                     ..
-                }
+                } if !content.contains("[cite:")
             ),
-            "single outer 3-tick fence failed: {res1:?}"
+            "single outer 3-tick fence failed or leaked [cite:]: {res1:?}"
         );
 
         let double_outer = format!("{single_outer}\n```");
@@ -2571,5 +2658,35 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn strips_gemini_cite_markers_outside_codeblocks_and_inline_code() {
+        let raw = concat!(
+            "````markdown\n",
+            "[[RESP]]\n",
+            "Đã xong bước 1 [cite: 1]. Xem tiếp mục dưới[cite: 1, 2]:\n",
+            "  [cite: 1]\n",
+            "- Inline code giữ nguyên: `[cite: 1]` nhưng ngoài thì xóa [cite: 3-4].\n",
+            "```text\n",
+            "raw output [cite: 9]\n",
+            "```\n",
+            "[[/RESP]]\n",
+            "````"
+        );
+        match StrictResponseParser::parse(raw) {
+            StrictWebResponseResult::FinalAnswer { content, .. } => {
+                assert!(content.contains("Đã xong bước 1."));
+                assert!(content.contains("Xem tiếp mục dưới:"));
+                assert!(content.contains("`[cite: 1]`"));
+                assert!(content.contains("nhưng ngoài thì xóa."));
+                assert!(content.contains("raw output [cite: 9]"));
+                assert!(!content.contains("[cite: 1]."));
+                assert!(!content.contains("[cite: 1, 2]"));
+                assert!(!content.contains("[cite: 3-4]"));
+                assert!(!content.contains("  [cite: 1]"));
+            }
+            other => panic!("Kỳ vọng FinalAnswer, nhận: {other:?}"),
+        }
     }
 }

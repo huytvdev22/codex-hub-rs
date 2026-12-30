@@ -127,7 +127,7 @@ pub fn build_assistant_protocol_for_tools(
    [[CALL]]{{\"name\":\"<TÊN_TOOL>\",\"arguments\":{{\"<THAM_SỐ>\":\"<GIÁ_TRỊ>\"}}}}[[/CALL]]\n\
    [[/RESP]]\n\
    ````\n\
-3. Khi đã đủ thông tin hoặc trả lời hỏi đáp thường: viết câu trả lời Markdown gọn ngay bên trong `[[RESP]]...[[/RESP]]` của codeblock 4-backtick ````markdown. Không nhắc tên các thẻ giao thức nội bộ (`[[RESP]]`, `[[CALL]]`, `[[PATCH]]`, `[[STEP]]`) trong câu trả lời thường trừ khi người dùng hỏi trực tiếp về cơ chế cầu nối."
+3. Khi đã đủ thông tin hoặc trả lời hỏi đáp thường: viết câu trả lời Markdown gọn ngay bên trong `[[RESP]]...[[/RESP]]` của codeblock 4-backtick ````markdown. Chỉ dùng Markdown chuẩn (GFM: heading, danh sách, bảng, code block) — KHÔNG dùng thẻ JSX/MDX tùy biến kiểu `<Steps>`, `<Step>`, `<Callout>`, `<Tabs>`. Không nhắc tên các thẻ giao thức nội bộ (`[[RESP]]`, `[[CALL]]`, `[[PATCH]]`, `[[STEP]]`) trong câu trả lời thường trừ khi người dùng hỏi trực tiếp về cơ chế cầu nối."
         );
     }
     let apply_patch_block = if has_apply_patch {
@@ -165,7 +165,7 @@ Mình dùng ứng dụng Trợ lý cục bộ (Codex Hub) làm cầu nối thự
      [[CALL]]{{\"name\":\"<TÊN_TOOL>\",\"arguments\":{{\"<THAM_SỐ>\":\"<GIÁ_TRỊ>\"}}}}[[/CALL]]\n\
      [[/RESP]]\n\
      ````{deferred_hint}{apply_patch_block}\n\
-3. Khi đã đủ thông tin hoặc trả lời hỏi đáp thường: viết câu trả lời Markdown gọn ngay bên trong `[[RESP]]...[[/RESP]]` của codeblock 4-backtick ````markdown. Không nhắc tên các thẻ giao thức nội bộ (`[[RESP]]`, `[[CALL]]`, `[[PATCH]]`, `[[STEP]]`) trong câu trả lời thường trừ khi người dùng hỏi trực tiếp về cơ chế cầu nối."
+3. Khi đã đủ thông tin hoặc trả lời hỏi đáp thường: viết câu trả lời Markdown gọn ngay bên trong `[[RESP]]...[[/RESP]]` của codeblock 4-backtick ````markdown. Chỉ dùng Markdown chuẩn (GFM: heading, danh sách, bảng, code block) — KHÔNG dùng thẻ JSX/MDX tùy biến kiểu `<Steps>`, `<Step>`, `<Callout>`, `<Tabs>`. Không nhắc tên các thẻ giao thức nội bộ (`[[RESP]]`, `[[CALL]]`, `[[PATCH]]`, `[[STEP]]`) trong câu trả lời thường trừ khi người dùng hỏi trực tiếp về cơ chế cầu nối."
     )
 }
 
@@ -257,6 +257,13 @@ pub fn build_assistant_bridge_refusal_retry_prompt_with_context(
     refusal_text: Option<&str>,
 ) -> String {
     let preferred = [
+        "memory_manage",
+        "skill_manage",
+        "cronjob_manage",
+        "hub_control",
+        "hub_help",
+        "view_image",
+        "ask_agent",
         "skills.describe",
         "read_file",
         "session_search",
@@ -280,8 +287,17 @@ pub fn build_assistant_bridge_refusal_retry_prompt_with_context(
     }
     let has_picked = |name: &str| picked.iter().any(|t| t.eq_ignore_ascii_case(name));
     let refusal_lower = refusal_text.unwrap_or("").to_ascii_lowercase();
-    let sample_block = if refusal_lower.contains("skills.describe") && has_picked("skills.describe")
-    {
+    let sample_block = if refusal_lower.contains("memory_manage") && has_picked("memory_manage") {
+        "[[CALL]]{\"name\":\"memory_manage\",\"arguments\":{\"action\":\"add\",\"target\":\"preferences\",\"content\":\"<nội_dung_cần_ghi_nhớ>\"}}[[/CALL]]"
+    } else if refusal_lower.contains("skill_manage") && has_picked("skill_manage") {
+        "[[CALL]]{\"name\":\"skill_manage\",\"arguments\":{\"action\":\"list\"}}[[/CALL]]"
+    } else if refusal_lower.contains("cronjob_manage") && has_picked("cronjob_manage") {
+        "[[CALL]]{\"name\":\"cronjob_manage\",\"arguments\":{\"action\":\"list\"}}[[/CALL]]"
+    } else if refusal_lower.contains("hub_control") && has_picked("hub_control") {
+        "[[CALL]]{\"name\":\"hub_control\",\"arguments\":{\"action\":\"get_status\"}}[[/CALL]]"
+    } else if refusal_lower.contains("view_image") && has_picked("view_image") {
+        "[[CALL]]{\"name\":\"view_image\",\"arguments\":{\"path\":\"<đường_dẫn_ảnh>\"}}[[/CALL]]"
+    } else if refusal_lower.contains("skills.describe") && has_picked("skills.describe") {
         "[[CALL]]{\"name\":\"skills.describe\",\"arguments\":{\"names\":[\"<tên-skill>\"]}}[[/CALL]]"
     } else if refusal_lower.contains("tool_search") && has_picked("tool_search") {
         "[[CALL]]{\"name\":\"tool_search\",\"arguments\":{\"query\":\"<từ_khóa>\"}}[[/CALL]]"
@@ -400,5 +416,23 @@ mod tests {
         );
         assert!(exec_retry.contains("\"name\":\"exec_command\""));
         assert!(exec_retry.contains("đừng tự dừng và báo thiếu công cụ cục bộ"));
+    }
+
+    #[test]
+    fn bridge_refusal_retry_handles_memory_manage_and_protocol_bans_mdx_steps() {
+        let tools = ["read_file", "memory_manage", "hub_control"];
+        let mem_retry = build_assistant_bridge_refusal_retry_prompt_with_context(
+            &tools,
+            Some(
+                "ở phiên này mình không có công cụ `memory_manage` để ghi trực tiếp vào `notes.md`",
+            ),
+        );
+        assert!(mem_retry.contains("\"name\":\"memory_manage\""));
+        assert!(mem_retry.contains("\"target\":\"preferences\""));
+
+        let proto_coding = build_assistant_protocol_for_tools(true, true, true, true, true);
+        assert!(proto_coding.contains("KHÔNG dùng thẻ JSX/MDX tùy biến kiểu `<Steps>`"));
+        let proto_mcp = build_assistant_protocol_for_tools(false, true, false, false, true);
+        assert!(proto_mcp.contains("KHÔNG dùng thẻ JSX/MDX tùy biến kiểu `<Steps>`"));
     }
 }

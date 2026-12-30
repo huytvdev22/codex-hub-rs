@@ -1931,6 +1931,28 @@
   gap: 3px;
 }
 
+ol.md-list {
+  list-style-type: decimal;
+}
+
+ul.md-list:not(.md-task-list) {
+  list-style-type: disc;
+}
+
+.md-list .md-list {
+  margin-top: 3px;
+  padding-left: 18px;
+}
+
+ol.md-list ul.md-list:not(.md-task-list),
+ul.md-list ul.md-list:not(.md-task-list) {
+  list-style-type: disc;
+}
+
+.md-list .md-list ul.md-list:not(.md-task-list) {
+  list-style-type: circle;
+}
+
 .md-task-list {
   list-style: none;
   padding-left: 2px;
@@ -1940,6 +1962,11 @@
   display: flex;
   align-items: flex-start;
   gap: 7px;
+}
+
+.md-task-body {
+  flex: 1;
+  min-width: 0;
 }
 
 .md-task-item input[type="checkbox"] {
@@ -2611,6 +2638,14 @@
   max-width: 200px;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.chat-inline-async-purpose.is-expanded,
+.chat-bg-job-purpose.is-expanded {
+  flex: 1;
+  min-width: 0;
+  max-width: none;
+  font-weight: 500;
 }
 
 .chat-checkpoint-actions {

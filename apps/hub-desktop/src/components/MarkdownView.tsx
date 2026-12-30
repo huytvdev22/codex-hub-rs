@@ -444,15 +444,170 @@ function splitTableRow(line: string): string[] {
   return trimmed.split("|").map((cell) => cell.trim());
 }
 
-function parseListLine(raw: string): {
+interface ParsedListItem {
   indent: number;
   ordered: boolean;
   checked: boolean | null;
   text: string;
-} | null {
+}
+
+function stripGeminiCiteInLine(line: string): string {
+  if (!line.includes("[")) return line;
+  let out = "";
+  let i = 0;
+  let inlineTicks = 0;
+  while (i < line.length) {
+    if (line[i] === "`") {
+      const start = i;
+      while (i < line.length && line[i] === "`") i += 1;
+      const len = i - start;
+      if (inlineTicks === 0) inlineTicks = len;
+      else if (inlineTicks === len) inlineTicks = 0;
+      out += line.slice(start, i);
+      continue;
+    }
+    if (inlineTicks === 0 && line[i] === "[") {
+      const m = /^\[cite:\s*[\d,\-\u2013\s]*\d[\d,\-\u2013\s]*\]/i.exec(line.slice(i));
+      if (m) {
+        const afterIdx = i + m[0].length;
+        const nextCh = line[afterIdx];
+        if ((!nextCh || /[.,;:!?]/.test(nextCh)) && out.endsWith(" ")) {
+          out = out.slice(0, -1);
+        }
+        i = afterIdx;
+        continue;
+      }
+    }
+    out += line[i];
+    i += 1;
+  }
+  return out;
+}
+
+function extractXmlAttr(attrs: string, name: string): string {
+  const dq = new RegExp(`\\b${name}\\s*=\\s*"([^"]*)"`, "i").exec(attrs);
+  if (dq) return dq[1].trim();
+  const sq = new RegExp(`\\b${name}\\s*=\\s*'([^']*)'`, "i").exec(attrs);
+  if (sq) return sq[1].trim();
+  return "";
+}
+
+function flushMdxStep(
+  stepNum: number,
+  title: string,
+  subtitle: string,
+  bodyLines: string[],
+): string[] {
+  const out: string[] = [];
+  const headTitle = title ? `**${title}**` : `**Bước ${stepNum}**`;
+  const subPart = subtitle ? ` *(${subtitle})*` : "";
+  out.push(`${stepNum}. ${headTitle}${subPart}`);
+  for (const rawLine of bodyLines) {
+    const t = rawLine.trim();
+    if (!t) continue;
+    if (/^([-*]|\d+\.)\s+/.test(t)) {
+      out.push(`   ${t}`);
+    } else {
+      out.push(`   - ${t}`);
+    }
+  }
+  return out;
+}
+
+/**
+ * Tiền xử lý nhẹ ngoài fenced codeblock (không dùng `dangerouslySetInnerHTML`):
+ * 1. Chuyển thẻ MDX `<Steps>` / `<Step title="..." subtitle="...">` thành danh sách Markdown chuẩn.
+ * 2. Lọc rác `[cite: 1]` của Gemini Web ngoài inline code để cứu cả tin nhắn cũ đã lưu.
+ */
+function preprocessMarkdownContent(content: string): string {
+  const lines = content.replace(/\r\n/g, "\n").split("\n");
+  const out: string[] = [];
+  let inFence: { ch: string; len: number } | null = null;
+  let inSteps = false;
+  let stepNum = 0;
+  let currentStep: { title: string; subtitle: string; body: string[] } | null = null;
+
+  const closeCurrentStep = () => {
+    if (!currentStep) return;
+    stepNum += 1;
+    out.push(
+      ...flushMdxStep(stepNum, currentStep.title, currentStep.subtitle, currentStep.body),
+    );
+    currentStep = null;
+  };
+
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (inFence) {
+      const closeRe = new RegExp(`^${inFence.ch === "`" ? "`" : "~"}{${inFence.len},}\\s*$`);
+      if (closeRe.test(trimmed)) inFence = null;
+      if (currentStep) currentStep.body.push(rawLine);
+      else out.push(rawLine);
+      continue;
+    }
+
+    const fenceMatch = /^(`{3,}|~{3,})/.exec(trimmed);
+    if (fenceMatch) {
+      inFence = { ch: fenceMatch[1][0], len: fenceMatch[1].length };
+      if (currentStep) currentStep.body.push(rawLine);
+      else out.push(rawLine);
+      continue;
+    }
+
+    const cleanedLine = stripGeminiCiteInLine(rawLine);
+    if (cleanedLine !== rawLine && cleanedLine.trim() === "") {
+      continue;
+    }
+    const cleanTrim = cleanedLine.trim();
+
+    if (/^<Steps\s*>$/i.test(cleanTrim)) {
+      closeCurrentStep();
+      inSteps = true;
+      stepNum = 0;
+      continue;
+    }
+    if (/^<\/Steps\s*>$/i.test(cleanTrim)) {
+      closeCurrentStep();
+      inSteps = false;
+      stepNum = 0;
+      continue;
+    }
+
+    const stepOpen = /^<Step(?:\s+([^>]*?))?\s*(\/)?>$/i.exec(cleanTrim);
+    if (stepOpen) {
+      closeCurrentStep();
+      inSteps = true;
+      const attrs = stepOpen[1] || "";
+      const title = extractXmlAttr(attrs, "title");
+      const subtitle = extractXmlAttr(attrs, "subtitle");
+      currentStep = { title, subtitle, body: [] };
+      if (stepOpen[2]) {
+        closeCurrentStep();
+      }
+      continue;
+    }
+    if (/^<\/Step\s*>$/i.test(cleanTrim)) {
+      closeCurrentStep();
+      continue;
+    }
+
+    if (currentStep) {
+      currentStep.body.push(cleanedLine);
+      continue;
+    }
+    if (inSteps && !cleanTrim) {
+      continue;
+    }
+    out.push(cleanedLine);
+  }
+  closeCurrentStep();
+  return out.join("\n");
+}
+
+function parseListLine(raw: string): ParsedListItem | null {
   const m = /^(\s*)([-*]|\d+\.)\s+(.*)$/.exec(raw);
   if (!m) return null;
-  const indent = Math.min(4, Math.floor(m[1].replace(/\t/g, "  ").length / 2));
+  const indent = m[1].replace(/\t/g, "  ").length;
   const ordered = /^\d+\.$/.test(m[2]);
   let text = m[3];
   let checked: boolean | null = null;
@@ -466,11 +621,97 @@ function parseListLine(raw: string): {
   return { indent, ordered, checked, text };
 }
 
+function renderListTree(
+  items: ParsedListItem[],
+  startIdx: number,
+  keyPrefix: string,
+  onOpenFileLink?: (target: FileLinkTarget) => void,
+): { nodes: ReactNode[]; nextIdx: number } {
+  const nodes: ReactNode[] = [];
+  let idx = startIdx;
+  if (idx >= items.length) return { nodes, nextIdx: idx };
+  const baseIndent = items[idx].indent;
+
+  while (idx < items.length && items[idx].indent >= baseIndent) {
+    if (items[idx].indent > baseIndent) {
+      const nested = renderListTree(items, idx, `${keyPrefix}-n${idx}`, onOpenFileLink);
+      nodes.push(...nested.nodes);
+      idx = nested.nextIdx;
+      continue;
+    }
+    const groupOrdered = items[idx].ordered;
+    const groupItems: ReactNode[] = [];
+    let groupHasTask = false;
+    const groupStart = idx;
+
+    while (
+      idx < items.length &&
+      items[idx].indent === baseIndent &&
+      items[idx].ordered === groupOrdered
+    ) {
+      const it = items[idx];
+      const itemIdx = idx;
+      idx += 1;
+      let children: ReactNode[] = [];
+      if (idx < items.length && items[idx].indent > baseIndent) {
+        const nested = renderListTree(
+          items,
+          idx,
+          `${keyPrefix}-sub-${itemIdx}`,
+          onOpenFileLink,
+        );
+        children = nested.nodes;
+        idx = nested.nextIdx;
+      }
+      if (it.checked !== null) {
+        groupHasTask = true;
+        groupItems.push(
+          <li key={`${keyPrefix}-li-${itemIdx}`} className="md-task-item">
+            <input type="checkbox" checked={it.checked} readOnly disabled />
+            <div className="md-task-body">
+              <span className={it.checked ? "md-task-done" : undefined}>
+                {renderInline(it.text, `${keyPrefix}-tl-${itemIdx}`, onOpenFileLink)}
+              </span>
+              {children}
+            </div>
+          </li>,
+        );
+      } else {
+        groupItems.push(
+          <li key={`${keyPrefix}-li-${itemIdx}`}>
+            {renderInline(it.text, `${keyPrefix}-l-${itemIdx}`, onOpenFileLink)}
+            {children}
+          </li>,
+        );
+      }
+    }
+
+    if (groupOrdered) {
+      nodes.push(
+        <ol key={`${keyPrefix}-ol-${groupStart}`} className="md-list">
+          {groupItems}
+        </ol>,
+      );
+    } else {
+      nodes.push(
+        <ul
+          key={`${keyPrefix}-ul-${groupStart}`}
+          className={`md-list ${groupHasTask ? "md-task-list" : ""}`}
+        >
+          {groupItems}
+        </ul>,
+      );
+    }
+  }
+
+  return { nodes, nextIdx: idx };
+}
+
 function parseMarkdownBlocks(
   content: string,
   onOpenFileLink?: (target: FileLinkTarget) => void,
 ): ReactNode[] {
-  const lines = content.replace(/\r\n/g, "\n").split("\n");
+  const lines = preprocessMarkdownContent(content).split("\n");
   const blocks: ReactNode[] = [];
   let i = 0;
 
@@ -557,54 +798,19 @@ function parseMarkdownBlocks(
       continue;
     }
 
-    // List (unordered, ordered, task checklist, nested by indentation)
+    // List (unordered, ordered, task checklist, nested tree by indent + ordered)
     const firstListItem = parseListLine(line);
     if (firstListItem) {
-      const items: Array<{
-        indent: number;
-        ordered: boolean;
-        checked: boolean | null;
-        text: string;
-      }> = [];
-      const rootOrdered = firstListItem.ordered;
+      const items: ParsedListItem[] = [];
+      const listStart = i;
       while (i < lines.length) {
         const parsed = parseListLine(lines[i]);
         if (!parsed) break;
         items.push(parsed);
         i += 1;
       }
-      const listContent = items.map((it, li) => {
-        const style = it.indent > 0 ? { marginLeft: it.indent * 18 } : undefined;
-        if (it.checked !== null) {
-          return (
-            <li key={`li-${li}`} className="md-task-item" style={style}>
-              <input type="checkbox" checked={it.checked} readOnly disabled />
-              <span className={it.checked ? "md-task-done" : undefined}>
-                {renderInline(it.text, `tl-${i}-${li}`, onOpenFileLink)}
-              </span>
-            </li>
-          );
-        }
-        return (
-          <li key={`li-${li}`} style={style}>
-            {renderInline(it.text, `li-${i}-${li}`, onOpenFileLink)}
-          </li>
-        );
-      });
-      const hasTask = items.some((it) => it.checked !== null);
-      if (rootOrdered) {
-        blocks.push(
-          <ol key={`ol-${i}`} className="md-list">
-            {listContent}
-          </ol>,
-        );
-      } else {
-        blocks.push(
-          <ul key={`ul-${i}`} className={`md-list ${hasTask ? "md-task-list" : ""}`}>
-            {listContent}
-          </ul>,
-        );
-      }
+      const { nodes } = renderListTree(items, 0, `list-${listStart}`, onOpenFileLink);
+      blocks.push(...nodes);
       continue;
     }
 

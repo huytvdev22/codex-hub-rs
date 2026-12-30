@@ -135,9 +135,330 @@ pub fn is_path_denied(path: &Path) -> bool {
 }
 
 /// Kiểm tra chuỗi lệnh shell có chạm vùng cấm cứng hoặc lệnh phá hoại hệ thống hay không.
+///
+/// Với các lệnh tìm kiếm chỉ đọc (`grep`/`egrep`/`fgrep`/`rg`), hàm chỉ miễn trừ phần
+/// **search pattern** đã xác định chắc chắn (không miễn trừ đường dẫn đích, `-f`/`--file`/`--pre`,
+/// command substitution hoặc segment có redirection) để tránh chặn oan lệnh kiểm toán bảo mật.
+fn strip_safe_search_patterns(cmd: &str) -> String {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Quote {
+        None,
+        Single,
+        Double,
+    }
+
+    // 1. Quét toàn chuỗi: nếu có command substitution (`$(` hoặc backtick) ngoài single quotes
+    //    hoặc dấu nháy không cân bằng -> Fail-Closed trả nguyên chuỗi lệnh.
+    let bytes = cmd.as_bytes();
+    let mut quote = Quote::None;
+    let mut escaped = false;
+    let mut i = 0;
+    let mut seg_ranges: Vec<(usize, usize)> = Vec::new();
+    let mut sep_ranges: Vec<(usize, usize)> = Vec::new();
+    let mut seg_start = 0;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        match quote {
+            Quote::Single => {
+                if b == b'\'' {
+                    quote = Quote::None;
+                }
+                i += 1;
+            }
+            Quote::Double => {
+                if escaped {
+                    escaped = false;
+                    i += 1;
+                    continue;
+                }
+                if b == b'\\' {
+                    escaped = true;
+                    i += 1;
+                    continue;
+                }
+                if b == b'`' || (b == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'(') {
+                    return cmd.to_string();
+                }
+                if b == b'"' {
+                    quote = Quote::None;
+                }
+                i += 1;
+            }
+            Quote::None => {
+                if escaped {
+                    escaped = false;
+                    i += 1;
+                    continue;
+                }
+                if b == b'\\' {
+                    escaped = true;
+                    i += 1;
+                    continue;
+                }
+                if b == b'\'' {
+                    quote = Quote::Single;
+                    i += 1;
+                    continue;
+                }
+                if b == b'"' {
+                    quote = Quote::Double;
+                    i += 1;
+                    continue;
+                }
+                if b == b'`' || (b == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'(') {
+                    return cmd.to_string();
+                }
+                let sep_len = if b == b';' || b == b'\n' {
+                    1
+                } else if b == b'|' {
+                    if i + 1 < bytes.len() && bytes[i + 1] == b'|' {
+                        2
+                    } else {
+                        1
+                    }
+                } else if b == b'&' && i + 1 < bytes.len() && bytes[i + 1] == b'&' {
+                    2
+                } else {
+                    0
+                };
+                if sep_len > 0 {
+                    seg_ranges.push((seg_start, i));
+                    sep_ranges.push((i, i + sep_len));
+                    i += sep_len;
+                    seg_start = i;
+                    continue;
+                }
+                i += 1;
+            }
+        }
+    }
+    if quote != Quote::None || escaped {
+        return cmd.to_string();
+    }
+    seg_ranges.push((seg_start, bytes.len()));
+
+    let mut out = String::with_capacity(cmd.len());
+    for (idx, &(s_start, s_end)) in seg_ranges.iter().enumerate() {
+        let seg = &cmd[s_start..s_end];
+        out.push_str(&sanitize_search_segment(seg));
+        if let Some(&(p_start, p_end)) = sep_ranges.get(idx) {
+            out.push_str(&cmd[p_start..p_end]);
+        }
+    }
+    out
+}
+
+fn sanitize_search_segment(seg: &str) -> String {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Quote {
+        None,
+        Single,
+        Double,
+    }
+
+    struct RawToken {
+        start: usize,
+        end: usize,
+        unquoted: String,
+    }
+
+    let bytes = seg.as_bytes();
+    let mut quote = Quote::None;
+    let mut escaped = false;
+    let mut tokens: Vec<RawToken> = Vec::new();
+    let mut tok_start: Option<usize> = None;
+    let mut unquoted = String::new();
+    let mut i = 0;
+
+    while i < bytes.len() {
+        let ch = seg[i..].chars().next().unwrap_or('\0');
+        let clen = ch.len_utf8();
+        match quote {
+            Quote::Single => {
+                if ch == '\'' {
+                    quote = Quote::None;
+                } else {
+                    unquoted.push(ch);
+                }
+                i += clen;
+            }
+            Quote::Double => {
+                if escaped {
+                    escaped = false;
+                    unquoted.push(ch);
+                    i += clen;
+                    continue;
+                }
+                if ch == '\\' {
+                    escaped = true;
+                    i += clen;
+                    continue;
+                }
+                if ch == '"' {
+                    quote = Quote::None;
+                } else {
+                    unquoted.push(ch);
+                }
+                i += clen;
+            }
+            Quote::None => {
+                if escaped {
+                    escaped = false;
+                    if tok_start.is_none() {
+                        tok_start = Some(i.saturating_sub(1));
+                    }
+                    unquoted.push(ch);
+                    i += clen;
+                    continue;
+                }
+                if ch == '\\' {
+                    if tok_start.is_none() {
+                        tok_start = Some(i);
+                    }
+                    escaped = true;
+                    i += clen;
+                    continue;
+                }
+                if ch == '<' || ch == '>' {
+                    // Fail-Closed: không miễn trừ segment có redirection.
+                    return seg.to_string();
+                }
+                if ch.is_ascii_whitespace() {
+                    if let Some(st) = tok_start.take() {
+                        tokens.push(RawToken {
+                            start: st,
+                            end: i,
+                            unquoted: std::mem::take(&mut unquoted),
+                        });
+                    }
+                    i += clen;
+                    continue;
+                }
+                if tok_start.is_none() {
+                    tok_start = Some(i);
+                }
+                if ch == '\'' {
+                    quote = Quote::Single;
+                } else if ch == '"' {
+                    quote = Quote::Double;
+                } else {
+                    unquoted.push(ch);
+                }
+                i += clen;
+            }
+        }
+    }
+    if quote != Quote::None || escaped {
+        return seg.to_string();
+    }
+    if let Some(st) = tok_start.take() {
+        tokens.push(RawToken {
+            start: st,
+            end: bytes.len(),
+            unquoted,
+        });
+    }
+
+    let Some(first) = tokens.first() else {
+        return seg.to_string();
+    };
+    let prog = first
+        .unquoted
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(&first.unquoted)
+        .to_ascii_lowercase();
+    if !matches!(prog.as_str(), "grep" | "egrep" | "fgrep" | "rg") {
+        return seg.to_string();
+    }
+
+    let mut replacements: Vec<(usize, usize, &'static str)> = Vec::new();
+    let mut positional: Vec<usize> = Vec::new();
+    let mut expect_e_pattern = false;
+    let mut used_explicit_pattern_flag = false;
+    let mut after_double_dash = false;
+
+    for (idx, tok) in tokens.iter().enumerate().skip(1) {
+        let val = tok.unquoted.as_str();
+        if expect_e_pattern {
+            replacements.push((tok.start, tok.end, "__SEARCH_PATTERN__"));
+            expect_e_pattern = false;
+            continue;
+        }
+        if !after_double_dash && val == "--" {
+            after_double_dash = true;
+            continue;
+        }
+        if !after_double_dash && val.starts_with("--") {
+            let lower_flag = val.to_ascii_lowercase();
+            if lower_flag == "--file"
+                || lower_flag.starts_with("--file=")
+                || lower_flag == "--pre"
+                || lower_flag.starts_with("--pre=")
+                || lower_flag == "--pre-glob"
+                || lower_flag.starts_with("--pre-glob=")
+            {
+                // Fail-Closed: cờ có thể đọc tệp hoặc chạy tiến trình tiền xử lý.
+                return seg.to_string();
+            }
+            if val == "--regexp" {
+                expect_e_pattern = true;
+                used_explicit_pattern_flag = true;
+            } else if val.starts_with("--regexp=") {
+                replacements.push((tok.start, tok.end, "--regexp=__SEARCH_PATTERN__"));
+                used_explicit_pattern_flag = true;
+            }
+            continue;
+        }
+        if !after_double_dash && val.starts_with('-') && val.len() > 1 {
+            let flags = &val[1..];
+            if flags.contains('f') {
+                // Fail-Closed: cờ ngắn `-f` (kể cả gộp kiểu `-rnFf` hay `-ef`) có thể đọc tệp pattern.
+                return seg.to_string();
+            }
+            if let Some(e_pos) = flags.find('e') {
+                used_explicit_pattern_flag = true;
+                if e_pos + 1 == flags.len() {
+                    expect_e_pattern = true;
+                } else {
+                    replacements.push((tok.start, tok.end, "-e__SEARCH_PATTERN__"));
+                }
+            }
+            continue;
+        }
+        positional.push(idx);
+    }
+
+    if !used_explicit_pattern_flag && positional.len() >= 2 {
+        let pat_tok = &tokens[positional[0]];
+        replacements.push((pat_tok.start, pat_tok.end, "__SEARCH_PATTERN__"));
+    }
+
+    if replacements.is_empty() {
+        return seg.to_string();
+    }
+    replacements.sort_by_key(|(start, _, _)| *start);
+    let mut result = String::with_capacity(seg.len());
+    let mut cursor = 0;
+    for (start, end, repl) in replacements {
+        if start < cursor || end > seg.len() {
+            continue;
+        }
+        result.push_str(&seg[cursor..start]);
+        result.push_str(repl);
+        cursor = end;
+    }
+    result.push_str(&seg[cursor..]);
+    result
+}
+
 pub fn is_command_denied(cmd: &str) -> bool {
-    let lower = cmd.replace('\\', "/").to_ascii_lowercase();
-    let compact: String = lower.split_whitespace().collect::<Vec<_>>().join(" ");
+    let raw_lower_slash = cmd.replace('\\', "/").to_ascii_lowercase();
+    let compact: String = raw_lower_slash
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
 
     // Chặn các lệnh phá hoại hệ thống rõ ràng (bảo vệ cả Telegram lẫn Cron khi bật allow_exec).
     let destructive_patterns = [
@@ -172,13 +493,28 @@ pub fn is_command_denied(cmd: &str) -> bool {
         return true;
     }
 
-    if HARD_DENYLIST_SEGMENTS.iter().any(|seg| lower.contains(seg)) {
+    let sanitized = strip_safe_search_patterns(cmd);
+    let lower_slash = sanitized.replace('\\', "/").to_ascii_lowercase();
+
+    if HARD_DENYLIST_SEGMENTS
+        .iter()
+        .any(|seg| lower_slash.contains(seg))
+    {
         return true;
     }
-    if lower.contains("library/keychains") || lower.contains("telegram.json") {
+    if lower_slash.contains("library/keychains") || lower_slash.contains("telegram.json") {
         return true;
     }
-    for tok in lower
+
+    // Chuẩn hóa riêng escape chấm trong truy cập biến môi trường code (`process\.env`, `meta\.env`)
+    // trước khi đổi `\` thành `/` để không cắt nhầm thành token `.env`.
+    // Các đường dẫn shell/Windows thật như `\.env`, `.\.env`, `C:\app\.env`, `subdir\.env` vẫn bị chặn.
+    let token_scan_lower = sanitized
+        .to_ascii_lowercase()
+        .replace("process\\.env", "process.env")
+        .replace("meta\\.env", "meta.env")
+        .replace('\\', "/");
+    for tok in token_scan_lower
         .split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ';' | '|' | '&' | '(' | ')'))
     {
         let t = tok.trim();
@@ -186,6 +522,15 @@ pub fn is_command_denied(cmd: &str) -> bool {
             continue;
         }
         if is_denied_codex_path(t) {
+            return true;
+        }
+        // Chặn cờ tiền xử lý thực thi lệnh tùy ý của ripgrep (`--pre`, `--pre=sh`, `--pre-glob`).
+        // Không khớp nhầm `--prefix=` hay `--preset=`.
+        if t == "--pre"
+            || t.starts_with("--pre=")
+            || t == "--pre-glob"
+            || t.starts_with("--pre-glob=")
+        {
             return true;
         }
         let name = t.rsplit('/').next().unwrap_or(t);
@@ -1090,6 +1435,41 @@ mod tests {
         assert!(!is_path_denied(Path::new("/repo/.env.example")));
         assert!(is_path_denied(Path::new("/repo/.env.production")));
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn search_patterns_allow_audit_regex_but_fail_closed_on_targets_and_escapes() {
+        // Cho phép đúng câu lệnh thực tế trong phiên rà soát bảo mật Obscura.
+        assert!(!is_command_denied(
+            "grep -rnE '(curl|wget|fetch|axios|http\\.request|child_process|execSync|spawn|eval|Function|process\\.env|HOME|Keychain|ssh|aws|telegram|discord|webhook|mcp|stdio|sse)' obscura --exclude-dir=.git | head -n 120 || true"
+        ));
+        assert!(!is_command_denied(
+            "grep -rnE '(\\.ssh|\\.aws|id_rsa|telegram\\.json|\\.env)' obscura/crates"
+        ));
+        assert!(!is_command_denied(
+            "rg -n -e 'process\\.env' -e '\\.ssh' src/"
+        ));
+        assert!(!is_command_denied("node -e \"console.log(process\\.env)\""));
+
+        // Fail-Closed 100% với đường dẫn đích nhạy cảm, cờ đọc tệp, command substitution và Windows paths.
+        assert!(is_command_denied("grep -rnE 'foo' ~/.ssh"));
+        assert!(is_command_denied("grep -rnE 'foo' .env"));
+        assert!(is_command_denied(
+            "grep -rnE 'foo' obscura ~/.codex/config.toml"
+        ));
+        assert!(is_command_denied("grep -f .env obscura"));
+        assert!(is_command_denied("grep -rnFf ~/.ssh/id_rsa obscura"));
+        assert!(is_command_denied("rg --pre=sh 'foo' obscura"));
+        assert!(is_command_denied("cat .env | grep 'foo'"));
+        assert!(is_command_denied("sh -c 'cat .env | head'"));
+        assert!(is_command_denied("grep -rnE \"$(cat .env)\" obscura"));
+        assert!(is_command_denied("cat \\.env"));
+        assert!(is_command_denied("cat .\\.env"));
+        assert!(is_command_denied("type C:\\app\\.env"));
+        assert!(is_command_denied("type subdir\\.env"));
+        assert!(is_command_denied(
+            "type C:\\Users\\demo\\.codex\\config.toml"
+        ));
     }
 
     #[test]

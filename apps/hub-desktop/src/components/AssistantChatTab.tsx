@@ -376,6 +376,9 @@ function InlineAsyncJobsList({
               : isCanceled
                 ? "canceled"
                 : "";
+        const cmdTooltip = job
+          ? `${label ? `${label}\n` : ""}${job.cmd}\nID: ${job.id}${job.exitCode != null ? ` · exit=${job.exitCode}` : ""}${job.outputTail ? `\n${job.outputTail.slice(-240)}` : ""}`
+          : jobId;
         return (
           <div key={jobId} className="chat-inline-async-row">
             <span className={`chat-inline-async-dot ${dotClass}`} aria-hidden="true">
@@ -389,25 +392,29 @@ function InlineAsyncJobsList({
                 <RotateCcw size={9} strokeWidth={2.4} />
               )}
             </span>
-            {label && (
-              <span className="chat-inline-async-purpose" title={label}>
-                {label}
-              </span>
+            {!isInterrupted && label ? (
+              <>
+                <span className="chat-inline-async-purpose is-expanded" title={cmdTooltip}>
+                  {label}
+                </span>
+                <span className="chat-bg-job-id mono">{jobId}</span>
+              </>
+            ) : (
+              <>
+                {label && (
+                  <span className="chat-inline-async-purpose" title={label}>
+                    {label}
+                  </span>
+                )}
+                <code className="chat-inline-async-cmd mono" title={cmdTooltip}>
+                  {isInterrupted
+                    ? isVi
+                      ? `${jobId} · Ứng dụng đã khởi động lại khi đang chạy`
+                      : `${jobId} · App restarted while running`
+                    : cmdText}
+                </code>
+              </>
             )}
-            <code
-              className="chat-inline-async-cmd mono"
-              title={
-                job
-                  ? `${job.cmd}\nID: ${job.id}${job.exitCode != null ? ` · exit=${job.exitCode}` : ""}${job.outputTail ? `\n${job.outputTail.slice(-240)}` : ""}`
-                  : jobId
-              }
-            >
-              {isInterrupted
-                ? isVi
-                  ? `${jobId} · Ứng dụng đã khởi động lại khi đang chạy`
-                  : `${jobId} · App restarted while running`
-                : cmdText}
-            </code>
             {dur && <span className="chat-inline-async-dur mono">{dur}</span>}
             {statusBadge && (
               <span
@@ -5968,23 +5975,23 @@ export function AssistantChatTab({
             )}
             {activeThreadAsyncJobs.map((job) => {
               const canceling = Boolean(cancelingJobIds[job.id]);
+              const purposeText = job.purpose?.trim() || "";
+              const fullJobTooltip = `${purposeText ? `${purposeText}\n` : ""}${job.cmd}\nID: ${job.id}${job.pid ? ` · PID: ${job.pid}` : ""}\nCWD: ${job.workdir}`;
               return (
                 <div key={job.id} className="chat-bg-job-row">
                   {activeThreadAsyncJobs.length === 1 && (
                     <Loader2 size={13} className="chat-spin chat-bg-job-spinner" />
                   )}
                   <span className="chat-bg-job-label">{t("assistant.chat.bgTaskRunning")}</span>
-                  {job.purpose && (
-                    <span className="chat-bg-job-purpose" title={job.purpose}>
-                      {job.purpose}
+                  {purposeText ? (
+                    <span className="chat-bg-job-purpose is-expanded" title={fullJobTooltip}>
+                      {purposeText}
                     </span>
+                  ) : (
+                    <code className="chat-bg-job-cmd mono" title={fullJobTooltip}>
+                      {job.cmd}
+                    </code>
                   )}
-                  <code
-                    className="chat-bg-job-cmd mono"
-                    title={`${job.cmd}\nID: ${job.id}${job.pid ? ` · PID: ${job.pid}` : ""}\nCWD: ${job.workdir}`}
-                  >
-                    {job.cmd}
-                  </code>
                   <span className="chat-bg-job-id mono">{job.id}</span>
                   <span className="chat-bg-job-elapsed mono">
                     {formatBgElapsed(job.startedAtMs, bgElapsedNow)}

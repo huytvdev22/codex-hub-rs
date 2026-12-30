@@ -214,6 +214,7 @@ impl HubSelfBuiltinTools {
                 "policyValues": ["allow", "ask", "deny"],
                 "notes": [
                     "External MCP lưu trong ~/.codex/config.toml (vùng cấm cứng — không sửa bằng exec_command/apply_patch; quản lý MCP hiện có qua hub_control, còn thêm MCP mới thì hướng dẫn người dùng vào Settings → MCP Servers).",
+                    "Khi người dùng yêu cầu kiểm tra hoặc tích hợp một MCP server mới ở phiên đang bật Full access, hãy chủ động smoke-test giao thức MCP stdio (gửi thử gói JSON-RPC `initialize` + `tools/list` qua exec_command vào binary/script MCP đó) để xác nhận server hoạt động thật trước khi hướng dẫn người dùng thêm vào Settings → MCP Servers.",
                     "list_mcp chỉ liệt kê tên biến env/header và ẩn hoàn toàn giá trị secret.",
                     "Không được tự tắt hub_self qua hub_control để tránh mất quyền tự điều khiển giữa phiên."
                 ],
@@ -258,7 +259,7 @@ impl HubSelfBuiltinTools {
             "automation" => json!({
                 "topic": "automation",
                 "guide": [
-                    "Lệnh chạy 1 lần dài > 20s (build/test/script nền): dùng async_exec (hỗ trợ purpose, notify_each; mặc định gom lô Fan-in và giữ nguyên mục tiêu gốc + checklist khi đánh thức lại).",
+                    "Lệnh chạy 1 lần dài > 20s (build/test/script nền): dùng async_exec (hỗ trợ purpose, notify_each; mặc định gom lô Fan-in và giữ nguyên mục tiêu gốc + checklist khi đánh thức lại). Sau khi `start`, KHÔNG poll lặp `status` để chờ trong cùng lượt mà hãy giữ bước hiện tại ở `[>]` và kết thúc phản hồi tạm thời để hệ thống tự đánh thức khi xong.",
                     "Lịch chạy lặp lại hoặc nhắc việc theo giờ: dùng cronjob_manage (preScript chỉ nhận tên file .mjs chạy bằng Node.js; preCommand cần allowExec=true).",
                     "Ghi nhớ dài hạn: memory_manage (notes/profile/preferences).",
                     "Tra cứu hội thoại cũ hoặc đồ thị tệp: session_search."

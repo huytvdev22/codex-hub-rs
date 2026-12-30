@@ -324,6 +324,53 @@ fn reconcile_step_timings(
     *phase_started_ms = now_ms;
 }
 
+fn is_async_exec_status_call(bare_name: &str, args: &Value) -> bool {
+    if !bare_name.eq_ignore_ascii_case("async_exec") {
+        return false;
+    }
+    args.get("action")
+        .and_then(Value::as_str)
+        .is_some_and(|a| a.trim().eq_ignore_ascii_case("status"))
+}
+
+fn extract_started_async_job_id(output: &str) -> Option<String> {
+    const PREFIX: &str = "Đã khởi chạy tác vụ nền `";
+    let rest = output.split_once(PREFIX)?.1;
+    let job_id = rest.split_once('`')?.0.trim();
+    if job_id.is_empty() {
+        None
+    } else {
+        Some(job_id.to_string())
+    }
+}
+
+fn clamp_steps_with_running_async_jobs(
+    steps: &mut [StepChecklistItem],
+    spawned_job_steps: &[(String, usize)],
+    running_job_ids: &[String],
+    now_ms: u64,
+) -> bool {
+    if steps.is_empty() || spawned_job_steps.is_empty() || running_job_ids.is_empty() {
+        return false;
+    }
+    let mut changed = false;
+    for (job_id, step_idx) in spawned_job_steps {
+        if !running_job_ids.iter().any(|id| id == job_id) {
+            continue;
+        }
+        if let Some(item) = steps.get_mut(*step_idx) {
+            if item.status == StepChecklistStatus::Done {
+                item.status = StepChecklistStatus::InProgress;
+                if item.started_at_ms.is_none() {
+                    item.started_at_ms = Some(now_ms);
+                }
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
 fn finalize_step_timings(
     steps: &mut [StepChecklistItem],
     phase_started_ms: u64,
@@ -3524,6 +3571,7 @@ impl AssistantService {
         let mut total_output_tokens: u64 = 0;
         let mut total_generation_ms: u64 = 0;
         let mut tool_call_counts: HashMap<String, usize> = HashMap::new();
+        let mut spawned_async_job_steps: Vec<(String, usize)> = Vec::new();
         let mut tool_events: Vec<ToolExecutionRecord> = Vec::new();
         let mut focus_trail: Vec<String> = Vec::new();
         let mut last_tool_output_raw: Option<String> = None;
@@ -3836,11 +3884,19 @@ impl AssistantService {
                         commentary.as_deref(),
                     );
                     if steps_changed {
+                        let step_now_ms = unix_now_ms();
+                        let running_now = self.async_jobs.running_job_ids_for_origin_turn(&turn_id);
+                        clamp_steps_with_running_async_jobs(
+                            &mut active_steps,
+                            &spawned_async_job_steps,
+                            &running_now,
+                            step_now_ms,
+                        );
                         reconcile_step_timings(
                             &prev_steps,
                             &mut active_steps,
                             &mut step_phase_started_ms,
-                            unix_now_ms(),
+                            step_now_ms,
                         );
                         if prev_steps.is_empty() && !active_steps.is_empty() {
                             for ev in &mut tool_events {
@@ -3928,7 +3984,16 @@ impl AssistantService {
                             );
                             let seen_count = tool_call_counts.entry(sig).or_insert(0);
                             *seen_count += 1;
-                            let (ok, output) = if *seen_count > 2 {
+                            let (ok, output) = if is_async_exec_status_call(
+                                bare_name,
+                                &call.arguments,
+                            ) && *seen_count >= 2
+                            {
+                                (
+                                    true,
+                                    "Tác vụ nền vẫn đang chạy bình thường ở hậu trường (không phải lỗi). Đã bỏ qua lệnh kiểm tra `status` lặp trong cùng lượt — hãy giữ bước hiện tại ở `[>]` và kết thúc câu trả lời tạm thời ngay để hệ thống tự đánh thức khi job hoàn tất.".to_string(),
+                                )
+                            } else if *seen_count > 2 {
                                 (
                                     false,
                                     format!(
@@ -4220,7 +4285,15 @@ impl AssistantService {
                                         .execute_tool(self.clone(), ctx, &call.arguments)
                                         .await
                                     {
-                                        Ok(out) => (true, out),
+                                        Ok(out) => {
+                                            if let (Some(jid), Some(s_idx)) = (
+                                                extract_started_async_job_id(&out),
+                                                active_step_idx,
+                                            ) {
+                                                spawned_async_job_steps.push((jid, s_idx));
+                                            }
+                                            (true, out)
+                                        }
                                         Err(err) => (false, format!("Error: {err}")),
                                     }
                                 } else {
@@ -4694,10 +4767,17 @@ impl AssistantService {
         };
         let pending_async_ids = self.async_jobs.running_job_ids_for_origin_turn(&turn_id);
         let mark_all_steps_done = !hit_step_cap && pending_async_ids.is_empty();
+        let final_now_ms = unix_now_ms();
+        clamp_steps_with_running_async_jobs(
+            &mut final_steps,
+            &spawned_async_job_steps,
+            &pending_async_ids,
+            final_now_ms,
+        );
         finalize_step_timings(
             &mut final_steps,
             step_phase_started_ms,
-            unix_now_ms(),
+            final_now_ms,
             mark_all_steps_done,
         );
         let async_meta = AsyncLinkMeta {
@@ -7105,6 +7185,67 @@ mod tests {
         assert_eq!(step2[2].elapsed_ms, Some(5_000));
         assert!(step2.iter().all(|s| s.status == StepChecklistStatus::Done));
         assert!(step2.iter().all(|s| s.started_at_ms.is_none()));
+    }
+
+    #[test]
+    fn async_exec_status_helper_and_running_job_step_clamp() {
+        assert!(is_async_exec_status_call(
+            "async_exec",
+            &json!({ "action": "status", "job_id": "job_abc" })
+        ));
+        assert!(is_async_exec_status_call(
+            "ASYNC_EXEC",
+            &json!({ "action": "STATUS", "job_id": "job_abc" })
+        ));
+        assert!(!is_async_exec_status_call(
+            "async_exec",
+            &json!({ "action": "start", "cmd": "cargo build" })
+        ));
+        assert!(!is_async_exec_status_call(
+            "exec_command",
+            &json!({ "action": "status" })
+        ));
+
+        let jid = extract_started_async_job_id(
+            "Đã khởi chạy tác vụ nền `job_59cc0bee` (pid: 67848, timeout: 900s, cwd: `/tmp`).",
+        );
+        assert_eq!(jid.as_deref(), Some("job_59cc0bee"));
+        assert_eq!(extract_started_async_job_id("Tác vụ `job_59cc0bee`:"), None);
+
+        let mut steps = vec![
+            StepChecklistItem {
+                title: "Clone".into(),
+                status: StepChecklistStatus::Done,
+                elapsed_ms: Some(1_000),
+                started_at_ms: None,
+            },
+            StepChecklistItem {
+                title: "Build & MCP".into(),
+                status: StepChecklistStatus::Done,
+                elapsed_ms: Some(2_000),
+                started_at_ms: None,
+            },
+        ];
+        let spawned = vec![("job_59cc0bee".to_string(), 1usize)];
+        assert!(clamp_steps_with_running_async_jobs(
+            &mut steps,
+            &spawned,
+            &["job_59cc0bee".to_string()],
+            9_000
+        ));
+        assert_eq!(steps[0].status, StepChecklistStatus::Done);
+        assert_eq!(steps[1].status, StepChecklistStatus::InProgress);
+        assert_eq!(steps[1].started_at_ms, Some(9_000));
+
+        // Khi job đã hoàn tất (không còn trong running_job_ids), bước được phép chốt Done.
+        steps[1].status = StepChecklistStatus::Done;
+        assert!(!clamp_steps_with_running_async_jobs(
+            &mut steps,
+            &spawned,
+            &[],
+            12_000
+        ));
+        assert_eq!(steps[1].status, StepChecklistStatus::Done);
     }
 
     #[tokio::test]

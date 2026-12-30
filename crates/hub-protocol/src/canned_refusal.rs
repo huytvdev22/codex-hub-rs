@@ -142,29 +142,21 @@ pub fn is_bridge_capability_refusal(raw_text: &str, declared_tool_names: &[&str]
         return false;
     }
 
-    const BRIDGE_TOOL_TARGETS: &[&str] = &[
-        "read_file",
-        "exec_command",
-        "async_exec",
-        "session_search",
-        "apply_patch",
-        "tool_search",
-        "skills.describe",
-    ];
     let has_fs_tool = declared_tool_names.iter().any(|n| {
         let bare = n.trim().strip_prefix("functions.").unwrap_or(n.trim());
         bare.eq_ignore_ascii_case("read_file") || bare.eq_ignore_ascii_case("exec_command")
     });
-    let active_bridge_tools: Vec<&str> = BRIDGE_TOOL_TARGETS
-        .iter()
-        .copied()
-        .filter(|tool| {
-            declared_tool_names.iter().any(|n| {
-                let bare = n.trim().strip_prefix("functions.").unwrap_or(n.trim());
-                bare.eq_ignore_ascii_case(tool)
-            })
-        })
-        .collect();
+    let mut active_bridge_tools: Vec<String> = Vec::new();
+    for raw in declared_tool_names {
+        let bare = raw
+            .trim()
+            .strip_prefix("functions.")
+            .unwrap_or(raw.trim())
+            .to_ascii_lowercase();
+        if bare.len() >= 3 && !active_bridge_tools.contains(&bare) {
+            active_bridge_tools.push(bare);
+        }
+    }
 
     // Nhóm A: Quét cửa sổ 140 ký tự sau cụm phủ nhận công cụ (bắt cả biến thể có từ chen giữa).
     const TOOL_DENIAL_PREFIXES: &[&str] = &[
@@ -187,6 +179,8 @@ pub fn is_bridge_capability_refusal(raw_text: &str, declared_tool_names: &[&str]
         "chưa có công cụ",
         "không được cấp công cụ",
         "không hỗ trợ công cụ",
+        "không hỗ trợ gọi",
+        "không thể gọi trực tiếp",
         "chưa kết nối được",
         "không kết nối được",
         "mất kết nối",
@@ -239,7 +233,9 @@ pub fn is_bridge_capability_refusal(raw_text: &str, declared_tool_names: &[&str]
         while let Some(rel) = prose_norm[search_from..].find(prefix) {
             let pos = search_from + rel;
             let window: String = prose_norm[pos..].chars().take(140).collect();
-            if active_bridge_tools.iter().any(|tool| window.contains(tool))
+            if active_bridge_tools
+                .iter()
+                .any(|tool| window.contains(tool.as_str()))
                 || (has_fs_tool && FS_WINDOW_TARGETS.iter().any(|t| window.contains(t)))
             {
                 return true;
@@ -276,7 +272,7 @@ pub fn is_bridge_capability_refusal(raw_text: &str, declared_tool_names: &[&str]
             let prev_window = take_tail_chars_slice(&prose_norm[..pos], 120);
             if active_bridge_tools
                 .iter()
-                .any(|tool| prev_window.contains(tool))
+                .any(|tool| prev_window.contains(tool.as_str()))
                 || (has_fs_tool && SUFFIX_FS_TARGETS.iter().any(|t| prev_window.contains(t)))
             {
                 return true;
@@ -445,6 +441,42 @@ mod tests {
         assert!(!is_bridge_capability_refusal(
             &quoted_in_codeblock,
             &["read_file", "exec_command", "apply_patch"]
+        ));
+    }
+
+    #[test]
+    fn detects_refusal_for_all_declared_assistant_tools_without_hard_denylist_fp() {
+        let msg_995 = "Lưu ý về bộ nhớ dài hạn: ở phiên này mình không có công cụ `memory_manage` để ghi trực tiếp vào `notes.md` của Codex Hub, nên bạn có thể gọi `memory_manage` (hoặc `/remember`) trên cầu nối nếu muốn lưu cố định quy tắc này.";
+        assert!(is_bridge_capability_refusal(
+            msg_995,
+            &["read_file", "memory_manage", "hub_control"]
+        ));
+        assert!(!is_bridge_capability_refusal(
+            msg_995,
+            &["read_file", "hub_control"]
+        ));
+
+        let hub_ctrl_refusal = "Hiện phiên này không hỗ trợ gọi `hub_control` để bật/tắt MCP.";
+        assert!(is_bridge_capability_refusal(
+            hub_ctrl_refusal,
+            &["hub_control", "hub_help"]
+        ));
+        let skill_refusal = "Mình không có công cụ `skill_manage` để tạo skill mới.";
+        assert!(is_bridge_capability_refusal(
+            skill_refusal,
+            &["skill_manage"]
+        ));
+        let cron_refusal = "Ở đây mình không thể gọi trực tiếp `cronjob_manage`.";
+        assert!(is_bridge_capability_refusal(
+            cron_refusal,
+            &["cronjob_manage"]
+        ));
+
+        // Giải thích vùng cấm cứng `~/.codex/config.toml` không phải là ảo giác từ chối công cụ.
+        let msg_993 = "2. **Ràng buộc an toàn / vùng cấm cứng:** `~/.codex/config.toml` nằm trong danh sách cấm sửa trực tiếp qua lệnh/patch tự động, và các công cụ MCP nội bộ của Codex Hub ở phiên này không mở quyền ghi thẳng danh sách MCP server tự động.";
+        assert!(!is_bridge_capability_refusal(
+            msg_993,
+            &["read_file", "exec_command", "memory_manage", "hub_control"]
         ));
     }
 }
