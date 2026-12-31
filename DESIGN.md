@@ -52,14 +52,15 @@ Nguồn chân lý: `apps/hub-desktop/src/styles/tokens.css` và `apps/hub-deskto
 
 ---
 
-## 3. Kiến trúc CSS 11 module (`apps/hub-desktop/src/styles/`)
+## 3. Kiến trúc CSS 12 module (`apps/hub-desktop/src/styles/`)
 
 ```text
 styles/
-├── tokens.css      # Light/Dark semantic tokens & Appearance presets
-├── base.css        # Reset, user-select rules, scrollbar mảnh, helper layout
-├── shell.css       # Icon Rail 52px, Topbar 38px, Workspace Canvas, Toast, Modal
-├── components.css  # Button, Input/Select, Segmented Tabs, Badge, Switch, Table, Popover
+├── tokens.css        # Light/Dark semantic tokens & Appearance presets
+├── base.css          # Reset, user-select rules, scrollbar mảnh, helper layout
+├── shell.css         # Icon Rail 52px, Topbar 38px, Workspace Canvas, Toast, Modal
+├── notifications.css # Chuông thông báo góc trên-phải & Popover Compact
+├── components.css    # Button, Input/Select, Segmented Tabs, Badge, Switch, Table, Popover
 ├── chat.css        # Thread Sidebar, Message Stream, Unified Stepper, Composer, Context Menus
 ├── workspace.css   # Right Side Pane (Files tree, Changes diff, PTY Terminal)
 ├── syntax.css      # Highlight cú pháp code block (Prism)
@@ -91,8 +92,8 @@ styles/
 └───────┴──────────────────┴───────────────────────────┴──────────────────────┘
 ```
 
-- **Thanh đỉnh duy nhất (`.window-topbar`, `38px`):** macOS dùng `titleBarStyle: "Overlay"` + `hiddenTitle: true`; Windows/Linux dùng `decorations: false` + `WindowControls` tùy chỉnh đồng bộ Light/Dark.
-- **Icon Rail (`52px`):** 5 khu vực chính (`Chat`, `Chuyên gia`, `Lịch chạy`, `Giám sát`, `Settings`). Đáy Rail có nút xoay Theme (`Dark → Light → System`) và nút đổi ngôn ngữ (`VI` / `EN`).
+- **Thanh đỉnh duy nhất (`.window-topbar`, `38px`):** macOS dùng `titleBarStyle: "Overlay"` + `hiddenTitle: true`; Windows/Linux dùng `decorations: false` + `WindowControls` tùy chỉnh đồng bộ Light/Dark. Bên phải (`.topbar-right`) đặt **Chuông thông báo Compact (`NotificationBell`, Calm UI — ẩn hẳn khi `0` thông báo)** ngay cạnh chỉ báo Gateway (`• v1.8.25`): icon `24×22px` kèm chấm số góc màu đỏ đồng nhất trên mọi theme (`--danger`), mở popover `312px` qua `createPortal(..., document.body)` gộp header + lọc 1 dòng (`34px`), mỗi dòng `~44px` đúng 2 dòng hỗ trợ điều hướng 1 chạm sang `Chat`, `Cron`, `Giám sát → Profiles/Tổng quan` hoặc `Cài đặt → Cập nhật/Thông báo`.
+- **Icon Rail (`52px`):** 5 khu vực chính (`Chat`, `Chuyên gia`, `Lịch chạy`, `Giám sát`, `Settings`). Chấm đang chạy trên icon `Chat` / `Giám sát` (`.rail-live-dot`) và badge chưa đọc `.rail-unread-pill` luôn dùng màu đỏ (`--danger`) đồng nhất trên mọi theme. Đáy Rail có nút xoay Theme (`Dark → Light → System`) và nút đổi ngôn ngữ (`VI` / `EN`).
 
 ---
 

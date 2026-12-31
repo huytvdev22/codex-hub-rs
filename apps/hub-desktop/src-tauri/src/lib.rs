@@ -109,6 +109,33 @@ fn get_unread_threads(state: State<'_, DesktopRuntimeState>) -> Vec<String> {
 }
 
 #[tauri::command]
+fn mark_thread_read(
+    app: tauri::AppHandle,
+    state: State<'_, DesktopRuntimeState>,
+    thread_id: String,
+) -> Vec<String> {
+    let changed = state.notifications.mark_thread_read(&thread_id);
+    let unread = state.notifications.unread_snapshot();
+    if changed {
+        notifications::sync_badge_and_emit(&app, &state.notifications, &unread);
+    }
+    unread
+}
+
+#[tauri::command]
+fn mark_all_threads_read(
+    app: tauri::AppHandle,
+    state: State<'_, DesktopRuntimeState>,
+) -> Vec<String> {
+    let changed = state.notifications.mark_all_read();
+    let unread = state.notifications.unread_snapshot();
+    if changed {
+        notifications::sync_badge_and_emit(&app, &state.notifications, &unread);
+    }
+    unread
+}
+
+#[tauri::command]
 fn get_gateway_info(state: State<'_, DesktopRuntimeState>) -> GatewayInfo {
     let mut info = state.info.clone();
     info.startup_error = state.startup_error.lock().ok().and_then(|g| g.clone());
@@ -807,7 +834,9 @@ pub fn run() {
             open_notification_system_settings,
             send_test_notification,
             set_active_chat_context,
-            get_unread_threads
+            get_unread_threads,
+            mark_thread_read,
+            mark_all_threads_read
         ])
         .setup(move |app| {
             // Khởi tạo runtime sau khi single-instance plugin xác nhận đây là tiến trình duy nhất,

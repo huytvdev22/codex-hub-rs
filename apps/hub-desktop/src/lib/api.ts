@@ -280,6 +280,22 @@ export async function getUnreadThreads(): Promise<string[] | null> {
   }
 }
 
+export async function markThreadRead(threadId: string): Promise<string[] | null> {
+  try {
+    return await invoke<string[]>("mark_thread_read", { threadId });
+  } catch {
+    return null;
+  }
+}
+
+export async function markAllThreadsRead(): Promise<string[] | null> {
+  try {
+    return await invoke<string[]>("mark_all_threads_read");
+  } catch {
+    return null;
+  }
+}
+
 export interface InspectProfileItem {
   provider: string;
   profileId: string;

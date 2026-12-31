@@ -13,6 +13,7 @@ import {
   X,
 } from "lucide-react";
 import { DesktopContextMenu } from "./components/DesktopContextMenu";
+import { NotificationBell } from "./components/NotificationBell";
 import { OnboardingModal } from "./components/OnboardingModal";
 import { WindowControls } from "./components/WindowControls";
 import {
@@ -444,6 +445,8 @@ function AppShell() {
       : t("gateway.offline");
 
   const gwHealthy = !startupError && Boolean(health?.ok) && !health?.draining;
+  const monitorActiveTurns = Math.max(health?.activeTurns ?? 0, health?.httpActiveTurns ?? 0);
+  const monitorBusy = monitorActiveTurns > 0;
 
   const themeLabel =
     themeMode === "dark"
@@ -483,6 +486,19 @@ function AppShell() {
         </div>
         <div className="topbar-drag-spacer" data-tauri-drag-region />
         <div className="topbar-right">
+          <NotificationBell
+            lang={lang}
+            unreadThreadIds={unreadThreadIds}
+            unreadBadgeEnabled={unreadBadgeEnabled}
+            gatewayStartupError={startupError}
+            onOpenChatThread={openChatThread}
+            onOpenMonitor={(tab) => {
+              setMonitoringDeepLink({ tab });
+              setRoute("monitor");
+            }}
+            onOpenSettings={openSettingsSection}
+            onUnreadSync={setUnreadThreadIds}
+          />
           {gwHealthy ? (
             <button
               type="button"
@@ -524,9 +540,11 @@ function AppShell() {
                 title={
                   item.id === "chat" && route !== "chat" && unreadBadgeEnabled && unreadThreadIds.length > 0
                     ? `${item.label} (${unreadThreadIds.length} ${t("settings.notifications.unread")})`
-                    : item.id === "chat" && chatBusy && route !== "chat"
-                      ? `${item.label} (${lang === "vi" ? "đang chạy nền" : "running in background"})`
-                      : item.label
+                    : item.id === "chat" && chatBusy
+                      ? `${item.label} (${lang === "vi" ? "đang chạy" : "running"})`
+                      : item.id === "monitor" && monitorBusy
+                        ? `${item.label} (${monitorActiveTurns} ${lang === "vi" ? "luồng đang chạy" : "active turns"})`
+                        : item.label
                 }
                 aria-label={item.label}
                 aria-current={route === item.id ? "page" : undefined}
@@ -540,7 +558,7 @@ function AppShell() {
                   <span className="rail-unread-pill" aria-hidden="true">
                     {unreadThreadIds.length > 9 ? "9+" : unreadThreadIds.length}
                   </span>
-                ) : item.id === "chat" && chatBusy && route !== "chat" ? (
+                ) : (item.id === "chat" && chatBusy) || (item.id === "monitor" && monitorBusy) ? (
                   <span className="rail-live-dot" aria-hidden="true" />
                 ) : null}
               </button>

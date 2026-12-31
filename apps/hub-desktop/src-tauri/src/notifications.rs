@@ -236,6 +236,15 @@ impl DesktopNotificationManager {
         false
     }
 
+    pub fn mark_all_read(&self) -> bool {
+        if let Ok(mut list) = self.unread_threads.lock() {
+            let had_items = !list.is_empty();
+            list.clear();
+            return had_items;
+        }
+        false
+    }
+
     fn is_viewing_same_thread(&self, thread_id: &str, app_focused: bool) -> bool {
         if !app_focused {
             return false;
@@ -610,6 +619,15 @@ mod tests {
         // Chuyển context vào t1 khi đang focus -> tự xóa unread của t1
         let left = mgr.set_active_context("chat", Some("t1".into()), Some(true));
         assert_eq!(left, vec!["t2"]);
+
+        // Đánh dấu đã đọc 1 thread và đọc hết
+        assert!(mgr.mark_thread_unread("t4"));
+        assert!(mgr.mark_thread_read("t2"));
+        assert!(!mgr.mark_thread_read("t2"));
+        assert_eq!(mgr.unread_snapshot(), vec!["t4"]);
+        assert!(mgr.mark_all_read());
+        assert!(!mgr.mark_all_read());
+        assert!(mgr.unread_snapshot().is_empty());
 
         // Debounce 2.5s theo thread
         assert!(mgr.pass_debounce_and_cooldown("t2", None, 10_000));

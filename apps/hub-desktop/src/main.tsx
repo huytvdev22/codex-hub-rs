@@ -3,6 +3,7 @@ import { createRoot } from "react-dom/client";
 import "./styles/tokens.css";
 import "./styles/base.css";
 import "./styles/shell.css";
+import "./styles/notifications.css";
 import "./styles/components.css";
 import "./styles/chat.css";
 import "./styles/workspace.css";
