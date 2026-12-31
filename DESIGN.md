@@ -76,7 +76,7 @@ styles/
 
 ```text
 ┌─────────────────────────────────────────────────────────────────────────────┐
-│ ● ● ●   [CH] Codex Hub / Chat                              ● v1.8.25       │  <- window-topbar (38px, Overlay drag region)
+│ ● ● ●   [CH] Codex Hub / Chat                              ● v1.8.26       │  <- window-topbar (38px, Overlay drag region)
 ├───────┬──────────────────┬───────────────────────────┬──────────────────────┤
 │ Rail  │ Secondary Panel  │                           │  Right Side Pane     │
 │ 52px  │ (ẩn/hiện ⌘B)     │     Chat Canvas           │  (Files / Changes /  │
@@ -92,7 +92,7 @@ styles/
 └───────┴──────────────────┴───────────────────────────┴──────────────────────┘
 ```
 
-- **Thanh đỉnh duy nhất (`.window-topbar`, `38px`):** macOS dùng `titleBarStyle: "Overlay"` + `hiddenTitle: true`; Windows/Linux dùng `decorations: false` + `WindowControls` tùy chỉnh đồng bộ Light/Dark. Bên phải (`.topbar-right`) đặt **Chuông thông báo Compact (`NotificationBell`, Calm UI — ẩn hẳn khi `0` thông báo)** ngay cạnh chỉ báo Gateway (`• v1.8.25`): icon `24×22px` kèm chấm số góc màu đỏ đồng nhất trên mọi theme (`--danger`), mở popover `312px` qua `createPortal(..., document.body)` gộp header + lọc 1 dòng (`34px`), mỗi dòng `~44px` đúng 2 dòng hỗ trợ điều hướng 1 chạm sang `Chat`, `Cron`, `Giám sát → Profiles/Tổng quan` hoặc `Cài đặt → Cập nhật/Thông báo`.
+- **Thanh đỉnh duy nhất (`.window-topbar`, `38px`):** macOS dùng `titleBarStyle: "Overlay"` + `hiddenTitle: true`; Windows/Linux dùng `decorations: false` + `WindowControls` tùy chỉnh đồng bộ Light/Dark. Bên phải (`.topbar-right`) đặt **Chuông thông báo Compact (`NotificationBell`, Calm UI — ẩn hẳn khi `0` thông báo)** ngay cạnh chỉ báo Gateway (`• v1.8.26`): icon `24×22px` kèm chấm số góc màu đỏ đồng nhất trên mọi theme (`--danger`), mở popover `312px` qua `createPortal(..., document.body)` gộp header + lọc 1 dòng (`34px`), mỗi dòng `~44px` đúng 2 dòng hỗ trợ điều hướng 1 chạm sang `Chat`, `Cron`, `Giám sát → Profiles/Tổng quan` hoặc `Cài đặt → Cập nhật/Thông báo`.
 - **Icon Rail (`52px`):** 5 khu vực chính (`Chat`, `Chuyên gia`, `Lịch chạy`, `Giám sát`, `Settings`). Chấm đang chạy trên icon `Chat` / `Giám sát` (`.rail-live-dot`) và badge chưa đọc `.rail-unread-pill` luôn dùng màu đỏ (`--danger`) đồng nhất trên mọi theme. Đáy Rail có nút xoay Theme (`Dark → Light → System`) và nút đổi ngôn ngữ (`VI` / `EN`).
 
 ---
