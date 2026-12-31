@@ -1,4 +1,4 @@
-# codex-hub-rs (v1.8.24 — Tải ảnh Gemini 2K bản địa, công tắc tài khoản & tắt tạo ảnh theo profile, vá kẹt menu Base UI & Mermaid/Right Tab)
+# codex-hub-rs (v1.8.25 — Bảng Luồng đang xử lý gọn + Mở trình duyệt, Badge cảnh báo Profiles & Thống nhất AI Studio Chrome CDP)
 
 Phiên bản **Rust thế hệ mới** của **Codex Hub** — cổng chuyển tiếp OpenAI Responses API cục bộ điều khiển **6 Web AI adapters**, **Image API**, **AI Studio Parallel TTS**, **Desktop Tauri v2 Control Center**, và **Assistant / Telegram in-process** thông qua **Rust CDP** và **Managed Chrome/Edge Multi-Profile**.
 
@@ -33,6 +33,7 @@ Phiên bản **Rust thế hệ mới** của **Codex Hub** — cổng chuyển t
 - [ARCHITECTURE.md](./ARCHITECTURE.md) — Kiến trúc tổng thể, sơ đồ Mermaid, HTTP API contract.
 - [DESIGN.md](./DESIGN.md) — Design Tokens, bố cục Desktop Tauri v2, CLI UX.
 - [docs/plans/ROADMAP.md](./docs/plans/ROADMAP.md) — Lộ trình 6 chặng (6/6 hoàn tất).
+- [docs/releases/v1.8.25.md](./docs/releases/v1.8.25.md) — Release Notes v1.8.25.
 - [docs/releases/v1.8.24.md](./docs/releases/v1.8.24.md) — Release Notes v1.8.24.
 - [docs/releases/v1.8.23.md](./docs/releases/v1.8.23.md) — Release Notes v1.8.23.
 - [docs/releases/v1.8.22.md](./docs/releases/v1.8.22.md) — Release Notes v1.8.22.
