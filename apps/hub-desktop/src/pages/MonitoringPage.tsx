@@ -56,6 +56,18 @@ function formatTimeShort(ms: number): string {
   }
 }
 
+function formatDiagTimestamp(ms: number | null | undefined): string {
+  if (ms == null || !Number.isFinite(ms) || ms <= 0) return "—";
+  try {
+    const d = new Date(ms);
+    if (Number.isNaN(d.getTime())) return "—";
+    const pad = (n: number) => String(n).padStart(2, "0");
+    return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())} ${pad(d.getDate())}/${pad(d.getMonth() + 1)}`;
+  } catch {
+    return "—";
+  }
+}
+
 function cleanDiagPreview(raw: string): string {
   const lines = raw
     .split(/\r?\n/)
@@ -1546,7 +1558,7 @@ export function MonitoringPage({
               <table className="table asst-table">
                 <thead>
                   <tr>
-                    <th style={{ width: 132 }}>{isVi ? "Mã ID" : "ID"}</th>
+                    <th style={{ width: 148 }}>{isVi ? "Thời gian" : "Time"}</th>
                     <th style={{ width: 120 }}>{isVi ? "Trạng thái" : "Status"}</th>
                     <th style={{ width: 112 }}>{isVi ? "Loại" : "Category"}</th>
                     <th style={{ width: 170 }}>{isVi ? "Mã lỗi" : "Error Code"}</th>
@@ -1569,8 +1581,12 @@ export function MonitoringPage({
                         className="event-row"
                         onClick={() => void openDiagDetail(d.id)}
                       >
-                        <td className="mono" style={{ fontWeight: 500 }}>
-                          {d.id.slice(0, 14)}
+                        <td
+                          className="mono"
+                          style={{ fontWeight: 500, whiteSpace: "nowrap" }}
+                          title={`${d.timestampMs ? new Date(d.timestampMs).toLocaleString() : ""} · ${d.id}`}
+                        >
+                          {formatDiagTimestamp(d.timestampMs)}
                         </td>
                         <td>
                           <span className={`badge ${d.status === "ok" ? "ready" : "error"}`}>
@@ -1629,6 +1645,17 @@ export function MonitoringPage({
               <div className="mon-diag-modal-head">
                 <div className="row" style={{ gap: 8, flexWrap: "wrap", minWidth: 0 }}>
                   <strong className="mono">{selectedDiag.id}</strong>
+                  <span
+                    className="mono"
+                    style={{ fontSize: 12, color: "var(--text-tertiary)" }}
+                    title={
+                      selectedDiag.timestampMs
+                        ? new Date(selectedDiag.timestampMs).toLocaleString()
+                        : undefined
+                    }
+                  >
+                    {formatDiagTimestamp(selectedDiag.timestampMs)}
+                  </span>
                   <span className={`badge ${selectedDiag.status === "ok" ? "ready" : "error"}`}>
                     {selectedDiag.status}
                   </span>
