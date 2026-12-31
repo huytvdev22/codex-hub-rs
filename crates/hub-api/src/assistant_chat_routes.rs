@@ -877,6 +877,11 @@ fn collect_referenced_context(
             ));
             let mut used_here = 0usize;
             for m in msgs {
+                if m.role == "assistant"
+                    && hub_assistant::is_turn_error_summary(m.tool_summary.as_deref())
+                {
+                    continue;
+                }
                 let role_label = if m.role == "user" {
                     "User"
                 } else {

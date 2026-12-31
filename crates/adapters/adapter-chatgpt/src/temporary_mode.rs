@@ -297,9 +297,12 @@ pub(crate) async fn run_temporary_turn(
     let ephemeral_cid = prepare_temporary_navigation(&ctx, &input).await?;
     install_salvage_step(&ctx).await;
     let model_select_ms = select_capability_step(&ctx, &input).await;
-    let prompt_to_send = attach_documents_step(&ctx, &input, Some(&ephemeral_cid)).await;
+    let (prompt_to_send, attached_long_prompt_file) =
+        attach_documents_step(&ctx, &input, Some(&ephemeral_cid)).await;
     let baselines = read_dom_baselines(&ctx).await;
-    let time_to_submit_ms = compose_and_submit_step(&ctx, &prompt_to_send, &baselines).await?;
+    let time_to_submit_ms =
+        compose_and_submit_step(&ctx, &prompt_to_send, &baselines, attached_long_prompt_file)
+            .await?;
     let extracted = poll_and_extract_step(&ctx, &baselines).await?;
 
     if let Some((_, nonce)) = parse_ephemeral_conversation_id(&ephemeral_cid, ProviderId::ChatGpt) {

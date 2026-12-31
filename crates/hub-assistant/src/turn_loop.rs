@@ -6,15 +6,15 @@
 use crate::agents::{default_specialist_agents, AgentProfile};
 use crate::harness::{
     build_dynamic_task_anchor, build_fallback_steps_from_focus_trail, build_tool_summary_json,
-    build_tool_summary_json_with_async_meta, clamp_steps_with_running_async_jobs,
-    describe_tool_focus, extract_context_edges_from_tool_events,
-    extract_latest_interrupted_checkpoint, finalize_step_timings,
-    format_tool_batch_summary_for_history, format_user_quote_prefix, is_code_edit_tool,
-    is_complex_task_prompt, is_resume_prompt, is_verification_command, reconcile_step_timings,
-    step_requires_tool_action, AsyncLinkMeta, CheckpointMeta, TaskAnchorInput,
-    DOM_COMPACTION_STEP_INTERVAL, MAX_CONSECUTIVE_FAILED_BATCHES, MAX_CRON_ASSISTANT_TOOL_STEPS,
-    MAX_INTERACTIVE_SAFETY_STEPS, MAX_STAGNANT_EDIT_FAIL_CYCLES, ORIGINAL_GOAL_MAX_CHARS,
-    STAGNATION_WARN_CYCLES,
+    build_tool_summary_json_with_async_meta, build_turn_error_summary_json,
+    clamp_steps_with_running_async_jobs, describe_tool_focus,
+    extract_context_edges_from_tool_events, extract_latest_interrupted_checkpoint,
+    finalize_step_timings, format_tool_batch_summary_for_history, format_user_quote_prefix,
+    is_code_edit_tool, is_complex_task_prompt, is_resume_prompt, is_turn_error_summary,
+    is_verification_command, reconcile_step_timings, step_requires_tool_action, AsyncLinkMeta,
+    CheckpointMeta, TaskAnchorInput, DOM_COMPACTION_STEP_INTERVAL, MAX_CONSECUTIVE_FAILED_BATCHES,
+    MAX_CRON_ASSISTANT_TOOL_STEPS, MAX_INTERACTIVE_SAFETY_STEPS, MAX_STAGNANT_EDIT_FAIL_CYCLES,
+    ORIGINAL_GOAL_MAX_CHARS, STAGNATION_WARN_CYCLES,
 };
 use crate::learning_tools;
 use crate::local_tools;
@@ -416,6 +416,9 @@ impl AssistantService {
         combined
             .into_iter()
             .filter_map(|rec| {
+                if rec.role == "assistant" && is_turn_error_summary(rec.tool_summary.as_deref()) {
+                    return None;
+                }
                 let text = rec.content.trim();
                 let (role, is_user_text) = match rec.role.as_str() {
                     "user" => (NormalizedTurnRole::User, true),
@@ -1719,29 +1722,62 @@ impl AssistantService {
         let has_partial = !tool_state.tool_events.is_empty()
             || !tool_state.active_steps.is_empty()
             || !tool_state.collected_assistant_atts.is_empty();
-        // Lưu lại thông báo dừng chủ động (hoặc tiến độ tool/steps dở dang) vào SQLite
-        // để UI luôn hiển thị rõ "Bạn đã dừng câu trả lời." kể cả sau khi tải lại thread.
+        // Lưu lại thông báo dừng chủ động, tiến độ tool/steps dở dang, hoặc lỗi ngay step 0 vào SQLite
+        // để UI luôn hiển thị rõ ràng kể cả sau khi chuyển thread hoặc tải lại.
         let mut saved_partial_msg: Option<AssistantMessageRecord> = None;
-        if !meta.ephemeral_subturn && (is_cancel || has_partial) {
-            let partial_changed_files = session_changed_files_from_snapshot(
-                meta.git_snap_before,
-                meta.workspace,
-                !tool_state.tool_events.is_empty(),
-            );
-            let mut checkpoint_steps =
+        if !meta.ephemeral_subturn {
+            let partial_changed_files = if has_partial {
+                session_changed_files_from_snapshot(
+                    meta.git_snap_before,
+                    meta.workspace,
+                    !tool_state.tool_events.is_empty(),
+                )
+            } else {
+                None
+            };
+            let mut checkpoint_steps = if has_partial {
                 if tool_state.active_steps.is_empty() && !focus_trail.is_empty() {
                     build_fallback_steps_from_focus_trail(focus_trail)
                 } else {
                     tool_state.active_steps.clone()
+                }
+            } else {
+                Vec::new()
+            };
+            if !checkpoint_steps.is_empty() {
+                finalize_step_timings(
+                    &mut checkpoint_steps,
+                    meta.step_phase_started_ms,
+                    unix_now_ms(),
+                    false,
+                );
+            }
+            let (partial_text, summary_json) = if is_cancel && !has_partial {
+                ("Bạn đã dừng câu trả lời.".to_string(), None)
+            } else if is_cancel {
+                let sj = if has_partial || !checkpoint_steps.is_empty() {
+                    build_tool_summary_json(
+                        &checkpoint_steps,
+                        &tool_state.tool_events,
+                        partial_changed_files.as_deref(),
+                        Some(CheckpointMeta {
+                            interrupted: true,
+                            original_goal: Some(meta.original_goal),
+                            last_tool_output: tool_state.last_tool_output_raw.as_deref(),
+                        }),
+                    )
+                } else {
+                    None
                 };
-            finalize_step_timings(
-                &mut checkpoint_steps,
-                meta.step_phase_started_ms,
-                unix_now_ms(),
-                false,
-            );
-            let summary_json = if has_partial || !checkpoint_steps.is_empty() {
-                build_tool_summary_json(
+                (
+                    format!(
+                        "Đã dừng giữa chừng (đã chạy {} lệnh/công cụ). Nhắn \"check tiếp\" hoặc \"tiếp tục\" để AI làm tiếp từ tiến độ này.",
+                        tool_state.tool_events.len()
+                    ),
+                    sj,
+                )
+            } else if has_partial {
+                let sj = build_tool_summary_json(
                     &checkpoint_steps,
                     &tool_state.tool_events,
                     partial_changed_files.as_deref(),
@@ -1750,21 +1786,18 @@ impl AssistantService {
                         original_goal: Some(meta.original_goal),
                         last_tool_output: tool_state.last_tool_output_raw.as_deref(),
                     }),
+                );
+                (
+                    format!(
+                        "Lượt chạy bị gián đoạn (đã chạy {} lệnh/công cụ): {err}",
+                        tool_state.tool_events.len()
+                    ),
+                    sj,
                 )
             } else {
-                None
-            };
-            let partial_text = if is_cancel && !has_partial {
-                "Bạn đã dừng câu trả lời.".to_string()
-            } else if is_cancel {
-                format!(
-                    "Đã dừng giữa chừng (đã chạy {} lệnh/công cụ). Nhắn \"check tiếp\" hoặc \"tiếp tục\" để AI làm tiếp từ tiến độ này.",
-                    tool_state.tool_events.len()
-                )
-            } else {
-                format!(
-                    "Lượt chạy bị gián đoạn (đã chạy {} lệnh/công cụ): {err}",
-                    tool_state.tool_events.len()
+                (
+                    format!("Không thể hoàn thành lượt này: {err}"),
+                    Some(build_turn_error_summary_json(&err.to_string())),
                 )
             };
             let used_effort = meta.effort_opt.unwrap_or("default");
@@ -1785,13 +1818,15 @@ impl AssistantService {
                         generation_ms: (metrics.generation_ms > 0).then_some(metrics.generation_ms),
                     })
                     .ok();
-                record_context_edges_for_message(
-                    s,
-                    meta.scoped_thread_id,
-                    saved_msg.as_ref().map(|r| r.id),
-                    &tool_state.tool_events,
-                    partial_changed_files.as_deref(),
-                );
+                if has_partial {
+                    record_context_edges_for_message(
+                        s,
+                        meta.scoped_thread_id,
+                        saved_msg.as_ref().map(|r| r.id),
+                        &tool_state.tool_events,
+                        partial_changed_files.as_deref(),
+                    );
+                }
                 saved_partial_msg = saved_msg;
             }
         }

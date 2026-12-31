@@ -2668,6 +2668,7 @@ impl WebTurnEngine {
                 None,
                 None,
                 Some("gateway_draining"),
+                &[],
             );
             return Err(err);
         }
@@ -2731,6 +2732,7 @@ impl WebTurnEngine {
                 None,
                 None,
                 Some("provider_disabled"),
+                &[],
             );
             return Err(err);
         }
@@ -2757,6 +2759,7 @@ impl WebTurnEngine {
                     None,
                     None,
                     Some("adapter_missing"),
+                    &[],
                 );
                 return Err(err);
             }
@@ -2839,6 +2842,7 @@ impl WebTurnEngine {
                     None,
                     None,
                     Some("no_profile_available"),
+                    &[],
                 );
                 return Err(err);
             }
@@ -2986,6 +2990,7 @@ impl WebTurnEngine {
                         existing_conv_id.as_deref(),
                         None,
                         fail_reason,
+                        &trace_attempts,
                     );
                     return Err(err);
                 }
@@ -3330,6 +3335,7 @@ impl WebTurnEngine {
                             active_conv_id.as_deref(),
                             Some(s_action),
                             s_reason.as_deref(),
+                            &trace_attempts,
                         );
                         return Err(err);
                     }
@@ -3376,6 +3382,7 @@ impl WebTurnEngine {
                             active_conv_id.as_deref(),
                             Some(s_action),
                             s_reason.as_deref(),
+                            &trace_attempts,
                         );
                         return Err(err);
                     }
@@ -3412,6 +3419,7 @@ impl WebTurnEngine {
                             active_conv_id.as_deref(),
                             Some(s_action),
                             s_reason.as_deref(),
+                            &trace_attempts,
                         );
                         return Err(err);
                     }
@@ -3475,6 +3483,7 @@ impl WebTurnEngine {
                             active_conv_id.as_deref(),
                             Some(s_action),
                             s_reason.as_deref(),
+                            &trace_attempts,
                         );
                         return Err(err);
                     }
@@ -3593,6 +3602,7 @@ impl WebTurnEngine {
                                             active_conv_id.as_deref(),
                                             Some(s_action),
                                             s_reason.as_deref(),
+                                            &trace_attempts,
                                         );
                                         return Err(acquire_err);
                                     }
@@ -3689,6 +3699,7 @@ impl WebTurnEngine {
                                             active_conv_id.as_deref(),
                                             Some(s_action),
                                             s_reason.as_deref(),
+                                            &trace_attempts,
                                         );
                                         return Err(acquire_err);
                                     }
@@ -3716,6 +3727,7 @@ impl WebTurnEngine {
                             active_conv_id.as_deref(),
                             Some(s_action),
                             s_reason.as_deref(),
+                            &trace_attempts,
                         );
                         return Err(err);
                     }
@@ -4659,6 +4671,7 @@ impl WebTurnEngine {
             None,
             None,
             Some("failover_exhausted"),
+            &trace_attempts,
         );
         Err(err)
     }
@@ -5052,6 +5065,7 @@ impl WebTurnEngine {
         conversation_id: Option<&str>,
         session_action: Option<&str>,
         session_reset_reason: Option<&str>,
+        prior_attempts: &[TurnTraceAttempt],
     ) {
         let msg = err.to_string();
         let (status, category) = match err {
@@ -5089,15 +5103,19 @@ impl WebTurnEngine {
             prompt_preview: None,
             raw_web_response: Some(msg.clone()),
             extracted_response: Some(msg.clone()),
-            attempts: vec![TurnTraceAttempt {
-                attempt: 1,
-                profile_id: profile_id.to_string(),
-                outcome: status.into(),
-                error_code: None,
-                extraction_source: None,
-                message: Some(preview_text(&msg, 400)),
-                elapsed_ms: total_ms,
-            }],
+            attempts: {
+                let mut attempts = prior_attempts.to_vec();
+                attempts.push(TurnTraceAttempt {
+                    attempt: attempts.len().saturating_add(1) as u8,
+                    profile_id: profile_id.to_string(),
+                    outcome: status.into(),
+                    error_code: None,
+                    extraction_source: None,
+                    message: Some(preview_text(&msg, 400)),
+                    elapsed_ms: total_ms,
+                });
+                attempts
+            },
             steps: Vec::new(),
         });
         let _ = self
@@ -7550,6 +7568,102 @@ mod tests {
         assert!(sent[3].prompt.contains("[KHÔI PHỤC PHIÊN LÀM VIỆC]"));
         assert!(sent[3].prompt.contains("Mục tiêu gốc của tác vụ"));
 
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn record_failure_preserves_all_prior_retry_and_rollover_attempts() {
+        struct AlwaysTimeoutAdapter;
+        #[async_trait]
+        impl WebTextTurnProvider for AlwaysTimeoutAdapter {
+            fn provider_id(&self) -> ProviderId {
+                ProviderId::ChatGpt
+            }
+            fn origin_url(&self) -> &'static str {
+                "https://chatgpt.com"
+            }
+            async fn run_text_turn(
+                &self,
+                _surface: &AcquiredSurfaceDescriptor,
+                _input: WebTextTurnInput,
+            ) -> Result<WebTextTurnOutput, HubError> {
+                Err(HubError::BrowserIdleTimeout {
+                    elapsed_ms: 10_000,
+                    message: "WebView JS timeout".into(),
+                })
+            }
+        }
+
+        let tmp = std::env::temp_dir().join(format!(
+            "codex-hub-trace-attempts-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let profiles = ProfileStore::new(&tmp);
+        profiles
+            .create_profile(ProviderId::ChatGpt, "p1", None)
+            .expect("p1");
+        let limits = LimitStore::new(&tmp);
+        let failover =
+            ProfileFailoverCoordinator::new(profiles, limits.clone(), FailoverSettings::default());
+        let engine = WebTurnEngine::new(
+            Arc::new(DummyHost),
+            failover,
+            limits,
+            ModelCatalogStore::new(&tmp),
+            TelemetryStore::new(&tmp),
+            TurnEngineConfig {
+                heartbeat_interval_ms: 200,
+                refusal_reload_backoff_ms: (0, 0),
+                ..TurnEngineConfig::default()
+            },
+        );
+        engine.register_text_provider(Arc::new(AlwaysTimeoutAdapter));
+        engine.conversations.record_turn(RecordConversationTurn {
+            key: "assistant:trace-attempts-test",
+            provider: ProviderId::ChatGpt,
+            profile_id: "p1",
+            remote_conversation_id: Some("cgpt_old_conv".into()),
+            injected_refresh: false,
+            turn_tokens: 10,
+            had_protocol_warning: false,
+        });
+        let req = hub_protocol::CodexPayloadNormalizer::normalize(&json!({
+            "model": "chatgpt/gpt-6.2-sol",
+            "input": "Nội dung dài bị timeout",
+            "metadata": { "thread_id": "assistant:trace-attempts-test" }
+        }))
+        .expect("normalize");
+
+        let res = engine
+            .execute_turn(
+                TurnExecutionRequest {
+                    turn_id: "t-all-timeout".into(),
+                    normalized: req,
+                    explicit_profile_id: None,
+                    reasoning_effort: None,
+                    retain_surface: true,
+                    raw_passthrough: false,
+                    project_root: None,
+                    client_type: TurnClientType::Assistant,
+                },
+                None,
+            )
+            .await;
+        assert!(res.is_err());
+
+        let trace_path = tmp.join("logs/turn-traces/t-all-timeout.json");
+        let trace_raw = fs::read_to_string(&trace_path).expect("read trace");
+        let trace: TurnTraceRecord = serde_json::from_str(&trace_raw).expect("parse trace");
+        let outcomes: Vec<&str> = trace.attempts.iter().map(|a| a.outcome.as_str()).collect();
+        assert_eq!(
+            outcomes,
+            vec![
+                "transient_retry_1",
+                "transient_retry_2",
+                "emergency_rollover_backup",
+                "error",
+            ]
+        );
         let _ = fs::remove_dir_all(&tmp);
     }
 

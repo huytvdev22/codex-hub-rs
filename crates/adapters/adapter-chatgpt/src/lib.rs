@@ -1395,6 +1395,57 @@ impl UsageLimitProvider for ChatGptAdapter {
     }
 }
 
+pub(crate) const CHATGPT_LONG_PROMPT_ATTACH_THRESHOLD_CHARS: usize = 24_000;
+pub(crate) const CHATGPT_REACTIVE_ATTACH_MIN_CHARS: usize = 8_000;
+pub(crate) const CHATGPT_MAX_DOCUMENT_ATTACHMENTS: usize = 2;
+
+pub(crate) fn count_non_image_documents(docs: &[hub_core::NormalizedDocumentAttachment]) -> usize {
+    docs.iter()
+        .filter(|d| {
+            d.kind.as_deref() != Some("input_image")
+                && !d
+                    .mime_type
+                    .trim()
+                    .to_ascii_lowercase()
+                    .starts_with("image/")
+        })
+        .count()
+}
+
+pub(crate) fn build_long_prompt_attachment(
+    prompt: &str,
+) -> (hub_core::NormalizedDocumentAttachment, String) {
+    let char_count = prompt.chars().count();
+    let doc = hub_core::NormalizedDocumentAttachment {
+        name: "prompt-content.txt".to_string(),
+        mime_type: "text/plain".to_string(),
+        bytes: prompt.as_bytes().to_vec(),
+        kind: Some("input_file".to_string()),
+        original_chars: Some(char_count),
+    };
+    let preview: String = prompt
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("")
+        .chars()
+        .take(140)
+        .collect();
+    let has_resp_envelope = prompt.contains("[[RESP]]") || prompt.contains("[[/RESP]]");
+    let mut short_prompt = String::from(
+        "Mình gửi toàn bộ nội dung yêu cầu dài trong tệp đính kèm `prompt-content.txt`. Bạn đọc trọn tệp đó rồi thực hiện đầy đủ theo đúng hướng dẫn bên trong giúp mình nhé.",
+    );
+    if !preview.is_empty() {
+        short_prompt.push_str(&format!("\nTiêu đề/mở đầu: {preview}"));
+    }
+    if has_resp_envelope {
+        short_prompt.push_str(
+            "\n\n(Nhắc nhẹ: BẮT BUỘC bọc toàn bộ phản hồi trong ĐÚNG 1 codeblock 4-backtick ````markdown chứa đúng 1 cặp `[[RESP]]`...`[[/RESP]]` trên dòng riêng; nếu cần gọi công cụ hoặc sửa file thì xuất `[[CALL]]` hoặc `[[PATCH]]` để app mình chạy hộ rồi gửi lại `[[RESULT]]`, xong hết thì viết Markdown trong `[[RESP]]`.)",
+        );
+    }
+    (doc, short_prompt)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1627,5 +1678,39 @@ mod tests {
         assert!(is_chatgpt_submit_confirmed(true, 120, true, 1, 1, 1, 1));
         assert!(is_chatgpt_submit_confirmed(true, 120, false, 2, 1, 1, 1));
         assert!(is_chatgpt_submit_confirmed(true, 120, false, 1, 1, 2, 1));
+    }
+
+    #[test]
+    fn builds_long_prompt_txt_attachment_and_preserves_resp_reminder() {
+        let long_body = "Đoạn nội dung dài ".repeat(1_500);
+        let first_line = format!("  {}  ", "Tiêu đề mở đầu rất dài ".repeat(10));
+        let prompt = format!("{first_line}\n\n{long_body}\n[[RESP]]\n[[/RESP]]");
+        let (doc, short_prompt) = build_long_prompt_attachment(&prompt);
+        assert_eq!(doc.name, "prompt-content.txt");
+        assert_eq!(doc.mime_type, "text/plain");
+        assert_eq!(doc.kind.as_deref(), Some("input_file"));
+        assert_eq!(doc.bytes, prompt.as_bytes());
+        assert_eq!(doc.original_chars, Some(prompt.chars().count()));
+        assert!(short_prompt.contains("prompt-content.txt"));
+        assert!(short_prompt.contains("[[RESP]]"));
+        let preview_line = short_prompt
+            .lines()
+            .find(|l| l.starts_with("Tiêu đề/mở đầu: "))
+            .expect("must include preview line");
+        let preview_text = preview_line
+            .strip_prefix("Tiêu đề/mở đầu: ")
+            .expect("prefix");
+        assert!(preview_text.chars().count() <= 140);
+
+        let plain_prompt = "Yêu cầu đơn giản không có thẻ envelope.";
+        let (_, plain_short) = build_long_prompt_attachment(plain_prompt);
+        assert!(plain_short.contains("prompt-content.txt"));
+        assert!(!plain_short.contains("[[RESP]]"));
+
+        const {
+            assert!(CHATGPT_LONG_PROMPT_ATTACH_THRESHOLD_CHARS == 24_000);
+            assert!(CHATGPT_REACTIVE_ATTACH_MIN_CHARS == 8_000);
+            assert!(CHATGPT_MAX_DOCUMENT_ATTACHMENTS == 2);
+        }
     }
 }

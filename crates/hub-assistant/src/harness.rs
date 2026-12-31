@@ -677,6 +677,28 @@ pub(crate) fn build_tool_summary_json(
     build_tool_summary_json_with_async_meta(steps, tools, changed_files, checkpoint, None)
 }
 
+/// Tạo `tool_summary` JSON đánh dấu lượt lỗi ở `step == 0` (không set `interrupted: true`
+/// để không hiển thị nhầm thanh checkpoint resume và luôn bị lọc khỏi ngữ cảnh gửi AI).
+pub fn build_turn_error_summary_json(error_message: &str) -> String {
+    json!({
+        "version": 2,
+        "turnError": true,
+        "errorMessage": clip_chars(error_message.trim(), 800),
+    })
+    .to_string()
+}
+
+/// Kiểm tra một `tool_summary` có phải bản ghi lỗi lượt chạy (`turnError: true`) hay không.
+pub fn is_turn_error_summary(tool_summary_raw: Option<&str>) -> bool {
+    let Some(raw) = tool_summary_raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    serde_json::from_str::<Value>(raw)
+        .ok()
+        .and_then(|v| v.get("turnError").and_then(Value::as_bool))
+        .unwrap_or(false)
+}
+
 pub(crate) fn build_tool_summary_json_with_async_meta(
     steps: &[StepChecklistItem],
     tools: &[ToolExecutionRecord],

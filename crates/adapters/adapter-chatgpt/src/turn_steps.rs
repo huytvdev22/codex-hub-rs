@@ -1,13 +1,15 @@
 //! Các bước nguyên tử (atomic turn steps) dùng chung giữa các chế độ chat của ChatGPT Web.
 
 use crate::selectors::{
-    CHATGPT_ASSISTANT_MESSAGE, CHATGPT_ASSISTANT_ROLE_MESSAGE, CHATGPT_COMPOSER,
-    CHATGPT_COPY_ASSISTANT_BUTTON, CHATGPT_DOCUMENT_FILE_INPUT, CHATGPT_ERROR_BANNER,
-    CHATGPT_SEND_BUTTON, CHATGPT_STOP_BUTTON, CHATGPT_USER_MESSAGE,
+    CHATGPT_ANY_FILE_INPUT, CHATGPT_ASSISTANT_MESSAGE, CHATGPT_ASSISTANT_ROLE_MESSAGE,
+    CHATGPT_COMPOSER, CHATGPT_COPY_ASSISTANT_BUTTON, CHATGPT_DOCUMENT_FILE_INPUT,
+    CHATGPT_ERROR_BANNER, CHATGPT_SEND_BUTTON, CHATGPT_STOP_BUTTON, CHATGPT_USER_MESSAGE,
 };
 use crate::{
-    detect_chatgpt_limit_message, is_chatgpt_auth_url, select_preferred_chatgpt_response,
-    submit_chatgpt_prompt_verified, wait_for_composer, ChatGptAdapter,
+    build_long_prompt_attachment, count_non_image_documents, detect_chatgpt_limit_message,
+    is_chatgpt_auth_url, select_preferred_chatgpt_response, submit_chatgpt_prompt_verified,
+    wait_for_composer, ChatGptAdapter, CHATGPT_LONG_PROMPT_ATTACH_THRESHOLD_CHARS,
+    CHATGPT_MAX_DOCUMENT_ATTACHMENTS, CHATGPT_REACTIVE_ATTACH_MIN_CHARS,
 };
 use hub_cdp::{
     attach_in_memory_files, clear_salvaged_clipboard, eval_poll_json_object,
@@ -266,13 +268,43 @@ pub(crate) async fn select_capability_step(
         .await
 }
 
+async fn attach_chatgpt_files(
+    session: &CdpPageSession,
+    files: &[InMemoryFile],
+    timeout: Duration,
+) -> Result<usize, HubError> {
+    match attach_in_memory_files(
+        session,
+        CHATGPT_DOCUMENT_FILE_INPUT,
+        files,
+        FileAttachMode::DataTransfer,
+        timeout,
+    )
+    .await
+    {
+        Ok(n) if n > 0 => Ok(n),
+        _ => {
+            attach_in_memory_files(
+                session,
+                CHATGPT_ANY_FILE_INPUT,
+                files,
+                FileAttachMode::DataTransfer,
+                timeout,
+            )
+            .await
+        }
+    }
+}
+
 pub(crate) async fn attach_documents_step(
     ctx: &ChatGptTurnContext<'_>,
     input: &WebTextTurnInput,
     doc_cache_key: Option<&str>,
-) -> String {
+) -> (String, bool) {
     ctx.notify_phase(TurnExecutionPhase::Submitting);
     let mut prompt_to_send = input.prompt.clone();
+    let mut non_image_docs_attached = 0usize;
+    let mut attached_long_prompt_file = false;
     if !input.documents.is_empty() {
         let files: Vec<InMemoryFile> = if let Some(cid) = doc_cache_key {
             let mut cache = ctx.adapter.doc_cache.lock().await;
@@ -281,22 +313,57 @@ pub(crate) async fn attach_documents_step(
             input.documents.iter().map(InMemoryFile::from).collect()
         };
         if !files.is_empty() {
-            let attach_res = attach_in_memory_files(
-                ctx.session,
-                CHATGPT_DOCUMENT_FILE_INPUT,
-                &files,
-                FileAttachMode::DataTransfer,
-                Duration::from_secs(10),
-            )
-            .await;
+            let attach_res =
+                attach_chatgpt_files(ctx.session, &files, Duration::from_secs(10)).await;
             if attach_res.is_err() {
                 if let Some(fallback) = input.fallback_prompt_without_documents.clone() {
                     prompt_to_send = fallback;
                 }
+            } else {
+                non_image_docs_attached = count_non_image_documents(&input.documents);
+            }
+        } else {
+            non_image_docs_attached = count_non_image_documents(&input.documents);
+        }
+    }
+
+    let prompt_chars = prompt_to_send.chars().count();
+    if prompt_chars > CHATGPT_LONG_PROMPT_ATTACH_THRESHOLD_CHARS
+        && non_image_docs_attached < CHATGPT_MAX_DOCUMENT_ATTACHMENTS
+    {
+        let (long_doc, short_prompt) = build_long_prompt_attachment(&prompt_to_send);
+        let files = [InMemoryFile::from(&long_doc)];
+        match attach_chatgpt_files(ctx.session, &files, Duration::from_secs(10)).await {
+            Ok(n) if n > 0 => {
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                tracing::info!(
+                    profile_id = %ctx.surface.profile_id,
+                    prompt_chars,
+                    attached_files = n,
+                    "Đã đóng gói prompt dài ChatGPT thành prompt-content.txt"
+                );
+                prompt_to_send = short_prompt;
+                attached_long_prompt_file = true;
+            }
+            Ok(_) => {
+                tracing::warn!(
+                    profile_id = %ctx.surface.profile_id,
+                    prompt_chars,
+                    "ChatGPT nhận 0 tệp prompt-content.txt; tiếp tục thử chèn trực tiếp"
+                );
+            }
+            Err(err) => {
+                tracing::warn!(
+                    profile_id = %ctx.surface.profile_id,
+                    prompt_chars,
+                    error = %err,
+                    "Không đính kèm được prompt-content.txt trên ChatGPT; tiếp tục thử chèn trực tiếp"
+                );
             }
         }
     }
-    prompt_to_send
+
+    (prompt_to_send, attached_long_prompt_file)
 }
 
 pub(crate) async fn read_dom_baselines(ctx: &ChatGptTurnContext<'_>) -> ChatGptDomBaselines {
@@ -362,17 +429,66 @@ pub(crate) async fn compose_and_submit_step(
     ctx: &ChatGptTurnContext<'_>,
     prompt_to_send: &str,
     baselines: &ChatGptDomBaselines,
+    attached_long_prompt_file: bool,
 ) -> Result<u64, HubError> {
     let driver = HumanInteractionDriver::new(ctx.adapter.config.interaction_profile);
-    driver
+    let prompt_chars = prompt_to_send.chars().count();
+    let insert_timeout = if prompt_chars > 12_000 {
+        Duration::from_secs(25)
+    } else {
+        Duration::from_secs(10)
+    };
+    if let Err(insert_err) = driver
         .insert_text(
             ctx.session,
             CHATGPT_COMPOSER,
             prompt_to_send,
             InsertTextOptions::default(),
-            Duration::from_secs(10),
+            insert_timeout,
         )
-        .await?;
+        .await
+    {
+        let should_reactive_attach = !attached_long_prompt_file
+            && prompt_chars >= CHATGPT_REACTIVE_ATTACH_MIN_CHARS
+            && (matches!(insert_err, HubError::BrowserIdleTimeout { .. })
+                || insert_err.to_string().contains("không khớp"));
+        if !should_reactive_attach {
+            return Err(insert_err);
+        }
+
+        tracing::warn!(
+            profile_id = %ctx.surface.profile_id,
+            prompt_chars,
+            error = %insert_err,
+            "Chèn prompt dài vào composer ChatGPT lỗi/timeout; chuyển sang đính kèm prompt-content.txt"
+        );
+        let _ = driver
+            .focus_selector(ctx.session, CHATGPT_COMPOSER, Duration::from_secs(5))
+            .await;
+        let _ = ctx
+            .session
+            .select_all_and_delete(Duration::from_secs(5))
+            .await;
+        let (long_doc, short_prompt) = build_long_prompt_attachment(prompt_to_send);
+        let files = [InMemoryFile::from(&long_doc)];
+        match attach_chatgpt_files(ctx.session, &files, Duration::from_secs(10)).await {
+            Ok(n) if n > 0 => {
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                driver
+                    .insert_text(
+                        ctx.session,
+                        CHATGPT_COMPOSER,
+                        &short_prompt,
+                        InsertTextOptions::default(),
+                        Duration::from_secs(10),
+                    )
+                    .await?;
+            }
+            _ => {
+                return Err(insert_err);
+            }
+        }
+    }
 
     submit_chatgpt_prompt_verified(
         ctx.session,

@@ -30,7 +30,9 @@ pub use async_jobs::{
     AgentDelegationJobSpec, AsyncExecManager, AsyncJobContext, AsyncJobRecord, AsyncJobStatus,
 };
 pub use desktop_tools::DesktopBuiltinTools;
-pub use harness::{apply_parsed_step_note, apply_step_note_with_commentary_fallback};
+pub use harness::{
+    apply_parsed_step_note, apply_step_note_with_commentary_fallback, is_turn_error_summary,
+};
 pub use hub_protocol::{
     parse_step_note_content, ParsedStepNote, StepChecklistItem, StepChecklistStatus,
 };

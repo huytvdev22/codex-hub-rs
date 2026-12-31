@@ -94,6 +94,11 @@ impl AssistantService {
         if prev_start < idx {
             let mut prev_lines = Vec::new();
             for m in &msgs[prev_start..idx] {
+                if m.role == "assistant"
+                    && crate::harness::is_turn_error_summary(m.tool_summary.as_deref())
+                {
+                    continue;
+                }
                 let txt = m.content.trim();
                 if txt.is_empty() {
                     continue;

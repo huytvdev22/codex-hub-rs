@@ -248,6 +248,8 @@ function parseToolSummary(raw?: string | null): {
   steps: StepChecklistItem[];
   changedFiles: string[] | null;
   interrupted: boolean;
+  turnError: boolean;
+  errorMessage: string | null;
   turnId: string | null;
   waitingAsyncJobs: string[];
   originTurnId: string | null;
@@ -259,6 +261,8 @@ function parseToolSummary(raw?: string | null): {
     steps: [] as StepChecklistItem[],
     changedFiles: null as string[] | null,
     interrupted: false,
+    turnError: false,
+    errorMessage: null as string | null,
     turnId: null as string | null,
     waitingAsyncJobs: [] as string[],
     originTurnId: null as string | null,
@@ -283,6 +287,8 @@ function parseToolSummary(raw?: string | null): {
         steps?: unknown;
         changedFiles?: unknown;
         interrupted?: unknown;
+        turnError?: unknown;
+        errorMessage?: unknown;
         turnId?: unknown;
         waitingAsyncJobs?: unknown;
         originTurnId?: unknown;
@@ -318,6 +324,11 @@ function parseToolSummary(raw?: string | null): {
         steps,
         changedFiles,
         interrupted: rec.interrupted === true,
+        turnError: rec.turnError === true,
+        errorMessage:
+          typeof rec.errorMessage === "string" && rec.errorMessage.trim()
+            ? rec.errorMessage.trim()
+            : null,
         turnId: typeof rec.turnId === "string" && rec.turnId.trim() ? rec.turnId.trim() : null,
         waitingAsyncJobs: toStrArr(rec.waitingAsyncJobs),
         originTurnId:
@@ -699,6 +710,7 @@ const MessageRow = memo(function MessageRow({
   onForkFromMessage,
   onViewChanges,
   onResumeCheckpoint,
+  retryPromptText,
   onJumpToMessage,
   ttsActiveState,
   ttsSpeed = 1.0,
@@ -738,6 +750,7 @@ const MessageRow = memo(function MessageRow({
   onForkFromMessage: (messageId: number) => void;
   onViewChanges: (opts?: { scope?: "session" | "git"; files?: string[] }) => void;
   onResumeCheckpoint?: (threadId: string) => void;
+  retryPromptText?: string | null;
   onJumpToMessage?: (msgId: number) => void;
   ttsActiveState?: TtsPlaybackState;
   ttsSpeed?: number;
@@ -757,6 +770,8 @@ const MessageRow = memo(function MessageRow({
     steps,
     changedFiles,
     interrupted,
+    turnError,
+    errorMessage,
     turnId: msgTurnId,
     waitingAsyncJobs,
     asyncJobIds,
@@ -768,6 +783,8 @@ const MessageRow = memo(function MessageRow({
             steps: [],
             changedFiles: null,
             interrupted: false,
+            turnError: false,
+            errorMessage: null,
             turnId: null,
             waitingAsyncJobs: [],
             asyncJobIds: [],
@@ -797,6 +814,7 @@ const MessageRow = memo(function MessageRow({
     Boolean(onSendQuickPrompt);
   const isCheckpointInterrupted =
     !isUser &&
+    !turnError &&
     (interrupted ||
       m.content.startsWith("Lượt chạy bị gián đoạn") ||
       m.content.startsWith("Đã dừng giữa chừng"));
@@ -1225,7 +1243,26 @@ const MessageRow = memo(function MessageRow({
             </div>
           )}
 
-          <MarkdownView content={m.content} onOpenFileLink={onOpenFileLink} />
+          {turnError ? (
+            <div className="chat-msg-error-bar" role="alert">
+              <AlertCircle size={13} />
+              <span className="chat-msg-error-text">{errorMessage || m.content}</span>
+              {isLastAssistant && !sending && retryPromptText && onSendQuickPrompt && (
+                <div className="chat-msg-error-actions">
+                  <button
+                    type="button"
+                    className="chat-msg-error-btn"
+                    onClick={() => onSendQuickPrompt(retryPromptText, m.threadId)}
+                  >
+                    <RotateCcw size={11} />
+                    <span>{isVi ? "Thử lại" : "Retry"}</span>
+                  </button>
+                </div>
+              )}
+            </div>
+          ) : (
+            <MarkdownView content={m.content} onOpenFileLink={onOpenFileLink} />
+          )}
 
           {m.attachments && m.attachments.length > 0 && (() => {
             const uniqueAtts = dedupeChatAttachments(m.attachments);
@@ -1366,7 +1403,7 @@ const MessageRow = memo(function MessageRow({
               >
                 {copied ? <Check size={13} /> : <Copy size={13} />}
               </button>
-              {onToggleSpeak && m.content.trim().length > 0 && (
+              {onToggleSpeak && !turnError && m.content.trim().length > 0 && (
                 ttsActiveState && ttsActiveState !== "idle" ? (
                   <div className="chat-tts-pill">
                     {onPauseResumeTts && ttsActiveState !== "loading" && (
@@ -3429,6 +3466,14 @@ export function AssistantChatTab({
               scrollToBottomOnNextRenderRef.current = true;
             }
             setMessages((prev) => mergeMessagesById(prev, [ev.assistantMessage!]));
+          } else if (
+            !ev.ok &&
+            !ev.cancelled &&
+            ev.error &&
+            !ev.assistantMessage &&
+            activeThreadIdRef.current === ev.threadId
+          ) {
+            notify(t("assistant.chat.sendErr").replace("{e}", ev.error));
           }
           if (activeProjectIdRef.current) {
             void refreshActiveProjectGitStats(activeProjectIdRef.current);
@@ -5099,6 +5144,15 @@ export function AssistantChatTab({
           (item) => item.role === "assistant" && item.id > prevMaxMessageId,
         );
         if (hasNewAssistantCheckpoint) {
+          const hasNewTurnError = res.data.some(
+            (item) =>
+              item.role === "assistant" &&
+              item.id > prevMaxMessageId &&
+              parseToolSummary(item.toolSummary).turnError,
+          );
+          if (hasNewTurnError) {
+            notify(t("assistant.chat.sendErr").replace("{e}", msg));
+          }
           if (activeThreadIdRef.current === targetThreadId) {
             setMessages((prev) => mergeMessagesById(prev, res.data, optimisticId));
           }
@@ -6351,12 +6405,19 @@ export function AssistantChatTab({
                 <p className="chat-welcome-desc">{t("assistant.chat.welcomeDesc")}</p>
               </div>
             ) : (
-              messages.map((m) => (
+              messages.map((m, idx) => {
+                const prevMsg = idx > 0 ? messages[idx - 1] : null;
+                const retryPromptText =
+                  m.role === "assistant" && prevMsg?.role === "user" && prevMsg.content.trim()
+                    ? prevMsg.content
+                    : null;
+                return (
                 <MessageRow
                   key={m.id}
                   m={m}
                   isLastAssistant={m.id === lastAssistantMessageId}
                   isHighlighted={m.id === highlightedMsgId}
+                  retryPromptText={retryPromptText}
                   sending={isActiveThreadRunning}
                   showTokenSpeed={showTokenSpeed}
                   projectGitStats={activeProject ? gitStats : null}
@@ -6417,7 +6478,8 @@ export function AssistantChatTab({
                   onPauseResumeTts={handlePauseResumeTts}
                   onCycleTtsSpeed={handleCycleTtsSpeed}
                 />
-              ))
+                );
+              })
             )}
 
             {/* Các thẻ hệ thống cục bộ tạm thời (0 lượt Web AI, không lưu DB) */}

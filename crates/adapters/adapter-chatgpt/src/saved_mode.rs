@@ -135,10 +135,12 @@ pub(crate) async fn run_saved_turn(
     prepare_saved_navigation(&ctx, &input).await?;
     install_salvage_step(&ctx).await;
     let model_select_ms = select_capability_step(&ctx, &input).await;
-    let prompt_to_send =
+    let (prompt_to_send, attached_long_prompt_file) =
         attach_documents_step(&ctx, &input, input.existing_conversation_id.as_deref()).await;
     let baselines = read_dom_baselines(&ctx).await;
-    let time_to_submit_ms = compose_and_submit_step(&ctx, &prompt_to_send, &baselines).await?;
+    let time_to_submit_ms =
+        compose_and_submit_step(&ctx, &prompt_to_send, &baselines, attached_long_prompt_file)
+            .await?;
     let extracted = poll_and_extract_step(&ctx, &baselines).await?;
     let conversation_id = resolve_saved_conversation_id(&ctx).await;
 

@@ -67,6 +67,8 @@ pub const CHATGPT_DOCUMENT_FILE_INPUT: &str = concat!(
     "input[type=\"file\"]:not([accept*=\"image\"]):not([capture]):not([disabled])"
 );
 
+pub const CHATGPT_ANY_FILE_INPUT: &str = "input[type=\"file\"]:not([capture]):not([disabled])";
+
 pub const CHATGPT_ERROR_BANNER: &str =
     ".text-token-text-error, [role=\"alert\"], [data-testid=\"error-banner\"]";
 

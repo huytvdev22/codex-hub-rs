@@ -1376,3 +1376,105 @@ async fn view_image_injects_png_only_on_next_step_and_clears_afterward() {
     );
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn step0_turn_error_persists_with_flag_and_is_excluded_from_prior_history() {
+    struct Step0TimeoutProvider;
+
+    #[async_trait::async_trait]
+    impl WebTextTurnProvider for Step0TimeoutProvider {
+        fn provider_id(&self) -> ProviderId {
+            ProviderId::ChatGpt
+        }
+        fn origin_url(&self) -> &'static str {
+            "https://chatgpt.com"
+        }
+        async fn run_text_turn(
+            &self,
+            _surface: &AcquiredSurfaceDescriptor,
+            _input: WebTextTurnInput,
+        ) -> Result<WebTextTurnOutput, HubError> {
+            Err(HubError::BrowserIdleTimeout {
+                elapsed_ms: 10_000,
+                message: "Quá thời gian chờ phản hồi JS từ Native WebView 'wv-chatgpt-test'".into(),
+            })
+        }
+    }
+
+    let tmp = std::env::temp_dir().join(format!("codex_hub_step0_err_{}", Uuid::new_v4()));
+    let _ = fs::create_dir_all(&tmp);
+    let profiles = ProfileStore::new(&tmp);
+    profiles
+        .create_profile(ProviderId::ChatGpt, "p1", Some("P1"))
+        .expect("create profile");
+    let limits = LimitStore::new(&tmp);
+    let failover =
+        ProfileFailoverCoordinator::new(profiles, limits.clone(), FailoverSettings::default());
+    let engine = Arc::new(WebTurnEngine::new(
+        Arc::new(MockHost),
+        failover,
+        limits,
+        ModelCatalogStore::new(&tmp),
+        TelemetryStore::new(&tmp),
+        TurnEngineConfig {
+            refusal_reload_backoff_ms: (0, 0),
+            ..TurnEngineConfig::default()
+        },
+    ));
+    engine.register_text_provider(Arc::new(Step0TimeoutProvider));
+
+    let svc = AssistantService::new(&tmp, engine);
+    let res = svc
+        .run_text_chat_with_options(
+            "step0-err-test",
+            "Đánh giá câu trả lời dài",
+            AssistantChatOptions {
+                model_override: Some("chatgpt/auto"),
+                source: Some("desktop"),
+                ..AssistantChatOptions::default()
+            },
+        )
+        .await;
+    assert!(res.is_err());
+
+    let scoped_tid = "assistant:step0-err-test";
+    let msgs = svc
+        .store()
+        .expect("store")
+        .list_messages(scoped_tid, None, 10)
+        .expect("list");
+    assert_eq!(
+        msgs.len(),
+        2,
+        "phải lưu cả tin user và tin báo lỗi assistant"
+    );
+    assert_eq!(msgs[0].role, "user");
+    let last = &msgs[1];
+    assert_eq!(last.role, "assistant");
+    assert!(crate::harness::is_turn_error_summary(
+        last.tool_summary.as_deref()
+    ));
+    let summary_val: Value =
+        serde_json::from_str(last.tool_summary.as_deref().expect("summary json"))
+            .expect("valid json");
+    assert_eq!(
+        summary_val.get("turnError").and_then(Value::as_bool),
+        Some(true)
+    );
+    assert!(summary_val.get("interrupted").is_none());
+    let err_msg = summary_val
+        .get("errorMessage")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    assert!(err_msg.contains("wv-chatgpt-test"));
+
+    assert!(
+        crate::harness::extract_latest_interrupted_checkpoint(&msgs).is_none(),
+        "lỗi step 0 không được nhận nhầm là checkpoint resume"
+    );
+
+    let history = svc.load_thread_prior_history(scoped_tid);
+    assert_eq!(history.len(), 1, "lịch sử gửi AI phải lọc bỏ tin turnError");
+    assert_eq!(history[0].role, hub_core::NormalizedTurnRole::User);
+    let _ = fs::remove_dir_all(&tmp);
+}
