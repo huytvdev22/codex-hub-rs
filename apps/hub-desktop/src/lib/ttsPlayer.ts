@@ -1,6 +1,6 @@
 import { fetchTtsSpeechStream } from "./api";
 
-export type TtsPlaybackState = "idle" | "loading" | "playing";
+export type TtsPlaybackState = "idle" | "loading" | "playing" | "paused";
 
 export interface PlayVieNeuOptions {
   text: string;
@@ -37,9 +37,61 @@ export class StreamingTtsPlayer {
   private audioCtx: AudioContext | null = null;
   private activeNodes: AudioBufferSourceNode[] = [];
   private runId = 0;
+  private mode: "none" | "vieneu" | "os" = "none";
+  private paused = false;
+  private stateCb: ((state: TtsPlaybackState) => void) | null = null;
+
+  async pause(): Promise<void> {
+    if (this.paused || this.mode === "none") return;
+    if (this.mode === "vieneu" && this.audioCtx) {
+      try {
+        await this.audioCtx.suspend();
+        this.paused = true;
+        this.stateCb?.("paused");
+      } catch {
+        // Bỏ qua nếu context đã đóng.
+      }
+      return;
+    }
+    if (this.mode === "os" && typeof window !== "undefined" && "speechSynthesis" in window) {
+      try {
+        window.speechSynthesis.pause();
+        this.paused = true;
+        this.stateCb?.("paused");
+      } catch {
+        // Bỏ qua nếu không hỗ trợ pause.
+      }
+    }
+  }
+
+  async resume(): Promise<void> {
+    if (!this.paused || this.mode === "none") return;
+    if (this.mode === "vieneu" && this.audioCtx) {
+      try {
+        await this.audioCtx.resume();
+        this.paused = false;
+        this.stateCb?.("playing");
+      } catch {
+        // Bỏ qua nếu context đã đóng.
+      }
+      return;
+    }
+    if (this.mode === "os" && typeof window !== "undefined" && "speechSynthesis" in window) {
+      try {
+        window.speechSynthesis.resume();
+        this.paused = false;
+        this.stateCb?.("playing");
+      } catch {
+        // Bỏ qua nếu không hỗ trợ resume.
+      }
+    }
+  }
 
   stop(): void {
     this.runId += 1;
+    this.mode = "none";
+    this.paused = false;
+    this.stateCb = null;
     if (this.abortController) {
       this.abortController.abort();
       this.abortController = null;
@@ -73,6 +125,9 @@ export class StreamingTtsPlayer {
     const myRunId = this.runId;
     const controller = new AbortController();
     this.abortController = controller;
+    this.mode = "vieneu";
+    this.paused = false;
+    this.stateCb = opts.onStateChange ?? null;
     opts.onStateChange?.("loading");
 
     try {
@@ -158,7 +213,7 @@ export class StreamingTtsPlayer {
 
         if (!startedPlaying) {
           startedPlaying = true;
-          opts.onStateChange?.("playing");
+          opts.onStateChange?.(this.paused ? "paused" : "playing");
         }
       };
 
@@ -213,6 +268,9 @@ export class StreamingTtsPlayer {
       return;
     }
     const myRunId = this.runId;
+    this.mode = "os";
+    this.paused = false;
+    this.stateCb = opts.onStateChange ?? null;
     const utter = new SpeechSynthesisUtterance(cleaned);
     utter.lang = "vi-VN";
     utter.rate = Math.min(2, Math.max(0.5, opts.speed ?? 1.0));
@@ -224,13 +282,23 @@ export class StreamingTtsPlayer {
       // Dùng giọng mặc định hệ điều hành.
     }
     utter.onstart = () => {
-      if (this.runId === myRunId) opts.onStateChange?.("playing");
+      if (this.runId === myRunId) opts.onStateChange?.(this.paused ? "paused" : "playing");
     };
     utter.onend = () => {
-      if (this.runId === myRunId) opts.onStateChange?.("idle");
+      if (this.runId === myRunId) {
+        this.mode = "none";
+        this.paused = false;
+        this.stateCb = null;
+        opts.onStateChange?.("idle");
+      }
     };
     utter.onerror = () => {
-      if (this.runId === myRunId) opts.onStateChange?.("idle");
+      if (this.runId === myRunId) {
+        this.mode = "none";
+        this.paused = false;
+        this.stateCb = null;
+        opts.onStateChange?.("idle");
+      }
     };
     opts.onStateChange?.("loading");
     window.speechSynthesis.speak(utter);

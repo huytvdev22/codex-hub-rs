@@ -40,8 +40,10 @@ import {
   PanelLeftOpen,
   PanelRightOpen,
   Paperclip,
+  Pause,
   Pencil,
   Pin,
+  Play,
   Plus,
   RotateCcw,
   Search,
@@ -701,6 +703,7 @@ const MessageRow = memo(function MessageRow({
   ttsActiveState,
   ttsSpeed = 1.0,
   onToggleSpeak,
+  onPauseResumeTts,
   onCycleTtsSpeed,
 }: {
   m: AssistantMessageItem;
@@ -739,6 +742,7 @@ const MessageRow = memo(function MessageRow({
   ttsActiveState?: TtsPlaybackState;
   ttsSpeed?: number;
   onToggleSpeak?: (msgId: number, text: string, anchor: HTMLElement) => void;
+  onPauseResumeTts?: () => void;
   onCycleTtsSpeed?: (msgId: number, text: string) => void;
 }) {
   const { lang, t } = useI18n();
@@ -1349,7 +1353,11 @@ const MessageRow = memo(function MessageRow({
               )}
             </div>
 
-            <div className="chat-msg-actions">
+            <div
+              className={`chat-msg-actions ${
+                ttsActiveState && ttsActiveState !== "idle" ? "is-tts-active" : ""
+              }`}
+            >
               <button
                 type="button"
                 className="chat-icon-btn"
@@ -1361,6 +1369,29 @@ const MessageRow = memo(function MessageRow({
               {onToggleSpeak && m.content.trim().length > 0 && (
                 ttsActiveState && ttsActiveState !== "idle" ? (
                   <div className="chat-tts-pill">
+                    {onPauseResumeTts && ttsActiveState !== "loading" && (
+                      <button
+                        type="button"
+                        className="chat-tts-stop-btn"
+                        title={
+                          ttsActiveState === "paused"
+                            ? t("assistant.chat.ttsResume")
+                            : t("assistant.chat.ttsPause")
+                        }
+                        aria-label={
+                          ttsActiveState === "paused"
+                            ? t("assistant.chat.ttsResume")
+                            : t("assistant.chat.ttsPause")
+                        }
+                        onClick={onPauseResumeTts}
+                      >
+                        {ttsActiveState === "paused" ? (
+                          <Play size={10} />
+                        ) : (
+                          <Pause size={10} />
+                        )}
+                      </button>
+                    )}
                     <button
                       type="button"
                       className="chat-tts-stop-btn"
@@ -1368,12 +1399,15 @@ const MessageRow = memo(function MessageRow({
                       aria-label={t("assistant.chat.ttsStop")}
                       onClick={(e) => onToggleSpeak(m.id, m.content, e.currentTarget)}
                     >
-                      <Square size={10} />
+                      <Square size={9} />
                     </button>
                     {ttsActiveState === "loading" ? (
                       <Loader2 size={11} className="spin" />
                     ) : (
-                      <span className="chat-tts-eq" aria-hidden="true">
+                      <span
+                        className={`chat-tts-eq ${ttsActiveState === "paused" ? "is-paused" : ""}`}
+                        aria-hidden="true"
+                      >
                         <span />
                         <span />
                         <span />
@@ -1383,7 +1417,9 @@ const MessageRow = memo(function MessageRow({
                     <span className="chat-tts-label">
                       {ttsActiveState === "loading"
                         ? t("assistant.chat.ttsLoading")
-                        : t("assistant.chat.ttsPlaying")}
+                        : ttsActiveState === "paused"
+                          ? t("assistant.chat.ttsPaused")
+                          : t("assistant.chat.ttsPlaying")}
                     </span>
                     {onCycleTtsSpeed && (
                       <button
@@ -1812,6 +1848,7 @@ export function AssistantChatTab({
   } | null>(null);
   const ttsPlayerRef = useRef<StreamingTtsPlayer | null>(null);
   const ttsUsedOsRef = useRef<boolean>(false);
+  const ttsActiveRef = useRef<{ msgId: number; text: string } | null>(null);
   const ttsPopoverRef = useRef<HTMLDivElement | null>(null);
   const [micState, setMicState] = useState<VoiceDictationState>("idle");
   const [micLang, setMicLang] = useState<"vi" | "en">("vi");
@@ -1889,14 +1926,24 @@ export function AssistantChatTab({
 
   const stopTtsPlayback = useCallback(() => {
     ttsPlayerRef.current?.stop();
+    ttsActiveRef.current = null;
     setTtsPlayState("idle");
     setTtsPlayingMsgId(null);
   }, []);
+
+  const handlePauseResumeTts = useCallback(() => {
+    if (ttsPlayState === "playing") {
+      void ttsPlayerRef.current?.pause();
+    } else if (ttsPlayState === "paused") {
+      void ttsPlayerRef.current?.resume();
+    }
+  }, [ttsPlayState]);
 
   const playMessageWithVieNeu = useCallback(
     (msgId: number, text: string, speedOverride?: number) => {
       if (!ttsPlayerRef.current) ttsPlayerRef.current = new StreamingTtsPlayer();
       ttsUsedOsRef.current = false;
+      ttsActiveRef.current = { msgId, text };
       setTtsMissingPopover(null);
       setTtsPlayingMsgId(msgId);
       const effSpeed = speedOverride ?? ttsSpeed;
@@ -1906,10 +1953,14 @@ export function AssistantChatTab({
         speed: effSpeed,
         onStateChange: (st) => {
           setTtsPlayState(st);
-          if (st === "idle") setTtsPlayingMsgId(null);
+          if (st === "idle") {
+            ttsActiveRef.current = null;
+            setTtsPlayingMsgId(null);
+          }
         },
         onError: (msg) => {
           notify(msg);
+          ttsActiveRef.current = null;
           setTtsPlayState("idle");
           setTtsPlayingMsgId(null);
         },
@@ -1922,6 +1973,7 @@ export function AssistantChatTab({
     (msgId: number, text: string, speedOverride?: number) => {
       if (!ttsPlayerRef.current) ttsPlayerRef.current = new StreamingTtsPlayer();
       ttsUsedOsRef.current = true;
+      ttsActiveRef.current = { msgId, text };
       setTtsMissingPopover(null);
       setTtsPlayingMsgId(msgId);
       ttsPlayerRef.current.playOsFallback({
@@ -1929,10 +1981,14 @@ export function AssistantChatTab({
         speed: speedOverride ?? ttsSpeed,
         onStateChange: (st) => {
           setTtsPlayState(st);
-          if (st === "idle") setTtsPlayingMsgId(null);
+          if (st === "idle") {
+            ttsActiveRef.current = null;
+            setTtsPlayingMsgId(null);
+          }
         },
         onError: (msg) => {
           notify(msg);
+          ttsActiveRef.current = null;
           setTtsPlayState("idle");
           setTtsPlayingMsgId(null);
         },
@@ -6358,6 +6414,7 @@ export function AssistantChatTab({
                   ttsActiveState={ttsPlayingMsgId === m.id ? ttsPlayState : "idle"}
                   ttsSpeed={ttsSpeed}
                   onToggleSpeak={handleToggleSpeakMessage}
+                  onPauseResumeTts={handlePauseResumeTts}
                   onCycleTtsSpeed={handleCycleTtsSpeed}
                 />
               ))
@@ -6882,6 +6939,65 @@ export function AssistantChatTab({
                     </button>
                   </div>
                 ))}
+              </div>
+            )}
+
+            {ttsPlayState !== "idle" && (
+              <div className="chat-tts-dock-strip" onContextMenu={(e) => e.preventDefault()}>
+                {ttsPlayState === "loading" ? (
+                  <Loader2 size={13} className="spin" />
+                ) : (
+                  <span
+                    className={`chat-tts-eq ${ttsPlayState === "paused" ? "is-paused" : ""}`}
+                    aria-hidden="true"
+                  >
+                    <span />
+                    <span />
+                    <span />
+                    <span />
+                  </span>
+                )}
+                <span className="chat-tts-label">
+                  {ttsPlayState === "loading"
+                    ? t("assistant.chat.ttsLoading")
+                    : ttsPlayState === "paused"
+                      ? t("assistant.chat.ttsPaused")
+                      : t("assistant.chat.ttsPlaying")}
+                </span>
+                <div className="chat-tts-dock-actions">
+                  {ttsPlayState !== "loading" && (
+                    <button
+                      type="button"
+                      className="chat-tts-dock-btn"
+                      onClick={handlePauseResumeTts}
+                    >
+                      {ttsPlayState === "paused" ? <Play size={11} /> : <Pause size={11} />}
+                      <span>
+                        {ttsPlayState === "paused"
+                          ? t("assistant.chat.ttsResume")
+                          : t("assistant.chat.ttsPause")}
+                      </span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="chat-tts-speed-btn"
+                    onClick={() => {
+                      const active = ttsActiveRef.current;
+                      if (active) handleCycleTtsSpeed(active.msgId, active.text);
+                    }}
+                  >
+                    {ttsSpeed}×
+                  </button>
+                  <button
+                    type="button"
+                    className="chat-tts-dock-btn danger"
+                    onClick={stopTtsPlayback}
+                  >
+                    <Square size={10} />
+                    <span>{t("assistant.chat.ttsStop")}</span>
+                  </button>
+                </div>
               </div>
             )}
 
