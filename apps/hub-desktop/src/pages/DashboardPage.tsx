@@ -1,14 +1,15 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  Activity,
   AlertTriangle,
   ArrowRight,
   Bot,
   Eye,
+  EyeOff,
   LogIn,
   RefreshCw,
   Square,
   Trash2,
+  X,
 } from "lucide-react";
 import {
   HourlyActivityChart,
@@ -67,6 +68,23 @@ function formatUptime(sec: number): string {
   return `${m}m ${sec % 60}s`;
 }
 
+function shortModelSlug(modelSlug: string, provider: string): string {
+  const prefix = `${provider}/`;
+  return modelSlug.startsWith(prefix) ? modelSlug.slice(prefix.length) : modelSlug;
+}
+
+function formatRelativeTime(tsMs: number, isVi: boolean): string {
+  if (!Number.isFinite(tsMs) || tsMs <= 0) return "—";
+  const diffSec = Math.max(0, Math.floor((Date.now() - tsMs) / 1000));
+  if (diffSec < 60) return isVi ? "Vừa xong" : "Just now";
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return isVi ? `${diffMin} phút trước` : `${diffMin}m ago`;
+  const diffHr = Math.floor(diffMin / 60);
+  if (diffHr < 24) return isVi ? `${diffHr} giờ trước` : `${diffHr}h ago`;
+  const diffDay = Math.floor(diffHr / 24);
+  return isVi ? `${diffDay} ngày trước` : `${diffDay}d ago`;
+}
+
 function phaseLabelKey(phase: string): MessageKey {
   switch (phase) {
     case "queued":
@@ -96,6 +114,7 @@ export function DashboardPage({
   onNavigate,
   onOpenSettings,
   onOpenMonitoringTab,
+  onOpenDiagnostic,
 }: {
   notify: (msg: string) => void;
   gatewayStartupError?: string | null;
@@ -113,7 +132,8 @@ export function DashboardPage({
   const [isVisible, setIsVisible] = useState(() => document.visibilityState === "visible");
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [nowTick, setNowTick] = useState(() => Date.now());
-  const [activityChartMode, setActivityChartMode] = useState<"traffic" | "latency">("traffic");
+  const [activityChartMode, setActivityChartMode] = useState<"live" | "traffic" | "latency">("live");
+  const [liveFilter, setLiveFilter] = useState<"all" | "running" | "queued">("all");
   const [resourceChartMode, setResourceChartMode] = useState<"ram" | "cpu">("ram");
   const [diagHistory, setDiagHistory] = useState<DiagnosticEntry[]>([]);
   const [perfHistory, setPerfHistory] = useState<PerformanceEntry[]>([]);
@@ -343,9 +363,42 @@ export function DashboardPage({
     }
   };
 
-  const liveTurns: DashboardLiveTurn[] = snap?.liveTurns ?? [];
+  const liveTurns: DashboardLiveTurn[] = useMemo(() => snap?.liveTurns ?? [], [snap?.liveTurns]);
   const runningCount = liveTurns.filter((x) => x.state !== "queued").length;
   const queuedCount = liveTurns.filter((x) => x.state === "queued").length;
+
+  const profileWindowModeMap = useMemo(() => {
+    const map = new Map<string, boolean>();
+    for (const p of snap?.profiles ?? []) {
+      map.set(`${p.provider}/${p.id}`, p.windowMode === "headed");
+    }
+    return map;
+  }, [snap?.profiles]);
+
+  const filteredLiveTurns = useMemo(() => {
+    if (liveFilter === "running") return liveTurns.filter((t) => t.state !== "queued");
+    if (liveFilter === "queued") return liveTurns.filter((t) => t.state === "queued");
+    return liveTurns;
+  }, [liveTurns, liveFilter]);
+
+  const handleToggleBrowser = async (provider: string, profileId: string) => {
+    const profileKey = `${provider}/${profileId}`;
+    const isHeaded = Boolean(profileWindowModeMap.get(profileKey));
+    const nextMode = isHeaded ? "headless-new" : "headed";
+    setBusyKey(`mode:${profileKey}`);
+    try {
+      const res = await hubApi.setWindowMode(provider, profileId, nextMode);
+      notify(res.message);
+      const nextSnap = await hubApi.getDashboardSnapshot().catch(() => null);
+      if (nextSnap) setSnap(nextSnap);
+    } catch (e) {
+      notify(
+        `${isHeaded ? (isVi ? "Lỗi ẩn trình duyệt" : "Failed to hide browser") : isVi ? "Lỗi mở trình duyệt" : "Failed to show browser"}: ${(e as Error).message}`,
+      );
+    } finally {
+      setBusyKey(null);
+    }
+  };
   const webviewRssMb = snap?.resources.webviewRssMb ?? 0;
   const webviewCpuPct = snap?.resources.webviewCpuPct ?? 0;
   const webviewProcs = snap?.resources.webviewProcs ?? 0;
@@ -447,7 +500,16 @@ export function DashboardPage({
           </div>
         </div>
 
-        <div className={`dash-kpi ${liveTurns.length > 0 ? "is-live" : ""}`}>
+        <button
+          type="button"
+          className={`dash-kpi dash-kpi-clickable ${liveTurns.length > 0 ? "is-live" : ""}`}
+          onClick={() => setActivityChartMode("live")}
+          title={
+            isVi
+              ? "Nhấn để mở tab Đang xử lý & Hàng đợi"
+              : "Click to open Live Turns & Queue tab"
+          }
+        >
           <div className="dash-kpi-head">
             <span className="stat-label">
               {isVi ? "Luồng trực tiếp" : t("dash.kpi.liveTurns")}
@@ -463,11 +525,15 @@ export function DashboardPage({
               ? isVi
                 ? " · Đang rảnh"
                 : " · Idle"
-              : isVi
-                ? " · Đang xử lý"
-                : " · Processing"}
+              : activityChartMode === "live"
+                ? isVi
+                  ? " · Đang xem trực tiếp"
+                  : " · Viewing live"
+                : isVi
+                  ? " · Nhấn để xem"
+                  : " · Click to view"}
           </div>
-        </div>
+        </button>
 
         <div className="dash-kpi">
           <div className="stat-label">{t("dash.kpi.resources")}</div>
@@ -497,98 +563,44 @@ export function DashboardPage({
         </div>
       </div>
 
-      {/* 3. Live Turns & Queue — Chỉ bung card khi thực sự có turn đang chạy/chờ */}
-      {liveTurns.length > 0 && (
-        <div className="card mon-live-card">
-          <div className="between mon-live-head">
-            <div className="row" style={{ gap: 8 }}>
-              <span className="mon-live-dot" aria-hidden="true" />
-              <Activity size={15} />
-              <strong>
-                {isVi ? "Luồng đang xử lý & Hàng đợi" : t("dash.live.title")}
-              </strong>
-              <span className="badge mon-badge-primary">{liveTurns.length}</span>
-            </div>
-            <button
-              type="button"
-              className="btn danger"
-              disabled={busyKey === "cancel-all"}
-              onClick={() => void handleCancelAll()}
-            >
-              <Square size={12} /> {t("dash.live.cancelAll")}
-            </button>
-          </div>
-
-          <div className="turn-list">
-            {liveTurns.map((turn) => {
-              const activeIdx = Math.max(
-                0,
-                TURN_PHASES.indexOf(turn.state as (typeof TURN_PHASES)[number]),
-              );
-              const liveElapsed = Math.max(turn.elapsedMs, nowTick - turn.startedAtMs);
-              return (
-                <div key={turn.turnId} className="turn-item">
-                  <div className="between" style={{ gap: 8, flexWrap: "wrap" }}>
-                    <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
-                      <span className="mono" style={{ fontWeight: 600, color: "var(--text-primary)" }}>
-                        {turn.provider}/{turn.profileId}
-                      </span>
-                      <span className="badge neutral mono">{turn.modelSlug}</span>
-                      <span className="badge neutral mono">{turn.clientType}</span>
-                      {turn.queuePosition != null ? (
-                        <span className="badge warning">
-                          {t("dash.live.queuePos")} #{turn.queuePosition}
-                        </span>
-                      ) : (
-                        <span className="badge mon-badge-primary">
-                          {isVi
-                            ? `Pha ${activeIdx + 1}/7 · ${t(phaseLabelKey(TURN_PHASES[activeIdx]))}`
-                            : `Phase ${activeIdx + 1}/7 · ${t(phaseLabelKey(TURN_PHASES[activeIdx]))}`}
-                        </span>
-                      )}
-                    </div>
-                    <div className="row" style={{ gap: 8 }}>
-                      <span className="mono" style={{ fontVariantNumeric: "tabular-nums" }}>
-                        {formatDurationMs(liveElapsed)}
-                      </span>
-                      <button
-                        type="button"
-                        className="btn danger"
-                        style={{ height: 26, padding: "0 10px", fontSize: 11.5 }}
-                        disabled={busyKey === `cancel:${turn.turnId}`}
-                        onClick={() => void handleCancelTurn(turn.turnId)}
-                      >
-                        {t("dash.live.cancel")}
-                      </button>
-                    </div>
-                  </div>
-                  <div className="phase-track">
-                    {TURN_PHASES.map((phase, idx) => {
-                      const cls =
-                        idx < activeIdx ? "done" : idx === activeIdx ? "active" : "";
-                      return (
-                        <div key={phase} className={`phase-seg ${cls}`}>
-                          <div className="phase-bar" />
-                          <span className="phase-label">{t(phaseLabelKey(phase))}</span>
-                        </div>
-                      );
-                    })}
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-        </div>
-      )}
-
-      {/* 4. Lưới biểu đồ trực quan */}
+      {/* 3. Lưới biểu đồ trực quan — gộp Luồng đang xử lý & Hàng đợi vào Tab 1 (Option A) */}
       <div className="monitor-charts-grid">
         <div className="chart-card">
           <div className="chart-card-header">
-            <span className="chart-card-title">
-              {isVi ? "Hoạt động & Độ trễ (24h)" : "Activity & Latency (24h)"}
-            </span>
+            <div className="mon-card-title-wrap">
+              {activityChartMode === "live" && (
+                <span
+                  className={`mon-live-dot ${liveTurns.length === 0 ? "is-idle" : ""}`}
+                  aria-hidden="true"
+                />
+              )}
+              <span className="chart-card-title">
+                {activityChartMode === "live"
+                  ? isVi
+                    ? "Luồng đang xử lý & Hàng đợi"
+                    : t("dash.live.title")
+                  : activityChartMode === "traffic"
+                    ? isVi
+                      ? "Hoạt động (24h)"
+                      : "Activity (24h)"
+                    : isVi
+                      ? "Độ trễ 20 lượt gần nhất"
+                      : "Recent latency (20)"}
+              </span>
+            </div>
             <div className="chart-seg" role="tablist">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activityChartMode === "live"}
+                className={`chart-seg-btn ${activityChartMode === "live" ? "active" : ""}`}
+                onClick={() => setActivityChartMode("live")}
+              >
+                <span>{isVi ? "Đang xử lý" : "Live"}</span>
+                <span className={`mon-tab-count ${liveTurns.length === 0 ? "is-zero" : ""}`}>
+                  {liveTurns.length}
+                </span>
+              </button>
               <button
                 type="button"
                 role="tab"
@@ -609,7 +621,231 @@ export function DashboardPage({
               </button>
             </div>
           </div>
-          {activityChartMode === "traffic" ? (
+
+          {activityChartMode === "live" ? (
+            liveTurns.length > 0 ? (
+              <>
+                <div className="mon-live-subbar">
+                  <div className="mon-filter-pills">
+                    <button
+                      type="button"
+                      className={`mon-filter-pill ${liveFilter === "all" ? "active" : ""}`}
+                      onClick={() => setLiveFilter("all")}
+                    >
+                      {isVi ? "Tất cả" : "All"} <span className="mono">{liveTurns.length}</span>
+                    </button>
+                    <button
+                      type="button"
+                      className={`mon-filter-pill ${liveFilter === "running" ? "active" : ""}`}
+                      onClick={() => setLiveFilter("running")}
+                    >
+                      {isVi ? "Đang chạy" : "Running"} <span className="mono">{runningCount}</span>
+                    </button>
+                    <button
+                      type="button"
+                      className={`mon-filter-pill ${liveFilter === "queued" ? "active" : ""}`}
+                      onClick={() => setLiveFilter("queued")}
+                    >
+                      {isVi ? "Hàng đợi" : "Queued"} <span className="mono">{queuedCount}</span>
+                    </button>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn danger mon-live-cancel-all"
+                    disabled={busyKey === "cancel-all"}
+                    onClick={() => void handleCancelAll()}
+                  >
+                    <Square size={11} /> {t("dash.live.cancelAll")}
+                  </button>
+                </div>
+
+                <div className="mon-live-scroll">
+                  <div className="mon-flat-table">
+                    {filteredLiveTurns.length === 0 ? (
+                      <div className="mon-idle-empty">
+                        {isVi
+                          ? "Không có luồng trong bộ lọc này."
+                          : "No turns match this filter."}
+                      </div>
+                    ) : (
+                      filteredLiveTurns.map((turn) => {
+                        const profileKey = `${turn.provider}/${turn.profileId}`;
+                        const isHeaded = Boolean(profileWindowModeMap.get(profileKey));
+                        const isQueued = turn.queuePosition != null;
+                        const activeIdx = Math.max(
+                          0,
+                          TURN_PHASES.indexOf(turn.state as (typeof TURN_PHASES)[number]),
+                        );
+                        const liveElapsed = Math.max(turn.elapsedMs, nowTick - turn.startedAtMs);
+                        const phaseTooltip = isQueued
+                          ? isVi
+                            ? `Đang xếp hàng vị trí #${turn.queuePosition}`
+                            : `Queued at position #${turn.queuePosition}`
+                          : TURN_PHASES.map(
+                              (p, idx) =>
+                                `${idx + 1}. ${t(phaseLabelKey(p))}${idx === activeIdx ? " ←" : ""}`,
+                            ).join(" · ");
+                        const browserLabel = isHeaded
+                          ? isVi
+                            ? `Ẩn trình duyệt (${profileKey})`
+                            : `Hide browser (${profileKey})`
+                          : isVi
+                            ? `Mở trình duyệt (${profileKey})`
+                            : `Open browser (${profileKey})`;
+
+                        return (
+                          <div
+                            key={turn.turnId}
+                            className={`mon-flat-row ${isQueued ? "is-queued" : ""}`}
+                          >
+                            <div className="mon-flat-id-cell">
+                              <span
+                                className={isQueued ? "mon-status-dot warn" : "mon-live-dot"}
+                                aria-hidden="true"
+                              />
+                              <div
+                                className="mon-flat-profile-model mono"
+                                title={`${profileKey} · ${turn.modelSlug}`}
+                              >
+                                <strong>{profileKey}</strong>{" "}
+                                <span className="mon-flat-model-muted">
+                                  / {shortModelSlug(turn.modelSlug, turn.provider)}
+                                </span>
+                              </div>
+                              <span className="mon-tag-src">{turn.clientType}</span>
+                            </div>
+
+                            <div className="mon-mini-phase-cell" title={phaseTooltip}>
+                              {isQueued ? (
+                                <span className="badge warning mon-flat-q-badge">
+                                  {t("dash.live.queuePos")} #{turn.queuePosition}
+                                </span>
+                              ) : (
+                                <>
+                                  <div className="mon-mini-bars" aria-hidden="true">
+                                    {TURN_PHASES.map((phase, idx) => {
+                                      const cls =
+                                        idx < activeIdx
+                                          ? "done"
+                                          : idx === activeIdx
+                                            ? "active"
+                                            : "";
+                                      return (
+                                        <span key={phase} className={`mon-mini-bar ${cls}`} />
+                                      );
+                                    })}
+                                  </div>
+                                  <span className="mon-mini-phase-txt">
+                                    {activeIdx + 1}/7 {t(phaseLabelKey(TURN_PHASES[activeIdx]))}
+                                  </span>
+                                </>
+                              )}
+                            </div>
+
+                            <span className="mono mon-flat-elapsed">
+                              {formatDurationMs(liveElapsed)}
+                            </span>
+
+                            <div className="mon-flat-actions">
+                              <button
+                                key={isHeaded ? "hide-browser" : "show-browser"}
+                                type="button"
+                                className={`mon-row-icon-btn ${isHeaded ? "is-active" : ""}`}
+                                disabled={busyKey === `mode:${profileKey}`}
+                                title={browserLabel}
+                                aria-label={browserLabel}
+                                onClick={() =>
+                                  void handleToggleBrowser(turn.provider, turn.profileId)
+                                }
+                              >
+                                {isHeaded ? <EyeOff size={13} /> : <Eye size={13} />}
+                              </button>
+                              <button
+                                type="button"
+                                className="mon-row-icon-btn is-danger"
+                                disabled={busyKey === `cancel:${turn.turnId}`}
+                                title={t("dash.live.cancel")}
+                                aria-label={t("dash.live.cancel")}
+                                onClick={() => void handleCancelTurn(turn.turnId)}
+                              >
+                                <X size={13} />
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })
+                    )}
+                  </div>
+                </div>
+              </>
+            ) : (
+              <>
+                <div className="mon-idle-banner">
+                  <div className="mon-idle-text">
+                    <span className="dash-status-dot" aria-hidden="true" />
+                    <span>
+                      {isVi
+                        ? `Hệ thống đang rảnh · 0 luồng đang xử lý (giới hạn ${snap?.gateway.maxConcurrentTurnsPerProfile ?? 1}/profile)`
+                        : `System is idle · 0 active turns (cap ${snap?.gateway.maxConcurrentTurnsPerProfile ?? 1}/profile)`}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn mon-live-cancel-all"
+                    onClick={() => setActivityChartMode("traffic")}
+                  >
+                    {isVi ? "Xem lưu lượng 24h" : "View 24h traffic"}
+                  </button>
+                </div>
+
+                {(snap?.recentEvents.length ?? 0) > 0 && (
+                  <>
+                    <div className="mon-recent-head">
+                      <span>{isVi ? "Vừa hoàn tất gần đây" : "Recently completed"}</span>
+                      <span className="mon-recent-hint">
+                        {isVi ? "Nhấn để mở Chẩn đoán" : "Click to inspect"}
+                      </span>
+                    </div>
+                    <div className="mon-flat-table">
+                      {snap!.recentEvents.slice(0, 7).map((ev) => {
+                        const isOk = ev.status === "ok";
+                        return (
+                          <button
+                            key={ev.rpId}
+                            type="button"
+                            className="mon-recent-row"
+                            title={`${ev.rpId} · ${ev.provider}/${ev.profileId} · ${ev.modelSlug}`}
+                            onClick={() =>
+                              onOpenDiagnostic
+                                ? onOpenDiagnostic(ev.rpId)
+                                : onOpenMonitoringTab?.("diagnostics")
+                            }
+                          >
+                            <span
+                              className={`mon-status-dot ${isOk ? "" : ev.status === "blocked" ? "warn" : "err"}`}
+                              aria-hidden="true"
+                            />
+                            <span className="mono mon-recent-profile">
+                              {ev.provider}/{ev.profileId}
+                            </span>
+                            <span className="mono mon-recent-model">
+                              {shortModelSlug(ev.modelSlug, ev.provider)}
+                            </span>
+                            <span className="mono mon-recent-dur">
+                              {formatDurationMs(ev.totalMs)}
+                            </span>
+                            <span className="mon-recent-time">
+                              {formatRelativeTime(ev.timestampMs, isVi)}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </>
+                )}
+              </>
+            )
+          ) : activityChartMode === "traffic" ? (
             <HourlyActivityChart entries={diagHistory} isVi={isVi} />
           ) : (
             <RecentLatencyChart entries={perfHistory} isVi={isVi} />
