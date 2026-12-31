@@ -5,6 +5,7 @@ use crate::error::HubError;
 use crate::provider::ProviderId;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 
 /// Chế độ hiển thị của tiến trình trình duyệt do `hub-browser-host` quản lý.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -278,6 +279,28 @@ pub trait BrowserSurfaceHost: Send + Sync {
         req: SurfaceAcquireRequest,
     ) -> Result<AcquiredSurfaceDescriptor, HubError>;
 
+    /// Cấp phát một tab Chrome/Chromium (CDP) kể cả khi engine mặc định của provider là Native WebView.
+    /// Mặc định fallback về `acquire_surface` cho các host chỉ có 1 backend.
+    async fn acquire_chrome_surface(
+        &self,
+        req: SurfaceAcquireRequest,
+        initial_url: Option<&str>,
+    ) -> Result<AcquiredSurfaceDescriptor, HubError> {
+        let _ = initial_url;
+        self.acquire_surface(req).await
+    }
+
+    /// Đóng Chrome CDP (nếu có) và mở cửa sổ Chrome đăng nhập sạch (không gắn `--remote-debugging-port`)
+    /// trên `user-data/` của profile để vượt kiểm tra bảo mật của Google.
+    async fn open_chrome_login(
+        &self,
+        _provider: ProviderId,
+        _profile_id: &str,
+        _url: &str,
+    ) -> Result<bool, HubError> {
+        Ok(false)
+    }
+
     async fn release_surface(&self, surface_id: &str, retain: bool) -> Result<(), HubError>;
 
     async fn set_window_mode(
@@ -361,6 +384,15 @@ pub trait ImageGenerationProvider: Send + Sync {
         surface: &AcquiredSurfaceDescriptor,
         input: ImageTurnInput,
     ) -> Result<ImageTurnOutput, HubError>;
+
+    async fn generate_image_with_sink(
+        &self,
+        surface: &AcquiredSurfaceDescriptor,
+        input: ImageTurnInput,
+        _phase_sink: Option<Arc<dyn TurnPhaseSink>>,
+    ) -> Result<ImageTurnOutput, HubError> {
+        self.generate_image(surface, input).await
+    }
 }
 
 /// Trait tùy chọn: tổng hợp giọng nói (AI Studio TTS).
@@ -371,6 +403,15 @@ pub trait SpeechSynthesisProvider: Send + Sync {
         surface: &AcquiredSurfaceDescriptor,
         input: SpeechTurnInput,
     ) -> Result<SpeechTurnOutput, HubError>;
+
+    async fn synthesize_speech_with_sink(
+        &self,
+        surface: &AcquiredSurfaceDescriptor,
+        input: SpeechTurnInput,
+        _phase_sink: Option<Arc<dyn TurnPhaseSink>>,
+    ) -> Result<SpeechTurnOutput, HubError> {
+        self.synthesize_speech(surface, input).await
+    }
 }
 
 #[cfg(test)]

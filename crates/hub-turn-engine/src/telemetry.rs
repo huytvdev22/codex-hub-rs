@@ -36,7 +36,10 @@ pub fn normalize_diagnostic_category(
         Some("ok") | Some("response") => "response".to_string(),
         Some("protocol_error") | Some("protocol") => "protocol".to_string(),
         Some("canned_refusal") => "canned_refusal".to_string(),
-        Some("blocked") | Some("quota") | Some("auth") | Some("browser") => {
+        Some("auth_error") | Some("auth") => "auth".to_string(),
+        Some("quota_error") | Some("quota") => "quota".to_string(),
+        Some("tts") | Some("speech") => "speech".to_string(),
+        Some("blocked") | Some("browser") | Some("image") | Some("bridge") => {
             raw.unwrap_or("response").trim().to_ascii_lowercase()
         }
         Some(other) if !other.is_empty() => other.to_string(),
@@ -48,6 +51,9 @@ fn canonical_filter_category(raw: &str) -> String {
     match raw.trim().to_ascii_lowercase().as_str() {
         "ok" | "response" => "response".to_string(),
         "protocol_error" | "protocol" => "protocol".to_string(),
+        "auth_error" | "auth" => "auth".to_string(),
+        "quota_error" | "quota" => "quota".to_string(),
+        "tts" | "speech" => "speech".to_string(),
         other => other.to_string(),
     }
 }
@@ -1614,6 +1620,102 @@ mod tests {
             Some("ephemeral:claude:wv-1:n2")
         );
         assert_eq!(saved.session_action.as_deref(), Some("reused"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn counts_image_speech_and_bridge_diagnostics_on_dashboard() {
+        let tmp = std::env::temp_dir().join(format!("hub-telemetry-media-{}", Uuid::new_v4()));
+        let store = TelemetryStore::new(&tmp);
+        let now_ms = unix_now_ms();
+
+        store
+            .append_response_parse(&ResponseParseLogRecord {
+                id: "rp_img_ok".into(),
+                timestamp_ms: now_ms,
+                provider: ProviderId::Gemini,
+                profile_id: "main".into(),
+                model_slug: "image".into(),
+                status: "ok".into(),
+                error_code: None,
+                raw_response_preview: "image/png 1234 bytes".into(),
+                raw_response_chars: 20,
+                category: Some("image".into()),
+                trace_id: Some("img_1".into()),
+                raw_response: None,
+                extracted_preview: None,
+                extracted_response: None,
+                conversation_id: None,
+                thread_id: None,
+                session_action: None,
+                session_reset_reason: None,
+                total_ms: Some(4000),
+                extraction_source: Some("gemini-image".into()),
+                has_envelope: Some(false),
+            })
+            .expect("img");
+        store
+            .append_response_parse(&ResponseParseLogRecord {
+                id: "rp_tts_err".into(),
+                timestamp_ms: now_ms,
+                provider: ProviderId::AiStudio,
+                profile_id: "huytvdev25".into(),
+                model_slug: "gemini-2.5-pro-preview-tts".into(),
+                status: "error".into(),
+                error_code: None,
+                raw_response_preview: "timeout".into(),
+                raw_response_chars: 7,
+                category: Some("tts".into()),
+                trace_id: Some("tts_1".into()),
+                raw_response: None,
+                extracted_preview: None,
+                extracted_response: None,
+                conversation_id: None,
+                thread_id: None,
+                session_action: None,
+                session_reset_reason: None,
+                total_ms: Some(180000),
+                extraction_source: None,
+                has_envelope: Some(false),
+            })
+            .expect("tts");
+        store
+            .append_response_parse(&ResponseParseLogRecord {
+                id: "rp_bridge_err".into(),
+                timestamp_ms: now_ms,
+                provider: ProviderId::AiStudio,
+                profile_id: "none".into(),
+                model_slug: "auto".into(),
+                status: "error".into(),
+                error_code: None,
+                raw_response_preview: "invalid json".into(),
+                raw_response_chars: 12,
+                category: Some("bridge".into()),
+                trace_id: None,
+                raw_response: None,
+                extracted_preview: None,
+                extracted_response: None,
+                conversation_id: None,
+                thread_id: None,
+                session_action: None,
+                session_reset_reason: None,
+                total_ms: Some(0),
+                extraction_source: None,
+                has_envelope: Some(false),
+            })
+            .expect("bridge");
+
+        let (stats, recent) = store.dashboard_today_and_recent(now_ms, 8);
+        assert_eq!(stats.total_turns, 3);
+        assert_eq!(stats.ok_count, 1);
+        assert_eq!(stats.error_count, 2);
+        assert_eq!(stats.blocked_count, 0);
+        assert_eq!(recent.len(), 3);
+        let speech_filtered = store.list_diagnostics(None, Some("speech"), 20);
+        assert_eq!(speech_filtered.len(), 1);
+        assert_eq!(speech_filtered[0].id, "rp_tts_err");
+        assert_eq!(speech_filtered[0].category.as_deref(), Some("speech"));
 
         let _ = fs::remove_dir_all(&tmp);
     }

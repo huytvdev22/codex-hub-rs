@@ -528,6 +528,7 @@ pub async fn admin_get_performance(State(state): State<ApiAppState>) -> Response
 pub struct DiagnosticsQuery {
     pub status: Option<String>,
     pub category: Option<String>,
+    pub limit: Option<usize>,
 }
 
 #[utoipa::path(
@@ -540,10 +541,11 @@ pub async fn admin_get_diagnostics(
     State(state): State<ApiAppState>,
     Query(query): Query<DiagnosticsQuery>,
 ) -> Response {
+    let limit = query.limit.unwrap_or(250).clamp(1, 500);
     let items = state.engine.telemetry().list_diagnostics(
         query.status.as_deref(),
         query.category.as_deref(),
-        100,
+        limit,
     );
     let data = items
         .into_iter()

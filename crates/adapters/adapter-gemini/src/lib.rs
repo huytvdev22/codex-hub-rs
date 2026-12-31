@@ -733,7 +733,16 @@ impl ImageGenerationProvider for GeminiAdapter {
         surface: &AcquiredSurfaceDescriptor,
         input: ImageTurnInput,
     ) -> Result<ImageTurnOutput, HubError> {
-        image::run_gemini_image_turn(self, surface, input).await
+        image::run_gemini_image_turn_with_sink(self, surface, input, None).await
+    }
+
+    async fn generate_image_with_sink(
+        &self,
+        surface: &AcquiredSurfaceDescriptor,
+        input: ImageTurnInput,
+        phase_sink: Option<Arc<dyn TurnPhaseSink>>,
+    ) -> Result<ImageTurnOutput, HubError> {
+        image::run_gemini_image_turn_with_sink(self, surface, input, phase_sink).await
     }
 }
 

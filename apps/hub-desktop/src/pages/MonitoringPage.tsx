@@ -1430,6 +1430,8 @@ export function MonitoringPage({
                 >
                   <option value="all">{isVi ? "Tất cả trạng thái" : "All statuses"}</option>
                   <option value="ok">OK</option>
+                  <option value="error">error</option>
+                  <option value="blocked">blocked</option>
                   <option value="protocol_error">protocol_error</option>
                 </select>
                 <select
@@ -1446,8 +1448,13 @@ export function MonitoringPage({
                   <option value="response">response</option>
                   <option value="protocol">protocol</option>
                   <option value="canned_refusal">canned_refusal</option>
-                  <option value="auth_error">auth_error</option>
-                  <option value="quota_error">quota_error</option>
+                  <option value="image">image</option>
+                  <option value="speech">speech</option>
+                  <option value="bridge">bridge</option>
+                  <option value="browser">browser</option>
+                  <option value="blocked">blocked</option>
+                  <option value="auth">auth</option>
+                  <option value="quota">quota</option>
                 </select>
                 <button
                   type="button"

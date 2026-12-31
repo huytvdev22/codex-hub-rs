@@ -118,7 +118,7 @@ export function DashboardPage({
   const [diagHistory, setDiagHistory] = useState<DiagnosticEntry[]>([]);
   const [perfHistory, setPerfHistory] = useState<PerformanceEntry[]>([]);
   const [resHistory, setResHistory] = useState<ResourceHistoryPoint[]>([]);
-  const lastTurnCountRef = useRef<number>(-1);
+  const lastActivityKeyRef = useRef<string>("");
   const abortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
@@ -181,11 +181,11 @@ export function DashboardPage({
       const next = [...prev, pt];
       return next.length > 45 ? next.slice(next.length - 45) : next;
     });
-    const totalTurns = snap.todayStats.totalTurns;
-    if (lastTurnCountRef.current !== -1 && totalTurns !== lastTurnCountRef.current) {
+    const activityKey = `${snap.todayStats.totalTurns}|${snap.todayStats.okCount}|${snap.todayStats.errorCount}|${snap.todayStats.blockedCount}|${snap.todayStats.imageRequests}|${snap.todayStats.ttsRequests}|${snap.recentEvents[0]?.rpId ?? ""}`;
+    if (lastActivityKeyRef.current !== "" && activityKey !== lastActivityKeyRef.current) {
       void loadChartHistory();
     }
-    lastTurnCountRef.current = totalTurns;
+    lastActivityKeyRef.current = activityKey;
   }, [snap, loadChartHistory]);
 
   useEffect(() => {

@@ -589,10 +589,23 @@ pub async fn assistant_responses_unsupported_get() -> Response {
     request_body = Value,
     responses((status = 200, body = ResponseObject), (status = 400, body = OpenAiErrorEnvelope))
 )]
-pub async fn assistant_create_response(
-    State(state): State<ApiAppState>,
-    Json(raw): Json<Value>,
-) -> Response {
+pub async fn assistant_create_response(State(state): State<ApiAppState>, body: Bytes) -> Response {
+    let raw: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(e) => {
+            let err = HubError::InvalidRequest(format!(
+                "JSON /clients/assistant/v1/responses không hợp lệ: {e}"
+            ));
+            state.engine.record_preflight_diagnostic(
+                ProviderId::Gemini,
+                None,
+                "unknown",
+                "bridge",
+                &err.to_string(),
+            );
+            return err_resp(&err);
+        }
+    };
     let prepared = state.assistant.prepare_payload(raw);
     routes::execute_responses_flow(
         state,
@@ -610,10 +623,23 @@ pub async fn assistant_create_response(
     request_body = Value,
     responses((status = 200, body = ResponseObject), (status = 400, body = OpenAiErrorEnvelope))
 )]
-pub async fn assistant_compact_response(
-    State(state): State<ApiAppState>,
-    Json(raw): Json<Value>,
-) -> Response {
+pub async fn assistant_compact_response(State(state): State<ApiAppState>, body: Bytes) -> Response {
+    let raw: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(e) => {
+            let err = HubError::InvalidRequest(format!(
+                "JSON /clients/assistant/v1/responses/compact không hợp lệ: {e}"
+            ));
+            state.engine.record_preflight_diagnostic(
+                ProviderId::Gemini,
+                None,
+                "unknown",
+                "bridge",
+                &err.to_string(),
+            );
+            return err_resp(&err);
+        }
+    };
     let prepared = state.assistant.prepare_payload(raw);
     routes::execute_responses_flow(
         state,
@@ -631,11 +657,13 @@ pub async fn assistant_compact_response(
     request_body = ImagesGenerateRequest,
     responses((status = 200, body = ImagesResponse))
 )]
-pub async fn assistant_image_generation(
-    state: State<ApiAppState>,
-    req: Json<ImagesGenerateRequest>,
-) -> Response {
-    media::create_image_generation(state, req).await
+pub async fn assistant_image_generation(State(state): State<ApiAppState>, body: Bytes) -> Response {
+    media::create_image_generation_with_client(
+        state,
+        body,
+        hub_turn_engine::TurnClientType::Assistant,
+    )
+    .await
 }
 
 #[utoipa::path(
@@ -645,11 +673,17 @@ pub async fn assistant_image_generation(
     responses((status = 200, body = ImagesResponse))
 )]
 pub async fn assistant_image_edit(
-    state: State<ApiAppState>,
+    State(state): State<ApiAppState>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    media::create_image_edit(state, headers, body).await
+    media::create_image_edit_with_client(
+        state,
+        headers,
+        body,
+        hub_turn_engine::TurnClientType::Assistant,
+    )
+    .await
 }
 
 #[utoipa::path(

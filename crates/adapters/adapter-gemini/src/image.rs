@@ -22,9 +22,10 @@ use hub_cdp::{
 };
 use hub_core::{
     AcquiredSurfaceDescriptor, HubError, ImageTurnInput, ImageTurnOutput, ProviderId,
-    WebProtocolErrorCode,
+    TurnExecutionPhase, TurnPhaseSink, WebProtocolErrorCode,
 };
 use serde::Deserialize;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// Ánh xạ chuỗi `size` kiểu OpenAI (`1024x1024`, `1536x1024`, ...) sang tỉ lệ khung hình Gemini.
@@ -2952,12 +2953,28 @@ pub async fn run_gemini_image_turn(
     surface: &AcquiredSurfaceDescriptor,
     input: ImageTurnInput,
 ) -> Result<ImageTurnOutput, HubError> {
+    run_gemini_image_turn_with_sink(adapter, surface, input, None).await
+}
+
+/// Thực thi một lượt tạo / chỉnh sửa ảnh trên Gemini Web kèm báo pha trực tiếp cho Dashboard.
+pub async fn run_gemini_image_turn_with_sink(
+    adapter: &GeminiAdapter,
+    surface: &AcquiredSurfaceDescriptor,
+    input: ImageTurnInput,
+    phase_sink: Option<Arc<dyn TurnPhaseSink>>,
+) -> Result<ImageTurnOutput, HubError> {
+    let notify_phase = |phase: TurnExecutionPhase| {
+        if let Some(sink) = &phase_sink {
+            sink.on_phase(phase);
+        }
+    };
     if input.prompt.trim().is_empty() {
         return Err(HubError::InvalidRequest(
             "Prompt tạo ảnh không được để trống.".to_string(),
         ));
     }
 
+    notify_phase(TurnExecutionPhase::Navigating);
     let (session, _connect_ms) = adapter.get_or_connect_session_pub(surface).await?;
     let base_origin = adapter
         .config()
@@ -3063,6 +3080,7 @@ pub async fn run_gemini_image_turn(
     let baseline_url = read_current_url(&session).await.unwrap_or_default();
 
     let driver = HumanInteractionDriver::new(adapter.config().interaction_profile);
+    notify_phase(TurnExecutionPhase::Submitting);
     driver
         .insert_text(
             &session,
@@ -3124,6 +3142,7 @@ pub async fn run_gemini_image_turn(
     .await?;
 
     let hard_timeout = Duration::from_millis(adapter.config().hard_timeout_ms.min(180_000));
+    notify_phase(TurnExecutionPhase::Generating);
     let started = Instant::now();
     let mut full_size_download_attempted = false;
     let mut first_img_seen_at: Option<Instant> = None;
@@ -3189,6 +3208,7 @@ pub async fn run_gemini_image_turn(
         }
         if img_ready_state == "ready" && !full_size_download_attempted {
             full_size_download_attempted = true;
+            notify_phase(TurnExecutionPhase::Extracting);
             if let Some((mime_type, bytes)) =
                 try_download_full_size_image(&session, &surface.profile_id, Duration::from_secs(28))
                     .await
@@ -3200,6 +3220,7 @@ pub async fn run_gemini_image_turn(
                     height: None,
                 });
             }
+            notify_phase(TurnExecutionPhase::Generating);
         }
 
         let poll_js = format!(
@@ -3298,6 +3319,7 @@ pub async fn run_gemini_image_turn(
 
         match val.get("state").and_then(|v| v.as_str()) {
             Some("ready") => {
+                notify_phase(TurnExecutionPhase::Extracting);
                 let payload: ExtractedImagePayload =
                     serde_json::from_value(val).map_err(|e| HubError::Protocol {
                         code: WebProtocolErrorCode::InvalidToolShape,
@@ -3306,6 +3328,7 @@ pub async fn run_gemini_image_turn(
                 break payload;
             }
             Some("remote_url") => {
+                notify_phase(TurnExecutionPhase::Extracting);
                 let src = val.get("src").and_then(|v| v.as_str()).unwrap_or_default();
                 let width = val.get("width").and_then(|v| v.as_u64()).map(|n| n as u32);
                 let height = val.get("height").and_then(|v| v.as_u64()).map(|n| n as u32);

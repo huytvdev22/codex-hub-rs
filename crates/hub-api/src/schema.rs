@@ -645,8 +645,9 @@ pub struct ImagesResponse {
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct GeminiTtsRequest {
     pub contents: serde_json::Value,
-    #[serde(rename = "generationConfig")]
+    #[serde(rename = "generationConfig", alias = "generation_config")]
     pub generation_config: Option<serde_json::Value>,
+    #[serde(default, alias = "profileId")]
     pub profile_id: Option<String>,
 }
 

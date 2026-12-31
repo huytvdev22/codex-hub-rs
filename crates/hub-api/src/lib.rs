@@ -1908,7 +1908,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .method(Method::POST)
-                    .uri("/v1beta/models/gemini-2.5-pro-preview-tts:streamGenerateContent")
+                    .uri("/v1beta/models/gemini-2.5-pro-preview-tts:streamGenerateContent?alt=sse")
                     .header("content-type", "application/json")
                     .body(Body::from(
                         json!({
@@ -3606,6 +3606,163 @@ mod tests {
             .iter()
             .any(|a| a["kind"] == "quote_ref"));
         assert_eq!(data[1]["role"], "assistant");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn preflight_errors_on_media_tts_and_v2_record_diagnostics() {
+        let tmp =
+            std::env::temp_dir().join(format!("codex-hub-preflight-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&tmp).unwrap();
+        let app = setup_router(&tmp);
+
+        // 1. JSON hỏng ở /v1/images/generations
+        let r1 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/images/generations")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from("{invalid"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r1.status(), StatusCode::BAD_REQUEST);
+
+        // 2. Thiếu contents ở /v1beta/models/gemini-2.5-pro-preview-tts:generateContent
+        let r2 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1beta/models/gemini-2.5-pro-preview-tts:generateContent")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"contents":[]}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r2.status(), StatusCode::BAD_REQUEST);
+
+        // 3. JSON hỏng ở /v2/responses
+        let r3 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v2/responses")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from("not-json"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r3.status(), StatusCode::BAD_REQUEST);
+
+        // Xác nhận cả 3 lỗi xuất hiện trên GET /admin/diagnostics.
+        let diag_resp = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/admin/diagnostics?limit=50")
+                    .header(header::AUTHORIZATION, "Bearer test-control-token-123456")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(diag_resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(diag_resp.into_body(), 1024 * 128)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let arr = json["data"].as_array().expect("data array");
+        assert!(arr.iter().any(|x| x["category"] == "image"));
+        assert!(arr.iter().any(|x| x["category"] == "speech"));
+        assert!(arr.iter().any(|x| x["category"] == "bridge"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn tts_stream_generate_content_matches_legacy_json_array_and_sse_parity() {
+        let tmp =
+            std::env::temp_dir().join(format!("codex-hub-tts-parity-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&tmp).unwrap();
+        let app = setup_router(&tmp);
+
+        let payload = json!({
+            "contents": [{ "role": "user", "parts": [{ "text": "Hello parity" }] }],
+            "generationConfig": {
+                "responseModalities": ["audio"],
+                "temperature": 1,
+                "speech_config": {
+                    "multi_speaker_voice_config": {
+                        "speaker_voice_configs": [
+                            { "speaker": "Speaker 1", "voice_config": { "prebuilt_voice_config": { "voice_name": "Umbriel" } } },
+                            { "speaker": "Speaker 2", "voice_config": { "prebuilt_voice_config": { "voice_name": "Callirrhoe" } } }
+                        ]
+                    }
+                }
+            }
+        })
+        .to_string();
+
+        // 1. Không có ?alt=sse -> JSON array `[candidateChunk]` (chuẩn codex-chatgpt-web)
+        let r_arr = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1beta/models/gemini-2.5-pro-preview-tts:streamGenerateContent")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(payload.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_arr.status(), StatusCode::OK);
+        let ct_arr = r_arr
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(ct_arr.contains("application/json"), "got {ct_arr}");
+        let body_arr = axum::body::to_bytes(r_arr.into_body(), 1024 * 64)
+            .await
+            .unwrap();
+        let parsed_arr: serde_json::Value = serde_json::from_slice(&body_arr).unwrap();
+        assert!(
+            parsed_arr.is_array(),
+            "expected JSON array, got {parsed_arr}"
+        );
+        assert_eq!(parsed_arr.as_array().unwrap().len(), 1);
+        assert!(
+            parsed_arr[0]["candidates"][0]["content"]["parts"][0]["inlineData"]["data"].is_string()
+        );
+
+        // 2. Có ?alt=sse -> text/event-stream
+        let r_sse = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1beta/models/gemini-2.5-pro-preview-tts:streamGenerateContent?alt=sse")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(payload))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_sse.status(), StatusCode::OK);
+        let ct_sse = r_sse
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(ct_sse.contains("text/event-stream"), "got {ct_sse}");
 
         let _ = fs::remove_dir_all(&tmp);
     }

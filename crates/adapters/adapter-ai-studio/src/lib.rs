@@ -472,7 +472,8 @@ impl AiStudioAdapter {
         let t0 = Instant::now();
         let session =
             CdpPageSession::connect(&surface.cdp_ws_url, CdpSessionConfig::default()).await?;
-        session.enable_domains(true, true, true, true).await?;
+        // Tắt Runtime.enable và DOM.enable để tránh lộ tín hiệu CDP cho BotGuard trên Chrome thật.
+        session.enable_domains(true, false, true, false).await?;
         let _ = block_downloads(&session, Duration::from_secs(2)).await;
         let connect_ms = t0.elapsed().as_millis() as u64;
         let mut map = self.sessions.lock().await;
@@ -1179,7 +1180,16 @@ impl SpeechSynthesisProvider for AiStudioAdapter {
         surface: &AcquiredSurfaceDescriptor,
         input: SpeechTurnInput,
     ) -> Result<SpeechTurnOutput, HubError> {
-        speech::run_ai_studio_speech(self, surface, input).await
+        speech::run_ai_studio_speech_with_sink(self, surface, input, None).await
+    }
+
+    async fn synthesize_speech_with_sink(
+        &self,
+        surface: &AcquiredSurfaceDescriptor,
+        input: SpeechTurnInput,
+        phase_sink: Option<Arc<dyn TurnPhaseSink>>,
+    ) -> Result<SpeechTurnOutput, HubError> {
+        speech::run_ai_studio_speech_with_sink(self, surface, input, phase_sink).await
     }
 }
 

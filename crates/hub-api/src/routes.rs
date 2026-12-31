@@ -872,8 +872,22 @@ pub async fn responses_unsupported_get() -> Response {
 pub async fn create_response(
     State(state): State<ApiAppState>,
     headers: axum::http::HeaderMap,
-    Json(mut raw): Json<Value>,
+    body: axum::body::Bytes,
 ) -> Response {
+    let mut raw: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(e) => {
+            let err = HubError::InvalidRequest(format!("JSON /v1/responses không hợp lệ: {e}"));
+            state.engine.record_preflight_diagnostic(
+                ProviderId::Gemini,
+                None,
+                "unknown",
+                "bridge",
+                &err.to_string(),
+            );
+            return error_response(&err);
+        }
+    };
     inject_header_thread_identity(&headers, &mut raw);
     let client_type = infer_client_type(&headers, &raw);
     execute_responses_flow(state, raw, false, false, client_type).await
@@ -891,8 +905,23 @@ pub async fn create_response(
 pub async fn compact_response(
     State(state): State<ApiAppState>,
     headers: axum::http::HeaderMap,
-    Json(mut raw): Json<Value>,
+    body: axum::body::Bytes,
 ) -> Response {
+    let mut raw: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(e) => {
+            let err =
+                HubError::InvalidRequest(format!("JSON /v1/responses/compact không hợp lệ: {e}"));
+            state.engine.record_preflight_diagnostic(
+                ProviderId::Gemini,
+                None,
+                "unknown",
+                "bridge",
+                &err.to_string(),
+            );
+            return error_response(&err);
+        }
+    };
     inject_header_thread_identity(&headers, &mut raw);
     let client_type = infer_client_type(&headers, &raw);
     execute_responses_flow(state, raw, true, false, client_type).await
@@ -909,8 +938,22 @@ pub async fn compact_response(
 )]
 pub async fn create_v2_response(
     State(state): State<ApiAppState>,
-    Json(raw): Json<Value>,
+    body: axum::body::Bytes,
 ) -> Response {
+    let raw: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(e) => {
+            let err = HubError::InvalidRequest(format!("JSON /v2/responses không hợp lệ: {e}"));
+            state.engine.record_preflight_diagnostic(
+                ProviderId::Gemini,
+                None,
+                "unknown",
+                "bridge",
+                &err.to_string(),
+            );
+            return error_response(&err);
+        }
+    };
     let model = raw
         .get("model")
         .and_then(Value::as_str)
@@ -1398,7 +1441,22 @@ pub(crate) async fn execute_responses_flow(
         .map(ToOwned::to_owned);
     let mut normalized = match CodexPayloadNormalizer::normalize(&raw) {
         Ok(n) => n,
-        Err(err) => return error_response(&err),
+        Err(err) => {
+            let model_raw = raw
+                .get("model")
+                .and_then(Value::as_str)
+                .unwrap_or("gemini/auto");
+            let (provider, slug) = ProviderId::from_model_identifier(model_raw);
+            let explicit_profile = raw.get("profile_id").and_then(Value::as_str);
+            state.engine.record_preflight_diagnostic(
+                provider,
+                explicit_profile,
+                &slug,
+                "bridge",
+                &err.to_string(),
+            );
+            return error_response(&err);
+        }
     };
     if normalized.thread_id.is_none() {
         if let Some(ref prev_id) = previous_response_id {

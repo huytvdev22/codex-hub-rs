@@ -282,11 +282,17 @@ impl ManagedChromeHost {
         out
     }
 
-    /// Dò binary trình duyệt thực thi (ưu tiên `browser_override`, rồi `select_best_browser`).
-    pub fn resolve_browser_executable(&self) -> Result<PathBuf, HubError> {
+    /// Kiểm tra profile có đang chạy tiến trình Chrome managed nào không.
+    pub async fn has_active_process(&self, provider: ProviderId, profile_id: &str) -> bool {
+        let key = ProfileKey::new(provider, profile_id);
+        self.state.lock().await.processes.contains_key(&key)
+    }
+
+    /// Dò binary trình duyệt thực thi kèm chuỗi phiên bản (ưu tiên `browser_override`, rồi `select_best_browser`).
+    pub fn resolve_browser_info(&self) -> Result<(PathBuf, Option<String>), HubError> {
         if let Some(override_path) = &self.config.browser_override {
             if override_path.is_file() {
-                return Ok(override_path.clone());
+                return Ok((override_path.clone(), None));
             }
             return Err(HubError::BrowserNotFound {
                 message: format!(
@@ -296,10 +302,15 @@ impl ManagedChromeHost {
             });
         }
         select_best_browser(&self.config.hub_home)
-            .map(|b| b.executable_path)
+            .map(|b| (b.executable_path, b.version))
             .ok_or_else(|| HubError::BrowserNotFound {
                 message: "Chưa tìm thấy Chrome/Edge/Brave/Chromium. Hãy chạy `codex-hub browser install` để tải Chrome for Testing.".to_string(),
             })
+    }
+
+    /// Dò binary trình duyệt thực thi (ưu tiên `browser_override`, rồi `select_best_browser`).
+    pub fn resolve_browser_executable(&self) -> Result<PathBuf, HubError> {
+        self.resolve_browser_info().map(|(path, _)| path)
     }
 
     /// Mở cửa sổ Chrome `Headed` trỏ thẳng tới `url` trên `user-data/` cô lập để user đăng nhập.
@@ -600,15 +611,12 @@ impl ManagedChromeHost {
 
         let user_data_dir = self.profiles.user_data_dir(key.provider, &key.profile_id)?;
         hub_core::ensure_private_dir(&user_data_dir)?;
-        let browser_exe = self.resolve_browser_executable()?;
+        let (browser_exe, browser_version) = self.resolve_browser_info()?;
 
-        let initial_url = if effective_mode == BrowserWindowMode::Headed {
-            crate::profile::default_login_url(key.provider)
-        } else {
-            "about:blank"
-        };
+        let initial_url = "about:blank";
         let (child, ws_url, debug_port) = spawn_chrome_with_cdp(
             &browser_exe,
+            browser_version.as_deref(),
             &user_data_dir,
             effective_mode,
             self.config.hub_config.mute_browser_audio,
@@ -915,11 +923,13 @@ impl Drop for ManagedChromeHost {
     }
 }
 
-#[async_trait]
-impl BrowserSurfaceHost for ManagedChromeHost {
-    async fn acquire_surface(
+impl ManagedChromeHost {
+    /// Cấp phát tab Chrome, tùy chọn mở thẳng `initial_url` ngay trong `Target.createTarget`
+    /// để trang mục tiêu (như `/generate-speech`) khởi nạp trước khi page CDP kết nối.
+    pub async fn acquire_surface_with_initial_url(
         &self,
         req: SurfaceAcquireRequest,
+        initial_url: Option<&str>,
     ) -> Result<AcquiredSurfaceDescriptor, HubError> {
         let start = Instant::now();
         let key = ProfileKey::new(req.provider, &req.profile_id);
@@ -928,6 +938,9 @@ impl BrowserSurfaceHost for ManagedChromeHost {
 
         self.ensure_profile_process(&key, req.mode, false).await?;
         let now_ms = unix_now_ms();
+        let requested_url = initial_url
+            .map(str::trim)
+            .filter(|u| !u.is_empty() && *u != "about:blank");
 
         // 1. Thử tái sử dụng retained tab gắn với `conversation_key`.
         let candidate_retained = {
@@ -956,7 +969,7 @@ impl BrowserSurfaceHost for ManagedChromeHost {
                             provider: req.provider,
                             profile_id: key.profile_id,
                             cdp_ws_url: format!("ws://127.0.0.1:{port}/devtools/page/{tid}"),
-                            target_url: "about:blank".to_string(),
+                            target_url: requested_url.unwrap_or("about:blank").to_string(),
                             reused: true,
                             acquire_ms: start.elapsed().as_millis() as u64,
                         });
@@ -974,36 +987,42 @@ impl BrowserSurfaceHost for ManagedChromeHost {
             }
         }
 
-        // 2. Thử lấy tab rảnh từ `FreshSurfacePool`.
-        let pool_id = FreshSurfaceIdentity::text_chat(req.provider, &key.profile_id, "about:blank");
-        let (claimed, to_close) = {
-            let mut st = self.state.lock().await;
-            let mut close_list = Vec::new();
-            let claimed = match st.pool.claim(&pool_id, now_ms) {
-                Some((entry, expired)) => {
-                    close_list.extend(expired);
-                    Some(entry)
-                }
-                None => {
-                    close_list.extend(st.pool.reap_expired(now_ms));
-                    None
-                }
-            };
-            close_list.extend(st.pool.enforce_limits());
-            let mut close_pairs = Vec::new();
-            for sid in close_list {
-                if let Some(owner) = st.surface_owner.remove(&sid) {
-                    if let Some(proc) = st.processes.get_mut(&owner) {
-                        proc.targets.remove(&sid);
-                        close_pairs.push((Arc::clone(&proc.cdp), sid));
+        // 2. Thử lấy tab rảnh từ `FreshSurfacePool` (bỏ qua khi caller yêu cầu `initial_url` riêng).
+        let claimed = if requested_url.is_none() {
+            let pool_id =
+                FreshSurfaceIdentity::text_chat(req.provider, &key.profile_id, "about:blank");
+            let (claimed, to_close) = {
+                let mut st = self.state.lock().await;
+                let mut close_list = Vec::new();
+                let claimed = match st.pool.claim(&pool_id, now_ms) {
+                    Some((entry, expired)) => {
+                        close_list.extend(expired);
+                        Some(entry)
+                    }
+                    None => {
+                        close_list.extend(st.pool.reap_expired(now_ms));
+                        None
+                    }
+                };
+                close_list.extend(st.pool.enforce_limits());
+                let mut close_pairs = Vec::new();
+                for sid in close_list {
+                    if let Some(owner) = st.surface_owner.remove(&sid) {
+                        if let Some(proc) = st.processes.get_mut(&owner) {
+                            proc.targets.remove(&sid);
+                            close_pairs.push((Arc::clone(&proc.cdp), sid));
+                        }
                     }
                 }
+                (claimed, close_pairs)
+            };
+            for (cdp, sid) in to_close {
+                Self::close_target_preserving_window(&cdp, &sid).await;
             }
-            (claimed, close_pairs)
+            claimed
+        } else {
+            None
         };
-        for (cdp, sid) in to_close {
-            Self::close_target_preserving_window(&cdp, &sid).await;
-        }
 
         if let Some(entry) = claimed {
             let mut st = self.state.lock().await;
@@ -1096,14 +1115,19 @@ impl BrowserSurfaceHost for ManagedChromeHost {
             }
         };
 
+        let create_url = requested_url.unwrap_or("about:blank");
         let created = cdp
             .send_command(
                 "Target.createTarget",
-                json!({ "url": "about:blank" }),
+                json!({ "url": create_url }),
                 None,
                 CDP_CMD_TIMEOUT,
             )
             .await?;
+        if create_url.starts_with("http") {
+            // Chờ trang mục tiêu & BotGuard khởi nạp trước khi page CDP gắn vào.
+            tokio::time::sleep(Duration::from_millis(1_500)).await;
+        }
         let target_id = created
             .get("targetId")
             .and_then(Value::as_str)
@@ -1153,10 +1177,39 @@ impl BrowserSurfaceHost for ManagedChromeHost {
             provider: req.provider,
             profile_id: key.profile_id,
             cdp_ws_url: ws_url,
-            target_url: "about:blank".to_string(),
+            target_url: create_url.to_string(),
             reused: false,
             acquire_ms: start.elapsed().as_millis() as u64,
         })
+    }
+}
+
+#[async_trait]
+impl BrowserSurfaceHost for ManagedChromeHost {
+    async fn acquire_surface(
+        &self,
+        req: SurfaceAcquireRequest,
+    ) -> Result<AcquiredSurfaceDescriptor, HubError> {
+        self.acquire_surface_with_initial_url(req, None).await
+    }
+
+    async fn acquire_chrome_surface(
+        &self,
+        req: SurfaceAcquireRequest,
+        initial_url: Option<&str>,
+    ) -> Result<AcquiredSurfaceDescriptor, HubError> {
+        self.acquire_surface_with_initial_url(req, initial_url)
+            .await
+    }
+
+    async fn open_chrome_login(
+        &self,
+        provider: ProviderId,
+        profile_id: &str,
+        url: &str,
+    ) -> Result<bool, HubError> {
+        ManagedChromeHost::start_managed_login(self, provider, profile_id, url).await?;
+        Ok(true)
     }
 
     async fn release_surface(&self, surface_id: &str, retain: bool) -> Result<(), HubError> {
@@ -1565,8 +1618,52 @@ async fn cleanup_orphan_chrome_for_user_data(user_data_dir: &Path) {
 #[cfg(all(not(unix), not(windows)))]
 async fn cleanup_orphan_chrome_for_user_data(_user_data_dir: &Path) {}
 
+/// Trích số phiên bản chính (major >= 90) từ chuỗi version như `"Google Chrome 159.0.8154.113"`.
+fn extract_chrome_major_version(version: Option<&str>) -> Option<u32> {
+    let raw = version?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let mut digits = String::new();
+    for ch in raw.chars() {
+        if ch.is_ascii_digit() {
+            digits.push(ch);
+        } else if !digits.is_empty() {
+            if let Ok(n) = digits.parse::<u32>() {
+                if n >= 90 {
+                    return Some(n);
+                }
+            }
+            digits.clear();
+        }
+    }
+    if !digits.is_empty() {
+        if let Ok(n) = digits.parse::<u32>() {
+            if n >= 90 {
+                return Some(n);
+            }
+        }
+    }
+    None
+}
+
+/// Dựng User-Agent Chrome sạch (không chứa `HeadlessChrome/`) tương thích từng nền tảng.
+fn build_clean_headless_user_agent(version: Option<&str>) -> String {
+    let major = extract_chrome_major_version(version).unwrap_or(136);
+    #[cfg(target_os = "macos")]
+    let platform = "Macintosh; Intel Mac OS X 10_15_7";
+    #[cfg(target_os = "windows")]
+    let platform = "Windows NT 10.0; Win64; x64";
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    let platform = "X11; Linux x86_64";
+    format!(
+        "Mozilla/5.0 ({platform}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{major}.0.0.0 Safari/537.36"
+    )
+}
+
 async fn spawn_chrome_with_cdp(
     browser_exe: &Path,
+    browser_version: Option<&str>,
     user_data_dir: &Path,
     mode: BrowserWindowMode,
     mute_audio: bool,
@@ -1585,6 +1682,7 @@ async fn spawn_chrome_with_cdp(
         .arg("--disable-extensions")
         .arg("--disable-default-apps")
         .arg("--disable-sync")
+        .arg("--disable-blink-features=AutomationControlled")
         .arg("--disable-background-timer-throttling")
         .arg("--disable-backgrounding-occluded-windows")
         .arg("--disable-renderer-backgrounding")
@@ -1598,11 +1696,15 @@ async fn spawn_chrome_with_cdp(
     #[cfg(target_os = "linux")]
     cmd.arg("--password-store=basic");
 
+    if mute_audio {
+        cmd.arg("--mute-audio");
+    }
+
     if mode == BrowserWindowMode::HeadlessNew {
-        cmd.arg("--headless=new").arg("--window-size=1440,900");
-        if mute_audio {
-            cmd.arg("--mute-audio");
-        }
+        let clean_ua = build_clean_headless_user_agent(browser_version);
+        cmd.arg("--headless=new")
+            .arg("--window-size=1440,900")
+            .arg(format!("--user-agent={clean_ua}"));
     }
 
     let mut child = cmd.spawn().map_err(|e| {
@@ -1898,5 +2000,27 @@ mod tests {
             BrowserWindowMode::Headed,
             false
         ));
+    }
+
+    #[test]
+    fn builds_clean_headless_user_agent_without_headless_marker() {
+        assert_eq!(
+            extract_chrome_major_version(Some("Google Chrome 159.0.8154.113")),
+            Some(159)
+        );
+        assert_eq!(
+            extract_chrome_major_version(Some("138.0.7204.50")),
+            Some(138)
+        );
+        assert_eq!(extract_chrome_major_version(Some("build 12")), None);
+        assert_eq!(extract_chrome_major_version(None), None);
+
+        let ua = build_clean_headless_user_agent(Some("Google Chrome 159.0.8154.113"));
+        assert!(ua.contains("Chrome/159.0.0.0"));
+        assert!(!ua.to_ascii_lowercase().contains("headless"));
+
+        let fallback_ua = build_clean_headless_user_agent(None);
+        assert!(fallback_ua.contains("Chrome/136.0.0.0"));
+        assert!(!fallback_ua.to_ascii_lowercase().contains("headless"));
     }
 }

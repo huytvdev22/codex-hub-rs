@@ -2536,6 +2536,33 @@ impl BrowserSurfaceHost for HybridDesktopHost {
         Ok(desc)
     }
 
+    async fn acquire_chrome_surface(
+        &self,
+        req: SurfaceAcquireRequest,
+        initial_url: Option<&str>,
+    ) -> Result<AcquiredSurfaceDescriptor, HubError> {
+        let desc = self
+            .chrome
+            .acquire_surface_with_initial_url(req, initial_url)
+            .await?;
+        if let Ok(mut map) = self.surface_backend.lock() {
+            map.insert(desc.surface_id.clone(), false);
+        }
+        Ok(desc)
+    }
+
+    async fn open_chrome_login(
+        &self,
+        provider: ProviderId,
+        profile_id: &str,
+        url: &str,
+    ) -> Result<bool, HubError> {
+        self.chrome
+            .start_managed_login(provider, profile_id, url)
+            .await?;
+        Ok(true)
+    }
+
     async fn release_surface(&self, surface_id: &str, retain: bool) -> Result<(), HubError> {
         let is_wv = self
             .surface_backend
@@ -2565,7 +2592,16 @@ impl BrowserSurfaceHost for HybridDesktopHost {
         if self.uses_webview(provider) {
             self.webview
                 .set_window_mode(provider, profile_id, mode)
-                .await
+                .await?;
+            if mode == BrowserWindowMode::HeadlessNew
+                && self.chrome.has_active_process(provider, profile_id).await
+            {
+                let _ = self
+                    .chrome
+                    .set_window_mode(provider, profile_id, mode)
+                    .await;
+            }
+            Ok(())
         } else {
             self.chrome
                 .set_window_mode(provider, profile_id, mode)
@@ -2627,7 +2663,21 @@ impl ManagedBrowserController for HybridDesktopHost {
         let mut merged = self.chrome.profile_runtime_stats().await;
         let wv_stats = self.webview.profile_runtime_stats().await;
         for (k, v) in wv_stats {
-            merged.insert(k, v);
+            merged
+                .entry(k)
+                .and_modify(|existing| {
+                    existing.active_tabs += v.active_tabs;
+                    existing.in_use_tabs += v.in_use_tabs;
+                    if existing.mode != BrowserWindowMode::Headed
+                        && v.mode == BrowserWindowMode::Headed
+                    {
+                        existing.mode = BrowserWindowMode::Headed;
+                    }
+                    if existing.pid.is_none() {
+                        existing.pid = v.pid;
+                    }
+                })
+                .or_insert(v);
         }
         merged
     }

@@ -655,6 +655,9 @@ pub struct WebTurnEngine {
     limit_providers: Mutex<HashMap<ProviderId, Arc<dyn UsageLimitProvider>>>,
     image_providers: Mutex<HashMap<ProviderId, Arc<dyn ImageGenerationProvider>>>,
     speech_providers: Mutex<HashMap<ProviderId, Arc<dyn SpeechSynthesisProvider>>>,
+    /// Cooldown in-memory cho profile chưa đăng nhập Chrome dùng riêng cho AI Studio TTS
+    /// (tránh đánh dấu `signed_out` lên WKWebView nhưng cũng không lặp lại mở Chrome mỗi lượt).
+    chrome_tts_unauth_until: Mutex<HashMap<(ProviderId, String), u64>>,
 }
 
 fn is_captcha_or_verification_challenge(message: &str) -> bool {
@@ -769,6 +772,9 @@ async fn sleep_cancel_aware(delay_ms: u64, cancel_rx: &mut watch::Receiver<bool>
     }
 }
 
+/// Thời gian backoff in-memory (15 phút) cho profile chưa đăng nhập Chrome TTS.
+const CHROME_TTS_UNAUTH_COOLDOWN_MS: u64 = 15 * 60 * 1_000;
+
 /// Thời gian cache mặc định cho lượt quét `/usage` (15 phút) tránh chạm cảnh báo *unusual traffic*.
 pub const DEFAULT_LIMITS_REFRESH_COOLDOWN_MS: u64 = 15 * 60 * 1_000;
 /// Thời gian backoff dài hơn (30 phút) nếu lần quét trước gặp cảnh báo *unusual traffic* / *not a robot*.
@@ -817,6 +823,7 @@ impl WebTurnEngine {
             limit_providers: Mutex::new(HashMap::new()),
             image_providers: Mutex::new(HashMap::new()),
             speech_providers: Mutex::new(HashMap::new()),
+            chrome_tts_unauth_until: Mutex::new(HashMap::new()),
         }
     }
 
@@ -929,29 +936,75 @@ impl WebTurnEngine {
         }
     }
 
-    /// Thực thi yêu cầu tạo / chỉnh sửa ảnh kèm profile failover.
+    /// Thực thi yêu cầu tạo / chỉnh sửa ảnh kèm profile failover, live turn trên Dashboard và Diagnostics.
     pub async fn generate_image(
         &self,
         provider: ProviderId,
         input: ImageTurnInput,
     ) -> Result<ImageTurnOutput, HubError> {
+        self.generate_image_with_client(provider, input, TurnClientType::Api)
+            .await
+    }
+
+    /// Thực thi yêu cầu tạo / chỉnh sửa ảnh với thông tin nguồn gọi (`api` / `assistant` / `codex`).
+    pub async fn generate_image_with_client(
+        &self,
+        provider: ProviderId,
+        input: ImageTurnInput,
+        client_type: TurnClientType,
+    ) -> Result<ImageTurnOutput, HubError> {
+        let turn_id = format!("img_{}", Uuid::new_v4());
+        let started_at = Instant::now();
+        let model_slug = input
+            .model_slug
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "image".to_string());
+        let prompt_preview = preview_text(&input.prompt, 400);
+
         if self.is_draining() {
-            return Err(HubError::Upstream(
+            let err = HubError::Upstream(
                 "Gateway đang ở chế độ drain (tạm ngừng nhận yêu cầu mới).".to_string(),
-            ));
+            );
+            self.record_media_failure(
+                &turn_id,
+                provider,
+                input.profile_id.as_deref().unwrap_or("none"),
+                &model_slug,
+                "image",
+                started_at.elapsed().as_millis() as u64,
+                &err,
+                Some(&prompt_preview),
+                &[],
+            );
+            return Err(err);
         }
-        let adapter = self
+        let adapter = match self
             .image_providers
             .lock()
             .ok()
             .and_then(|m| m.get(&provider).cloned())
-            .ok_or_else(|| {
-                HubError::InvalidRequest(format!(
+        {
+            Some(a) => a,
+            None => {
+                let err = HubError::InvalidRequest(format!(
                     "Provider '{}' chưa đăng ký ImageGenerationProvider.",
                     provider.as_slug()
-                ))
-            })?;
-        let model_slug = input.model_slug.as_deref().unwrap_or("image");
+                ));
+                self.record_media_failure(
+                    &turn_id,
+                    provider,
+                    input.profile_id.as_deref().unwrap_or("none"),
+                    &model_slug,
+                    "image",
+                    started_at.elapsed().as_millis() as u64,
+                    &err,
+                    Some(&prompt_preview),
+                    &[],
+                );
+                return Err(err);
+            }
+        };
         let image_excluded: HashSet<String> = self
             .failover
             .profiles()
@@ -962,42 +1015,115 @@ impl WebTurnEngine {
             .map(|p| p.id)
             .collect();
         let mut profile_id = if input.profile_id.is_some() {
-            self.pick_profile(provider, model_slug, input.profile_id.as_deref(), None)?
+            match self.pick_profile(provider, &model_slug, input.profile_id.as_deref(), None) {
+                Ok(pid) => pid,
+                Err(err) => {
+                    self.record_media_failure(
+                        &turn_id,
+                        provider,
+                        input.profile_id.as_deref().unwrap_or("none"),
+                        &model_slug,
+                        "image",
+                        started_at.elapsed().as_millis() as u64,
+                        &err,
+                        Some(&prompt_preview),
+                        &[],
+                    );
+                    return Err(err);
+                }
+            }
         } else {
-            let resolution = self.failover.resolve_initial_profile_excluding(
+            let resolution = match self.failover.resolve_initial_profile_excluding(
                 provider,
-                model_slug,
+                &model_slug,
                 None,
                 None,
                 &image_excluded,
                 unix_now_ms(),
-            )?;
-            resolution.profile_id.ok_or_else(|| {
-                let message = if !image_excluded.is_empty() {
-                    format!(
-                        "Không có tài khoản {provider} nào đang bật tạo ảnh khả dụng (tài khoản Free đang tắt tạo ảnh hoặc đang tạm dừng/cooldown)."
-                    )
-                } else {
-                    format!(
-                        "Chưa có profile {provider} khả dụng (chưa đăng nhập, đang Paused hoặc đang cooldown). Hãy chạy: codex-hub profiles login {} main",
-                        provider.as_slug()
-                    )
-                };
-                HubError::AuthRequired {
-                    provider,
-                    profile_id: "none".to_string(),
-                    message,
+            ) {
+                Ok(res) => res,
+                Err(err) => {
+                    self.record_media_failure(
+                        &turn_id,
+                        provider,
+                        "none",
+                        &model_slug,
+                        "image",
+                        started_at.elapsed().as_millis() as u64,
+                        &err,
+                        Some(&prompt_preview),
+                        &[],
+                    );
+                    return Err(err);
                 }
-            })?
+            };
+            match resolution.profile_id {
+                Some(pid) => pid,
+                None => {
+                    let message = if !image_excluded.is_empty() {
+                        format!(
+                            "Không có tài khoản {provider} nào đang bật tạo ảnh khả dụng (tài khoản Free đang tắt tạo ảnh hoặc đang tạm dừng/cooldown)."
+                        )
+                    } else {
+                        format!(
+                            "Chưa có profile {provider} khả dụng (chưa đăng nhập, đang Paused hoặc đang cooldown). Hãy chạy: codex-hub profiles login {} main",
+                            provider.as_slug()
+                        )
+                    };
+                    let err = HubError::AuthRequired {
+                        provider,
+                        profile_id: "none".to_string(),
+                        message,
+                    };
+                    self.record_media_failure(
+                        &turn_id,
+                        provider,
+                        "none",
+                        &model_slug,
+                        "image",
+                        started_at.elapsed().as_millis() as u64,
+                        &err,
+                        Some(&prompt_preview),
+                        &[],
+                    );
+                    return Err(err);
+                }
+            }
         };
+
+        let (cancel_tx, mut cancel_rx) = watch::channel(false);
+        {
+            let mut map = self
+                .active_turns
+                .lock()
+                .map_err(|_| HubError::Internal("Mutex active_turns bị poison".into()))?;
+            map.insert(turn_id.clone(), cancel_tx);
+        }
+        let _turn_guard = ActiveTurnGuard {
+            turn_id: turn_id.clone(),
+            turns: Arc::clone(&self.active_turns),
+            live_turns: Arc::clone(&self.live_turns),
+            live_turn_tx: self.live_turn_tx.clone(),
+        };
+        self.register_live_turn(
+            &turn_id,
+            provider,
+            &profile_id,
+            &model_slug,
+            client_type,
+            started_at,
+        );
+
         let mut tried = if input.profile_id.is_none() {
             image_excluded
         } else {
             HashSet::new()
         };
-        for _ in 0..=self.config.max_failover_hops {
+        let mut attempts: Vec<TurnTraceAttempt> = Vec::new();
+        for hop in 0..=self.config.max_failover_hops {
             tried.insert(profile_id.clone());
-            let surface = self
+            self.update_live_turn_phase(&turn_id, LiveTurnPhase::Acquiring);
+            let surface = match self
                 .host
                 .acquire_surface(SurfaceAcquireRequest {
                     provider,
@@ -1006,8 +1132,55 @@ impl WebTurnEngine {
                     existing_conversation_id: None,
                     mode: self.window_mode(),
                 })
-                .await?;
-            let res = adapter.generate_image(&surface, input.clone()).await;
+                .await
+            {
+                Ok(s) => s,
+                Err(err) => {
+                    attempts.push(TurnTraceAttempt {
+                        attempt: (hop + 1) as u8,
+                        profile_id: profile_id.clone(),
+                        outcome: "error".into(),
+                        error_code: None,
+                        extraction_source: None,
+                        message: Some(preview_text(&err.to_string(), 300)),
+                        elapsed_ms: started_at.elapsed().as_millis() as u64,
+                    });
+                    self.record_media_failure(
+                        &turn_id,
+                        provider,
+                        &profile_id,
+                        &model_slug,
+                        "image",
+                        started_at.elapsed().as_millis() as u64,
+                        &err,
+                        Some(&prompt_preview),
+                        &attempts,
+                    );
+                    return Err(err);
+                }
+            };
+            self.update_live_turn_acquire_ms(&turn_id, surface.acquire_ms);
+            let phase_sink: Arc<dyn TurnPhaseSink> = Arc::new(EnginePhaseSink {
+                turn_id: turn_id.clone(),
+                live_turns: Arc::clone(&self.live_turns),
+                live_turn_tx: self.live_turn_tx.clone(),
+            });
+            let attempt_started = Instant::now();
+            let res = {
+                let fut =
+                    adapter.generate_image_with_sink(&surface, input.clone(), Some(phase_sink));
+                tokio::pin!(fut);
+                tokio::select! {
+                    r = &mut fut => r,
+                    changed = cancel_rx.changed() => {
+                        if changed.is_ok() && *cancel_rx.borrow() {
+                            Err(HubError::Upstream("Lượt tạo ảnh đã bị hủy theo yêu cầu.".into()))
+                        } else {
+                            fut.await
+                        }
+                    }
+                }
+            };
             let release_dirty = res.as_ref().is_err_and(|err| {
                 is_retryable_image_failover_error(err)
                     || matches!(err, HubError::BrowserHardTimeout { .. })
@@ -1016,30 +1189,98 @@ impl WebTurnEngine {
                 .host
                 .release_surface(&surface.surface_id, release_dirty)
                 .await;
+            let total_ms = started_at.elapsed().as_millis() as u64;
             match res {
                 Ok(out) => {
+                    if let Ok(mut map) = self.chrome_tts_unauth_until.lock() {
+                        map.remove(&(provider, profile_id.clone()));
+                    }
+                    attempts.push(TurnTraceAttempt {
+                        attempt: (hop + 1) as u8,
+                        profile_id: profile_id.clone(),
+                        outcome: "ok".into(),
+                        error_code: None,
+                        extraction_source: Some("gemini-image".into()),
+                        message: None,
+                        elapsed_ms: attempt_started.elapsed().as_millis() as u64,
+                    });
                     let _ = self.telemetry.record_image_usage(provider, 1);
+                    let summary = format!(
+                        "Tạo ảnh thành công: {} · {} bytes · {}x{} · refs={}",
+                        out.mime_type,
+                        out.bytes.len(),
+                        out.width
+                            .map(|w| w.to_string())
+                            .unwrap_or_else(|| "?".into()),
+                        out.height
+                            .map(|h| h.to_string())
+                            .unwrap_or_else(|| "?".into()),
+                        input.reference_images.len(),
+                    );
+                    self.record_media_success(
+                        &turn_id,
+                        provider,
+                        &profile_id,
+                        &model_slug,
+                        "image",
+                        "gemini-image",
+                        surface.acquire_ms,
+                        total_ms,
+                        &summary,
+                        Some(&prompt_preview),
+                        &attempts,
+                    );
                     return Ok(out);
                 }
                 Err(err) if err.triggers_profile_failover() => {
+                    attempts.push(TurnTraceAttempt {
+                        attempt: (hop + 1) as u8,
+                        profile_id: profile_id.clone(),
+                        outcome: "failover".into(),
+                        error_code: None,
+                        extraction_source: None,
+                        message: Some(preview_text(&err.to_string(), 300)),
+                        elapsed_ms: attempt_started.elapsed().as_millis() as u64,
+                    });
                     if let Some(next_id) = self.resolve_failover_after_error(
                         provider,
                         &profile_id,
-                        input.model_slug.as_deref().unwrap_or("image"),
+                        &model_slug,
                         &err,
                         &tried,
                     ) {
                         profile_id = next_id;
+                        self.update_live_turn_profile(&turn_id, &profile_id);
                         continue;
                     }
+                    self.record_media_failure(
+                        &turn_id,
+                        provider,
+                        &profile_id,
+                        &model_slug,
+                        "image",
+                        total_ms,
+                        &err,
+                        Some(&prompt_preview),
+                        &attempts,
+                    );
                     return Err(err);
                 }
                 Err(err)
                     if input.profile_id.is_none() && is_retryable_image_failover_error(&err) =>
                 {
+                    attempts.push(TurnTraceAttempt {
+                        attempt: (hop + 1) as u8,
+                        profile_id: profile_id.clone(),
+                        outcome: "retry_failover".into(),
+                        error_code: None,
+                        extraction_source: None,
+                        message: Some(preview_text(&err.to_string(), 300)),
+                        elapsed_ms: attempt_started.elapsed().as_millis() as u64,
+                    });
                     if let Ok(resolution) = self.failover.resolve_initial_profile_excluding(
                         provider,
-                        model_slug,
+                        &model_slug,
                         None,
                         None,
                         &tried,
@@ -1054,17 +1295,63 @@ impl WebTurnEngine {
                                 preview_text(&err.to_string(), 160),
                             );
                             profile_id = next_id;
+                            self.update_live_turn_profile(&turn_id, &profile_id);
                             continue;
                         }
                     }
+                    self.record_media_failure(
+                        &turn_id,
+                        provider,
+                        &profile_id,
+                        &model_slug,
+                        "image",
+                        total_ms,
+                        &err,
+                        Some(&prompt_preview),
+                        &attempts,
+                    );
                     return Err(err);
                 }
-                Err(err) => return Err(err),
+                Err(err) => {
+                    attempts.push(TurnTraceAttempt {
+                        attempt: (hop + 1) as u8,
+                        profile_id: profile_id.clone(),
+                        outcome: "error".into(),
+                        error_code: None,
+                        extraction_source: None,
+                        message: Some(preview_text(&err.to_string(), 300)),
+                        elapsed_ms: attempt_started.elapsed().as_millis() as u64,
+                    });
+                    self.record_media_failure(
+                        &turn_id,
+                        provider,
+                        &profile_id,
+                        &model_slug,
+                        "image",
+                        total_ms,
+                        &err,
+                        Some(&prompt_preview),
+                        &attempts,
+                    );
+                    return Err(err);
+                }
             }
         }
-        Err(HubError::Upstream(
+        let err = HubError::Upstream(
             "Không hoàn tất được yêu cầu tạo ảnh sau khi thử hết profile.".to_string(),
-        ))
+        );
+        self.record_media_failure(
+            &turn_id,
+            provider,
+            &profile_id,
+            &model_slug,
+            "image",
+            started_at.elapsed().as_millis() as u64,
+            &err,
+            Some(&prompt_preview),
+            &attempts,
+        );
+        Err(err)
     }
 
     /// Thực thi tổng hợp giọng nói TTS (không khóa toàn cục, cho phép song song qua slot pool của adapter).
@@ -1074,65 +1361,479 @@ impl WebTurnEngine {
         input: SpeechTurnInput,
         explicit_profile_id: Option<&str>,
     ) -> Result<SpeechTurnOutput, HubError> {
+        self.synthesize_speech_with_client(
+            provider,
+            input,
+            explicit_profile_id,
+            TurnClientType::Api,
+        )
+        .await
+    }
+
+    /// Thực thi tổng hợp giọng nói TTS kèm live turn trên Dashboard, hủy lượt và Diagnostics đầy đủ.
+    pub async fn synthesize_speech_with_client(
+        &self,
+        provider: ProviderId,
+        input: SpeechTurnInput,
+        explicit_profile_id: Option<&str>,
+        client_type: TurnClientType,
+    ) -> Result<SpeechTurnOutput, HubError> {
+        let turn_id = format!("tts_{}", Uuid::new_v4());
+        let started_at = Instant::now();
+        let model_slug = if input.model_slug.trim().is_empty() {
+            "gemini-2.5-pro-preview-tts".to_string()
+        } else {
+            input.model_slug.trim().to_string()
+        };
+        let char_count = input.text.chars().count();
+        let prompt_preview = preview_text(&input.text, 400);
+
         if self.is_draining() {
-            return Err(HubError::Upstream(
+            let err = HubError::Upstream(
                 "Gateway đang ở chế độ drain (tạm ngừng nhận yêu cầu mới).".to_string(),
-            ));
+            );
+            self.record_media_failure(
+                &turn_id,
+                provider,
+                explicit_profile_id.unwrap_or("none"),
+                &model_slug,
+                "speech",
+                started_at.elapsed().as_millis() as u64,
+                &err,
+                Some(&prompt_preview),
+                &[],
+            );
+            return Err(err);
         }
-        let adapter = self
+        let adapter = match self
             .speech_providers
             .lock()
             .ok()
             .and_then(|m| m.get(&provider).cloned())
-            .ok_or_else(|| {
-                HubError::InvalidRequest(format!(
+        {
+            Some(a) => a,
+            None => {
+                let err = HubError::InvalidRequest(format!(
                     "Provider '{}' chưa đăng ký SpeechSynthesisProvider.",
                     provider.as_slug()
-                ))
-            })?;
-        let mut profile_id =
-            self.pick_profile(provider, &input.model_slug, explicit_profile_id, None)?;
-        let mut tried = HashSet::new();
-        for _ in 0..=self.config.max_failover_hops {
-            tried.insert(profile_id.clone());
-            let surface = self
-                .host
-                .acquire_surface(SurfaceAcquireRequest {
+                ));
+                self.record_media_failure(
+                    &turn_id,
                     provider,
-                    profile_id: profile_id.clone(),
-                    conversation_key: None,
-                    existing_conversation_id: None,
-                    mode: self.window_mode(),
+                    explicit_profile_id.unwrap_or("none"),
+                    &model_slug,
+                    "speech",
+                    started_at.elapsed().as_millis() as u64,
+                    &err,
+                    Some(&prompt_preview),
+                    &[],
+                );
+                return Err(err);
+            }
+        };
+        let mut profile_id = if explicit_profile_id.is_some() {
+            match self.pick_profile(provider, &model_slug, explicit_profile_id, None) {
+                Ok(pid) => pid,
+                Err(err) => {
+                    self.record_media_failure(
+                        &turn_id,
+                        provider,
+                        explicit_profile_id.unwrap_or("none"),
+                        &model_slug,
+                        "speech",
+                        started_at.elapsed().as_millis() as u64,
+                        &err,
+                        Some(&prompt_preview),
+                        &[],
+                    );
+                    return Err(err);
+                }
+            }
+        } else {
+            let now_ms = unix_now_ms();
+            let unauth_excluded: HashSet<String> = self
+                .chrome_tts_unauth_until
+                .lock()
+                .map(|mut map| {
+                    map.retain(|_, until| *until > now_ms);
+                    map.keys()
+                        .filter(|(p, _)| *p == provider)
+                        .map(|(_, pid)| pid.clone())
+                        .collect()
                 })
-                .await?;
-            let res = adapter.synthesize_speech(&surface, input.clone()).await;
-            let _ = self.host.release_surface(&surface.surface_id, false).await;
+                .unwrap_or_default();
+            let candidate = if !unauth_excluded.is_empty() {
+                self.failover
+                    .resolve_initial_profile_excluding(
+                        provider,
+                        &model_slug,
+                        None,
+                        None,
+                        &unauth_excluded,
+                        now_ms,
+                    )
+                    .ok()
+                    .and_then(|res| res.profile_id)
+            } else {
+                None
+            };
+            match candidate {
+                Some(pid) => pid,
+                None => match self.pick_profile(provider, &model_slug, None, None) {
+                    Ok(pid) => pid,
+                    Err(err) => {
+                        self.record_media_failure(
+                            &turn_id,
+                            provider,
+                            "none",
+                            &model_slug,
+                            "speech",
+                            started_at.elapsed().as_millis() as u64,
+                            &err,
+                            Some(&prompt_preview),
+                            &[],
+                        );
+                        return Err(err);
+                    }
+                },
+            }
+        };
+
+        let (cancel_tx, mut cancel_rx) = watch::channel(false);
+        {
+            let mut map = self
+                .active_turns
+                .lock()
+                .map_err(|_| HubError::Internal("Mutex active_turns bị poison".into()))?;
+            map.insert(turn_id.clone(), cancel_tx);
+        }
+        let _turn_guard = ActiveTurnGuard {
+            turn_id: turn_id.clone(),
+            turns: Arc::clone(&self.active_turns),
+            live_turns: Arc::clone(&self.live_turns),
+            live_turn_tx: self.live_turn_tx.clone(),
+        };
+        self.register_live_turn(
+            &turn_id,
+            provider,
+            &profile_id,
+            &model_slug,
+            client_type,
+            started_at,
+        );
+
+        let mut tried = HashSet::new();
+        let mut attempts: Vec<TurnTraceAttempt> = Vec::new();
+        for hop in 0..=self.config.max_failover_hops {
+            tried.insert(profile_id.clone());
+            self.update_live_turn_phase(&turn_id, LiveTurnPhase::Acquiring);
+            let clean_tts_model = model_slug
+                .strip_prefix("ai-studio/")
+                .unwrap_or(&model_slug)
+                .trim();
+            let tts_model_param =
+                if clean_tts_model.is_empty() || clean_tts_model.eq_ignore_ascii_case("auto") {
+                    "gemini-2.5-pro-preview-tts"
+                } else {
+                    clean_tts_model
+                };
+            let speech_initial_url =
+                format!("https://aistudio.google.com/generate-speech?model={tts_model_param}");
+            let surface = match self
+                .host
+                .acquire_chrome_surface(
+                    SurfaceAcquireRequest {
+                        provider,
+                        profile_id: profile_id.clone(),
+                        conversation_key: Some("ai-studio-speech".to_string()),
+                        existing_conversation_id: None,
+                        mode: self.window_mode(),
+                    },
+                    Some(&speech_initial_url),
+                )
+                .await
+            {
+                Ok(s) => s,
+                Err(err) => {
+                    attempts.push(TurnTraceAttempt {
+                        attempt: (hop + 1) as u8,
+                        profile_id: profile_id.clone(),
+                        outcome: "error".into(),
+                        error_code: None,
+                        extraction_source: None,
+                        message: Some(preview_text(&err.to_string(), 300)),
+                        elapsed_ms: started_at.elapsed().as_millis() as u64,
+                    });
+                    self.record_media_failure(
+                        &turn_id,
+                        provider,
+                        &profile_id,
+                        &model_slug,
+                        "speech",
+                        started_at.elapsed().as_millis() as u64,
+                        &err,
+                        Some(&prompt_preview),
+                        &attempts,
+                    );
+                    return Err(err);
+                }
+            };
+            self.update_live_turn_acquire_ms(&turn_id, surface.acquire_ms);
+            let phase_sink: Arc<dyn TurnPhaseSink> = Arc::new(EnginePhaseSink {
+                turn_id: turn_id.clone(),
+                live_turns: Arc::clone(&self.live_turns),
+                live_turn_tx: self.live_turn_tx.clone(),
+            });
+            let attempt_started = Instant::now();
+            let res = {
+                let fut =
+                    adapter.synthesize_speech_with_sink(&surface, input.clone(), Some(phase_sink));
+                tokio::pin!(fut);
+                tokio::select! {
+                    r = &mut fut => r,
+                    changed = cancel_rx.changed() => {
+                        if changed.is_ok() && *cancel_rx.borrow() {
+                            Err(HubError::Upstream("Lượt tổng hợp giọng nói đã bị hủy theo yêu cầu.".into()))
+                        } else {
+                            fut.await
+                        }
+                    }
+                }
+            };
+            let retain = res.is_ok();
+            let _ = self.host.release_surface(&surface.surface_id, retain).await;
+            let total_ms = started_at.elapsed().as_millis() as u64;
             match res {
                 Ok(out) => {
-                    let _ = self
-                        .telemetry
-                        .record_tts_usage(provider, input.text.chars().count() as u64);
+                    if let Ok(mut map) = self.chrome_tts_unauth_until.lock() {
+                        map.remove(&(provider, profile_id.clone()));
+                    }
+                    attempts.push(TurnTraceAttempt {
+                        attempt: (hop + 1) as u8,
+                        profile_id: profile_id.clone(),
+                        outcome: "ok".into(),
+                        error_code: None,
+                        extraction_source: Some("ai-studio-tts".into()),
+                        message: None,
+                        elapsed_ms: attempt_started.elapsed().as_millis() as u64,
+                    });
+                    let _ = self.telemetry.record_tts_usage(provider, char_count as u64);
+                    let summary = format!(
+                        "Tổng hợp giọng nói thành công: {} · {} bytes · {} ký tự · speakers={}",
+                        out.mime_type,
+                        out.audio_bytes.len(),
+                        char_count,
+                        input.speakers.len(),
+                    );
+                    self.record_media_success(
+                        &turn_id,
+                        provider,
+                        &profile_id,
+                        &model_slug,
+                        "speech",
+                        "ai-studio-tts",
+                        surface.acquire_ms,
+                        total_ms,
+                        &summary,
+                        Some(&prompt_preview),
+                        &attempts,
+                    );
                     return Ok(out);
                 }
+                Err(HubError::AuthRequired {
+                    provider: err_provider,
+                    profile_id: err_profile,
+                    message,
+                }) => {
+                    attempts.push(TurnTraceAttempt {
+                        attempt: (hop + 1) as u8,
+                        profile_id: profile_id.clone(),
+                        outcome: "auth_required".into(),
+                        error_code: None,
+                        extraction_source: None,
+                        message: Some(preview_text(&message, 300)),
+                        elapsed_ms: attempt_started.elapsed().as_millis() as u64,
+                    });
+                    // KHÔNG gọi resolve_failover_after_error để tránh đánh dấu signed_out lên profile WKWebView.
+                    if let Ok(mut map) = self.chrome_tts_unauth_until.lock() {
+                        map.insert(
+                            (provider, profile_id.clone()),
+                            unix_now_ms().saturating_add(CHROME_TTS_UNAUTH_COOLDOWN_MS),
+                        );
+                    }
+                    if explicit_profile_id.is_none() {
+                        if let Ok(resolution) = self.failover.resolve_initial_profile_excluding(
+                            provider,
+                            &model_slug,
+                            None,
+                            None,
+                            &tried,
+                            unix_now_ms(),
+                        ) {
+                            if let Some(next_id) = resolution.profile_id {
+                                profile_id = next_id;
+                                self.update_live_turn_profile(&turn_id, &profile_id);
+                                continue;
+                            }
+                        }
+                    }
+                    let opened_login = self
+                        .host
+                        .open_chrome_login(
+                            err_provider,
+                            &err_profile,
+                            "https://aistudio.google.com/generate-speech",
+                        )
+                        .await
+                        .unwrap_or(false);
+                    let friendly_msg = if opened_login {
+                        format!(
+                            "Chrome dùng cho AI Studio TTS (profile '{err_profile}') chưa đăng nhập Google. Đã tự động đóng Chrome CDP và mở cửa sổ Chrome sạch (không bật remote debugging) — hãy đăng nhập Google trên cửa sổ Chrome đó, rồi đóng Chrome (Cmd+Q) hoặc bấm 'Hoàn tất' trong Codex Hub và chạy lại. Chi tiết: {message}"
+                        )
+                    } else {
+                        format!(
+                            "Chrome dùng cho AI Studio TTS (profile '{err_profile}') chưa đăng nhập Google. Cửa sổ Chrome đang mở sẵn — hãy đăng nhập trực tiếp trên cửa sổ Chrome đó (chỉ cần 1 lần, phiên sẽ tự lưu) rồi thử lại. Chi tiết: {message}"
+                        )
+                    };
+                    let friendly_err = HubError::AuthRequired {
+                        provider: err_provider,
+                        profile_id: err_profile.clone(),
+                        message: friendly_msg,
+                    };
+                    self.record_media_failure(
+                        &turn_id,
+                        provider,
+                        &profile_id,
+                        &model_slug,
+                        "speech",
+                        total_ms,
+                        &friendly_err,
+                        Some(&prompt_preview),
+                        &attempts,
+                    );
+                    return Err(friendly_err);
+                }
                 Err(err) if err.triggers_profile_failover() => {
+                    attempts.push(TurnTraceAttempt {
+                        attempt: (hop + 1) as u8,
+                        profile_id: profile_id.clone(),
+                        outcome: "failover".into(),
+                        error_code: None,
+                        extraction_source: None,
+                        message: Some(preview_text(&err.to_string(), 300)),
+                        elapsed_ms: attempt_started.elapsed().as_millis() as u64,
+                    });
                     if let Some(next_id) = self.resolve_failover_after_error(
                         provider,
                         &profile_id,
-                        &input.model_slug,
+                        &model_slug,
                         &err,
                         &tried,
                     ) {
                         profile_id = next_id;
+                        self.update_live_turn_profile(&turn_id, &profile_id);
                         continue;
                     }
+                    self.record_media_failure(
+                        &turn_id,
+                        provider,
+                        &profile_id,
+                        &model_slug,
+                        "speech",
+                        total_ms,
+                        &err,
+                        Some(&prompt_preview),
+                        &attempts,
+                    );
                     return Err(err);
                 }
-                Err(err) => return Err(err),
+                Err(err)
+                    if explicit_profile_id.is_none()
+                        && is_retryable_speech_failover_error(&err) =>
+                {
+                    attempts.push(TurnTraceAttempt {
+                        attempt: (hop + 1) as u8,
+                        profile_id: profile_id.clone(),
+                        outcome: "retry_failover".into(),
+                        error_code: None,
+                        extraction_source: None,
+                        message: Some(preview_text(&err.to_string(), 300)),
+                        elapsed_ms: attempt_started.elapsed().as_millis() as u64,
+                    });
+                    if let Ok(resolution) = self.failover.resolve_initial_profile_excluding(
+                        provider,
+                        &model_slug,
+                        None,
+                        None,
+                        &tried,
+                        unix_now_ms(),
+                    ) {
+                        if let Some(next_id) = resolution.profile_id {
+                            eprintln!(
+                                "[hub-turn-engine][speech] failover sau lỗi tạm trên {}/{}: chuyển sang {} (err={})",
+                                provider.as_slug(),
+                                profile_id,
+                                next_id,
+                                preview_text(&err.to_string(), 160),
+                            );
+                            profile_id = next_id;
+                            self.update_live_turn_profile(&turn_id, &profile_id);
+                            continue;
+                        }
+                    }
+                    self.record_media_failure(
+                        &turn_id,
+                        provider,
+                        &profile_id,
+                        &model_slug,
+                        "speech",
+                        total_ms,
+                        &err,
+                        Some(&prompt_preview),
+                        &attempts,
+                    );
+                    return Err(err);
+                }
+                Err(err) => {
+                    attempts.push(TurnTraceAttempt {
+                        attempt: (hop + 1) as u8,
+                        profile_id: profile_id.clone(),
+                        outcome: "error".into(),
+                        error_code: None,
+                        extraction_source: None,
+                        message: Some(preview_text(&err.to_string(), 300)),
+                        elapsed_ms: attempt_started.elapsed().as_millis() as u64,
+                    });
+                    self.record_media_failure(
+                        &turn_id,
+                        provider,
+                        &profile_id,
+                        &model_slug,
+                        "speech",
+                        total_ms,
+                        &err,
+                        Some(&prompt_preview),
+                        &attempts,
+                    );
+                    return Err(err);
+                }
             }
         }
-        Err(HubError::Upstream(
+        let err = HubError::Upstream(
             "Không hoàn tất được yêu cầu TTS sau khi thử hết profile.".to_string(),
-        ))
+        );
+        self.record_media_failure(
+            &turn_id,
+            provider,
+            &profile_id,
+            &model_slug,
+            "speech",
+            started_at.elapsed().as_millis() as u64,
+            &err,
+            Some(&prompt_preview),
+            &attempts,
+        );
+        Err(err)
     }
 
     fn resolve_failover_after_error(
@@ -2014,9 +2715,23 @@ impl WebTurnEngine {
         status_tx: Option<mpsc::Sender<TurnStatusEvent>>,
     ) -> Result<TurnOutcome, HubError> {
         if self.is_draining() {
-            return Err(HubError::Upstream(
+            let (provider, model_slug) = ProviderId::from_model_identifier(&req.normalized.model);
+            let err = HubError::Upstream(
                 "Gateway đang ở chế độ drain, tạm ngừng nhận turn mới".to_string(),
-            ));
+            );
+            self.record_failure(
+                &req.turn_id,
+                provider,
+                req.explicit_profile_id.as_deref().unwrap_or("none"),
+                &model_slug,
+                0,
+                &err,
+                req.normalized.thread_id.as_deref(),
+                None,
+                None,
+                Some("gateway_draining"),
+            );
+            return Err(err);
         }
 
         let turn_start = Instant::now();
@@ -2064,21 +2779,50 @@ impl WebTurnEngine {
             }
         }
         if !self.catalog.is_provider_enabled(provider)? {
-            return Err(HubError::InvalidRequest(format!(
+            let err = HubError::InvalidRequest(format!(
                 "Provider '{provider}' đang bị tắt trong cấu hình models."
-            )));
+            ));
+            self.record_failure(
+                &req.turn_id,
+                provider,
+                req.explicit_profile_id.as_deref().unwrap_or("none"),
+                &model_slug,
+                turn_start.elapsed().as_millis() as u64,
+                &err,
+                req.normalized.thread_id.as_deref(),
+                None,
+                None,
+                Some("provider_disabled"),
+            );
+            return Err(err);
         }
 
-        let adapter = self
+        let adapter = match self
             .text_providers
             .lock()
             .ok()
             .and_then(|m| m.get(&provider).cloned())
-            .ok_or_else(|| {
-                HubError::InvalidRequest(format!(
+        {
+            Some(a) => a,
+            None => {
+                let err = HubError::InvalidRequest(format!(
                     "Provider '{provider}' chưa được đăng ký adapter trong phiên hiện tại."
-                ))
-            })?;
+                ));
+                self.record_failure(
+                    &req.turn_id,
+                    provider,
+                    req.explicit_profile_id.as_deref().unwrap_or("none"),
+                    &model_slug,
+                    turn_start.elapsed().as_millis() as u64,
+                    &err,
+                    req.normalized.thread_id.as_deref(),
+                    None,
+                    None,
+                    Some("adapter_missing"),
+                );
+                return Err(err);
+            }
+        };
 
         let catalog_entry =
             self.catalog
@@ -2127,14 +2871,14 @@ impl WebTurnEngine {
             &model_slug,
             effective_effort.as_deref(),
         );
-        let mut profile_id = if exec_opts.prefer_idle_profile {
+        let mut profile_id = match if exec_opts.prefer_idle_profile {
             self.pick_profile_for_model_preferring_idle(
                 provider,
                 &model_slug,
                 req.explicit_profile_id.as_deref(),
                 sticky_profile,
                 preferred_profiles.as_ref(),
-            )?
+            )
         } else {
             self.pick_profile_for_model(
                 provider,
@@ -2142,7 +2886,24 @@ impl WebTurnEngine {
                 req.explicit_profile_id.as_deref(),
                 sticky_profile,
                 preferred_profiles.as_ref(),
-            )?
+            )
+        } {
+            Ok(pid) => pid,
+            Err(err) => {
+                self.record_failure(
+                    &req.turn_id,
+                    provider,
+                    req.explicit_profile_id.as_deref().unwrap_or("none"),
+                    &model_slug,
+                    turn_start.elapsed().as_millis() as u64,
+                    &err,
+                    conv_key.as_deref(),
+                    None,
+                    None,
+                    Some("no_profile_available"),
+                );
+                return Err(err);
+            }
         };
         self.register_live_turn(
             &req.turn_id,
@@ -3946,9 +4707,22 @@ impl WebTurnEngine {
             break;
         }
 
-        Err(HubError::Upstream(
+        let err = HubError::Upstream(
             "Không hoàn tất được lượt chạy sau khi đã thử hết profile dự phòng".to_string(),
-        ))
+        );
+        self.record_failure(
+            &req.turn_id,
+            provider,
+            &profile_id,
+            &model_slug,
+            turn_start.elapsed().as_millis() as u64,
+            &err,
+            conv_key.as_deref(),
+            None,
+            None,
+            Some("failover_exhausted"),
+        );
+        Err(err)
     }
 
     fn profile_semaphore(
@@ -4107,6 +4881,223 @@ impl WebTurnEngine {
                 total_ms: Some(breakdown.total_turn_ms),
                 extraction_source: Some(extraction_source.to_string()),
                 has_envelope: Some(has_envelope),
+            });
+    }
+
+    /// Ghi lỗi pre-flight / validation từ tầng HTTP API vào Diagnostics (`response-parse.jsonl`).
+    pub fn record_preflight_diagnostic(
+        &self,
+        provider: ProviderId,
+        profile_id: Option<&str>,
+        model_slug: &str,
+        category: &str,
+        message: &str,
+    ) {
+        let now_ms = unix_now_ms();
+        let pid = profile_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("none");
+        let slug = if model_slug.trim().is_empty() {
+            "unknown"
+        } else {
+            model_slug.trim()
+        };
+        let trace_id = format!("pre_{}", Uuid::new_v4());
+        let _ = self
+            .telemetry
+            .append_response_parse(&ResponseParseLogRecord {
+                id: format!("rp_{}", Uuid::new_v4()),
+                timestamp_ms: now_ms,
+                provider,
+                profile_id: pid.to_string(),
+                model_slug: slug.to_string(),
+                status: "error".into(),
+                error_code: None,
+                raw_response_preview: preview_text(message, 400),
+                raw_response_chars: message.chars().count(),
+                category: Some(category.to_string()),
+                trace_id: Some(trace_id),
+                raw_response: Some(message.to_string()),
+                extracted_preview: Some(preview_text(message, 800)),
+                extracted_response: Some(message.to_string()),
+                conversation_id: None,
+                thread_id: None,
+                session_action: None,
+                session_reset_reason: Some("preflight_validation".into()),
+                total_ms: Some(0),
+                extraction_source: None,
+                has_envelope: Some(false),
+            });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_media_success(
+        &self,
+        trace_id: &str,
+        provider: ProviderId,
+        profile_id: &str,
+        model_slug: &str,
+        category: &str,
+        extraction_source: &str,
+        acquire_ms: u64,
+        total_ms: u64,
+        summary: &str,
+        prompt_preview: Option<&str>,
+        attempts: &[TurnTraceAttempt],
+    ) {
+        let now_ms = unix_now_ms();
+        let trace = TurnTraceRecord {
+            trace_id: trace_id.to_string(),
+            provider,
+            profile_id: profile_id.to_string(),
+            model_slug: model_slug.to_string(),
+            breakdown: PerformanceMetricsBreakdown {
+                acquire_ms,
+                cdp_connect_ms: 0,
+                model_select_ms: 0,
+                time_to_submit_ms: acquire_ms,
+                generation_ms: total_ms.saturating_sub(acquire_ms),
+                total_turn_ms: total_ms,
+            },
+            extraction_source: Some(extraction_source.to_string()),
+            timestamp_ms: now_ms,
+            conversation_id: None,
+            thread_id: None,
+            session_action: None,
+            session_reset_reason: None,
+            status: Some("ok".into()),
+            has_envelope: Some(false),
+            input_tokens: None,
+            output_tokens: None,
+            prompt_preview: prompt_preview.map(ToOwned::to_owned),
+            raw_web_response: Some(summary.to_string()),
+            extracted_response: Some(summary.to_string()),
+            attempts: attempts.to_vec(),
+            steps: Vec::new(),
+        };
+        let _ = self.telemetry.append_performance(&trace);
+        let _ = self.telemetry.write_turn_trace(&trace);
+        let _ = self.limits.clear_blocked_if_present(provider, profile_id);
+        let _ = hub_browser_host::ProfileStore::new(self.telemetry.hub_home())
+            .touch_last_used(provider, profile_id);
+        let _ = self
+            .telemetry
+            .append_response_parse(&ResponseParseLogRecord {
+                id: format!("rp_{}", Uuid::new_v4()),
+                timestamp_ms: now_ms,
+                provider,
+                profile_id: profile_id.to_string(),
+                model_slug: model_slug.to_string(),
+                status: "ok".into(),
+                error_code: None,
+                raw_response_preview: preview_text(summary, 400),
+                raw_response_chars: summary.chars().count(),
+                category: Some(category.to_string()),
+                trace_id: Some(trace_id.to_string()),
+                raw_response: Some(summary.to_string()),
+                extracted_preview: Some(preview_text(summary, 800)),
+                extracted_response: Some(summary.to_string()),
+                conversation_id: None,
+                thread_id: None,
+                session_action: None,
+                session_reset_reason: None,
+                total_ms: Some(total_ms),
+                extraction_source: Some(extraction_source.to_string()),
+                has_envelope: Some(false),
+            });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_media_failure(
+        &self,
+        trace_id: &str,
+        provider: ProviderId,
+        profile_id: &str,
+        model_slug: &str,
+        media_category: &str,
+        total_ms: u64,
+        err: &HubError,
+        prompt_preview: Option<&str>,
+        attempts: &[TurnTraceAttempt],
+    ) {
+        let msg = err.to_string();
+        let (status, category) = match err {
+            HubError::QuotaExhausted { .. } => ("blocked", "quota"),
+            HubError::SafeguardBlocked { .. } => ("blocked", "blocked"),
+            HubError::AuthRequired { .. } => ("error", "auth"),
+            _ if hub_browser_host::is_unusual_traffic_summary(&msg) => ("blocked", "blocked"),
+            _ => ("error", media_category),
+        };
+        if status == "blocked" && category == "blocked" {
+            let _ = self
+                .limits
+                .record_blocked(provider, profile_id, &preview_text(&msg, 240));
+        }
+        let now_ms = unix_now_ms();
+        let trace = TurnTraceRecord {
+            trace_id: trace_id.to_string(),
+            provider,
+            profile_id: profile_id.to_string(),
+            model_slug: model_slug.to_string(),
+            breakdown: PerformanceMetricsBreakdown {
+                total_turn_ms: total_ms,
+                ..PerformanceMetricsBreakdown::default()
+            },
+            extraction_source: None,
+            timestamp_ms: now_ms,
+            conversation_id: None,
+            thread_id: None,
+            session_action: None,
+            session_reset_reason: None,
+            status: Some(status.into()),
+            has_envelope: Some(false),
+            input_tokens: None,
+            output_tokens: None,
+            prompt_preview: prompt_preview.map(ToOwned::to_owned),
+            raw_web_response: Some(msg.clone()),
+            extracted_response: Some(msg.clone()),
+            attempts: if attempts.is_empty() {
+                vec![TurnTraceAttempt {
+                    attempt: 1,
+                    profile_id: profile_id.to_string(),
+                    outcome: status.into(),
+                    error_code: None,
+                    extraction_source: None,
+                    message: Some(preview_text(&msg, 400)),
+                    elapsed_ms: total_ms,
+                }]
+            } else {
+                attempts.to_vec()
+            },
+            steps: Vec::new(),
+        };
+        let _ = self.telemetry.append_performance(&trace);
+        let _ = self.telemetry.write_turn_trace(&trace);
+        let _ = self
+            .telemetry
+            .append_response_parse(&ResponseParseLogRecord {
+                id: format!("rp_{}", Uuid::new_v4()),
+                timestamp_ms: now_ms,
+                provider,
+                profile_id: profile_id.to_string(),
+                model_slug: model_slug.to_string(),
+                status: status.into(),
+                error_code: None,
+                raw_response_preview: preview_text(&msg, 400),
+                raw_response_chars: msg.chars().count(),
+                category: Some(category.into()),
+                trace_id: Some(trace_id.to_string()),
+                raw_response: Some(msg.clone()),
+                extracted_preview: Some(preview_text(&msg, 800)),
+                extracted_response: Some(msg),
+                conversation_id: None,
+                thread_id: None,
+                session_action: None,
+                session_reset_reason: None,
+                total_ms: Some(total_ms),
+                extraction_source: None,
+                has_envelope: Some(false),
             });
     }
 
@@ -4272,6 +5263,29 @@ fn is_retryable_image_failover_error(err: &HubError) -> bool {
         err,
         HubError::Upstream(_) | HubError::BrowserIdleTimeout { .. }
     )
+}
+
+fn is_retryable_speech_failover_error(err: &HubError) -> bool {
+    if matches!(err, HubError::BrowserHardTimeout { .. }) {
+        return true;
+    }
+    if let HubError::Upstream(msg) = err {
+        let lower = msg.to_ascii_lowercase();
+        if lower.contains("webview 60s limit") {
+            return false;
+        }
+        return [
+            "connection interrupted",
+            "http status code: 403",
+            "http status code:403",
+            "permission denied",
+            "failed to generate content",
+            "transient_stopped_without_audio",
+        ]
+        .iter()
+        .any(|s| lower.contains(s));
+    }
+    false
 }
 
 #[cfg(test)]
@@ -5002,6 +6016,179 @@ mod tests {
             .expect("record exists");
         assert_eq!(rec.status, LimitStatus::Blocked);
 
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn speech_respects_window_mode_and_cools_down_unauth_chrome_profile() {
+        let tmp = std::env::temp_dir().join(format!("codex-hub-tts-mode-{}", Uuid::new_v4()));
+        let profiles = ProfileStore::new(&tmp);
+        for id in ["acc_a", "acc_b"] {
+            profiles
+                .create_profile(ProviderId::AiStudio, id, Some(id))
+                .expect("create profile");
+            profiles
+                .set_auth_status(
+                    ProviderId::AiStudio,
+                    id,
+                    hub_browser_host::ProfileAuthStatus::SignedIn,
+                )
+                .expect("sign in");
+        }
+
+        struct RecordingSpeechHost {
+            modes: Mutex<Vec<(String, BrowserWindowMode)>>,
+        }
+        #[async_trait]
+        impl BrowserSurfaceHost for RecordingSpeechHost {
+            async fn acquire_surface(
+                &self,
+                req: SurfaceAcquireRequest,
+            ) -> Result<AcquiredSurfaceDescriptor, HubError> {
+                Ok(AcquiredSurfaceDescriptor {
+                    surface_id: format!("surf-{}", req.profile_id),
+                    provider: req.provider,
+                    profile_id: req.profile_id,
+                    cdp_ws_url: "ws://127.0.0.1:1/devtools/page/1".into(),
+                    target_url: "about:blank".into(),
+                    reused: false,
+                    acquire_ms: 5,
+                })
+            }
+            async fn acquire_chrome_surface(
+                &self,
+                req: SurfaceAcquireRequest,
+                initial_url: Option<&str>,
+            ) -> Result<AcquiredSurfaceDescriptor, HubError> {
+                self.modes
+                    .lock()
+                    .expect("lock modes")
+                    .push((req.profile_id.clone(), req.mode));
+                Ok(AcquiredSurfaceDescriptor {
+                    surface_id: format!("chrome-{}", req.profile_id),
+                    provider: req.provider,
+                    profile_id: req.profile_id,
+                    cdp_ws_url: "ws://127.0.0.1:1/devtools/page/1".into(),
+                    target_url: initial_url.unwrap_or("about:blank").to_string(),
+                    reused: false,
+                    acquire_ms: 5,
+                })
+            }
+            async fn release_surface(
+                &self,
+                _surface_id: &str,
+                _retain: bool,
+            ) -> Result<(), HubError> {
+                Ok(())
+            }
+            async fn set_window_mode(
+                &self,
+                _provider: ProviderId,
+                _profile_id: &str,
+                _mode: BrowserWindowMode,
+            ) -> Result<(), HubError> {
+                Ok(())
+            }
+        }
+
+        struct UnauthOnAAdapter {
+            calls: Mutex<Vec<String>>,
+        }
+        #[async_trait]
+        impl SpeechSynthesisProvider for UnauthOnAAdapter {
+            async fn synthesize_speech(
+                &self,
+                surface: &AcquiredSurfaceDescriptor,
+                _input: SpeechTurnInput,
+            ) -> Result<SpeechTurnOutput, HubError> {
+                self.calls
+                    .lock()
+                    .expect("lock calls")
+                    .push(surface.profile_id.clone());
+                if surface.profile_id == "acc_a" {
+                    return Err(HubError::AuthRequired {
+                        provider: ProviderId::AiStudio,
+                        profile_id: "acc_a".into(),
+                        message: "Chưa đăng nhập Chrome".into(),
+                    });
+                }
+                Ok(SpeechTurnOutput {
+                    mime_type: "audio/wav".into(),
+                    audio_bytes: vec![1, 2, 3, 4],
+                })
+            }
+        }
+
+        let host = Arc::new(RecordingSpeechHost {
+            modes: Mutex::new(Vec::new()),
+        });
+        let limits = LimitStore::new(&tmp);
+        let failover =
+            ProfileFailoverCoordinator::new(profiles, limits.clone(), FailoverSettings::default());
+        let engine = WebTurnEngine::new(
+            host.clone(),
+            failover,
+            limits,
+            ModelCatalogStore::new(&tmp),
+            TelemetryStore::new(&tmp),
+            TurnEngineConfig {
+                window_mode: BrowserWindowMode::HeadlessNew,
+                ..TurnEngineConfig::default()
+            },
+        );
+        let adapter = Arc::new(UnauthOnAAdapter {
+            calls: Mutex::new(Vec::new()),
+        });
+        engine.register_speech_provider(ProviderId::AiStudio, adapter.clone());
+
+        let mk_input = || SpeechTurnInput {
+            model_slug: "gemini-2.5-pro-preview-tts".into(),
+            text: "Xin chào".into(),
+            temperature: None,
+            voice: None,
+            speakers: Vec::new(),
+        };
+
+        // Lượt 1 (HeadlessNew): acc_a trả AuthRequired -> failover sang acc_b.
+        let out1 = engine
+            .synthesize_speech_with_client(
+                ProviderId::AiStudio,
+                mk_input(),
+                None,
+                TurnClientType::Api,
+            )
+            .await
+            .expect("turn 1 should failover to acc_b");
+        assert_eq!(out1.mime_type, "audio/wav");
+
+        let modes1 = host.modes.lock().expect("lock").clone();
+        assert!(!modes1.is_empty());
+        assert!(modes1
+            .iter()
+            .all(|(_, m)| *m == BrowserWindowMode::HeadlessNew));
+        let first_failed = modes1[0].0.clone();
+
+        // Chuyển sang Headed và chạy lượt 2: profile bị AuthRequired ở lượt 1 phải được bỏ qua ngay.
+        engine.set_window_mode(BrowserWindowMode::Headed);
+        let modes_before_2 = host.modes.lock().expect("lock").len();
+        let out2 = engine
+            .synthesize_speech_with_client(
+                ProviderId::AiStudio,
+                mk_input(),
+                None,
+                TurnClientType::Api,
+            )
+            .await
+            .expect("turn 2 should succeed on signed-in profile");
+        assert_eq!(out2.mime_type, "audio/wav");
+
+        let modes_after_2 = host.modes.lock().expect("lock").clone();
+        let modes2 = &modes_after_2[modes_before_2..];
+        assert_eq!(modes2.len(), 1);
+        assert_eq!(modes2[0].1, BrowserWindowMode::Headed);
+        if first_failed == "acc_a" {
+            assert_eq!(modes2[0].0, "acc_b");
+        }
         let _ = fs::remove_dir_all(&tmp);
     }
 
@@ -7415,5 +8602,179 @@ mod tests {
         assert!(recorded[0].2.contains("[CÔNG CỤ KHẢ DỤNG]"));
         assert!(!recorded[1].2.contains("[CÔNG CỤ KHẢ DỤNG]"));
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    struct SlowSpeechAdapter {
+        delay_ms: u64,
+    }
+
+    #[async_trait::async_trait]
+    impl SpeechSynthesisProvider for SlowSpeechAdapter {
+        async fn synthesize_speech(
+            &self,
+            _surface: &AcquiredSurfaceDescriptor,
+            _input: SpeechTurnInput,
+        ) -> Result<SpeechTurnOutput, HubError> {
+            if self.delay_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(self.delay_ms)).await;
+            }
+            Ok(SpeechTurnOutput {
+                mime_type: "audio/wav".into(),
+                audio_bytes: vec![1, 2, 3, 4],
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn media_and_early_turn_failures_emit_live_turns_and_diagnostics() {
+        let tmp = std::env::temp_dir().join(format!("codex-hub-media-diag-{}", Uuid::new_v4()));
+        let profiles = ProfileStore::new(&tmp);
+        profiles
+            .create_profile(ProviderId::Gemini, "g1", None)
+            .expect("g1");
+        profiles
+            .create_profile(ProviderId::AiStudio, "s1", None)
+            .expect("s1");
+        let limits = LimitStore::new(&tmp);
+        let failover =
+            ProfileFailoverCoordinator::new(profiles, limits.clone(), FailoverSettings::default());
+        let telemetry = TelemetryStore::new(&tmp);
+        let engine = Arc::new(WebTurnEngine::new(
+            Arc::new(DummyHost),
+            failover,
+            limits,
+            ModelCatalogStore::new(&tmp),
+            telemetry.clone(),
+            TurnEngineConfig::default(),
+        ));
+        engine.register_image_provider(
+            ProviderId::Gemini,
+            Arc::new(RecordingImageAdapter {
+                used_profiles: Mutex::new(Vec::new()),
+            }),
+        );
+        engine.register_speech_provider(
+            ProviderId::AiStudio,
+            Arc::new(SlowSpeechAdapter { delay_ms: 0 }),
+        );
+
+        // 1. Tạo ảnh thành công -> ghi response-parse category=image + performance.jsonl.
+        engine
+            .generate_image_with_client(
+                ProviderId::Gemini,
+                ImageTurnInput {
+                    prompt: "Test image".into(),
+                    profile_id: None,
+                    size: None,
+                    aspect_ratio: None,
+                    reference_images: Vec::new(),
+                    model_slug: Some("image".into()),
+                },
+                TurnClientType::Assistant,
+            )
+            .await
+            .expect("img ok");
+
+        // 2. TTS thành công -> ghi response-parse category=speech.
+        engine
+            .synthesize_speech_with_client(
+                ProviderId::AiStudio,
+                SpeechTurnInput {
+                    text: "Xin chào podcast".into(),
+                    voice: Some("Umbriel".into()),
+                    model_slug: "gemini-2.5-pro-preview-tts".into(),
+                    temperature: Some(1.0),
+                    speakers: Vec::new(),
+                },
+                None,
+                TurnClientType::Api,
+            )
+            .await
+            .expect("tts ok");
+
+        // 3. TTS chậm có thể xem trong live_turns và hủy từ Dashboard.
+        let engine_cancel = Arc::clone(&engine);
+        engine_cancel.register_speech_provider(
+            ProviderId::AiStudio,
+            Arc::new(SlowSpeechAdapter { delay_ms: 5_000 }),
+        );
+        let engine_task = Arc::clone(&engine_cancel);
+        let handle = tokio::spawn(async move {
+            engine_task
+                .synthesize_speech_with_client(
+                    ProviderId::AiStudio,
+                    SpeechTurnInput {
+                        text: "Long speech".into(),
+                        voice: None,
+                        model_slug: "gemini-2.5-pro-preview-tts".into(),
+                        temperature: None,
+                        speakers: Vec::new(),
+                    },
+                    None,
+                    TurnClientType::Api,
+                )
+                .await
+        });
+        let mut cancelled = false;
+        for _ in 0..40 {
+            let live = engine_cancel.snapshot_live_turns();
+            if let Some(t) = live.iter().find(|x| x.turn_id.starts_with("tts_")) {
+                assert!(engine_cancel.cancel_turn(&t.turn_id));
+                cancelled = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(cancelled, "expected TTS turn to appear in live_turns");
+        assert!(handle.await.expect("join").is_err());
+
+        // 4. execute_turn lỗi sớm (thiếu adapter) -> vẫn ghi Diagnostics.
+        let normalized = hub_protocol::CodexPayloadNormalizer::normalize(&json!({
+            "model": "claude/auto",
+            "input": "hello"
+        }))
+        .expect("norm");
+        let early_err = engine
+            .execute_turn(
+                TurnExecutionRequest {
+                    turn_id: "t-missing-adapter".into(),
+                    normalized,
+                    explicit_profile_id: None,
+                    reasoning_effort: None,
+                    retain_surface: false,
+                    raw_passthrough: false,
+                    project_root: None,
+                    client_type: TurnClientType::Api,
+                },
+                None,
+            )
+            .await;
+        assert!(early_err.is_err());
+
+        let img_diags = telemetry.list_diagnostics(None, Some("image"), 20);
+        assert_eq!(img_diags.len(), 1);
+        assert_eq!(img_diags[0].status, "ok");
+        let speech_diags = telemetry.list_diagnostics(None, Some("speech"), 20);
+        assert_eq!(speech_diags.len(), 2);
+        assert!(speech_diags.iter().any(|d| d.status == "ok"));
+        assert!(speech_diags.iter().any(|d| d.status == "error"));
+        let browser_diags = telemetry.list_diagnostics(None, Some("browser"), 20);
+        assert!(browser_diags
+            .iter()
+            .any(|d| d.trace_id.as_deref() == Some("t-missing-adapter")));
+        let perf_raw = fs::read_to_string(telemetry.performance_log_path()).expect("perf log");
+        assert!(perf_raw.lines().filter(|l| !l.trim().is_empty()).count() >= 3);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn skips_speech_failover_for_macos_webview_60s_limit() {
+        assert!(!is_retryable_speech_failover_error(&HubError::Upstream(
+            "[AI Studio WebView 60s Limit] macOS WKWebView tự ngắt kết nối fetch sau 60s... Connection interrupted".into()
+        )));
+        assert!(is_retryable_speech_failover_error(&HubError::Upstream(
+            "[AI Studio Web Error] Connection interrupted. Keep this app open...".into()
+        )));
     }
 }

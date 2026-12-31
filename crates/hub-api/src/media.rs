@@ -7,7 +7,7 @@ use crate::schema::{
 use crate::sse::unix_now_sec;
 use crate::ApiAppState;
 use axum::body::Bytes;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::HeaderMap;
 use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
@@ -17,8 +17,15 @@ use base64::Engine;
 use hub_core::{
     HubError, ImageReferenceInput, ImageTurnInput, ProviderId, SpeechSpeakerConfig, SpeechTurnInput,
 };
+use hub_turn_engine::TurnClientType;
+use serde::Deserialize;
 use serde_json::{json, Value};
 use std::convert::Infallible;
+
+#[derive(Debug, Default, Deserialize)]
+pub struct GeminiTtsQuery {
+    pub alt: Option<String>,
+}
 
 pub const ROUTE_V1BETA_TTS: &str = "/v1beta/models/{model_and_method}";
 pub const ROUTE_V1BETA_TTS_GENERATE: &str = "/v1beta/models/{model}:generateContent";
@@ -34,12 +41,44 @@ pub const ROUTE_V1BETA_TTS_STREAM: &str = "/v1beta/models/{model}:streamGenerate
         (status = 429, body = OpenAiErrorEnvelope),
     )
 )]
-pub async fn create_image_generation(
-    State(state): State<ApiAppState>,
-    Json(req): Json<ImagesGenerateRequest>,
+pub async fn create_image_generation(State(state): State<ApiAppState>, body: Bytes) -> Response {
+    create_image_generation_with_client(state, body, TurnClientType::Api).await
+}
+
+pub(crate) async fn create_image_generation_with_client(
+    state: ApiAppState,
+    body: Bytes,
+    client_type: TurnClientType,
 ) -> Response {
     let _http_guard = state.http_turns.enter();
+    let req: ImagesGenerateRequest = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(e) => {
+            let err =
+                HubError::InvalidRequest(format!("JSON /v1/images/generations không hợp lệ: {e}"));
+            state.engine.record_preflight_diagnostic(
+                ProviderId::Gemini,
+                None,
+                "image",
+                "image",
+                &err.to_string(),
+            );
+            return err_resp(&err);
+        }
+    };
     let provider = resolve_image_provider(req.model.as_deref());
+    let model_for_diag = req.model.as_deref().unwrap_or("image").to_string();
+    if req.prompt.trim().is_empty() {
+        let err = HubError::InvalidRequest("Trường 'prompt' không được để trống.".to_string());
+        state.engine.record_preflight_diagnostic(
+            provider,
+            req.profile_id.as_deref(),
+            &model_for_diag,
+            "image",
+            &err.to_string(),
+        );
+        return err_resp(&err);
+    }
     let input = ImageTurnInput {
         prompt: req.prompt,
         profile_id: req.profile_id,
@@ -48,7 +87,11 @@ pub async fn create_image_generation(
         reference_images: Vec::new(),
         model_slug: req.model,
     };
-    match state.engine.generate_image(provider, input).await {
+    match state
+        .engine
+        .generate_image_with_client(provider, input, client_type)
+        .await
+    {
         Ok(out) => Json(ImagesResponse {
             created: unix_now_sec(),
             data: vec![GeneratedImageDto {
@@ -77,6 +120,15 @@ pub async fn create_image_edit(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    create_image_edit_with_client(state, headers, body, TurnClientType::Api).await
+}
+
+pub(crate) async fn create_image_edit_with_client(
+    state: ApiAppState,
+    headers: HeaderMap,
+    body: Bytes,
+    client_type: TurnClientType,
+) -> Response {
     let _http_guard = state.http_turns.enter();
     let content_type_raw = headers
         .get("content-type")
@@ -89,17 +141,35 @@ pub async fn create_image_edit(
     {
         match parse_multipart_edit(content_type_raw, &body) {
             Ok(v) => v,
-            Err(err) => return err_resp(&err),
+            Err(err) => {
+                state.engine.record_preflight_diagnostic(
+                    ProviderId::Gemini,
+                    None,
+                    "image",
+                    "image",
+                    &err.to_string(),
+                );
+                return err_resp(&err);
+            }
         }
     } else {
         let req: ImagesEditRequest = match serde_json::from_slice(&body) {
             Ok(r) => r,
             Err(e) => {
-                return err_resp(&HubError::InvalidRequest(format!(
-                    "JSON /v1/images/edits không hợp lệ: {e}"
-                )))
+                let err =
+                    HubError::InvalidRequest(format!("JSON /v1/images/edits không hợp lệ: {e}"));
+                state.engine.record_preflight_diagnostic(
+                    ProviderId::Gemini,
+                    None,
+                    "image",
+                    "image",
+                    &err.to_string(),
+                );
+                return err_resp(&err);
             }
         };
+        let provider_hint = resolve_image_provider(req.model.as_deref());
+        let model_hint = req.model.as_deref().unwrap_or("image");
         let mut refs = Vec::new();
         if let Some(single) = req.image_base64.as_deref().filter(|s| !s.trim().is_empty()) {
             match decode_b64_payload(single) {
@@ -111,26 +181,61 @@ pub async fn create_image_edit(
                         bytes,
                     });
                 }
-                Err(err) => return err_resp(&err),
+                Err(err) => {
+                    state.engine.record_preflight_diagnostic(
+                        provider_hint,
+                        req.profile_id.as_deref(),
+                        model_hint,
+                        "image",
+                        &err.to_string(),
+                    );
+                    return err_resp(&err);
+                }
             }
         }
         if let Some(single_entry) = req.image.as_ref() {
             match resolve_image_edit_entry(single_entry, refs.len()) {
                 Ok(item) => refs.push(item),
-                Err(err) => return err_resp(&err),
+                Err(err) => {
+                    state.engine.record_preflight_diagnostic(
+                        provider_hint,
+                        req.profile_id.as_deref(),
+                        model_hint,
+                        "image",
+                        &err.to_string(),
+                    );
+                    return err_resp(&err);
+                }
             }
         }
         for (idx, entry) in req.images.iter().enumerate() {
             match resolve_image_edit_entry(entry, idx) {
                 Ok(item) => refs.push(item),
-                Err(err) => return err_resp(&err),
+                Err(err) => {
+                    state.engine.record_preflight_diagnostic(
+                        provider_hint,
+                        req.profile_id.as_deref(),
+                        model_hint,
+                        "image",
+                        &err.to_string(),
+                    );
+                    return err_resp(&err);
+                }
             }
         }
         if refs.is_empty() {
-            return err_resp(&HubError::InvalidRequest(
-                    "/v1/images/edits cần ít nhất 1 ảnh nguồn trong 'images', 'image' hoặc 'image_base64'."
-                        .to_string(),
-                ));
+            let err = HubError::InvalidRequest(
+                "/v1/images/edits cần ít nhất 1 ảnh nguồn trong 'images', 'image' hoặc 'image_base64'."
+                    .to_string(),
+            );
+            state.engine.record_preflight_diagnostic(
+                provider_hint,
+                req.profile_id.as_deref(),
+                model_hint,
+                "image",
+                &err.to_string(),
+            );
+            return err_resp(&err);
         }
         (
             req.prompt,
@@ -151,7 +256,11 @@ pub async fn create_image_edit(
         reference_images,
         model_slug: model,
     };
-    match state.engine.generate_image(provider, input).await {
+    match state
+        .engine
+        .generate_image_with_client(provider, input, client_type)
+        .await
+    {
         Ok(out) => Json(ImagesResponse {
             created: unix_now_sec(),
             data: vec![GeneratedImageDto {
@@ -179,25 +288,76 @@ pub async fn create_image_edit(
 pub async fn gemini_tts_generate(
     State(state): State<ApiAppState>,
     Path(model_and_method): Path<String>,
-    Json(req): Json<GeminiTtsRequest>,
+    Query(query): Query<GeminiTtsQuery>,
+    headers: HeaderMap,
+    body: Bytes,
 ) -> Response {
     let _http_guard = state.http_turns.enter();
     let Some((model_slug, method)) = model_and_method.split_once(':') else {
-        return err_resp(&HubError::InvalidRequest(format!(
+        let err = HubError::InvalidRequest(format!(
             "Path '{model_and_method}' thiếu hậu tố ':generateContent' hoặc ':streamGenerateContent'"
-        )));
+        ));
+        state.engine.record_preflight_diagnostic(
+            ProviderId::AiStudio,
+            None,
+            &model_and_method,
+            "speech",
+            &err.to_string(),
+        );
+        return err_resp(&err);
     };
     if method != "generateContent" && method != "streamGenerateContent" {
-        return err_resp(&HubError::InvalidRequest(format!(
-            "Phương thức TTS '{method}' không được hỗ trợ"
-        )));
+        let err = HubError::InvalidRequest(format!("Phương thức TTS '{method}' không được hỗ trợ"));
+        state.engine.record_preflight_diagnostic(
+            ProviderId::AiStudio,
+            None,
+            model_slug,
+            "speech",
+            &err.to_string(),
+        );
+        return err_resp(&err);
     }
+
+    let req: GeminiTtsRequest = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(e) => {
+            let err = HubError::InvalidRequest(format!("JSON TTS không hợp lệ: {e}"));
+            state.engine.record_preflight_diagnostic(
+                ProviderId::AiStudio,
+                None,
+                model_slug,
+                "speech",
+                &err.to_string(),
+            );
+            return err_resp(&err);
+        }
+    };
+
+    let requested_profile = req
+        .profile_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            headers
+                .get("x-codex-profile-id")
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        });
 
     let text = extract_gemini_contents_text(&req.contents);
     if text.trim().is_empty() {
-        return err_resp(&HubError::InvalidRequest(
-            "Không tìm thấy văn bản trong trường 'contents'".to_string(),
-        ));
+        let err =
+            HubError::InvalidRequest("Không tìm thấy văn bản trong trường 'contents'".to_string());
+        state.engine.record_preflight_diagnostic(
+            ProviderId::AiStudio,
+            requested_profile,
+            model_slug,
+            "speech",
+            &err.to_string(),
+        );
+        return err_resp(&err);
     }
 
     let temperature = req
@@ -217,7 +377,12 @@ pub async fn gemini_tts_generate(
     };
     match state
         .engine
-        .synthesize_speech(ProviderId::AiStudio, input, req.profile_id.as_deref())
+        .synthesize_speech_with_client(
+            ProviderId::AiStudio,
+            input,
+            requested_profile,
+            TurnClientType::Api,
+        )
         .await
     {
         Ok(out) => {
@@ -232,14 +397,24 @@ pub async fn gemini_tts_generate(
                             }
                         }]
                     },
-                    "finishReason": "STOP"
+                    "finishReason": "STOP",
+                    "index": 0
                 }]),
             };
             if method == "streamGenerateContent" {
-                let json_line = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".into());
-                let stream =
-                    tokio_stream::once(Ok::<Event, Infallible>(Event::default().data(json_line)));
-                Sse::new(stream).into_response()
+                let wants_sse = query
+                    .alt
+                    .as_deref()
+                    .is_some_and(|a| a.eq_ignore_ascii_case("sse"));
+                if wants_sse {
+                    let json_line = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".into());
+                    let stream = tokio_stream::once(Ok::<Event, Infallible>(
+                        Event::default().data(json_line),
+                    ));
+                    Sse::new(stream).into_response()
+                } else {
+                    Json(vec![payload]).into_response()
+                }
             } else {
                 Json(payload).into_response()
             }
@@ -412,20 +587,33 @@ fn extract_gemini_contents_text(contents: &Value) -> String {
 }
 
 fn extract_speech_config(cfg: Option<&Value>) -> (Option<String>, Vec<SpeechSpeakerConfig>) {
-    let Some(speech) = cfg.and_then(|c| c.get("speechConfig")) else {
+    let Some(speech) = cfg.and_then(|c| c.get("speechConfig").or_else(|| c.get("speech_config")))
+    else {
         return (None, Vec::new());
     };
-    let single_voice = speech
-        .get("voiceConfig")
-        .and_then(|v| v.get("prebuiltVoiceConfig"))
-        .and_then(|v| v.get("voiceName"))
-        .and_then(Value::as_str)
-        .map(ToOwned::to_owned);
+    let read_voice_name = |node: &Value| -> Option<String> {
+        node.get("voiceConfig")
+            .or_else(|| node.get("voice_config"))
+            .and_then(|v| {
+                v.get("prebuiltVoiceConfig")
+                    .or_else(|| v.get("prebuilt_voice_config"))
+            })
+            .and_then(|v| v.get("voiceName").or_else(|| v.get("voice_name")))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+    };
+    let single_voice = read_voice_name(speech);
 
     let mut speakers = Vec::new();
     if let Some(arr) = speech
         .get("multiSpeakerVoiceConfig")
-        .and_then(|m| m.get("speakerVoiceConfigs"))
+        .or_else(|| speech.get("multi_speaker_voice_config"))
+        .and_then(|m| {
+            m.get("speakerVoiceConfigs")
+                .or_else(|| m.get("speaker_voice_configs"))
+        })
         .and_then(Value::as_array)
     {
         for entry in arr {
@@ -434,17 +622,11 @@ fn extract_speech_config(cfg: Option<&Value>) -> (Option<String>, Vec<SpeechSpea
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .trim();
-            let voice = entry
-                .get("voiceConfig")
-                .and_then(|v| v.get("prebuiltVoiceConfig"))
-                .and_then(|v| v.get("voiceName"))
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim();
+            let voice = read_voice_name(entry).unwrap_or_default();
             if !speaker.is_empty() && !voice.is_empty() {
                 speakers.push(SpeechSpeakerConfig {
                     speaker: speaker.to_string(),
-                    voice_name: voice.to_string(),
+                    voice_name: voice,
                 });
             }
         }
@@ -561,4 +743,47 @@ fn extract_header_param(headers: &str, key: &str) -> Option<String> {
 fn err_resp(err: &HubError) -> Response {
     let (status, env) = hub_error_to_http(err);
     (status, Json(env)).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_speech_config_supports_snake_case_and_camel_case() {
+        let snake = json!({
+            "responseModalities": ["audio"],
+            "temperature": 1,
+            "speech_config": {
+                "multi_speaker_voice_config": {
+                    "speaker_voice_configs": [
+                        {
+                            "speaker": "Speaker 1",
+                            "voice_config": { "prebuilt_voice_config": { "voice_name": "Umbriel" } }
+                        },
+                        {
+                            "speaker": "Speaker 2",
+                            "voice_config": { "prebuilt_voice_config": { "voice_name": "Callirrhoe" } }
+                        }
+                    ]
+                }
+            }
+        });
+        let (single, speakers) = extract_speech_config(Some(&snake));
+        assert!(single.is_none());
+        assert_eq!(speakers.len(), 2);
+        assert_eq!(speakers[0].speaker, "Speaker 1");
+        assert_eq!(speakers[0].voice_name, "Umbriel");
+        assert_eq!(speakers[1].speaker, "Speaker 2");
+        assert_eq!(speakers[1].voice_name, "Callirrhoe");
+
+        let camel = json!({
+            "speechConfig": {
+                "voiceConfig": { "prebuiltVoiceConfig": { "voiceName": "Puck" } }
+            }
+        });
+        let (single2, speakers2) = extract_speech_config(Some(&camel));
+        assert_eq!(single2.as_deref(), Some("Puck"));
+        assert!(speakers2.is_empty());
+    }
 }
