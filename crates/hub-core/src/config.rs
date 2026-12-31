@@ -50,9 +50,9 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum BrowserEngineMode {
-    /// Tự động: Native WebView cho AI Studio / ChatGPT / Claude, Chrome CDP cho provider còn lại.
+    /// Tự động: Native WebView cho ChatGPT / Claude, Chrome CDP cho các provider còn lại (gồm AI Studio).
     Auto,
-    /// Dùng Native WebView của hệ điều hành (Tauri `WKWebView` / `WebView2`) cho mọi provider.
+    /// Dùng Native WebView (Tauri `WKWebView` / `WebView2`) cho 5 provider; riêng AI Studio luôn thống nhất chạy Chrome CDP.
     #[default]
     Webview,
     /// Luôn dùng Chrome/Chromium bên ngoài qua CDP.
@@ -81,14 +81,17 @@ impl BrowserEngineMode {
         if !cfg!(any(target_os = "macos", target_os = "windows")) {
             return false;
         }
+        // Đồng nhất 1 phiên Chrome CDP duy nhất cho toàn bộ AI Studio (Chat, TTS, Model Discovery,
+        // Sign in, Show Browser) để tránh tách đôi cookie và tránh trần cứng 60s NSURLSession trên macOS WKWebView.
+        if provider == crate::ProviderId::AiStudio {
+            return false;
+        }
         match self {
             Self::Chrome => false,
             Self::Webview => true,
             Self::Auto => matches!(
                 provider,
-                crate::ProviderId::AiStudio
-                    | crate::ProviderId::ChatGpt
-                    | crate::ProviderId::Claude
+                crate::ProviderId::ChatGpt | crate::ProviderId::Claude
             ),
         }
     }
@@ -730,7 +733,6 @@ mod tests {
             crate::ProviderId::Gemini,
             crate::ProviderId::ChatGpt,
             crate::ProviderId::Claude,
-            crate::ProviderId::AiStudio,
             crate::ProviderId::DuckAi,
             crate::ProviderId::M365Copilot,
         ] {
@@ -739,6 +741,14 @@ mod tests {
                 expected_webview
             );
             assert!(!BrowserEngineMode::Chrome.uses_native_webview(provider));
+        }
+        // Riêng AI Studio luôn thống nhất chạy Chrome CDP ở mọi chế độ.
+        for mode in [
+            BrowserEngineMode::Webview,
+            BrowserEngineMode::Auto,
+            BrowserEngineMode::Chrome,
+        ] {
+            assert!(!mode.uses_native_webview(crate::ProviderId::AiStudio));
         }
     }
 

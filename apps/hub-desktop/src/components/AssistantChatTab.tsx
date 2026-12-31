@@ -5639,15 +5639,7 @@ export function AssistantChatTab({
                             </button>
                           </div>
                         ) : (
-                          <span
-                            className="chat-project-name"
-                            title={p.rootPath}
-                            onDoubleClick={(e) => {
-                              e.stopPropagation();
-                              setEditingProjectId(p.id);
-                              setEditingProjectName(p.name);
-                            }}
-                          >
+                          <span className="chat-project-name" title={p.rootPath}>
                             {p.name}
                           </span>
                         )}

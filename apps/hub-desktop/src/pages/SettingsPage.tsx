@@ -1508,7 +1508,10 @@ export function SettingsPage({
 
                 <div className="settings-section">
                   <div className="settings-section-label">{t("settings.browserSectionLabel")}</div>
-                  <SettingRow title={t("settings.browserEngine")}>
+                  <SettingRow
+                    title={t("settings.browserEngine")}
+                    desc={t("settings.browserEngineHint")}
+                  >
                     <select
                       className="select settings-control-select"
                       value={settings.browserEngine ?? "webview"}

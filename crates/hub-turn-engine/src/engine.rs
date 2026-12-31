@@ -655,9 +655,6 @@ pub struct WebTurnEngine {
     limit_providers: Mutex<HashMap<ProviderId, Arc<dyn UsageLimitProvider>>>,
     image_providers: Mutex<HashMap<ProviderId, Arc<dyn ImageGenerationProvider>>>,
     speech_providers: Mutex<HashMap<ProviderId, Arc<dyn SpeechSynthesisProvider>>>,
-    /// Cooldown in-memory cho profile chưa đăng nhập Chrome dùng riêng cho AI Studio TTS
-    /// (tránh đánh dấu `signed_out` lên WKWebView nhưng cũng không lặp lại mở Chrome mỗi lượt).
-    chrome_tts_unauth_until: Mutex<HashMap<(ProviderId, String), u64>>,
 }
 
 fn is_captcha_or_verification_challenge(message: &str) -> bool {
@@ -772,9 +769,6 @@ async fn sleep_cancel_aware(delay_ms: u64, cancel_rx: &mut watch::Receiver<bool>
     }
 }
 
-/// Thời gian backoff in-memory (15 phút) cho profile chưa đăng nhập Chrome TTS.
-const CHROME_TTS_UNAUTH_COOLDOWN_MS: u64 = 15 * 60 * 1_000;
-
 /// Thời gian cache mặc định cho lượt quét `/usage` (15 phút) tránh chạm cảnh báo *unusual traffic*.
 pub const DEFAULT_LIMITS_REFRESH_COOLDOWN_MS: u64 = 15 * 60 * 1_000;
 /// Thời gian backoff dài hơn (30 phút) nếu lần quét trước gặp cảnh báo *unusual traffic* / *not a robot*.
@@ -823,7 +817,6 @@ impl WebTurnEngine {
             limit_providers: Mutex::new(HashMap::new()),
             image_providers: Mutex::new(HashMap::new()),
             speech_providers: Mutex::new(HashMap::new()),
-            chrome_tts_unauth_until: Mutex::new(HashMap::new()),
         }
     }
 
@@ -1192,9 +1185,6 @@ impl WebTurnEngine {
             let total_ms = started_at.elapsed().as_millis() as u64;
             match res {
                 Ok(out) => {
-                    if let Ok(mut map) = self.chrome_tts_unauth_until.lock() {
-                        map.remove(&(provider, profile_id.clone()));
-                    }
                     attempts.push(TurnTraceAttempt {
                         attempt: (hop + 1) as u8,
                         profile_id: profile_id.clone(),
@@ -1431,7 +1421,7 @@ impl WebTurnEngine {
                 return Err(err);
             }
         };
-        let mut profile_id = if explicit_profile_id.is_some() {
+        let mut profile_id =
             match self.pick_profile(provider, &model_slug, explicit_profile_id, None) {
                 Ok(pid) => pid,
                 Err(err) => {
@@ -1448,56 +1438,7 @@ impl WebTurnEngine {
                     );
                     return Err(err);
                 }
-            }
-        } else {
-            let now_ms = unix_now_ms();
-            let unauth_excluded: HashSet<String> = self
-                .chrome_tts_unauth_until
-                .lock()
-                .map(|mut map| {
-                    map.retain(|_, until| *until > now_ms);
-                    map.keys()
-                        .filter(|(p, _)| *p == provider)
-                        .map(|(_, pid)| pid.clone())
-                        .collect()
-                })
-                .unwrap_or_default();
-            let candidate = if !unauth_excluded.is_empty() {
-                self.failover
-                    .resolve_initial_profile_excluding(
-                        provider,
-                        &model_slug,
-                        None,
-                        None,
-                        &unauth_excluded,
-                        now_ms,
-                    )
-                    .ok()
-                    .and_then(|res| res.profile_id)
-            } else {
-                None
             };
-            match candidate {
-                Some(pid) => pid,
-                None => match self.pick_profile(provider, &model_slug, None, None) {
-                    Ok(pid) => pid,
-                    Err(err) => {
-                        self.record_media_failure(
-                            &turn_id,
-                            provider,
-                            "none",
-                            &model_slug,
-                            "speech",
-                            started_at.elapsed().as_millis() as u64,
-                            &err,
-                            Some(&prompt_preview),
-                            &[],
-                        );
-                        return Err(err);
-                    }
-                },
-            }
-        };
 
         let (cancel_tx, mut cancel_rx) = watch::channel(false);
         {
@@ -1605,9 +1546,6 @@ impl WebTurnEngine {
             let total_ms = started_at.elapsed().as_millis() as u64;
             match res {
                 Ok(out) => {
-                    if let Ok(mut map) = self.chrome_tts_unauth_until.lock() {
-                        map.remove(&(provider, profile_id.clone()));
-                    }
                     attempts.push(TurnTraceAttempt {
                         attempt: (hop + 1) as u8,
                         profile_id: profile_id.clone(),
@@ -1654,27 +1592,23 @@ impl WebTurnEngine {
                         message: Some(preview_text(&message, 300)),
                         elapsed_ms: attempt_started.elapsed().as_millis() as u64,
                     });
-                    // KHÔNG gọi resolve_failover_after_error để tránh đánh dấu signed_out lên profile WKWebView.
-                    if let Ok(mut map) = self.chrome_tts_unauth_until.lock() {
-                        map.insert(
-                            (provider, profile_id.clone()),
-                            unix_now_ms().saturating_add(CHROME_TTS_UNAUTH_COOLDOWN_MS),
-                        );
-                    }
-                    if explicit_profile_id.is_none() {
-                        if let Ok(resolution) = self.failover.resolve_initial_profile_excluding(
-                            provider,
-                            &model_slug,
-                            None,
-                            None,
-                            &tried,
-                            unix_now_ms(),
-                        ) {
-                            if let Some(next_id) = resolution.profile_id {
-                                profile_id = next_id;
-                                self.update_live_turn_profile(&turn_id, &profile_id);
-                                continue;
-                            }
+                    // Toàn bộ AI Studio thống nhất chạy Chrome nên đánh dấu SignedOut trực tiếp lên LimitStore + ProfileStore.
+                    let auth_err = HubError::AuthRequired {
+                        provider: err_provider,
+                        profile_id: err_profile.clone(),
+                        message: message.clone(),
+                    };
+                    if let Some(next_id) = self.resolve_failover_after_error(
+                        provider,
+                        &profile_id,
+                        &model_slug,
+                        &auth_err,
+                        &tried,
+                    ) {
+                        if explicit_profile_id.is_none() {
+                            profile_id = next_id;
+                            self.update_live_turn_profile(&turn_id, &profile_id);
+                            continue;
                         }
                     }
                     let opened_login = self
@@ -1688,11 +1622,11 @@ impl WebTurnEngine {
                         .unwrap_or(false);
                     let friendly_msg = if opened_login {
                         format!(
-                            "Chrome dùng cho AI Studio TTS (profile '{err_profile}') chưa đăng nhập Google. Đã tự động đóng Chrome CDP và mở cửa sổ Chrome sạch (không bật remote debugging) — hãy đăng nhập Google trên cửa sổ Chrome đó, rồi đóng Chrome (Cmd+Q) hoặc bấm 'Hoàn tất' trong Codex Hub và chạy lại. Chi tiết: {message}"
+                            "Tài khoản AI Studio '{err_profile}' chưa đăng nhập Chrome. Đã tự động mở cửa sổ Chrome sạch (không bật remote debugging) — hãy đăng nhập Google rồi đóng Chrome (Cmd+Q) hoặc bấm 'Hoàn tất' trong Codex Hub và chạy lại. Chi tiết: {message}"
                         )
                     } else {
                         format!(
-                            "Chrome dùng cho AI Studio TTS (profile '{err_profile}') chưa đăng nhập Google. Cửa sổ Chrome đang mở sẵn — hãy đăng nhập trực tiếp trên cửa sổ Chrome đó (chỉ cần 1 lần, phiên sẽ tự lưu) rồi thử lại. Chi tiết: {message}"
+                            "Tài khoản AI Studio '{err_profile}' chưa đăng nhập Chrome. Hãy đăng nhập trực tiếp trên cửa sổ Chrome đó (chỉ cần 1 lần, phiên dùng chung cho cả Chat & TTS) rồi thử lại. Chi tiết: {message}"
                         )
                     };
                     let friendly_err = HubError::AuthRequired {
@@ -6020,7 +5954,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn speech_respects_window_mode_and_cools_down_unauth_chrome_profile() {
+    async fn speech_respects_window_mode_and_marks_unauth_profile_signed_out() {
         let tmp = std::env::temp_dir().join(format!("codex-hub-tts-mode-{}", Uuid::new_v4()));
         let profiles = ProfileStore::new(&tmp);
         for id in ["acc_a", "acc_b"] {
@@ -6128,7 +6062,7 @@ mod tests {
         let engine = WebTurnEngine::new(
             host.clone(),
             failover,
-            limits,
+            limits.clone(),
             ModelCatalogStore::new(&tmp),
             TelemetryStore::new(&tmp),
             TurnEngineConfig {
@@ -6188,6 +6122,9 @@ mod tests {
         assert_eq!(modes2[0].1, BrowserWindowMode::Headed);
         if first_failed == "acc_a" {
             assert_eq!(modes2[0].0, "acc_b");
+            assert!(limits
+                .is_signed_out(ProviderId::AiStudio, "acc_a")
+                .expect("check signed out"));
         }
         let _ = fs::remove_dir_all(&tmp);
     }

@@ -253,6 +253,7 @@ impl HubSelfBuiltinTools {
                     "lowResourceEnabled": cfg.low_resource.enabled,
                     "maxConcurrentTurnsPerProfile": cfg.max_concurrent_turns_per_profile,
                     "browserEngine": cfg.browser_engine.as_slug(),
+                    "browserEngineNote": "Khi chọn webview, 5 provider (Gemini, ChatGPT, Claude, Duck.ai, M365 Copilot) chạy Native WebView; riêng AI Studio luôn thống nhất chạy Chrome CDP cho cả Chat, TTS, Sign in và Show Browser (tôn trọng showBrowserDuringTurns).",
                 },
                 "allowedBrowserEngines": ["webview", "auto", "chrome"],
                 "notifications": cfg.notifications,

@@ -580,20 +580,26 @@ pub async fn build_dashboard_snapshot(state: &ApiAppState) -> DashboardSnapshotD
     .await
     .unwrap_or_default();
 
-    let needs_chrome = [
-        ProviderId::Gemini,
-        ProviderId::ChatGpt,
-        ProviderId::Claude,
-        ProviderId::AiStudio,
-        ProviderId::DuckAi,
-        ProviderId::M365Copilot,
-    ]
-    .into_iter()
-    .any(|p| !cfg.browser_engine.uses_native_webview(p));
-    let chrome_missing = needs_chrome && detect_available_browsers(&state.hub_home).is_empty();
-
     let profile_store = ProfileStore::new(&state.hub_home);
     let raw_profiles = profile_store.list_profiles(None).unwrap_or_default();
+    let needs_chrome = if cfg.browser_engine == hub_core::BrowserEngineMode::Webview {
+        raw_profiles
+            .iter()
+            .any(|p| p.provider == ProviderId::AiStudio)
+    } else {
+        [
+            ProviderId::Gemini,
+            ProviderId::ChatGpt,
+            ProviderId::Claude,
+            ProviderId::AiStudio,
+            ProviderId::DuckAi,
+            ProviderId::M365Copilot,
+        ]
+        .into_iter()
+        .any(|p| !cfg.browser_engine.uses_native_webview(p))
+    };
+    let chrome_missing = needs_chrome && detect_available_browsers(&state.hub_home).is_empty();
+
     let mut profiles = Vec::with_capacity(raw_profiles.len());
     let mut blocked_profiles = Vec::new();
     let mut exhausted_profiles = Vec::new();
