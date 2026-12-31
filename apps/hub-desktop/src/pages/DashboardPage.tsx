@@ -34,6 +34,31 @@ import { MessageKey, useI18n } from "../lib/i18n";
 
 export type AppRoute = "chat" | "agents" | "cron" | "monitor" | "settings";
 
+export interface ProfileAlertSummary {
+  signedOut: number;
+  blocked: number;
+  exhausted: number;
+  total: number;
+}
+
+const PROFILE_ALERT_CODES = new Set([
+  "profile_signed_out",
+  "profile_blocked_captcha",
+  "profile_quota_exhausted",
+]);
+
+export function summarizeProfileAlerts(alerts: DashboardAlert[]): ProfileAlertSummary {
+  let signedOut = 0;
+  let blocked = 0;
+  let exhausted = 0;
+  for (const al of alerts) {
+    if (al.code === "profile_signed_out") signedOut += 1;
+    else if (al.code === "profile_blocked_captcha") blocked += 1;
+    else if (al.code === "profile_quota_exhausted") exhausted += 1;
+  }
+  return { signedOut, blocked, exhausted, total: signedOut + blocked + exhausted };
+}
+
 const TURN_PHASES = [
   "queued",
   "acquiring",
@@ -115,6 +140,7 @@ export function DashboardPage({
   onOpenSettings,
   onOpenMonitoringTab,
   onOpenDiagnostic,
+  onProfileAlertsChange,
 }: {
   notify: (msg: string) => void;
   gatewayStartupError?: string | null;
@@ -124,6 +150,7 @@ export function DashboardPage({
   onOpenSettings?: (section: "providers" | "profiles" | "models" | "assistant") => void;
   onOpenMonitoringTab?: (tab: "profiles" | "usage" | "performance" | "diagnostics") => void;
   onOpenDiagnostic?: (rpId: string) => void;
+  onProfileAlertsChange?: (summary: ProfileAlertSummary) => void;
 }) {
   const { lang, t } = useI18n();
   const isVi = lang === "vi";
@@ -144,6 +171,11 @@ export function DashboardPage({
   useEffect(() => {
     onStreamStateChange?.(streamState);
   }, [streamState, onStreamStateChange]);
+
+  useEffect(() => {
+    if (!snap) return;
+    onProfileAlertsChange?.(summarizeProfileAlerts(snap.alerts));
+  }, [snap, onProfileAlertsChange]);
 
   const loadChartHistory = useCallback(async () => {
     if (gatewayStartupError) return;
@@ -267,7 +299,8 @@ export function DashboardPage({
   }, [notify, loadChartHistory]);
 
   const alerts = useMemo<DashboardAlert[]>(() => {
-    const base = snap?.alerts ? [...snap.alerts] : [];
+    // Gom các cảnh báo theo từng profile lên badge số ở tab Profiles; giữ lại cảnh báo hệ thống toàn cục trên Tổng quan.
+    const base = (snap?.alerts ?? []).filter((a) => !PROFILE_ALERT_CODES.has(a.code));
     if (gatewayStartupError && !base.some((a) => a.code === "port_conflict")) {
       base.unshift({
         code: "port_conflict",

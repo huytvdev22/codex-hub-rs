@@ -7,6 +7,7 @@ import {
   ExternalLink,
   Eye,
   EyeOff,
+  LogIn,
   Play,
   RefreshCw,
   Search,
@@ -35,6 +36,7 @@ import {
   UsageResponse,
 } from "../lib/api";
 import { useI18n } from "../lib/i18n";
+import { ProfileAlertSummary, summarizeProfileAlerts } from "./DashboardPage";
 
 type Tab = "profiles" | "usage" | "performance" | "diagnostics";
 type ProfileFilter = "all" | "warn" | "active";
@@ -142,6 +144,7 @@ export function MonitoringPage({
   activeTabOverride,
   onSwitchTab,
   onOpenSettings,
+  onProfileAlertsChange,
   deepLink,
   onConsumeDeepLink,
 }: {
@@ -150,6 +153,7 @@ export function MonitoringPage({
   activeTabOverride?: Tab;
   onSwitchTab?: (tab: Tab) => void;
   onOpenSettings?: (section: "providers" | "profiles" | "models" | "assistant") => void;
+  onProfileAlertsChange?: (summary: ProfileAlertSummary) => void;
   deepLink?: { tab: Tab; diagId?: string } | null;
   onConsumeDeepLink?: () => void;
 }) {
@@ -202,7 +206,10 @@ export function MonitoringPage({
         hubApi.getDiagnostics(statusFilter, categoryFilter),
         hubApi.getDiagnosticsSettings().catch(() => null),
       ]);
-      if (snapRes) setHealthProfiles(snapRes.profiles);
+      if (snapRes) {
+        setHealthProfiles(snapRes.profiles);
+        onProfileAlertsChange?.(summarizeProfileAlerts(snapRes.alerts));
+      }
       setLimits(lRes.data);
       if (uRes) setUsage(uRes);
       setPerf(pRes.data);
@@ -306,7 +313,10 @@ export function MonitoringPage({
         hubApi.getDashboardSnapshot().catch(() => null),
       ]);
       setLimits(res.data);
-      if (snapRes) setHealthProfiles(snapRes.profiles);
+      if (snapRes) {
+        setHealthProfiles(snapRes.profiles);
+        onProfileAlertsChange?.(summarizeProfileAlerts(snapRes.alerts));
+      }
       notify(
         provider && profileId
           ? `Đã kiểm tra hạn mức ${provider}/${profileId}.`
@@ -329,7 +339,10 @@ export function MonitoringPage({
       const res = await hubApi.setWindowMode(row.provider, row.id, nextMode);
       notify(res.message);
       const snapRes = await hubApi.getDashboardSnapshot().catch(() => null);
-      if (snapRes) setHealthProfiles(snapRes.profiles);
+      if (snapRes) {
+        setHealthProfiles(snapRes.profiles);
+        onProfileAlertsChange?.(summarizeProfileAlerts(snapRes.alerts));
+      }
     } catch (e) {
       notify(
         `${isHeaded ? "Lỗi ẩn trình duyệt" : "Lỗi mở trình duyệt"}: ${(e as Error).message}`,
@@ -339,7 +352,60 @@ export function MonitoringPage({
     }
   };
 
-  // Gộp danh sách profile health + limits theo provider/id
+  const lastProfileFocusRefreshRef = useRef<number>(0);
+  useEffect(() => {
+    if (tab !== "profiles") return;
+    const onFocus = () => {
+      const now = Date.now();
+      if (now - lastProfileFocusRefreshRef.current < 400) return;
+      lastProfileFocusRefreshRef.current = now;
+      void Promise.all([
+        hubApi.getDashboardSnapshot().catch(() => null),
+        hubApi.listLimits().catch(() => null),
+      ]).then(([snapRes, lRes]) => {
+        if (snapRes) {
+          setHealthProfiles(snapRes.profiles);
+          onProfileAlertsChange?.(summarizeProfileAlerts(snapRes.alerts));
+        }
+        if (lRes) setLimits(lRes.data);
+      });
+    };
+    window.addEventListener("focus", onFocus);
+    return () => window.removeEventListener("focus", onFocus);
+  }, [tab, onProfileAlertsChange]);
+
+  const handleLoginProfile = async (row: UnifiedProfileRow) => {
+    setBusyKey(`login:${row.key}`);
+    try {
+      const res = await hubApi.loginProfile(row.provider, row.id);
+      notify(res.message);
+      const [snapRes, lRes] = await Promise.all([
+        hubApi.getDashboardSnapshot().catch(() => null),
+        hubApi.listLimits().catch(() => null),
+      ]);
+      if (snapRes) {
+        setHealthProfiles(snapRes.profiles);
+        onProfileAlertsChange?.(summarizeProfileAlerts(snapRes.alerts));
+      }
+      if (lRes) setLimits(lRes.data);
+    } catch (e) {
+      notify(
+        `${isVi ? "Lỗi đăng nhập" : "Sign-in failed"}: ${(e as Error).message}`,
+      );
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  // Gộp danh sách profile health + limits theo provider/id và ưu tiên tài khoản cần xử lý lên đầu bảng
+  const rowPriorityRank = (row: UnifiedProfileRow): number => {
+    if (row.status === "blocked" || row.limit?.status === "blocked") return 0;
+    if (row.status === "signed_out" || row.status === "needs_sign_in") return 1;
+    if (row.status === "exhausted" || row.limit?.status === "exhausted") return 2;
+    if (row.status === "cooldown" || row.sessionRefreshDue) return 3;
+    return 4;
+  };
+
   const unifiedProfiles = useMemo<UnifiedProfileRow[]>(() => {
     const map = new Map<string, UnifiedProfileRow>();
     for (const p of healthProfiles) {
@@ -373,7 +439,12 @@ export function MonitoringPage({
         });
       }
     }
-    return Array.from(map.values()).sort((a, b) => a.key.localeCompare(b.key));
+    return Array.from(map.values()).sort((a, b) => {
+      const ra = rowPriorityRank(a);
+      const rb = rowPriorityRank(b);
+      if (ra !== rb) return ra - rb;
+      return a.key.localeCompare(b.key);
+    });
   }, [healthProfiles, limits]);
 
   const isRowWarn = (row: UnifiedProfileRow) => {
@@ -672,7 +743,7 @@ export function MonitoringPage({
                     <th style={{ width: 132 }}>{isVi ? "Trạng thái" : "Status"}</th>
                     <th style={{ minWidth: 220 }}>{isVi ? "Hạn mức (Quota)" : "Quota"}</th>
                     <th style={{ width: 160 }}>{isVi ? "Phiên & Tab" : "Session & Tabs"}</th>
-                    <th style={{ width: 96, textAlign: "right" }}>
+                    <th style={{ width: 152, textAlign: "right" }}>
                       {isVi ? "Thao tác" : "Actions"}
                     </th>
                   </tr>
@@ -689,31 +760,54 @@ export function MonitoringPage({
                       const isRefreshing =
                         busyKey === `${row.provider}::${row.id}` || busyKey === "__all__";
                       const isHeaded = row.windowMode === "headed";
+                      const isSignedOut =
+                        row.status === "signed_out" || row.status === "needs_sign_in";
+                      const isBlocked =
+                        row.status === "blocked" || row.limit?.status === "blocked";
+                      const isExhausted =
+                        row.status === "exhausted" || row.limit?.status === "exhausted";
                       const statusBad =
-                        row.status === "blocked" ||
-                        row.status === "signed_out" ||
-                        row.status === "error" ||
-                        row.limit?.status === "exhausted" ||
-                        row.limit?.status === "blocked";
+                        isBlocked || isSignedOut || row.status === "error" || isExhausted;
                       const statusWarn = !statusBad && (row.sessionRefreshDue || row.status === "cooldown");
                       const dotCls = statusBad ? "err" : statusWarn ? "warn" : "ok";
                       const badgeCls = statusBad
-                        ? "error"
+                        ? isExhausted && !isBlocked && !isSignedOut
+                          ? "warning"
+                          : "error"
                         : statusWarn
                           ? "warning"
                           : row.status === "ready"
                             ? "ready"
                             : "neutral";
-                      const statusLabel =
-                        row.status === "ready" && row.sessionRefreshDue
+                      const statusLabel = isSignedOut
+                        ? isVi
+                          ? "Cần đăng nhập"
+                          : "Sign in"
+                        : isBlocked
                           ? isVi
-                            ? "Nhắc 48h"
-                            : "48h due"
-                          : row.status === "ready"
+                            ? "CAPTCHA"
+                            : "Blocked"
+                          : isExhausted
                             ? isVi
-                              ? "Sẵn sàng"
-                              : "Ready"
-                            : row.status;
+                              ? "Hết quota"
+                              : "Exhausted"
+                            : row.status === "cooldown"
+                              ? "Cooldown"
+                              : row.status === "ready" && row.sessionRefreshDue
+                                ? isVi
+                                  ? "Nhắc 48h"
+                                  : "48h due"
+                                : row.status === "ready"
+                                  ? isVi
+                                    ? "Sẵn sàng"
+                                    : "Ready"
+                                  : row.status;
+                      const rowHighlightCls =
+                        isBlocked || isSignedOut
+                          ? "mon-prof-row-danger"
+                          : isExhausted
+                            ? "mon-prof-row-warn"
+                            : "";
 
                       const lim = row.limit;
                       const primaryBucket = lim?.buckets?.[0] ?? null;
@@ -722,7 +816,7 @@ export function MonitoringPage({
                         .join(" | ");
 
                       return (
-                        <tr key={row.key}>
+                        <tr key={row.key} className={rowHighlightCls}>
                           <td>
                             <div className="mon-profile-cell">
                               <span className={`mon-status-dot ${dotCls}`} aria-hidden="true" />
@@ -807,20 +901,49 @@ export function MonitoringPage({
                           </td>
                           <td style={{ textAlign: "right" }}>
                             <div className="row" style={{ gap: 6, justifyContent: "flex-end" }}>
-                              <button
-                                type="button"
-                                className={`dash-icon-btn ${isHeaded ? "active" : ""}`}
-                                title={
-                                  isHeaded ? t("dash.action.hideBrowser") : t("dash.action.showBrowser")
-                                }
-                                aria-label={
-                                  isHeaded ? t("dash.action.hideBrowser") : t("dash.action.showBrowser")
-                                }
-                                disabled={busy}
-                                onClick={() => void toggleProfileBrowser(row)}
-                              >
-                                {isHeaded ? <EyeOff size={13} /> : <Eye size={13} />}
-                              </button>
+                              {isSignedOut ? (
+                                <button
+                                  key="signin"
+                                  type="button"
+                                  className="btn mon-prof-act-warn"
+                                  disabled={busy}
+                                  onClick={() => void handleLoginProfile(row)}
+                                >
+                                  <LogIn size={12} />
+                                  <span>Sign in</span>
+                                </button>
+                              ) : isBlocked ? (
+                                <button
+                                  key="unblock"
+                                  type="button"
+                                  className="btn mon-prof-act-danger"
+                                  disabled={busy}
+                                  onClick={() => void toggleProfileBrowser(row)}
+                                >
+                                  <Eye size={12} />
+                                  <span>{isVi ? "Mở xử lý" : "Show"}</span>
+                                </button>
+                              ) : (
+                                <button
+                                  key={isHeaded ? "hide-browser" : "show-browser"}
+                                  type="button"
+                                  className={`dash-icon-btn ${isHeaded ? "active" : ""}`}
+                                  title={
+                                    isHeaded
+                                      ? t("dash.action.hideBrowser")
+                                      : t("dash.action.showBrowser")
+                                  }
+                                  aria-label={
+                                    isHeaded
+                                      ? t("dash.action.hideBrowser")
+                                      : t("dash.action.showBrowser")
+                                  }
+                                  disabled={busy}
+                                  onClick={() => void toggleProfileBrowser(row)}
+                                >
+                                  {isHeaded ? <EyeOff size={13} /> : <Eye size={13} />}
+                                </button>
+                              )}
                               <button
                                 type="button"
                                 className="dash-icon-btn"

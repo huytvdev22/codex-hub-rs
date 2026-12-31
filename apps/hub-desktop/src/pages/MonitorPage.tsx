@@ -1,8 +1,13 @@
 import { useEffect, useState } from "react";
 import { Activity, BarChart3, Gauge, Stethoscope, Users } from "lucide-react";
-import type { DashboardStreamState } from "../lib/api";
+import { hubApi, type DashboardStreamState } from "../lib/api";
 import { useI18n } from "../lib/i18n";
-import { AppRoute, DashboardPage } from "./DashboardPage";
+import {
+  AppRoute,
+  DashboardPage,
+  ProfileAlertSummary,
+  summarizeProfileAlerts,
+} from "./DashboardPage";
 import { MonitoringPage } from "./MonitoringPage";
 import type { SettingsSectionId } from "./SettingsPage";
 
@@ -27,10 +32,30 @@ export function MonitorPage({
   const isVi = lang === "vi";
   const [tab, setTab] = useState<MonitorTab>("overview");
   const [streamState, setStreamState] = useState<DashboardStreamState>("live");
+  const [profileAlerts, setProfileAlerts] = useState<ProfileAlertSummary>({
+    signedOut: 0,
+    blocked: 0,
+    exhausted: 0,
+    total: 0,
+  });
   const [diagDeepLink, setDiagDeepLink] = useState<{
     tab: Exclude<MonitorTab, "overview">;
     diagId?: string;
   } | null>(null);
+
+  useEffect(() => {
+    if (tab === "overview" || gatewayStartupError) return;
+    let alive = true;
+    void hubApi
+      .getDashboardSnapshot()
+      .then((snap) => {
+        if (alive) setProfileAlerts(summarizeProfileAlerts(snap.alerts));
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [tab, gatewayStartupError]);
 
   useEffect(() => {
     if (!deepLink) return;
@@ -56,6 +81,31 @@ export function MonitorPage({
       : streamState === "connecting"
         ? t("dash.streamConnecting")
         : t("dash.streamOffline");
+
+  const profileAlertTooltip = (() => {
+    if (profileAlerts.total <= 0) return undefined;
+    const parts: string[] = [];
+    if (profileAlerts.signedOut > 0) {
+      parts.push(
+        isVi
+          ? `${profileAlerts.signedOut} cần đăng nhập`
+          : `${profileAlerts.signedOut} sign-in required`,
+      );
+    }
+    if (profileAlerts.blocked > 0) {
+      parts.push(
+        isVi ? `${profileAlerts.blocked} CAPTCHA` : `${profileAlerts.blocked} blocked`,
+      );
+    }
+    if (profileAlerts.exhausted > 0) {
+      parts.push(
+        isVi
+          ? `${profileAlerts.exhausted} hết quota`
+          : `${profileAlerts.exhausted} quota exhausted`,
+      );
+    }
+    return parts.join(" · ");
+  })();
 
   const tabs: Array<{ id: MonitorTab; label: string; icon: typeof Activity }> = [
     { id: "overview", label: t("monitor.tabOverview"), icon: Activity },
@@ -91,11 +141,23 @@ export function MonitorPage({
                   type="button"
                   role="tab"
                   aria-selected={tab === item.id}
+                  title={item.id === "profiles" ? profileAlertTooltip : undefined}
                   className={`asst-settings-tab ${tab === item.id ? "active" : ""}`}
                   onClick={() => setTab(item.id)}
                 >
                   <Icon size={14} />
                   <span>{item.label}</span>
+                  {item.id === "profiles" && profileAlerts.total > 0 && (
+                    <span
+                      className={`mon-tab-alert-badge ${
+                        profileAlerts.signedOut + profileAlerts.blocked > 0
+                          ? "is-danger"
+                          : "is-warning"
+                      }`}
+                    >
+                      {profileAlerts.total}
+                    </span>
+                  )}
                 </button>
               );
             })}
@@ -107,6 +169,7 @@ export function MonitorPage({
         <DashboardPage
           embedded
           onStreamStateChange={setStreamState}
+          onProfileAlertsChange={setProfileAlerts}
           notify={notify}
           gatewayStartupError={gatewayStartupError}
           onNavigate={onNavigate}
@@ -120,6 +183,7 @@ export function MonitorPage({
           activeTabOverride={tab}
           onSwitchTab={setTab}
           onOpenSettings={onOpenSettings}
+          onProfileAlertsChange={setProfileAlerts}
           notify={notify}
           deepLink={diagDeepLink}
           onConsumeDeepLink={() => setDiagDeepLink(null)}
