@@ -3996,3 +3996,85 @@ button.chat-quote-pill-main {
   justify-content: flex-end;
   gap: 6px;
 }
+
+/* Read Aloud (TTS VieNeu-TTS-Rust) */
+.chat-tts-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 24px;
+  padding: 0 8px 0 4px;
+  border-radius: var(--radius-round);
+  background: var(--primary-soft);
+  border: 1px solid color-mix(in srgb, var(--primary) 30%, var(--border));
+  color: var(--text-primary);
+  font-size: 11.5px;
+  font-weight: 500;
+}
+
+.chat-tts-stop-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: none;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--text-primary);
+  cursor: pointer;
+}
+
+.chat-tts-stop-btn:hover {
+  background: var(--bg-control-hover);
+}
+
+.chat-tts-eq {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  height: 11px;
+}
+
+.chat-tts-eq span {
+  width: 2px;
+  border-radius: 2px;
+  background: var(--primary);
+  animation: chatTtsBounce 0.9s ease-in-out infinite;
+}
+
+.chat-tts-eq span:nth-child(2) { animation-delay: 0.15s; }
+.chat-tts-eq span:nth-child(3) { animation-delay: 0.3s; }
+.chat-tts-eq span:nth-child(4) { animation-delay: 0.45s; }
+
+@keyframes chatTtsBounce {
+  0%, 100% { height: 3px; opacity: 0.55; }
+  50% { height: 11px; opacity: 1; }
+}
+
+.chat-tts-label {
+  white-space: nowrap;
+}
+
+.chat-tts-speed-btn {
+  border: none;
+  border-radius: var(--radius-round);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 1px 6px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.chat-tts-speed-btn:hover {
+  background: var(--bg-control-hover);
+}
+
+.chat-tts-popover {
+  width: 292px;
+  padding: 12px 14px;
+  white-space: normal;
+}

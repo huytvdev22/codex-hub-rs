@@ -27,6 +27,7 @@ hub-codex-integration.workspace = true
 hub-core.workspace = true
 hub-protocol.workspace = true
 hub-stt.workspace = true
+hub-tts.workspace = true
 hub-telegram.workspace = true
 hub-turn-engine.workspace = true
 reqwest.workspace = true

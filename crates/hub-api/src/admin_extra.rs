@@ -667,10 +667,37 @@ pub async fn admin_update_settings(
     cfg.stt.telegram_echo_transcript = req.stt.telegram_echo_transcript;
     cfg.stt.threads = req.stt.threads.clamp(1, 8);
 
+    let tts_model = hub_tts::normalize_tts_model(&req.tts.model);
+    let tts_device = req.tts.device.trim().to_ascii_lowercase();
+    if !matches!(tts_device.as_str(), "auto" | "cpu" | "gpu") {
+        return error_response(&HubError::InvalidRequest(format!(
+            "tts.device '{}' không hợp lệ (dùng 'auto', 'cpu' hoặc 'gpu')",
+            req.tts.device
+        )));
+    }
+    cfg.tts.engine = if req.tts.engine.trim().is_empty() {
+        "vieneu".to_string()
+    } else {
+        req.tts.engine.trim().to_ascii_lowercase()
+    };
+    cfg.tts.enabled = req.tts.enabled;
+    cfg.tts.model = tts_model;
+    cfg.tts.voice = if req.tts.voice.trim().is_empty() {
+        "Hải Đăng".to_string()
+    } else {
+        req.tts.voice.trim().to_string()
+    };
+    cfg.tts.speed = req.tts.speed.clamp(0.5, 2.0);
+    cfg.tts.device = tts_device;
+    cfg.tts.idle_ttl_secs = req.tts.idle_ttl_secs.clamp(30, 3600);
+
     match cfg.save(&state.hub_home) {
         Ok(_) => {
             state.stt.update_config(cfg.stt.clone());
             state.stt.update_low_resource(cfg.low_resource.enabled);
+            if let Some(tts) = &state.tts {
+                tts.update_config(cfg.tts.clone(), cfg.low_resource.enabled);
+            }
             state
                 .assistant
                 .broadcast_notifications_updated(&cfg.notifications);
@@ -809,6 +836,15 @@ fn to_settings_dto(cfg: &HubConfig) -> HubSettingsDto {
             telegram_auto_transcribe: cfg.stt.telegram_auto_transcribe,
             telegram_echo_transcript: cfg.stt.telegram_echo_transcript,
             threads: cfg.stt.threads,
+        },
+        tts: crate::schema::TtsSettingsDto {
+            engine: cfg.tts.engine.clone(),
+            enabled: cfg.tts.enabled,
+            model: cfg.tts.model.clone(),
+            voice: cfg.tts.voice.clone(),
+            speed: cfg.tts.speed,
+            device: cfg.tts.device.clone(),
+            idle_ttl_secs: cfg.tts.idle_ttl_secs,
         },
     }
 }

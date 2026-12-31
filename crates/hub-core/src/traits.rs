@@ -621,6 +621,136 @@ pub trait SpeechTranscriptionProvider: Send + Sync {
     async fn evict_idle_models(&self) -> usize;
 }
 
+/// Thông tin một giọng đọc TTS cục bộ.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TtsVoiceInfo {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub gender: String,
+    #[serde(default)]
+    pub region: String,
+    #[serde(default)]
+    pub style: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub featured: Option<u32>,
+    #[serde(default)]
+    pub is_custom: bool,
+}
+
+/// Trạng thái tức thời của engine TTS cục bộ (sidecar on-demand).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TtsStatusSnapshot {
+    pub engine: String,
+    pub enabled: bool,
+    pub ready: bool,
+    pub binary_installed: bool,
+    pub binary_version: Option<String>,
+    pub model_installed: bool,
+    pub sidecar_running: bool,
+    pub sidecar_port: Option<u16>,
+    pub tts_dir: String,
+    pub total_disk_bytes: u64,
+    pub model: String,
+    pub voice: String,
+    pub speed: f32,
+    pub device: String,
+    pub idle_ttl_secs: u64,
+    pub install_phase: String,
+    pub install_progress_pct: u8,
+    pub install_message: Option<String>,
+    pub last_error: Option<String>,
+    pub voices: Vec<TtsVoiceInfo>,
+}
+
+/// Kết quả cài đặt binary + model TTS cục bộ.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TtsInstallSummary {
+    pub binary_downloaded: bool,
+    pub model_downloaded: bool,
+    pub binary_version: String,
+    pub model: String,
+    pub total_bytes_written: u64,
+    pub status: TtsStatusSnapshot,
+}
+
+/// Tham số đầu vào để tổng hợp giọng nói cục bộ.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TtsSynthesizeInput {
+    pub text: String,
+    #[serde(default)]
+    pub voice: Option<String>,
+    #[serde(default)]
+    pub speed: Option<f32>,
+    #[serde(default = "default_tts_output_format")]
+    pub format: String,
+    #[serde(default = "default_true_bool")]
+    pub preprocess_markdown: bool,
+    #[serde(default)]
+    pub stream: bool,
+}
+
+fn default_tts_output_format() -> String {
+    "wav".to_string()
+}
+
+fn default_true_bool() -> bool {
+    true
+}
+
+/// Kết quả tổng hợp giọng nói cục bộ (không stream).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TtsSynthesizeOutput {
+    pub audio_bytes: Vec<u8>,
+    pub content_type: String,
+    pub format: String,
+    pub sample_rate: u32,
+    pub voice: String,
+    pub cleaned_text: String,
+    pub elapsed_ms: u64,
+}
+
+/// Luồng audio tổng hợp cuốn chiếu (streaming).
+pub struct TtsAudioStream {
+    pub content_type: String,
+    pub format: String,
+    pub sample_rate: u32,
+    pub voice: String,
+    pub cleaned_text: String,
+    pub chunks: tokio::sync::mpsc::Receiver<Result<Vec<u8>, HubError>>,
+}
+
+/// Capability Trait cho engine tổng hợp giọng nói cục bộ (TTS on-demand).
+#[async_trait]
+pub trait LocalTtsProvider: Send + Sync {
+    fn engine_id(&self) -> &'static str;
+
+    fn status(&self) -> TtsStatusSnapshot;
+
+    fn update_config(&self, config: crate::TtsConfig, low_resource: bool);
+
+    async fn install(&self, model: Option<String>) -> Result<TtsInstallSummary, HubError>;
+
+    async fn uninstall(&self) -> Result<u64, HubError>;
+
+    async fn synthesize(&self, input: TtsSynthesizeInput) -> Result<TtsSynthesizeOutput, HubError>;
+
+    async fn synthesize_stream(
+        &self,
+        input: TtsSynthesizeInput,
+    ) -> Result<TtsAudioStream, HubError>;
+
+    async fn evict_idle(&self) -> bool;
+
+    async fn shutdown(&self);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

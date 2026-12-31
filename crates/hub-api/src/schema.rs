@@ -549,6 +549,63 @@ impl Default for SttSettingsDto {
     }
 }
 
+fn default_tts_engine_dto() -> String {
+    "vieneu".to_string()
+}
+
+fn default_tts_model_dto() -> String {
+    "q8".to_string()
+}
+
+fn default_tts_voice_dto() -> String {
+    "Hải Đăng".to_string()
+}
+
+fn default_tts_speed_dto() -> f32 {
+    1.0
+}
+
+fn default_tts_device_dto() -> String {
+    "auto".to_string()
+}
+
+fn default_tts_ttl_dto() -> u64 {
+    180
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct TtsSettingsDto {
+    #[serde(default = "default_tts_engine_dto")]
+    pub engine: String,
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_tts_model_dto")]
+    pub model: String,
+    #[serde(default = "default_tts_voice_dto")]
+    pub voice: String,
+    #[serde(default = "default_tts_speed_dto")]
+    pub speed: f32,
+    #[serde(default = "default_tts_device_dto")]
+    pub device: String,
+    #[serde(default = "default_tts_ttl_dto")]
+    pub idle_ttl_secs: u64,
+}
+
+impl Default for TtsSettingsDto {
+    fn default() -> Self {
+        Self {
+            engine: default_tts_engine_dto(),
+            enabled: false,
+            model: default_tts_model_dto(),
+            voice: default_tts_voice_dto(),
+            speed: default_tts_speed_dto(),
+            device: default_tts_device_dto(),
+            idle_ttl_secs: default_tts_ttl_dto(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct HubSettingsDto {
@@ -583,6 +640,9 @@ pub struct HubSettingsDto {
     /// Cấu hình nhận dạng giọng nói cục bộ (STT).
     #[serde(default)]
     pub stt: SttSettingsDto,
+    /// Cấu hình tổng hợp giọng nói cục bộ (TTS).
+    #[serde(default)]
+    pub tts: TtsSettingsDto,
 }
 
 fn default_true_dto() -> bool {

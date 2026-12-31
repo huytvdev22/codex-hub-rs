@@ -243,6 +243,71 @@ fn default_stt_threads() -> usize {
     4
 }
 
+fn default_tts_engine() -> String {
+    "vieneu".to_string()
+}
+
+fn default_tts_model() -> String {
+    "q8".to_string()
+}
+
+fn default_tts_voice() -> String {
+    "Hải Đăng".to_string()
+}
+
+fn default_tts_speed() -> f32 {
+    1.0
+}
+
+fn default_tts_device() -> String {
+    "auto".to_string()
+}
+
+fn default_tts_idle_ttl_secs() -> u64 {
+    180
+}
+
+/// Cấu hình hệ thống tổng hợp giọng nói (Text-to-Speech) cục bộ chạy on-demand.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TtsConfig {
+    /// Engine TTS đang chọn (mặc định `"vieneu"`, chừa sẵn điểm mở rộng `"os"`, ...).
+    #[serde(default = "default_tts_engine")]
+    pub engine: String,
+    /// Bật/tắt TTS cục bộ toàn hệ thống.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Biến thể model (`"q8"` | `"base"` | `"nano"`).
+    #[serde(default = "default_tts_model")]
+    pub model: String,
+    /// Tên giọng mặc định (mặc định `"Hải Đăng"`).
+    #[serde(default = "default_tts_voice")]
+    pub voice: String,
+    /// Tốc độ đọc (0.5..=2.0, mặc định `1.0`).
+    #[serde(default = "default_tts_speed")]
+    pub speed: f32,
+    /// Thiết bị suy luận (`"auto"` | `"cpu"` | `"gpu"`).
+    #[serde(default = "default_tts_device")]
+    pub device: String,
+    /// Thời gian giữ tiến trình sidecar TTS khi rảnh trước khi tắt hẳn (giây).
+    #[serde(default = "default_tts_idle_ttl_secs")]
+    pub idle_ttl_secs: u64,
+}
+
+impl Default for TtsConfig {
+    fn default() -> Self {
+        Self {
+            engine: default_tts_engine(),
+            enabled: false,
+            model: default_tts_model(),
+            voice: default_tts_voice(),
+            speed: default_tts_speed(),
+            device: default_tts_device(),
+            idle_ttl_secs: default_tts_idle_ttl_secs(),
+        }
+    }
+}
+
 /// Cấu hình hệ thống nhận dạng giọng nói (Speech-to-Text) chạy cục bộ.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -410,7 +475,7 @@ pub fn sanitize_notification_preview(raw: &str, max_chars: usize) -> String {
 }
 
 /// Cấu hình trung tâm được lưu tại `~/.codex-hub/config.json`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HubConfig {
     pub version: u32,
@@ -480,6 +545,9 @@ pub struct HubConfig {
     /// Cấu hình nhận dạng giọng nói cục bộ (STT).
     #[serde(default)]
     pub stt: SttConfig,
+    /// Cấu hình tổng hợp giọng nói cục bộ (TTS).
+    #[serde(default)]
+    pub tts: TtsConfig,
 }
 
 /// Chuẩn hóa chế độ màu giao diện (`light` | `dark` | `system`).
@@ -593,6 +661,7 @@ impl Default for HubConfig {
             font_scale: None,
             notifications: NotificationConfig::default(),
             stt: SttConfig::default(),
+            tts: TtsConfig::default(),
         }
     }
 }

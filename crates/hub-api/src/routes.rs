@@ -86,8 +86,8 @@ use crate::schema::{
     NotificationSettingsDto, OpenAiErrorBody, OpenAiErrorEnvelope, PerformanceEntryDto,
     PerformanceListResponse, ProfileItemDto, ProfileScanResultDto, ProfilesListResponse,
     ProviderToggleRequest, QuotaCycleUsageDto, RefreshTargetRequest, ResponseObject, ResponseUsage,
-    ResponsesCreateRequest, ScannedModelSummaryDto, SttSettingsDto, V2ResponsesRequest,
-    WindowModeRequest,
+    ResponsesCreateRequest, ScannedModelSummaryDto, SttSettingsDto, TtsSettingsDto,
+    V2ResponsesRequest, WindowModeRequest,
 };
 use crate::sse::{
     build_response_object, collect_custom_tool_names, emit_error_sse_events,
@@ -99,6 +99,10 @@ use crate::stt_routes::{
     ROUTE_ADMIN_STT_STREAM, ROUTE_V1_AUDIO_TRANSCRIPTIONS,
 };
 use crate::terminal_pty::{self, ROUTE_ADMIN_PROJECT_TERMINAL_WS};
+use crate::tts_routes::{
+    self, SpeechCreateRequest, TtsInstallRequest, TtsInstallResponse, TtsStatusDto, TtsVoiceDto,
+    ROUTE_ADMIN_TTS_INSTALL, ROUTE_ADMIN_TTS_STATUS, ROUTE_ADMIN_TTS_UNLOAD, ROUTE_V1_AUDIO_SPEECH,
+};
 use crate::workspace_routes::{
     self, CreateProjectRequest, GitActionResponse, GitCommitRequest, GitDiffFileDto,
     GitDiffResponse, GitDiscardRequest, OpenIdeRequest, ProjectFileActionResponse,
@@ -174,6 +178,11 @@ pub const REGISTERED_API_ROUTES: &[(&str, &str)] = &[
     ("post", ROUTE_ADMIN_STT_DOWNLOAD),
     ("delete", ROUTE_ADMIN_STT_DELETE_PACK),
     ("get", ROUTE_ADMIN_STT_STREAM),
+    ("post", ROUTE_V1_AUDIO_SPEECH),
+    ("get", ROUTE_ADMIN_TTS_STATUS),
+    ("post", ROUTE_ADMIN_TTS_INSTALL),
+    ("delete", ROUTE_ADMIN_TTS_INSTALL),
+    ("post", ROUTE_ADMIN_TTS_UNLOAD),
     ("post", ROUTE_V1BETA_TTS_GENERATE),
     ("post", ROUTE_V1BETA_TTS_STREAM),
     ("post", ROUTE_ADMIN_DRAIN),
@@ -551,6 +560,11 @@ impl utoipa::Modify for BearerAuthAddon {
         stt_routes::admin_stt_download_models,
         stt_routes::admin_stt_delete_pack,
         stt_routes::admin_stt_stream_ws,
+        tts_routes::create_audio_speech,
+        tts_routes::admin_tts_status,
+        tts_routes::admin_tts_install,
+        tts_routes::admin_tts_uninstall,
+        tts_routes::admin_tts_unload,
     ),
     components(schemas(
         OpenAiErrorBody,
@@ -590,6 +604,12 @@ impl utoipa::Modify for BearerAuthAddon {
         SttStatusDto,
         SttDownloadRequest,
         SttDownloadResponse,
+        TtsSettingsDto,
+        TtsVoiceDto,
+        TtsStatusDto,
+        TtsInstallRequest,
+        TtsInstallResponse,
+        SpeechCreateRequest,
         HubSettingsDto,
         DetectedBrowserDto,
         BrowsersListResponse,

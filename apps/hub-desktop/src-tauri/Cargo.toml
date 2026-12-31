@@ -40,6 +40,7 @@ hub-cdp = { path = "../../../crates/hub-cdp" }
 hub-codex-integration = { path = "../../../crates/hub-codex-integration" }
 hub-core = { path = "../../../crates/hub-core" }
 hub-stt = { path = "../../../crates/hub-stt" }
+hub-tts = { path = "../../../crates/hub-tts" }
 hub-telegram = { path = "../../../crates/hub-telegram" }
 hub-turn-engine = { path = "../../../crates/hub-turn-engine" }
 serde = { version = "1", features = ["derive"] }

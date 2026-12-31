@@ -68,6 +68,8 @@ pub struct StorageReportDto {
     pub browser_bytes: u64,
     #[serde(default)]
     pub stt_models_bytes: u64,
+    #[serde(default)]
+    pub tts_models_bytes: u64,
     pub profiles: Vec<ProfileStorageItemDto>,
     pub orphans: Vec<OrphanStorageItemDto>,
 }
@@ -323,14 +325,19 @@ pub async fn admin_get_storage(State(state): State<ApiAppState>) -> Response {
     match inspect_storage(&state.hub_home) {
         Ok(r) => {
             let stt_models_bytes = hub_stt::compute_stt_models_disk_bytes(&state.hub_home);
+            let tts_models_bytes = hub_tts::compute_tts_disk_bytes(&state.hub_home);
             Json(StorageReportDto {
                 hub_home: r.hub_home,
-                total_bytes: r.total_bytes.saturating_add(stt_models_bytes),
+                total_bytes: r
+                    .total_bytes
+                    .saturating_add(stt_models_bytes)
+                    .saturating_add(tts_models_bytes),
                 profiles_bytes: r.profiles_bytes,
                 cache_bytes: r.cache_bytes,
                 logs_bytes: r.logs_bytes,
                 browser_bytes: r.browser_bytes,
                 stt_models_bytes,
+                tts_models_bytes,
                 profiles: r
                     .profiles
                     .into_iter()

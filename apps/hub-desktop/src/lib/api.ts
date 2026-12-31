@@ -217,6 +217,74 @@ export interface SttDownloadResponse {
   status: SttStatus;
 }
 
+export interface TtsSettings {
+  engine: string;
+  enabled: boolean;
+  model: "q8" | "base" | "nano" | string;
+  voice: string;
+  speed: number;
+  device: "auto" | "cpu" | "gpu" | string;
+  idleTtlSecs: number;
+}
+
+export const DEFAULT_TTS_SETTINGS: TtsSettings = {
+  engine: "vieneu",
+  enabled: false,
+  model: "q8",
+  voice: "Hải Đăng",
+  speed: 1.0,
+  device: "auto",
+  idleTtlSecs: 180,
+};
+
+export interface TtsVoice {
+  id: string;
+  name: string;
+  gender: string;
+  region: string;
+  style: string;
+  description: string;
+  featured: number | null;
+  isCustom: boolean;
+}
+
+export interface TtsStatus {
+  engine: string;
+  enabled: boolean;
+  ready: boolean;
+  binaryInstalled: boolean;
+  binaryVersion: string | null;
+  modelInstalled: boolean;
+  sidecarRunning: boolean;
+  sidecarPort: number | null;
+  ttsDir: string;
+  totalDiskBytes: number;
+  model: string;
+  voice: string;
+  speed: number;
+  device: string;
+  idleTtlSecs: number;
+  installPhase: string;
+  installProgressPct: number;
+  installMessage: string | null;
+  lastError: string | null;
+  voices: TtsVoice[];
+}
+
+export interface TtsInstallRequest {
+  model?: string;
+  enable?: boolean;
+}
+
+export interface TtsInstallResponse {
+  binaryDownloaded: boolean;
+  modelDownloaded: boolean;
+  binaryVersion: string;
+  model: string;
+  totalBytesWritten: number;
+  status: TtsStatus;
+}
+
 export interface HubSettings {
   host: string;
   port: number;
@@ -240,6 +308,7 @@ export interface HubSettings {
   browserEngine?: "auto" | "webview" | "chrome";
   notifications?: NotificationSettings;
   stt?: SttSettings;
+  tts?: TtsSettings;
 }
 
 export interface DetectedBrowser {
@@ -575,6 +644,20 @@ export const hubApi = {
       `/admin/stt/models/${encodeURIComponent(packId)}`,
       { method: "DELETE" },
     ),
+  getTtsStatus: () => request<TtsStatus>("/admin/tts/status"),
+  installTts: (body?: TtsInstallRequest) =>
+    request<TtsInstallResponse>("/admin/tts/install", {
+      method: "POST",
+      body: JSON.stringify(body ?? {}),
+    }),
+  uninstallTts: () =>
+    request<{ ok: boolean; message: string }>("/admin/tts/install", {
+      method: "DELETE",
+    }),
+  unloadTts: () =>
+    request<{ ok: boolean; message: string }>("/admin/tts/unload", {
+      method: "POST",
+    }),
   listBrowsers: () => request<{ data: DetectedBrowser[] }>("/admin/browsers"),
   installBrowser: () => request<DetectedBrowser>("/admin/browsers/install", { method: "POST" }),
   drain: () => request<{ ok: boolean; message: string }>("/admin/drain", { method: "POST" }),
@@ -1929,6 +2012,7 @@ export interface StorageReport {
   logsBytes: number;
   browserBytes: number;
   sttModelsBytes?: number;
+  ttsModelsBytes?: number;
   profiles: Array<{
     provider: string;
     profileId: string;
@@ -2669,6 +2753,26 @@ export async function buildProjectTerminalWsUrl(
   if (opts?.cwd && opts.cwd !== ".") params.set("cwd", opts.cwd);
   const qs = params.toString();
   return `${wsBase}/admin/projects/${encodeURIComponent(projectId)}/terminal/ws${qs ? `?${qs}` : ""}`;
+}
+
+export async function fetchTtsSpeechStream(
+  body: {
+    input: string;
+    voice?: string;
+    speed?: number;
+    response_format?: "pcm" | "wav";
+    stream?: boolean;
+    preprocess_markdown?: boolean;
+  },
+  signal?: AbortSignal,
+): Promise<Response> {
+  const { baseUrl } = await ensureGatewayInfo();
+  return fetch(`${baseUrl}/v1/audio/speech`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(body),
+    signal,
+  });
 }
 
 export async function buildSttStreamWsUrl(opts?: {

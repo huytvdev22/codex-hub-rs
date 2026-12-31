@@ -963,6 +963,10 @@ pub fn run() {
             let stt = Arc::new(hub_stt::TinyAsrProvider::new(&hub_home, config.stt.clone()));
             stt.update_low_resource(config.low_resource.enabled);
             assistant.set_stt_provider(Some(stt.clone()));
+            let tts: Arc<dyn hub_core::LocalTtsProvider> =
+                Arc::new(hub_tts::VieNeuTtsProvider::new(&hub_home, config.tts.clone()));
+            tts.update_config(config.tts.clone(), config.low_resource.enabled);
+            assistant.set_tts_provider(Some(tts.clone()));
             let telegram = Arc::new(TelegramBridge::new(&hub_home, assistant.clone()));
 
             let app_state = ApiAppState {
@@ -971,6 +975,7 @@ pub fn run() {
                 assistant,
                 telegram: telegram.clone(),
                 stt: stt.clone(),
+                tts: Some(tts.clone()),
                 chrome_host: Some(controller.clone()),
                 shutdown_tx: Some(shutdown_tx.clone()),
                 control_token,
@@ -1072,6 +1077,7 @@ pub fn run() {
                     let reaper_wv = server_wv.clone();
                     let reaper_chrome = server_chrome.clone();
                     let reaper_stt = app_state.stt.clone();
+                    let reaper_tts = app_state.tts.clone();
                     tokio::spawn(async move {
                         let mut ticker = tokio::time::interval(std::time::Duration::from_secs(30));
                         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1082,6 +1088,9 @@ pub fn run() {
                                     let _ = reaper_wv.reap_idle_surfaces().await;
                                     let _ = reaper_chrome.reap_idle_processes().await;
                                     let _ = reaper_stt.evict_idle_models().await;
+                                    if let Some(tts_ref) = &reaper_tts {
+                                        let _ = tts_ref.evict_idle().await;
+                                    }
                                 }
                                 res = reaper_shutdown.changed() => {
                                     if res.is_err() || *reaper_shutdown.borrow() {
@@ -1108,6 +1117,7 @@ pub fn run() {
                             }
                         }
                     }
+                    let shutdown_tts = app_state.tts.clone();
                     if let Err(err) =
                         serve_api_with_listener(listener, app_state, shutdown_rx).await
                     {
@@ -1122,6 +1132,9 @@ pub fn run() {
                     }
                     scheduler_asst.stop_scheduler();
                     server_tg.stop();
+                    if let Some(tts_ref) = shutdown_tts {
+                        tts_ref.shutdown().await;
+                    }
                     server_host.shutdown().await;
                 });
                 if *rx_check.borrow() {

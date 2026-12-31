@@ -10,6 +10,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { createPortal } from "react-dom";
 import {
   AlertCircle,
   ArrowDown,
@@ -50,6 +51,7 @@ import {
   Sparkles,
   Square,
   Terminal,
+  Volume2,
   X,
 } from "lucide-react";
 import { AgentIcon } from "./AgentIcon";
@@ -76,9 +78,11 @@ import {
   SttStatus,
   subscribeAssistantEvents,
   ToolExecutionEventItem,
+  TtsStatus,
   UsageFooterSettings,
 } from "../lib/api";
 import { LiveVoiceDictation, VoiceDictationState } from "../lib/voiceRecorder";
+import { StreamingTtsPlayer, TtsPlaybackState } from "../lib/ttsPlayer";
 import type { SettingsSectionId } from "../pages/SettingsPage";
 import { useI18n } from "../lib/i18n";
 import { parseFileRefSpec } from "../lib/fileRef";
@@ -694,6 +698,10 @@ const MessageRow = memo(function MessageRow({
   onViewChanges,
   onResumeCheckpoint,
   onJumpToMessage,
+  ttsActiveState,
+  ttsSpeed = 1.0,
+  onToggleSpeak,
+  onCycleTtsSpeed,
 }: {
   m: AssistantMessageItem;
   isLastAssistant: boolean;
@@ -728,6 +736,10 @@ const MessageRow = memo(function MessageRow({
   onViewChanges: (opts?: { scope?: "session" | "git"; files?: string[] }) => void;
   onResumeCheckpoint?: (threadId: string) => void;
   onJumpToMessage?: (msgId: number) => void;
+  ttsActiveState?: TtsPlaybackState;
+  ttsSpeed?: number;
+  onToggleSpeak?: (msgId: number, text: string, anchor: HTMLElement) => void;
+  onCycleTtsSpeed?: (msgId: number, text: string) => void;
 }) {
   const { lang, t } = useI18n();
   const isVi = lang === "vi";
@@ -1346,6 +1358,55 @@ const MessageRow = memo(function MessageRow({
               >
                 {copied ? <Check size={13} /> : <Copy size={13} />}
               </button>
+              {onToggleSpeak && m.content.trim().length > 0 && (
+                ttsActiveState && ttsActiveState !== "idle" ? (
+                  <div className="chat-tts-pill">
+                    <button
+                      type="button"
+                      className="chat-tts-stop-btn"
+                      title={t("assistant.chat.ttsStop")}
+                      aria-label={t("assistant.chat.ttsStop")}
+                      onClick={(e) => onToggleSpeak(m.id, m.content, e.currentTarget)}
+                    >
+                      <Square size={10} />
+                    </button>
+                    {ttsActiveState === "loading" ? (
+                      <Loader2 size={11} className="spin" />
+                    ) : (
+                      <span className="chat-tts-eq" aria-hidden="true">
+                        <span />
+                        <span />
+                        <span />
+                        <span />
+                      </span>
+                    )}
+                    <span className="chat-tts-label">
+                      {ttsActiveState === "loading"
+                        ? t("assistant.chat.ttsLoading")
+                        : t("assistant.chat.ttsPlaying")}
+                    </span>
+                    {onCycleTtsSpeed && (
+                      <button
+                        type="button"
+                        className="chat-tts-speed-btn"
+                        onClick={() => onCycleTtsSpeed(m.id, m.content)}
+                      >
+                        {ttsSpeed}×
+                      </button>
+                    )}
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    className="chat-icon-btn"
+                    title={t("assistant.chat.ttsSpeak")}
+                    aria-label={t("assistant.chat.ttsSpeak")}
+                    onClick={(e) => onToggleSpeak(m.id, m.content, e.currentTarget)}
+                  >
+                    <Volume2 size={13} />
+                  </button>
+                )
+              )}
               {m.id > 0 && (
                 <button
                   type="button"
@@ -1739,6 +1800,19 @@ export function AssistantChatTab({
   const [selectedModel, setSelectedModel] = useState(defaultModel || "gemini/auto");
   const [selectedEffort, setSelectedEffort] = useState(defaultReasoningEffort || "");
   const [sttStatus, setSttStatus] = useState<SttStatus | null>(null);
+  const [ttsStatus, setTtsStatus] = useState<TtsStatus | null>(null);
+  const [ttsPlayingMsgId, setTtsPlayingMsgId] = useState<number | null>(null);
+  const [ttsPlayState, setTtsPlayState] = useState<TtsPlaybackState>("idle");
+  const [ttsSpeed, setTtsSpeed] = useState<number>(1.0);
+  const [ttsMissingPopover, setTtsMissingPopover] = useState<{
+    msgId: number;
+    text: string;
+    top: number;
+    left: number;
+  } | null>(null);
+  const ttsPlayerRef = useRef<StreamingTtsPlayer | null>(null);
+  const ttsUsedOsRef = useRef<boolean>(false);
+  const ttsPopoverRef = useRef<HTMLDivElement | null>(null);
   const [micState, setMicState] = useState<VoiceDictationState>("idle");
   const [micLang, setMicLang] = useState<"vi" | "en">("vi");
   const [micSecs, setMicSecs] = useState(0);
@@ -1765,19 +1839,141 @@ export function AssistantChatTab({
     }
   }, []);
 
+  const refreshTtsStatus = useCallback(async () => {
+    try {
+      const s = await hubApi.getTtsStatus();
+      setTtsStatus(s);
+      if (typeof s.speed === "number" && s.speed >= 0.5 && s.speed <= 2.0) {
+        setTtsSpeed(s.speed);
+      }
+    } catch {
+      // Bỏ qua nếu gateway chưa phản hồi.
+    }
+  }, []);
+
   useEffect(() => {
     void refreshSttStatus();
+    void refreshTtsStatus();
     return () => {
       micRecorderRef.current?.cancel();
       micRecorderRef.current = null;
+      ttsPlayerRef.current?.stop();
+      ttsPlayerRef.current = null;
     };
-  }, [refreshSttStatus]);
+  }, [refreshSttStatus, refreshTtsStatus]);
 
   useEffect(() => {
     if (isActive) {
       void refreshSttStatus();
+      void refreshTtsStatus();
     }
-  }, [isActive, refreshSttStatus]);
+  }, [isActive, refreshSttStatus, refreshTtsStatus]);
+
+  useEffect(() => {
+    if (!ttsMissingPopover) return;
+    const onDocDown = (e: MouseEvent) => {
+      if (ttsPopoverRef.current && !ttsPopoverRef.current.contains(e.target as Node)) {
+        setTtsMissingPopover(null);
+      }
+    };
+    const onKey = (e: globalThis.KeyboardEvent) => {
+      if (e.key === "Escape") setTtsMissingPopover(null);
+    };
+    document.addEventListener("mousedown", onDocDown);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onDocDown);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [ttsMissingPopover]);
+
+  const stopTtsPlayback = useCallback(() => {
+    ttsPlayerRef.current?.stop();
+    setTtsPlayState("idle");
+    setTtsPlayingMsgId(null);
+  }, []);
+
+  const playMessageWithVieNeu = useCallback(
+    (msgId: number, text: string, speedOverride?: number) => {
+      if (!ttsPlayerRef.current) ttsPlayerRef.current = new StreamingTtsPlayer();
+      ttsUsedOsRef.current = false;
+      setTtsMissingPopover(null);
+      setTtsPlayingMsgId(msgId);
+      const effSpeed = speedOverride ?? ttsSpeed;
+      void ttsPlayerRef.current.playVieNeu({
+        text,
+        voice: ttsStatus?.voice,
+        speed: effSpeed,
+        onStateChange: (st) => {
+          setTtsPlayState(st);
+          if (st === "idle") setTtsPlayingMsgId(null);
+        },
+        onError: (msg) => {
+          notify(msg);
+          setTtsPlayState("idle");
+          setTtsPlayingMsgId(null);
+        },
+      });
+    },
+    [ttsSpeed, ttsStatus?.voice, notify],
+  );
+
+  const playMessageWithOs = useCallback(
+    (msgId: number, text: string, speedOverride?: number) => {
+      if (!ttsPlayerRef.current) ttsPlayerRef.current = new StreamingTtsPlayer();
+      ttsUsedOsRef.current = true;
+      setTtsMissingPopover(null);
+      setTtsPlayingMsgId(msgId);
+      ttsPlayerRef.current.playOsFallback({
+        text,
+        speed: speedOverride ?? ttsSpeed,
+        onStateChange: (st) => {
+          setTtsPlayState(st);
+          if (st === "idle") setTtsPlayingMsgId(null);
+        },
+        onError: (msg) => {
+          notify(msg);
+          setTtsPlayState("idle");
+          setTtsPlayingMsgId(null);
+        },
+      });
+    },
+    [ttsSpeed, notify],
+  );
+
+  const handleToggleSpeakMessage = useCallback(
+    (msgId: number, text: string, anchor: HTMLElement) => {
+      if (ttsPlayingMsgId === msgId && ttsPlayState !== "idle") {
+        stopTtsPlayback();
+        return;
+      }
+      if (ttsStatus?.ready && ttsStatus?.enabled) {
+        playMessageWithVieNeu(msgId, text);
+        return;
+      }
+      const rect = anchor.getBoundingClientRect();
+      const popW = 292;
+      const clampedLeft = Math.max(12, Math.min(rect.left, window.innerWidth - popW - 12));
+      const clampedTop = Math.max(12, rect.top - 10);
+      setTtsMissingPopover({ msgId, text, top: clampedTop, left: clampedLeft });
+    },
+    [ttsPlayingMsgId, ttsPlayState, ttsStatus, stopTtsPlayback, playMessageWithVieNeu],
+  );
+
+  const handleCycleTtsSpeed = useCallback(
+    (msgId: number, text: string) => {
+      const cycle = [1.0, 1.25, 1.5, 0.85];
+      const idx = cycle.indexOf(ttsSpeed);
+      const next = cycle[(idx + 1) % cycle.length];
+      setTtsSpeed(next);
+      if (ttsUsedOsRef.current) {
+        playMessageWithOs(msgId, text, next);
+      } else {
+        playMessageWithVieNeu(msgId, text, next);
+      }
+    },
+    [ttsSpeed, playMessageWithOs, playMessageWithVieNeu],
+  );
 
   useEffect(() => {
     if (micState !== "listening" && micState !== "connecting") {
@@ -6159,6 +6355,10 @@ export function AssistantChatTab({
                   }}
                   onViewChanges={handleViewChanges}
                   onJumpToMessage={jumpToMessage}
+                  ttsActiveState={ttsPlayingMsgId === m.id ? ttsPlayState : "idle"}
+                  ttsSpeed={ttsSpeed}
+                  onToggleSpeak={handleToggleSpeakMessage}
+                  onCycleTtsSpeed={handleCycleTtsSpeed}
                 />
               ))
             )}
@@ -7692,6 +7892,55 @@ export function AssistantChatTab({
           notify={notify}
         />
       )}
+
+      {/* Popover khi bấm nút Đọc nhưng chưa cài/bật VieNeu */}
+      {ttsMissingPopover &&
+        createPortal(
+          <div
+            ref={ttsPopoverRef}
+            className="thread-ctx-menu chat-tts-popover"
+            role="dialog"
+            aria-label={t("assistant.chat.ttsMissingTitle")}
+            style={{
+              position: "fixed",
+              left: `${ttsMissingPopover.left}px`,
+              top: `${ttsMissingPopover.top}px`,
+              transform: "translateY(-100%)",
+              zIndex: 1200,
+            }}
+            onContextMenu={(e) => e.preventDefault()}
+          >
+            <div className="mic-missing-title">{t("assistant.chat.ttsMissingTitle")}</div>
+            <div className="mic-missing-desc">{t("assistant.chat.ttsMissingDesc")}</div>
+            <div className="mic-missing-actions">
+              <button
+                type="button"
+                className="btn"
+                onClick={() =>
+                  playMessageWithOs(ttsMissingPopover.msgId, ttsMissingPopover.text)
+                }
+              >
+                {t("assistant.chat.ttsUseOs")}
+              </button>
+              <button
+                type="button"
+                className="btn primary"
+                onClick={() => {
+                  setTtsMissingPopover(null);
+                  try {
+                    window.sessionStorage.setItem("codex-hub:voice-tab", "tts");
+                  } catch {
+                    // Bỏ qua.
+                  }
+                  onOpenSettings?.("voice");
+                }}
+              >
+                {t("assistant.chat.ttsOpenSettings")}
+              </button>
+            </div>
+          </div>,
+          document.body,
+        )}
     </div>
   );
 }

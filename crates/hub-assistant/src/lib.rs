@@ -69,7 +69,7 @@ pub use workspace_env::{
 
 use hub_core::{
     atomic_write_private_file, ensure_private_dir, HubError, ImageTurnInput, ImageTurnOutput,
-    ProviderId, SpeechTranscriptionProvider,
+    LocalTtsProvider, ProviderId, SpeechTranscriptionProvider,
 };
 use hub_turn_engine::{ModelCatalogEntry, WebTurnEngine};
 use mcp_runtime::{compute_mcp_config_fingerprint, discover_enabled_mcp_tools, McpToolCatalog};
@@ -96,6 +96,7 @@ pub struct AssistantService {
     pub(crate) active_turns: Arc<std::sync::Mutex<HashMap<String, ActiveAssistantTurnSnapshot>>>,
     pub(crate) async_jobs: Arc<AsyncExecManager>,
     pub(crate) stt_provider: Arc<std::sync::RwLock<Option<Arc<dyn SpeechTranscriptionProvider>>>>,
+    pub(crate) tts_provider: Arc<std::sync::RwLock<Option<Arc<dyn LocalTtsProvider>>>>,
 }
 
 impl AssistantService {
@@ -126,6 +127,7 @@ impl AssistantService {
             active_turns: Arc::new(std::sync::Mutex::new(HashMap::new())),
             async_jobs,
             stt_provider: Arc::new(std::sync::RwLock::new(None)),
+            tts_provider: Arc::new(std::sync::RwLock::new(None)),
         }
     }
 
@@ -139,6 +141,18 @@ impl AssistantService {
     /// Lấy engine STT cục bộ đang gắn (nếu có).
     pub fn stt_provider(&self) -> Option<Arc<dyn SpeechTranscriptionProvider>> {
         self.stt_provider.read().ok().and_then(|g| g.clone())
+    }
+
+    /// Gắn engine TTS cục bộ on-demand (`VieNeu-TTS-Rust` hoặc engine mở rộng khác).
+    pub fn set_tts_provider(&self, provider: Option<Arc<dyn LocalTtsProvider>>) {
+        if let Ok(mut g) = self.tts_provider.write() {
+            *g = provider;
+        }
+    }
+
+    /// Lấy engine TTS cục bộ đang gắn (nếu có).
+    pub fn tts_provider(&self) -> Option<Arc<dyn LocalTtsProvider>> {
+        self.tts_provider.read().ok().and_then(|g| g.clone())
     }
 
     /// Trình quản lý tác vụ chạy nền (`async_exec`) kèm callback tự đánh thức thread gốc.

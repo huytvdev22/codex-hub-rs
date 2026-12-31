@@ -18,6 +18,7 @@ members = [
     "crates/hub-telegram",
     "crates/vendor-tinyasr",
     "crates/hub-stt",
+    "crates/hub-tts",
     "crates/hub-cli",
 ]
 
@@ -62,6 +63,7 @@ serde_json = "1"
 sha2 = "0.10"
 symphonia = { version = "0.5", default-features = false, features = ["mp3", "pcm", "wav", "flac", "aac", "isomp4", "ogg", "vorbis"] }
 sysinfo = { version = "0.33", default-features = false, features = ["system"] }
+tar = "0.4"
 thiserror = "2"
 tiktoken-rs = "0.12"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "process", "sync", "time", "io-util", "signal", "fs"] }
@@ -85,6 +87,7 @@ hub-assistant = { path = "crates/hub-assistant" }
 hub-codex-integration = { path = "crates/hub-codex-integration" }
 hub-telegram = { path = "crates/hub-telegram" }
 hub-stt = { path = "crates/hub-stt" }
+hub-tts = { path = "crates/hub-tts" }
 adapter-gemini = { path = "crates/adapters/adapter-gemini" }
 adapter-chatgpt = { path = "crates/adapters/adapter-chatgpt" }
 adapter-claude = { path = "crates/adapters/adapter-claude" }

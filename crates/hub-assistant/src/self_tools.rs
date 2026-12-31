@@ -346,6 +346,7 @@ impl HubSelfBuiltinTools {
             "set_appearance"
                 | "set_notifications"
                 | "set_stt_config"
+                | "set_tts_config"
                 | "update_settings"
                 | "toggle_mcp"
                 | "set_mcp_policy"
@@ -600,6 +601,79 @@ impl HubSelfBuiltinTools {
                     "ok": true,
                     "changed": changed,
                     "stt": cfg.stt
+                })
+                .to_string())
+            }
+            "get_tts_status" => {
+                let tts = self.assistant.tts_provider();
+                let cfg = HubConfig::load_or_default(hub_home).map_err(|e| e.to_string())?;
+                if let Some(provider) = tts {
+                    Ok(serde_json::to_string(&provider.status()).map_err(|e| e.to_string())?)
+                } else {
+                    Ok(json!({
+                        "engine": cfg.tts.engine,
+                        "enabled": cfg.tts.enabled,
+                        "ready": false,
+                        "model": cfg.tts.model,
+                        "voice": cfg.tts.voice,
+                        "speed": cfg.tts.speed,
+                        "device": cfg.tts.device,
+                        "note": "Engine TTS cục bộ chưa được gắn vào phiên runtime này."
+                    })
+                    .to_string())
+                }
+            }
+            "set_tts_config" => {
+                let mut cfg = HubConfig::load_or_default(hub_home).map_err(|e| e.to_string())?;
+                let mut changed = Vec::new();
+                if let Some(v) = args.get("enabled").and_then(Value::as_bool) {
+                    cfg.tts.enabled = v;
+                    changed.push("enabled");
+                }
+                if let Some(raw) = args.get("model").and_then(Value::as_str) {
+                    let m = raw.trim().to_ascii_lowercase();
+                    if matches!(m.as_str(), "q8" | "base" | "nano") {
+                        cfg.tts.model = m;
+                        changed.push("model");
+                    } else {
+                        return Err(format!("`model` TTS không hợp lệ: `{raw}`. Hỗ trợ: q8, base, nano."));
+                    }
+                }
+                if let Some(raw) = args.get("voice").and_then(Value::as_str) {
+                    let v = raw.trim();
+                    if !v.is_empty() {
+                        cfg.tts.voice = v.to_string();
+                        changed.push("voice");
+                    }
+                }
+                if let Some(v) = args.get("speed").and_then(Value::as_f64) {
+                    cfg.tts.speed = (v as f32).clamp(0.5, 2.0);
+                    changed.push("speed");
+                }
+                if let Some(raw) = args.get("device").and_then(Value::as_str) {
+                    let d = raw.trim().to_ascii_lowercase();
+                    if matches!(d.as_str(), "auto" | "cpu" | "gpu") {
+                        cfg.tts.device = d;
+                        changed.push("device");
+                    } else {
+                        return Err(format!("`device` TTS không hợp lệ: `{raw}`. Hỗ trợ: auto, cpu, gpu."));
+                    }
+                }
+                if let Some(v) = args.get("idleTtlSecs").and_then(Value::as_u64) {
+                    cfg.tts.idle_ttl_secs = v.clamp(30, 3600);
+                    changed.push("idleTtlSecs");
+                }
+                if changed.is_empty() {
+                    return Err("Không có trường TTS nào được cung cấp. Hỗ trợ: enabled, model, voice, speed, device, idleTtlSecs.".to_string());
+                }
+                cfg.save(hub_home).map_err(|e| e.to_string())?;
+                if let Some(provider) = self.assistant.tts_provider() {
+                    provider.update_config(cfg.tts.clone(), cfg.low_resource.enabled);
+                }
+                Ok(json!({
+                    "ok": true,
+                    "changed": changed,
+                    "tts": cfg.tts
                 })
                 .to_string())
             }
@@ -1400,6 +1474,8 @@ impl BuiltinToolProvider for HubSelfBuiltinTools {
                     "get_status",
                     "get_stt_status",
                     "set_stt_config",
+                    "get_tts_status",
+                    "set_tts_config",
                     "set_appearance",
                     "set_notifications",
                     "update_settings",
@@ -1470,6 +1546,22 @@ impl BuiltinToolProvider for HubSelfBuiltinTools {
             (
                 "threads",
                 json!({ "type": "integer", "description": "Số luồng CPU cho STT (set_stt_config)." }),
+            ),
+            (
+                "model",
+                json!({ "type": "string", "description": "Model TTS: q8 | base | nano (set_tts_config)." }),
+            ),
+            (
+                "voice",
+                json!({ "type": "string", "description": "Tên giọng đọc TTS cục bộ, vd: Hải Đăng (set_tts_config)." }),
+            ),
+            (
+                "speed",
+                json!({ "type": "number", "description": "Tốc độ đọc TTS 0.5..=2.0 (set_tts_config)." }),
+            ),
+            (
+                "device",
+                json!({ "type": "string", "description": "Thiết bị TTS: auto | cpu | gpu (set_tts_config)." }),
             ),
             (
                 "onErrorOrAlert",

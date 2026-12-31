@@ -14,6 +14,7 @@ pub mod schema;
 pub mod sse;
 pub mod stt_routes;
 pub mod terminal_pty;
+pub mod tts_routes;
 pub mod workspace_routes;
 
 pub use assistant_chat_routes::{
@@ -110,6 +111,10 @@ pub use stt_routes::{
     ROUTE_ADMIN_STT_STREAM, ROUTE_V1_AUDIO_TRANSCRIPTIONS,
 };
 pub use terminal_pty::ROUTE_ADMIN_PROJECT_TERMINAL_WS;
+pub use tts_routes::{
+    HEADER_TTS_ENGINE, HEADER_TTS_SAMPLE_RATE, HEADER_TTS_VOICE, ROUTE_ADMIN_TTS_INSTALL,
+    ROUTE_ADMIN_TTS_STATUS, ROUTE_ADMIN_TTS_UNLOAD, ROUTE_V1_AUDIO_SPEECH,
+};
 pub use workspace_routes::{
     ROUTE_ADMIN_PROJECTS, ROUTE_ADMIN_PROJECT_FILE, ROUTE_ADMIN_PROJECT_FILE_CREATE,
     ROUTE_ADMIN_PROJECT_FILE_DELETE, ROUTE_ADMIN_PROJECT_FILE_RAW, ROUTE_ADMIN_PROJECT_FILE_RENAME,
@@ -170,6 +175,7 @@ pub struct ApiAppState {
     pub assistant: Arc<AssistantService>,
     pub telegram: Arc<TelegramBridge>,
     pub stt: Arc<dyn hub_core::SpeechTranscriptionProvider>,
+    pub tts: Option<Arc<dyn hub_core::LocalTtsProvider>>,
     pub chrome_host: Option<Arc<dyn ManagedBrowserController>>,
     pub shutdown_tx: Option<watch::Sender<bool>>,
     /// Control token bảo vệ toàn bộ `/admin/*` qua `Authorization: Bearer <token>`.
@@ -280,6 +286,9 @@ pub fn build_router(state: ApiAppState) -> Router {
             axum::http::HeaderName::from_static(HEADER_BUNDLE_FILE_COUNT),
             axum::http::HeaderName::from_static(HEADER_BUNDLE_WEBVIEW_COOKIE_COUNT),
             axum::http::HeaderName::from_static(HEADER_BUNDLE_FILENAME),
+            axum::http::HeaderName::from_static(HEADER_TTS_ENGINE),
+            axum::http::HeaderName::from_static(HEADER_TTS_VOICE),
+            axum::http::HeaderName::from_static(HEADER_TTS_SAMPLE_RATE),
         ]);
 
     let public_routes = Router::new()
@@ -306,6 +315,7 @@ pub fn build_router(state: ApiAppState) -> Router {
             post(stt_routes::create_audio_transcription)
                 .layer(DefaultBodyLimit::max(stt_routes::MAX_AUDIO_UPLOAD_BYTES)),
         )
+        .route(ROUTE_V1_AUDIO_SPEECH, post(tts_routes::create_audio_speech))
         .route(ROUTE_V1BETA_TTS, post(media::gemini_tts_generate))
         .route(
             ROUTE_ASSISTANT_MODELS,
@@ -420,6 +430,12 @@ pub fn build_router(state: ApiAppState) -> Router {
             delete(stt_routes::admin_stt_delete_pack),
         )
         .route(ROUTE_ADMIN_STT_STREAM, get(stt_routes::admin_stt_stream_ws))
+        .route(ROUTE_ADMIN_TTS_STATUS, get(tts_routes::admin_tts_status))
+        .route(
+            ROUTE_ADMIN_TTS_INSTALL,
+            post(tts_routes::admin_tts_install).delete(tts_routes::admin_tts_uninstall),
+        )
+        .route(ROUTE_ADMIN_TTS_UNLOAD, post(tts_routes::admin_tts_unload))
         .route(ROUTE_ADMIN_BROWSERS, get(admin_extra::admin_list_browsers))
         .route(
             ROUTE_ADMIN_BROWSERS_INSTALL,
@@ -1009,6 +1025,10 @@ mod tests {
                 tmp,
                 hub_core::SttConfig::default(),
             )),
+            tts: Some(Arc::new(hub_tts::VieNeuTtsProvider::new(
+                tmp,
+                hub_core::TtsConfig::default(),
+            ))),
             chrome_host: None,
             shutdown_tx: Some(tx),
             control_token: "test-control-token-123456".to_string(),
@@ -1366,6 +1386,10 @@ mod tests {
                 &tmp,
                 hub_core::SttConfig::default(),
             )),
+            tts: Some(Arc::new(hub_tts::VieNeuTtsProvider::new(
+                &tmp,
+                hub_core::TtsConfig::default(),
+            ))),
             chrome_host: None,
             shutdown_tx: Some(tx),
             control_token: "test-control-token-123456".to_string(),
@@ -2436,6 +2460,10 @@ mod tests {
                 &tmp,
                 hub_core::SttConfig::default(),
             )),
+            tts: Some(Arc::new(hub_tts::VieNeuTtsProvider::new(
+                &tmp,
+                hub_core::TtsConfig::default(),
+            ))),
             chrome_host: None,
             shutdown_tx: None,
             control_token: String::new(),
@@ -2627,6 +2655,10 @@ mod tests {
                 &tmp,
                 hub_core::SttConfig::default(),
             )),
+            tts: Some(Arc::new(hub_tts::VieNeuTtsProvider::new(
+                &tmp,
+                hub_core::TtsConfig::default(),
+            ))),
             chrome_host: None,
             shutdown_tx: None,
             control_token: "dash-sse-tok".to_string(),
@@ -2744,6 +2776,10 @@ mod tests {
                 &tmp,
                 hub_core::SttConfig::default(),
             )),
+            tts: Some(Arc::new(hub_tts::VieNeuTtsProvider::new(
+                &tmp,
+                hub_core::TtsConfig::default(),
+            ))),
             chrome_host: None,
             shutdown_tx: None,
             control_token: "sync-tok".to_string(),
@@ -2847,6 +2883,10 @@ mod tests {
                 &tmp,
                 hub_core::SttConfig::default(),
             )),
+            tts: Some(Arc::new(hub_tts::VieNeuTtsProvider::new(
+                &tmp,
+                hub_core::TtsConfig::default(),
+            ))),
             chrome_host: None,
             shutdown_tx: None,
             control_token: "limit-tok".to_string(),
@@ -3853,6 +3893,54 @@ mod tests {
                         format!("multipart/form-data; boundary={boundary}"),
                     )
                     .body(Body::from(multipart_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_bad.status(), StatusCode::BAD_REQUEST);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn admin_tts_status_and_speech_route_smoke() {
+        let tmp = std::env::temp_dir().join(format!("codex-hub-tts-api-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&tmp).unwrap();
+        let app = setup_router(&tmp);
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/admin/tts/status")
+                    .header(header::AUTHORIZATION, "Bearer test-control-token-123456")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(r.into_body(), 1024 * 64)
+            .await
+            .unwrap();
+        let val: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(val["engine"], "vieneu");
+        assert_eq!(val["ready"], false);
+        assert_eq!(val["model"], "q8");
+
+        let r_bad = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/audio/speech")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "input": "Xin chào",
+                            "response_format": "ogg_invalid"
+                        })
+                        .to_string(),
+                    ))
                     .unwrap(),
             )
             .await

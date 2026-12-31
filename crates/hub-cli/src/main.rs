@@ -542,6 +542,7 @@ async fn run_serve(
     };
 
     let stt_cfg = config.stt.clone();
+    let tts_cfg = config.tts.clone();
     let low_resource_enabled = config.low_resource.enabled;
     let (chrome_host, engine) = build_gemini_runtime(&hub_home, config, headed);
     let _ = engine.catalog().sync_codex_catalog_file();
@@ -607,6 +608,10 @@ async fn run_serve(
     let stt = Arc::new(hub_stt::TinyAsrProvider::new(&hub_home, stt_cfg));
     stt.update_low_resource(low_resource_enabled);
     assistant.set_stt_provider(Some(stt.clone()));
+    let tts: Arc<dyn hub_core::LocalTtsProvider> =
+        Arc::new(hub_tts::VieNeuTtsProvider::new(&hub_home, tts_cfg.clone()));
+    tts.update_config(tts_cfg, low_resource_enabled);
+    assistant.set_tts_provider(Some(tts.clone()));
     let telegram = Arc::new(TelegramBridge::new(&hub_home, assistant.clone()));
     assistant.set_delivery_sink(Some(telegram.clone()));
     assistant.start_scheduler(Some(telegram.clone()));
@@ -627,6 +632,7 @@ async fn run_serve(
     );
     let reaper_chrome = chrome_host.clone();
     let reaper_stt = stt.clone();
+    let reaper_tts = tts.clone();
     let mut reaper_shutdown = shutdown_rx.clone();
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(std::time::Duration::from_secs(30));
@@ -637,6 +643,7 @@ async fn run_serve(
                 _ = ticker.tick() => {
                     let _ = reaper_chrome.reap_idle_processes().await;
                     let _ = reaper_stt.evict_idle_models().await;
+                    let _ = reaper_tts.evict_idle().await;
                 }
                 res = reaper_shutdown.changed() => {
                     if res.is_err() || *reaper_shutdown.borrow() {
@@ -654,6 +661,7 @@ async fn run_serve(
             assistant: assistant.clone(),
             telegram: telegram.clone(),
             stt,
+            tts: Some(tts.clone()),
             chrome_host: Some(chrome_host.clone()),
             shutdown_tx: Some(shutdown_tx),
             control_token,
@@ -666,6 +674,7 @@ async fn run_serve(
     assistant.stop_scheduler();
 
     telegram.stop();
+    tts.shutdown().await;
     chrome_host.shutdown().await;
     res?;
     Ok(())

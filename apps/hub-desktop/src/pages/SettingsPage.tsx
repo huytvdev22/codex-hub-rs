@@ -27,6 +27,7 @@ import {
   Stethoscope,
   Trash2,
   UserCog,
+  Volume2,
   Wrench,
   X,
   XCircle,
@@ -36,6 +37,7 @@ import { check as checkTauriUpdate } from "@tauri-apps/plugin-updater";
 import {
   DEFAULT_NOTIFICATION_SETTINGS,
   DEFAULT_STT_SETTINGS,
+  DEFAULT_TTS_SETTINGS,
   DoctorReport,
   getNotificationPermission,
   HealthzResponse,
@@ -51,11 +53,14 @@ import {
   StorageReport,
   SttSettings,
   SttStatus,
+  TtsSettings,
+  TtsStatus,
   UiState,
   UpdateCheckResult,
   UpdaterSettings,
 } from "../lib/api";
 import { LiveVoiceDictation } from "../lib/voiceRecorder";
+import { StreamingTtsPlayer, TtsPlaybackState } from "../lib/ttsPlayer";
 import { useI18n } from "../lib/i18n";
 import {
   ACCENT_PRESETS,
@@ -187,6 +192,14 @@ const SEARCH_INDEX: SearchIndexEntry[] = [
     descVi: "Nhận dạng giọng nói offline",
     descEn: "Offline speech recognition",
     keywords: "voice stt mic micro tinyasr giong noi whisper srt speech",
+  },
+  {
+    section: "voice",
+    titleVi: "Đọc phản hồi AI (TTS)",
+    titleEn: "AI Read Aloud (TTS)",
+    descVi: "Đọc câu trả lời AI offline bằng VieNeu-TTS-Rust 48 kHz",
+    descEn: "Offline 48 kHz AI read-aloud powered by VieNeu-TTS-Rust",
+    keywords: "voice tts read aloud vieneu doc giong noi speaker loa audio",
   },
   {
     section: "gateway",
@@ -518,6 +531,22 @@ export function SettingsPage({
   const [sttTestText, setSttTestText] = useState<string>("");
   const sttRecorderRef = useRef<LiveVoiceDictation | null>(null);
   const sttCommittedRef = useRef<string>("");
+  const [voiceSubTab, setVoiceSubTab] = useState<"stt" | "tts">(() => {
+    try {
+      const pending = window.sessionStorage.getItem("codex-hub:voice-tab");
+      if (pending === "tts" || pending === "stt") {
+        window.sessionStorage.removeItem("codex-hub:voice-tab");
+        return pending;
+      }
+    } catch {
+      // Bỏ qua nếu sessionStorage bị hạn chế.
+    }
+    return "stt";
+  });
+  const [ttsStatus, setTtsStatus] = useState<TtsStatus | null>(null);
+  const [ttsBusy, setTtsBusy] = useState(false);
+  const [ttsPreviewState, setTtsPreviewState] = useState<TtsPlaybackState>("idle");
+  const ttsPlayerRef = useRef<StreamingTtsPlayer | null>(null);
 
   const refreshSttStatus = async () => {
     try {
@@ -528,19 +557,49 @@ export function SettingsPage({
     }
   };
 
+  const refreshTtsStatus = async () => {
+    try {
+      const s = await hubApi.getTtsStatus();
+      setTtsStatus(s);
+    } catch {
+      // Giữ trạng thái cũ nếu gateway chưa phản hồi.
+    }
+  };
+
   useEffect(() => {
     void refreshSttStatus();
+    void refreshTtsStatus();
     return () => {
       sttRecorderRef.current?.cancel();
       sttRecorderRef.current = null;
+      ttsPlayerRef.current?.stop();
+      ttsPlayerRef.current = null;
     };
   }, []);
 
   useEffect(() => {
     if (activeSection === "voice") {
+      try {
+        const pending = window.sessionStorage.getItem("codex-hub:voice-tab");
+        if (pending === "tts" || pending === "stt") {
+          window.sessionStorage.removeItem("codex-hub:voice-tab");
+          setVoiceSubTab(pending);
+        }
+      } catch {
+        // Bỏ qua nếu không đọc được sessionStorage.
+      }
       void refreshSttStatus();
+      void refreshTtsStatus();
     }
   }, [activeSection]);
+
+  useEffect(() => {
+    if (!ttsBusy) return;
+    const id = window.setInterval(() => {
+      void refreshTtsStatus();
+    }, 700);
+    return () => window.clearInterval(id);
+  }, [ttsBusy]);
 
   const currentStt: SttSettings = useMemo(
     () => ({
@@ -549,6 +608,87 @@ export function SettingsPage({
     }),
     [settings?.stt],
   );
+
+  const currentTts: TtsSettings = useMemo(
+    () => ({
+      ...DEFAULT_TTS_SETTINGS,
+      ...(settings?.tts ?? {}),
+    }),
+    [settings?.tts],
+  );
+
+  const saveTtsPatch = async (patch: Partial<TtsSettings>) => {
+    if (!settings) return;
+    const nextTts: TtsSettings = { ...currentTts, ...patch };
+    const nextSettings: HubSettings = { ...settings, tts: nextTts };
+    setSettings(nextSettings);
+    try {
+      const saved = await hubApi.saveSettings(nextSettings);
+      setSettings(saved);
+      setSavedSettings(saved);
+      await refreshTtsStatus();
+    } catch (e) {
+      setSettings(settings);
+      notify((e as Error).message);
+    }
+  };
+
+  const handleInstallTts = async () => {
+    setTtsBusy(true);
+    try {
+      const res = await hubApi.installTts({ model: currentTts.model || "q8", enable: true });
+      setTtsStatus(res.status);
+      if (settings) {
+        const nextTts: TtsSettings = { ...currentTts, model: res.model, enabled: true };
+        setSettings({ ...settings, tts: nextTts });
+        setSavedSettings((prev) => (prev ? { ...prev, tts: nextTts } : prev));
+      }
+      notify(t("settings.voice.ttsInstalledToast"));
+    } catch (e) {
+      notify((e as Error).message);
+      await refreshTtsStatus();
+    } finally {
+      setTtsBusy(false);
+    }
+  };
+
+  const handleUninstallTts = async () => {
+    ttsPlayerRef.current?.stop();
+    setTtsPreviewState("idle");
+    setTtsBusy(true);
+    try {
+      await hubApi.uninstallTts();
+      if (settings) {
+        const nextTts: TtsSettings = { ...currentTts, enabled: false };
+        setSettings({ ...settings, tts: nextTts });
+        setSavedSettings((prev) => (prev ? { ...prev, tts: nextTts } : prev));
+      }
+      await refreshTtsStatus();
+      notify(t("settings.voice.ttsUninstalledToast"));
+    } catch (e) {
+      notify((e as Error).message);
+    } finally {
+      setTtsBusy(false);
+    }
+  };
+
+  const handleToggleTtsPreview = async () => {
+    if (!ttsPlayerRef.current) {
+      ttsPlayerRef.current = new StreamingTtsPlayer();
+    }
+    if (ttsPreviewState !== "idle") {
+      ttsPlayerRef.current.stop();
+      setTtsPreviewState("idle");
+      return;
+    }
+    await ttsPlayerRef.current.playVieNeu({
+      text: t("settings.voice.ttsPreviewText"),
+      voice: currentTts.voice,
+      speed: currentTts.speed,
+      onStateChange: setTtsPreviewState,
+      onError: (msg) => notify(msg),
+    });
+  };
 
   const saveSttPatch = async (patch: Partial<SttSettings>) => {
     if (!settings) return;
@@ -1107,7 +1247,7 @@ export function SettingsPage({
               </>
             )}
 
-            {/* Giọng nói (STT) — tối giản đúng 3 dòng Cấu hình + Gói model + Thử Mic */}
+            {/* Giọng nói (2 sub-tabs: STT tinyasr & TTS VieNeu-TTS-Rust) */}
             {activeSection === "voice" && (
               <>
                 <div className="settings-page-head">
@@ -1115,8 +1255,33 @@ export function SettingsPage({
                   <p className="settings-page-desc">{t("settings.voice.desc")}</p>
                 </div>
 
-                <div className="settings-section">
-                  <div className="settings-section-label">{t("settings.voice.sectionGeneral")}</div>
+                <div className="asst-settings-tabs" role="tablist" aria-label={t("settings.nav.voice")}>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={voiceSubTab === "stt"}
+                    className={`asst-settings-tab ${voiceSubTab === "stt" ? "active" : ""}`}
+                    onClick={() => setVoiceSubTab("stt")}
+                  >
+                    <Mic size={13} />
+                    <span>{t("settings.voice.tabStt")}</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={voiceSubTab === "tts"}
+                    className={`asst-settings-tab ${voiceSubTab === "tts" ? "active" : ""}`}
+                    onClick={() => setVoiceSubTab("tts")}
+                  >
+                    <Volume2 size={13} />
+                    <span>{t("settings.voice.tabTts")}</span>
+                  </button>
+                </div>
+
+                {voiceSubTab === "stt" && (
+                  <>
+                    <div className="settings-section">
+                      <div className="settings-section-label">{t("settings.voice.sectionGeneral")}</div>
 
                   <SettingRow title={t("settings.voice.enable")}>
                     <ToggleSwitch
@@ -1231,23 +1396,171 @@ export function SettingsPage({
                   })}
                 </div>
 
-                <div className="settings-section">
-                  <div className="settings-section-label">{t("settings.voice.sectionMic")}</div>
-                  <SettingRow
-                    title={t("settings.voice.testMicLabel")}
-                    desc={sttTestText || undefined}
-                  >
-                    <button
-                      type="button"
-                      className={`btn stt-nowrap-btn ${sttTesting ? "danger" : ""}`}
-                      disabled={!sttStatus?.ready}
-                      onClick={() => void handleToggleTestMic()}
-                    >
-                      {sttTesting ? <Square size={12} /> : <Mic size={13} />}
-                      {sttTesting ? t("settings.voice.stopMic") : t("settings.voice.testMic")}
-                    </button>
-                  </SettingRow>
-                </div>
+                    <div className="settings-section">
+                      <div className="settings-section-label">{t("settings.voice.sectionMic")}</div>
+                      <SettingRow
+                        title={t("settings.voice.testMicLabel")}
+                        desc={sttTestText || undefined}
+                      >
+                        <button
+                          type="button"
+                          className={`btn stt-nowrap-btn ${sttTesting ? "danger" : ""}`}
+                          disabled={!sttStatus?.ready}
+                          onClick={() => void handleToggleTestMic()}
+                        >
+                          {sttTesting ? <Square size={12} /> : <Mic size={13} />}
+                          {sttTesting ? t("settings.voice.stopMic") : t("settings.voice.testMic")}
+                        </button>
+                      </SettingRow>
+                    </div>
+                  </>
+                )}
+
+                {voiceSubTab === "tts" && (
+                  <>
+                    <div className="settings-section">
+                      <div className="settings-section-label">{t("settings.voice.sectionGeneral")}</div>
+
+                      <SettingRow title={t("settings.voice.ttsEnable")}>
+                        <ToggleSwitch
+                          checked={Boolean(currentTts.enabled)}
+                          label={t("settings.voice.ttsEnable")}
+                          onChange={(enabled) => void saveTtsPatch({ enabled })}
+                        />
+                      </SettingRow>
+
+                      <SettingRow title={t("settings.voice.ttsVoice")}>
+                        <div className="tts-voice-row-ctrl">
+                          <select
+                            className="select settings-control-select"
+                            value={currentTts.voice}
+                            onChange={(e) => void saveTtsPatch({ voice: e.target.value })}
+                          >
+                            {(ttsStatus?.voices?.length ?? 0) > 0 ? (
+                              ttsStatus!.voices.map((v) => (
+                                <option key={v.id} value={v.name}>
+                                  {v.description ? `${v.name} · ${v.description}` : v.name}
+                                </option>
+                              ))
+                            ) : (
+                              <option value={currentTts.voice || "Hải Đăng"}>
+                                {currentTts.voice || "Hải Đăng"}
+                              </option>
+                            )}
+                          </select>
+                          <button
+                            type="button"
+                            className={`btn stt-nowrap-btn ${ttsPreviewState !== "idle" ? "danger" : ""}`}
+                            disabled={!ttsStatus?.ready || ttsBusy}
+                            onClick={() => void handleToggleTtsPreview()}
+                          >
+                            {ttsPreviewState !== "idle" ? (
+                              <Square size={12} />
+                            ) : (
+                              <Volume2 size={13} />
+                            )}
+                            {ttsPreviewState !== "idle"
+                              ? t("settings.voice.ttsStopPreview")
+                              : t("settings.voice.ttsPreview")}
+                          </button>
+                        </div>
+                      </SettingRow>
+
+                      <SettingRow title={t("settings.voice.ttsSpeed")}>
+                        <select
+                          className="select settings-control-select"
+                          value={String(currentTts.speed)}
+                          onChange={(e) =>
+                            void saveTtsPatch({ speed: Number(e.target.value) || 1.0 })
+                          }
+                        >
+                          <option value="0.85">{t("settings.voice.ttsSpeedSlow")}</option>
+                          <option value="1">{t("settings.voice.ttsSpeedNormal")}</option>
+                          <option value="1.25">{t("settings.voice.ttsSpeedMedium")}</option>
+                          <option value="1.5">{t("settings.voice.ttsSpeedFast")}</option>
+                        </select>
+                      </SettingRow>
+                    </div>
+
+                    <div className="settings-section">
+                      <div className="settings-section-label settings-section-label-row">
+                        <span>{t("settings.voice.ttsSectionEngine")}</span>
+                        <span className="badge neutral stt-nowrap-badge">
+                          {t("settings.voice.ttsAutoIdleBadge")}
+                        </span>
+                      </div>
+
+                      <div className="settings-row align-start">
+                        <div className="settings-row-info">
+                          <div className="settings-stt-pack-title">
+                            <span>{t("settings.voice.ttsPackName")}</span>
+                            <span className="settings-stt-pack-size">
+                              {ttsStatus?.ready && (ttsStatus.totalDiskBytes ?? 0) > 0
+                                ? formatStorageBytes(ttsStatus.totalDiskBytes)
+                                : "~198 MB"}
+                            </span>
+                            <span
+                              className={`badge stt-nowrap-badge ${
+                                ttsStatus?.ready ? "ready" : "warning"
+                              }`}
+                            >
+                              {ttsStatus?.ready
+                                ? t("settings.voice.installed")
+                                : t("settings.voice.notInstalled")}
+                            </span>
+                          </div>
+                          <div className="settings-row-desc">
+                            {ttsBusy && ttsStatus?.installMessage
+                              ? ttsStatus.installMessage
+                              : ttsStatus?.ready
+                                ? t("settings.voice.ttsPackReadyDesc")
+                                : t("settings.voice.ttsPackDesc")}
+                          </div>
+                          {ttsStatus?.lastError && !ttsBusy && !ttsStatus?.ready && (
+                            <div className="settings-row-desc" style={{ color: "var(--danger)" }}>
+                              {ttsStatus.lastError}
+                            </div>
+                          )}
+                          {ttsBusy && (
+                            <div className="tts-progress-wrap" aria-label="Tiến độ cài đặt TTS">
+                              <div
+                                className="tts-progress-bar"
+                                style={{
+                                  width: `${Math.max(6, Math.min(100, ttsStatus?.installProgressPct ?? 8))}%`,
+                                }}
+                              />
+                            </div>
+                          )}
+                        </div>
+                        <div className="settings-row-control">
+                          {ttsStatus?.ready ? (
+                            <button
+                              key="tts-uninstall"
+                              type="button"
+                              className="btn danger stt-nowrap-btn"
+                              disabled={ttsBusy}
+                              onClick={() => void handleUninstallTts()}
+                            >
+                              {t("settings.voice.ttsUninstallBtn")}
+                            </button>
+                          ) : (
+                            <button
+                              key="tts-install"
+                              type="button"
+                              className="btn primary stt-nowrap-btn"
+                              disabled={ttsBusy}
+                              onClick={() => void handleInstallTts()}
+                            >
+                              {ttsBusy
+                                ? t("settings.voice.ttsInstallingBtn")
+                                : t("settings.voice.ttsInstallBtn")}
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  </>
+                )}
               </>
             )}
 
@@ -1940,6 +2253,14 @@ export function SettingsPage({
                           <div className="stat-label">STT Models</div>
                           <div className="stat-value">
                             {formatStorageBytes(storage.sttModelsBytes ?? 0)}
+                          </div>
+                        </div>
+                      )}
+                      {(storage.ttsModelsBytes ?? 0) > 0 && (
+                        <div className="stat-card">
+                          <div className="stat-label">TTS Models</div>
+                          <div className="stat-value">
+                            {formatStorageBytes(storage.ttsModelsBytes ?? 0)}
                           </div>
                         </div>
                       )}
