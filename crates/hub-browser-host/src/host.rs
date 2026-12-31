@@ -16,7 +16,7 @@ use hub_core::{
     ProviderId, SurfaceAcquireRequest,
 };
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -28,6 +28,18 @@ use tokio::sync::{mpsc, Mutex};
 const LAUNCH_TIMEOUT: Duration = Duration::from_secs(15);
 const CDP_CMD_TIMEOUT: Duration = Duration::from_secs(10);
 const GRACEFUL_CLOSE_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// TTL nhàn rỗi mặc định cho tiến trình Chrome `HeadlessNew` không giữ tab hội thoại
+/// (trống hoặc chỉ chạy AI Studio TTS).
+pub const DEFAULT_CHROME_EPHEMERAL_IDLE_TTL_MS: u64 = 3 * 60 * 1_000;
+/// TTL nhàn rỗi khi bật `lowResource` cho tiến trình Chrome `HeadlessNew` tạm / TTS.
+pub const LOW_RESOURCE_CHROME_EPHEMERAL_IDLE_TTL_MS: u64 = 60 * 1_000;
+/// TTL nhàn rỗi mặc định cho tiến trình Chrome `HeadlessNew` đang giữ tab hội thoại Chat
+/// (đồng bộ với `DEFAULT_WEBVIEW_IDLE_TTL = 8 phút` của `TauriWebviewHost`).
+pub const DEFAULT_CHROME_CHAT_IDLE_TTL_MS: u64 = 8 * 60 * 1_000;
+/// TTL nhàn rỗi khi bật `lowResource` cho tiến trình Chrome `HeadlessNew` đang giữ tab hội thoại Chat.
+pub const LOW_RESOURCE_CHROME_CHAT_IDLE_TTL_MS: u64 = 4 * 60 * 1_000;
+const EPHEMERAL_SPEECH_CONV_KEY: &str = "ai-studio-speech";
 
 /// Cấu hình khởi tạo `ManagedChromeHost`.
 #[derive(Clone)]
@@ -81,6 +93,42 @@ struct ProfileProcess {
     cdp: Arc<CdpConnection>,
     targets: HashMap<String, TargetMeta>,
     retained_by_conv: HashMap<String, String>,
+    last_activity_at_ms: u64,
+}
+
+fn compute_process_idle_ttl_ms<'a>(
+    mode: BrowserWindowMode,
+    targets: impl Iterator<Item = &'a TargetMeta>,
+    low_resource_enabled: bool,
+) -> Option<u64> {
+    if mode == BrowserWindowMode::Headed {
+        return None;
+    }
+    let mut has_chat_retained = false;
+    for target in targets {
+        if target.in_use {
+            return None;
+        }
+        if target.conversation_key.as_deref().is_some_and(|k| {
+            let trimmed = k.trim();
+            !trimmed.is_empty() && trimmed != EPHEMERAL_SPEECH_CONV_KEY
+        }) {
+            has_chat_retained = true;
+        }
+    }
+    if has_chat_retained {
+        Some(if low_resource_enabled {
+            LOW_RESOURCE_CHROME_CHAT_IDLE_TTL_MS
+        } else {
+            DEFAULT_CHROME_CHAT_IDLE_TTL_MS
+        })
+    } else {
+        Some(if low_resource_enabled {
+            LOW_RESOURCE_CHROME_EPHEMERAL_IDLE_TTL_MS
+        } else {
+            DEFAULT_CHROME_EPHEMERAL_IDLE_TTL_MS
+        })
+    }
 }
 
 impl ProfileProcess {
@@ -98,6 +146,25 @@ impl ProfileProcess {
             .filter(|t| !t.in_use)
             .min_by_key(|t| t.last_used_at_ms)
             .map(|t| t.target_id.clone())
+    }
+
+    fn last_touch_ms(&self) -> u64 {
+        let max_target = self
+            .targets
+            .values()
+            .map(|t| t.last_used_at_ms)
+            .max()
+            .unwrap_or(0);
+        self.last_activity_at_ms.max(max_target)
+    }
+
+    fn effective_idle_ttl_ms(&self, low_resource_enabled: bool) -> Option<u64> {
+        compute_process_idle_ttl_ms(self.mode, self.targets.values(), low_resource_enabled)
+    }
+
+    fn is_idle_expired(&self, now_ms: u64, low_resource_enabled: bool) -> bool {
+        self.effective_idle_ttl_ms(low_resource_enabled)
+            .is_some_and(|ttl| now_ms.saturating_sub(self.last_touch_ms()) >= ttl)
     }
 }
 
@@ -155,8 +222,6 @@ pub trait ManagedBrowserController: BrowserSurfaceHost + Send + Sync {
     async fn active_webview_tabs(&self) -> usize {
         0
     }
-
-    async fn update_low_resource(&self, _cfg: hub_core::LowResourceConfig) {}
 
     async fn export_profile_webview_cookies(
         &self,
@@ -659,6 +724,7 @@ impl ManagedChromeHost {
                 cdp,
                 targets: HashMap::new(),
                 retained_by_conv: HashMap::new(),
+                last_activity_at_ms: unix_now_ms(),
             },
         );
         Ok(())
@@ -795,7 +861,85 @@ impl ManagedChromeHost {
         }
     }
 
-    async fn close_untracked_blank_targets(cdp: &CdpConnection, tracked_ids: &[String]) {
+    /// Thu hồi các tab pool hết hạn và đóng êm các tiến trình Chrome `HeadlessNew` đã nhàn rỗi quá TTL 2 tầng.
+    pub async fn reap_idle_processes(&self) -> usize {
+        self.reap_idle_processes_at(unix_now_ms()).await
+    }
+
+    /// Phiên bản tất định nhận `now_ms` để kiểm thử bộ thu hồi Chrome nhàn rỗi.
+    pub async fn reap_idle_processes_at(&self, now_ms: u64) -> usize {
+        let (tabs_to_close, candidates) = {
+            let mut st = self.state.lock().await;
+            let low_res = self.ram_guard.is_enabled();
+            let mut pool_expired = st.pool.reap_expired(now_ms);
+            pool_expired.extend(st.pool.enforce_limits());
+
+            let candidates: Vec<ProfileKey> = st
+                .processes
+                .iter_mut()
+                .filter_map(|(key, proc)| {
+                    (!proc.is_alive() || proc.is_idle_expired(now_ms, low_res)).then(|| key.clone())
+                })
+                .collect();
+            let candidate_set: HashSet<ProfileKey> = candidates.iter().cloned().collect();
+
+            let mut tabs_to_close = Vec::new();
+            for sid in pool_expired {
+                if let Some(owner) = st.surface_owner.remove(&sid) {
+                    if let Some(proc) = st.processes.get_mut(&owner) {
+                        proc.targets.remove(&sid);
+                        if !candidate_set.contains(&owner) {
+                            tabs_to_close.push((Arc::clone(&proc.cdp), sid));
+                        }
+                    }
+                }
+            }
+            (tabs_to_close, candidates)
+        };
+
+        for (cdp, sid) in tabs_to_close {
+            Self::close_target_preserving_window(&cdp, &sid).await;
+        }
+
+        let mut reaped = 0usize;
+        for key in candidates {
+            let p_lock = self.lock_for_profile(&key).await;
+            let Ok(_guard) = p_lock.try_lock() else {
+                // Profile đang có luồng acquire / login / đổi mode khác giữ khóa — bỏ qua tức thì.
+                continue;
+            };
+            if self
+                .is_login_in_progress(key.provider, &key.profile_id)
+                .await
+            {
+                continue;
+            }
+            let still_eligible = {
+                let mut st = self.state.lock().await;
+                let low_res = self.ram_guard.is_enabled();
+                st.processes
+                    .get_mut(&key)
+                    .is_some_and(|proc| !proc.is_alive() || proc.is_idle_expired(now_ms, low_res))
+            };
+            if !still_eligible {
+                continue;
+            }
+            tracing::info!(
+                provider = %key.provider,
+                profile_id = %key.profile_id,
+                "Thu hồi tiến trình Chrome nhàn rỗi quá hạn TTL."
+            );
+            self.stop_profile_internal(&key).await;
+            reaped += 1;
+        }
+        reaped
+    }
+
+    async fn close_untracked_targets(
+        cdp: &CdpConnection,
+        tracked_ids: &[String],
+        close_all_untracked_pages: bool,
+    ) {
         let Ok(res) = cdp
             .send_command(
                 "Target.getTargets",
@@ -828,10 +972,13 @@ impl ManagedChromeHost {
             if remaining <= 1 {
                 break;
             }
+            if tracked_ids.iter().any(|id| id == &tid) {
+                continue;
+            }
             let is_blank = url == "about:blank"
                 || url.starts_with("chrome://newtab")
                 || url.starts_with("chrome://new-tab-page");
-            if is_blank && !tracked_ids.iter().any(|id| id == &tid) {
+            if close_all_untracked_pages || is_blank {
                 Self::close_target_raw(cdp, &tid).await;
                 remaining = remaining.saturating_sub(1);
             }
@@ -960,6 +1107,7 @@ impl ManagedChromeHost {
             if Self::target_exists(&cdp, &tid).await {
                 let mut st = self.state.lock().await;
                 if let Some(proc) = st.processes.get_mut(&key) {
+                    proc.last_activity_at_ms = now_ms;
                     if let Some(meta) = proc.targets.get_mut(&tid) {
                         meta.in_use = true;
                         meta.last_used_at_ms = now_ms;
@@ -1027,6 +1175,7 @@ impl ManagedChromeHost {
         if let Some(entry) = claimed {
             let mut st = self.state.lock().await;
             if let Some(proc) = st.processes.get_mut(&key) {
+                proc.last_activity_at_ms = now_ms;
                 if let Some(meta) = proc.targets.get_mut(&entry.surface_id) {
                     meta.in_use = true;
                     meta.conversation_key = req.conversation_key.clone();
@@ -1136,9 +1285,10 @@ impl ManagedChromeHost {
 
         let ws_url = format!("ws://127.0.0.1:{port}/devtools/page/{target_id}");
 
-        let (cdp_opt, tracked_ids) = {
+        let (cdp_opt, tracked_ids, is_headless) = {
             let mut st = self.state.lock().await;
             let info = if let Some(proc) = st.processes.get_mut(&key) {
+                proc.last_activity_at_ms = now_ms;
                 proc.targets.insert(
                     target_id.clone(),
                     TargetMeta {
@@ -1155,21 +1305,23 @@ impl ManagedChromeHost {
                 (
                     Some(Arc::clone(&proc.cdp)),
                     proc.targets.keys().cloned().collect::<Vec<_>>(),
+                    proc.mode == BrowserWindowMode::HeadlessNew,
                 )
             } else {
-                (None, Vec::new())
+                (None, Vec::new(), false)
             };
             st.surface_owner.insert(target_id.clone(), key.clone());
             info
         };
         let _ = self.profiles.touch_last_used(key.provider, &key.profile_id);
 
-        // 4. Sau khi tab mới đã được tạo & đăng ký, đóng các tab idle cũ và tab `about:blank` thừa để tránh giữ 2 renderer nặng.
+        // 4. Sau khi tab mới đã được tạo & đăng ký, đóng các tab idle cũ và tab thừa
+        // (ở chế độ HeadlessNew đóng mọi tab chưa theo dõi, kể cả tab khôi phục phiên cũ).
         let _ = self
             .close_idle_targets_on_profile(&key, Some(&target_id))
             .await;
         if let Some(cdp) = cdp_opt {
-            Self::close_untracked_blank_targets(&cdp, &tracked_ids).await;
+            Self::close_untracked_targets(&cdp, &tracked_ids, is_headless).await;
         }
 
         Ok(AcquiredSurfaceDescriptor {
@@ -1226,6 +1378,7 @@ impl BrowserSurfaceHost for ManagedChromeHost {
                     st.surface_owner.remove(surface_id);
                     return Ok(());
                 };
+                proc.last_activity_at_ms = now_ms;
                 let conv = if let Some(meta) = proc.targets.get_mut(surface_id) {
                     meta.in_use = false;
                     meta.last_used_at_ms = now_ms;
@@ -1243,7 +1396,7 @@ impl BrowserSurfaceHost for ManagedChromeHost {
                         .get(&owner)
                         .map(|p| p.total_target_count().saturating_sub(1))
                         .unwrap_or(0);
-                    let avoid_pool = self.ram_guard.config().enabled || other_tabs_on_owner >= 1;
+                    let avoid_pool = self.ram_guard.is_enabled() || other_tabs_on_owner >= 1;
                     let entry = FreshSurfaceEntry {
                         surface_id: surface_id.to_string(),
                         cdp_ws_url: format!("ws://127.0.0.1:{port}/devtools/page/{surface_id}"),
@@ -1288,6 +1441,11 @@ impl BrowserSurfaceHost for ManagedChromeHost {
             Self::close_target_preserving_window(&cdp, &sid).await;
         }
         Ok(())
+    }
+
+    async fn update_low_resource(&self, cfg: hub_core::LowResourceConfig) {
+        self.ram_guard.update_config(cfg);
+        let _ = self.reap_idle_processes().await;
     }
 
     async fn set_window_mode(
@@ -2022,5 +2180,99 @@ mod tests {
         let fallback_ua = build_clean_headless_user_agent(None);
         assert!(fallback_ua.contains("Chrome/136.0.0.0"));
         assert!(!fallback_ua.to_ascii_lowercase().contains("headless"));
+    }
+
+    #[test]
+    fn computes_two_tier_idle_ttl_and_protects_headed_and_busy_processes() {
+        let speech_idle = TargetMeta {
+            target_id: "t1".into(),
+            conversation_key: Some(EPHEMERAL_SPEECH_CONV_KEY.into()),
+            in_use: false,
+            last_used_at_ms: 1_000,
+        };
+        let chat_idle = TargetMeta {
+            target_id: "t2".into(),
+            conversation_key: Some("thread-123".into()),
+            in_use: false,
+            last_used_at_ms: 1_000,
+        };
+        let busy = TargetMeta {
+            target_id: "t3".into(),
+            conversation_key: Some(EPHEMERAL_SPEECH_CONV_KEY.into()),
+            in_use: true,
+            last_used_at_ms: 1_000,
+        };
+        let untracked_idle = TargetMeta {
+            target_id: "t4".into(),
+            conversation_key: None,
+            in_use: false,
+            last_used_at_ms: 1_000,
+        };
+
+        // 1. Tiến trình rỗng -> TTL ephemeral (3p / 1p).
+        assert_eq!(
+            compute_process_idle_ttl_ms(BrowserWindowMode::HeadlessNew, [].iter(), false),
+            Some(DEFAULT_CHROME_EPHEMERAL_IDLE_TTL_MS)
+        );
+        assert_eq!(
+            compute_process_idle_ttl_ms(BrowserWindowMode::HeadlessNew, [].iter(), true),
+            Some(LOW_RESOURCE_CHROME_EPHEMERAL_IDLE_TTL_MS)
+        );
+
+        // 2. Chỉ giữ tab AI Studio TTS hoặc tab không gắn conversation -> TTL ephemeral (3p / 1p).
+        assert_eq!(
+            compute_process_idle_ttl_ms(
+                BrowserWindowMode::HeadlessNew,
+                [&speech_idle, &untracked_idle].into_iter(),
+                false
+            ),
+            Some(DEFAULT_CHROME_EPHEMERAL_IDLE_TTL_MS)
+        );
+        assert_eq!(
+            compute_process_idle_ttl_ms(
+                BrowserWindowMode::HeadlessNew,
+                [&speech_idle].into_iter(),
+                true
+            ),
+            Some(LOW_RESOURCE_CHROME_EPHEMERAL_IDLE_TTL_MS)
+        );
+
+        // 3. Có tab hội thoại Chat (kể cả kèm tab TTS) -> TTL chat (8p / 4p).
+        assert_eq!(
+            compute_process_idle_ttl_ms(
+                BrowserWindowMode::HeadlessNew,
+                [&speech_idle, &chat_idle].into_iter(),
+                false
+            ),
+            Some(DEFAULT_CHROME_CHAT_IDLE_TTL_MS)
+        );
+        assert_eq!(
+            compute_process_idle_ttl_ms(
+                BrowserWindowMode::HeadlessNew,
+                [&chat_idle].into_iter(),
+                true
+            ),
+            Some(LOW_RESOURCE_CHROME_CHAT_IDLE_TTL_MS)
+        );
+
+        // 4. Cửa sổ Headed -> không bao giờ tự đóng.
+        assert_eq!(
+            compute_process_idle_ttl_ms(
+                BrowserWindowMode::Headed,
+                [&speech_idle].into_iter(),
+                true
+            ),
+            None
+        );
+
+        // 5. Còn target đang in_use -> không bao giờ tự đóng.
+        assert_eq!(
+            compute_process_idle_ttl_ms(
+                BrowserWindowMode::HeadlessNew,
+                [&chat_idle, &busy].into_iter(),
+                true
+            ),
+            None
+        );
     }
 }

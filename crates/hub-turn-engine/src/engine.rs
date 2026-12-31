@@ -824,6 +824,10 @@ impl WebTurnEngine {
         &self.catalog
     }
 
+    pub fn host(&self) -> &Arc<dyn BrowserSurfaceHost> {
+        &self.host
+    }
+
     pub fn limits(&self) -> &LimitStore {
         &self.limits
     }

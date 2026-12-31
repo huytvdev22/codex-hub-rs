@@ -619,6 +619,25 @@ async fn run_serve(
         "  Admin Token    : {} (quyền 0600, dùng Bearer Auth cho /admin/*)",
         hub_home.join(CONTROL_TOKEN_FILE_NAME).display()
     );
+    let reaper_chrome = chrome_host.clone();
+    let mut reaper_shutdown = shutdown_rx.clone();
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(std::time::Duration::from_secs(30));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        ticker.tick().await;
+        loop {
+            tokio::select! {
+                _ = ticker.tick() => {
+                    let _ = reaper_chrome.reap_idle_processes().await;
+                }
+                res = reaper_shutdown.changed() => {
+                    if res.is_err() || *reaper_shutdown.borrow() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
     let res = serve_api(
         &api_cfg,
         ApiAppState {

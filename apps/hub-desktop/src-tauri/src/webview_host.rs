@@ -2098,6 +2098,13 @@ impl BrowserSurfaceHost for TauriWebviewHost {
         }
         Ok(())
     }
+
+    async fn update_low_resource(&self, cfg: LowResourceConfig) {
+        if let Ok(mut guard) = self.limits.write() {
+            *guard = WebviewPoolLimits::from_low_resource(&cfg);
+        }
+        let _ = self.reap_idle_surfaces().await;
+    }
 }
 
 #[async_trait]
@@ -2255,13 +2262,6 @@ impl ManagedBrowserController for TauriWebviewHost {
             }
         });
         st.surfaces.len()
-    }
-
-    async fn update_low_resource(&self, cfg: LowResourceConfig) {
-        if let Ok(mut guard) = self.limits.write() {
-            *guard = WebviewPoolLimits::from_low_resource(&cfg);
-        }
-        let _ = self.reap_idle_surfaces().await;
     }
 
     async fn export_profile_webview_cookies(
@@ -2608,6 +2608,11 @@ impl BrowserSurfaceHost for HybridDesktopHost {
                 .await
         }
     }
+
+    async fn update_low_resource(&self, cfg: LowResourceConfig) {
+        self.webview.update_low_resource(cfg.clone()).await;
+        self.chrome.update_low_resource(cfg).await;
+    }
 }
 
 #[async_trait]
@@ -2713,10 +2718,6 @@ impl ManagedBrowserController for HybridDesktopHost {
 
     async fn active_webview_tabs(&self) -> usize {
         self.webview.active_webview_tabs().await
-    }
-
-    async fn update_low_resource(&self, cfg: LowResourceConfig) {
-        self.webview.update_low_resource(cfg).await;
     }
 
     async fn export_profile_webview_cookies(

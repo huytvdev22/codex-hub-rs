@@ -309,6 +309,8 @@ pub trait BrowserSurfaceHost: Send + Sync {
         profile_id: &str,
         mode: BrowserWindowMode,
     ) -> Result<(), HubError>;
+
+    async fn update_low_resource(&self, _cfg: crate::LowResourceConfig) {}
 }
 
 /// Các pha thực thi bên trong một Web Adapter để hiển thị tiến độ live trên Dashboard.

@@ -1040,8 +1040,9 @@ pub fn run() {
                             .await;
                     });
 
-                    // Thu hồi định kỳ các tab Native WebView ẩn đã idle quá TTL.
+                    // Thu hồi định kỳ các tab Native WebView ẩn và tiến trình Chrome nhàn rỗi quá TTL.
                     let reaper_wv = server_wv.clone();
+                    let reaper_chrome = server_chrome.clone();
                     tokio::spawn(async move {
                         let mut ticker = tokio::time::interval(std::time::Duration::from_secs(30));
                         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1050,6 +1051,7 @@ pub fn run() {
                             tokio::select! {
                                 _ = ticker.tick() => {
                                     let _ = reaper_wv.reap_idle_surfaces().await;
+                                    let _ = reaper_chrome.reap_idle_processes().await;
                                 }
                                 res = reaper_shutdown.changed() => {
                                     if res.is_err() || *reaper_shutdown.borrow() {

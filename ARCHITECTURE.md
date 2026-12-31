@@ -16,7 +16,7 @@
 
 ### Chế độ trình duyệt & phiên trò chuyện
 Cùng **1 không gian cô lập** cho mỗi `(provider, profile_id)`:
-- **`HeadlessNew` / hidden WebView:** Chạy turn ngầm — không bật cửa sổ rác, không chiếm Dock/Taskbar.
+- **`HeadlessNew` / hidden WebView:** Chạy turn ngầm — không bật cửa sổ rác, không chiếm Dock/Taskbar. Bộ thu hồi định kỳ (30s) chạy song hành cho cả Native WebView và `ManagedChromeHost` theo **2 tầng TTL**: `3 phút` (`1 phút` khi bật `lowResource`) cho tiến trình Chrome rỗng hoặc chỉ giữ TTS (`ai-studio-speech`), `8 phút` (`4 phút` khi bật `lowResource`) cho tab hội thoại Chat (không tự đóng cửa sổ `Headed` hoặc tab đang `in_use`). Ở chế độ `HeadlessNew`, `ManagedChromeHost` đóng mọi tab không theo dõi (kể cả tab khôi phục phiên cũ như `chrome://settings/help`) sau khi tab chính sẵn sàng.
 - **`Headed`:** Mở cửa sổ trình duyệt thật khi user bấm **Sign in** hoặc **Show Browser** (nút đóng `X` trên worker WebView chỉ ẩn cửa sổ để giữ phiên).
 - **Saved / Temporary Chat Mode:** Điều khiển qua `use_saved_chats` trên ChatGPT, Claude và Gemini (kèm hậu kiểm DOM sạch và Micro-Handoff khi đổi provider/model).
 

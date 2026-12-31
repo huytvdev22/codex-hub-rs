@@ -253,7 +253,7 @@ impl HubSelfBuiltinTools {
                     "lowResourceEnabled": cfg.low_resource.enabled,
                     "maxConcurrentTurnsPerProfile": cfg.max_concurrent_turns_per_profile,
                     "browserEngine": cfg.browser_engine.as_slug(),
-                    "browserEngineNote": "Khi chọn webview, 5 provider (Gemini, ChatGPT, Claude, Duck.ai, M365 Copilot) chạy Native WebView; riêng AI Studio luôn thống nhất chạy Chrome CDP cho cả Chat, TTS, Sign in và Show Browser (tôn trọng showBrowserDuringTurns).",
+                    "browserEngineNote": "Khi chọn webview, 5 provider (Gemini, ChatGPT, Claude, Duck.ai, M365 Copilot) chạy Native WebView; riêng AI Studio luôn thống nhất chạy Chrome CDP cho cả Chat, TTS, Sign in và Show Browser (tôn trọng showBrowserDuringTurns). Tiến trình Chrome HeadlessNew tự thu hồi theo Idle Reaper 2 tầng TTL: 3 phút (1 phút khi bật lowResource) cho TTS/tiến trình rỗng và 8 phút (4 phút khi bật lowResource) cho Chat; không tự đóng cửa sổ Headed hoặc tab đang bận.",
                 },
                 "allowedBrowserEngines": ["webview", "auto", "chrome"],
                 "notifications": cfg.notifications,
@@ -646,6 +646,10 @@ impl HubSelfBuiltinTools {
                     BrowserWindowMode::HeadlessNew
                 });
                 engine.set_max_concurrent_turns_per_profile(cfg.max_concurrent_turns_per_profile);
+                engine
+                    .host()
+                    .update_low_resource(cfg.low_resource.clone())
+                    .await;
                 Ok(json!({
                     "ok": true,
                     "changed": changed,
