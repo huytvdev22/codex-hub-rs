@@ -15,10 +15,11 @@ pub use mcp_toml::{
     detect_external_mcp_sources, import_external_mcp_json, import_from_external_source,
     is_sensitive_mcp_key, list_mcp_servers, list_mcp_tools, list_mcp_tools_with_hub_home,
     list_mcp_tools_with_timeout, load_mcp_inspect_cache, mask_sensitive_map,
-    save_mcp_inspect_cache, set_mcp_policy, test_mcp_server, test_mcp_server_with_hub_home,
-    toggle_mcp_server, upsert_mcp_server, validate_mcp_name, ExternalMcpServerPreview,
-    ExternalMcpSource, McpCachedInspect, McpInspectResult, McpServerConfig, McpToolDescriptor,
-    McpToolPolicy, McpToolSummary, McpTransport, MCP_SECRET_MASK,
+    save_mcp_inspect_cache, set_mcp_policy, shutdown_stdio_mcp_session, test_mcp_server,
+    test_mcp_server_with_hub_home, toggle_mcp_server, upsert_mcp_server, validate_mcp_name,
+    ExternalMcpServerPreview, ExternalMcpSource, McpCachedInspect, McpInspectResult,
+    McpServerConfig, McpToolDescriptor, McpToolPolicy, McpToolSummary, McpTransport,
+    MCP_SECRET_MASK,
 };
 
 use document::{

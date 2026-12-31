@@ -9,18 +9,123 @@ use crate::resolve_codex_config_path;
 use hub_core::{atomic_write_private_file, HubError};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::Duration;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::Command;
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
 const MCP_META_FILE: &str = "mcp-meta.json";
 const MAX_MCP_TOOL_RESULT_CHARS: usize = 24_000;
 const MCP_HTTP_ACCEPT: &str = "application/json, text/event-stream";
+/// Thời gian giữ ấm phiên MCP stdio để hỗ trợ server stateful (như `obscura mcp`).
+const STDIO_SESSION_IDLE_TTL: Duration = Duration::from_secs(180);
 pub const MCP_SECRET_MASK: &str = "••••••";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StdioSessionSignature {
+    command: String,
+    args: Vec<String>,
+    cwd: Option<String>,
+    env: BTreeMap<String, String>,
+}
+
+impl StdioSessionSignature {
+    fn from_cfg(cfg: &McpServerConfig, command: &str) -> Self {
+        Self {
+            command: command.to_string(),
+            args: cfg.args.clone(),
+            cwd: cfg.cwd.clone(),
+            env: cfg.env.clone(),
+        }
+    }
+}
+
+struct PersistentStdioSession {
+    signature: StdioSessionSignature,
+    child: Child,
+    stdin: ChildStdin,
+    reader: tokio::io::Lines<BufReader<ChildStdout>>,
+    next_id: i64,
+    last_used: Instant,
+}
+
+struct StdioSessionSlot {
+    last_touched: std::sync::Mutex<Instant>,
+    inner: tokio::sync::Mutex<Option<PersistentStdioSession>>,
+}
+
+impl StdioSessionSlot {
+    fn new() -> Self {
+        Self {
+            last_touched: std::sync::Mutex::new(Instant::now()),
+            inner: tokio::sync::Mutex::new(None),
+        }
+    }
+
+    fn touch(&self) {
+        if let Ok(mut ts) = self.last_touched.lock() {
+            *ts = Instant::now();
+        }
+    }
+
+    fn is_idle_expired(&self, ttl: Duration) -> bool {
+        self.last_touched
+            .lock()
+            .map(|ts| ts.elapsed() >= ttl)
+            .unwrap_or(false)
+    }
+}
+
+fn stdio_session_pool() -> &'static std::sync::Mutex<HashMap<String, Arc<StdioSessionSlot>>> {
+    static POOL: OnceLock<std::sync::Mutex<HashMap<String, Arc<StdioSessionSlot>>>> =
+        OnceLock::new();
+    POOL.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+fn sweep_idle_stdio_sessions() -> Vec<Arc<StdioSessionSlot>> {
+    let mut expired = Vec::new();
+    if let Ok(mut map) = stdio_session_pool().lock() {
+        let keys: Vec<String> = map
+            .iter()
+            .filter(|(_, slot)| {
+                slot.is_idle_expired(STDIO_SESSION_IDLE_TTL) && slot.inner.try_lock().is_ok()
+            })
+            .map(|(k, _)| k.clone())
+            .collect();
+        for key in keys {
+            if let Some(slot) = map.remove(&key) {
+                expired.push(slot);
+            }
+        }
+    }
+    expired
+}
+
+fn evict_stdio_session_slot(server_name: &str) -> Option<Arc<StdioSessionSlot>> {
+    let key = server_name.trim();
+    if key.is_empty() {
+        return None;
+    }
+    stdio_session_pool()
+        .lock()
+        .ok()
+        .and_then(|mut map| map.remove(key))
+}
+
+/// Đóng và thu hồi phiên MCP stdio đang giữ ấm của `server_name` (nếu có).
+pub async fn shutdown_stdio_mcp_session(server_name: &str) {
+    if let Some(slot) = evict_stdio_session_slot(server_name) {
+        let mut guard = slot.inner.lock().await;
+        if let Some(mut sess) = guard.take() {
+            let _ = sess.child.kill().await;
+            let _ = sess.child.wait().await;
+        }
+    }
+}
 
 /// Kiểm tra key môi trường/header có nhạy cảm (cần mask khi trả ra UI).
 pub fn is_sensitive_mcp_key(key: &str) -> bool {
@@ -348,6 +453,8 @@ pub fn upsert_mcp_server(
         doc.trailing_newline = true;
         atomic_write_private_file(&config_path, doc.render().as_bytes())?;
     }
+    // Loại bỏ phiên stdio cũ để lượt gọi kế tiếp dùng cấu hình mới (hoặc giải phóng RAM khi tắt).
+    drop(evict_stdio_session_slot(&cfg.name));
     Ok(cfg)
 }
 
@@ -375,6 +482,7 @@ pub fn delete_mcp_server(
         }
     }
     let _ = crate::mcp_oauth::logout_mcp_oauth(hub_home, &name);
+    drop(evict_stdio_session_slot(&name));
     Ok(removed_meta || removed_toml)
 }
 
@@ -1285,18 +1393,11 @@ async fn list_tools_stdio(
     outcome.map_err(|_| format!("Timeout {timeout_secs}s chờ MCP stdio tools/list."))?
 }
 
-async fn call_tool_stdio(
+async fn spawn_stdio_session(
     cfg: &McpServerConfig,
-    tool_name: &str,
-    arguments: Value,
-    media_dir: Option<&Path>,
-) -> Result<String, String> {
-    let command = cfg
-        .command
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .ok_or_else(|| "Thiếu trường command cho MCP stdio.".to_string())?;
-    let timeout_secs = cfg.timeout_sec.unwrap_or(30).clamp(5, 120);
+    command: &str,
+    timeout_secs: u64,
+) -> Result<PersistentStdioSession, String> {
     let mut cmd = Command::new(command);
     #[cfg(target_os = "windows")]
     cmd.creation_flags(hub_core::CREATE_NO_WINDOW);
@@ -1306,6 +1407,12 @@ async fn call_tool_stdio(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
+    if let Some(ref cwd) = cfg.cwd {
+        let trimmed = cwd.trim();
+        if !trimmed.is_empty() {
+            cmd.current_dir(trimmed);
+        }
+    }
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("Không chạy được '{command}': {e}"))?;
@@ -1319,7 +1426,7 @@ async fn call_tool_stdio(
         .ok_or_else(|| "Không mở được stdout MCP".to_string())?;
     let mut reader = BufReader::new(stdout).lines();
 
-    let outcome = tokio::time::timeout(Duration::from_secs(timeout_secs), async {
+    let init_res = tokio::time::timeout(Duration::from_secs(timeout_secs), async {
         let init_req = json!({
             "jsonrpc": "2.0",
             "id": 1,
@@ -1340,29 +1447,131 @@ async fn call_tool_stdio(
         let notif = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
         let _ = stdin.write_all(format!("{notif}\n").as_bytes()).await;
         let _ = stdin.flush().await;
-
-        let call_req = json!({
-            "jsonrpc": "2.0",
-            "id": 2,
-            "method": "tools/call",
-            "params": {
-                "name": tool_name,
-                "arguments": arguments
-            }
-        });
-        stdin
-            .write_all(format!("{call_req}\n").as_bytes())
-            .await
-            .map_err(|e| e.to_string())?;
-        stdin.flush().await.map_err(|e| e.to_string())?;
-        let resp_val = read_jsonrpc_by_id(&mut reader, 2).await?;
-        format_tool_call_result_with_media_dir(&resp_val, media_dir)
+        Ok::<_, String>(())
     })
     .await;
 
-    let _ = child.kill().await;
-    let _ = child.wait().await;
-    outcome.map_err(|_| format!("Timeout {timeout_secs}s chờ MCP stdio tools/call."))?
+    match init_res {
+        Ok(Ok(())) => Ok(PersistentStdioSession {
+            signature: StdioSessionSignature::from_cfg(cfg, command),
+            child,
+            stdin,
+            reader,
+            next_id: 2,
+            last_used: Instant::now(),
+        }),
+        Ok(Err(err)) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            Err(err)
+        }
+        Err(_) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            Err(format!("Timeout {timeout_secs}s chờ MCP stdio initialize."))
+        }
+    }
+}
+
+async fn kill_and_reap_session(mut sess: PersistentStdioSession) {
+    let _ = sess.child.kill().await;
+    let _ = sess.child.wait().await;
+}
+
+async fn call_tool_stdio(
+    cfg: &McpServerConfig,
+    tool_name: &str,
+    arguments: Value,
+    media_dir: Option<&Path>,
+) -> Result<String, String> {
+    let command = cfg
+        .command
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| "Thiếu trường command cho MCP stdio.".to_string())?;
+    let timeout_secs = cfg.timeout_sec.unwrap_or(30).clamp(5, 120);
+
+    // Dọn các phiên nhàn rỗi quá TTL để tránh giữ RAM dư thừa.
+    for expired in sweep_idle_stdio_sessions() {
+        if let Ok(mut guard) = expired.inner.try_lock() {
+            if let Some(sess) = guard.take() {
+                kill_and_reap_session(sess).await;
+            }
+        }
+    }
+
+    let slot = stdio_session_pool()
+        .lock()
+        .map_err(|_| "Khóa pool MCP stdio bị hỏng.".to_string())?
+        .entry(cfg.name.clone())
+        .or_insert_with(|| Arc::new(StdioSessionSlot::new()))
+        .clone();
+    slot.touch();
+
+    let desired_sig = StdioSessionSignature::from_cfg(cfg, command);
+    let mut guard = slot.inner.lock().await;
+
+    // Kiểm tra session hiện có: nếu đổi cấu hình, quá TTL hoặc tiến trình đã thoát thì tạo mới.
+    let needs_respawn = match guard.as_mut() {
+        None => true,
+        Some(sess) => {
+            sess.signature != desired_sig
+                || sess.last_used.elapsed() >= STDIO_SESSION_IDLE_TTL
+                || !matches!(sess.child.try_wait(), Ok(None))
+        }
+    };
+    if needs_respawn {
+        if let Some(old) = guard.take() {
+            kill_and_reap_session(old).await;
+        }
+        let fresh = spawn_stdio_session(cfg, command, timeout_secs.min(30)).await?;
+        *guard = Some(fresh);
+    }
+
+    let Some(sess) = guard.as_mut() else {
+        return Err("Không khởi tạo được phiên MCP stdio.".to_string());
+    };
+    let req_id = sess.next_id;
+    sess.next_id += 1;
+    let call_req = json!({
+        "jsonrpc": "2.0",
+        "id": req_id,
+        "method": "tools/call",
+        "params": {
+            "name": tool_name,
+            "arguments": arguments
+        }
+    });
+
+    let call_outcome = tokio::time::timeout(Duration::from_secs(timeout_secs), async {
+        sess.stdin
+            .write_all(format!("{call_req}\n").as_bytes())
+            .await
+            .map_err(|e| e.to_string())?;
+        sess.stdin.flush().await.map_err(|e| e.to_string())?;
+        read_jsonrpc_by_id(&mut sess.reader, req_id).await
+    })
+    .await;
+
+    match call_outcome {
+        Ok(Ok(resp_val)) => {
+            sess.last_used = Instant::now();
+            slot.touch();
+            format_tool_call_result_with_media_dir(&resp_val, media_dir)
+        }
+        Ok(Err(err)) => {
+            if let Some(broken) = guard.take() {
+                kill_and_reap_session(broken).await;
+            }
+            Err(err)
+        }
+        Err(_) => {
+            if let Some(broken) = guard.take() {
+                kill_and_reap_session(broken).await;
+            }
+            Err(format!("Timeout {timeout_secs}s chờ MCP stdio tools/call."))
+        }
+    }
 }
 
 enum HttpMcpError {
@@ -2265,5 +2474,78 @@ rl.on('line', (line) => {
         );
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn stdio_session_pool_persists_state_and_respawns_on_config_change() {
+        let script = r#"
+const rl = require('readline').createInterface({ input: process.stdin });
+let state = { value: null, pid: process.pid };
+const mode = process.argv[1] || 'v1';
+rl.on('line', (line) => {
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: '2024-11-05', serverInfo: { name: 'mock-stateful', version: mode } } }) + '\n');
+  } else if (msg.method === 'tools/call') {
+    const name = msg.params.name;
+    const args = msg.params.arguments || {};
+    if (name === 'set_state') {
+      state.value = args.value;
+      process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { content: [{ type: 'text', text: JSON.stringify({ pid: state.pid, mode, value: state.value }) }] } }) + '\n');
+    } else if (name === 'get_state') {
+      process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { content: [{ type: 'text', text: JSON.stringify({ pid: state.pid, mode, value: state.value }) }] } }) + '\n');
+    }
+  }
+});
+"#;
+        let server_name = format!("mock_stateful_{}", Uuid::new_v4().simple());
+        let cfg_v1 = McpServerConfig {
+            name: server_name.clone(),
+            enabled: true,
+            transport: McpTransport::Stdio,
+            command: Some("node".into()),
+            args: vec!["-e".into(), script.into(), "v1".into()],
+            cwd: None,
+            url: None,
+            env: BTreeMap::new(),
+            headers: BTreeMap::new(),
+            bearer_token_env_var: None,
+            policy: McpToolPolicy::Allow,
+            timeout_sec: Some(10),
+            managed_by_hub: true,
+        };
+
+        let r1 = call_mcp_tool(&cfg_v1, "set_state", json!({ "value": "xin-chao" }))
+            .await
+            .expect("set_state");
+        let v1: Value = serde_json::from_str(&r1).unwrap();
+        assert_eq!(v1["value"], "xin-chao");
+        assert_eq!(v1["mode"], "v1");
+
+        let r2 = call_mcp_tool(&cfg_v1, "get_state", json!({}))
+            .await
+            .expect("get_state");
+        let v2: Value = serde_json::from_str(&r2).unwrap();
+        assert_eq!(
+            v2["pid"], v1["pid"],
+            "phải tái sử dụng cùng tiến trình stdio"
+        );
+        assert_eq!(v2["value"], "xin-chao", "phải giữ nguyên state giữa 2 call");
+
+        // Đổi args -> signature khác -> phải tự respawn tiến trình mới sạch sẽ.
+        let mut cfg_v2 = cfg_v1.clone();
+        cfg_v2.args = vec!["-e".into(), script.into(), "v2".into()];
+        let r3 = call_mcp_tool(&cfg_v2, "get_state", json!({}))
+            .await
+            .expect("get_state after change");
+        let v3: Value = serde_json::from_str(&r3).unwrap();
+        assert_ne!(
+            v3["pid"], v1["pid"],
+            "đổi cấu hình phải respawn tiến trình mới"
+        );
+        assert_eq!(v3["mode"], "v2");
+        assert!(v3["value"].is_null());
+
+        shutdown_stdio_mcp_session(&server_name).await;
     }
 }

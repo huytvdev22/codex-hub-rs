@@ -932,8 +932,12 @@ pub(crate) fn extract_tool_target(bare_name: &str, args: &Value) -> Option<Strin
         non_empty_arg_str(args, &["prompt", "caption"]).map(str::to_string)
     } else if lower == "media_synthesize_speech" {
         non_empty_arg_str(args, &["text", "caption", "voice"]).map(str::to_string)
-    } else if lower == "web_fetch" {
+    } else if lower == "web_fetch" || lower == "web_screenshot" {
         non_empty_arg_str(args, &["url"]).map(str::to_string)
+    } else if lower == "web_scrape_batch" {
+        args.get("urls")
+            .and_then(Value::as_array)
+            .map(|a| format!("{} URL", a.len()))
     } else if lower == "hub_help" {
         non_empty_arg_str(args, &["topic"]).map(str::to_string)
     } else if lower == "hub_control" {
@@ -1044,6 +1048,14 @@ pub(crate) fn describe_tool_focus(bare_name: &str, args: &Value) -> String {
         "web_fetch" => match target {
             Some(u) => format!("Đọc trang web: {u}"),
             None => "Đọc trang web".to_string(),
+        },
+        "web_screenshot" => match target {
+            Some(u) => format!("Chụp ảnh trang web: {u}"),
+            None => "Chụp ảnh trang web".to_string(),
+        },
+        "web_scrape_batch" => match target {
+            Some(n) => format!("Thu thập hàng loạt: {n}"),
+            None => "Thu thập dữ liệu hàng loạt".to_string(),
         },
         "hub_help" => match target {
             Some(t) => format!("Tra cứu hướng dẫn Codex Hub: {t}"),

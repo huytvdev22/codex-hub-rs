@@ -879,7 +879,10 @@ impl AssistantService {
                 )));
             }
             if sys_cfg.web_enabled && is_mcp_allowed(system_tools::SYSTEM_MCP_WEB_ID) {
-                active_builtins.push(Arc::new(system_tools::HubWebBuiltinTools::new()));
+                active_builtins.push(Arc::new(system_tools::HubWebBuiltinTools::with_hub_home(
+                    &self.hub_home,
+                    opts.progress_tx.clone(),
+                )));
             }
             if sys_cfg.self_enabled && is_mcp_allowed(system_tools::SYSTEM_MCP_SELF_ID) {
                 let allow_agent_manage = allow_memory_write

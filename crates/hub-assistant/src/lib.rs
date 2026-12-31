@@ -56,10 +56,11 @@ pub use store::{
     ASSISTANT_DB_FILE,
 };
 pub use system_tools::{
-    list_system_mcp_servers, load_system_mcp_config, save_system_mcp_config, HubMediaBuiltinTools,
-    HubWebBuiltinTools, SystemMcpConfig, SystemMcpServerInfo, SystemMcpToolInfo,
-    SYSTEM_MCP_CONFIG_FILE, SYSTEM_MCP_MEDIA_ID, SYSTEM_MCP_SELF_ID, SYSTEM_MCP_WEB_ID,
-    TOOL_HUB_CONTROL, TOOL_HUB_HELP,
+    list_system_mcp_servers, load_system_mcp_config, resolve_obscura_binary,
+    save_system_mcp_config, HubMediaBuiltinTools, HubWebBuiltinTools, SystemMcpConfig,
+    SystemMcpServerInfo, SystemMcpToolInfo, SYSTEM_MCP_CONFIG_FILE, SYSTEM_MCP_MEDIA_ID,
+    SYSTEM_MCP_SELF_ID, SYSTEM_MCP_WEB_ID, TOOL_HUB_CONTROL, TOOL_HUB_HELP, TOOL_WEB_FETCH,
+    TOOL_WEB_SCRAPE_BATCH, TOOL_WEB_SCREENSHOT,
 };
 pub use types::*;
 use workspace_env::unix_now_ms;

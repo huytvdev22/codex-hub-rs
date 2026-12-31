@@ -214,6 +214,8 @@ impl HubSelfBuiltinTools {
                 "externalMcpCount": ext_mcps.len(),
                 "policyValues": ["allow", "ask", "deny"],
                 "notes": [
+                    "System MCP `hub_web` có 3 công cụ: `web_fetch` (đọc nhanh `reqwest`, tự động nâng cấp sang Obscura khi gặp SPA/JS động hoặc truyền `render_js: true`), `web_screenshot` (chụp ảnh PNG bằng Obscura, tự đính kèm chat) và `web_scrape_batch` (thu thập hàng loạt 1–25 URL qua `obscura scrape`, fallback `reqwest`). Mọi URL đều qua SSRF guard 2 lớp.",
+                    "Khi cần duyệt web tương tác nhiều bước (click/fill/snapshot/PDF), ưu tiên dùng MCP `obscura` (nhanh & nhẹ RAM hơn Chrome ~87–96%, hỗ trợ giữ trạng thái phiên nhờ Persistent Stdio MCP Session Pool); chỉ fallback sang `chrome-devtools` khi cần đăng nhập/cookie cá nhân, vượt Cloudflare/CAPTCHA, WebGL hoặc pixel-perfect Chromium.",
                     "External MCP lưu trong ~/.codex/config.toml (vùng cấm cứng — không sửa bằng exec_command/apply_patch; quản lý MCP hiện có qua hub_control, còn thêm MCP mới thì hướng dẫn người dùng vào Settings → MCP Servers).",
                     "Khi người dùng yêu cầu kiểm tra hoặc tích hợp một MCP server mới ở phiên đang bật Full access, hãy chủ động smoke-test giao thức MCP stdio (gửi thử gói JSON-RPC `initialize` + `tools/list` qua exec_command vào binary/script MCP đó) để xác nhận server hoạt động thật trước khi hướng dẫn người dùng thêm vào Settings → MCP Servers.",
                     "list_mcp chỉ liệt kê tên biến env/header và ẩn hoàn toàn giá trị secret.",

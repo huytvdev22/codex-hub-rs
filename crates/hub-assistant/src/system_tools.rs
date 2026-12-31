@@ -1,7 +1,7 @@
 //! Các System MCP / Built-in Tool Providers chạy 100% in-process bằng Rust
 //! (không phụ thuộc Node.js, Python hay tiến trình ngoài — đồng nhất Windows/macOS/Linux):
 //! - `hub_media`: `media_generate_image` (Gemini Image) và `media_synthesize_speech` (AI Studio TTS).
-//! - `hub_web`: `web_fetch` (đọc URL tĩnh, chống SSRF nghiêm ngặt, chuyển HTML sang Markdown bằng `htmd`).
+//! - `hub_web`: `web_fetch` (đọc URL tĩnh/động với `reqwest` + tự nâng cấp sang Obscura khi cần JS), `web_screenshot` (chụp ảnh PNG qua Obscura), `web_scrape_batch` (thu thập hàng loạt song song qua Obscura, fallback `reqwest`).
 
 use crate::local_tools::is_path_denied;
 use crate::mcp_runtime::BuiltinToolProvider;
@@ -29,6 +29,8 @@ pub const SYSTEM_MCP_SELF_ID: &str = "hub_self";
 pub const TOOL_MEDIA_GENERATE_IMAGE: &str = "media_generate_image";
 pub const TOOL_MEDIA_SYNTHESIZE_SPEECH: &str = "media_synthesize_speech";
 pub const TOOL_WEB_FETCH: &str = "web_fetch";
+pub const TOOL_WEB_SCREENSHOT: &str = "web_screenshot";
+pub const TOOL_WEB_SCRAPE_BATCH: &str = "web_scrape_batch";
 pub const TOOL_HUB_HELP: &str = "hub_help";
 pub const TOOL_HUB_CONTROL: &str = "hub_control";
 
@@ -38,7 +40,13 @@ const DEFAULT_WEB_FETCH_MAX_CHARS: usize = 12_000;
 const MIN_WEB_FETCH_MAX_CHARS: usize = 500;
 const MAX_WEB_FETCH_MAX_CHARS: usize = 40_000;
 const WEB_FETCH_TIMEOUT_SECS: u64 = 15;
+const OBSCURA_FETCH_TIMEOUT_SECS: u64 = 25;
+const OBSCURA_SCRAPE_TIMEOUT_SECS: u64 = 45;
+const MAX_SCRAPE_BATCH_URLS: usize = 25;
+const DEFAULT_SCRAPE_CONCURRENCY: usize = 6;
+const MAX_SCRAPE_OUTPUT_CHARS: usize = 22_000;
 const MAX_REFERENCE_IMAGES: usize = 4;
+const DEFAULT_SCRAPE_EVAL_JS: &str = "JSON.stringify({title: document.title || '', text: (document.body && document.body.innerText || '').trim().slice(0, 1500)})";
 
 fn default_true() -> bool {
     true
@@ -118,13 +126,23 @@ pub fn list_system_mcp_servers(hub_home: &Path) -> Vec<SystemMcpServerInfo> {
         },
         SystemMcpServerInfo {
             id: SYSTEM_MCP_WEB_ID.to_string(),
-            name: "Hub Web (Đọc trang web)".to_string(),
-            description: "Tải nội dung URL công khai (có chặn SSRF), chuyển HTML sang Markdown gọn bằng Rust thuần.".to_string(),
+            name: "Hub Web (Đọc web, Chụp ảnh & Scrape)".to_string(),
+            description: "Đọc URL công khai (chặn SSRF 2 lớp), tự động dùng Obscura cho JS động, chụp ảnh màn hình và thu thập dữ liệu hàng loạt (fallback `reqwest`).".to_string(),
             enabled: cfg.web_enabled,
-            tools: vec![SystemMcpToolInfo {
-                name: TOOL_WEB_FETCH.to_string(),
-                description: "Đọc nội dung trang web/tài liệu và chuyển sang Markdown.".to_string(),
-            }],
+            tools: vec![
+                SystemMcpToolInfo {
+                    name: TOOL_WEB_FETCH.to_string(),
+                    description: "Đọc nội dung trang web/tài liệu và chuyển sang Markdown (hỗ trợ JS động qua Obscura).".to_string(),
+                },
+                SystemMcpToolInfo {
+                    name: TOOL_WEB_SCREENSHOT.to_string(),
+                    description: "Chụp ảnh màn hình PNG trang web công khai bằng Obscura và tự đính kèm vào khung chat.".to_string(),
+                },
+                SystemMcpToolInfo {
+                    name: TOOL_WEB_SCRAPE_BATCH.to_string(),
+                    description: "Thu thập dữ liệu song song tối đa 25 URL công khai bằng Obscura (fallback `reqwest`).".to_string(),
+                },
+            ],
         },
         SystemMcpServerInfo {
             id: SYSTEM_MCP_SELF_ID.to_string(),
@@ -273,7 +291,7 @@ impl HubMediaBuiltinTools {
         };
         let out = self
             .engine
-            .generate_image(provider, input)
+            .generate_image_with_client(provider, input, hub_turn_engine::TurnClientType::Assistant)
             .await
             .map_err(|e| format!("Sinh ảnh thất bại: {e}"))?;
 
@@ -374,7 +392,12 @@ impl HubMediaBuiltinTools {
         };
         let out = self
             .engine
-            .synthesize_speech(ProviderId::AiStudio, input, None)
+            .synthesize_speech_with_client(
+                ProviderId::AiStudio,
+                input,
+                None,
+                hub_turn_engine::TurnClientType::Assistant,
+            )
             .await
             .map_err(|e| format!("Tổng hợp giọng nói thất bại: {e}"))?;
 
@@ -618,9 +641,131 @@ pub fn html_to_clean_markdown(html: &str, max_chars: usize) -> (Option<String>, 
     (title, sliced, truncated)
 }
 
-/// Provider nội bộ `hub_web` đọc URL tĩnh an toàn và chuyển HTML sang Markdown.
+/// Tìm binary `obscura` theo thứ tự: `OBSCURA_BIN` -> `PATH` -> `~/.local/bin/obscura`.
+pub fn resolve_obscura_binary() -> Option<PathBuf> {
+    if let Ok(explicit) = std::env::var("OBSCURA_BIN") {
+        let p = PathBuf::from(explicit.trim());
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    let bin_name = if cfg!(target_os = "windows") {
+        "obscura.exe"
+    } else {
+        "obscura"
+    };
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join(bin_name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    if let Some(home) = dirs::home_dir() {
+        let local = home.join(".local").join("bin").join(bin_name);
+        if local.is_file() {
+            return Some(local);
+        }
+    }
+    None
+}
+
+/// Kiểm tra nhanh HTML trả về có giống vỏ SPA rỗng cần chạy JS (để tự nâng cấp sang Obscura).
+pub fn looks_like_js_shell_html(raw_html: &str, markdown: &str) -> bool {
+    let md_len = markdown.trim().chars().count();
+    if md_len >= 220 {
+        return false;
+    }
+    let lower = raw_html.to_ascii_lowercase();
+    let has_script = lower.contains("<script");
+    if !has_script {
+        return false;
+    }
+    const SPA_MARKERS: &[&str] = &[
+        "id=\"root\"",
+        "id='root'",
+        "id=\"app\"",
+        "id='app'",
+        "id=\"__next\"",
+        "id=\"__nuxt\"",
+        "data-reactroot",
+        "enable javascript",
+        "you need to enable javascript",
+        "javascript is required",
+        "please enable javascript",
+    ];
+    SPA_MARKERS.iter().any(|m| lower.contains(m))
+}
+
+async fn run_obscura_command(
+    bin: &Path,
+    args: &[String],
+    timeout_secs: u64,
+    envs: &[(&str, String)],
+) -> Result<(String, String), String> {
+    let mut cmd = tokio::process::Command::new(bin);
+    #[cfg(target_os = "windows")]
+    cmd.creation_flags(hub_core::CREATE_NO_WINDOW);
+    cmd.args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    let child = cmd
+        .spawn()
+        .map_err(|e| format!("Không chạy được Obscura ({}): {e}", bin.display()))?;
+    let output = tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait_with_output())
+        .await
+        .map_err(|_| format!("Obscura quá thời gian chờ ({timeout_secs}s)."))?
+        .map_err(|e| format!("Lỗi thực thi Obscura: {e}"))?;
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+    if !output.status.success() {
+        let detail = stderr.trim();
+        let hint = if detail.is_empty() {
+            format!("exit {}", output.status)
+        } else {
+            detail.chars().take(400).collect::<String>()
+        };
+        return Err(format!("Obscura thất bại: {hint}"));
+    }
+    Ok((stdout, stderr))
+}
+
+async fn fetch_markdown_with_obscura(
+    bin: &Path,
+    url: &str,
+    max_chars: usize,
+) -> Result<(String, bool), String> {
+    let args = vec![
+        "--stealth".to_string(),
+        "fetch".to_string(),
+        url.to_string(),
+        "--wait-until".to_string(),
+        "networkidle0".to_string(),
+        "--dump".to_string(),
+        "markdown".to_string(),
+        "--quiet".to_string(),
+        "--timeout".to_string(),
+        OBSCURA_FETCH_TIMEOUT_SECS.to_string(),
+    ];
+    let (stdout, _) = run_obscura_command(bin, &args, OBSCURA_FETCH_TIMEOUT_SECS + 5, &[]).await?;
+    let cleaned = stdout.trim();
+    if cleaned.is_empty() {
+        return Err("Obscura trả về nội dung rỗng.".to_string());
+    }
+    Ok(truncate_utf8_chars(cleaned, max_chars))
+}
+
+/// Provider nội bộ `hub_web` đọc URL an toàn (kèm Obscura cho JS động, chụp ảnh màn hình và batch scrape).
 pub struct HubWebBuiltinTools {
     client: reqwest::Client,
+    hub_home: Option<PathBuf>,
+    progress_tx: Option<mpsc::UnboundedSender<AssistantTurnEvent>>,
 }
 
 impl Default for HubWebBuiltinTools {
@@ -637,53 +782,52 @@ impl HubWebBuiltinTools {
             .user_agent("CodexHub/1.0 (+https://github.com/huytvdev22/codex-hub-rs)")
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
-        Self { client }
+        Self {
+            client,
+            hub_home: None,
+            progress_tx: None,
+        }
     }
 
-    async fn handle_web_fetch(&self, args: Value) -> Result<String, String> {
-        let raw_url = args
-            .get("url")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| "Thiếu tham số `url`.".to_string())?;
-        let max_chars = args
-            .get("max_chars")
-            .or_else(|| args.get("maxChars"))
-            .and_then(Value::as_u64)
-            .map(|n| n as usize)
-            .unwrap_or(DEFAULT_WEB_FETCH_MAX_CHARS)
-            .clamp(MIN_WEB_FETCH_MAX_CHARS, MAX_WEB_FETCH_MAX_CHARS);
+    pub fn with_hub_home(
+        hub_home: impl Into<PathBuf>,
+        progress_tx: Option<mpsc::UnboundedSender<AssistantTurnEvent>>,
+    ) -> Self {
+        let mut s = Self::new();
+        s.hub_home = Some(hub_home.into());
+        s.progress_tx = progress_tx;
+        s
+    }
 
-        let mut current = validate_web_fetch_url(raw_url)?;
-        ensure_public_dns(&current).await?;
-
-        let resp = {
-            let mut hops = 0usize;
-            loop {
-                let res = self
-                    .client
-                    .get(current.clone())
-                    .send()
-                    .await
-                    .map_err(|e| format!("Lỗi tải URL {}: {e}", current))?;
-                if res.status().is_redirection() && hops < MAX_WEB_FETCH_REDIRECTS {
-                    if let Some(loc) = res.headers().get(reqwest::header::LOCATION) {
-                        let loc_str = loc
-                            .to_str()
-                            .map_err(|_| "Header Location redirect không hợp lệ.".to_string())?;
-                        let next_url = current
-                            .join(loc_str)
-                            .map_err(|e| format!("URL redirect không hợp lệ: {e}"))?;
-                        let validated = validate_web_fetch_url(next_url.as_str())?;
-                        ensure_public_dns(&validated).await?;
-                        current = validated;
-                        hops += 1;
-                        continue;
-                    }
+    async fn fetch_static_with_reqwest(
+        &self,
+        initial: reqwest::Url,
+    ) -> Result<(reqwest::Url, u16, String, String), String> {
+        let mut current = initial;
+        let mut hops = 0usize;
+        let resp = loop {
+            let res = self
+                .client
+                .get(current.clone())
+                .send()
+                .await
+                .map_err(|e| format!("Lỗi tải URL {}: {e}", current))?;
+            if res.status().is_redirection() && hops < MAX_WEB_FETCH_REDIRECTS {
+                if let Some(loc) = res.headers().get(reqwest::header::LOCATION) {
+                    let loc_str = loc
+                        .to_str()
+                        .map_err(|_| "Header Location redirect không hợp lệ.".to_string())?;
+                    let next_url = current
+                        .join(loc_str)
+                        .map_err(|e| format!("URL redirect không hợp lệ: {e}"))?;
+                    let validated = validate_web_fetch_url(next_url.as_str())?;
+                    ensure_public_dns(&validated).await?;
+                    current = validated;
+                    hops += 1;
+                    continue;
                 }
-                break res;
             }
+            break res;
         };
 
         let status = resp.status().as_u16();
@@ -711,19 +855,83 @@ impl HubWebBuiltinTools {
                 break;
             }
         }
-        let body_text = String::from_utf8_lossy(&body_bytes);
+        let body_text = String::from_utf8_lossy(&body_bytes).to_string();
+        Ok((current, status, content_type, body_text))
+    }
+
+    async fn handle_web_fetch(&self, args: Value) -> Result<String, String> {
+        let raw_url = args
+            .get("url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "Thiếu tham số `url`.".to_string())?;
+        let max_chars = args
+            .get("max_chars")
+            .or_else(|| args.get("maxChars"))
+            .and_then(Value::as_u64)
+            .map(|n| n as usize)
+            .unwrap_or(DEFAULT_WEB_FETCH_MAX_CHARS)
+            .clamp(MIN_WEB_FETCH_MAX_CHARS, MAX_WEB_FETCH_MAX_CHARS);
+        let render_js = args
+            .get("render_js")
+            .or_else(|| args.get("renderJs"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
+        let validated = validate_web_fetch_url(raw_url)?;
+        ensure_public_dns(&validated).await?;
+
+        if render_js {
+            if let Some(bin) = resolve_obscura_binary() {
+                let (markdown, truncated) =
+                    fetch_markdown_with_obscura(&bin, validated.as_str(), max_chars).await?;
+                return Ok(json!({
+                    "ok": true,
+                    "engine": "obscura",
+                    "url": validated.to_string(),
+                    "status": 200,
+                    "contentType": "text/markdown; source=obscura",
+                    "title": Value::Null,
+                    "markdown": markdown,
+                    "truncated": truncated,
+                })
+                .to_string());
+            }
+        }
+
+        let (current, status, content_type, body_text) =
+            self.fetch_static_with_reqwest(validated).await?;
         let lower_ct = content_type.to_ascii_lowercase();
-        let (title, markdown, truncated) = if lower_ct.contains("html")
-            || lower_ct.is_empty() && body_text.trim_start().starts_with('<')
-        {
+        let is_html = lower_ct.contains("html")
+            || (lower_ct.is_empty() && body_text.trim_start().starts_with('<'));
+        let (title, mut markdown, mut truncated) = if is_html {
             html_to_clean_markdown(&body_text, max_chars)
         } else {
             let (sliced, cut) = truncate_utf8_chars(body_text.trim(), max_chars);
             (None, sliced, cut)
         };
 
+        let mut engine = "reqwest";
+        let needs_obscura_upgrade = (matches!(status, 403 | 429) && is_html)
+            || (status == 200 && is_html && looks_like_js_shell_html(&body_text, &markdown));
+        if needs_obscura_upgrade {
+            if let Some(bin) = resolve_obscura_binary() {
+                if let Ok((js_md, js_cut)) =
+                    fetch_markdown_with_obscura(&bin, current.as_str(), max_chars).await
+                {
+                    if js_md.chars().count() > markdown.chars().count() || status != 200 {
+                        markdown = js_md;
+                        truncated = js_cut;
+                        engine = "obscura-auto-js";
+                    }
+                }
+            }
+        }
+
         Ok(json!({
-            "ok": (200..300).contains(&status),
+            "ok": (200..300).contains(&status) || engine == "obscura-auto-js",
+            "engine": engine,
             "url": current.to_string(),
             "status": status,
             "contentType": content_type,
@@ -732,6 +940,226 @@ impl HubWebBuiltinTools {
             "truncated": truncated,
         })
         .to_string())
+    }
+
+    async fn handle_web_screenshot(&self, args: Value) -> Result<String, String> {
+        let raw_url = args
+            .get("url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "Thiếu tham số `url`.".to_string())?;
+        let width = args
+            .get("width")
+            .and_then(Value::as_u64)
+            .unwrap_or(1280)
+            .clamp(320, 2560);
+        let height = args
+            .get("height")
+            .and_then(Value::as_u64)
+            .unwrap_or(720)
+            .clamp(240, 2560);
+        let caption = args
+            .get("caption")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        // SSRF guard luôn chạy TRƯỚC khi gọi tiến trình ngoài.
+        let validated = validate_web_fetch_url(raw_url)?;
+        ensure_public_dns(&validated).await?;
+
+        let bin = resolve_obscura_binary().ok_or_else(|| {
+            "Chưa cài đặt Obscura (`obscura`) trên máy. Hãy cài Obscura hoặc chuyển sang MCP trình duyệt dự phòng (`chrome-devtools`).".to_string()
+        })?;
+
+        let tmp_png = std::env::temp_dir().join(format!(
+            "codex-hub-obscura-shot-{}.png",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let cli_args = vec![
+            "--stealth".to_string(),
+            "fetch".to_string(),
+            validated.to_string(),
+            "--wait-until".to_string(),
+            "networkidle0".to_string(),
+            "-s".to_string(),
+            tmp_png.display().to_string(),
+            "--quiet".to_string(),
+            "--timeout".to_string(),
+            OBSCURA_FETCH_TIMEOUT_SECS.to_string(),
+        ];
+        let envs = [
+            ("OBSCURA_SHOT_W", width.to_string()),
+            ("OBSCURA_SHOT_H", height.to_string()),
+        ];
+        let run_res =
+            run_obscura_command(&bin, &cli_args, OBSCURA_FETCH_TIMEOUT_SECS + 5, &envs).await;
+        if let Err(err) = run_res {
+            let _ = fs::remove_file(&tmp_png);
+            return Err(err);
+        }
+        let png_bytes = fs::read(&tmp_png).map_err(|e| format!("Không đọc được ảnh chụp: {e}"))?;
+        let _ = fs::remove_file(&tmp_png);
+        if png_bytes.is_empty() {
+            return Err("Obscura tạo tệp ảnh PNG rỗng.".to_string());
+        }
+
+        let hub_home = self
+            .hub_home
+            .clone()
+            .unwrap_or_else(hub_core::resolve_hub_home);
+        let (att, abs_path) = save_generated_bytes_in_inbox(
+            &hub_home,
+            "web-screenshot",
+            "image/png",
+            &png_bytes,
+            caption.clone(),
+            "image",
+        )?;
+        if let Some(tx) = &self.progress_tx {
+            let _ = tx.send(AssistantTurnEvent::Attachment(att.clone()));
+        }
+
+        Ok(json!({
+            "ok": true,
+            "engine": "obscura",
+            "url": validated.to_string(),
+            "width": width,
+            "height": height,
+            "attachedTo": "desktop_chat",
+            "alreadyAttachedToChat": true,
+            "relativePath": att.relative_path,
+            "fileName": att.file_name,
+            "filePath": abs_path.display().to_string(),
+            "sizeBytes": att.size_bytes,
+            "caption": caption,
+            "note": "Ảnh chụp màn hình đã tự động đính kèm vào khung chat. Nếu cần xem chi tiết trong ảnh, hãy gọi `view_image`.",
+        })
+        .to_string())
+    }
+
+    async fn handle_web_scrape_batch(&self, args: Value) -> Result<String, String> {
+        let raw_urls: Vec<String> = args
+            .get("urls")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if raw_urls.is_empty() {
+            return Err("Thiếu tham số `urls` (mảng ít nhất 1 URL công khai).".to_string());
+        }
+        if raw_urls.len() > MAX_SCRAPE_BATCH_URLS {
+            return Err(format!(
+                "Số lượng URL vượt giới hạn ({} > {MAX_SCRAPE_BATCH_URLS}). Hãy chia nhỏ thành nhiều lô.",
+                raw_urls.len()
+            ));
+        }
+        let concurrency = args
+            .get("concurrency")
+            .and_then(Value::as_u64)
+            .map(|n| n as usize)
+            .unwrap_or(DEFAULT_SCRAPE_CONCURRENCY)
+            .clamp(1, 10);
+        let eval_js = args
+            .get("eval_js")
+            .or_else(|| args.get("evalJs"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(DEFAULT_SCRAPE_EVAL_JS);
+
+        // Chặn SSRF trên TẤT CẢ URL trước khi thực thi batch.
+        let mut validated_urls = Vec::with_capacity(raw_urls.len());
+        for raw in &raw_urls {
+            let parsed = validate_web_fetch_url(raw)?;
+            ensure_public_dns(&parsed).await?;
+            validated_urls.push(parsed);
+        }
+
+        if let Some(bin) = resolve_obscura_binary() {
+            let mut cli_args = vec![
+                "--stealth".to_string(),
+                "scrape".to_string(),
+                "--concurrency".to_string(),
+                concurrency.to_string(),
+                "--eval".to_string(),
+                eval_js.to_string(),
+                "--format".to_string(),
+                "json".to_string(),
+                "--quiet".to_string(),
+            ];
+            for u in &validated_urls {
+                cli_args.push(u.to_string());
+            }
+            let (stdout, _) =
+                run_obscura_command(&bin, &cli_args, OBSCURA_SCRAPE_TIMEOUT_SECS, &[]).await?;
+            let (sliced, truncated) = truncate_utf8_chars(stdout.trim(), MAX_SCRAPE_OUTPUT_CHARS);
+            if !truncated {
+                if let Ok(mut parsed) = serde_json::from_str::<Value>(&sliced) {
+                    if let Some(obj) = parsed.as_object_mut() {
+                        obj.insert("ok".to_string(), json!(true));
+                        obj.insert("engine".to_string(), json!("obscura"));
+                    }
+                    return Ok(parsed.to_string());
+                }
+            }
+            return Ok(json!({
+                "ok": true,
+                "engine": "obscura",
+                "totalUrls": validated_urls.len(),
+                "truncated": truncated,
+                "rawOutput": sliced,
+            })
+            .to_string());
+        }
+
+        // Fallback `reqwest` tĩnh khi chưa cài đặt Obscura.
+        let mut results = Vec::with_capacity(validated_urls.len());
+        for u in validated_urls {
+            let item = match self.fetch_static_with_reqwest(u.clone()).await {
+                Ok((final_url, status, _, body)) => {
+                    let (title, md, _) = html_to_clean_markdown(&body, 1500);
+                    json!({
+                        "url": final_url.to_string(),
+                        "status": status,
+                        "title": title,
+                        "text": md,
+                    })
+                }
+                Err(err) => json!({
+                    "url": u.to_string(),
+                    "error": err,
+                }),
+            };
+            results.push(item);
+        }
+        let body = json!({
+            "ok": true,
+            "engine": "reqwest-fallback",
+            "total_urls": results.len(),
+            "results": results,
+        })
+        .to_string();
+        let (sliced, truncated) = truncate_utf8_chars(&body, MAX_SCRAPE_OUTPUT_CHARS);
+        if truncated {
+            Ok(json!({
+                "ok": true,
+                "engine": "reqwest-fallback",
+                "truncated": true,
+                "rawOutput": sliced,
+            })
+            .to_string())
+        } else {
+            Ok(sliced)
+        }
     }
 }
 
@@ -742,24 +1170,62 @@ impl BuiltinToolProvider for HubWebBuiltinTools {
     }
 
     fn tool_schemas(&self) -> Vec<Value> {
-        vec![json!({
-            "type": "function",
-            "name": TOOL_WEB_FETCH,
-            "description": "Đọc nội dung trang web hoặc tài liệu công khai (HTTP/HTTPS, có bảo vệ SSRF) và chuyển HTML sang Markdown gọn.",
-            "parameters": {
-                "type": "object",
-                "required": ["url"],
-                "properties": {
-                    "url": { "type": "string", "description": "Địa chỉ URL http:// hoặc https:// công khai cần đọc." },
-                    "max_chars": { "type": "integer", "description": "Giới hạn số ký tự trả về (500–40000, mặc định 12000)." }
+        vec![
+            json!({
+                "type": "function",
+                "name": TOOL_WEB_FETCH,
+                "description": "Đọc nội dung trang web hoặc tài liệu công khai (HTTP/HTTPS, bảo vệ SSRF 2 lớp) và chuyển sang Markdown gọn. Tự động dùng Obscura cho trang SPA/JS động hoặc khi truyền `render_js: true`.",
+                "parameters": {
+                    "type": "object",
+                    "required": ["url"],
+                    "properties": {
+                        "url": { "type": "string", "description": "Địa chỉ URL http:// hoặc https:// công khai cần đọc." },
+                        "max_chars": { "type": "integer", "description": "Giới hạn số ký tự trả về (500–40000, mặc định 12000)." },
+                        "render_js": { "type": "boolean", "description": "Bật true để ép render JavaScript bằng Obscura ngay từ đầu (mặc định false)." }
+                    }
                 }
-            }
-        })]
+            }),
+            json!({
+                "type": "function",
+                "name": TOOL_WEB_SCREENSHOT,
+                "description": "Chụp ảnh màn hình PNG trang web công khai bằng Obscura (tiết kiệm RAM hơn Chrome ~95%) và tự đính kèm vào khung chat.",
+                "parameters": {
+                    "type": "object",
+                    "required": ["url"],
+                    "properties": {
+                        "url": { "type": "string", "description": "Địa chỉ URL http:// hoặc https:// công khai cần chụp." },
+                        "width": { "type": "integer", "description": "Chiều rộng viewport CSS (320–2560, mặc định 1280)." },
+                        "height": { "type": "integer", "description": "Chiều cao viewport CSS (240–2560, mặc định 720)." },
+                        "caption": { "type": "string", "description": "Chú thích ngắn hiển thị kèm ảnh." }
+                    }
+                }
+            }),
+            json!({
+                "type": "function",
+                "name": TOOL_WEB_SCRAPE_BATCH,
+                "description": "Thu thập dữ liệu hàng loạt song song từ nhiều URL công khai (1–25 URL) bằng `obscura scrape` (tự fallback `reqwest` nếu chưa cài Obscura).",
+                "parameters": {
+                    "type": "object",
+                    "required": ["urls"],
+                    "properties": {
+                        "urls": {
+                            "type": "array",
+                            "items": { "type": "string" },
+                            "description": "Danh sách URL http:// hoặc https:// công khai (1–25 mục)."
+                        },
+                        "eval_js": { "type": "string", "description": "Biểu thức JS tùy chọn để trích xuất dữ liệu trên mỗi trang." },
+                        "concurrency": { "type": "integer", "description": "Số worker chạy song song (1–10, mặc định 6)." }
+                    }
+                }
+            }),
+        ]
     }
 
     async fn execute(&self, wire_name: &str, arguments: Value) -> Option<Result<String, String>> {
         match wire_name {
             TOOL_WEB_FETCH => Some(self.handle_web_fetch(arguments).await),
+            TOOL_WEB_SCREENSHOT => Some(self.handle_web_screenshot(arguments).await),
+            TOOL_WEB_SCRAPE_BATCH => Some(self.handle_web_scrape_batch(arguments).await),
             _ => None,
         }
     }
@@ -907,7 +1373,75 @@ mod tests {
         assert!(list[1].enabled);
         assert!(list[2].enabled);
         assert_eq!(list[2].id, SYSTEM_MCP_SELF_ID);
+        assert_eq!(list[1].tools.len(), 3);
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn detects_spa_js_shell_html_accurately() {
+        let spa = r#"<!doctype html><html><body><div id="root"></div><script src="/app.js"></script></body></html>"#;
+        assert!(looks_like_js_shell_html(spa, ""));
+        let static_doc = format!(
+            "<html><body><div id=\"root\">{}</div><script src=\"/a.js\"></script></body></html>",
+            "Nội dung dài ".repeat(30)
+        );
+        assert!(!looks_like_js_shell_html(
+            &static_doc,
+            &"Nội dung dài ".repeat(30)
+        ));
+        let plain_short = "<html><body><h1>Xin chào</h1><p>Trang tĩnh ngắn.</p></body></html>";
+        assert!(!looks_like_js_shell_html(
+            plain_short,
+            "Xin chào Trang tĩnh ngắn."
+        ));
+    }
+
+    #[tokio::test]
+    async fn web_screenshot_and_scrape_batch_enforce_ssrf_and_bounds() {
+        let tool = HubWebBuiltinTools::new();
+
+        for bad in [
+            "http://127.0.0.1:17841/healthz",
+            "http://169.254.169.254/latest/meta-data/",
+            "file:///etc/passwd",
+        ] {
+            let err_shot = tool
+                .execute(TOOL_WEB_SCREENSHOT, json!({ "url": bad }))
+                .await
+                .expect("handled")
+                .expect_err("must reject SSRF");
+            assert!(
+                err_shot.contains("SSRF") || err_shot.contains("http/https"),
+                "unexpected error for {bad}: {err_shot}"
+            );
+
+            let err_batch = tool
+                .execute(TOOL_WEB_SCRAPE_BATCH, json!({ "urls": [bad] }))
+                .await
+                .expect("handled")
+                .expect_err("must reject SSRF");
+            assert!(
+                err_batch.contains("SSRF") || err_batch.contains("http/https"),
+                "unexpected error for {bad}: {err_batch}"
+            );
+        }
+
+        let err_empty = tool
+            .execute(TOOL_WEB_SCRAPE_BATCH, json!({ "urls": [] }))
+            .await
+            .expect("handled")
+            .expect_err("must reject empty urls");
+        assert!(err_empty.contains("urls"));
+
+        let too_many: Vec<String> = (0..=MAX_SCRAPE_BATCH_URLS)
+            .map(|i| format!("https://example.com/{i}"))
+            .collect();
+        let err_many = tool
+            .execute(TOOL_WEB_SCRAPE_BATCH, json!({ "urls": too_many }))
+            .await
+            .expect("handled")
+            .expect_err("must reject > 25 urls");
+        assert!(err_many.contains("giới hạn"));
     }
 
     #[tokio::test]

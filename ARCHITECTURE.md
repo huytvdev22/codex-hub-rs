@@ -12,7 +12,7 @@
 | **HTTP/SSE/WS Gateway** | `axum` + `utoipa` (OpenAPI 3.0.3) | Đa luồng thật trên Tokio, SSE heartbeat & đồng bộ UI realtime (`ui_state_updated`), WebSocket PTY Terminal (`portable-pty`), 1 nguồn chân lý cho schema & Swagger |
 | **Browser Engine** | **`HybridDesktopHost`**: mặc định **`TauriWebviewHost`** (Native WebView `WKWebView`/`WebView2`) + **`ManagedChromeHost`** (Chrome/Edge/Brave/Chromium qua Rust CDP) ở chế độ `auto`/`chrome` | Chạy đa nền tảng macOS/Windows/Linux, cô lập cookie theo profile, hỗ trợ export/import `.codexprofiles` mã hóa và tự tải *Chrome for Testing* khi thiếu browser |
 | **Protocol & Prompt** | Pure Rust (`hub-protocol`) + `tiktoken-rs` + `htmd` | Giao thức 4-backtick ````markdown bọc `[[RESP]]` (`[[CALL]]`, `[[PATCH]]`, `[[STEP]]`), micro-anchor chống quên cú pháp ở vòng lặp sâu/lỗi tool |
-| **Assistant & Telegram** | Crates `hub-assistant` & `hub-telegram` chạy **in-process** | **Đội ngũ Chuyên gia (`Specialist Agents` + `ask_agent` hỗ trợ đồng bộ & chạy nền `background: true` kèm Fan-in)**, **Bộ nhớ 2 tầng** (`memory/profile.md` chung + `agents/<id>/memory/` cô lập), SQLite FTS5 + Context Graph (`assistant.db`), Micro-Handoff 2 tầng, Cron theo Agent, `async_exec`, và **3 System MCP Rust thuần** (`hub_media`, `hub_web`, `hub_self`) |
+| **Assistant & Telegram** | Crates `hub-assistant` & `hub-telegram` chạy **in-process** | **Đội ngũ Chuyên gia (`Specialist Agents` + `ask_agent` hỗ trợ đồng bộ & chạy nền `background: true` kèm Fan-in)**, **Bộ nhớ 2 tầng** (`memory/profile.md` chung + `agents/<id>/memory/` cô lập), SQLite FTS5 + Context Graph (`assistant.db`), Micro-Handoff 2 tầng, Cron theo Agent, `async_exec`, và **3 System MCP Rust thuần** (`hub_media`, `hub_web` tích hợp Obscura + fallback `reqwest`, `hub_self`) |
 
 ### Chế độ trình duyệt & phiên trò chuyện
 Cùng **1 không gian cô lập** cho mỗi `(provider, profile_id)`:
@@ -97,7 +97,7 @@ codex-hub-rs/
 │   ├── hub-protocol/              # Normalizer, Prompt Compiler, [[RESP]] Parser, Micro-Anchor, Tokenizer, Markdown
 │   ├── hub-browser-host/          # BrowserLocator, ManagedChromeHost, ProfileStore, LimitStore, Failover, .codexprofiles
 │   ├── hub-cdp/                   # CDP client, response_poll dùng chung, Clipboard salvage, NetworkTracker
-│   ├── hub-codex-integration/     # Quản lý ~/.codex/config.toml (rollback journal, MCP TOML, OAuth2 PKCE)
+│   ├── hub-codex-integration/     # Quản lý ~/.codex/config.toml (rollback journal, MCP TOML, Persistent Stdio Session Pool, OAuth2 PKCE)
 │   ├── hub-turn-engine/           # WebTurnEngine, ModelCatalogStore, TelemetryStore, Heartbeat, Trace
 │   ├── adapters/
 │   │   ├── adapter-gemini/        # Dual-UI + Model/Thinking Discovery + Limits + ImageGenerationProvider + Temporary Mode
