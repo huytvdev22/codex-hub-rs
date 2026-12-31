@@ -872,11 +872,45 @@ impl AssistantService {
         }
         if !opts.disable_learning_tools {
             if sys_cfg.media_enabled && is_mcp_allowed(system_tools::SYSTEM_MCP_MEDIA_ID) {
-                active_builtins.push(Arc::new(system_tools::HubMediaBuiltinTools::new(
-                    &self.hub_home,
-                    self.engine.clone(),
-                    opts.progress_tx.clone(),
-                )));
+                let mut stt_hints: Vec<String> = Vec::new();
+                if let Some(pname) = active_project_name.as_deref() {
+                    if !pname.trim().is_empty() {
+                        stt_hints.push(pname.trim().to_string());
+                    }
+                }
+                if let Some(root) = active_project_root.as_deref() {
+                    if let Ok(entries) = std::fs::read_dir(root) {
+                        for entry in entries.flatten().take(24) {
+                            if let Some(name) = entry.file_name().to_str() {
+                                if !name.starts_with('.') {
+                                    stt_hints.push(name.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+                stt_hints.push(active_agent.name.clone());
+                stt_hints.push(active_agent.handle.trim_start_matches('@').to_string());
+                for sk in self
+                    .skills()
+                    .scan_skills_with_project(active_project_root.as_deref())
+                    .map(|snap| snap.skills)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|s| s.enabled)
+                    .take(16)
+                {
+                    stt_hints.push(sk.name);
+                }
+                stt_hints.truncate(60);
+                active_builtins.push(Arc::new(
+                    system_tools::HubMediaBuiltinTools::new(
+                        &self.hub_home,
+                        self.engine.clone(),
+                        opts.progress_tx.clone(),
+                    )
+                    .with_stt_and_hints(self.stt_provider(), stt_hints),
+                ));
             }
             if sys_cfg.web_enabled && is_mcp_allowed(system_tools::SYSTEM_MCP_WEB_ID) {
                 active_builtins.push(Arc::new(system_tools::HubWebBuiltinTools::new()));

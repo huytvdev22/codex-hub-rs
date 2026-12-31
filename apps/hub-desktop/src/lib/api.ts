@@ -158,6 +158,65 @@ export const DEFAULT_NOTIFICATION_SETTINGS: NotificationSettings = {
   sound: "default",
 };
 
+export interface SttSettings {
+  engine: string;
+  enabled: boolean;
+  defaultLanguage: "auto" | "vi" | "en" | string;
+  idleTtlSecs: number;
+  telegramAutoTranscribe: boolean;
+  telegramEchoTranscript: boolean;
+  threads: number;
+}
+
+export const DEFAULT_STT_SETTINGS: SttSettings = {
+  engine: "tinyasr",
+  enabled: false,
+  defaultLanguage: "auto",
+  idleTtlSecs: 300,
+  telegramAutoTranscribe: true,
+  telegramEchoTranscript: true,
+  threads: 4,
+};
+
+export interface SttModelPack {
+  id: string;
+  displayName: string;
+  languages: string[];
+  required: boolean;
+  installed: boolean;
+  sizeBytes: number;
+  estimatedDownloadMb: number;
+  files: string[];
+}
+
+export interface SttStatus {
+  engine: string;
+  enabled: boolean;
+  ready: boolean;
+  modelsDir: string;
+  loadedModelsCount: number;
+  totalDiskBytes: number;
+  defaultLanguage: string;
+  idleTtlSecs: number;
+  telegramAutoTranscribe: boolean;
+  telegramEchoTranscript: boolean;
+  threads: number;
+  packs: SttModelPack[];
+}
+
+export interface SttDownloadRequest {
+  packs?: string[];
+  enable?: boolean;
+}
+
+export interface SttDownloadResponse {
+  downloadedPacks: string[];
+  skippedPacks: string[];
+  downloadedFiles: string[];
+  totalBytesWritten: number;
+  status: SttStatus;
+}
+
 export interface HubSettings {
   host: string;
   port: number;
@@ -180,6 +239,7 @@ export interface HubSettings {
   maxConcurrentTurnsPerProfile?: number;
   browserEngine?: "auto" | "webview" | "chrome";
   notifications?: NotificationSettings;
+  stt?: SttSettings;
 }
 
 export interface DetectedBrowser {
@@ -504,6 +564,17 @@ export const hubApi = {
       method: "PUT",
       body: JSON.stringify(settings),
     }),
+  getSttStatus: () => request<SttStatus>("/admin/stt/status"),
+  downloadSttModels: (body?: SttDownloadRequest) =>
+    request<SttDownloadResponse>("/admin/stt/models/download", {
+      method: "POST",
+      body: JSON.stringify(body ?? {}),
+    }),
+  deleteSttPack: (packId: string) =>
+    request<{ ok: boolean; message: string; count?: number }>(
+      `/admin/stt/models/${encodeURIComponent(packId)}`,
+      { method: "DELETE" },
+    ),
   listBrowsers: () => request<{ data: DetectedBrowser[] }>("/admin/browsers"),
   installBrowser: () => request<DetectedBrowser>("/admin/browsers/install", { method: "POST" }),
   drain: () => request<{ ok: boolean; message: string }>("/admin/drain", { method: "POST" }),
@@ -1857,6 +1928,7 @@ export interface StorageReport {
   cacheBytes: number;
   logsBytes: number;
   browserBytes: number;
+  sttModelsBytes?: number;
   profiles: Array<{
     provider: string;
     profileId: string;
@@ -2597,6 +2669,22 @@ export async function buildProjectTerminalWsUrl(
   if (opts?.cwd && opts.cwd !== ".") params.set("cwd", opts.cwd);
   const qs = params.toString();
   return `${wsBase}/admin/projects/${encodeURIComponent(projectId)}/terminal/ws${qs ? `?${qs}` : ""}`;
+}
+
+export async function buildSttStreamWsUrl(opts?: {
+  lang?: string;
+  projectId?: string | null;
+  agentId?: string | null;
+}): Promise<string> {
+  const { baseUrl, controlToken } = await ensureGatewayInfo();
+  const wsBase = baseUrl.replace(/^https:\/\//i, "wss://").replace(/^http:\/\//i, "ws://");
+  const params = new URLSearchParams();
+  if (controlToken) params.set("token", controlToken);
+  if (opts?.lang) params.set("lang", opts.lang);
+  if (opts?.projectId) params.set("project_id", opts.projectId);
+  if (opts?.agentId) params.set("agent_id", opts.agentId);
+  const qs = params.toString();
+  return `${wsBase}/admin/stt/stream${qs ? `?${qs}` : ""}`;
 }
 
 export async function streamProjectTerminal(

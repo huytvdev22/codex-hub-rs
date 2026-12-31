@@ -746,12 +746,38 @@ async fn handle_message(
         prompt_parts.push(reply_text);
         prompt_parts.push(String::new());
     }
+
+    // Tự động gỡ băng voice / video_note / audio (nếu người dùng không yêu cầu xuất tệp phụ đề .srt/.vtt).
+    let (voice_transcripts, stt_notice) = transcribe_telegram_audio_attachments(
+        inner,
+        api,
+        token,
+        chat_id,
+        topic_id,
+        message_id,
+        &attachments,
+        &raw_text,
+    )
+    .await;
+    if let Some(notice) = stt_notice {
+        let _ = api
+            .send_message(
+                token, chat_id, topic_id, &notice, None, None, None, message_id,
+            )
+            .await;
+    }
+
+    if !voice_transcripts.is_empty() {
+        prompt_parts.push("[Nội dung tin nhắn thoại đã gỡ băng]".to_string());
+        prompt_parts.push(voice_transcripts.join("\n"));
+        prompt_parts.push(String::new());
+    }
     if !raw_text.is_empty() {
         if prompt_parts.len() >= 2 {
             prompt_parts.push("[Yêu cầu hiện tại]".to_string());
         }
         prompt_parts.push(raw_text);
-    } else {
+    } else if voice_transcripts.is_empty() {
         prompt_parts.push("Người dùng vừa gửi tệp đính kèm, hãy xem và phản hồi phù hợp.".into());
     }
 
@@ -794,6 +820,141 @@ async fn handle_message(
         )
         .await;
     });
+}
+
+fn is_subtitle_export_request(caption: &str) -> bool {
+    let lower = caption.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    lower.contains(".srt")
+        || lower.contains("srt")
+        || lower.contains(".vtt")
+        || lower.contains("vtt")
+        || lower.contains("phụ đề")
+        || lower.contains("phu de")
+        || lower.contains("subtitle")
+        || lower.contains("subrip")
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn transcribe_telegram_audio_attachments(
+    inner: &Arc<BridgeInner>,
+    api: &Arc<TelegramApiClient>,
+    token: &str,
+    chat_id: i64,
+    topic_id: Option<i64>,
+    message_id: Option<i64>,
+    attachments: &[inbox::DownloadedInboxItem],
+    raw_caption: &str,
+) -> (Vec<String>, Option<String>) {
+    let audio_items: Vec<&inbox::DownloadedInboxItem> = attachments
+        .iter()
+        .filter(|a| matches!(a.kind, "voice" | "audio" | "video_note"))
+        .collect();
+    if audio_items.is_empty() {
+        return (Vec::new(), None);
+    }
+
+    // Nếu người dùng gửi file `audio` kèm yêu cầu xuất `.srt`/`.vtt`/phụ đề, giữ nguyên file
+    // trong inbox để Assistant gọi `media_transcribe_audio` và gửi ngược file `.srt` về Telegram.
+    if audio_items.iter().all(|a| a.kind == "audio") && is_subtitle_export_request(raw_caption) {
+        return (Vec::new(), None);
+    }
+
+    let hub_cfg = hub_core::HubConfig::load_or_default(&inner.hub_home).unwrap_or_default();
+    if !hub_cfg.stt.enabled {
+        let has_voice = audio_items.iter().any(|a| a.kind == "voice");
+        let notice = has_voice.then(|| {
+            "ℹ️ Nhận dạng giọng nói (STT) đang tắt. Bạn có thể bật tại Cài đặt → Giọng nói (STT) trên Codex Hub Desktop.".to_string()
+        });
+        return (Vec::new(), notice);
+    }
+
+    let Some(stt) = inner.assistant.stt_provider() else {
+        return (Vec::new(), None);
+    };
+    if !stt.status().ready {
+        let has_voice = audio_items.iter().any(|a| a.kind == "voice");
+        let notice = has_voice.then(|| {
+            "⚠️ Chưa tải model STT cục bộ (VI/EN). Hãy mở Codex Hub Desktop → Cài đặt → Giọng nói (STT) để tải gói model trước khi gửi voice note.".to_string()
+        });
+        return (Vec::new(), notice);
+    }
+
+    let mut hints = Vec::new();
+    for agent in inner
+        .assistant
+        .agents()
+        .list()
+        .unwrap_or_default()
+        .into_iter()
+        .take(10)
+    {
+        hints.push(agent.name);
+    }
+    if let Ok(snap) = inner.assistant.skills().scan_skills() {
+        for sk in snap.skills.into_iter().filter(|s| s.enabled).take(16) {
+            hints.push(sk.name);
+        }
+    }
+
+    let mut transcripts = Vec::new();
+    for item in audio_items {
+        let Ok(bytes) = fs::read(&item.file_path) else {
+            continue;
+        };
+        let input = hub_core::TranscriptionInput {
+            audio_bytes: bytes,
+            file_name: Some(item.original_name.clone()),
+            language: Some(hub_cfg.stt.default_language.clone()),
+            format: hub_core::SubtitleFormat::Text,
+            context_hints: hints.clone(),
+            reference_script: None,
+            // Luôn tắt `tinypar` cho Telegram Voice ngắn.
+            enable_paragraphing: false,
+            max_chars_per_cue: None,
+            max_cue_duration_sec: None,
+        };
+        match stt.transcribe(input).await {
+            Ok(out) => {
+                let text = out.text.trim().to_string();
+                if text.is_empty() {
+                    continue;
+                }
+                if hub_cfg.stt.telegram_echo_transcript {
+                    let echo = format!(
+                        "🎙️ [{} · {:.1}s]: \"{}\"",
+                        out.language.to_ascii_uppercase(),
+                        out.duration_sec,
+                        text
+                    );
+                    let _ = api
+                        .send_message(
+                            token, chat_id, topic_id, &echo, None, None, None, message_id,
+                        )
+                        .await;
+                }
+                transcripts.push(text);
+            }
+            Err(err) => {
+                let _ = api
+                    .send_message(
+                        token,
+                        chat_id,
+                        topic_id,
+                        &format!("⚠️ Không gỡ băng được tin nhắn thoại: {err}"),
+                        None,
+                        None,
+                        None,
+                        message_id,
+                    )
+                    .await;
+            }
+        }
+    }
+
+    (transcripts, None)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4457,6 +4618,149 @@ mod tests {
             .get_thread(&thread.thread_key)
             .expect("thread");
         assert_eq!(after.epoch, 1);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn voice_auto_transcribes_with_tinypar_off_and_echoes_transcript() {
+        struct MockStt {
+            saw_para: Arc<std::sync::Mutex<Option<bool>>>,
+        }
+        #[async_trait::async_trait]
+        impl hub_core::SpeechTranscriptionProvider for MockStt {
+            fn engine_id(&self) -> &'static str {
+                "tinyasr"
+            }
+            fn status(&self) -> hub_core::SttStatusSnapshot {
+                hub_core::SttStatusSnapshot {
+                    engine: "tinyasr".into(),
+                    enabled: true,
+                    ready: true,
+                    models_dir: "/tmp".into(),
+                    loaded_models_count: 1,
+                    total_disk_bytes: 0,
+                    default_language: "auto".into(),
+                    idle_ttl_secs: 300,
+                    telegram_auto_transcribe: true,
+                    telegram_echo_transcript: true,
+                    threads: 4,
+                    packs: Vec::new(),
+                }
+            }
+            fn update_config(&self, _cfg: hub_core::SttConfig) {}
+            fn update_low_resource(&self, _low: bool) {}
+            async fn ensure_default_models(
+                &self,
+            ) -> Result<hub_core::SttDownloadSummary, HubError> {
+                Err(HubError::Internal("unused".into()))
+            }
+            async fn download_packs(
+                &self,
+                _packs: Vec<String>,
+            ) -> Result<hub_core::SttDownloadSummary, HubError> {
+                Err(HubError::Internal("unused".into()))
+            }
+            async fn delete_pack(&self, _id: &str) -> Result<bool, HubError> {
+                Ok(false)
+            }
+            async fn transcribe(
+                &self,
+                input: hub_core::TranscriptionInput,
+            ) -> Result<hub_core::TranscriptionOutput, HubError> {
+                *self.saw_para.lock().unwrap() = Some(input.enable_paragraphing);
+                Ok(hub_core::TranscriptionOutput {
+                    engine: "tinyasr".into(),
+                    language: "vi".into(),
+                    language_confidence: Some(0.97),
+                    duration_sec: 3.2,
+                    elapsed_ms: 80,
+                    text: "Kiểm tra file routes.rs".into(),
+                    formatted_output: "Kiểm tra file routes.rs".into(),
+                    format: hub_core::SubtitleFormat::Text,
+                    words: Vec::new(),
+                    segments: Vec::new(),
+                    aligned_to_reference: false,
+                })
+            }
+            async fn evict_idle_models(&self) -> usize {
+                0
+            }
+        }
+
+        let tmp = std::env::temp_dir().join(format!("codex-hub-tg-voice-{}", Uuid::new_v4()));
+        fs::create_dir_all(&tmp).unwrap();
+        let mut hub_cfg = hub_core::HubConfig::default();
+        hub_cfg.stt.enabled = true;
+        hub_cfg.stt.telegram_auto_transcribe = true;
+        hub_cfg.stt.telegram_echo_transcript = true;
+        hub_cfg.save(&tmp).unwrap();
+
+        let bridge = setup_bridge(&tmp);
+        let saw_para = Arc::new(std::sync::Mutex::new(None));
+        bridge
+            .inner
+            .assistant
+            .set_stt_provider(Some(Arc::new(MockStt {
+                saw_para: saw_para.clone(),
+            })));
+
+        let voice_path = tmp.join("voice_test.oga");
+        fs::write(&voice_path, b"OggSfake").unwrap();
+
+        let (port, calls, srv) = spawn_mock_telegram(Vec::new()).await;
+        let base_url = format!("http://127.0.0.1:{port}");
+        let api = Arc::new(TelegramApiClient::new(base_url, 5));
+
+        let voice_att = vec![inbox::DownloadedInboxItem {
+            file_path: voice_path.clone(),
+            kind: "voice",
+            original_name: "voice_test.oga".into(),
+            size_bytes: 8,
+        }];
+        let (texts, notice) = transcribe_telegram_audio_attachments(
+            &bridge.inner,
+            &api,
+            "tok",
+            123,
+            None,
+            Some(7),
+            &voice_att,
+            "",
+        )
+        .await;
+        assert!(notice.is_none());
+        assert_eq!(texts, vec!["Kiểm tra file routes.rs".to_string()]);
+        assert_eq!(*saw_para.lock().unwrap(), Some(false));
+        assert!(calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(m, b)| m == "sendMessage" && b.contains("Kiểm tra file routes.rs")));
+
+        // Khi gửi file audio kèm caption xuất .srt thì giữ nguyên file inbox, không auto-transcribe.
+        let audio_att = vec![inbox::DownloadedInboxItem {
+            file_path: voice_path,
+            kind: "audio",
+            original_name: "podcast.mp3".into(),
+            size_bytes: 8,
+        }];
+        let (texts_srt, notice_srt) = transcribe_telegram_audio_attachments(
+            &bridge.inner,
+            &api,
+            "tok",
+            123,
+            None,
+            Some(8),
+            &audio_att,
+            "xuất file .srt giúp mình nhé",
+        )
+        .await;
+        assert!(texts_srt.is_empty());
+        assert!(notice_srt.is_none());
+        assert!(is_subtitle_export_request("Xuất phụ đề SRT"));
+        assert!(!is_subtitle_export_request("nghe giúp đoạn này xem nói gì"));
+
+        srv.abort();
         let _ = fs::remove_dir_all(&tmp);
     }
 }

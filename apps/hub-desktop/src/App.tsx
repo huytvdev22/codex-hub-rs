@@ -615,6 +615,7 @@ function AppShell() {
               initialAgentId={chatDeepLinkAgentId}
               onConsumeInitialAgent={consumeChatAgentDeepLink}
               onNavigateAssistantTab={openAssistantTab}
+              onOpenSettings={openSettingsSection}
               onBusyChange={setChatBusy}
               onActiveThreadChange={setActiveChatThreadId}
               unreadThreadIds={unreadBadgeEnabled ? unreadThreadIds : []}

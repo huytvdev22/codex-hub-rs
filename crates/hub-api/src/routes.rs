@@ -86,11 +86,17 @@ use crate::schema::{
     NotificationSettingsDto, OpenAiErrorBody, OpenAiErrorEnvelope, PerformanceEntryDto,
     PerformanceListResponse, ProfileItemDto, ProfileScanResultDto, ProfilesListResponse,
     ProviderToggleRequest, QuotaCycleUsageDto, RefreshTargetRequest, ResponseObject, ResponseUsage,
-    ResponsesCreateRequest, ScannedModelSummaryDto, V2ResponsesRequest, WindowModeRequest,
+    ResponsesCreateRequest, ScannedModelSummaryDto, SttSettingsDto, V2ResponsesRequest,
+    WindowModeRequest,
 };
 use crate::sse::{
     build_response_object, collect_custom_tool_names, emit_error_sse_events,
     emit_outcome_sse_events, make_heartbeat_event, make_sse_event, unix_now_sec,
+};
+use crate::stt_routes::{
+    self, SttDownloadRequest, SttDownloadResponse, SttModelPackDto, SttStatusDto,
+    ROUTE_ADMIN_STT_DELETE_PACK, ROUTE_ADMIN_STT_DOWNLOAD, ROUTE_ADMIN_STT_STATUS,
+    ROUTE_ADMIN_STT_STREAM, ROUTE_V1_AUDIO_TRANSCRIPTIONS,
 };
 use crate::terminal_pty::{self, ROUTE_ADMIN_PROJECT_TERMINAL_WS};
 use crate::workspace_routes::{
@@ -163,6 +169,11 @@ pub const REGISTERED_API_ROUTES: &[(&str, &str)] = &[
     ("get", ROUTE_V1_LIMITS),
     ("post", ROUTE_V1_IMAGES_GENERATIONS),
     ("post", ROUTE_V1_IMAGES_EDITS),
+    ("post", ROUTE_V1_AUDIO_TRANSCRIPTIONS),
+    ("get", ROUTE_ADMIN_STT_STATUS),
+    ("post", ROUTE_ADMIN_STT_DOWNLOAD),
+    ("delete", ROUTE_ADMIN_STT_DELETE_PACK),
+    ("get", ROUTE_ADMIN_STT_STREAM),
     ("post", ROUTE_V1BETA_TTS_GENERATE),
     ("post", ROUTE_V1BETA_TTS_STREAM),
     ("post", ROUTE_ADMIN_DRAIN),
@@ -535,6 +546,11 @@ impl utoipa::Modify for BearerAuthAddon {
         workspace_routes::admin_project_terminal_run,
         workspace_routes::admin_project_terminal_stop,
         terminal_pty::admin_project_terminal_ws,
+        stt_routes::create_audio_transcription,
+        stt_routes::admin_stt_status,
+        stt_routes::admin_stt_download_models,
+        stt_routes::admin_stt_delete_pack,
+        stt_routes::admin_stt_stream_ws,
     ),
     components(schemas(
         OpenAiErrorBody,
@@ -569,6 +585,11 @@ impl utoipa::Modify for BearerAuthAddon {
         DiagnosticsListResponse,
         LowResourceDto,
         NotificationSettingsDto,
+        SttSettingsDto,
+        SttModelPackDto,
+        SttStatusDto,
+        SttDownloadRequest,
+        SttDownloadResponse,
         HubSettingsDto,
         DetectedBrowserDto,
         BrowsersListResponse,

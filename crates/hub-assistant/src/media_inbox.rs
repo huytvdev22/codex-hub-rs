@@ -85,7 +85,11 @@ pub fn guess_mime_from_path(path: &Path) -> &'static str {
         "csv" => "text/csv; charset=utf-8",
         "mp3" => "audio/mpeg",
         "wav" => "audio/wav",
-        "ogg" => "audio/ogg",
+        "ogg" | "oga" => "audio/ogg",
+        "m4a" => "audio/mp4",
+        "flac" => "audio/flac",
+        "srt" => "application/x-subrip; charset=utf-8",
+        "vtt" => "text/vtt; charset=utf-8",
         "zip" => "application/zip",
         _ => "application/octet-stream",
     }
@@ -109,6 +113,14 @@ pub fn mime_to_extension(mime: &str) -> &'static str {
         "ogg"
     } else if lower.contains("flac") {
         "flac"
+    } else if lower.contains("subrip") || lower.contains("srt") {
+        "srt"
+    } else if lower.contains("vtt") {
+        "vtt"
+    } else if lower.contains("json") {
+        "json"
+    } else if lower.contains("text/plain") {
+        "txt"
     } else {
         "bin"
     }

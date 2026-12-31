@@ -3879,3 +3879,120 @@ button.chat-quote-pill-main {
   background: var(--danger);
   color: #fff;
 }
+
+/* Voice Dictation (STT Realtime) */
+.composer-ghost-btn.mic-btn.is-recording {
+  color: var(--danger);
+  background: var(--danger-bg);
+  border: 1px solid var(--danger-border);
+}
+
+.chat-rec-strip {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 6px 10px;
+  margin-bottom: 6px;
+  border-radius: var(--radius-sm);
+  background: var(--danger-bg);
+  border: 1px solid var(--danger-border);
+  font-size: 12px;
+  color: var(--danger);
+}
+
+.chat-rec-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  background: var(--danger);
+  flex-shrink: 0;
+  animation: chatRecPulse 1.2s ease-in-out infinite;
+}
+
+@keyframes chatRecPulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.4; transform: scale(0.82); }
+}
+
+.chat-rec-timer {
+  font-weight: 600;
+  font-size: 12px;
+  min-width: 38px;
+}
+
+.chat-rec-eq {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  height: 16px;
+}
+
+.chat-rec-eq span {
+  width: 2.5px;
+  border-radius: 2px;
+  background: var(--danger);
+  transition: height 90ms ease;
+}
+
+.chat-rec-lang {
+  border: 1px solid color-mix(in srgb, var(--danger) 30%, var(--border));
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  border-radius: var(--radius-xs);
+  font-size: 11px;
+  font-weight: 600;
+  padding: 1px 6px;
+  height: 20px;
+  cursor: pointer;
+}
+
+.chat-rec-action {
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  border-radius: var(--radius-xs);
+  font-size: 11.5px;
+  font-weight: 500;
+  padding: 2px 9px;
+  height: 22px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.chat-rec-action.primary {
+  background: var(--primary);
+  border-color: var(--primary);
+  color: var(--primary-fg);
+}
+
+.mic-anchor {
+  position: relative;
+}
+
+.picker-popover.mic-missing-popover {
+  left: auto;
+  right: 0;
+  bottom: calc(100% + 10px);
+  width: 280px;
+  padding: 12px;
+}
+
+.mic-missing-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+  margin-bottom: 4px;
+}
+
+.mic-missing-desc {
+  font-size: 12px;
+  color: var(--text-secondary);
+  line-height: 1.45;
+  margin-bottom: 10px;
+}
+
+.mic-missing-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+}

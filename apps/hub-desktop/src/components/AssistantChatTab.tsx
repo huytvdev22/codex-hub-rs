@@ -32,6 +32,7 @@ import {
   ImagePlus,
   Loader2,
   MessageSquare,
+  Mic,
   Monitor,
   MoreHorizontal,
   PanelLeftClose,
@@ -72,10 +73,13 @@ import {
   StepChecklistItem,
   streamAssistantChat,
   streamAssistantSideQuestion,
+  SttStatus,
   subscribeAssistantEvents,
   ToolExecutionEventItem,
   UsageFooterSettings,
 } from "../lib/api";
+import { LiveVoiceDictation, VoiceDictationState } from "../lib/voiceRecorder";
+import type { SettingsSectionId } from "../pages/SettingsPage";
 import { useI18n } from "../lib/i18n";
 import { parseFileRefSpec } from "../lib/fileRef";
 import {
@@ -1382,6 +1386,7 @@ export function AssistantChatTab({
   initialAgentId,
   onConsumeInitialAgent,
   onNavigateAssistantTab,
+  onOpenSettings,
   onBusyChange,
   onActiveThreadChange,
   unreadThreadIds,
@@ -1399,6 +1404,7 @@ export function AssistantChatTab({
   initialAgentId?: string | null;
   onConsumeInitialAgent?: () => void;
   onNavigateAssistantTab?: (tab: "agents" | "memory" | "schedules" | "settings") => void;
+  onOpenSettings?: (section: SettingsSectionId) => void;
   onBusyChange?: (busy: boolean) => void;
   onActiveThreadChange?: (threadId: string | null) => void;
   unreadThreadIds?: string[];
@@ -1732,6 +1738,147 @@ export function AssistantChatTab({
 
   const [selectedModel, setSelectedModel] = useState(defaultModel || "gemini/auto");
   const [selectedEffort, setSelectedEffort] = useState(defaultReasoningEffort || "");
+  const [sttStatus, setSttStatus] = useState<SttStatus | null>(null);
+  const [micState, setMicState] = useState<VoiceDictationState>("idle");
+  const [micLang, setMicLang] = useState<"vi" | "en">("vi");
+  const [micSecs, setMicSecs] = useState(0);
+  const [micLevel, setMicLevel] = useState(0);
+  const [micHintOpen, setMicHintOpen] = useState(false);
+  const micRecorderRef = useRef<LiveVoiceDictation | null>(null);
+  const micPrefixRef = useRef<string>("");
+  const micCommittedRef = useRef<string>("");
+  const micAnchorRef = useRef<HTMLDivElement | null>(null);
+  const micLatestCtxRef = useRef<{
+    composerText: string;
+    projectId: string | null;
+    agentId: string | null;
+  }>({ composerText: "", projectId: null, agentId: null });
+
+  const refreshSttStatus = useCallback(async () => {
+    try {
+      const s = await hubApi.getSttStatus();
+      setSttStatus(s);
+      if (s.defaultLanguage === "en") setMicLang("en");
+      else if (s.defaultLanguage === "vi") setMicLang("vi");
+    } catch {
+      // Bỏ qua nếu gateway chưa phản hồi.
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshSttStatus();
+    return () => {
+      micRecorderRef.current?.cancel();
+      micRecorderRef.current = null;
+    };
+  }, [refreshSttStatus]);
+
+  useEffect(() => {
+    if (isActive) {
+      void refreshSttStatus();
+    }
+  }, [isActive, refreshSttStatus]);
+
+  useEffect(() => {
+    if (micState !== "listening" && micState !== "connecting") {
+      setMicSecs(0);
+      return;
+    }
+    const id = window.setInterval(() => setMicSecs((s) => s + 1), 1000);
+    return () => window.clearInterval(id);
+  }, [micState]);
+
+  useEffect(() => {
+    if (!micHintOpen) return;
+    const onDocDown = (e: MouseEvent) => {
+      if (micAnchorRef.current && !micAnchorRef.current.contains(e.target as Node)) {
+        setMicHintOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", onDocDown);
+    return () => document.removeEventListener("mousedown", onDocDown);
+  }, [micHintOpen]);
+
+  const composeDictatedText = (prefix: string, committed: string, partial: string) =>
+    [prefix.trimEnd(), committed.trim(), partial.trim()].filter(Boolean).join(" ");
+
+  const stopVoiceDictation = useCallback(async (commit: boolean) => {
+    const rec = micRecorderRef.current;
+    micRecorderRef.current = null;
+    if (!rec) {
+      setMicState("idle");
+      setMicLevel(0);
+      return;
+    }
+    if (commit) {
+      await rec.finish();
+      setComposerText(composeDictatedText(micPrefixRef.current, micCommittedRef.current, ""));
+    } else {
+      rec.cancel();
+      setComposerText(micPrefixRef.current);
+    }
+    setMicState("idle");
+    setMicLevel(0);
+  }, []);
+
+  const startVoiceDictation = useCallback(
+    async (langOverride?: "vi" | "en") => {
+      if (!sttStatus?.enabled || !sttStatus?.ready) {
+        setMicHintOpen((prev) => !prev);
+        return;
+      }
+      setMicHintOpen(false);
+      micPrefixRef.current = micLatestCtxRef.current.composerText;
+      micCommittedRef.current = "";
+      const targetLang = langOverride ?? micLang;
+      const rec = new LiveVoiceDictation({
+        onStateChange: (st) => {
+          setMicState(st);
+          if (st === "idle") {
+            setMicLevel(0);
+          }
+        },
+        onReady: (resolved) => {
+          if (resolved.toLowerCase().startsWith("en")) setMicLang("en");
+          else if (resolved.toLowerCase().startsWith("vi")) setMicLang("vi");
+        },
+        onLevel: (lv) => setMicLevel(lv),
+        onPartial: (open, tail) => {
+          const partial = [open, tail].map((x) => x.trim()).filter(Boolean).join(" ");
+          setComposerText(
+            composeDictatedText(micPrefixRef.current, micCommittedRef.current, partial),
+          );
+        },
+        onCommit: (text) => {
+          micCommittedRef.current = [micCommittedRef.current, text.trim()]
+            .filter(Boolean)
+            .join(" ");
+          setComposerText(composeDictatedText(micPrefixRef.current, micCommittedRef.current, ""));
+        },
+        onError: (msg) => {
+          notify(msg);
+          micRecorderRef.current = null;
+          setMicState("idle");
+          setMicLevel(0);
+        },
+      });
+      micRecorderRef.current = rec;
+      await rec.start({
+        lang: targetLang,
+        projectId: micLatestCtxRef.current.projectId,
+        agentId: micLatestCtxRef.current.agentId,
+      });
+    },
+    [sttStatus, micLang, notify],
+  );
+
+  const handleToggleMic = useCallback(() => {
+    if (micState === "listening" || micState === "connecting") {
+      void stopVoiceDictation(true);
+    } else {
+      void startVoiceDictation();
+    }
+  }, [micState, startVoiceDictation, stopVoiceDictation]);
   const [usageFooterSettings, setUsageFooterSettings] = useState<UsageFooterSettings>({
     showUsageFooter: true,
     showProvider: true,
@@ -3837,6 +3984,12 @@ export function AssistantChatTab({
       null,
     [agents, defaultAgentId, selectedAgentId],
   );
+
+  micLatestCtxRef.current = {
+    composerText,
+    projectId: activeProject?.id ?? null,
+    agentId: activeSpecialist?.id ?? null,
+  };
 
   const handleSelectAgent = useCallback(
     async (agentId: string) => {
@@ -6532,6 +6685,52 @@ export function AssistantChatTab({
               </div>
             )}
 
+            {(micState === "connecting" || micState === "listening" || micState === "finishing") && (
+              <div className="chat-rec-strip" onContextMenu={(e) => e.preventDefault()}>
+                <span className="chat-rec-dot" />
+                <span className="chat-rec-timer mono">
+                  {String(Math.floor(micSecs / 60)).padStart(2, "0")}:
+                  {String(micSecs % 60).padStart(2, "0")}
+                </span>
+                <div className="chat-rec-eq" aria-hidden="true">
+                  {[0.6, 1, 0.8, 0.95, 0.55].map((scale, i) => (
+                    <span
+                      key={i}
+                      style={{
+                        height: `${Math.max(4, Math.round(4 + micLevel * 12 * scale))}px`,
+                      }}
+                    />
+                  ))}
+                </div>
+                <button
+                  type="button"
+                  className="chat-rec-lang"
+                  onClick={() => {
+                    const nextLang: "vi" | "en" = micLang === "vi" ? "en" : "vi";
+                    setMicLang(nextLang);
+                    void stopVoiceDictation(true).then(() => startVoiceDictation(nextLang));
+                  }}
+                >
+                  {micLang.toUpperCase()}
+                </button>
+                <span style={{ flex: 1 }} />
+                <button
+                  type="button"
+                  className="chat-rec-action"
+                  onClick={() => void stopVoiceDictation(false)}
+                >
+                  {t("assistant.chat.micCancel")}
+                </button>
+                <button
+                  type="button"
+                  className="chat-rec-action primary"
+                  onClick={() => void stopVoiceDictation(true)}
+                >
+                  {t("assistant.chat.micDone")}
+                </button>
+              </div>
+            )}
+
             <div className="chat-textarea-wrap">
               {hasComposerMention && composerMentionSegments && (
                 <div
@@ -6884,6 +7083,54 @@ export function AssistantChatTab({
                         <span>{t("assistant.chat.openAssistantSettings")}</span>
                         <ChevronRight size={13} />
                       </button>
+                    </div>
+                  )}
+                </div>
+
+                <div ref={micAnchorRef} className="picker-anchor mic-anchor">
+                  <button
+                    type="button"
+                    className={`composer-ghost-btn mic-btn ${
+                      micState === "listening" || micState === "connecting" ? "is-recording" : ""
+                    }`}
+                    title={t("assistant.chat.mic")}
+                    aria-label={t("assistant.chat.mic")}
+                    onClick={handleToggleMic}
+                  >
+                    <Mic size={15} />
+                  </button>
+                  {micHintOpen && (
+                    <div
+                      className="picker-popover mic-missing-popover"
+                      role="dialog"
+                      aria-label={t("assistant.chat.micMissingTitle")}
+                      onContextMenu={(e) => e.preventDefault()}
+                    >
+                      <div className="mic-missing-title">
+                        {t("assistant.chat.micMissingTitle")}
+                      </div>
+                      <div className="mic-missing-desc">
+                        {t("assistant.chat.micMissingDesc")}
+                      </div>
+                      <div className="mic-missing-actions">
+                        <button
+                          type="button"
+                          className="btn"
+                          onClick={() => setMicHintOpen(false)}
+                        >
+                          {t("assistant.chat.micLater")}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn primary"
+                          onClick={() => {
+                            setMicHintOpen(false);
+                            onOpenSettings?.("voice");
+                          }}
+                        >
+                          {t("assistant.chat.micOpenSettings")}
+                        </button>
+                      </div>
                     </div>
                   )}
                 </div>

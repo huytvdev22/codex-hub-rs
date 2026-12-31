@@ -59,7 +59,7 @@ pub use system_tools::{
     list_system_mcp_servers, load_system_mcp_config, save_system_mcp_config, HubMediaBuiltinTools,
     HubWebBuiltinTools, SystemMcpConfig, SystemMcpServerInfo, SystemMcpToolInfo,
     SYSTEM_MCP_CONFIG_FILE, SYSTEM_MCP_MEDIA_ID, SYSTEM_MCP_SELF_ID, SYSTEM_MCP_WEB_ID,
-    TOOL_HUB_CONTROL, TOOL_HUB_HELP,
+    TOOL_HUB_CONTROL, TOOL_HUB_HELP, TOOL_MEDIA_TRANSCRIBE_AUDIO,
 };
 pub use types::*;
 use workspace_env::unix_now_ms;
@@ -69,7 +69,7 @@ pub use workspace_env::{
 
 use hub_core::{
     atomic_write_private_file, ensure_private_dir, HubError, ImageTurnInput, ImageTurnOutput,
-    ProviderId,
+    ProviderId, SpeechTranscriptionProvider,
 };
 use hub_turn_engine::{ModelCatalogEntry, WebTurnEngine};
 use mcp_runtime::{compute_mcp_config_fingerprint, discover_enabled_mcp_tools, McpToolCatalog};
@@ -95,6 +95,7 @@ pub struct AssistantService {
     pub(crate) realtime_tx: tokio::sync::broadcast::Sender<AssistantRealtimeEvent>,
     pub(crate) active_turns: Arc<std::sync::Mutex<HashMap<String, ActiveAssistantTurnSnapshot>>>,
     pub(crate) async_jobs: Arc<AsyncExecManager>,
+    pub(crate) stt_provider: Arc<std::sync::RwLock<Option<Arc<dyn SpeechTranscriptionProvider>>>>,
 }
 
 impl AssistantService {
@@ -124,7 +125,20 @@ impl AssistantService {
             realtime_tx,
             active_turns: Arc::new(std::sync::Mutex::new(HashMap::new())),
             async_jobs,
+            stt_provider: Arc::new(std::sync::RwLock::new(None)),
         }
+    }
+
+    /// Gắn engine STT cục bộ (`tinyasr` hoặc engine mở rộng khác) dùng chung cho `hub_media` & `hub-telegram`.
+    pub fn set_stt_provider(&self, provider: Option<Arc<dyn SpeechTranscriptionProvider>>) {
+        if let Ok(mut g) = self.stt_provider.write() {
+            *g = provider;
+        }
+    }
+
+    /// Lấy engine STT cục bộ đang gắn (nếu có).
+    pub fn stt_provider(&self) -> Option<Arc<dyn SpeechTranscriptionProvider>> {
+        self.stt_provider.read().ok().and_then(|g| g.clone())
     }
 
     /// Trình quản lý tác vụ chạy nền (`async_exec`) kèm callback tự đánh thức thread gốc.

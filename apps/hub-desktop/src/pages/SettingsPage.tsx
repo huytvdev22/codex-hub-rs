@@ -1,4 +1,4 @@
-import { ReactNode, useEffect, useMemo, useState } from "react";
+import { ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowLeft,
   Bell,
@@ -10,6 +10,7 @@ import {
   Download,
   Globe,
   Layers,
+  Mic,
   Palette,
   Pause,
   Play,
@@ -22,6 +23,7 @@ import {
   Server,
   SlidersHorizontal,
   Sparkles,
+  Square,
   Stethoscope,
   Trash2,
   UserCog,
@@ -33,6 +35,7 @@ import { relaunch } from "@tauri-apps/plugin-process";
 import { check as checkTauriUpdate } from "@tauri-apps/plugin-updater";
 import {
   DEFAULT_NOTIFICATION_SETTINGS,
+  DEFAULT_STT_SETTINGS,
   DoctorReport,
   getNotificationPermission,
   HealthzResponse,
@@ -46,10 +49,13 @@ import {
   requestNotificationPermission,
   sendTestNotification,
   StorageReport,
+  SttSettings,
+  SttStatus,
   UiState,
   UpdateCheckResult,
   UpdaterSettings,
 } from "../lib/api";
+import { LiveVoiceDictation } from "../lib/voiceRecorder";
 import { useI18n } from "../lib/i18n";
 import {
   ACCENT_PRESETS,
@@ -68,6 +74,7 @@ export type SettingsSectionId =
   | "general"
   | "appearance"
   | "notifications"
+  | "voice"
   | "personalization"
   | "providers"
   | "profiles"
@@ -172,6 +179,14 @@ const SEARCH_INDEX: SearchIndexEntry[] = [
     descVi: "Thông báo khi trả lời xong, lỗi, lịch chạy tự động, âm thanh & huy hiệu",
     descEn: "Turn completion, error alerts, scheduled jobs, sound & unread badge",
     keywords: "notification noti thong bao desktop banner sound am thanh badge unread dock cron",
+  },
+  {
+    section: "voice",
+    titleVi: "Giọng nói (STT)",
+    titleEn: "Voice (STT)",
+    descVi: "Nhận dạng giọng nói offline",
+    descEn: "Offline speech recognition",
+    keywords: "voice stt mic micro tinyasr giong noi whisper srt speech",
   },
   {
     section: "gateway",
@@ -497,6 +512,136 @@ export function SettingsPage({
   const [saving, setSaving] = useState(false);
   const [notiPermission, setNotiPermission] = useState<"granted" | "denied" | "prompt" | "unknown">("unknown");
   const [notiTesting, setNotiTesting] = useState(false);
+  const [sttStatus, setSttStatus] = useState<SttStatus | null>(null);
+  const [sttBusyPack, setSttBusyPack] = useState<string | null>(null);
+  const [sttTesting, setSttTesting] = useState(false);
+  const [sttTestText, setSttTestText] = useState<string>("");
+  const sttRecorderRef = useRef<LiveVoiceDictation | null>(null);
+  const sttCommittedRef = useRef<string>("");
+
+  const refreshSttStatus = async () => {
+    try {
+      const s = await hubApi.getSttStatus();
+      setSttStatus(s);
+    } catch {
+      // Giữ trạng thái cũ nếu gateway chưa phản hồi.
+    }
+  };
+
+  useEffect(() => {
+    void refreshSttStatus();
+    return () => {
+      sttRecorderRef.current?.cancel();
+      sttRecorderRef.current = null;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (activeSection === "voice") {
+      void refreshSttStatus();
+    }
+  }, [activeSection]);
+
+  const currentStt: SttSettings = useMemo(
+    () => ({
+      ...DEFAULT_STT_SETTINGS,
+      ...(settings?.stt ?? {}),
+    }),
+    [settings?.stt],
+  );
+
+  const saveSttPatch = async (patch: Partial<SttSettings>) => {
+    if (!settings) return;
+    const nextStt: SttSettings = { ...currentStt, ...patch };
+    const nextSettings: HubSettings = { ...settings, stt: nextStt };
+    setSettings(nextSettings);
+    try {
+      const saved = await hubApi.saveSettings(nextSettings);
+      setSettings(saved);
+      setSavedSettings(saved);
+      await refreshSttStatus();
+    } catch (e) {
+      setSettings(settings);
+      notify((e as Error).message);
+    }
+  };
+
+  const handleDownloadSttPacks = async (packs?: string[], autoEnable?: boolean) => {
+    setSttBusyPack(packs && packs.length === 1 ? packs[0] : "all");
+    try {
+      const res = await hubApi.downloadSttModels({
+        packs,
+        enable: autoEnable,
+      });
+      setSttStatus(res.status);
+      if (autoEnable && settings) {
+        const nextStt: SttSettings = { ...currentStt, enabled: true };
+        setSettings({ ...settings, stt: nextStt });
+        setSavedSettings((prev) => (prev ? { ...prev, stt: nextStt } : prev));
+      }
+      notify(t("settings.voice.downloadedToast"));
+    } catch (e) {
+      notify((e as Error).message);
+    } finally {
+      setSttBusyPack(null);
+    }
+  };
+
+  const handleDeleteSttPack = async (packId: string) => {
+    setSttBusyPack(packId);
+    try {
+      await hubApi.deleteSttPack(packId);
+      await refreshSttStatus();
+      notify(`${t("settings.voice.deletedToast")}: ${packId}`);
+    } catch (e) {
+      notify((e as Error).message);
+    } finally {
+      setSttBusyPack(null);
+    }
+  };
+
+  const handleToggleTestMic = async () => {
+    if (sttTesting && sttRecorderRef.current) {
+      const rec = sttRecorderRef.current;
+      await rec.finish();
+      sttRecorderRef.current = null;
+      setSttTesting(false);
+      return;
+    }
+    sttCommittedRef.current = "";
+    setSttTestText(t("settings.voice.micListening"));
+    setSttTesting(true);
+    const rec = new LiveVoiceDictation({
+      onPartial: (open, tail) => {
+        const draft = [sttCommittedRef.current, open, tail]
+          .map((x) => x.trim())
+          .filter(Boolean)
+          .join(" ");
+        setSttTestText(draft || t("settings.voice.micListening"));
+      },
+      onCommit: (text) => {
+        sttCommittedRef.current = [sttCommittedRef.current, text.trim()]
+          .filter(Boolean)
+          .join(" ");
+        setSttTestText(`${t("settings.voice.micResult")}: "${sttCommittedRef.current}"`);
+      },
+      onError: (msg) => {
+        setSttTestText(msg);
+        setSttTesting(false);
+        sttRecorderRef.current = null;
+      },
+      onStateChange: (st) => {
+        if (st === "idle") {
+          setSttTesting(false);
+          if (sttCommittedRef.current) {
+            setSttTestText(`${t("settings.voice.micResult")}: "${sttCommittedRef.current}"`);
+          }
+        }
+      },
+    });
+    sttRecorderRef.current = rec;
+    await rec.start({ lang: currentStt.defaultLanguage });
+  };
 
   const refreshNotiPermission = async () => {
     setNotiPermission(await getNotificationPermission());
@@ -651,6 +796,7 @@ export function SettingsPage({
         { id: "general", label: t("settings.nav.general"), icon: <SlidersHorizontal size={15} /> },
         { id: "appearance", label: t("settings.nav.appearance"), icon: <Palette size={15} /> },
         { id: "notifications", label: t("settings.nav.notifications"), icon: <Bell size={15} /> },
+        { id: "voice", label: t("settings.nav.voice"), icon: <Mic size={15} /> },
         {
           id: "personalization",
           label: t("settings.nav.personalization"),
@@ -687,6 +833,7 @@ export function SettingsPage({
     general: t("settings.nav.general"),
     appearance: t("settings.nav.appearance"),
     notifications: t("settings.nav.notifications"),
+    voice: t("settings.nav.voice"),
     personalization: t("settings.nav.personalization"),
     providers: t("settings.nav.providers"),
     profiles: t("settings.nav.providers"),
@@ -956,6 +1103,150 @@ export function SettingsPage({
                       <span className="settings-kbd">/</span>
                     </SettingRow>
                   </div>
+                </div>
+              </>
+            )}
+
+            {/* Giọng nói (STT) — tối giản đúng 3 dòng Cấu hình + Gói model + Thử Mic */}
+            {activeSection === "voice" && (
+              <>
+                <div className="settings-page-head">
+                  <h1 className="settings-page-title">{t("settings.nav.voice")}</h1>
+                  <p className="settings-page-desc">{t("settings.voice.desc")}</p>
+                </div>
+
+                <div className="settings-section">
+                  <div className="settings-section-label">{t("settings.voice.sectionGeneral")}</div>
+
+                  <SettingRow title={t("settings.voice.enable")}>
+                    <ToggleSwitch
+                      checked={Boolean(currentStt.enabled)}
+                      label={t("settings.voice.enable")}
+                      onChange={(enabled) => void saveSttPatch({ enabled })}
+                    />
+                  </SettingRow>
+
+                  <SettingRow title={t("settings.voice.defaultLanguage")}>
+                    <select
+                      className="select settings-control-select"
+                      value={currentStt.defaultLanguage}
+                      onChange={(e) => void saveSttPatch({ defaultLanguage: e.target.value })}
+                    >
+                      <option value="auto">{t("settings.voice.langAuto")}</option>
+                      <option value="vi">{t("settings.voice.langVi")}</option>
+                      <option value="en">{t("settings.voice.langEn")}</option>
+                    </select>
+                  </SettingRow>
+
+                  <SettingRow title={t("settings.voice.telegramEcho")}>
+                    <ToggleSwitch
+                      checked={Boolean(currentStt.telegramEchoTranscript)}
+                      label={t("settings.voice.telegramEcho")}
+                      onChange={(telegramEchoTranscript) =>
+                        void saveSttPatch({ telegramEchoTranscript })
+                      }
+                    />
+                  </SettingRow>
+                </div>
+
+                <div className="settings-section">
+                  <div className="settings-section-label settings-section-label-row">
+                    <span>{t("settings.voice.sectionModels")}</span>
+                    {(sttStatus?.packs ?? []).some((p) => !p.installed) && (
+                      <button
+                        type="button"
+                        className="btn primary stt-nowrap-btn"
+                        disabled={sttBusyPack !== null}
+                        onClick={() => void handleDownloadSttPacks(undefined, true)}
+                      >
+                        {sttBusyPack === "all"
+                          ? t("settings.voice.downloading")
+                          : t("settings.voice.downloadDefaults")}
+                      </button>
+                    )}
+                  </div>
+
+                  {(sttStatus?.packs ?? []).map((pack) => {
+                    const label =
+                      pack.id === "core"
+                        ? t("settings.voice.packCore")
+                        : pack.id === "vi"
+                          ? t("settings.voice.packVi")
+                          : pack.id === "en"
+                            ? t("settings.voice.packEn")
+                            : pack.displayName;
+                    const sizeText =
+                      pack.installed && pack.sizeBytes > 0
+                        ? formatStorageBytes(pack.sizeBytes)
+                        : `${pack.estimatedDownloadMb} MB`;
+                    const isBusy = sttBusyPack === pack.id || sttBusyPack === "all";
+                    return (
+                      <div key={pack.id} className="settings-row">
+                        <div className="settings-row-info">
+                          <div className="settings-stt-pack-title">
+                            <span>{label}</span>
+                            <span className="settings-stt-pack-size">{sizeText}</span>
+                            <span
+                              className={`badge stt-nowrap-badge ${pack.installed ? "ready" : "warning"}`}
+                            >
+                              {pack.installed
+                                ? t("settings.voice.installed")
+                                : t("settings.voice.notInstalled")}
+                            </span>
+                          </div>
+                        </div>
+                        <div className="settings-row-control">
+                          {pack.installed ? (
+                            pack.required ? (
+                              <span className="badge neutral stt-nowrap-badge">
+                                {t("settings.voice.required")}
+                              </span>
+                            ) : (
+                              <button
+                                type="button"
+                                className="btn danger stt-nowrap-btn"
+                                disabled={isBusy}
+                                onClick={() => void handleDeleteSttPack(pack.id)}
+                              >
+                                {t("settings.voice.delete")}
+                              </button>
+                            )
+                          ) : (
+                            <button
+                              type="button"
+                              className="btn stt-nowrap-btn"
+                              disabled={isBusy}
+                              onClick={() =>
+                                void handleDownloadSttPacks([pack.id], pack.id !== "core" ? true : undefined)
+                              }
+                            >
+                              {isBusy
+                                ? t("settings.voice.downloading")
+                                : t("settings.voice.download")}
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+
+                <div className="settings-section">
+                  <div className="settings-section-label">{t("settings.voice.sectionMic")}</div>
+                  <SettingRow
+                    title={t("settings.voice.testMicLabel")}
+                    desc={sttTestText || undefined}
+                  >
+                    <button
+                      type="button"
+                      className={`btn stt-nowrap-btn ${sttTesting ? "danger" : ""}`}
+                      disabled={!sttStatus?.ready}
+                      onClick={() => void handleToggleTestMic()}
+                    >
+                      {sttTesting ? <Square size={12} /> : <Mic size={13} />}
+                      {sttTesting ? t("settings.voice.stopMic") : t("settings.voice.testMic")}
+                    </button>
+                  </SettingRow>
                 </div>
               </>
             )}
@@ -1644,6 +1935,14 @@ export function SettingsPage({
                         <div className="stat-label">{t("setup.storageOrphans")}</div>
                         <div className="stat-value">{storage.orphans.length}</div>
                       </div>
+                      {(storage.sttModelsBytes ?? 0) > 0 && (
+                        <div className="stat-card">
+                          <div className="stat-label">STT Models</div>
+                          <div className="stat-value">
+                            {formatStorageBytes(storage.sttModelsBytes ?? 0)}
+                          </div>
+                        </div>
+                      )}
                     </div>
                     <SettingRow
                       title={t("setup.clearCache")}

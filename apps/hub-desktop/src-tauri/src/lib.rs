@@ -22,7 +22,7 @@ use hub_browser_host::{
 };
 use hub_core::{
     atomic_write_private_file, ensure_private_dir, load_or_create_control_token, resolve_hub_home,
-    BrowserWindowMode, HubConfig, ProviderId,
+    BrowserWindowMode, HubConfig, ProviderId, SpeechTranscriptionProvider,
 };
 use hub_telegram::TelegramBridge;
 use hub_turn_engine::{ModelCatalogStore, TelemetryStore, TurnEngineConfig, WebTurnEngine};
@@ -753,6 +753,30 @@ fn configure_main_window_chrome(win: &tauri::WebviewWindow) {
         let _ = win.set_decorations(false);
         let _ = win.set_shadow(true);
     }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = win.with_webview(|platform_wv| unsafe {
+            use webview2_com::Microsoft::Web::WebView2::Win32::{
+                COREWEBVIEW2_PERMISSION_KIND_MICROPHONE, COREWEBVIEW2_PERMISSION_STATE_ALLOW,
+            };
+            use webview2_com::PermissionRequestedEventHandler;
+            if let Ok(core) = platform_wv.controller().CoreWebView2() {
+                let mut token: i64 = 0;
+                let handler = PermissionRequestedEventHandler::create(Box::new(|_sender, args| {
+                    if let Some(args) = args {
+                        let mut kind = COREWEBVIEW2_PERMISSION_KIND_MICROPHONE;
+                        if args.PermissionKind(&mut kind).is_ok()
+                            && kind == COREWEBVIEW2_PERMISSION_KIND_MICROPHONE
+                        {
+                            let _ = args.SetState(COREWEBVIEW2_PERMISSION_STATE_ALLOW);
+                        }
+                    }
+                    Ok(())
+                }));
+                let _ = core.add_PermissionRequested(&handler, &mut token);
+            }
+        });
+    }
     #[cfg(target_os = "macos")]
     let _ = win;
 }
@@ -936,6 +960,9 @@ pub fn run() {
             if let Err(err) = assistant.skills().sync_builtin_skills(false) {
                 eprintln!("Cảnh báo: không đồng bộ được built-in skills: {err}");
             }
+            let stt = Arc::new(hub_stt::TinyAsrProvider::new(&hub_home, config.stt.clone()));
+            stt.update_low_resource(config.low_resource.enabled);
+            assistant.set_stt_provider(Some(stt.clone()));
             let telegram = Arc::new(TelegramBridge::new(&hub_home, assistant.clone()));
 
             let app_state = ApiAppState {
@@ -943,6 +970,7 @@ pub fn run() {
                 engine,
                 assistant,
                 telegram: telegram.clone(),
+                stt: stt.clone(),
                 chrome_host: Some(controller.clone()),
                 shutdown_tx: Some(shutdown_tx.clone()),
                 control_token,
@@ -1043,6 +1071,7 @@ pub fn run() {
                     // Thu hồi định kỳ các tab Native WebView ẩn và tiến trình Chrome nhàn rỗi quá TTL.
                     let reaper_wv = server_wv.clone();
                     let reaper_chrome = server_chrome.clone();
+                    let reaper_stt = app_state.stt.clone();
                     tokio::spawn(async move {
                         let mut ticker = tokio::time::interval(std::time::Duration::from_secs(30));
                         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1052,6 +1081,7 @@ pub fn run() {
                                 _ = ticker.tick() => {
                                     let _ = reaper_wv.reap_idle_surfaces().await;
                                     let _ = reaper_chrome.reap_idle_processes().await;
+                                    let _ = reaper_stt.evict_idle_models().await;
                                 }
                                 res = reaper_shutdown.changed() => {
                                     if res.is_err() || *reaper_shutdown.borrow() {

@@ -12,6 +12,7 @@ pub mod polish_routes;
 pub mod routes;
 pub mod schema;
 pub mod sse;
+pub mod stt_routes;
 pub mod terminal_pty;
 pub mod workspace_routes;
 
@@ -104,6 +105,10 @@ pub use schema::{
     hub_error_to_http, AdminActionResponse, CancelTurnRequest, HealthzResponse, LimitsListResponse,
     ModelObject, ModelsListResponse, OpenAiErrorBody, OpenAiErrorEnvelope, ResponseObject,
 };
+pub use stt_routes::{
+    ROUTE_ADMIN_STT_DELETE_PACK, ROUTE_ADMIN_STT_DOWNLOAD, ROUTE_ADMIN_STT_STATUS,
+    ROUTE_ADMIN_STT_STREAM, ROUTE_V1_AUDIO_TRANSCRIPTIONS,
+};
 pub use terminal_pty::ROUTE_ADMIN_PROJECT_TERMINAL_WS;
 pub use workspace_routes::{
     ROUTE_ADMIN_PROJECTS, ROUTE_ADMIN_PROJECT_FILE, ROUTE_ADMIN_PROJECT_FILE_CREATE,
@@ -164,6 +169,7 @@ pub struct ApiAppState {
     pub engine: Arc<WebTurnEngine>,
     pub assistant: Arc<AssistantService>,
     pub telegram: Arc<TelegramBridge>,
+    pub stt: Arc<dyn hub_core::SpeechTranscriptionProvider>,
     pub chrome_host: Option<Arc<dyn ManagedBrowserController>>,
     pub shutdown_tx: Option<watch::Sender<bool>>,
     /// Control token bảo vệ toàn bộ `/admin/*` qua `Authorization: Bearer <token>`.
@@ -295,6 +301,11 @@ pub fn build_router(state: ApiAppState) -> Router {
             post(media::create_image_generation),
         )
         .route(ROUTE_V1_IMAGES_EDITS, post(media::create_image_edit))
+        .route(
+            ROUTE_V1_AUDIO_TRANSCRIPTIONS,
+            post(stt_routes::create_audio_transcription)
+                .layer(DefaultBodyLimit::max(stt_routes::MAX_AUDIO_UPLOAD_BYTES)),
+        )
         .route(ROUTE_V1BETA_TTS, post(media::gemini_tts_generate))
         .route(
             ROUTE_ASSISTANT_MODELS,
@@ -399,6 +410,16 @@ pub fn build_router(state: ApiAppState) -> Router {
             ROUTE_ADMIN_SETTINGS,
             get(admin_extra::admin_get_settings).put(admin_extra::admin_update_settings),
         )
+        .route(ROUTE_ADMIN_STT_STATUS, get(stt_routes::admin_stt_status))
+        .route(
+            ROUTE_ADMIN_STT_DOWNLOAD,
+            post(stt_routes::admin_stt_download_models),
+        )
+        .route(
+            ROUTE_ADMIN_STT_DELETE_PACK,
+            delete(stt_routes::admin_stt_delete_pack),
+        )
+        .route(ROUTE_ADMIN_STT_STREAM, get(stt_routes::admin_stt_stream_ws))
         .route(ROUTE_ADMIN_BROWSERS, get(admin_extra::admin_list_browsers))
         .route(
             ROUTE_ADMIN_BROWSERS_INSTALL,
@@ -984,6 +1005,10 @@ mod tests {
             engine,
             assistant,
             telegram,
+            stt: Arc::new(hub_stt::TinyAsrProvider::new(
+                tmp,
+                hub_core::SttConfig::default(),
+            )),
             chrome_host: None,
             shutdown_tx: Some(tx),
             control_token: "test-control-token-123456".to_string(),
@@ -1337,6 +1362,10 @@ mod tests {
             engine,
             assistant,
             telegram,
+            stt: Arc::new(hub_stt::TinyAsrProvider::new(
+                &tmp,
+                hub_core::SttConfig::default(),
+            )),
             chrome_host: None,
             shutdown_tx: Some(tx),
             control_token: "test-control-token-123456".to_string(),
@@ -2403,6 +2432,10 @@ mod tests {
             engine: engine.clone(),
             assistant,
             telegram,
+            stt: Arc::new(hub_stt::TinyAsrProvider::new(
+                &tmp,
+                hub_core::SttConfig::default(),
+            )),
             chrome_host: None,
             shutdown_tx: None,
             control_token: String::new(),
@@ -2590,6 +2623,10 @@ mod tests {
             engine,
             assistant,
             telegram,
+            stt: Arc::new(hub_stt::TinyAsrProvider::new(
+                &tmp,
+                hub_core::SttConfig::default(),
+            )),
             chrome_host: None,
             shutdown_tx: None,
             control_token: "dash-sse-tok".to_string(),
@@ -2703,6 +2740,10 @@ mod tests {
             engine,
             assistant,
             telegram,
+            stt: Arc::new(hub_stt::TinyAsrProvider::new(
+                &tmp,
+                hub_core::SttConfig::default(),
+            )),
             chrome_host: None,
             shutdown_tx: None,
             control_token: "sync-tok".to_string(),
@@ -2802,6 +2843,10 @@ mod tests {
             engine,
             assistant,
             telegram,
+            stt: Arc::new(hub_stt::TinyAsrProvider::new(
+                &tmp,
+                hub_core::SttConfig::default(),
+            )),
             chrome_host: None,
             shutdown_tx: None,
             control_token: "limit-tok".to_string(),
@@ -3763,6 +3808,56 @@ mod tests {
             .and_then(|v| v.to_str().ok())
             .unwrap_or("");
         assert!(ct_sse.contains("text/event-stream"), "got {ct_sse}");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn admin_stt_status_and_transcriptions_route_smoke() {
+        let tmp = std::env::temp_dir().join(format!("codex-hub-stt-api-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&tmp).unwrap();
+        let app = setup_router(&tmp);
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/admin/stt/status")
+                    .header(header::AUTHORIZATION, "Bearer test-control-token-123456")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(r.into_body(), 1024 * 64)
+            .await
+            .unwrap();
+        let val: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(val["engine"], "tinyasr");
+        assert_eq!(val["ready"], false);
+        assert!(val["packs"].as_array().is_some_and(|a| a.len() == 3));
+
+        // Thiếu trường `file` -> 400 invalid_request_error.
+        let boundary = "codexhubboundary";
+        let multipart_body = format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"response_format\"\r\n\r\nsrt\r\n--{boundary}--\r\n"
+        );
+        let r_bad = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/audio/transcriptions")
+                    .header(
+                        header::CONTENT_TYPE,
+                        format!("multipart/form-data; boundary={boundary}"),
+                    )
+                    .body(Body::from(multipart_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_bad.status(), StatusCode::BAD_REQUEST);
 
         let _ = fs::remove_dir_all(&tmp);
     }

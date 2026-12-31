@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { AssistantChatTab } from "../components/AssistantChatTab";
 import { AssistantConfig, hubApi, ModelItem } from "../lib/api";
+import type { SettingsSectionId } from "./SettingsPage";
 
 export function ChatPage({
   isActive = true,
@@ -9,6 +10,7 @@ export function ChatPage({
   initialAgentId,
   onConsumeInitialAgent,
   onNavigateAssistantTab,
+  onOpenSettings,
   onBusyChange,
   onActiveThreadChange,
   unreadThreadIds,
@@ -20,6 +22,7 @@ export function ChatPage({
   initialAgentId?: string | null;
   onConsumeInitialAgent?: () => void;
   onNavigateAssistantTab?: (tab: "agents" | "memory" | "schedules" | "settings") => void;
+  onOpenSettings?: (section: SettingsSectionId) => void;
   onBusyChange?: (busy: boolean) => void;
   onActiveThreadChange?: (threadId: string | null) => void;
   unreadThreadIds?: string[];
@@ -90,6 +93,7 @@ export function ChatPage({
       initialAgentId={initialAgentId}
       onConsumeInitialAgent={onConsumeInitialAgent}
       onNavigateAssistantTab={onNavigateAssistantTab}
+      onOpenSettings={onOpenSettings}
       onRefreshConfig={loadMeta}
       notify={notify}
     />

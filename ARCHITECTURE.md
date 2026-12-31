@@ -109,7 +109,9 @@ codex-hub-rs/
 │   ├── hub-api/                   # Axum router + Utoipa OpenAPI 3.0.3 + SSE + Binary stream + PTY WS
 │   ├── hub-cli/                   # CLI codex-hub (doctor, route, serve, mcp stdio)
 │   ├── hub-assistant/             # Assistant in-process, SQLite FTS5/Graph, Cron, async_exec, Skills, 3 System MCP
-│   └── hub-telegram/              # Telegram bridge in-process (pairing, epoch guard, media tools)
+│   ├── hub-telegram/              # Telegram bridge in-process (pairing, epoch guard, media/voice STT tools)
+│   ├── vendor-tinyasr/            # Vendored Apache-2.0 tinyasr pure-Rust ASR engine (main branch, 0 dep)
+│   └── hub-stt/                   # Local STT provider (on-demand models, Smart VAD chunker, alignment, SRT/VTT, live WS)
 └── apps/
     └── hub-desktop/               # Tauri v2 Control Center (React 19, HybridDesktopHost, workspace riêng tại src-tauri/)
 ```
@@ -124,6 +126,7 @@ codex-hub-rs/
 - `UsageLimitProvider`: đọc hạn mức và mốc giờ reset của profile.
 - `ImageGenerationProvider`: tạo/sửa ảnh (Gemini Image, ...).
 - `SpeechSynthesisProvider`: tổng hợp giọng nói song song qua slot pool (AI Studio TTS).
+- `SpeechTranscriptionProvider`: nhận dạng giọng nói cục bộ (`tinyasr` mặc định, chừa sẵn mở rộng qua `SttConfig.engine`), hỗ trợ Smart VAD Pre-Chunker, `ContextGraph` (`DEFAULT_CONTEXT_SCORE`), gióng `reference_script`, xuất `text`/`srt`/`vtt`/`json`/`verbose_json`, lazy-load và Idle TTL eviction.
 
 ---
 
@@ -134,6 +137,7 @@ Mặc định bind tại `http://127.0.0.1:17841` (các endpoint `/admin/*` bả
 ### Public / Codex & Assistant API
 - `GET /v1/models`, `POST /v1/responses`, `POST /v1/responses/compact`, `POST /v2/responses`
 - `POST /v1/images/generations`, `POST /v1/images/edits`, `GET /v1/limits`
+- `POST /v1/audio/transcriptions` *(OpenAI-compatible multipart, hỗ trợ `text`/`srt`/`vtt`/`json`/`verbose_json` + `reference_script`, giới hạn 100 MiB)*
 - `POST /v1beta/models/{model}:{method}` (Gemini TTS compatibility)
 - `GET /clients/assistant/v1/models`, `POST /clients/assistant/v1/responses`, `/responses/compact`, `/images/*`
 
@@ -146,6 +150,7 @@ Mặc định bind tại `http://127.0.0.1:17841` (các endpoint `/admin/*` bả
 - `POST /admin/assistant/chat/send` *(SSE, hỗ trợ `quotes` `quote_ref`, `agentId` & `@handle`)*, `POST /admin/assistant/side-question` *(SSE ephemeral, text-only, ưu tiên profile rảnh)*, `POST /admin/assistant/side-question/promote` *(lưu thành thread mới trong `assistant.db`)*
 - `GET/POST /admin/assistant/agents`, `PUT/DELETE /admin/assistant/agents/{agent_id}` *(CRUD Đội ngũ Chuyên gia)*, `GET/PUT /admin/assistant/memory?scope=<shared|agent_id>` *(Bộ nhớ 2 tầng)*
 - `GET/PUT /admin/mcp/system` (`hub_media`, `hub_web`, `hub_self`), `/admin/mcp/*` (kể cả OAuth2 PKCE), `/admin/skills/*`
+- `GET /admin/stt/status`, `POST /admin/stt/models/download`, `DELETE /admin/stt/models/{pack_id}` *(quản lý model STT on-demand `core` / `vi` / `en`)*, `WS /admin/stt/stream` *(live dictation PCM 16 kHz mono)*
 - `WebSocket` PTY Terminal cho dự án trên Desktop Side Pane
 
 ---
@@ -171,7 +176,8 @@ Có thể ghi đè qua biến môi trường `CODEX_HUB_HOME`. Quyền mặc đ�
 ├── agents/<agent_id>/memory/    # Tầng riêng từng chuyên gia: playbook.md, notes.md, archive.md cô lập
 ├── skills/                      # Skill tùy chỉnh của người dùng (ưu tiên cao hơn builtin)
 ├── builtin-skills/              # System skills đồng bộ theo marker <version>:<fnv1a64>
-├── assistant-inbox/             # Tệp/ảnh đính kèm & media sinh từ hub_media
+├── assistant-inbox/             # Tệp/ảnh đính kèm & media sinh từ hub_media (gồm voice/audio & .srt/.vtt)
+├── models/asr/                  # Model STT tải on-demand (silero_vad.onnx, tinylid.bin, tinypar.tpar, vi.tzf, en-es-it-pt.tzf)
 ├── browser/                     # Chrome for Testing portable (khi máy thiếu Chrome/Edge)
 ├── profiles/<provider>/<id>/    # meta.json + user-data/ cô lập
 └── logs/                        # hub.jsonl, performance.jsonl, response-parse.jsonl, turn-traces/

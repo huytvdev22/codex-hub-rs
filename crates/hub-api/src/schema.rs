@@ -500,6 +500,55 @@ fn default_notification_sound_dto() -> String {
     "default".to_string()
 }
 
+fn default_stt_engine_dto() -> String {
+    "tinyasr".to_string()
+}
+
+fn default_stt_lang_dto() -> String {
+    "auto".to_string()
+}
+
+fn default_stt_ttl_dto() -> u64 {
+    300
+}
+
+fn default_stt_threads_dto() -> usize {
+    4
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SttSettingsDto {
+    #[serde(default = "default_stt_engine_dto")]
+    pub engine: String,
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_stt_lang_dto")]
+    pub default_language: String,
+    #[serde(default = "default_stt_ttl_dto")]
+    pub idle_ttl_secs: u64,
+    #[serde(default = "default_true_dto")]
+    pub telegram_auto_transcribe: bool,
+    #[serde(default = "default_true_dto")]
+    pub telegram_echo_transcript: bool,
+    #[serde(default = "default_stt_threads_dto")]
+    pub threads: usize,
+}
+
+impl Default for SttSettingsDto {
+    fn default() -> Self {
+        Self {
+            engine: default_stt_engine_dto(),
+            enabled: false,
+            default_language: default_stt_lang_dto(),
+            idle_ttl_secs: default_stt_ttl_dto(),
+            telegram_auto_transcribe: true,
+            telegram_echo_transcript: true,
+            threads: default_stt_threads_dto(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct HubSettingsDto {
@@ -531,6 +580,9 @@ pub struct HubSettingsDto {
     /// Cấu hình thông báo Desktop tối giản.
     #[serde(default)]
     pub notifications: NotificationSettingsDto,
+    /// Cấu hình nhận dạng giọng nói cục bộ (STT).
+    #[serde(default)]
+    pub stt: SttSettingsDto,
 }
 
 fn default_true_dto() -> bool {

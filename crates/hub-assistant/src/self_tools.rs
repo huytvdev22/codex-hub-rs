@@ -345,6 +345,7 @@ impl HubSelfBuiltinTools {
             action.as_str(),
             "set_appearance"
                 | "set_notifications"
+                | "set_stt_config"
                 | "update_settings"
                 | "toggle_mcp"
                 | "set_mcp_policy"
@@ -538,6 +539,67 @@ impl HubSelfBuiltinTools {
                     "changed": changed,
                     "appearance": Self::current_appearance_json(&cfg),
                     "realtimeSynced": true
+                })
+                .to_string())
+            }
+            "get_stt_status" => {
+                let stt = self.assistant.stt_provider();
+                let cfg = HubConfig::load_or_default(hub_home).map_err(|e| e.to_string())?;
+                if let Some(provider) = stt {
+                    Ok(serde_json::to_string(&provider.status()).map_err(|e| e.to_string())?)
+                } else {
+                    Ok(json!({
+                        "engine": cfg.stt.engine,
+                        "enabled": cfg.stt.enabled,
+                        "ready": false,
+                        "note": "Engine STT chưa được gắn vào phiên runtime này."
+                    })
+                    .to_string())
+                }
+            }
+            "set_stt_config" => {
+                let mut cfg = HubConfig::load_or_default(hub_home).map_err(|e| e.to_string())?;
+                let mut changed = Vec::new();
+                if let Some(v) = args.get("enabled").and_then(Value::as_bool) {
+                    cfg.stt.enabled = v;
+                    changed.push("enabled");
+                }
+                if let Some(raw) = args.get("defaultLanguage").and_then(Value::as_str) {
+                    let lang = raw.trim().to_ascii_lowercase();
+                    if matches!(lang.as_str(), "auto" | "vi" | "en") {
+                        cfg.stt.default_language = lang;
+                        changed.push("defaultLanguage");
+                    } else {
+                        return Err(format!("`defaultLanguage` không hợp lệ: `{raw}`. Hỗ trợ: auto, vi, en."));
+                    }
+                }
+                if let Some(v) = args.get("telegramAutoTranscribe").and_then(Value::as_bool) {
+                    cfg.stt.telegram_auto_transcribe = v;
+                    changed.push("telegramAutoTranscribe");
+                }
+                if let Some(v) = args.get("telegramEchoTranscript").and_then(Value::as_bool) {
+                    cfg.stt.telegram_echo_transcript = v;
+                    changed.push("telegramEchoTranscript");
+                }
+                if let Some(v) = args.get("idleTtlSecs").and_then(Value::as_u64) {
+                    cfg.stt.idle_ttl_secs = v.clamp(30, 3600);
+                    changed.push("idleTtlSecs");
+                }
+                if let Some(v) = args.get("threads").and_then(Value::as_u64) {
+                    cfg.stt.threads = (v as usize).clamp(1, 8);
+                    changed.push("threads");
+                }
+                if changed.is_empty() {
+                    return Err("Không có trường STT nào được cung cấp. Hỗ trợ: enabled, defaultLanguage, telegramAutoTranscribe, telegramEchoTranscript, idleTtlSecs, threads.".to_string());
+                }
+                cfg.save(hub_home).map_err(|e| e.to_string())?;
+                if let Some(provider) = self.assistant.stt_provider() {
+                    provider.update_config(cfg.stt.clone());
+                }
+                Ok(json!({
+                    "ok": true,
+                    "changed": changed,
+                    "stt": cfg.stt
                 })
                 .to_string())
             }
@@ -1336,6 +1398,8 @@ impl BuiltinToolProvider for HubSelfBuiltinTools {
                 "type": "string",
                 "enum": [
                     "get_status",
+                    "get_stt_status",
+                    "set_stt_config",
                     "set_appearance",
                     "set_notifications",
                     "update_settings",
@@ -1386,6 +1450,26 @@ impl BuiltinToolProvider for HubSelfBuiltinTools {
             (
                 "completionMode",
                 json!({ "type": "string", "description": "unfocused | always | never (set_notifications)." }),
+            ),
+            (
+                "defaultLanguage",
+                json!({ "type": "string", "description": "auto | vi | en (set_stt_config)." }),
+            ),
+            (
+                "telegramAutoTranscribe",
+                json!({ "type": "boolean", "description": "Tự gỡ băng voice note Telegram (set_stt_config)." }),
+            ),
+            (
+                "telegramEchoTranscript",
+                json!({ "type": "boolean", "description": "Trích dẫn lại bản gỡ băng trên Telegram (set_stt_config)." }),
+            ),
+            (
+                "idleTtlSecs",
+                json!({ "type": "integer", "description": "Số giây giữ model STT trong RAM khi rảnh (set_stt_config)." }),
+            ),
+            (
+                "threads",
+                json!({ "type": "integer", "description": "Số luồng CPU cho STT (set_stt_config)." }),
             ),
             (
                 "onErrorOrAlert",

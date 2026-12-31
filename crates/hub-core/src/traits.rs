@@ -416,6 +416,211 @@ pub trait SpeechSynthesisProvider: Send + Sync {
     }
 }
 
+/// Định dạng đầu ra cho nhận dạng giọng nói (STT).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SubtitleFormat {
+    #[default]
+    Text,
+    Srt,
+    Vtt,
+    Json,
+    VerboseJson,
+}
+
+impl SubtitleFormat {
+    pub fn parse_slug(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "text" | "txt" | "plain" => Some(Self::Text),
+            "srt" => Some(Self::Srt),
+            "vtt" | "webvtt" => Some(Self::Vtt),
+            "json" => Some(Self::Json),
+            "verbose_json" | "verbosejson" => Some(Self::VerboseJson),
+            _ => None,
+        }
+    }
+
+    pub fn as_slug(self) -> &'static str {
+        match self {
+            Self::Text => "text",
+            Self::Srt => "srt",
+            Self::Vtt => "vtt",
+            Self::Json => "json",
+            Self::VerboseJson => "verbose_json",
+        }
+    }
+
+    pub fn file_extension(self) -> &'static str {
+        match self {
+            Self::Text => "txt",
+            Self::Srt => "srt",
+            Self::Vtt => "vtt",
+            Self::Json | Self::VerboseJson => "json",
+        }
+    }
+}
+
+/// Một từ nhận dạng được kèm mốc thời gian (giây tính từ đầu tệp audio).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TranscriptWord {
+    pub text: String,
+    pub start: f32,
+    pub end: f32,
+    #[serde(default)]
+    pub join: bool,
+}
+
+/// Một đoạn/cue phụ đề hoàn chỉnh.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TranscriptSegment {
+    pub index: usize,
+    pub start: f32,
+    pub end: f32,
+    pub text: String,
+}
+
+/// Ngưỡng mặc định cho chia cue phụ đề SRT/VTT (~82 ký tự, tối đa 6.0s).
+pub const DEFAULT_SRT_MAX_CHARS_PER_CUE: usize = 82;
+pub const DEFAULT_SRT_MAX_CUE_DURATION_SEC: f32 = 6.0;
+
+/// Yêu cầu gỡ băng âm thanh sang văn bản / phụ đề.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TranscriptionInput {
+    pub audio_bytes: Vec<u8>,
+    #[serde(default)]
+    pub file_name: Option<String>,
+    /// `"auto"` | `"vi"` | `"en"` (hoặc `None` = tự nhận diện bằng `tinylid`).
+    #[serde(default)]
+    pub language: Option<String>,
+    #[serde(default)]
+    pub format: SubtitleFormat,
+    /// Danh sách từ khóa/tên riêng bơm vào `ContextGraph` (luôn dùng `DEFAULT_CONTEXT_SCORE`).
+    #[serde(default)]
+    pub context_hints: Vec<String>,
+    /// Kịch bản gốc tùy chọn để vừa bơm từ khóa `ContextGraph`, vừa gióng text chuẩn 100% vào timestamps.
+    #[serde(default)]
+    pub reference_script: Option<String>,
+    /// Bật chia đoạn `tinypar` (chỉ có hiệu lực khi `format == Text` và không có `reference_script`).
+    #[serde(default)]
+    pub enable_paragraphing: bool,
+    #[serde(default)]
+    pub max_chars_per_cue: Option<usize>,
+    #[serde(default)]
+    pub max_cue_duration_sec: Option<f32>,
+}
+
+/// Kết quả gỡ băng STT.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TranscriptionOutput {
+    pub engine: String,
+    pub language: String,
+    pub language_confidence: Option<f32>,
+    pub duration_sec: f32,
+    pub elapsed_ms: u64,
+    pub text: String,
+    pub formatted_output: String,
+    pub format: SubtitleFormat,
+    pub words: Vec<TranscriptWord>,
+    pub segments: Vec<TranscriptSegment>,
+    pub aligned_to_reference: bool,
+}
+
+/// Thông tin một gói model STT có thể tải/xóa.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SttModelPackInfo {
+    pub id: String,
+    pub display_name: String,
+    pub languages: Vec<String>,
+    pub required: bool,
+    pub installed: bool,
+    pub size_bytes: u64,
+    pub estimated_download_mb: u32,
+    pub files: Vec<String>,
+}
+
+/// Trạng thái tức thời của engine STT cục bộ.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SttStatusSnapshot {
+    pub engine: String,
+    pub enabled: bool,
+    pub ready: bool,
+    pub models_dir: String,
+    pub loaded_models_count: usize,
+    pub total_disk_bytes: u64,
+    pub default_language: String,
+    pub idle_ttl_secs: u64,
+    pub telegram_auto_transcribe: bool,
+    pub telegram_echo_transcript: bool,
+    pub threads: usize,
+    pub packs: Vec<SttModelPackInfo>,
+}
+
+/// Kết quả sau khi tải gói model STT.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SttDownloadSummary {
+    pub downloaded_packs: Vec<String>,
+    pub skipped_packs: Vec<String>,
+    pub downloaded_files: Vec<String>,
+    pub total_bytes_written: u64,
+    pub status: SttStatusSnapshot,
+}
+
+/// Sự kiện phát ra từ phiên nhận dạng giọng nói trực tiếp (WebSocket Mic Desktop).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum SttStreamEvent {
+    Ready { language: String },
+    Partial { open: String, tail: String },
+    Commit { text: String },
+    Done,
+    Error { message: String },
+}
+
+/// Kênh điều khiển phiên live STT: gửi PCM `f32` mono `16 kHz` (gửi slice rỗng để chốt) và nhận sự kiện.
+pub struct SttLiveStreamHandle {
+    pub audio_tx: tokio::sync::mpsc::Sender<Vec<f32>>,
+    pub event_rx: tokio::sync::mpsc::UnboundedReceiver<SttStreamEvent>,
+}
+
+/// Capability Trait cho engine nhận dạng giọng nói cục bộ (STT).
+#[async_trait]
+pub trait SpeechTranscriptionProvider: Send + Sync {
+    fn engine_id(&self) -> &'static str;
+
+    fn status(&self) -> SttStatusSnapshot;
+
+    fn update_config(&self, cfg: crate::SttConfig);
+
+    fn update_low_resource(&self, low_resource: bool);
+
+    async fn ensure_default_models(&self) -> Result<SttDownloadSummary, HubError>;
+
+    async fn download_packs(&self, pack_ids: Vec<String>) -> Result<SttDownloadSummary, HubError>;
+
+    async fn delete_pack(&self, pack_id: &str) -> Result<bool, HubError>;
+
+    async fn transcribe(&self, input: TranscriptionInput) -> Result<TranscriptionOutput, HubError>;
+
+    async fn start_live_stream(
+        &self,
+        _language: Option<String>,
+        _context_hints: Vec<String>,
+    ) -> Result<SttLiveStreamHandle, HubError> {
+        Err(HubError::InvalidRequest(
+            "Engine STT hiện tại chưa hỗ trợ live streaming.".to_string(),
+        ))
+    }
+
+    async fn evict_idle_models(&self) -> usize;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

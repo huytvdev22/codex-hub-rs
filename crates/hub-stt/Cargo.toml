@@ -1,0 +1,20 @@
+[package]
+name = "hub-stt"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+flate2.workspace = true
+hub-core.workspace = true
+opus-pure.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+symphonia.workspace = true
+tinyasr = { package = "vendor-tinyasr", path = "../vendor-tinyasr" }
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true

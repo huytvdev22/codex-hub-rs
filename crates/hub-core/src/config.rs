@@ -227,6 +227,63 @@ impl NotificationSoundMode {
     }
 }
 
+fn default_stt_engine() -> String {
+    "tinyasr".to_string()
+}
+
+fn default_stt_language() -> String {
+    "auto".to_string()
+}
+
+fn default_stt_idle_ttl_secs() -> u64 {
+    300
+}
+
+fn default_stt_threads() -> usize {
+    4
+}
+
+/// Cấu hình hệ thống nhận dạng giọng nói (Speech-to-Text) chạy cục bộ.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SttConfig {
+    /// Engine STT đang chọn (mặc định `"tinyasr"`, chừa sẵn điểm mở rộng engine khác).
+    #[serde(default = "default_stt_engine")]
+    pub engine: String,
+    /// Bật/tắt STT cục bộ toàn hệ thống.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Ngôn ngữ mặc định (`"auto"` | `"vi"` | `"en"`).
+    #[serde(default = "default_stt_language")]
+    pub default_language: String,
+    /// Thời gian giữ model STT trong RAM khi rảnh trước khi tự giải phóng (giây).
+    #[serde(default = "default_stt_idle_ttl_secs")]
+    pub idle_ttl_secs: u64,
+    /// Tự động gỡ băng tin nhắn thoại Telegram (`voice` / `video_note` / `audio`).
+    #[serde(default = "default_true")]
+    pub telegram_auto_transcribe: bool,
+    /// Gửi lại 1 tin trích dẫn ngắn bản gỡ băng trên Telegram trước khi Assistant trả lời.
+    #[serde(default = "default_true")]
+    pub telegram_echo_transcript: bool,
+    /// Số luồng CPU cho suy luận STT.
+    #[serde(default = "default_stt_threads")]
+    pub threads: usize,
+}
+
+impl Default for SttConfig {
+    fn default() -> Self {
+        Self {
+            engine: default_stt_engine(),
+            enabled: false,
+            default_language: default_stt_language(),
+            idle_ttl_secs: default_stt_idle_ttl_secs(),
+            telegram_auto_transcribe: true,
+            telegram_echo_transcript: true,
+            threads: default_stt_threads(),
+        }
+    }
+}
+
 /// Cấu hình thông báo Desktop tối giản (kiểu ChatGPT Desktop).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -420,6 +477,9 @@ pub struct HubConfig {
     /// Cấu hình thông báo Desktop tối giản.
     #[serde(default)]
     pub notifications: NotificationConfig,
+    /// Cấu hình nhận dạng giọng nói cục bộ (STT).
+    #[serde(default)]
+    pub stt: SttConfig,
 }
 
 /// Chuẩn hóa chế độ màu giao diện (`light` | `dark` | `system`).
@@ -532,6 +592,7 @@ impl Default for HubConfig {
             font_preset: None,
             font_scale: None,
             notifications: NotificationConfig::default(),
+            stt: SttConfig::default(),
         }
     }
 }

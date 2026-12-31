@@ -66,6 +66,8 @@ pub struct StorageReportDto {
     pub cache_bytes: u64,
     pub logs_bytes: u64,
     pub browser_bytes: u64,
+    #[serde(default)]
+    pub stt_models_bytes: u64,
     pub profiles: Vec<ProfileStorageItemDto>,
     pub orphans: Vec<OrphanStorageItemDto>,
 }
@@ -319,35 +321,39 @@ fn unix_now_ms() -> u64 {
 )]
 pub async fn admin_get_storage(State(state): State<ApiAppState>) -> Response {
     match inspect_storage(&state.hub_home) {
-        Ok(r) => Json(StorageReportDto {
-            hub_home: r.hub_home,
-            total_bytes: r.total_bytes,
-            profiles_bytes: r.profiles_bytes,
-            cache_bytes: r.cache_bytes,
-            logs_bytes: r.logs_bytes,
-            browser_bytes: r.browser_bytes,
-            profiles: r
-                .profiles
-                .into_iter()
-                .map(|p| ProfileStorageItemDto {
-                    provider: p.provider.as_slug().to_string(),
-                    profile_id: p.profile_id,
-                    total_bytes: p.total_bytes,
-                    cache_bytes: p.cache_bytes,
-                    session_bytes: p.session_bytes,
-                })
-                .collect(),
-            orphans: r
-                .orphans
-                .into_iter()
-                .map(|o| OrphanStorageItemDto {
-                    path: o.path,
-                    size_bytes: o.size_bytes,
-                    reason: o.reason,
-                })
-                .collect(),
-        })
-        .into_response(),
+        Ok(r) => {
+            let stt_models_bytes = hub_stt::compute_stt_models_disk_bytes(&state.hub_home);
+            Json(StorageReportDto {
+                hub_home: r.hub_home,
+                total_bytes: r.total_bytes.saturating_add(stt_models_bytes),
+                profiles_bytes: r.profiles_bytes,
+                cache_bytes: r.cache_bytes,
+                logs_bytes: r.logs_bytes,
+                browser_bytes: r.browser_bytes,
+                stt_models_bytes,
+                profiles: r
+                    .profiles
+                    .into_iter()
+                    .map(|p| ProfileStorageItemDto {
+                        provider: p.provider.as_slug().to_string(),
+                        profile_id: p.profile_id,
+                        total_bytes: p.total_bytes,
+                        cache_bytes: p.cache_bytes,
+                        session_bytes: p.session_bytes,
+                    })
+                    .collect(),
+                orphans: r
+                    .orphans
+                    .into_iter()
+                    .map(|o| OrphanStorageItemDto {
+                        path: o.path,
+                        size_bytes: o.size_bytes,
+                        reason: o.reason,
+                    })
+                    .collect(),
+            })
+            .into_response()
+        }
         Err(err) => err_resp(&err),
     }
 }

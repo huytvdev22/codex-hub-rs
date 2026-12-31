@@ -6,7 +6,7 @@ use crate::schema::{
     DetectedBrowserDto, DiagnosticEntryDto, DiagnosticsListResponse, HubSettingsDto,
     ImageGenerationToggleRequest, LowResourceDto, NotificationSettingsDto, OpenAiErrorEnvelope,
     PerformanceEntryDto, PerformanceListResponse, ProfileItemDto, ProfilesListResponse,
-    WindowModeRequest,
+    SttSettingsDto, WindowModeRequest,
 };
 use crate::ApiAppState;
 use axum::extract::{Path, Query, State};
@@ -648,8 +648,29 @@ pub async fn admin_update_settings(
     cfg.notifications.unread_badge = req.notifications.unread_badge;
     cfg.notifications.sound = sound_mode;
 
+    let stt_lang = req.stt.default_language.trim().to_ascii_lowercase();
+    if !matches!(stt_lang.as_str(), "auto" | "vi" | "en") {
+        return error_response(&HubError::InvalidRequest(format!(
+            "stt.defaultLanguage '{}' không hợp lệ (dùng 'auto', 'vi' hoặc 'en')",
+            req.stt.default_language
+        )));
+    }
+    cfg.stt.engine = if req.stt.engine.trim().is_empty() {
+        "tinyasr".to_string()
+    } else {
+        req.stt.engine.trim().to_ascii_lowercase()
+    };
+    cfg.stt.enabled = req.stt.enabled;
+    cfg.stt.default_language = stt_lang;
+    cfg.stt.idle_ttl_secs = req.stt.idle_ttl_secs.clamp(30, 3600);
+    cfg.stt.telegram_auto_transcribe = req.stt.telegram_auto_transcribe;
+    cfg.stt.telegram_echo_transcript = req.stt.telegram_echo_transcript;
+    cfg.stt.threads = req.stt.threads.clamp(1, 8);
+
     match cfg.save(&state.hub_home) {
         Ok(_) => {
+            state.stt.update_config(cfg.stt.clone());
+            state.stt.update_low_resource(cfg.low_resource.enabled);
             state
                 .assistant
                 .broadcast_notifications_updated(&cfg.notifications);
@@ -779,6 +800,15 @@ fn to_settings_dto(cfg: &HubConfig) -> HubSettingsDto {
             on_cron_complete: cfg.notifications.on_cron_complete,
             unread_badge: cfg.notifications.unread_badge,
             sound: cfg.notifications.sound.as_slug().to_string(),
+        },
+        stt: SttSettingsDto {
+            engine: cfg.stt.engine.clone(),
+            enabled: cfg.stt.enabled,
+            default_language: cfg.stt.default_language.clone(),
+            idle_ttl_secs: cfg.stt.idle_ttl_secs,
+            telegram_auto_transcribe: cfg.stt.telegram_auto_transcribe,
+            telegram_echo_transcript: cfg.stt.telegram_echo_transcript,
+            threads: cfg.stt.threads,
         },
     }
 }

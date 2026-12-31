@@ -1,0 +1,19 @@
+[package]
+name = "vendor-tinyasr"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "Vendored Apache-2.0 pure-Rust tinyasr speech recognition engine (main branch)."
+keywords = ["speech-to-text", "asr", "speech-recognition", "transcription", "audio"]
+repository = "https://github.com/dkaraush/tinyasr"
+
+[lib]
+name = "tinyasr"
+crate-type = ["rlib"]
+
+[features]
+default = ["std"]
+std = []
+c-api = []
+
+[dependencies]

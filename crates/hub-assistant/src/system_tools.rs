@@ -9,7 +9,8 @@ use crate::media_inbox::{guess_mime_from_path, save_generated_bytes_in_inbox};
 use crate::AssistantTurnEvent;
 use hub_core::{
     atomic_write_private_file, HubError, ImageReferenceInput, ImageTurnInput, ProviderId,
-    SpeechSpeakerConfig, SpeechTurnInput,
+    SpeechSpeakerConfig, SpeechTranscriptionProvider, SpeechTurnInput, SubtitleFormat,
+    TranscriptionInput,
 };
 use hub_turn_engine::WebTurnEngine;
 use serde::{Deserialize, Serialize};
@@ -28,6 +29,7 @@ pub const SYSTEM_MCP_SELF_ID: &str = "hub_self";
 
 pub const TOOL_MEDIA_GENERATE_IMAGE: &str = "media_generate_image";
 pub const TOOL_MEDIA_SYNTHESIZE_SPEECH: &str = "media_synthesize_speech";
+pub const TOOL_MEDIA_TRANSCRIBE_AUDIO: &str = "media_transcribe_audio";
 pub const TOOL_WEB_FETCH: &str = "web_fetch";
 pub const TOOL_HUB_HELP: &str = "hub_help";
 pub const TOOL_HUB_CONTROL: &str = "hub_control";
@@ -102,8 +104,8 @@ pub fn list_system_mcp_servers(hub_home: &Path) -> Vec<SystemMcpServerInfo> {
     vec![
         SystemMcpServerInfo {
             id: SYSTEM_MCP_MEDIA_ID.to_string(),
-            name: "Hub Media (Ảnh & Giọng nói)".to_string(),
-            description: "Sinh/chỉnh sửa ảnh qua Gemini Image và tổng hợp giọng nói TTS qua AI Studio — tự đính kèm kết quả vào khung chat.".to_string(),
+            name: "Hub Media (Ảnh, Giọng nói & Gỡ băng)".to_string(),
+            description: "Sinh/chỉnh sửa ảnh qua Gemini Image, tổng hợp giọng nói TTS qua AI Studio và gỡ băng âm thanh/xuất SRT offline bằng tinyasr.".to_string(),
             enabled: cfg.media_enabled,
             tools: vec![
                 SystemMcpToolInfo {
@@ -113,6 +115,10 @@ pub fn list_system_mcp_servers(hub_home: &Path) -> Vec<SystemMcpServerInfo> {
                 SystemMcpToolInfo {
                     name: TOOL_MEDIA_SYNTHESIZE_SPEECH.to_string(),
                     description: "Chuyển văn bản thành giọng nói (TTS) qua AI Studio.".to_string(),
+                },
+                SystemMcpToolInfo {
+                    name: TOOL_MEDIA_TRANSCRIBE_AUDIO.to_string(),
+                    description: "Gỡ băng tệp âm thanh sang text/SRT/VTT/JSON offline (hỗ trợ gióng kịch bản gốc reference_script).".to_string(),
                 },
             ],
         },
@@ -174,11 +180,13 @@ fn resolve_image_provider(model: Option<&str>) -> ProviderId {
     ProviderId::Gemini
 }
 
-/// Provider nội bộ `hub_media` gọi thẳng `WebTurnEngine::generate_image` & `synthesize_speech`.
+/// Provider nội bộ `hub_media` gọi thẳng `WebTurnEngine::generate_image`, `synthesize_speech` và `SpeechTranscriptionProvider`.
 pub struct HubMediaBuiltinTools {
     hub_home: PathBuf,
     engine: Arc<WebTurnEngine>,
     progress_tx: Option<mpsc::UnboundedSender<AssistantTurnEvent>>,
+    stt: Option<Arc<dyn SpeechTranscriptionProvider>>,
+    default_context_hints: Vec<String>,
 }
 
 impl HubMediaBuiltinTools {
@@ -191,7 +199,243 @@ impl HubMediaBuiltinTools {
             hub_home: hub_home.into(),
             engine,
             progress_tx,
+            stt: None,
+            default_context_hints: Vec::new(),
         }
+    }
+
+    /// Bổ sung engine STT cục bộ và từ khóa ngữ cảnh tự động (tên project, file, agent, skill).
+    pub fn with_stt_and_hints(
+        mut self,
+        stt: Option<Arc<dyn SpeechTranscriptionProvider>>,
+        default_context_hints: Vec<String>,
+    ) -> Self {
+        self.stt = stt;
+        self.default_context_hints = default_context_hints;
+        self
+    }
+
+    async fn handle_transcribe_audio(&self, args: Value) -> Result<String, String> {
+        let stt = self
+            .stt
+            .as_ref()
+            .ok_or_else(|| "Engine STT cục bộ chưa được khởi tạo trong phiên này.".to_string())?;
+        let raw_file_path = args
+            .get("file_path")
+            .or_else(|| args.get("filePath"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "Thiếu tham số `file_path`.".to_string())?;
+        let audio_path = expand_home_path(raw_file_path);
+        if is_path_denied(&audio_path) {
+            return Err(format!(
+                "Từ chối đọc tệp âm thanh trong vùng cấm: {}",
+                audio_path.display()
+            ));
+        }
+        let audio_bytes = fs::read(&audio_path)
+            .map_err(|e| format!("Không đọc được tệp âm thanh {}: {e}", audio_path.display()))?;
+
+        let language = args
+            .get("language")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+
+        let format = args
+            .get("format")
+            .and_then(Value::as_str)
+            .and_then(SubtitleFormat::parse_slug)
+            .unwrap_or(SubtitleFormat::Text);
+
+        let mut reference_script = args
+            .get("reference_script")
+            .or_else(|| args.get("referenceScript"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+
+        if reference_script.is_none() {
+            if let Some(raw_script_path) = args
+                .get("script_path")
+                .or_else(|| args.get("scriptPath"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let script_path = expand_home_path(raw_script_path);
+                if is_path_denied(&script_path) {
+                    return Err(format!(
+                        "Từ chối đọc tệp kịch bản trong vùng cấm: {}",
+                        script_path.display()
+                    ));
+                }
+                let content = fs::read_to_string(&script_path).map_err(|e| {
+                    format!("Không đọc được tệp kịch bản {}: {e}", script_path.display())
+                })?;
+                if !content.trim().is_empty() {
+                    reference_script = Some(content.trim().to_string());
+                }
+            }
+        }
+
+        let mut context_hints = self.default_context_hints.clone();
+        if let Some(arr) = args
+            .get("context_hints")
+            .or_else(|| args.get("contextHints"))
+            .and_then(Value::as_array)
+        {
+            for item in arr {
+                if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    if !context_hints
+                        .iter()
+                        .any(|existing| existing.eq_ignore_ascii_case(s))
+                    {
+                        context_hints.push(s.to_string());
+                    }
+                }
+            }
+        }
+
+        let max_chars_per_cue = args
+            .get("max_chars_per_cue")
+            .or_else(|| args.get("maxCharsPerCue"))
+            .and_then(Value::as_u64)
+            .map(|n| n as usize);
+        let max_cue_duration_sec = args
+            .get("max_cue_duration_sec")
+            .or_else(|| args.get("maxCueDurationSec"))
+            .and_then(Value::as_f64)
+            .map(|n| n as f32);
+
+        // Chỉ bật `tinypar` cho gỡ băng văn bản dài (`format == Text`) và không có `reference_script`.
+        let enable_paragraphing = format == SubtitleFormat::Text && reference_script.is_none();
+
+        let file_name = audio_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(ToString::to_string);
+
+        let out = stt
+            .transcribe(TranscriptionInput {
+                audio_bytes,
+                file_name: file_name.clone(),
+                language,
+                format,
+                context_hints,
+                reference_script,
+                enable_paragraphing,
+                max_chars_per_cue,
+                max_cue_duration_sec,
+            })
+            .await
+            .map_err(|e| format!("Gỡ băng âm thanh thất bại: {e}"))?;
+
+        let explicit_save = args
+            .get("save_output_file")
+            .or_else(|| args.get("saveOutputFile"))
+            .and_then(Value::as_bool);
+        let output_too_long = out.formatted_output.chars().count() > 12_000;
+        let should_save = explicit_save
+            .unwrap_or(matches!(format, SubtitleFormat::Srt | SubtitleFormat::Vtt))
+            || output_too_long;
+
+        let mut saved_attachment: Option<Value> = None;
+        if should_save {
+            let ext = format.file_extension();
+            let base_stem = audio_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("transcript");
+            let out_mime = match format {
+                SubtitleFormat::Srt => "application/x-subrip; charset=utf-8",
+                SubtitleFormat::Vtt => "text/vtt; charset=utf-8",
+                SubtitleFormat::Json | SubtitleFormat::VerboseJson => "application/json",
+                SubtitleFormat::Text => "text/plain; charset=utf-8",
+            };
+
+            if let Some(raw_out) = args
+                .get("output_path")
+                .or_else(|| args.get("outputPath"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let out_path = expand_home_path(raw_out);
+                if is_path_denied(&out_path) {
+                    return Err(format!(
+                        "Từ chối ghi tệp kết quả vào vùng cấm: {}",
+                        out_path.display()
+                    ));
+                }
+                atomic_write_private_file(&out_path, out.formatted_output.as_bytes())
+                    .map_err(|e| format!("Lỗi ghi tệp {}: {e}", out_path.display()))?;
+                saved_attachment = Some(json!({
+                    "filePath": out_path.display().to_string(),
+                    "fileName": out_path.file_name().and_then(|n| n.to_str()).unwrap_or(base_stem),
+                    "format": format.as_slug(),
+                    "sizeBytes": out.formatted_output.len(),
+                }));
+            } else {
+                let suggested = format!("{base_stem}.{ext}");
+                let (att, abs_path) = save_generated_bytes_in_inbox(
+                    &self.hub_home,
+                    &suggested,
+                    out_mime,
+                    out.formatted_output.as_bytes(),
+                    Some(format!(
+                        "Bản gỡ băng {} ({:.1}s, {})",
+                        format.as_slug().to_uppercase(),
+                        out.duration_sec,
+                        out.language
+                    )),
+                    "document",
+                )?;
+                if let Some(tx) = &self.progress_tx {
+                    let _ = tx.send(AssistantTurnEvent::Attachment(att.clone()));
+                }
+                saved_attachment = Some(json!({
+                    "attachedTo": "desktop_chat",
+                    "relativePath": att.relative_path,
+                    "fileName": att.file_name,
+                    "filePath": abs_path.display().to_string(),
+                    "kind": att.kind,
+                    "mimeType": att.mime_type,
+                    "sizeBytes": att.size_bytes,
+                }));
+            }
+        }
+
+        // Tuân thủ INV-04: nếu quá dài thì chỉ trả đoạn preview + đường dẫn tệp đầy đủ.
+        let preview_output = if output_too_long {
+            let head: String = out.formatted_output.chars().take(4_000).collect();
+            format!(
+                "{head}\n\n... [Đã cắt gọn để bảo vệ ngữ cảnh — toàn bộ {} ký tự đã được lưu ra tệp đính kèm.]",
+                out.formatted_output.chars().count()
+            )
+        } else {
+            out.formatted_output.clone()
+        };
+
+        Ok(json!({
+            "ok": true,
+            "engine": out.engine,
+            "language": out.language,
+            "languageConfidence": out.language_confidence,
+            "durationSec": out.duration_sec,
+            "elapsedMs": out.elapsed_ms,
+            "format": out.format.as_slug(),
+            "alignedToReference": out.aligned_to_reference,
+            "segmentCount": out.segments.len(),
+            "wordCount": out.words.len(),
+            "output": preview_output,
+            "savedFile": saved_attachment,
+        })
+        .to_string())
     }
 
     async fn handle_generate_image(&self, args: Value) -> Result<String, String> {
@@ -464,6 +708,31 @@ impl BuiltinToolProvider for HubMediaBuiltinTools {
                     }
                 }
             }),
+            json!({
+                "type": "function",
+                "name": TOOL_MEDIA_TRANSCRIBE_AUDIO,
+                "description": "Gỡ băng tệp âm thanh sang văn bản hoặc phụ đề (SRT/VTT/JSON) 100% offline bằng tinyasr. Hỗ trợ truyền reference_script/script_path để gióng 100% văn bản chuẩn vào timestamps.",
+                "parameters": {
+                    "type": "object",
+                    "required": ["file_path"],
+                    "properties": {
+                        "file_path": { "type": "string", "description": "Đường dẫn tệp âm thanh (.wav, .mp3, .ogg, .oga, .flac, .m4a, .mp4)." },
+                        "language": { "type": "string", "description": "Ngôn ngữ: auto | vi | en (mặc định auto dùng tinylid)." },
+                        "format": { "type": "string", "description": "Định dạng đầu ra: text | srt | vtt | json | verbose_json (mặc định text)." },
+                        "reference_script": { "type": "string", "description": "Nội dung kịch bản gốc tùy chọn để gióng 100% text chuẩn vào timestamps." },
+                        "script_path": { "type": "string", "description": "Đường dẫn tệp kịch bản gốc (.txt/.md) tùy chọn nếu không truyền trực tiếp reference_script." },
+                        "save_output_file": { "type": "boolean", "description": "Lưu thành tệp kết quả và đính kèm vào chat (mặc định true với srt/vtt hoặc nội dung dài)." },
+                        "output_path": { "type": "string", "description": "Đường dẫn ghi tệp kết quả tùy chọn." },
+                        "context_hints": {
+                            "type": "array",
+                            "items": { "type": "string" },
+                            "description": "Từ khóa/thuật ngữ bổ sung cho ContextGraph."
+                        },
+                        "max_chars_per_cue": { "type": "integer", "description": "Số ký tự tối đa mỗi cue SRT/VTT (mặc định 82)." },
+                        "max_cue_duration_sec": { "type": "number", "description": "Thời lượng tối đa mỗi cue SRT/VTT tính bằng giây (mặc định 6.0)." }
+                    }
+                }
+            }),
         ]
     }
 
@@ -471,6 +740,7 @@ impl BuiltinToolProvider for HubMediaBuiltinTools {
         match wire_name {
             TOOL_MEDIA_GENERATE_IMAGE => Some(self.handle_generate_image(arguments).await),
             TOOL_MEDIA_SYNTHESIZE_SPEECH => Some(self.handle_synthesize_speech(arguments).await),
+            TOOL_MEDIA_TRANSCRIBE_AUDIO => Some(self.handle_transcribe_audio(arguments).await),
             _ => None,
         }
     }
@@ -971,6 +1241,145 @@ mod tests {
         assert!(matches!(
             rx.recv().await,
             Some(AssistantTurnEvent::Attachment(ref a)) if a.kind == "audio"
+        ));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    struct DummySttProvider {
+        saw_paragraphing: std::sync::Mutex<Option<bool>>,
+        saw_reference: std::sync::Mutex<Option<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl SpeechTranscriptionProvider for DummySttProvider {
+        fn engine_id(&self) -> &'static str {
+            "tinyasr"
+        }
+
+        fn status(&self) -> hub_core::SttStatusSnapshot {
+            hub_core::SttStatusSnapshot {
+                engine: "tinyasr".into(),
+                enabled: true,
+                ready: true,
+                models_dir: "/tmp/models".into(),
+                loaded_models_count: 1,
+                total_disk_bytes: 0,
+                default_language: "auto".into(),
+                idle_ttl_secs: 300,
+                telegram_auto_transcribe: true,
+                telegram_echo_transcript: true,
+                threads: 4,
+                packs: Vec::new(),
+            }
+        }
+
+        fn update_config(&self, _cfg: hub_core::SttConfig) {}
+        fn update_low_resource(&self, _low_resource: bool) {}
+
+        async fn ensure_default_models(&self) -> Result<hub_core::SttDownloadSummary, HubError> {
+            Err(HubError::Internal("unused".into()))
+        }
+
+        async fn download_packs(
+            &self,
+            _pack_ids: Vec<String>,
+        ) -> Result<hub_core::SttDownloadSummary, HubError> {
+            Err(HubError::Internal("unused".into()))
+        }
+
+        async fn delete_pack(&self, _pack_id: &str) -> Result<bool, HubError> {
+            Ok(false)
+        }
+
+        async fn transcribe(
+            &self,
+            input: TranscriptionInput,
+        ) -> Result<hub_core::TranscriptionOutput, HubError> {
+            *self.saw_paragraphing.lock().unwrap() = Some(input.enable_paragraphing);
+            *self.saw_reference.lock().unwrap() = input.reference_script.clone();
+            let text = input
+                .reference_script
+                .unwrap_or_else(|| "Xin chào từ Codex Hub.".into());
+            let formatted = match input.format {
+                SubtitleFormat::Srt => format!("1\n00:00:00,000 --> 00:00:02,000\n{text}\n\n"),
+                _ => text.clone(),
+            };
+            Ok(hub_core::TranscriptionOutput {
+                engine: "tinyasr".into(),
+                language: "vi".into(),
+                language_confidence: Some(0.98),
+                duration_sec: 2.0,
+                elapsed_ms: 50,
+                text,
+                formatted_output: formatted,
+                format: input.format,
+                words: Vec::new(),
+                segments: Vec::new(),
+                aligned_to_reference: true,
+            })
+        }
+
+        async fn evict_idle_models(&self) -> usize {
+            0
+        }
+    }
+
+    #[tokio::test]
+    async fn hub_media_transcribe_audio_saves_srt_and_disables_tinypar() {
+        let tmp = std::env::temp_dir().join(format!("codex-hub-stt-tool-{}", Uuid::new_v4()));
+        fs::create_dir_all(&tmp).unwrap();
+        let audio_file = tmp.join("meeting.wav");
+        fs::write(&audio_file, b"RIFFfakewav").unwrap();
+
+        let profiles = ProfileStore::new(&tmp);
+        let limits = LimitStore::new(&tmp);
+        let failover =
+            ProfileFailoverCoordinator::new(profiles, limits.clone(), FailoverSettings::default());
+        let engine = Arc::new(WebTurnEngine::new(
+            Arc::new(DummyHost),
+            failover,
+            limits,
+            ModelCatalogStore::new(&tmp),
+            TelemetryStore::new(&tmp),
+            TurnEngineConfig::default(),
+        ));
+        let stt = Arc::new(DummySttProvider {
+            saw_paragraphing: std::sync::Mutex::new(None),
+            saw_reference: std::sync::Mutex::new(None),
+        });
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let tool = HubMediaBuiltinTools::new(&tmp, engine, Some(tx))
+            .with_stt_and_hints(Some(stt.clone()), vec!["Codex Hub".into()]);
+
+        let res = tool
+            .execute(
+                TOOL_MEDIA_TRANSCRIBE_AUDIO,
+                json!({
+                    "file_path": audio_file.to_string_lossy(),
+                    "format": "srt",
+                    "reference_script": "Xin chào từ Codex Hub routes.rs"
+                }),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let parsed: Value = serde_json::from_str(&res).unwrap();
+        assert_eq!(parsed["ok"], true);
+        assert_eq!(parsed["format"], "srt");
+        assert_eq!(parsed["alignedToReference"], true);
+        assert_eq!(*stt.saw_paragraphing.lock().unwrap(), Some(false));
+        assert_eq!(
+            stt.saw_reference.lock().unwrap().as_deref(),
+            Some("Xin chào từ Codex Hub routes.rs")
+        );
+        assert!(parsed["savedFile"]["fileName"]
+            .as_str()
+            .unwrap()
+            .ends_with(".srt"));
+        assert!(matches!(
+            rx.recv().await,
+            Some(AssistantTurnEvent::Attachment(ref a)) if a.file_name.ends_with(".srt")
         ));
 
         let _ = fs::remove_dir_all(&tmp);

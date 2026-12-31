@@ -43,8 +43,23 @@ impl InboxDownloader {
             .and_then(|d| d.get("file_id"))
             .and_then(Value::as_str)
             .is_some();
+        let has_voice = message
+            .get("voice")
+            .and_then(|d| d.get("file_id"))
+            .and_then(Value::as_str)
+            .is_some();
+        let has_audio = message
+            .get("audio")
+            .and_then(|d| d.get("file_id"))
+            .and_then(Value::as_str)
+            .is_some();
+        let has_video_note = message
+            .get("video_note")
+            .and_then(|d| d.get("file_id"))
+            .and_then(Value::as_str)
+            .is_some();
 
-        if !has_photo && !has_doc {
+        if !has_photo && !has_doc && !has_voice && !has_audio && !has_video_note {
             return Ok(results);
         }
 
@@ -89,6 +104,49 @@ impl InboxDownloader {
             }
         }
 
+        if let Some(voice) = message.get("voice") {
+            if let Some(file_id) = voice.get("file_id").and_then(Value::as_str) {
+                let orig = format!("voice_{}.oga", unix_now_ms());
+                if let Ok(item) = self
+                    .download_by_file_id(api, bot_token, file_id, &day_dir, &orig, "voice")
+                    .await
+                {
+                    results.push(item);
+                }
+            }
+        }
+
+        if let Some(audio) = message.get("audio") {
+            if let Some(file_id) = audio.get("file_id").and_then(Value::as_str) {
+                let mime = audio.get("mime_type").and_then(Value::as_str).unwrap_or("");
+                let ext = audio_ext_from_mime(mime);
+                let fallback = format!("audio_{}.{ext}", unix_now_ms());
+                let orig = audio
+                    .get("file_name")
+                    .and_then(Value::as_str)
+                    .map(|s| sanitize_file_name(s, &fallback))
+                    .unwrap_or(fallback);
+                if let Ok(item) = self
+                    .download_by_file_id(api, bot_token, file_id, &day_dir, &orig, "audio")
+                    .await
+                {
+                    results.push(item);
+                }
+            }
+        }
+
+        if let Some(vnote) = message.get("video_note") {
+            if let Some(file_id) = vnote.get("file_id").and_then(Value::as_str) {
+                let orig = format!("videonote_{}.mp4", unix_now_ms());
+                if let Ok(item) = self
+                    .download_by_file_id(api, bot_token, file_id, &day_dir, &orig, "video_note")
+                    .await
+                {
+                    results.push(item);
+                }
+            }
+        }
+
         Ok(results)
     }
 
@@ -121,6 +179,23 @@ impl InboxDownloader {
             original_name: safe_name,
             size_bytes: bytes.len(),
         })
+    }
+}
+
+fn audio_ext_from_mime(mime: &str) -> &'static str {
+    let lower = mime.to_ascii_lowercase();
+    if lower.contains("ogg") || lower.contains("opus") {
+        "oga"
+    } else if lower.contains("mpeg") || lower.contains("mp3") {
+        "mp3"
+    } else if lower.contains("wav") {
+        "wav"
+    } else if lower.contains("flac") {
+        "flac"
+    } else if lower.contains("mp4") || lower.contains("m4a") || lower.contains("aac") {
+        "m4a"
+    } else {
+        "bin"
     }
 }
 

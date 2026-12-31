@@ -2539,3 +2539,27 @@
     grid-column: auto;
   }
 }
+
+/* Giọng nói (STT) — gọn phẳng, không rớt dòng */
+.settings-stt-pack-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: nowrap;
+  font-size: 13.5px;
+  font-weight: 500;
+  color: var(--text-primary);
+}
+
+.settings-stt-pack-size {
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--text-tertiary);
+  white-space: nowrap;
+}
+
+.stt-nowrap-btn,
+.stt-nowrap-badge {
+  white-space: nowrap;
+  flex-shrink: 0;
+}

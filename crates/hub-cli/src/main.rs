@@ -31,7 +31,8 @@ use hub_codex_integration::{
 };
 use hub_core::{
     ensure_private_dir, load_or_create_control_token, resolve_hub_home, BrowserSurfaceHost,
-    BrowserWindowMode, HubConfig, ProviderId, SurfaceAcquireRequest, CONTROL_TOKEN_FILE_NAME,
+    BrowserWindowMode, HubConfig, ProviderId, SpeechTranscriptionProvider, SurfaceAcquireRequest,
+    CONTROL_TOKEN_FILE_NAME,
 };
 use hub_protocol::{count_tokens, CodexPayloadNormalizer};
 use hub_telegram::TelegramBridge;
@@ -540,6 +541,8 @@ async fn run_serve(
         port: port_override.unwrap_or(config.port),
     };
 
+    let stt_cfg = config.stt.clone();
+    let low_resource_enabled = config.low_resource.enabled;
     let (chrome_host, engine) = build_gemini_runtime(&hub_home, config, headed);
     let _ = engine.catalog().sync_codex_catalog_file();
     let _ = hub_codex_integration::sync_codex_model_catalog_config(
@@ -601,6 +604,9 @@ async fn run_serve(
     if let Err(err) = assistant.skills().sync_builtin_skills(false) {
         eprintln!("Cảnh báo: không thể đồng bộ built-in skills: {err}");
     }
+    let stt = Arc::new(hub_stt::TinyAsrProvider::new(&hub_home, stt_cfg));
+    stt.update_low_resource(low_resource_enabled);
+    assistant.set_stt_provider(Some(stt.clone()));
     let telegram = Arc::new(TelegramBridge::new(&hub_home, assistant.clone()));
     assistant.set_delivery_sink(Some(telegram.clone()));
     assistant.start_scheduler(Some(telegram.clone()));
@@ -620,6 +626,7 @@ async fn run_serve(
         hub_home.join(CONTROL_TOKEN_FILE_NAME).display()
     );
     let reaper_chrome = chrome_host.clone();
+    let reaper_stt = stt.clone();
     let mut reaper_shutdown = shutdown_rx.clone();
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(std::time::Duration::from_secs(30));
@@ -629,6 +636,7 @@ async fn run_serve(
             tokio::select! {
                 _ = ticker.tick() => {
                     let _ = reaper_chrome.reap_idle_processes().await;
+                    let _ = reaper_stt.evict_idle_models().await;
                 }
                 res = reaper_shutdown.changed() => {
                     if res.is_err() || *reaper_shutdown.borrow() {
@@ -645,6 +653,7 @@ async fn run_serve(
             engine,
             assistant: assistant.clone(),
             telegram: telegram.clone(),
+            stt,
             chrome_host: Some(chrome_host.clone()),
             shutdown_tx: Some(shutdown_tx),
             control_token,
