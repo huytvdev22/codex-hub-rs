@@ -1,5 +1,5 @@
 import { useEffect, useId, useMemo, useRef, useState } from "react";
-import { Check, ChevronDown, ChevronRight, Search, Sparkles, X } from "lucide-react";
+import { Check, ChevronDown, Search, Sparkles, X } from "lucide-react";
 import { ModelItem } from "../lib/api";
 import { useI18n } from "../lib/i18n";
 
@@ -7,6 +7,8 @@ export interface ThinkingOption {
   value: string;
   labelVi: string;
   labelEn: string;
+  shortLabelVi: string;
+  shortLabelEn: string;
   descVi: string;
   descEn: string;
 }
@@ -16,13 +18,17 @@ export const THINKING_OPTIONS: ThinkingOption[] = [
     value: "",
     labelVi: "Mặc định",
     labelEn: "Default",
-    descVi: "Theo cấu hình gốc của model",
-    descEn: "Use model default reasoning",
+    shortLabelVi: "Auto",
+    shortLabelEn: "Auto",
+    descVi: "Mặc định — Theo cấu hình gốc của model",
+    descEn: "Default — Use model default reasoning",
   },
   {
     value: "low",
     labelVi: "Low",
     labelEn: "Low",
+    shortLabelVi: "Low",
+    shortLabelEn: "Low",
     descVi: "Nhanh, trả lời ngắn gọn",
     descEn: "Fast, concise response",
   },
@@ -30,6 +36,8 @@ export const THINKING_OPTIONS: ThinkingOption[] = [
     value: "medium",
     labelVi: "Medium",
     labelEn: "Medium",
+    shortLabelVi: "Med",
+    shortLabelEn: "Med",
     descVi: "Cân bằng tốc độ và độ sâu",
     descEn: "Balanced speed and depth",
   },
@@ -37,6 +45,8 @@ export const THINKING_OPTIONS: ThinkingOption[] = [
     value: "high",
     labelVi: "High",
     labelEn: "High",
+    shortLabelVi: "High",
+    shortLabelEn: "High",
     descVi: "Suy luận sâu, phân tích kỹ",
     descEn: "Deep step-by-step reasoning",
   },
@@ -44,6 +54,8 @@ export const THINKING_OPTIONS: ThinkingOption[] = [
     value: "xhigh",
     labelVi: "XHigh",
     labelEn: "XHigh",
+    shortLabelVi: "XHigh",
+    shortLabelEn: "XHigh",
     descVi: "Suy luận tối đa cho bài khó",
     descEn: "Maximum depth for hard tasks",
   },
@@ -100,6 +112,8 @@ function thinkingOptionsForModel(m: ModelItem): ThinkingOption[] {
       if (opt.value === "") {
         return {
           ...opt,
+          shortLabelVi: "Auto",
+          shortLabelEn: "Auto",
           descVi: "Tự động — Quyết định thời gian suy nghĩ",
           descEn: "Auto — Decides how long to think",
         };
@@ -107,6 +121,8 @@ function thinkingOptionsForModel(m: ModelItem): ThinkingOption[] {
       if (opt.value === "low") {
         return {
           ...opt,
+          shortLabelVi: "Nhanh",
+          shortLabelEn: "Quick",
           descVi: "Phản hồi nhanh — Trả lời ngay lập tức",
           descEn: "Quick response — Answers right away",
         };
@@ -114,6 +130,8 @@ function thinkingOptionsForModel(m: ModelItem): ThinkingOption[] {
       if (opt.value === "high") {
         return {
           ...opt,
+          shortLabelVi: "Sâu",
+          shortLabelEn: "Deeper",
           descVi: "Tư duy sâu — Suy nghĩ lâu hơn cho câu trả lời tốt hơn",
           descEn: "Think deeper — Thinks longer for better answers",
         };
@@ -128,6 +146,8 @@ function thinkingOptionsForModel(m: ModelItem): ThinkingOption[] {
         if (opt.value === "low") {
           return {
             ...opt,
+            shortLabelVi: "Tắt Think",
+            shortLabelEn: "Off",
             descVi: "Tắt Think — Trả lời nhanh",
             descEn: "Think Off — Fast response",
           };
@@ -135,6 +155,8 @@ function thinkingOptionsForModel(m: ModelItem): ThinkingOption[] {
         if (opt.value === "high") {
           return {
             ...opt,
+            shortLabelVi: "Bật Think",
+            shortLabelEn: "On",
             descVi: "Bật Think — Suy luận sâu",
             descEn: "Think On — Deeper reasoning",
           };
@@ -144,6 +166,8 @@ function thinkingOptionsForModel(m: ModelItem): ThinkingOption[] {
       if (opt.value === "low") {
         return {
           ...opt,
+          shortLabelVi: "Instant",
+          shortLabelEn: "Instant",
           descVi: "Instant — Trả lời tức thì",
           descEn: "Instant — Immediate response",
         };
@@ -151,6 +175,8 @@ function thinkingOptionsForModel(m: ModelItem): ThinkingOption[] {
       if (opt.value === "medium") {
         return {
           ...opt,
+          shortLabelVi: "Med",
+          shortLabelEn: "Med",
           descVi: "Cân bằng tốc độ và suy luận",
           descEn: "Balanced speed and reasoning",
         };
@@ -158,6 +184,8 @@ function thinkingOptionsForModel(m: ModelItem): ThinkingOption[] {
       if (opt.value === "high") {
         return {
           ...opt,
+          shortLabelVi: "High",
+          shortLabelEn: "High",
           descVi: "Suy luận sâu, phân tích kỹ",
           descEn: "Deep step-by-step reasoning",
         };
@@ -165,6 +193,8 @@ function thinkingOptionsForModel(m: ModelItem): ThinkingOption[] {
       if (opt.value === "xhigh") {
         return {
           ...opt,
+          shortLabelVi: "XHigh",
+          shortLabelEn: "XHigh",
           descVi: "Mức suy luận cao nhất trên ChatGPT",
           descEn: "Maximum reasoning effort on ChatGPT",
         };
@@ -355,40 +385,33 @@ export function ModelThinkingPicker({
   const isVi = lang === "vi";
   const [query, setQuery] = useState("");
   const [showSearch, setShowSearch] = useState(false);
-  const [hoveredModelId, setHoveredModelId] = useState<string | null>(null);
-  const [submenuTop, setSubmenuTop] = useState<number>(0);
-  const [submenuInline, setSubmenuInline] = useState<boolean>(false);
+  const [dragPct, setDragPct] = useState<number | null>(null);
+  const [dragIdx, setDragIdx] = useState<number | null>(null);
+  const [hoveredIdx, setHoveredIdx] = useState<number | null>(null);
 
   const containerRef = useRef<HTMLDivElement | null>(null);
   const popoverRef = useRef<HTMLDivElement | null>(null);
   const searchRef = useRef<HTMLInputElement | null>(null);
-  const hoverTimerRef = useRef<number | null>(null);
+  const sliderTrackRef = useRef<HTMLDivElement | null>(null);
+  const activePointerIdRef = useRef<number | null>(null);
+  const dragIdxRef = useRef<number | null>(null);
   const showSearchRef = useRef(showSearch);
   const queryRef = useRef(query);
 
   showSearchRef.current = showSearch;
   queryRef.current = query;
 
-  const clearHoverTimer = () => {
-    if (hoverTimerRef.current !== null) {
-      window.clearTimeout(hoverTimerRef.current);
-      hoverTimerRef.current = null;
-    }
-  };
-
-  useEffect(() => () => clearHoverTimer(), []);
-
   useEffect(() => {
+    setDragPct(null);
+    setDragIdx(null);
+    setHoveredIdx(null);
+    dragIdxRef.current = null;
+    activePointerIdRef.current = null;
     if (openPopover !== "model" && openPopover !== "thinking") {
-      clearHoverTimer();
-      setHoveredModelId(null);
       return;
     }
     setQuery("");
     setShowSearch(false);
-    setHoveredModelId(null);
-    setSubmenuTop(0);
-    setSubmenuInline(false);
 
     const onDocDown = (e: MouseEvent) => {
       if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
@@ -432,6 +455,14 @@ export function ModelThinkingPicker({
       window.removeEventListener("keydown", onKey);
     };
   }, [openPopover, onOpenChange]);
+
+  useEffect(() => {
+    setDragPct(null);
+    setDragIdx(null);
+    setHoveredIdx(null);
+    dragIdxRef.current = null;
+    activePointerIdRef.current = null;
+  }, [selectedModel]);
 
   useEffect(() => {
     if (showSearch && (openPopover === "model" || openPopover === "thinking")) {
@@ -484,50 +515,118 @@ export function ModelThinkingPicker({
     return Array.from(map.entries());
   }, [enabledModels, query]);
 
-  const hoveredModel = useMemo(
-    () => enabledModels.find((m) => m.id === hoveredModelId && m.supports_reasoning) ?? null,
-    [enabledModels, hoveredModelId],
-  );
+  const currentOptions = useMemo(() => {
+    if (currentModel) return thinkingOptionsForModel(currentModel);
+    return thinkingOptionsForModel({
+      id: selectedModel,
+      owned_by: selectedModel.split("/")[0] || "Other",
+      display_name: selectedModel,
+      priority: 0,
+      supports_reasoning: true,
+      enabled: true,
+    });
+  }, [currentModel, selectedModel]);
+
+  const activeEffortIdx = useMemo(() => {
+    const found = currentOptions.findIndex((opt) => opt.value === selectedEffort);
+    return found >= 0 ? found : 0;
+  }, [currentOptions, selectedEffort]);
 
   const currentEffort =
     THINKING_OPTIONS.find((opt) => opt.value === selectedEffort) ?? THINKING_OPTIONS[0];
   const isOpen = openPopover === "model" || openPopover === "thinking";
   const showEffortTag = Boolean(selectedEffort) && !reasoningUnsupported;
 
-  const updateSubmenuPlacement = (rowEl: HTMLElement | null) => {
-    const popEl = popoverRef.current;
-    if (!popEl || !rowEl) return;
-    const popRect = popEl.getBoundingClientRect();
-    const rowRect = rowEl.getBoundingClientRect();
-    const enoughRight = popRect.right + 174 <= window.innerWidth;
-    setSubmenuInline(!enoughRight);
-    const estHeight = 180;
-    const rawTop = rowRect.top - popRect.top - 5;
-    const maxTop = Math.max(0, popRect.height - estHeight);
-    setSubmenuTop(Math.max(0, Math.min(rawTop, maxTop)));
+  const optionCount = currentOptions.length;
+  const isDragging = dragPct !== null;
+  const displayIdx = dragIdx ?? activeEffortIdx;
+  const previewIdx = dragIdx ?? hoveredIdx ?? activeEffortIdx;
+  const previewOption = currentOptions[previewIdx] ?? currentOptions[0];
+  const thumbPct =
+    dragPct !== null
+      ? dragPct
+      : optionCount > 1
+        ? (activeEffortIdx / (optionCount - 1)) * 100
+        : 0;
+
+  const ratioFromClientX = (clientX: number): number => {
+    const el = sliderTrackRef.current;
+    if (!el) return 0;
+    const rect = el.getBoundingClientRect();
+    if (rect.width <= 0) return 0;
+    return Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
   };
 
-  const handleRowEnter = (m: ModelItem, rowEl: HTMLElement) => {
-    clearHoverTimer();
-    if (!m.supports_reasoning) {
-      hoverTimerRef.current = window.setTimeout(() => {
-        setHoveredModelId(null);
-      }, 120);
-      return;
+  const handleSliderPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0 || optionCount <= 1) return;
+    e.preventDefault();
+    e.currentTarget.setPointerCapture(e.pointerId);
+    activePointerIdRef.current = e.pointerId;
+    const ratio = ratioFromClientX(e.clientX);
+    const nextIdx = Math.round(ratio * (optionCount - 1));
+    dragIdxRef.current = nextIdx;
+    setDragPct(ratio * 100);
+    setDragIdx(nextIdx);
+  };
+
+  const handleSliderPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (activePointerIdRef.current !== e.pointerId || optionCount <= 1) return;
+    const ratio = ratioFromClientX(e.clientX);
+    const nextIdx = Math.round(ratio * (optionCount - 1));
+    dragIdxRef.current = nextIdx;
+    setDragPct(ratio * 100);
+    setDragIdx(nextIdx);
+  };
+
+  const handleSliderPointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (activePointerIdRef.current !== e.pointerId) return;
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+      e.currentTarget.releasePointerCapture(e.pointerId);
     }
-    setHoveredModelId(m.id);
-    updateSubmenuPlacement(rowEl);
+    const finalRatio = ratioFromClientX(e.clientX);
+    const finalIdx =
+      optionCount > 1
+        ? (dragIdxRef.current ?? Math.round(finalRatio * (optionCount - 1)))
+        : 0;
+    activePointerIdRef.current = null;
+    dragIdxRef.current = null;
+    setDragPct(null);
+    setDragIdx(null);
+    const targetOpt = currentOptions[finalIdx];
+    if (targetOpt && targetOpt.value !== selectedEffort) {
+      onSelectEffort(targetOpt.value);
+    }
   };
 
-  const handlePopoverLeave = () => {
-    clearHoverTimer();
-    hoverTimerRef.current = window.setTimeout(() => {
-      setHoveredModelId(null);
-    }, 120);
+  const handleSliderPointerCancel = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (activePointerIdRef.current !== e.pointerId) return;
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    }
+    activePointerIdRef.current = null;
+    dragIdxRef.current = null;
+    setDragPct(null);
+    setDragIdx(null);
   };
 
-  const handleSubmenuEnter = () => {
-    clearHoverTimer();
+  const handleSliderKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (optionCount <= 1) return;
+    let nextIdx: number | null = null;
+    if (e.key === "ArrowLeft" || e.key === "ArrowDown") {
+      nextIdx = Math.max(0, activeEffortIdx - 1);
+    } else if (e.key === "ArrowRight" || e.key === "ArrowUp") {
+      nextIdx = Math.min(optionCount - 1, activeEffortIdx + 1);
+    } else if (e.key === "Home") {
+      nextIdx = 0;
+    } else if (e.key === "End") {
+      nextIdx = optionCount - 1;
+    }
+    if (nextIdx === null) return;
+    e.preventDefault();
+    const targetOpt = currentOptions[nextIdx];
+    if (targetOpt && targetOpt.value !== selectedEffort) {
+      onSelectEffort(targetOpt.value);
+    }
   };
 
   return (
@@ -565,7 +664,7 @@ export function ModelThinkingPicker({
             className="picker-popover model-sleek"
             role="dialog"
             aria-label={isVi ? "Chọn model và mức độ suy luận" : "Select model and thinking effort"}
-            onMouseLeave={handlePopoverLeave}
+            onContextMenu={(e) => e.preventDefault()}
           >
             <div className="picker-sleek-header">
               <span className="picker-sleek-title">Model</span>
@@ -608,135 +707,163 @@ export function ModelThinkingPicker({
                   const showSep =
                     groupIdx > 0 && (list.length >= 2 || (prevList !== null && prevList.length >= 2));
                   return (
-                  <div key={group} className="picker-sleek-group">
-                    {showSep && <div className="picker-sleek-sep" />}
-                    {list.map((m) => {
-                      const active = m.id === selectedModel;
-                      const hovered = m.id === hoveredModelId;
-                      const effortLabel =
-                        active && m.supports_reasoning && selectedEffort
-                          ? isVi
-                            ? currentEffort.labelVi
-                            : currentEffort.labelEn
-                          : "";
-                      return (
-                        <button
-                          key={m.id}
-                          type="button"
-                          className={`picker-sleek-row ${active ? "active" : ""} ${
-                            hovered ? "hovered" : ""
-                          }`}
-                          title={m.id}
-                          onMouseEnter={(e) => handleRowEnter(m, e.currentTarget)}
-                          onFocus={(e) => handleRowEnter(m, e.currentTarget)}
-                          onClick={() => {
-                            onSelectModel(m.id);
-                            if (!m.supports_reasoning) {
-                              onSelectEffort("");
-                            } else if (selectedEffort) {
-                              const allowedOpts = thinkingOptionsForModel(m);
-                              const stillValid = allowedOpts.some(
-                                (o) => o.value === selectedEffort,
-                              );
-                              if (!stillValid) {
-                                const canFallbackHigh =
-                                  selectedEffort === "xhigh" &&
-                                  allowedOpts.some((o) => o.value === "high");
-                                onSelectEffort(canFallbackHigh ? "high" : "");
+                    <div key={group} className="picker-sleek-group">
+                      {showSep && <div className="picker-sleek-sep" />}
+                      {list.map((m) => {
+                        const active = m.id === selectedModel;
+                        const effortLabel =
+                          active && m.supports_reasoning && selectedEffort
+                            ? isVi
+                              ? currentEffort.labelVi
+                              : currentEffort.labelEn
+                            : "";
+                        return (
+                          <button
+                            key={m.id}
+                            type="button"
+                            className={`picker-sleek-row ${active ? "active" : ""}`}
+                            title={m.id}
+                            onClick={() => {
+                              if (active) {
+                                onOpenChange(null);
+                                return;
                               }
-                            }
-                            onOpenChange(null);
-                          }}
-                        >
-                          <ProviderMark providerKey={providerKeyOfModel(m)} size={15} />
-                          <span className="picker-sleek-name">{m.display_name || m.id}</span>
-                          {effortLabel && (
-                            <span className="picker-sleek-effort">{effortLabel}</span>
-                          )}
-                          <span className="picker-sleek-right">
-                            {active && <Check size={13} className="picker-check" />}
-                            {m.supports_reasoning && (
-                              <ChevronRight size={13} className="picker-sleek-chevron" />
+                              onSelectModel(m.id);
+                              if (!m.supports_reasoning) {
+                                onSelectEffort("");
+                                onOpenChange(null);
+                                return;
+                              }
+                              if (selectedEffort) {
+                                const allowedOpts = thinkingOptionsForModel(m);
+                                const stillValid = allowedOpts.some(
+                                  (o) => o.value === selectedEffort,
+                                );
+                                if (!stillValid) {
+                                  const canFallbackHigh =
+                                    selectedEffort === "xhigh" &&
+                                    allowedOpts.some((o) => o.value === "high");
+                                  onSelectEffort(canFallbackHigh ? "high" : "");
+                                }
+                              }
+                            }}
+                          >
+                            <ProviderMark providerKey={providerKeyOfModel(m)} size={15} />
+                            <span className="picker-sleek-name">{m.display_name || m.id}</span>
+                            {effortLabel && (
+                              <span className="picker-sleek-effort">{effortLabel}</span>
                             )}
-                          </span>
-                        </button>
-                      );
-                    })}
-                  </div>
+                            <span className="picker-sleek-right">
+                              {active && <Check size={13} className="picker-check" />}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
                   );
                 })
               )}
             </div>
 
-            {hoveredModel && !submenuInline && (
-              <div
-                className="picker-thinking-submenu"
-                style={{ top: submenuTop }}
-                role="menu"
-                aria-label={isVi ? "Mức độ suy luận" : "Thinking effort"}
-                onMouseEnter={handleSubmenuEnter}
-                onMouseLeave={handlePopoverLeave}
-              >
-                <div className="picker-thinking-submenu-title">Thinking</div>
-                {thinkingOptionsForModel(hoveredModel).map((opt) => {
-                  const isTargetActive = hoveredModel.id === selectedModel;
-                  const optActive = isTargetActive && opt.value === selectedEffort;
-                  return (
-                    <button
-                      key={opt.value || "default"}
-                      type="button"
-                      role="menuitem"
-                      className={`picker-thinking-opt ${optActive ? "active" : ""}`}
-                      title={isVi ? opt.descVi : opt.descEn}
-                      onClick={() => {
-                        onSelectModel(hoveredModel.id);
-                        onSelectEffort(opt.value);
-                        onOpenChange(null);
-                      }}
-                    >
-                      <span>{isVi ? opt.labelVi : opt.labelEn}</span>
-                      {optActive && <Check size={13} className="picker-check" />}
-                    </button>
-                  );
-                })}
+            {reasoningUnsupported ? (
+              <div className="picker-thinking-dock unsupported">
+                {isVi
+                  ? "Model này không hỗ trợ điều chỉnh Thinking"
+                  : "Thinking is fixed for this model"}
               </div>
-            )}
+            ) : (
+              optionCount > 1 && (
+                <div
+                  className="picker-thinking-dock"
+                  onMouseLeave={() => setHoveredIdx(null)}
+                >
+                  <div
+                    className={`picker-slider-hit ${isDragging ? "dragging" : ""}`}
+                    role="slider"
+                    tabIndex={0}
+                    aria-label={isVi ? "Mức độ suy luận" : "Thinking effort"}
+                    aria-valuemin={0}
+                    aria-valuemax={optionCount - 1}
+                    aria-valuenow={displayIdx}
+                    aria-valuetext={
+                      previewOption
+                        ? isVi
+                          ? previewOption.labelVi
+                          : previewOption.labelEn
+                        : undefined
+                    }
+                    onPointerDown={handleSliderPointerDown}
+                    onPointerMove={handleSliderPointerMove}
+                    onPointerUp={handleSliderPointerUp}
+                    onPointerCancel={handleSliderPointerCancel}
+                    onKeyDown={handleSliderKeyDown}
+                  >
+                    <div ref={sliderTrackRef} className="picker-slider-track">
+                      <div
+                        className={`picker-slider-fill ${isDragging ? "dragging" : ""}`}
+                        style={{ width: `${thumbPct}%` }}
+                      />
+                      {currentOptions.map((opt, idx) => {
+                        const leftPct = (idx / (optionCount - 1)) * 100;
+                        return (
+                          <span
+                            key={opt.value || "default"}
+                            className={`picker-slider-tick ${idx <= displayIdx ? "passed" : ""}`}
+                            style={{ left: `${leftPct}%` }}
+                          />
+                        );
+                      })}
+                      <span
+                        className={`picker-slider-thumb ${isDragging ? "dragging" : ""}`}
+                        style={{ left: `${thumbPct}%` }}
+                      />
+                    </div>
+                  </div>
 
-            {hoveredModel && submenuInline && (
-              <div
-                className="picker-thinking-inline"
-                role="group"
-                aria-label={isVi ? "Mức độ suy luận" : "Thinking effort"}
-                onMouseEnter={handleSubmenuEnter}
-              >
-                <div className="picker-thinking-inline-head">
-                  <span>Thinking</span>
-                  <span className="picker-thinking-inline-model">
-                    {hoveredModel.display_name || hoveredModel.id}
-                  </span>
+                  <div className="picker-slider-labels">
+                    {currentOptions.map((opt, idx) => {
+                      const isFirst = idx === 0;
+                      const isLast = idx === optionCount - 1;
+                      const leftPct = (idx / (optionCount - 1)) * 100;
+                      const alignCls = isFirst
+                        ? "align-start"
+                        : isLast
+                          ? "align-end"
+                          : "align-mid";
+                      const posStyle =
+                        isFirst || isLast ? undefined : { left: `${leftPct}%` };
+                      return (
+                        <button
+                          key={opt.value || "default"}
+                          type="button"
+                          className={`picker-slider-label ${alignCls} ${
+                            idx === displayIdx ? "active" : ""
+                          }`}
+                          style={posStyle}
+                          onMouseEnter={() => setHoveredIdx(idx)}
+                          onFocus={() => setHoveredIdx(idx)}
+                          onClick={() => {
+                            if (opt.value !== selectedEffort) {
+                              onSelectEffort(opt.value);
+                            }
+                          }}
+                        >
+                          {isVi ? opt.shortLabelVi : opt.shortLabelEn}
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {previewOption && (
+                    <div
+                      className="picker-slider-desc"
+                      title={isVi ? previewOption.descVi : previewOption.descEn}
+                    >
+                      {isVi ? previewOption.descVi : previewOption.descEn}
+                    </div>
+                  )}
                 </div>
-                <div className="picker-thinking-inline-opts">
-                  {thinkingOptionsForModel(hoveredModel).map((opt) => {
-                    const isTargetActive = hoveredModel.id === selectedModel;
-                    const optActive = isTargetActive && opt.value === selectedEffort;
-                    return (
-                      <button
-                        key={opt.value || "default"}
-                        type="button"
-                        className={`picker-thinking-inline-btn ${optActive ? "active" : ""}`}
-                        title={isVi ? opt.descVi : opt.descEn}
-                        onClick={() => {
-                          onSelectModel(hoveredModel.id);
-                          onSelectEffort(opt.value);
-                          onOpenChange(null);
-                        }}
-                      >
-                        {isVi ? opt.labelVi : opt.labelEn}
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
+              )
             )}
           </div>
         )}
