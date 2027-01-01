@@ -1784,19 +1784,26 @@ impl WebTurnEngine {
     ) -> Option<String> {
         let now_ms = unix_now_ms();
         match err {
-            HubError::QuotaExhausted { message, .. } => self
-                .failover
-                .handle_quota_failure(QuotaFailureContext {
-                    provider,
-                    failed_profile_id,
-                    model_slug,
-                    reset_at_ms: None,
-                    summary: message,
-                    excluded_ids,
-                    now_ms,
-                })
-                .ok()
-                .and_then(|d| d.next_profile_id),
+            HubError::QuotaExhausted {
+                reset_at, message, ..
+            } => {
+                let parsed_reset_at_ms = reset_at
+                    .as_deref()
+                    .and_then(|h| hub_browser_host::parse_quota_reset_at_ms(h, now_ms))
+                    .or_else(|| hub_browser_host::parse_quota_reset_at_ms(message, now_ms));
+                self.failover
+                    .handle_quota_failure(QuotaFailureContext {
+                        provider,
+                        failed_profile_id,
+                        model_slug,
+                        reset_at_ms: parsed_reset_at_ms,
+                        summary: message,
+                        excluded_ids,
+                        now_ms,
+                    })
+                    .ok()
+                    .and_then(|d| d.next_profile_id)
+            }
             HubError::AuthRequired { message, .. } => self
                 .failover
                 .handle_auth_failure(
@@ -3295,14 +3302,25 @@ impl WebTurnEngine {
                         surface_guard.disarm();
                         let _ = self.host.release_surface(&surface.surface_id, false).await;
                         excluded_profiles.insert(profile_id.clone());
+                        let now_ms = unix_now_ms();
+                        let err_summary = err.to_string();
+                        let parsed_reset_at_ms = match &err {
+                            HubError::QuotaExhausted { reset_at, .. } => reset_at
+                                .as_deref()
+                                .and_then(|h| hub_browser_host::parse_quota_reset_at_ms(h, now_ms))
+                                .or_else(|| {
+                                    hub_browser_host::parse_quota_reset_at_ms(&err_summary, now_ms)
+                                }),
+                            _ => None,
+                        };
                         let decision = self.failover.handle_quota_failure(QuotaFailureContext {
                             provider,
                             failed_profile_id: &profile_id,
                             model_slug: &model_slug,
-                            reset_at_ms: None,
-                            summary: &err.to_string(),
+                            reset_at_ms: parsed_reset_at_ms,
+                            summary: &err_summary,
                             excluded_ids: &excluded_profiles,
-                            now_ms: unix_now_ms(),
+                            now_ms,
                         })?;
                         if let Some(next_id) = decision.next_profile_id {
                             if let Some(tx) = &status_tx {

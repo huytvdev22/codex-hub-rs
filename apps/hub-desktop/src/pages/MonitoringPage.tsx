@@ -1401,6 +1401,7 @@ export function MonitoringPage({
                 <thead>
                   <tr>
                     <th>{isVi ? "Mã Trace" : "Trace ID"}</th>
+                    <th>{isVi ? "Bắt đầu" : "Start"}</th>
                     <th>Profile</th>
                     <th>Model</th>
                     <th className="mon-num-col">Acquire</th>
@@ -1417,7 +1418,7 @@ export function MonitoringPage({
                 <tbody>
                   {pagedPerf.length === 0 ? (
                     <tr>
-                      <td colSpan={12} className="table-empty-cell">
+                      <td colSpan={13} className="table-empty-cell">
                         {perf.length === 0
                           ? isVi
                             ? "Chưa có dữ liệu trace hiệu năng."
@@ -1428,10 +1429,25 @@ export function MonitoringPage({
                       </td>
                     </tr>
                   ) : (
-                    pagedPerf.map((item) => {
+                    pagedPerf.map((item, idx) => {
                       const slow = item.totalTurnMs >= 30_000;
                       const genMs = entryGenMs(item);
                       const tps = entryTps(item);
+                      const startedAtMs =
+                        typeof item.startedAtMs === "number" && item.startedAtMs > 0
+                          ? item.startedAtMs
+                          : typeof item.timestampMs === "number" && item.timestampMs > 0
+                            ? Math.max(0, item.timestampMs - item.totalTurnMs)
+                            : null;
+                      const startLabel =
+                        startedAtMs != null
+                          ? new Date(startedAtMs).toLocaleTimeString("vi-VN", {
+                              hour12: false,
+                              hour: "2-digit",
+                              minute: "2-digit",
+                              second: "2-digit",
+                            })
+                          : "—";
                       const e2eTps =
                         typeof item.outputTokens === "number" &&
                         item.outputTokens > 0 &&
@@ -1457,8 +1473,19 @@ export function MonitoringPage({
                               .join(" · ")
                           : undefined;
                       return (
-                        <tr key={item.traceId} className={slow ? "mon-slow-row" : undefined}>
+                        <tr
+                          key={`${item.traceId}:${item.timestampMs ?? 0}:${idx}`}
+                          className={slow ? "mon-slow-row" : undefined}
+                        >
                           <td className="mono">{item.traceId.slice(0, 18)}</td>
+                          <td
+                            className="mono asst-cell-muted"
+                            title={
+                              startedAtMs != null ? new Date(startedAtMs).toLocaleString() : undefined
+                            }
+                          >
+                            {startLabel}
+                          </td>
                           <td className="mono asst-cell-muted">{`${item.provider}/${item.profileId}`}</td>
                           <td className="mono asst-cell-muted">{item.modelSlug}</td>
                           <td className="mono mon-num-col" title={`${item.acquireMs}ms`}>

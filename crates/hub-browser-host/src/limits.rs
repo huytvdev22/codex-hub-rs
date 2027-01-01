@@ -275,9 +275,13 @@ pub fn parse_quota_reset_at_ms_with_tz_offset(
     let lower = trimmed.to_ascii_lowercase();
 
     // 2. Relative duration EN/VI: "Resets in 2d 3h 15m" / "trong 2 giờ 30 phút".
+    let ends_with_meridiem = lower.ends_with("am")
+        || lower.ends_with("pm")
+        || lower.contains("am\n")
+        || lower.contains("pm\n");
     let has_rel_hint = lower.contains("in ")
         || lower.contains("trong ")
-        || lower.ends_with('m')
+        || (!ends_with_meridiem && lower.ends_with('m'))
         || lower.ends_with('h')
         || lower.ends_with('d');
     if has_rel_hint {
@@ -313,7 +317,23 @@ pub fn parse_quota_reset_at_ms_with_tz_offset(
         }
     }
 
-    // 3. Thời điểm trong ngày dạng `HH:MM` (tùy chọn `am`/`pm`) theo UTC gần nhất ở tương lai.
+    // 3. Thời điểm theo giờ địa phương: `HH:MM` (tùy chọn `am`/`pm`) hoặc giờ nguyên `H AM`/`H PM`.
+    let explicit_tomorrow = lower.contains("tomorrow") || lower.contains("ngày mai");
+    let compute_candidate = |hour: u64, min: u64| -> Option<u64> {
+        let day_ms = 86_400_000i128;
+        let target_offset = ((hour * 60 + min) * 60_000) as i128;
+        let local_now = now_ms as i128 + tz_offset_ms as i128;
+        let current_offset = local_now.rem_euclid(day_ms);
+        let day_start_local = local_now - current_offset;
+        let candidate_local = if explicit_tomorrow || target_offset <= current_offset {
+            day_start_local + day_ms + target_offset
+        } else {
+            day_start_local + target_offset
+        };
+        let candidate_utc = candidate_local - tz_offset_ms as i128;
+        (candidate_utc >= 0).then_some(candidate_utc as u64)
+    };
+
     let bytes = lower.as_bytes();
     for i in 0..bytes.len() {
         if bytes[i] == b':' && i >= 1 && i + 2 < bytes.len() {
@@ -338,18 +358,55 @@ pub fn parse_quota_reset_at_ms_with_tz_offset(
                     } else if tail.starts_with("am") && hour == 12 {
                         hour = 0;
                     }
-                    let day_ms = 86_400_000i128;
-                    let target_offset = ((hour * 60 + min) * 60_000) as i128;
-                    let local_now = now_ms as i128 + tz_offset_ms as i128;
-                    let current_offset = local_now.rem_euclid(day_ms);
-                    let day_start_local = local_now - current_offset;
-                    let candidate_local = if target_offset > current_offset {
-                        day_start_local + target_offset
-                    } else {
-                        day_start_local + day_ms + target_offset
-                    };
-                    let candidate_utc = candidate_local - tz_offset_ms as i128;
-                    return (candidate_utc >= 0).then_some(candidate_utc as u64);
+                    return compute_candidate(hour, min);
+                }
+            }
+        }
+    }
+
+    // 4. Fallback giờ nguyên kèm AM/PM (ví dụ: "until tomorrow at 4 AM", "at 3pm").
+    let mut idx = 0usize;
+    while idx < bytes.len() {
+        if !bytes[idx].is_ascii_digit() {
+            idx += 1;
+            continue;
+        }
+        let start = idx;
+        while idx < bytes.len() && bytes[idx].is_ascii_digit() {
+            idx += 1;
+        }
+        let end = idx;
+        let preceded_ok =
+            start == 0 || (!bytes[start - 1].is_ascii_alphanumeric() && bytes[start - 1] != b':');
+        if !preceded_ok || !(1..=2).contains(&(end - start)) {
+            continue;
+        }
+        if let Ok(mut hour) = lower[start..end].parse::<u64>() {
+            if !(1..=12).contains(&hour) {
+                continue;
+            }
+            let mut m_pos = end;
+            while m_pos < bytes.len() && (bytes[m_pos] == b' ' || bytes[m_pos] == b'\t') {
+                m_pos += 1;
+            }
+            let tail = &bytes[m_pos..];
+            let meridiem = if tail.starts_with(b"am") {
+                Some(("am", 2usize))
+            } else if tail.starts_with(b"pm") {
+                Some(("pm", 2usize))
+            } else {
+                None
+            };
+            if let Some((tag, tag_len)) = meridiem {
+                let after_ok =
+                    m_pos + tag_len >= bytes.len() || !bytes[m_pos + tag_len].is_ascii_alphabetic();
+                if after_ok {
+                    if tag == "pm" && hour < 12 {
+                        hour += 12;
+                    } else if tag == "am" && hour == 12 {
+                        hour = 0;
+                    }
+                    return compute_candidate(hour, 0);
                 }
             }
         }
@@ -527,6 +584,7 @@ impl LimitStore {
         let key = entry_key(provider, profile_id);
         let until_ms = reset_at_ms
             .filter(|&ts| ts > now_ms)
+            .or_else(|| parse_quota_reset_at_ms(summary, now_ms).filter(|&ts| ts > now_ms))
             .unwrap_or(now_ms.saturating_add(DEFAULT_QUOTA_COOLDOWN_MS));
         let clean_model = normalize_model_slug(provider, model_slug);
 
@@ -966,6 +1024,64 @@ mod tests {
             .expect("get p2")
             .is_some());
 
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn parses_claude_tomorrow_am_reset_times_accurately() {
+        let plus7 = 7 * 3_600_000i64;
+        // 2027-01-01 23:01:00 +07:00 == 2027-01-01 16:01:00 UTC
+        let base_2027_01_01_utc_ms: u64 = 1_798_761_600_000;
+        let now_2301_local = base_2027_01_01_utc_ms + 16 * 3_600_000 + 60_000;
+        let expected_0350_next_day = base_2027_01_01_utc_ms + 20 * 3_600_000 + 50 * 60_000;
+        let msg = "Hết hạn mức claude (profile: huytvdev22): You are out of free messages until tomorrow at 3:50 AM\nKeep chatting now with Pro\n$20 billed monthly · Cancel anytime\nUpgrade";
+        assert_eq!(
+            parse_quota_reset_at_ms_with_tz_offset(msg, now_2301_local, plus7),
+            Some(expected_0350_next_day)
+        );
+
+        let now_2305_local = base_2027_01_01_utc_ms + 16 * 3_600_000 + 5 * 60_000;
+        let expected_0400_next_day = base_2027_01_01_utc_ms + 21 * 3_600_000;
+        assert_eq!(
+            parse_quota_reset_at_ms_with_tz_offset(
+                "You are out of free messages until tomorrow at 4 AM",
+                now_2305_local,
+                plus7
+            ),
+            Some(expected_0400_next_day)
+        );
+
+        // 2027-01-01 00:10:00 +07:00 -> explicit "tomorrow at 3:50 AM" phải sang ngày 2027-01-02 03:50 +07:00.
+        let now_0010_local = base_2027_01_01_utc_ms - 7 * 3_600_000 + 10 * 60_000;
+        assert_eq!(
+            parse_quota_reset_at_ms_with_tz_offset(
+                "until tomorrow at 3:50 AM",
+                now_0010_local,
+                plus7
+            ),
+            Some(expected_0350_next_day)
+        );
+    }
+
+    #[test]
+    fn record_quota_cooldown_falls_back_to_parsing_summary_text() {
+        let tmp = std::env::temp_dir().join(format!("hub_limits_claude_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&tmp).expect("mkdir");
+        let store = LimitStore::new(&tmp);
+        let now_ms = unix_now_ms();
+        let summary = "You are out of free messages until in 2h 15m";
+        let rec = store
+            .record_quota_cooldown(
+                ProviderId::Claude,
+                "p1",
+                "claude-sonnet-5-6",
+                None,
+                summary,
+                now_ms,
+            )
+            .expect("cooldown");
+        let expected_min = now_ms + 2 * 3_600_000;
+        assert!(rec.reset_at_ms.expect("reset_at_ms") >= expected_min);
         let _ = fs::remove_dir_all(&tmp);
     }
 }

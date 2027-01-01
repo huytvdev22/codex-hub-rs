@@ -501,6 +501,8 @@ pub async fn admin_get_performance(State(state): State<ApiAppState>) -> Response
                 .and_then(|out| hub_turn_engine::compute_tokens_per_sec(out, generation_ms));
             data.push(PerformanceEntryDto {
                 trace_id: rec.trace_id,
+                timestamp_ms: rec.timestamp_ms,
+                started_at_ms: rec.timestamp_ms.saturating_sub(rec.breakdown.total_turn_ms),
                 provider: rec.provider.as_slug().to_string(),
                 profile_id: rec.profile_id,
                 model_slug: rec.model_slug,

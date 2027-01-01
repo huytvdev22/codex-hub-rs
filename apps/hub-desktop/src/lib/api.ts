@@ -112,6 +112,8 @@ export interface LimitItem {
 
 export interface PerformanceEntry {
   traceId: string;
+  timestampMs?: number;
+  startedAtMs?: number;
   provider: string;
   profileId: string;
   modelSlug: string;

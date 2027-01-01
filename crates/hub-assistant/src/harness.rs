@@ -21,7 +21,7 @@ pub(crate) const MAX_CONSECUTIVE_FAILED_BATCHES: u8 = 6;
 pub(crate) const STAGNATION_WARN_CYCLES: u8 = 4;
 pub(crate) const MAX_STAGNANT_EDIT_FAIL_CYCLES: u8 = 6;
 pub(crate) const DOM_COMPACTION_STEP_INTERVAL: usize = 45;
-pub(crate) const ORIGINAL_GOAL_MAX_CHARS: usize = 1_200;
+pub(crate) const ORIGINAL_GOAL_MAX_CHARS: usize = 4_000;
 pub(crate) const LAST_TOOL_OUTPUT_MAX_CHARS: usize = 3_200;
 pub(crate) const TOOL_TARGET_MAX_CHARS: usize = 140;
 

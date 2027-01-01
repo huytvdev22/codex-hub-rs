@@ -620,10 +620,13 @@ export function ProvidersPage({
     if (p.status === "cooldown") {
       if (p.resetAtMs) {
         const d = new Date(p.resetAtMs);
-        return {
-          label: `Cooldown · ${d.getHours().toString().padStart(2, "0")}:${d.getMinutes().toString().padStart(2, "0")}`,
-          cls: "cooldown",
-        };
+        const now = new Date();
+        const hhmm = `${d.getHours().toString().padStart(2, "0")}:${d.getMinutes().toString().padStart(2, "0")}`;
+        const label =
+          d.toDateString() !== now.toDateString()
+            ? `Cooldown · ${hhmm} (${d.getDate().toString().padStart(2, "0")}/${(d.getMonth() + 1).toString().padStart(2, "0")})`
+            : `Cooldown · ${hhmm}`;
+        return { label, cls: "cooldown" };
       }
       return { label: "Cooldown", cls: "cooldown" };
     }

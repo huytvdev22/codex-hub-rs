@@ -1490,7 +1490,12 @@ fn strip_gemini_cite_markers_in_line(line: &str) -> String {
 
         if inline_ticks == 0 && bytes[i] == b'[' {
             let rest = &line[i..];
-            if rest.len() >= 8 && rest[..6].eq_ignore_ascii_case("[cite:") {
+            if rest.len() >= 8
+                && rest
+                    .as_bytes()
+                    .get(..6)
+                    .is_some_and(|b| b.eq_ignore_ascii_case(b"[cite:"))
+            {
                 if let Some(rel_close) = rest[6..].find(']') {
                     let inner = &rest[6..6 + rel_close];
                     let has_digit = inner.bytes().any(|b| b.is_ascii_digit());
@@ -1974,7 +1979,9 @@ fn has_collapsed_diff_newlines(line: &str) -> bool {
     static COLLAPSED_RE: OnceLock<Option<Regex>> = OnceLock::new();
     static STMT_END_RE: OnceLock<Option<Regex>> = OnceLock::new();
 
-    let body = &line[1..];
+    let Some(body) = line.get(1..) else {
+        return false;
+    };
     if let Some(re) = COLLAPSED_RE
         .get_or_init(|| Regex::new(r"\s[+-]\s{2,}\S").ok())
         .as_ref()
@@ -2685,6 +2692,26 @@ mod tests {
                 assert!(!content.contains("[cite: 1, 2]"));
                 assert!(!content.contains("[cite: 3-4]"));
                 assert!(!content.contains("  [cite: 1]"));
+            }
+            other => panic!("Kỳ vọng FinalAnswer, nhận: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn strip_gemini_cite_markers_never_panics_on_multibyte_brackets() {
+        let raw = concat!(
+            "````markdown\n",
+            "[[RESP]]\n",
+            "Dòng kiểm tra [10 – 20] và [1 – 10] cùng [Chú ý: thử nghiệm] [cite: 1, 2].\n",
+            "[[/RESP]]\n",
+            "````"
+        );
+        match StrictResponseParser::parse(raw) {
+            StrictWebResponseResult::FinalAnswer { content, .. } => {
+                assert!(content.contains("[10 – 20]"));
+                assert!(content.contains("[1 – 10]"));
+                assert!(content.contains("[Chú ý: thử nghiệm]"));
+                assert!(!content.contains("[cite: 1, 2]"));
             }
             other => panic!("Kỳ vọng FinalAnswer, nhận: {other:?}"),
         }

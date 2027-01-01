@@ -407,6 +407,10 @@ pub struct WindowModeRequest {
 #[serde(rename_all = "camelCase")]
 pub struct PerformanceEntryDto {
     pub trace_id: String,
+    #[serde(default)]
+    pub timestamp_ms: u64,
+    #[serde(default)]
+    pub started_at_ms: u64,
     pub provider: String,
     pub profile_id: String,
     pub model_slug: String,

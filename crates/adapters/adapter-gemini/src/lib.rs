@@ -64,7 +64,7 @@ impl Default for GeminiAdapterConfig {
     fn default() -> Self {
         Self {
             idle_timeout_ms: 180_000,
-            hard_timeout_ms: 360_000,
+            hard_timeout_ms: 600_000,
             interaction_profile: HumanInteractionProfileName::Balanced,
             use_temporary_chat_when_ephemeral: false,
             custom_base_url: None,
