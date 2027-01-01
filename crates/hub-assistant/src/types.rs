@@ -220,6 +220,8 @@ pub struct AssistantChatOptions<'a> {
     pub origin_message_id: Option<i64>,
     /// Danh sách `job_id` được gom trong lượt callback `async_job` này.
     pub async_job_ids: Vec<String>,
+    /// Các tham chiếu output động Tầng B được nạp sẵn (vd từ job nền Fan-in).
+    pub seed_saved_tool_outputs: Vec<crate::tool_output_store::SavedToolOutputRef>,
     /// Tín hiệu hủy sớm (ví dụ từ Telegram `/new` hoặc `/stop`) để ngắt cả trước khi vào `execute_turn`.
     pub cancel_rx: Option<tokio::sync::watch::Receiver<bool>>,
 }
@@ -250,6 +252,10 @@ impl std::fmt::Debug for AssistantChatOptions<'_> {
             .field("origin_turn_id", &self.origin_turn_id)
             .field("origin_message_id", &self.origin_message_id)
             .field("async_job_ids_len", &self.async_job_ids.len())
+            .field(
+                "seed_saved_tool_outputs_len",
+                &self.seed_saved_tool_outputs.len(),
+            )
             .field(
                 "builtin_server",
                 &self.builtin_tools.as_ref().map(|b| b.server_name()),

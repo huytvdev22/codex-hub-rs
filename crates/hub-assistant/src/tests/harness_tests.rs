@@ -384,6 +384,7 @@ fn interrupted_checkpoint_roundtrip_and_fallback_focus_checklist() {
             origin_message_id: None,
             async_job_ids: &[],
         }),
+        &[],
     )
     .expect("waiting json");
     let waiting_val: Value = serde_json::from_str(&waiting_json).expect("valid waiting json");
@@ -649,4 +650,135 @@ fn checkpoint_saved_tool_outputs_roundtrip_and_in_flight_summary() {
     assert!(merged.contains("base"));
     assert!(merged.contains("src/SyncStore.h"));
     assert!(merged.contains("step02_01_exec_command.txt"));
+}
+
+#[test]
+fn completed_turn_persists_saved_tool_outputs_and_filters_deleted_files() {
+    use crate::harness::{
+        build_tool_summary_json_with_async_meta, extract_recent_saved_tool_outputs_from_messages,
+    };
+    use crate::tool_output_store::SavedToolOutputRef;
+
+    let tmp = std::env::temp_dir().join(format!("codex-hub-saved-done-{}", Uuid::new_v4()));
+    fs::create_dir_all(&tmp).expect("mkdir");
+    let alive_path = tmp.join("step01_01_exec_command.txt");
+    let dead_path = tmp.join("step01_02_expired.txt");
+    fs::write(&alive_path, "output alive").expect("write");
+
+    let saved = vec![
+        SavedToolOutputRef {
+            step: 1,
+            tool_name: "exec_command".into(),
+            summary: "alive".into(),
+            path: alive_path.to_string_lossy().to_string(),
+            chars: 12,
+            ok: true,
+        },
+        SavedToolOutputRef {
+            step: 1,
+            tool_name: "exec_command".into(),
+            summary: "expired".into(),
+            path: dead_path.to_string_lossy().to_string(),
+            chars: 12,
+            ok: true,
+        },
+    ];
+    let json_str = build_tool_summary_json_with_async_meta(&[], &[], None, None, None, &saved)
+        .expect("must persist savedToolOutputs even on completed turn");
+    let parsed: Value = serde_json::from_str(&json_str).expect("valid json");
+    assert_eq!(parsed.get("version").and_then(Value::as_u64), Some(2));
+    assert!(parsed.get("interrupted").is_none());
+
+    let msgs = vec![AssistantMessageRecord {
+        id: 2,
+        thread_id: "assistant:t".into(),
+        role: "assistant".into(),
+        source: "desktop".into(),
+        content: "done".into(),
+        tool_summary: Some(json_str),
+        attachments: Vec::new(),
+        model: Some("gemini/helium".into()),
+        reasoning_effort: None,
+        worked_ms: Some(100),
+        input_tokens: None,
+        output_tokens: None,
+        generation_ms: None,
+        created_at_ms: 1,
+    }];
+    let filtered = extract_recent_saved_tool_outputs_from_messages(&msgs, 10);
+    assert_eq!(filtered.len(), 1);
+    assert_eq!(filtered[0].path, alive_path.to_string_lossy());
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn handoff_graph_summary_includes_recent_saved_tool_outputs_for_provider_switch() {
+    use crate::harness::build_tool_summary_json_with_async_meta;
+    use crate::tool_output_store::SavedToolOutputRef;
+
+    let tmp = std::env::temp_dir().join(format!("codex-hub-handoff-sw-{}", Uuid::new_v4()));
+    fs::create_dir_all(&tmp).expect("mkdir");
+    let saved_path = tmp.join("step01_01_exec_command.txt");
+    fs::write(&saved_path, "stdout content").expect("write");
+
+    let saved = vec![SavedToolOutputRef {
+        step: 1,
+        tool_name: "exec_command".into(),
+        summary: "cargo check".into(),
+        path: saved_path.to_string_lossy().to_string(),
+        chars: 14,
+        ok: true,
+    }];
+    let json_str = build_tool_summary_json_with_async_meta(&[], &[], None, None, None, &saved)
+        .expect("summary json");
+
+    let svc = make_test_assistant_for_handoff(&tmp);
+    let store = svc.store.as_ref().expect("store");
+    let tid = "assistant:switch_gem_claude";
+    store
+        .upsert_thread(tid, "Switch test", "desktop", "gemini/helium", None)
+        .expect("thread");
+    store
+        .append_message(store::NewAssistantMessage {
+            thread_id: tid,
+            role: "assistant",
+            source: "desktop",
+            content: "Xong bước 1 trên Gemini",
+            tool_summary: Some(&json_str),
+            attachments: &[],
+            model: Some("gemini/helium"),
+            reasoning_effort: None,
+            worked_ms: Some(120),
+            input_tokens: None,
+            output_tokens: None,
+            generation_ms: None,
+        })
+        .expect("msg");
+
+    let summary = svc
+        .build_thread_handoff_graph_summary(tid)
+        .expect("handoff summary");
+    assert!(summary.contains("Output lệnh/MCP đã lưu tạm"));
+    assert!(summary.contains(&saved_path.to_string_lossy().to_string()));
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+fn make_test_assistant_for_handoff(tmp: &std::path::Path) -> AssistantService {
+    use hub_browser_host::{
+        FailoverSettings, LimitStore, ProfileFailoverCoordinator, ProfileStore,
+    };
+    use hub_turn_engine::{ModelCatalogStore, TelemetryStore, TurnEngineConfig, WebTurnEngine};
+    let profiles = ProfileStore::new(tmp);
+    let limits = LimitStore::new(tmp);
+    let failover =
+        ProfileFailoverCoordinator::new(profiles, limits.clone(), FailoverSettings::default());
+    let engine = Arc::new(WebTurnEngine::new(
+        Arc::new(crate::tests::MockHost),
+        failover,
+        limits,
+        ModelCatalogStore::new(tmp),
+        TelemetryStore::new(tmp),
+        TurnEngineConfig::default(),
+    ));
+    AssistantService::new(tmp, engine)
 }

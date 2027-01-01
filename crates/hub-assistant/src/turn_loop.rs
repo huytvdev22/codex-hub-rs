@@ -9,13 +9,13 @@ use crate::harness::{
     build_tool_summary_json_with_async_meta, build_turn_error_summary_json,
     clamp_steps_with_running_async_jobs, describe_tool_focus,
     extract_context_edges_from_tool_events, extract_latest_interrupted_checkpoint,
-    finalize_step_timings, format_tool_batch_summary_for_history, format_user_quote_prefix,
-    is_code_edit_tool, is_complex_task_prompt, is_resume_prompt, is_turn_error_summary,
-    is_verification_command, merge_in_flight_handoff_summary, reconcile_step_timings,
-    step_requires_tool_action, AsyncLinkMeta, CheckpointMeta, TaskAnchorInput,
-    DOM_COMPACTION_STEP_INTERVAL, MAX_CONSECUTIVE_FAILED_BATCHES, MAX_CRON_ASSISTANT_TOOL_STEPS,
-    MAX_INTERACTIVE_SAFETY_STEPS, MAX_STAGNANT_EDIT_FAIL_CYCLES, ORIGINAL_GOAL_MAX_CHARS,
-    STAGNATION_WARN_CYCLES,
+    extract_recent_saved_tool_outputs_from_messages, finalize_step_timings,
+    format_tool_batch_summary_for_history, format_user_quote_prefix, is_code_edit_tool,
+    is_complex_task_prompt, is_resume_prompt, is_turn_error_summary, is_verification_command,
+    merge_in_flight_handoff_summary, reconcile_step_timings, step_requires_tool_action,
+    AsyncLinkMeta, CheckpointMeta, TaskAnchorInput, DOM_COMPACTION_STEP_INTERVAL,
+    MAX_CONSECUTIVE_FAILED_BATCHES, MAX_CRON_ASSISTANT_TOOL_STEPS, MAX_INTERACTIVE_SAFETY_STEPS,
+    MAX_STAGNANT_EDIT_FAIL_CYCLES, ORIGINAL_GOAL_MAX_CHARS, STAGNATION_WARN_CYCLES,
 };
 use crate::learning_tools;
 use crate::local_tools;
@@ -26,7 +26,8 @@ use crate::store::{AssistantMessageRecord, AssistantStore, ContextEdgeInput, New
 use crate::system_tools;
 use crate::tool_dispatch::{ToolDispatchContext, ToolLoopState};
 use crate::tool_output_store::{
-    prune_expired_tool_outputs, save_dynamic_tool_output, SavedToolOutputRef,
+    format_saved_tool_outputs_section, prune_expired_tool_outputs, save_dynamic_tool_output,
+    SavedToolOutputRef,
 };
 use crate::types::{
     ActiveAssistantTurnSnapshot, ActiveTurnGuard, AssistantChatOptions, AssistantChatResult,
@@ -467,7 +468,10 @@ impl AssistantService {
             .collect()
     }
 
-    fn build_thread_handoff_graph_summary(&self, scoped_thread_id: &str) -> Option<String> {
+    pub(crate) fn build_thread_handoff_graph_summary(
+        &self,
+        scoped_thread_id: &str,
+    ) -> Option<String> {
         let store = self.store.as_ref()?;
         let thread = store.get_thread(scoped_thread_id).ok().flatten()?;
         if thread.message_count == 0 && thread.parent_thread_id.is_none() {
@@ -505,7 +509,19 @@ impl AssistantService {
         if !art.recent_errors.is_empty() {
             lines.push(format!("- Lỗi gần đây: {}", art.recent_errors.join(", ")));
         }
-        Some(clip_chars(&lines.join("\n"), 900))
+        let mut recent_saved = store
+            .list_messages(scoped_thread_id, None, 12)
+            .map(|msgs| extract_recent_saved_tool_outputs_from_messages(&msgs, 10))
+            .unwrap_or_default();
+        if recent_saved.is_empty() && chain.len() > 1 {
+            if let Ok(parent_msgs) = store.list_messages(&chain[1].thread_id, None, 8) {
+                recent_saved = extract_recent_saved_tool_outputs_from_messages(&parent_msgs, 10);
+            }
+        }
+        if let Some(saved_sec) = format_saved_tool_outputs_section(&recent_saved, 10, 700) {
+            lines.push(saved_sec);
+        }
+        Some(clip_chars(&lines.join("\n"), 1_500))
     }
 
     /// Chuẩn hóa payload request theo cấu hình Assistant và cô lập `thread_id` với prefix `assistant:`.
@@ -1162,10 +1178,18 @@ impl AssistantService {
         let resume_last_tool_output = loaded_checkpoint
             .as_ref()
             .and_then(|cp| cp.last_tool_output.clone());
-        let initial_saved_tool_outputs: Vec<SavedToolOutputRef> = loaded_checkpoint
+        let mut initial_saved_tool_outputs: Vec<SavedToolOutputRef> = loaded_checkpoint
             .as_ref()
             .map(|cp| cp.saved_tool_outputs.clone())
             .unwrap_or_default();
+        for seeded in &opts.seed_saved_tool_outputs {
+            if !initial_saved_tool_outputs
+                .iter()
+                .any(|x| x.path == seeded.path)
+            {
+                initial_saved_tool_outputs.push(seeded.clone());
+            }
+        }
         let base_handoff_context_summary = normalized.handoff_context_summary.clone();
         prune_expired_tool_outputs(&self.hub_home, unix_now_ms());
         let is_complex_task = is_complex_task_prompt(&original_goal);
@@ -2089,6 +2113,7 @@ impl AssistantService {
                 saved_tool_outputs: &tool_state.saved_tool_outputs,
             }),
             (!async_meta.is_empty()).then_some(async_meta),
+            &tool_state.saved_tool_outputs,
         );
         let assistant_message_record = if meta.ephemeral_subturn {
             None

@@ -529,6 +529,52 @@ pub(crate) fn extract_latest_interrupted_checkpoint(
     })
 }
 
+/// Quét các tin nhắn `assistant` gần nhất (từ mới -> cũ) để lấy các `savedToolOutputs` còn tồn tại thật trên đĩa
+/// (tự động bỏ qua file đã bị dọn hết TTL 7 ngày). Trả về theo thứ tự cũ -> mới, khử trùng theo `path`.
+pub(crate) fn extract_recent_saved_tool_outputs_from_messages(
+    messages: &[AssistantMessageRecord],
+    max_items: usize,
+) -> Vec<SavedToolOutputRef> {
+    if max_items == 0 {
+        return Vec::new();
+    }
+    let mut picked: Vec<SavedToolOutputRef> = Vec::new();
+    let mut seen_paths = BTreeSet::new();
+    for msg in messages.iter().rev() {
+        if msg.role != "assistant" {
+            continue;
+        }
+        let Some(raw) = msg.tool_summary.as_deref() else {
+            continue;
+        };
+        let Ok(val) = serde_json::from_str::<Value>(raw) else {
+            continue;
+        };
+        let Some(items) = val
+            .get("savedToolOutputs")
+            .cloned()
+            .and_then(|v| serde_json::from_value::<Vec<SavedToolOutputRef>>(v).ok())
+        else {
+            continue;
+        };
+        for item in items.into_iter().rev() {
+            let p = item.path.trim();
+            if p.is_empty() || !seen_paths.insert(p.to_string()) {
+                continue;
+            }
+            if Path::new(p).is_file() {
+                picked.push(item);
+                if picked.len() >= max_items {
+                    picked.reverse();
+                    return picked;
+                }
+            }
+        }
+    }
+    picked.reverse();
+    picked
+}
+
 pub(crate) struct TaskAnchorInput<'a> {
     pub(crate) original_goal: &'a str,
     pub(crate) active_steps: &'a [StepChecklistItem],
@@ -756,7 +802,14 @@ pub(crate) fn build_tool_summary_json(
     changed_files: Option<&[String]>,
     checkpoint: Option<CheckpointMeta<'_>>,
 ) -> Option<String> {
-    build_tool_summary_json_with_async_meta(steps, tools, changed_files, checkpoint, None)
+    build_tool_summary_json_with_async_meta(
+        steps,
+        tools,
+        changed_files,
+        checkpoint,
+        None,
+        checkpoint.map(|c| c.saved_tool_outputs).unwrap_or(&[]),
+    )
 }
 
 /// Tạo `tool_summary` JSON đánh dấu lượt lỗi ở `step == 0` (không set `interrupted: true`
@@ -787,18 +840,21 @@ pub(crate) fn build_tool_summary_json_with_async_meta(
     changed_files: Option<&[String]>,
     checkpoint: Option<CheckpointMeta<'_>>,
     async_meta: Option<AsyncLinkMeta<'_>>,
+    saved_tool_outputs: &[SavedToolOutputRef],
 ) -> Option<String> {
     let is_interrupted = checkpoint.is_some_and(|c| c.interrupted);
     let has_async_meta = async_meta.as_ref().is_some_and(|m| !m.is_empty());
+    let has_saved_outputs = !saved_tool_outputs.is_empty();
     if steps.is_empty()
         && tools.is_empty()
         && changed_files.is_none()
         && !is_interrupted
         && !has_async_meta
+        && !has_saved_outputs
     {
         return None;
     }
-    if is_interrupted || has_async_meta {
+    if is_interrupted || has_async_meta || has_saved_outputs {
         let mut obj = serde_json::Map::new();
         obj.insert("version".to_string(), json!(2));
         if is_interrupted {
@@ -822,9 +878,9 @@ pub(crate) fn build_tool_summary_json_with_async_meta(
                     json!(clip_chars(out, LAST_TOOL_OUTPUT_MAX_CHARS)),
                 );
             }
-            if !cp.saved_tool_outputs.is_empty() {
-                obj.insert("savedToolOutputs".to_string(), json!(cp.saved_tool_outputs));
-            }
+        }
+        if has_saved_outputs {
+            obj.insert("savedToolOutputs".to_string(), json!(saved_tool_outputs));
         }
         if let Some(meta) = async_meta {
             if let Some(tid) = meta.turn_id.map(str::trim).filter(|s| !s.is_empty()) {

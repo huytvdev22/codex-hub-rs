@@ -77,6 +77,8 @@ pub struct AsyncJobRecord {
     pub status: AsyncJobStatus,
     pub exit_code: Option<i32>,
     pub output_tail: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_file_path: Option<String>,
     #[serde(default)]
     pub notify_each: bool,
     pub started_at_ms: u64,
@@ -134,6 +136,7 @@ struct ManagedJob {
     continuation: TaskContinuationContext,
     callback_dispatched: bool,
     cancel_tx: Option<oneshot::Sender<()>>,
+    saved_output_ref: Option<crate::tool_output_store::SavedToolOutputRef>,
 }
 
 /// Trình quản lý tác vụ nền in-process của `AssistantService`.
@@ -192,6 +195,7 @@ impl AsyncExecManager {
                             status,
                             exit_code: row.exit_code,
                             output_tail: row.output_tail,
+                            output_file_path: None,
                             notify_each: row.notify_each,
                             started_at_ms: row.started_at_ms,
                             finished_at_ms: row.finished_at_ms,
@@ -205,6 +209,7 @@ impl AsyncExecManager {
                                 continuation,
                                 callback_dispatched: true,
                                 cancel_tx: None,
+                                saved_output_ref: None,
                             },
                         );
                     }
@@ -691,6 +696,7 @@ impl AsyncExecManager {
             status: AsyncJobStatus::Running,
             exit_code: None,
             output_tail: String::new(),
+            output_file_path: None,
             notify_each,
             started_at_ms,
             finished_at_ms: None,
@@ -711,6 +717,7 @@ impl AsyncExecManager {
                     continuation: continuation.clone(),
                     callback_dispatched: false,
                     cancel_tx: Some(cancel_tx),
+                    saved_output_ref: None,
                 },
             );
         }
@@ -725,7 +732,7 @@ impl AsyncExecManager {
             let timeout_dur = Duration::from_secs(timeout_secs);
             let wait_fut = child.wait_with_output();
 
-            let (final_status, exit_code, output_tail, should_callback) = tokio::select! {
+            let (final_status, exit_code, raw_output, should_callback) = tokio::select! {
                 _ = cancel_rx => {
                     // `child` bị drop với `kill_on_drop(true)`.
                     (AsyncJobStatus::Canceled, None, "Tác vụ đã bị hủy bởi người dùng.".to_string(), false)
@@ -735,13 +742,13 @@ impl AsyncExecManager {
                         Ok(Ok(out)) => {
                             let stdout = String::from_utf8_lossy(&out.stdout);
                             let stderr = String::from_utf8_lossy(&out.stderr);
-                            let combined = format_combined_output(&stdout, &stderr);
+                            let combined_raw = join_raw_stdout_stderr(&stdout, &stderr);
                             let status = if out.status.success() {
                                 AsyncJobStatus::Completed
                             } else {
                                 AsyncJobStatus::Failed
                             };
-                            (status, out.status.code(), combined, true)
+                            (status, out.status.code(), combined_raw, true)
                         }
                         Ok(Err(err)) => {
                             (AsyncJobStatus::Failed, None, format!("Lỗi chờ tiến trình: {err}"), true)
@@ -767,7 +774,7 @@ impl AsyncExecManager {
                     workdir_task,
                     final_status,
                     exit_code,
-                    output_tail,
+                    raw_output,
                     elapsed_ms,
                     should_callback,
                 )
@@ -828,6 +835,7 @@ impl AsyncExecManager {
             status: AsyncJobStatus::Running,
             exit_code: None,
             output_tail: String::new(),
+            output_file_path: None,
             notify_each: spec.notify_each,
             started_at_ms,
             finished_at_ms: None,
@@ -848,6 +856,7 @@ impl AsyncExecManager {
                     continuation: continuation.clone(),
                     callback_dispatched: false,
                     cancel_tx: Some(cancel_tx),
+                    saved_output_ref: None,
                 },
             );
         }
@@ -951,12 +960,38 @@ impl AsyncExecManager {
         workdir_task: PathBuf,
         final_status: AsyncJobStatus,
         exit_code: Option<i32>,
-        output_tail: String,
+        raw_output: String,
         elapsed_ms: u64,
         should_callback: bool,
     ) {
         let manager = self;
         let finished_at_ms = unix_now_ms();
+        let output_tail = take_tail_chars(&raw_output, MAX_OUTPUT_TAIL_CHARS);
+        let tool_label = if job_id_task.starts_with("agent_") {
+            "ask_agent_bg"
+        } else {
+            "async_exec"
+        };
+        let saved_ref = if should_callback && !raw_output.trim().is_empty() {
+            let turn_bucket = if ctx.origin_turn_id.trim().is_empty() {
+                job_id_task.clone()
+            } else {
+                format!("{}_{}", ctx.origin_turn_id.trim(), job_id_task)
+            };
+            crate::tool_output_store::save_dynamic_tool_output(
+                assistant.hub_home(),
+                &turn_bucket,
+                0,
+                0,
+                tool_label,
+                &format!("job {job_id_task}"),
+                &raw_output,
+                final_status == AsyncJobStatus::Completed,
+            )
+        } else {
+            None
+        };
+        let saved_path_opt = saved_ref.as_ref().map(|r| r.path.clone());
         let updated_pair = {
             if let Ok(mut guard) = manager.jobs.lock() {
                 if let Some(entry) = guard.get_mut(&job_id_task) {
@@ -966,10 +1001,12 @@ impl AsyncExecManager {
                     }
                     entry.record.status = final_status;
                     entry.record.exit_code = exit_code;
-                    entry.record.output_tail = output_tail.clone();
+                    entry.record.output_tail = output_tail;
+                    entry.record.output_file_path = saved_path_opt;
                     entry.record.finished_at_ms = Some(finished_at_ms);
                     entry.record.elapsed_ms = Some(elapsed_ms);
                     entry.cancel_tx = None;
+                    entry.saved_output_ref = saved_ref;
                     Some((entry.record.clone(), entry.continuation.clone()))
                 } else {
                     None
@@ -1052,6 +1089,7 @@ impl AsyncExecManager {
 
             // Gom toàn bộ job đã hoàn tất chưa dispatch trong cùng nhóm `origin_turn_id`.
             let mut batch_records = Vec::new();
+            let mut batch_saved_refs = Vec::new();
             let mut best_continuation = TaskContinuationContext {
                 origin_turn_id: origin.clone(),
                 ..TaskContinuationContext::default()
@@ -1060,6 +1098,9 @@ impl AsyncExecManager {
                 if let Some(entry) = guard.get_mut(id) {
                     entry.callback_dispatched = true;
                     batch_records.push(entry.record.clone());
+                    if let Some(sr) = entry.saved_output_ref.clone() {
+                        batch_saved_refs.push(sr);
+                    }
                     if best_continuation.original_goal.trim().is_empty()
                         && !entry.continuation.original_goal.trim().is_empty()
                     {
@@ -1088,10 +1129,18 @@ impl AsyncExecManager {
             if batch_records.is_empty() {
                 return;
             }
-            Some((origin, batch_records, still_running_jobs, best_continuation))
+            Some((
+                origin,
+                batch_records,
+                batch_saved_refs,
+                still_running_jobs,
+                best_continuation,
+            ))
         };
 
-        let Some((origin, batch_records, still_running_jobs, continuation)) = dispatch_plan else {
+        let Some((origin, batch_records, batch_saved_refs, still_running_jobs, continuation)) =
+            dispatch_plan
+        else {
             return;
         };
 
@@ -1165,6 +1214,7 @@ impl AsyncExecManager {
                     origin_turn_id: origin_turn_opt,
                     origin_message_id: continuation.origin_message_id,
                     async_job_ids: dispatched_job_ids.clone(),
+                    seed_saved_tool_outputs: batch_saved_refs,
                     ..AssistantChatOptions::default()
                 },
             )
@@ -1236,16 +1286,25 @@ fn build_async_callback_prompt(
         } else {
             take_tail_chars(&rec.output_tail, per_job_budget)
         };
+        let full_file_note = rec
+            .output_file_path
+            .as_deref()
+            .map(|p| {
+                format!(
+                    "\n- Bản đầy đủ đã lưu tạm (dùng `read_file` nếu cần xem phần bị cắt): `{p}`"
+                )
+            })
+            .unwrap_or_default();
         if rec.id.starts_with("agent_") {
             sections.push(format!(
-                "### Chuyên gia nền `{}`{purpose_part}\nTác vụ: `{}`\nTrạng thái: `{}` | Thời gian: `{elapsed_sec}`\nBáo cáo:\n{shown_output}",
+                "### Chuyên gia nền `{}`{purpose_part}\nTác vụ: `{}`\nTrạng thái: `{}` | Thời gian: `{elapsed_sec}`{full_file_note}\nBáo cáo:\n{shown_output}",
                 rec.id,
                 rec.cmd,
                 rec.status.as_label()
             ));
         } else {
             sections.push(format!(
-                "### Job `{}`{purpose_part}\nLệnh: `{}`\nTrạng thái: `{}` | Mã thoát: `{exit_label}` | Thời gian: `{elapsed_sec}`\nOutput cuối:\n{shown_output}",
+                "### Job `{}`{purpose_part}\nLệnh: `{}`\nTrạng thái: `{}` | Mã thoát: `{exit_label}` | Thời gian: `{elapsed_sec}`{full_file_note}\nOutput cuối:\n{shown_output}",
                 rec.id,
                 rec.cmd,
                 rec.status.as_label()
@@ -1331,16 +1390,15 @@ fn resolve_safe_workdir(raw: Option<&str>, fallback: &Path) -> Result<PathBuf, S
     Ok(candidate)
 }
 
-fn format_combined_output(stdout: &str, stderr: &str) -> String {
+fn join_raw_stdout_stderr(stdout: &str, stderr: &str) -> String {
     let out = stdout.trim();
     let err = stderr.trim();
-    let joined = match (out.is_empty(), err.is_empty()) {
+    match (out.is_empty(), err.is_empty()) {
         (true, true) => String::new(),
         (false, true) => out.to_string(),
         (true, false) => format!("[stderr]\n{err}"),
         (false, false) => format!("{out}\n\n[stderr]\n{err}"),
-    };
-    take_tail_chars(&joined, MAX_OUTPUT_TAIL_CHARS)
+    }
 }
 
 fn take_tail_chars(text: &str, max_chars: usize) -> String {
@@ -1911,6 +1969,7 @@ mod tests {
             pid: None,
             exit_code: Some(0),
             output_tail: "Fetched 11 diagram images".into(),
+            output_file_path: None,
             started_at_ms: 1000,
             finished_at_ms: Some(4500),
             elapsed_ms: Some(3500),
@@ -2000,6 +2059,97 @@ mod tests {
                 &serde_json::json!({ "action": "cancel", "job_id": job_id }),
             )
             .await;
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn async_job_saves_full_output_to_tier_b_store_and_references_it_in_callback_prompt() {
+        let tmp = std::env::temp_dir().join(format!("codex-hub-async-tb-{}", Uuid::new_v4()));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let prompts = Arc::new(Mutex::new(Vec::new()));
+        let efforts = Arc::new(Mutex::new(Vec::new()));
+        let svc = make_test_assistant(&tmp, calls, prompts, efforts);
+        let workdir = tmp.join("ws");
+        fs::create_dir_all(&workdir).expect("ws");
+        let tid = "assistant:desk_async_tb";
+        let ctx = AsyncJobContext {
+            thread_id: tid.into(),
+            workspace: workdir,
+            allow_exec: true,
+            model: Some("gemini/auto".into()),
+            reasoning_effort: None,
+            origin_turn_id: "origin_tb_1".into(),
+            original_goal: "Chạy lệnh in log dài".into(),
+            active_steps: Vec::new(),
+            default_delivery_chat_id: None,
+            default_delivery_topic_id: None,
+        };
+        let long_out = format!("HEAD_MARKER\n{}\nTAIL_MARKER", "L".repeat(8_000));
+        let job_id = "job_tb01".to_string();
+        let rec = AsyncJobRecord {
+            id: job_id.clone(),
+            thread_id: tid.into(),
+            origin_turn_id: "origin_tb_1".into(),
+            purpose: Some("Test log dài".into()),
+            cmd: "echo long".into(),
+            workdir: tmp.display().to_string(),
+            pid: None,
+            status: AsyncJobStatus::Running,
+            exit_code: None,
+            output_tail: String::new(),
+            output_file_path: None,
+            notify_each: false,
+            started_at_ms: unix_now_ms(),
+            finished_at_ms: None,
+            elapsed_ms: None,
+            timeout_secs: 60,
+        };
+        let cont = TaskContinuationContext {
+            origin_turn_id: "origin_tb_1".into(),
+            original_goal: "Chạy lệnh in log dài".into(),
+            checklist_steps: Vec::new(),
+            reasoning_effort: None,
+            origin_message_id: None,
+        };
+        svc.async_jobs().jobs.lock().expect("lock").insert(
+            job_id.clone(),
+            ManagedJob {
+                record: rec,
+                continuation: cont.clone(),
+                callback_dispatched: false,
+                cancel_tx: None,
+                saved_output_ref: None,
+            },
+        );
+
+        svc.async_jobs()
+            .clone()
+            .finalize_and_dispatch_callback(
+                svc.clone(),
+                ctx.clone(),
+                job_id.clone(),
+                ctx.workspace.clone(),
+                AsyncJobStatus::Completed,
+                Some(0),
+                long_out,
+                150,
+                true,
+            )
+            .await;
+
+        let jobs = svc.async_jobs().list(Some(tid));
+        let done = jobs.iter().find(|j| j.id == job_id).expect("found");
+        let saved_path = done
+            .output_file_path
+            .as_deref()
+            .expect("expected output_file_path");
+        let disk_content = fs::read_to_string(saved_path).expect("read saved output");
+        assert!(disk_content.contains("HEAD_MARKER"));
+        assert!(disk_content.contains("TAIL_MARKER"));
+
+        let prompt = build_async_callback_prompt(std::slice::from_ref(done), &[], &cont, true);
+        assert!(prompt.contains("Bản đầy đủ đã lưu tạm"));
+        assert!(prompt.contains(saved_path));
         let _ = fs::remove_dir_all(&tmp);
     }
 }
