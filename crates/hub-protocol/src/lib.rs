@@ -5,6 +5,7 @@ pub mod assistant_catalog;
 pub mod assistant_prompt;
 pub mod assistant_templates;
 pub mod canned_refusal;
+pub mod long_prompt;
 pub mod markdown;
 pub mod normalizer;
 pub mod parser;
@@ -39,6 +40,10 @@ pub use assistant_templates::{
     ASSISTANT_TOOL_RESULT_HEADER, ASSISTANT_TOOL_TURN_ANCHOR, ASSISTANT_USER_INPUT_HEADER,
 };
 pub use canned_refusal::{is_bridge_capability_refusal, is_web_canned_refusal};
+pub use long_prompt::{
+    build_long_prompt_attachment, count_non_image_documents, LongPromptAttachmentKind,
+    LongPromptAttachmentPackage,
+};
 pub use markdown::html_to_clean_markdown;
 pub use normalizer::CodexPayloadNormalizer;
 pub use parser::{

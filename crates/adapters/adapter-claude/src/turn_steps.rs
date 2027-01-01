@@ -20,8 +20,13 @@ use hub_core::{
     AcquiredSurfaceDescriptor, HubError, ProviderId, TurnExecutionPhase, TurnPhaseSink,
     TurnTimingBreakdown, WebTextTurnInput, WebTextTurnOutput,
 };
-use hub_protocol::html_to_clean_markdown;
+use hub_protocol::{
+    build_long_prompt_attachment, count_non_image_documents, html_to_clean_markdown,
+};
 use std::time::{Duration, Instant};
+
+const CLAUDE_LONG_PROMPT_ATTACH_THRESHOLD_CHARS: usize = 24_000;
+const CLAUDE_MAX_DOCUMENT_ATTACHMENTS: usize = 2;
 
 pub(crate) struct ClaudeTurnContext<'a> {
     pub adapter: &'a ClaudeAdapter,
@@ -185,6 +190,7 @@ pub(crate) async fn attach_documents_step(
 ) -> String {
     ctx.notify_phase(TurnExecutionPhase::Submitting);
     let mut prompt_to_send = input.prompt.clone();
+    let mut non_image_docs_attached = 0usize;
     if !input.documents.is_empty() {
         let files: Vec<InMemoryFile> = input.documents.iter().map(InMemoryFile::from).collect();
         let attach_res = attach_in_memory_files(
@@ -195,9 +201,61 @@ pub(crate) async fn attach_documents_step(
             Duration::from_secs(10),
         )
         .await;
-        if attach_res.is_err() {
-            if let Some(fallback) = input.fallback_prompt_without_documents.clone() {
-                prompt_to_send = fallback;
+        match attach_res {
+            Ok(n) if n > 0 => {
+                non_image_docs_attached = count_non_image_documents(&input.documents);
+            }
+            _ => {
+                if let Some(fallback) = input.fallback_prompt_without_documents.clone() {
+                    prompt_to_send = fallback;
+                }
+            }
+        }
+    }
+
+    let prompt_chars = prompt_to_send.chars().count();
+    if prompt_chars > CLAUDE_LONG_PROMPT_ATTACH_THRESHOLD_CHARS
+        && non_image_docs_attached < CLAUDE_MAX_DOCUMENT_ATTACHMENTS
+    {
+        let pkg = build_long_prompt_attachment(&prompt_to_send);
+        let files = [InMemoryFile::from(&pkg.document)];
+        match attach_in_memory_files(
+            ctx.session,
+            CLAUDE_FILE_INPUT,
+            &files,
+            FileAttachMode::DataTransfer,
+            Duration::from_secs(10),
+        )
+        .await
+        {
+            Ok(n) if n > 0 => {
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                tracing::info!(
+                    profile_id = %ctx.surface.profile_id,
+                    prompt_chars,
+                    attached_files = n,
+                    file_name = %pkg.document.name,
+                    kind = ?pkg.kind,
+                    "Đã đóng gói prompt dài Claude thành tệp đính kèm"
+                );
+                prompt_to_send = pkg.short_prompt;
+            }
+            Ok(_) => {
+                tracing::warn!(
+                    profile_id = %ctx.surface.profile_id,
+                    prompt_chars,
+                    file_name = %pkg.document.name,
+                    "Claude nhận 0 tệp đính kèm prompt dài; tiếp tục thử chèn trực tiếp"
+                );
+            }
+            Err(err) => {
+                tracing::warn!(
+                    profile_id = %ctx.surface.profile_id,
+                    prompt_chars,
+                    file_name = %pkg.document.name,
+                    error = %err,
+                    "Không đính kèm được tệp prompt dài trên Claude; tiếp tục thử chèn trực tiếp"
+                );
             }
         }
     }

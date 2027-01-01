@@ -6,10 +6,10 @@ use crate::selectors::{
     CHATGPT_ERROR_BANNER, CHATGPT_SEND_BUTTON, CHATGPT_STOP_BUTTON, CHATGPT_USER_MESSAGE,
 };
 use crate::{
-    build_long_prompt_attachment, count_non_image_documents, detect_chatgpt_limit_message,
-    is_chatgpt_auth_url, select_preferred_chatgpt_response, submit_chatgpt_prompt_verified,
-    wait_for_composer, ChatGptAdapter, CHATGPT_LONG_PROMPT_ATTACH_THRESHOLD_CHARS,
-    CHATGPT_MAX_DOCUMENT_ATTACHMENTS, CHATGPT_REACTIVE_ATTACH_MIN_CHARS,
+    detect_chatgpt_limit_message, is_chatgpt_auth_url, select_preferred_chatgpt_response,
+    submit_chatgpt_prompt_verified, wait_for_composer, ChatGptAdapter,
+    CHATGPT_LONG_PROMPT_ATTACH_THRESHOLD_CHARS, CHATGPT_MAX_DOCUMENT_ATTACHMENTS,
+    CHATGPT_REACTIVE_ATTACH_MIN_CHARS,
 };
 use hub_cdp::{
     attach_in_memory_files, clear_salvaged_clipboard, eval_poll_json_object,
@@ -22,7 +22,9 @@ use hub_core::{
     AcquiredSurfaceDescriptor, HubError, ProviderId, TurnExecutionPhase, TurnPhaseSink,
     TurnTimingBreakdown, WebTextTurnInput, WebTextTurnOutput,
 };
-use hub_protocol::html_to_clean_markdown;
+use hub_protocol::{
+    build_long_prompt_attachment, count_non_image_documents, html_to_clean_markdown,
+};
 use std::time::{Duration, Instant};
 
 pub(crate) struct ChatGptTurnContext<'a> {
@@ -331,8 +333,8 @@ pub(crate) async fn attach_documents_step(
     if prompt_chars > CHATGPT_LONG_PROMPT_ATTACH_THRESHOLD_CHARS
         && non_image_docs_attached < CHATGPT_MAX_DOCUMENT_ATTACHMENTS
     {
-        let (long_doc, short_prompt) = build_long_prompt_attachment(&prompt_to_send);
-        let files = [InMemoryFile::from(&long_doc)];
+        let pkg = build_long_prompt_attachment(&prompt_to_send);
+        let files = [InMemoryFile::from(&pkg.document)];
         match attach_chatgpt_files(ctx.session, &files, Duration::from_secs(10)).await {
             Ok(n) if n > 0 => {
                 tokio::time::sleep(Duration::from_millis(400)).await;
@@ -340,24 +342,28 @@ pub(crate) async fn attach_documents_step(
                     profile_id = %ctx.surface.profile_id,
                     prompt_chars,
                     attached_files = n,
-                    "Đã đóng gói prompt dài ChatGPT thành prompt-content.txt"
+                    file_name = %pkg.document.name,
+                    kind = ?pkg.kind,
+                    "Đã đóng gói prompt dài ChatGPT thành tệp đính kèm"
                 );
-                prompt_to_send = short_prompt;
+                prompt_to_send = pkg.short_prompt;
                 attached_long_prompt_file = true;
             }
             Ok(_) => {
                 tracing::warn!(
                     profile_id = %ctx.surface.profile_id,
                     prompt_chars,
-                    "ChatGPT nhận 0 tệp prompt-content.txt; tiếp tục thử chèn trực tiếp"
+                    file_name = %pkg.document.name,
+                    "ChatGPT nhận 0 tệp đính kèm prompt dài; tiếp tục thử chèn trực tiếp"
                 );
             }
             Err(err) => {
                 tracing::warn!(
                     profile_id = %ctx.surface.profile_id,
                     prompt_chars,
+                    file_name = %pkg.document.name,
                     error = %err,
-                    "Không đính kèm được prompt-content.txt trên ChatGPT; tiếp tục thử chèn trực tiếp"
+                    "Không đính kèm được tệp prompt dài trên ChatGPT; tiếp tục thử chèn trực tiếp"
                 );
             }
         }
@@ -456,11 +462,14 @@ pub(crate) async fn compose_and_submit_step(
             return Err(insert_err);
         }
 
+        let pkg = build_long_prompt_attachment(prompt_to_send);
         tracing::warn!(
             profile_id = %ctx.surface.profile_id,
             prompt_chars,
+            file_name = %pkg.document.name,
+            kind = ?pkg.kind,
             error = %insert_err,
-            "Chèn prompt dài vào composer ChatGPT lỗi/timeout; chuyển sang đính kèm prompt-content.txt"
+            "Chèn prompt dài vào composer ChatGPT lỗi/timeout; chuyển sang đính kèm tệp"
         );
         let _ = driver
             .focus_selector(ctx.session, CHATGPT_COMPOSER, Duration::from_secs(5))
@@ -469,8 +478,7 @@ pub(crate) async fn compose_and_submit_step(
             .session
             .select_all_and_delete(Duration::from_secs(5))
             .await;
-        let (long_doc, short_prompt) = build_long_prompt_attachment(prompt_to_send);
-        let files = [InMemoryFile::from(&long_doc)];
+        let files = [InMemoryFile::from(&pkg.document)];
         match attach_chatgpt_files(ctx.session, &files, Duration::from_secs(10)).await {
             Ok(n) if n > 0 => {
                 tokio::time::sleep(Duration::from_millis(400)).await;
@@ -478,7 +486,7 @@ pub(crate) async fn compose_and_submit_step(
                     .insert_text(
                         ctx.session,
                         CHATGPT_COMPOSER,
-                        &short_prompt,
+                        &pkg.short_prompt,
                         InsertTextOptions::default(),
                         Duration::from_secs(10),
                     )

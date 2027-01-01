@@ -12,10 +12,9 @@ use crate::url::{
     read_current_url,
 };
 use crate::{
-    build_long_prompt_attachment, count_non_image_documents, submit_text_prompt, wait_for_composer,
-    wait_for_composer_idle, GeminiAdapter, GEMINI_COMPOSER_HARD_LIMIT_CHARS,
-    GEMINI_LONG_PROMPT_ATTACH_THRESHOLD_CHARS, GEMINI_MAX_DOCUMENT_ATTACHMENTS,
-    GEMINI_REACTIVE_ATTACH_MIN_CHARS,
+    submit_text_prompt, wait_for_composer, wait_for_composer_idle, GeminiAdapter,
+    GEMINI_COMPOSER_HARD_LIMIT_CHARS, GEMINI_LONG_PROMPT_ATTACH_THRESHOLD_CHARS,
+    GEMINI_MAX_DOCUMENT_ATTACHMENTS, GEMINI_REACTIVE_ATTACH_MIN_CHARS,
 };
 use hub_cdp::{
     install_clipboard_salvage, CdpPageSession, GenerationNetworkTracker, HumanInteractionDriver,
@@ -25,6 +24,7 @@ use hub_core::{
     AcquiredSurfaceDescriptor, HubError, ProviderId, TurnExecutionPhase, TurnPhaseSink,
     TurnTimingBreakdown, WebTextTurnInput, WebTextTurnOutput,
 };
+use hub_protocol::{build_long_prompt_attachment, count_non_image_documents};
 use std::time::{Duration, Instant};
 
 pub(crate) struct GeminiTurnContext<'a> {
@@ -141,40 +141,50 @@ pub(crate) async fn attach_and_prepare_prompt_step(
         }
     }
 
-    // Chỉ chủ động đóng gói thành tệp `prompt-content.txt` khi prompt vượt ngưỡng an toàn (> 28k ký tự),
+    // Chỉ chủ động đóng gói thành tệp đính kèm dùng chung khi prompt vượt ngưỡng an toàn (> 28k ký tự),
     // tránh đính kèm file tràn lan cho mọi lượt Turn 1 bình thường (vốn dài 14k–22k ký tự).
     if prompt_to_send.chars().count() > GEMINI_LONG_PROMPT_ATTACH_THRESHOLD_CHARS
         && non_image_docs_attached < GEMINI_MAX_DOCUMENT_ATTACHMENTS
     {
         let prompt_chars = prompt_to_send.chars().count();
-        let (long_doc, short_prompt) = build_long_prompt_attachment(&prompt_to_send);
-        match attach_required_document(ctx.session, driver, &long_doc).await {
+        let pkg = build_long_prompt_attachment(&prompt_to_send);
+        let file_name = pkg.document.name.clone();
+        match attach_required_document(ctx.session, driver, &pkg.document).await {
             Ok(n) if n > 0 => {
-                prompt_to_send = short_prompt;
+                tracing::info!(
+                    prompt_chars,
+                    attached_files = n,
+                    file_name = %file_name,
+                    kind = ?pkg.kind,
+                    "Đã đóng gói prompt dài Gemini thành tệp đính kèm"
+                );
+                prompt_to_send = pkg.short_prompt;
                 attached_long_prompt_file = true;
                 non_image_docs_attached += n;
             }
             Ok(_) if prompt_chars > GEMINI_COMPOSER_HARD_LIMIT_CHARS => {
                 return Err(HubError::Upstream(format!(
-                    "Prompt quá dài ({prompt_chars} ký tự, vượt giới hạn ~32.000 ký tự của ô nhập Gemini) và không thể đính kèm tệp prompt-content.txt (0 tệp được nhận)."
+                    "Prompt quá dài ({prompt_chars} ký tự, vượt giới hạn ~32.000 ký tự của ô nhập Gemini) và không thể đính kèm tệp {file_name} (0 tệp được nhận)."
                 )));
             }
             Err(upload_err) if prompt_chars > GEMINI_COMPOSER_HARD_LIMIT_CHARS => {
                 return Err(HubError::Upstream(format!(
-                    "Prompt quá dài ({prompt_chars} ký tự, vượt giới hạn ~32.000 ký tự của ô nhập Gemini) và không thể đính kèm tệp prompt-content.txt: {upload_err}"
+                    "Prompt quá dài ({prompt_chars} ký tự, vượt giới hạn ~32.000 ký tự của ô nhập Gemini) và không thể đính kèm tệp {file_name}: {upload_err}"
                 )));
             }
             Err(upload_err) => {
                 tracing::warn!(
                     error = %upload_err,
                     prompt_chars,
-                    "Không đính kèm được prompt-content.txt; tiếp tục thử chèn trực tiếp vào ô nhập Gemini"
+                    file_name = %file_name,
+                    "Không đính kèm được tệp prompt dài; tiếp tục thử chèn trực tiếp vào ô nhập Gemini"
                 );
             }
             Ok(_) => {
                 tracing::warn!(
                     prompt_chars,
-                    "Gemini nhận 0 tệp prompt-content.txt; tiếp tục thử chèn trực tiếp vào ô nhập Gemini"
+                    file_name = %file_name,
+                    "Gemini nhận 0 tệp prompt dài; tiếp tục thử chèn trực tiếp vào ô nhập Gemini"
                 );
             }
         }
@@ -211,19 +221,21 @@ pub(crate) async fn compose_and_submit_step(
         if !should_reactive_attach {
             return Err(err);
         }
+        let pkg = build_long_prompt_attachment(prompt_to_send);
         tracing::warn!(
             error = %err,
             prompt_chars = prompt_to_send.chars().count(),
-            "Composer Gemini cắt cụt prompt dài; chuyển sang đính kèm prompt-content.txt"
+            file_name = %pkg.document.name,
+            kind = ?pkg.kind,
+            "Composer Gemini cắt cụt prompt dài; chuyển sang đính kèm tệp"
         );
-        let (long_doc, short_prompt) = build_long_prompt_attachment(prompt_to_send);
-        match attach_required_document(ctx.session, driver, &long_doc).await {
+        match attach_required_document(ctx.session, driver, &pkg.document).await {
             Ok(n) if n > 0 => {
                 driver
                     .insert_text(
                         ctx.session,
                         GEMINI_COMPOSER,
-                        &short_prompt,
+                        &pkg.short_prompt,
                         InsertTextOptions::default(),
                         Duration::from_secs(20),
                     )

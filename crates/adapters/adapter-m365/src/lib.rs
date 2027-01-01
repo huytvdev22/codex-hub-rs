@@ -1097,12 +1097,41 @@ impl WebTextTurnProvider for M365CopilotAdapter {
 
         let mut prompt_to_send = input.prompt.clone();
         notify_phase(TurnExecutionPhase::Submitting);
+        let mut non_image_docs_attached = 0usize;
         if !input.documents.is_empty() {
             let files: Vec<InMemoryFile> = input.documents.iter().map(InMemoryFile::from).collect();
-            if attach_files_via_plus_menu(&session, &files).await.is_err() {
-                if let Some(fallback) = input.fallback_prompt_without_documents.clone() {
-                    prompt_to_send = fallback;
-                }
+            if attach_files_via_plus_menu(&session, &files).await.is_ok() {
+                non_image_docs_attached = hub_protocol::count_non_image_documents(&input.documents);
+            } else if let Some(fallback) = input.fallback_prompt_without_documents.clone() {
+                prompt_to_send = fallback;
+            }
+        }
+
+        const M365_LONG_PROMPT_ATTACH_THRESHOLD_CHARS: usize = 24_000;
+        const M365_MAX_DOCUMENT_ATTACHMENTS: usize = 2;
+        let prompt_chars = prompt_to_send.chars().count();
+        if prompt_chars > M365_LONG_PROMPT_ATTACH_THRESHOLD_CHARS
+            && non_image_docs_attached < M365_MAX_DOCUMENT_ATTACHMENTS
+        {
+            let pkg = hub_protocol::build_long_prompt_attachment(&prompt_to_send);
+            let files = [InMemoryFile::from(&pkg.document)];
+            if attach_files_via_plus_menu(&session, &files).await.is_ok() {
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                tracing::info!(
+                    profile_id = %surface.profile_id,
+                    prompt_chars,
+                    file_name = %pkg.document.name,
+                    kind = ?pkg.kind,
+                    "Đã đóng gói prompt dài M365 thành tệp đính kèm"
+                );
+                prompt_to_send = pkg.short_prompt;
+            } else {
+                tracing::warn!(
+                    profile_id = %surface.profile_id,
+                    prompt_chars,
+                    file_name = %pkg.document.name,
+                    "Không đính kèm được tệp prompt dài trên M365; tiếp tục thử chèn trực tiếp"
+                );
             }
         }
 
