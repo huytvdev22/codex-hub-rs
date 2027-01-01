@@ -3,11 +3,12 @@
 use crate::model_discovery;
 use crate::selectors::{
     CLAUDE_ACTION_BAR_COPY, CLAUDE_ASSISTANT_MESSAGE, CLAUDE_ASSISTANT_STREAMING, CLAUDE_COMPOSER,
-    CLAUDE_FILE_INPUT, CLAUDE_NOTICES, CLAUDE_STOP_BUTTON, CLAUDE_USER_MESSAGE,
+    CLAUDE_FILE_INPUT, CLAUDE_STOP_BUTTON, CLAUDE_USER_MESSAGE,
 };
 use crate::{
-    detect_claude_limit_notice, is_claude_auth_url, select_claude_effort_level,
-    submit_claude_prompt_verified, wait_for_composer, ClaudeAdapter,
+    check_claude_limit_on_session, clean_claude_limit_summary, detect_claude_limit_notice,
+    extract_claude_reset_hint, is_claude_auth_url, js_claude_limit_probe_helpers,
+    select_claude_effort_level, submit_claude_prompt_verified, wait_for_composer, ClaudeAdapter,
 };
 use hub_cdp::{
     attach_in_memory_files, clear_salvaged_clipboard, eval_poll_json_object,
@@ -148,7 +149,8 @@ pub(crate) async fn verify_cloudflare_and_wait_composer(
         &ctx.surface.profile_id,
         Duration::from_secs(15),
     )
-    .await
+    .await?;
+    check_claude_limit_on_session(ctx.session, &ctx.surface.profile_id).await
 }
 
 pub(crate) async fn install_salvage_step(ctx: &ClaudeTurnContext<'_>) {
@@ -358,11 +360,10 @@ pub(crate) async fn poll_and_extract_step(
         serde_json::to_string(CLAUDE_ASSISTANT_STREAMING).unwrap_or_else(|_| "\"\"".to_string());
     let stop_sel_json =
         serde_json::to_string(CLAUDE_STOP_BUTTON).unwrap_or_else(|_| "\"\"".to_string());
-    let notice_sel_json =
-        serde_json::to_string(CLAUDE_NOTICES).unwrap_or_else(|_| "\"\"".to_string());
     let copy_sel_json =
         serde_json::to_string(CLAUDE_ACTION_BAR_COPY).unwrap_or_else(|_| "\"\"".to_string());
     let helpers = js_claude_assistant_dom_helpers(&msg_sel_json);
+    let limit_helpers = js_claude_limit_probe_helpers();
     let poll_config = {
         let mut cfg = DomPollConfig::new(
             "Claude",
@@ -377,10 +378,10 @@ pub(crate) async fn poll_and_extract_step(
 
     let raw_html = poll_dom_response(ctx.session, poll_config, |hints| {
         let helpers = helpers.as_str();
+        let limit_helpers = limit_helpers.as_str();
         let user_sel_json = user_sel_json.as_str();
         let stream_sel_json = stream_sel_json.as_str();
         let stop_sel_json = stop_sel_json.as_str();
-        let notice_sel_json = notice_sel_json.as_str();
         let copy_sel_json = copy_sel_json.as_str();
         async move {
             let should_scroll =
@@ -388,6 +389,7 @@ pub(crate) async fn poll_and_extract_step(
             let poll_js = format!(
                 r#"(() => {{
                     {helpers}
+                    {limit_helpers}
                     const isVis = (el) => {{
                         if (!el || !el.isConnected) return false;
                         const r = el.getBoundingClientRect();
@@ -399,8 +401,9 @@ pub(crate) async fn poll_and_extract_step(
                     const stopVisible = Array.from(document.querySelectorAll({stop_sel_json})).some(isVis);
                     const streamVisible = Array.from(document.querySelectorAll({stream_sel_json})).some(isVis);
                     const streaming = stopVisible || streamVisible;
-                    const notice = document.querySelector({notice_sel_json});
-                    const noticeText = notice ? (notice.innerText || notice.textContent || '').trim() : '';
+                    const limitProbe = __codexClaudeProbeLimit();
+                    const limitBlocked = Boolean(limitProbe && limitProbe.blocked);
+                    const limitText = String((limitProbe && limitProbe.text) || '');
                     if (!a.last) {{
                         return {{
                             count: a.count,
@@ -414,7 +417,8 @@ pub(crate) async fn poll_and_extract_step(
                             hasCopy: false,
                             html: '',
                             len: 0,
-                            noticeText
+                            limitBlocked,
+                            limitText
                         }};
                     }}
                     const hasCopy = Array.from((a.turnContainer || document).querySelectorAll({copy_sel_json})).some(isVis);
@@ -434,7 +438,8 @@ pub(crate) async fn poll_and_extract_step(
                         hasCopy,
                         html: a.last.innerHTML || '',
                         len: a.len,
-                        noticeText
+                        limitBlocked,
+                        limitText
                     }};
                 }})()"#
             );
@@ -448,13 +453,26 @@ pub(crate) async fn poll_and_extract_step(
                         return DomPollProbeOutcome::TransientError(err);
                     }
                 };
-            let notice_text = val.get("noticeText").and_then(|v| v.as_str()).unwrap_or("");
-            if let Some(limit_msg) = detect_claude_limit_notice(notice_text) {
+            let limit_blocked = val
+                .get("limitBlocked")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let limit_text = val.get("limitText").and_then(|v| v.as_str()).unwrap_or("");
+            if limit_blocked || detect_claude_limit_notice(limit_text).is_some() {
+                let clean = detect_claude_limit_notice(limit_text).unwrap_or_else(|| {
+                    let c = clean_claude_limit_summary(limit_text);
+                    if c.is_empty() {
+                        "Đã chạm giới hạn gửi tin nhắn trên Claude".to_string()
+                    } else {
+                        c
+                    }
+                });
+                let reset_at = extract_claude_reset_hint(&clean);
                 return DomPollProbeOutcome::FatalError(HubError::QuotaExhausted {
                     provider: ProviderId::Claude,
                     profile_id: ctx.surface.profile_id.clone(),
-                    reset_at: None,
-                    message: limit_msg,
+                    reset_at,
+                    message: clean,
                 });
             }
             let count = val.get("count").and_then(|v| v.as_u64()).unwrap_or(0) as usize;

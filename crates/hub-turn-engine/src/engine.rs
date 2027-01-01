@@ -2371,11 +2371,14 @@ impl WebTurnEngine {
         };
 
         let checked_at = unix_now_ms();
-        let reset_at_ms = snap.reset_at_ms.or_else(|| {
-            snap.reset_at
-                .as_deref()
-                .and_then(|s| hub_browser_host::parse_quota_reset_at_ms(s, checked_at))
-        });
+        let reset_at_ms = snap
+            .reset_at_ms
+            .or_else(|| {
+                snap.reset_at
+                    .as_deref()
+                    .and_then(|s| hub_browser_host::parse_quota_reset_at_ms(s, checked_at))
+            })
+            .or_else(|| hub_browser_host::parse_quota_reset_at_ms(&snap.summary, checked_at));
         let new_status = hub_browser_host::classify_limit_status_with_buckets(
             snap.exhausted,
             &snap.summary,
@@ -2385,7 +2388,7 @@ impl WebTurnEngine {
             .buckets
             .iter()
             .any(|b| b.percent_used.is_some_and(|p| p >= 100) || b.severity == "exhausted");
-        let prev_cooldowns: std::collections::BTreeMap<String, u64> =
+        let mut prev_cooldowns: std::collections::BTreeMap<String, u64> =
             if force && new_status == LimitStatus::Ok && !has_exhausted_bucket {
                 std::collections::BTreeMap::new()
             } else {
@@ -2401,17 +2404,35 @@ impl WebTurnEngine {
                     })
                     .unwrap_or_default()
             };
+        let mut buckets = snap.buckets.clone();
+        let effective_reset_at_ms = if new_status == LimitStatus::Exhausted || has_exhausted_bucket
+        {
+            let until_ms = reset_at_ms
+                .filter(|&ts| ts > checked_at)
+                .unwrap_or(checked_at.saturating_add(hub_browser_host::DEFAULT_QUOTA_COOLDOWN_MS));
+            prev_cooldowns.insert("*".to_string(), until_ms);
+            for bucket in &mut buckets {
+                if (bucket.severity == "exhausted" || bucket.percent_used.is_some_and(|p| p >= 100))
+                    && bucket.reset_at_ms.is_none()
+                {
+                    bucket.reset_at_ms = Some(until_ms);
+                }
+            }
+            Some(until_ms)
+        } else {
+            reset_at_ms
+        };
 
         let record = ProfileLimitRecord {
             provider,
             profile_id: selected_profile,
             status: new_status,
             plan_name: snap.plan_name.clone(),
-            reset_at_ms,
+            reset_at_ms: effective_reset_at_ms,
             summary: snap.summary.clone(),
             checked_at_ms: checked_at,
             model_cooldowns: prev_cooldowns,
-            buckets: snap.buckets.clone(),
+            buckets,
             source_url: snap.source_url.clone(),
             source_kind: snap.source_kind.clone(),
             scope_note: snap.scope_note.clone(),
@@ -5989,6 +6010,103 @@ mod tests {
             .expect("get record")
             .expect("record exists");
         assert_eq!(rec.status, LimitStatus::Blocked);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn claude_exhausted_limit_refresh_records_wildcard_cooldown_and_skips_in_routing() {
+        let tmp =
+            std::env::temp_dir().join(format!("codex-hub-claude-lim-route-{}", Uuid::new_v4()));
+        let profiles = ProfileStore::new(&tmp);
+        for id in ["p1", "p2"] {
+            profiles
+                .create_profile(ProviderId::Claude, id, Some(id))
+                .expect("create");
+            profiles
+                .set_auth_status(
+                    ProviderId::Claude,
+                    id,
+                    hub_browser_host::ProfileAuthStatus::SignedIn,
+                )
+                .expect("signin");
+        }
+
+        struct ExhaustedClaudeLimit;
+        #[async_trait::async_trait]
+        impl UsageLimitProvider for ExhaustedClaudeLimit {
+            async fn check_usage_limit(
+                &self,
+                surface: &hub_core::AcquiredSurfaceDescriptor,
+            ) -> Result<ProfileUsageSnapshot, HubError> {
+                Ok(ProfileUsageSnapshot {
+                    provider: ProviderId::Claude,
+                    profile_id: surface.profile_id.clone(),
+                    plan_name: Some("Claude Web".into()),
+                    exhausted: true,
+                    reset_at: Some("until tomorrow at 3:50 AM".into()),
+                    summary: "You are out of free messages until tomorrow at 3:50 AM".into(),
+                    reset_at_ms: None,
+                    buckets: vec![hub_core::UsageLimitBucket {
+                        id: "claude_usage".into(),
+                        label: "Claude usage limit".into(),
+                        percent_used: Some(100),
+                        used_text: Some("100% used".into()),
+                        remaining_text: Some("0% left".into()),
+                        reset_at_ms: None,
+                        reset_text: Some("until tomorrow at 3:50 AM".into()),
+                        severity: "exhausted".into(),
+                    }],
+                    source_url: Some("https://claude.ai/new".into()),
+                    source_kind: Some("dom".into()),
+                    scope_note: None,
+                    provider_updated_text: None,
+                    last_error: None,
+                })
+            }
+        }
+
+        let limits = LimitStore::new(&tmp);
+        let failover =
+            ProfileFailoverCoordinator::new(profiles, limits.clone(), FailoverSettings::default());
+        let engine = WebTurnEngine::new(
+            Arc::new(DummyHost),
+            failover.clone(),
+            limits.clone(),
+            ModelCatalogStore::new(&tmp),
+            TelemetryStore::new(&tmp),
+            TurnEngineConfig::default(),
+        );
+        engine.register_usage_limit(ProviderId::Claude, Arc::new(ExhaustedClaudeLimit));
+
+        let now_before = unix_now_ms();
+        engine
+            .refresh_limits_with_options(ProviderId::Claude, Some("p1"), true)
+            .await
+            .expect("refresh ok");
+
+        let rec = limits
+            .get_record(ProviderId::Claude, "p1")
+            .expect("get")
+            .expect("exists");
+        assert_eq!(rec.status, LimitStatus::Exhausted);
+        assert!(rec.reset_at_ms.is_some_and(|ts| ts > now_before));
+        assert!(rec
+            .model_cooldowns
+            .get("*")
+            .is_some_and(|&ts| ts > now_before));
+        assert!(rec.buckets[0].reset_at_ms.is_some_and(|ts| ts > now_before));
+
+        let resolution = failover
+            .resolve_initial_profile(
+                ProviderId::Claude,
+                "claude-sonnet-5-6",
+                None,
+                Some("p1"),
+                unix_now_ms(),
+            )
+            .expect("resolve");
+        assert_eq!(resolution.profile_id.as_deref(), Some("p2"));
 
         let _ = fs::remove_dir_all(&tmp);
     }

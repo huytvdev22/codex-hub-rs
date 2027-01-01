@@ -119,25 +119,267 @@ pub(crate) async fn wait_for_existing_conversation_hydrated(
     }
 }
 
+const CLAUDE_LIMIT_MARKERS: &[&str] = &[
+    "out of free messages",
+    "out of messages",
+    "free messages until",
+    "message limit",
+    "usage limit",
+    "session limit",
+    "5-hour limit",
+    "weekly limit",
+    "reached your limit",
+    "limit reached",
+    "hit your limit",
+    "rate limit",
+    "hết hạn mức",
+    "đạt giới hạn",
+    "until ",
+];
+
+fn is_claude_limit_line(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    CLAUDE_LIMIT_MARKERS.iter().any(|m| lower.contains(m))
+}
+
+fn is_claude_upsell_line(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    lower.starts_with("keep chatting now with pro")
+        || lower.starts_with("$20 billed")
+        || lower.starts_with("billed monthly")
+        || lower == "upgrade"
+        || lower == "cancel anytime"
+}
+
+pub fn clean_claude_limit_summary(text: &str) -> String {
+    let filtered: String = text
+        .chars()
+        .filter(|&c| {
+            !('\u{E000}'..='\u{F8FF}').contains(&c)
+                && (!c.is_control() || c == '\n' || c == '\r' || c == '\t')
+        })
+        .collect();
+    let lines: Vec<&str> = filtered
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !is_claude_upsell_line(l))
+        .collect();
+    let picked = lines
+        .iter()
+        .copied()
+        .find(|l| is_claude_limit_line(l))
+        .or_else(|| lines.first().copied())
+        .unwrap_or_else(|| filtered.trim());
+    let single = picked.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = single.chars();
+    let truncated: String = chars.by_ref().take(240).collect();
+    if chars.next().is_some() {
+        format!("{truncated}...")
+    } else {
+        truncated
+    }
+}
+
+pub fn extract_claude_reset_hint(text: &str) -> Option<String> {
+    let limit_line = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .find(|l| is_claude_limit_line(l))
+        .unwrap_or_else(|| text.lines().next().unwrap_or(text).trim());
+    let lower = limit_line.to_ascii_lowercase();
+    for marker in ["until ", "resets ", "at ", "đến ", "lúc "] {
+        if let Some(idx) = lower.find(marker) {
+            let tail = limit_line
+                .get(idx..)?
+                .split('\n')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .trim_end_matches('.');
+            if !tail.is_empty() {
+                return Some(tail.to_string());
+            }
+        }
+    }
+    None
+}
+
 pub fn detect_claude_limit_notice(text: &str) -> Option<String> {
     let trimmed = text.trim();
-    if trimmed.is_empty() || trimmed.len() > 400 {
+    if trimmed.is_empty() || trimmed.len() > 600 {
         return None;
     }
-    let lower = trimmed.to_ascii_lowercase();
-    let markers = [
-        "until ",
-        "message limit",
-        "usage limit",
-        "reached your limit",
-        "limit reached",
-        "rate limit",
-        "hết hạn mức",
-    ];
-    markers
-        .iter()
-        .any(|m| lower.contains(m))
-        .then(|| trimmed.to_string())
+    if is_claude_limit_line(trimmed) {
+        let clean = clean_claude_limit_summary(trimmed);
+        return (!clean.is_empty()).then_some(clean);
+    }
+    None
+}
+
+/// Helper JS dùng chung quét banner hết hạn mức trên Claude Web theo 4 tầng ưu tiên.
+/// Tuyệt đối loại trừ nội dung trong `user-message`, `assistant-message`, `chat-input`, `nav`, `aside`, `header`.
+pub(crate) fn js_claude_limit_probe_helpers() -> String {
+    let notices_json = serde_json::to_string(CLAUDE_NOTICES).unwrap_or_else(|_| "\"\"".to_string());
+    let banner_json =
+        serde_json::to_string(CLAUDE_USAGE_LIMIT_BANNER).unwrap_or_else(|_| "\"\"".to_string());
+    let composer_json =
+        serde_json::to_string(CLAUDE_COMPOSER).unwrap_or_else(|_| "\"\"".to_string());
+    format!(
+        r#"const __codexClaudeProbeLimit = () => {{
+            const isVis = (el) => {{
+                if (!el || !el.isConnected) return false;
+                const r = el.getBoundingClientRect();
+                const st = getComputedStyle(el);
+                return r.width > 0 && r.height > 0 && st.display !== 'none' && st.visibility !== 'hidden';
+            }};
+            const isExcluded = (el) => !el || Boolean(
+                el.closest('[data-testid="user-message"], [data-testid="assistant-message"], [data-testid="chat-input"], nav, aside, header')
+            );
+            const hasMsg = (el) => Boolean(
+                el.querySelector && el.querySelector('[data-testid="user-message"], [data-testid="assistant-message"]')
+            );
+            const hasComposer = (el) => Boolean(
+                el.querySelector && el.querySelector('[data-testid="chat-input"]')
+            );
+            const normText = (el) => String((el && (el.innerText || el.textContent)) || '').trim();
+            const limitRe = /out of free messages|out of messages|free messages until|message limit|usage limit|session limit|5-hour limit|weekly limit|reached your limit|limit reached|hit your limit|rate limit|hết hạn mức|đạt giới hạn/i;
+            const strictLimitRe = /out of free messages|out of messages|free messages until|reached your limit|hit your limit|message limit|usage limit|5-hour limit|weekly limit|hết hạn mức/i;
+
+            // Tầng 1: các vùng notice/alert/banner hiển thị.
+            for (const el of document.querySelectorAll({notices_json})) {{
+                if (!isVis(el) || isExcluded(el) || hasMsg(el)) continue;
+                const txt = normText(el);
+                if (txt.length >= 8 && txt.length <= 600 && (limitRe.test(txt) || /until\s+\S+/i.test(txt))) {{
+                    return {{ blocked: true, text: txt.slice(0, 600) }};
+                }}
+            }}
+
+            // Tầng 2: selector chặn gửi / link from=ratelimit; nếu chỉ là thẻ <a>/icon ngắn thì leo cha lấy trọn câu.
+            // Nếu chưa khớp regex hạn mức thì chỉ ghi cờ `bannerBlocked` để còn chạy tiếp Tầng 3 & 4 lấy đúng nội dung.
+            let bannerBlocked = false;
+            let fallbackBannerText = '';
+            const stripPua = (s) => String(s || '').replace(/[\uE000-\uF8FF]/g, '').trim();
+            for (const el of document.querySelectorAll({banner_json})) {{
+                if (!isVis(el) || isExcluded(el)) continue;
+                let node = el;
+                let bestText = normText(node);
+                if (node.tagName === 'A' || stripPua(bestText).length < 25) {{
+                    let cur = node.parentElement;
+                    for (let depth = 0; depth < 4 && cur; depth++) {{
+                        const tag = (cur.tagName || '').toUpperCase();
+                        if (tag === 'BODY' || tag === 'MAIN' || hasMsg(cur)) break;
+                        const t = normText(cur);
+                        if (t.length > 600) break;
+                        if (stripPua(t).length > stripPua(bestText).length) {{
+                            bestText = t;
+                            node = cur;
+                        }}
+                        if (limitRe.test(bestText)) break;
+                        cur = cur.parentElement;
+                    }}
+                }}
+                if (limitRe.test(bestText)) {{
+                    return {{ blocked: true, text: bestText.slice(0, 600) }};
+                }}
+                bannerBlocked = true;
+                const cleanedFallback = stripPua(bestText).slice(0, 600);
+                if (cleanedFallback.length > fallbackBannerText.length) {{
+                    fallbackBannerText = cleanedFallback;
+                }}
+            }}
+
+            // Tầng 3: quét vùng cha quanh composer (card thông báo phía trên khung nhập).
+            const comp = Array.from(document.querySelectorAll({composer_json})).find(isVis)
+                || document.querySelector({composer_json});
+            if (comp) {{
+                let ancestor = comp.parentElement;
+                for (let depth = 0; depth < 5 && ancestor; depth++) {{
+                    const tag = (ancestor.tagName || '').toUpperCase();
+                    if (tag === 'BODY' || hasMsg(ancestor)) break;
+                    const blocks = ancestor.querySelectorAll('div, p, span, section, [role="status"]');
+                    for (const blk of blocks) {{
+                        if (!isVis(blk) || isExcluded(blk) || hasMsg(blk) || hasComposer(blk)) continue;
+                        const txt = normText(blk);
+                        if (txt.length < 12 || txt.length > 500) continue;
+                        if (limitRe.test(txt)) {{
+                            return {{ blocked: true, text: txt.slice(0, 600) }};
+                        }}
+                    }}
+                    if (tag === 'MAIN') break;
+                    ancestor = ancestor.parentElement;
+                }}
+            }}
+
+            // Tầng 4: fallback trong main cho các cụm giới hạn đặc thù của Claude.
+            const root = document.querySelector('main') || document.body;
+            if (root) {{
+                for (const blk of root.querySelectorAll('div, p, span, section, [role="status"]')) {{
+                    if (!isVis(blk) || isExcluded(blk) || hasMsg(blk) || hasComposer(blk)) continue;
+                    const txt = normText(blk);
+                    if (txt.length < 12 || txt.length > 400) continue;
+                    if (strictLimitRe.test(txt)) {{
+                        return {{ blocked: true, text: txt.slice(0, 600) }};
+                    }}
+                }}
+            }}
+
+            if (bannerBlocked) {{
+                return {{ blocked: true, text: fallbackBannerText }};
+            }}
+            return {{ blocked: false, text: '' }};
+        }};"#
+    )
+}
+
+pub(crate) async fn probe_claude_limit_on_session(session: &CdpPageSession) -> (bool, String) {
+    let helpers = js_claude_limit_probe_helpers();
+    let js = format!(
+        r#"(() => {{
+            {helpers}
+            return __codexClaudeProbeLimit();
+        }})()"#
+    );
+    let val = session
+        .eval_value(&js, Duration::from_secs(3))
+        .await
+        .unwrap_or(serde_json::Value::Null);
+    let blocked = val
+        .get("blocked")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let text = val
+        .get("text")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    (blocked, text)
+}
+
+pub(crate) async fn check_claude_limit_on_session(
+    session: &CdpPageSession,
+    profile_id: &str,
+) -> Result<(), HubError> {
+    let (blocked, raw_text) = probe_claude_limit_on_session(session).await;
+    let parsed = detect_claude_limit_notice(&raw_text);
+    if blocked || parsed.is_some() {
+        let message = parsed.unwrap_or_else(|| {
+            let cleaned = clean_claude_limit_summary(&raw_text);
+            if cleaned.is_empty() {
+                "Đã chạm giới hạn gửi tin nhắn trên Claude".to_string()
+            } else {
+                cleaned
+            }
+        });
+        let reset_at = extract_claude_reset_hint(&message);
+        return Err(HubError::QuotaExhausted {
+            provider: ProviderId::Claude,
+            profile_id: profile_id.to_string(),
+            reset_at,
+            message,
+        });
+    }
+    Ok(())
 }
 
 pub fn detect_claude_cloudflare_challenge(
@@ -248,6 +490,7 @@ pub(crate) async fn wait_for_composer(
                     ),
                 });
             }
+            check_claude_limit_on_session(session, profile_id).await?;
         }
         if Instant::now() >= deadline {
             let (url, title, _, _) = read_claude_page_diag(session).await;
@@ -306,6 +549,7 @@ struct ClaudeSubmitProbe {
     assistant_count: usize,
     user_count: usize,
     send_visible_enabled: bool,
+    limit_blocked: bool,
     limit_text: String,
 }
 
@@ -324,11 +568,10 @@ async fn read_claude_submit_state(session: &CdpPageSession) -> ClaudeSubmitProbe
         serde_json::to_string(CLAUDE_USER_MESSAGE).unwrap_or_else(|_| "\"\"".to_string());
     let chip_json =
         serde_json::to_string(CLAUDE_PASTED_CHIP).unwrap_or_else(|_| "\"\"".to_string());
-    let limit_json =
-        serde_json::to_string(CLAUDE_USAGE_LIMIT_BANNER).unwrap_or_else(|_| "\"\"".to_string());
-    let notices_json = serde_json::to_string(CLAUDE_NOTICES).unwrap_or_else(|_| "\"\"".to_string());
+    let limit_helpers = js_claude_limit_probe_helpers();
     let js = format!(
         r#"(() => {{
+            {limit_helpers}
             const isVis = (el) => {{
                 if (!el || !el.isConnected) return false;
                 const r = el.getBoundingClientRect();
@@ -352,19 +595,7 @@ async fn read_claude_submit_state(session: &CdpPageSession) -> ClaudeSubmitProbe
             );
             const stopVisible = Array.from(document.querySelectorAll({stop_json})).some(isVis);
             const streamingVisible = Boolean(document.querySelector({stream_json}));
-            let limitText = '';
-            const limitEl = document.querySelector({limit_json});
-            if (limitEl) {{
-                limitText = (limitEl.innerText || limitEl.textContent || '').trim().slice(0, 300);
-            }}
-            if (!limitText) {{
-                const noticeTexts = Array.from(document.querySelectorAll({notices_json}))
-                    .filter(isVis)
-                    .map((el) => (el.innerText || el.textContent || '').trim())
-                    .filter(Boolean);
-                const matched = noticeTexts.find((t) => /until |limit|rate limit|hết hạn mức/i.test(t));
-                limitText = (matched || noticeTexts[0] || '').slice(0, 300);
-            }}
+            const limitProbe = __codexClaudeProbeLimit();
             return {{
                 composerTextLen: compTextLen,
                 hasPastedChip,
@@ -373,7 +604,8 @@ async fn read_claude_submit_state(session: &CdpPageSession) -> ClaudeSubmitProbe
                 assistantCount: document.querySelectorAll({assistant_json}).length,
                 userCount: document.querySelectorAll({user_json}).length,
                 sendVisibleEnabled: sendEnabled,
-                limitText
+                limitBlocked: Boolean(limitProbe && limitProbe.blocked),
+                limitText: String((limitProbe && limitProbe.text) || '')
             }};
         }})()"#
     );
@@ -405,6 +637,10 @@ async fn read_claude_submit_state(session: &CdpPageSession) -> ClaudeSubmitProbe
         user_count: val.get("userCount").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
         send_visible_enabled: val
             .get("sendVisibleEnabled")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+        limit_blocked: val
+            .get("limitBlocked")
             .and_then(|v| v.as_bool())
             .unwrap_or(false),
         limit_text: val
@@ -562,15 +798,22 @@ pub(crate) async fn submit_claude_prompt_verified(
             ));
         }
         let state = read_claude_submit_state(session).await;
-        if !state.limit_text.is_empty() {
-            if let Some(limit_msg) = detect_claude_limit_notice(&state.limit_text) {
-                return Err(HubError::QuotaExhausted {
-                    provider: ProviderId::Claude,
-                    profile_id: profile_id.to_string(),
-                    reset_at: None,
-                    message: limit_msg,
-                });
-            }
+        if state.limit_blocked || detect_claude_limit_notice(&state.limit_text).is_some() {
+            let limit_msg = detect_claude_limit_notice(&state.limit_text).unwrap_or_else(|| {
+                let cleaned = clean_claude_limit_summary(&state.limit_text);
+                if cleaned.is_empty() {
+                    "Đã chạm giới hạn gửi tin nhắn trên Claude".to_string()
+                } else {
+                    cleaned
+                }
+            });
+            let reset_at = extract_claude_reset_hint(&limit_msg);
+            return Err(HubError::QuotaExhausted {
+                provider: ProviderId::Claude,
+                profile_id: profile_id.to_string(),
+                reset_at,
+                message: limit_msg,
+            });
         }
         if is_claude_submit_confirmed(
             click_attempted,
@@ -918,70 +1161,97 @@ impl UsageLimitProvider for ClaudeAdapter {
         surface: &AcquiredSurfaceDescriptor,
     ) -> Result<ProfileUsageSnapshot, HubError> {
         let (session, _) = self.get_or_connect_session(surface).await?;
+        let target_url = format!("{}/new", self.base_url());
         let cur_url: String = session
             .eval_json("location.href", Duration::from_secs(3))
             .await
             .unwrap_or_default();
-        if !cur_url.starts_with(self.base_url()) {
-            session
-                .navigate(&format!("{}/new", self.base_url()), Duration::from_secs(20))
-                .await?;
+        if cur_url.trim_end_matches('/') == target_url.trim_end_matches('/') {
+            let _ = session
+                .navigate("about:blank", Duration::from_secs(5))
+                .await;
         }
-        let after_url: String = session
-            .eval_json("location.href", Duration::from_secs(3))
-            .await
-            .unwrap_or_default();
-        if is_claude_auth_url(&after_url) {
-            return Err(HubError::AuthRequired {
-                provider: ProviderId::Claude,
-                profile_id: surface.profile_id.clone(),
-                message: "Phiên Claude chưa đăng nhập hoặc đã hết hạn.".to_string(),
-            });
-        }
-        self.check_cloudflare(&session, &surface.profile_id).await?;
-        let sel_json =
-            serde_json::to_string(CLAUDE_USAGE_LIMIT_BANNER).unwrap_or_else(|_| "\"\"".to_string());
-        let notice_json =
-            serde_json::to_string(CLAUDE_NOTICES).unwrap_or_else(|_| "\"\"".to_string());
-        let text = session
-            .eval_value(
-                &format!(
-                    r#"(() => {{
-                        const blocked = Boolean(document.querySelector({sel_json}));
-                        const n = document.querySelector({notice_json});
-                        return {{ blocked, text: n ? (n.innerText || n.textContent || '').trim() : '' }};
-                    }})()"#
-                ),
-                Duration::from_secs(3),
-            )
-            .await
-            .unwrap_or(serde_json::Value::Null);
-        let blocked = text
-            .get("blocked")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let msg = text.get("text").and_then(|v| v.as_str()).unwrap_or("");
-        let parsed = detect_claude_limit_notice(msg);
-        let exhausted = blocked || parsed.is_some();
-        let summary = parsed.clone().unwrap_or_else(|| {
-            if blocked {
-                "Đã chạm giới hạn gửi tin nhắn".to_string()
-            } else {
-                "Bình thường".to_string()
+        session
+            .navigate(&target_url, Duration::from_secs(20))
+            .await?;
+
+        let composer_sel_json =
+            serde_json::to_string(CLAUDE_COMPOSER).unwrap_or_else(|_| "\"\"".to_string());
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let mut composer_seen_polls = 0u8;
+        let mut blocked_without_text_polls = 0u8;
+        let mut blocked = false;
+        let mut raw_msg = String::new();
+        let mut after_url = String::new();
+
+        while Instant::now() < deadline {
+            after_url = session
+                .eval_json("location.href", Duration::from_secs(3))
+                .await
+                .unwrap_or_default();
+            if is_claude_auth_url(&after_url) {
+                return Err(HubError::AuthRequired {
+                    provider: ProviderId::Claude,
+                    profile_id: surface.profile_id.clone(),
+                    message: "Phiên Claude chưa đăng nhập hoặc đã hết hạn.".to_string(),
+                });
             }
-        });
-        let reset_text = parsed.as_deref().and_then(|s| {
-            let lower = s.to_ascii_lowercase();
-            for marker in ["until ", "resets ", "at ", "đến ", "lúc "] {
-                if let Some(idx) = lower.find(marker) {
-                    let tail = s[idx..].trim().trim_end_matches('.');
-                    if !tail.is_empty() {
-                        return Some(tail.to_string());
-                    }
+            self.check_cloudflare(&session, &surface.profile_id).await?;
+
+            let (lim_blocked, lim_text) = probe_claude_limit_on_session(&session).await;
+            if detect_claude_limit_notice(&lim_text).is_some() {
+                blocked = true;
+                raw_msg = lim_text;
+                break;
+            }
+            if lim_blocked {
+                blocked = true;
+                let cleaned = clean_claude_limit_summary(&lim_text);
+                if !cleaned.is_empty() && raw_msg.is_empty() {
+                    raw_msg = cleaned;
+                }
+                blocked_without_text_polls = blocked_without_text_polls.saturating_add(1);
+                // Chờ tối đa 4 nhịp (~1.2s) để câu "until ..." kịp hydrate khi [data-composer-send-blocked] gắn sớm.
+                if blocked_without_text_polls >= 4 {
+                    break;
                 }
             }
+
+            let composer_visible: bool = session
+                .eval_read_state(&format!(
+                    "(() => {{ const el = document.querySelector({composer_sel_json}); if (!el) return false; const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; }})()"
+                ))
+                .await
+                .unwrap_or(false);
+            if composer_visible {
+                composer_seen_polls = composer_seen_polls.saturating_add(1);
+                // Chờ thêm ~1.8s (6 nhịp x 300ms) để banner rate-limit async của Claude hydrate xong.
+                if composer_seen_polls >= 6 {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+
+        let parsed = detect_claude_limit_notice(&raw_msg);
+        let exhausted = blocked || parsed.is_some();
+        let summary = if exhausted {
+            parsed.unwrap_or_else(|| {
+                let cleaned = clean_claude_limit_summary(&raw_msg);
+                if cleaned.is_empty() {
+                    "Đã chạm giới hạn gửi tin nhắn".to_string()
+                } else {
+                    cleaned
+                }
+            })
+        } else {
+            "Bình thường".to_string()
+        };
+        let reset_text = if exhausted {
+            extract_claude_reset_hint(&summary)
+        } else {
             None
-        });
+        };
         let buckets = if exhausted {
             vec![hub_core::UsageLimitBucket {
                 id: "claude_usage".to_string(),
@@ -1031,6 +1301,30 @@ mod tests {
         );
         assert!(
             detect_claude_limit_notice("You've reached your usage limit until 19:00").is_some()
+        );
+        assert!(detect_claude_limit_notice(
+            "You are out of free messages until tomorrow at 3:50 AM\nKeep chatting now with Pro\n$20 billed monthly · Cancel anytime\nUpgrade"
+        )
+        .is_some());
+        assert_eq!(
+            clean_claude_limit_summary(
+                "You are out of free messages until tomorrow at 3:50 AM\nKeep chatting now with Pro\n$20 billed monthly · Cancel anytime\nUpgrade"
+            ),
+            "You are out of free messages until tomorrow at 3:50 AM"
+        );
+        assert_eq!(
+            extract_claude_reset_hint(
+                "You are out of free messages until tomorrow at 3:50 AM\nKeep chatting now with Pro\nUpgrade"
+            )
+            .as_deref(),
+            Some("until tomorrow at 3:50 AM")
+        );
+        assert_eq!(clean_claude_limit_summary("\u{E001}"), "");
+        assert_eq!(
+            clean_claude_limit_summary(
+                "\u{E001} You are out of free messages until tomorrow at 4:00 AM\u{0007}"
+            ),
+            "You are out of free messages until tomorrow at 4:00 AM"
         );
         assert!(detect_claude_limit_notice("Hello world").is_none());
     }

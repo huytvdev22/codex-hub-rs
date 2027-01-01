@@ -587,6 +587,7 @@ impl LimitStore {
             .or_else(|| parse_quota_reset_at_ms(summary, now_ms).filter(|&ts| ts > now_ms))
             .unwrap_or(now_ms.saturating_add(DEFAULT_QUOTA_COOLDOWN_MS));
         let clean_model = normalize_model_slug(provider, model_slug);
+        let account_wide = is_account_wide_quota_limit(provider, summary);
 
         let record = state
             .entries
@@ -612,6 +613,9 @@ impl LimitStore {
         record.summary = summary.to_string();
         record.checked_at_ms = now_ms;
         record.model_cooldowns.insert(clean_model, until_ms);
+        if account_wide {
+            record.model_cooldowns.insert("*".to_string(), until_ms);
+        }
 
         let cloned = record.clone();
         state.updated_at_ms = now_ms;
@@ -700,6 +704,13 @@ impl LimitStore {
                 return Ok(Some(until_all));
             }
         }
+        if record.status == LimitStatus::Exhausted {
+            if let Some(until) = record.reset_at_ms {
+                if until > now_ms {
+                    return Ok(Some(until));
+                }
+            }
+        }
         Ok(None)
     }
 
@@ -759,6 +770,26 @@ fn entry_key(provider: ProviderId, profile_id: &str) -> String {
         provider.as_slug(),
         profile_id.trim().to_ascii_lowercase()
     )
+}
+
+pub fn is_account_wide_quota_limit(provider: ProviderId, summary: &str) -> bool {
+    if provider == ProviderId::Claude {
+        return true;
+    }
+    let lower = summary.to_ascii_lowercase();
+    [
+        "out of free messages",
+        "out of messages",
+        "free messages until",
+        "message limit",
+        "usage limit",
+        "session limit",
+        "5-hour limit",
+        "weekly limit",
+        "hết hạn mức",
+    ]
+    .iter()
+    .any(|m| lower.contains(m))
 }
 
 pub fn normalize_model_slug(provider: ProviderId, model_slug: &str) -> String {
@@ -1082,6 +1113,53 @@ mod tests {
             .expect("cooldown");
         let expected_min = now_ms + 2 * 3_600_000;
         assert!(rec.reset_at_ms.expect("reset_at_ms") >= expected_min);
+        assert!(rec.model_cooldowns.contains_key("*"));
+        assert!(store
+            .is_model_in_cooldown(ProviderId::Claude, "p1", "claude-opus", now_ms + 1_000)
+            .expect("wildcard cooldown"));
+        assert!(store
+            .is_model_in_cooldown(ProviderId::Claude, "p1", "auto", now_ms + 1_000)
+            .expect("auto cooldown"));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn exhausted_status_with_future_reset_blocks_routing_even_without_model_cooldowns() {
+        let tmp =
+            std::env::temp_dir().join(format!("hub_limits_exhausted_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&tmp).expect("mkdir");
+        let store = LimitStore::new(&tmp);
+        let now_ms = 2_000_000_000u64;
+        store
+            .upsert_record(ProfileLimitRecord {
+                provider: ProviderId::Claude,
+                profile_id: "p1".into(),
+                status: LimitStatus::Exhausted,
+                plan_name: Some("Claude Web".into()),
+                reset_at_ms: Some(now_ms + 3_600_000),
+                summary: "You are out of free messages until tomorrow at 3:50 AM".into(),
+                checked_at_ms: now_ms,
+                model_cooldowns: BTreeMap::new(),
+                buckets: Vec::new(),
+                source_url: None,
+                source_kind: None,
+                scope_note: None,
+                provider_updated_text: None,
+                last_error: None,
+            })
+            .expect("upsert");
+
+        assert!(store
+            .is_model_in_cooldown(ProviderId::Claude, "p1", "claude-sonnet-5-6", now_ms + 100)
+            .expect("blocked before reset"));
+        assert!(!store
+            .is_model_in_cooldown(
+                ProviderId::Claude,
+                "p1",
+                "claude-sonnet-5-6",
+                now_ms + 3_600_001
+            )
+            .expect("unblocked after reset"));
         let _ = fs::remove_dir_all(&tmp);
     }
 }

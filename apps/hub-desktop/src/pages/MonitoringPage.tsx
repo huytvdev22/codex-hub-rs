@@ -163,6 +163,7 @@ export function MonitoringPage({
   const [healthProfiles, setHealthProfiles] = useState<DashboardProfileHealth[]>([]);
   const [limits, setLimits] = useState<LimitItem[]>([]);
   const [profileFilter, setProfileFilter] = useState<ProfileFilter>("all");
+  const [profileProviderFilter, setProfileProviderFilter] = useState<string>("all");
   const [profileQuery, setProfileQuery] = useState("");
   const [usage, setUsage] = useState<UsageResponse | null>(null);
   const [usageCfgOpen, setUsageCfgOpen] = useState(false);
@@ -475,9 +476,20 @@ export function MonitoringPage({
     return { total, ready, warn, active, openTabs, headed, providers };
   }, [unifiedProfiles]);
 
+  const profileProviders = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const row of unifiedProfiles) {
+      counts.set(row.provider, (counts.get(row.provider) ?? 0) + 1);
+    }
+    return Array.from(counts.entries())
+      .map(([provider, count]) => ({ provider, count }))
+      .sort((a, b) => limitProviderLabel(a.provider).localeCompare(limitProviderLabel(b.provider)));
+  }, [unifiedProfiles]);
+
   const filteredProfiles = useMemo(() => {
     const q = profileQuery.trim().toLowerCase();
     return unifiedProfiles.filter((row) => {
+      if (profileProviderFilter !== "all" && row.provider !== profileProviderFilter) return false;
       if (profileFilter === "warn" && !isRowWarn(row)) return false;
       if (profileFilter === "active" && !isRowActive(row)) return false;
       if (!q) return true;
@@ -486,7 +498,7 @@ export function MonitoringPage({
         limitProviderLabel(row.provider).toLowerCase().includes(q)
       );
     });
-  }, [unifiedProfiles, profileFilter, profileQuery]);
+  }, [unifiedProfiles, profileProviderFilter, profileFilter, profileQuery]);
 
   // Performance derived state
   const avg = (fn: (x: PerformanceEntry) => number) => {
@@ -693,6 +705,19 @@ export function MonitoringPage({
                     <span className="models-pill-count">{profileStats.active}</span>
                   </button>
                 </div>
+                <select
+                  className="select mon-filter-select"
+                  aria-label={isVi ? "Lọc theo nhà cung cấp" : "Filter by provider"}
+                  value={profileProviderFilter}
+                  onChange={(e) => setProfileProviderFilter(e.target.value)}
+                >
+                  <option value="all">{isVi ? "Mọi nhà cung cấp" : "All providers"}</option>
+                  {profileProviders.map((item) => (
+                    <option key={item.provider} value={item.provider}>
+                      {limitProviderLabel(item.provider)} ({item.count})
+                    </option>
+                  ))}
+                </select>
                 <div className="mon-search-wrap">
                   <Search size={13} className="mon-search-icon" />
                   <input
@@ -709,17 +734,27 @@ export function MonitoringPage({
                   type="button"
                   className="btn eco-compact-btn"
                   disabled={busy}
-                  onClick={() => void refreshLimits()}
+                  onClick={() =>
+                    void refreshLimits(
+                      profileProviderFilter !== "all" ? profileProviderFilter : undefined,
+                    )
+                  }
                 >
                   <RefreshCw size={12} />
                   <span>
-                    {busyKey === "__all__"
+                    {busyKey === "__all__" ||
+                    (profileProviderFilter !== "all" &&
+                      busyKey === `${profileProviderFilter}::*`)
                       ? isVi
                         ? "Đang quét..."
                         : "Checking..."
-                      : isVi
-                        ? "Quét tất cả"
-                        : "Check all"}
+                      : profileProviderFilter !== "all"
+                        ? isVi
+                          ? `Quét ${limitProviderLabel(profileProviderFilter)}`
+                          : `Check ${limitProviderLabel(profileProviderFilter)}`
+                        : isVi
+                          ? "Quét tất cả"
+                          : "Check all"}
                   </span>
                 </button>
                 {onOpenSettings && (
@@ -758,7 +793,9 @@ export function MonitoringPage({
                   ) : (
                     filteredProfiles.map((row) => {
                       const isRefreshing =
-                        busyKey === `${row.provider}::${row.id}` || busyKey === "__all__";
+                        busyKey === `${row.provider}::${row.id}` ||
+                        busyKey === `${row.provider}::*` ||
+                        busyKey === "__all__";
                       const isHeaded = row.windowMode === "headed";
                       const isSignedOut =
                         row.status === "signed_out" || row.status === "needs_sign_in";
