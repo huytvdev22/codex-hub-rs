@@ -107,6 +107,8 @@ pub struct ProfileFailoverCoordinator {
     quota_cycles: Option<ProfileQuotaCycleStore>,
     in_flight: Arc<Mutex<HashMap<String, usize>>>,
     last_load_balanced: Arc<Mutex<HashMap<ProviderId, String>>>,
+    /// Soft-cooldown trong RAM theo `(provider, profile_id)` -> `until_ms` khi gặp lỗi tạm thời/CannedRefusal.
+    soft_cooldowns: Arc<Mutex<HashMap<String, u64>>>,
 }
 
 impl ProfileFailoverCoordinator {
@@ -119,6 +121,7 @@ impl ProfileFailoverCoordinator {
             quota_cycles: None,
             in_flight: Arc::new(Mutex::new(HashMap::new())),
             last_load_balanced: Arc::new(Mutex::new(HashMap::new())),
+            soft_cooldowns: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -135,6 +138,78 @@ impl ProfileFailoverCoordinator {
             quota_cycles: Some(quota_cycles),
             in_flight: Arc::new(Mutex::new(HashMap::new())),
             last_load_balanced: Arc::new(Mutex::new(HashMap::new())),
+            soft_cooldowns: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    fn soft_cooldown_key(provider: ProviderId, profile_id: &str) -> String {
+        format!(
+            "{}:{}",
+            provider.as_slug(),
+            profile_id.trim().to_ascii_lowercase()
+        )
+    }
+
+    /// Ghi nhận soft-cooldown tạm thời trong RAM (không ghi vào `limits-state.json` và không phạt auth/quota).
+    pub fn record_soft_cooldown(
+        &self,
+        provider: ProviderId,
+        profile_id: &str,
+        duration_ms: u64,
+        now_ms: u64,
+    ) {
+        if duration_ms == 0 {
+            return;
+        }
+        let key = Self::soft_cooldown_key(provider, profile_id);
+        let until_ms = now_ms.saturating_add(duration_ms);
+        if let Ok(mut map) = self.soft_cooldowns.lock() {
+            map.retain(|_, exp| *exp > now_ms);
+            map.insert(key, until_ms);
+        }
+    }
+
+    /// Kiểm tra profile có đang nằm trong soft-cooldown không; tự dọn entry đã hết hạn.
+    pub fn is_soft_cooled_down(&self, provider: ProviderId, profile_id: &str, now_ms: u64) -> bool {
+        let key = Self::soft_cooldown_key(provider, profile_id);
+        if let Ok(mut map) = self.soft_cooldowns.lock() {
+            map.retain(|_, exp| *exp > now_ms);
+            return map.get(&key).is_some_and(|exp| *exp > now_ms);
+        }
+        false
+    }
+
+    /// Thu hẹp danh sách ứng viên failover:
+    /// 1) Ưu tiên giao với `preferred_profiles` (hỗ trợ model/thinking) nếu kết quả khác rỗng.
+    /// 2) Ưu tiên các profile không nằm trong `soft_cooldown` nếu còn ít nhất 1 profile khỏe.
+    fn narrow_failover_candidates(
+        &self,
+        provider: ProviderId,
+        mut ids: Vec<String>,
+        preferred_profiles: Option<&HashSet<String>>,
+        now_ms: u64,
+    ) -> Vec<String> {
+        if let Some(preferred) = preferred_profiles {
+            if !preferred.is_empty() {
+                let narrowed: Vec<String> = ids
+                    .iter()
+                    .filter(|id| preferred.contains(*id))
+                    .cloned()
+                    .collect();
+                if !narrowed.is_empty() {
+                    ids = narrowed;
+                }
+            }
+        }
+        let healthy: Vec<String> = ids
+            .iter()
+            .filter(|id| !self.is_soft_cooled_down(provider, id, now_ms))
+            .cloned()
+            .collect();
+        if !healthy.is_empty() {
+            healthy
+        } else {
+            ids
         }
     }
 
@@ -320,20 +395,35 @@ impl ProfileFailoverCoordinator {
             .map(|s| s.trim().to_ascii_lowercase())
             .filter(|s| !s.is_empty());
 
+        let healthy_ids: Vec<String> = eligible_ids
+            .iter()
+            .filter(|id| !self.is_soft_cooled_down(provider, id, now_ms))
+            .cloned()
+            .collect();
+        let has_healthy_alternative = !healthy_ids.is_empty();
+        let selection_pool = if has_healthy_alternative {
+            healthy_ids
+        } else {
+            eligible_ids.clone()
+        };
+
         let settings = self.settings();
         let lb_enabled = prefer_idle || settings.allows_load_balance(provider);
         if let Some(sticky) = &sticky_clean {
-            if eligible_ids.iter().any(|id| id == sticky) {
+            let sticky_cooled = self.is_soft_cooled_down(provider, sticky, now_ms);
+            let can_keep_sticky = eligible_ids.iter().any(|id| id == sticky)
+                && !(sticky_cooled && has_healthy_alternative);
+            if can_keep_sticky {
                 if !lb_enabled {
                     return Ok(InitialProfileResolution {
                         profile_id: Some(sticky.clone()),
                         pinned_by_caller: false,
                         switched_from_sticky: false,
-                        eligible_profile_ids: eligible_ids,
+                        eligible_profile_ids: selection_pool,
                     });
                 }
                 let sticky_load = self.in_flight_count(provider, sticky, model_slug);
-                let min_load = eligible_ids
+                let min_load = selection_pool
                     .iter()
                     .map(|id| self.in_flight_count(provider, id, model_slug))
                     .min()
@@ -345,16 +435,16 @@ impl ProfileFailoverCoordinator {
                         profile_id: Some(sticky.clone()),
                         pinned_by_caller: false,
                         switched_from_sticky: false,
-                        eligible_profile_ids: eligible_ids,
+                        eligible_profile_ids: selection_pool,
                     });
                 }
             }
         }
 
         let selected = if lb_enabled {
-            self.pick_load_balanced_profile(provider, &eligible_ids)
+            self.pick_load_balanced_profile(provider, &selection_pool)
         } else {
-            eligible_ids.first().cloned()
+            selection_pool.first().cloned()
         };
 
         let switched_from_sticky = match (&sticky_clean, &selected) {
@@ -366,7 +456,7 @@ impl ProfileFailoverCoordinator {
             profile_id: selected,
             pinned_by_caller: false,
             switched_from_sticky,
-            eligible_profile_ids: eligible_ids,
+            eligible_profile_ids: selection_pool,
         })
     }
 
@@ -412,6 +502,15 @@ impl ProfileFailoverCoordinator {
         &self,
         ctx: QuotaFailureContext<'_>,
     ) -> Result<FailoverDecision, HubError> {
+        self.handle_quota_failure_with_preferred(ctx, None)
+    }
+
+    /// Xử lý lỗi hết hạn mức kèm ưu tiên giao với `preferred_profiles` (hỗ trợ model/thinking) và né soft-cooldown.
+    pub fn handle_quota_failure_with_preferred(
+        &self,
+        ctx: QuotaFailureContext<'_>,
+        preferred_profiles: Option<&HashSet<String>>,
+    ) -> Result<FailoverDecision, HubError> {
         let failed = ctx.failed_profile_id.trim().to_ascii_lowercase();
         self.limits.record_quota_cooldown(
             ctx.provider,
@@ -443,11 +542,17 @@ impl ProfileFailoverCoordinator {
 
         let mut excluded = ctx.excluded_ids.clone();
         excluded.insert(failed.clone());
-        let next_ids: Vec<String> = self
+        let raw_next_ids: Vec<String> = self
             .eligible_profiles(ctx.provider, ctx.model_slug, &excluded, ctx.now_ms)?
             .into_iter()
             .map(|p| p.id)
             .collect();
+        let next_ids = self.narrow_failover_candidates(
+            ctx.provider,
+            raw_next_ids,
+            preferred_profiles,
+            ctx.now_ms,
+        );
         let next = if settings.allows_load_balance(ctx.provider) {
             self.pick_load_balanced_profile(ctx.provider, &next_ids)
         } else {
@@ -471,6 +576,29 @@ impl ProfileFailoverCoordinator {
         excluded_ids: &HashSet<String>,
         now_ms: u64,
     ) -> Result<FailoverDecision, HubError> {
+        self.handle_auth_failure_with_preferred(
+            provider,
+            failed_profile_id,
+            model_slug,
+            summary,
+            None,
+            excluded_ids,
+            now_ms,
+        )
+    }
+
+    /// Xử lý lỗi mất phiên đăng nhập kèm ưu tiên giao với `preferred_profiles` (hỗ trợ model/thinking) và né soft-cooldown.
+    #[allow(clippy::too_many_arguments)]
+    pub fn handle_auth_failure_with_preferred(
+        &self,
+        provider: ProviderId,
+        failed_profile_id: &str,
+        model_slug: &str,
+        summary: &str,
+        preferred_profiles: Option<&HashSet<String>>,
+        excluded_ids: &HashSet<String>,
+        now_ms: u64,
+    ) -> Result<FailoverDecision, HubError> {
         let failed = failed_profile_id.trim().to_ascii_lowercase();
         self.limits
             .record_auth_signed_out(provider, &failed, summary, now_ms)?;
@@ -489,11 +617,13 @@ impl ProfileFailoverCoordinator {
 
         let mut excluded = excluded_ids.clone();
         excluded.insert(failed.clone());
-        let next_ids: Vec<String> = self
+        let raw_next_ids: Vec<String> = self
             .eligible_profiles(provider, model_slug, &excluded, now_ms)?
             .into_iter()
             .map(|p| p.id)
             .collect();
+        let next_ids =
+            self.narrow_failover_candidates(provider, raw_next_ids, preferred_profiles, now_ms);
         let next = if settings.allows_load_balance(provider) {
             self.pick_load_balanced_profile(provider, &next_ids)
         } else {
@@ -507,13 +637,33 @@ impl ProfileFailoverCoordinator {
         })
     }
 
-    /// Chọn profile dự phòng khác khi gặp lỗi tạm thời ở cấp hội thoại/mô hình (vd từ chối cầu nối)
-    /// mà **không** đánh dấu cooldown hay `SignedOut` lên profile hiện tại.
+    /// Chọn profile dự phòng khác khi gặp lỗi tạm thời ở cấp hội thoại/mô hình (vd từ chối cầu nối, CannedRefusal, timeout)
+    /// mà **không** đánh dấu cooldown hay `SignedOut` lên `limits-state.json`.
     pub fn pick_alternate_profile_without_penalty(
         &self,
         provider: ProviderId,
         current_profile_id: &str,
         model_slug: &str,
+        excluded_ids: &HashSet<String>,
+        now_ms: u64,
+    ) -> Result<Option<String>, HubError> {
+        self.pick_alternate_profile_for_model(
+            provider,
+            current_profile_id,
+            model_slug,
+            None,
+            excluded_ids,
+            now_ms,
+        )
+    }
+
+    /// Chọn profile dự phòng có lọc theo `preferred_profiles` (hỗ trợ model/thinking) và né soft-cooldown trong RAM.
+    pub fn pick_alternate_profile_for_model(
+        &self,
+        provider: ProviderId,
+        current_profile_id: &str,
+        model_slug: &str,
+        preferred_profiles: Option<&HashSet<String>>,
         excluded_ids: &HashSet<String>,
         now_ms: u64,
     ) -> Result<Option<String>, HubError> {
@@ -523,14 +673,16 @@ impl ProfileFailoverCoordinator {
         }
         let mut excluded = excluded_ids.clone();
         excluded.insert(current_profile_id.trim().to_ascii_lowercase());
-        let next_ids: Vec<String> = self
+        let raw_next_ids: Vec<String> = self
             .eligible_profiles(provider, model_slug, &excluded, now_ms)?
             .into_iter()
             .map(|p| p.id)
             .collect();
-        if next_ids.is_empty() {
+        if raw_next_ids.is_empty() {
             return Ok(None);
         }
+        let next_ids =
+            self.narrow_failover_candidates(provider, raw_next_ids, preferred_profiles, now_ms);
         let picked = if settings.allows_load_balance(provider) {
             self.pick_load_balanced_profile(provider, &next_ids)
         } else {
@@ -942,6 +1094,91 @@ mod tests {
             )
             .expect("pick none");
         assert!(none_picked.profile_id.is_none());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn pick_alternate_prefers_model_capable_profiles() {
+        let tmp = std::env::temp_dir().join(format!("codex-hub-pref-{}", Uuid::new_v4()));
+        let profiles = ProfileStore::new(&tmp);
+        let limits = LimitStore::new(&tmp);
+        for id in ["p1", "p2", "p3"] {
+            profiles
+                .create_profile(ProviderId::Gemini, id, None)
+                .expect(id);
+            profiles
+                .set_auth_status(ProviderId::Gemini, id, ProfileAuthStatus::SignedIn)
+                .expect("sign in");
+        }
+        let coord = ProfileFailoverCoordinator::new(profiles, limits, FailoverSettings::default());
+        let mut preferred = HashSet::new();
+        preferred.insert("p1".to_string());
+        preferred.insert("p3".to_string());
+        let alt = coord
+            .pick_alternate_profile_for_model(
+                ProviderId::Gemini,
+                "p1",
+                "helium",
+                Some(&preferred),
+                &HashSet::new(),
+                1_000,
+            )
+            .expect("alt ok");
+        assert_eq!(alt.as_deref(), Some("p3"));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn soft_cooldown_avoids_flaky_profile_and_falls_back_when_all_cooled() {
+        let tmp = std::env::temp_dir().join(format!("codex-hub-softcd-{}", Uuid::new_v4()));
+        let profiles = ProfileStore::new(&tmp);
+        let limits = LimitStore::new(&tmp);
+        for id in ["p1", "p2", "p3"] {
+            profiles
+                .create_profile(ProviderId::Gemini, id, None)
+                .expect(id);
+            profiles
+                .set_auth_status(ProviderId::Gemini, id, ProfileAuthStatus::SignedIn)
+                .expect("sign in");
+        }
+        let coord = ProfileFailoverCoordinator::new(profiles, limits, FailoverSettings::default());
+        coord.record_soft_cooldown(ProviderId::Gemini, "p2", 90_000, 1_000);
+        assert!(coord.is_soft_cooled_down(ProviderId::Gemini, "p2", 2_000));
+        assert!(!coord.is_soft_cooled_down(ProviderId::Gemini, "p2", 91_000));
+
+        // Khi p2 bị soft-cooldown, resolve initial (sticky p2) chuyển sang p1/p3.
+        coord.record_soft_cooldown(ProviderId::Gemini, "p2", 90_000, 1_000);
+        let init = coord
+            .resolve_initial_profile(ProviderId::Gemini, "helium", None, Some("p2"), 2_000)
+            .expect("init");
+        assert_ne!(init.profile_id.as_deref(), Some("p2"));
+
+        // Khi chọn dự phòng cho p1, bỏ qua p2 đang soft-cooldown và chọn p3.
+        let alt = coord
+            .pick_alternate_profile_for_model(
+                ProviderId::Gemini,
+                "p1",
+                "helium",
+                None,
+                &HashSet::new(),
+                2_000,
+            )
+            .expect("alt");
+        assert_eq!(alt.as_deref(), Some("p3"));
+
+        // Nếu tất cả đều soft-cooldown, vẫn fallback trả về ứng viên hợp lệ thay vì None.
+        coord.record_soft_cooldown(ProviderId::Gemini, "p3", 90_000, 1_000);
+        let fallback = coord
+            .pick_alternate_profile_for_model(
+                ProviderId::Gemini,
+                "p1",
+                "helium",
+                None,
+                &HashSet::new(),
+                2_000,
+            )
+            .expect("fallback");
+        assert!(fallback.is_some());
         let _ = fs::remove_dir_all(&tmp);
     }
 }

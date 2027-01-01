@@ -11,10 +11,11 @@ use crate::harness::{
     extract_context_edges_from_tool_events, extract_latest_interrupted_checkpoint,
     finalize_step_timings, format_tool_batch_summary_for_history, format_user_quote_prefix,
     is_code_edit_tool, is_complex_task_prompt, is_resume_prompt, is_turn_error_summary,
-    is_verification_command, reconcile_step_timings, step_requires_tool_action, AsyncLinkMeta,
-    CheckpointMeta, TaskAnchorInput, DOM_COMPACTION_STEP_INTERVAL, MAX_CONSECUTIVE_FAILED_BATCHES,
-    MAX_CRON_ASSISTANT_TOOL_STEPS, MAX_INTERACTIVE_SAFETY_STEPS, MAX_STAGNANT_EDIT_FAIL_CYCLES,
-    ORIGINAL_GOAL_MAX_CHARS, STAGNATION_WARN_CYCLES,
+    is_verification_command, merge_in_flight_handoff_summary, reconcile_step_timings,
+    step_requires_tool_action, AsyncLinkMeta, CheckpointMeta, TaskAnchorInput,
+    DOM_COMPACTION_STEP_INTERVAL, MAX_CONSECUTIVE_FAILED_BATCHES, MAX_CRON_ASSISTANT_TOOL_STEPS,
+    MAX_INTERACTIVE_SAFETY_STEPS, MAX_STAGNANT_EDIT_FAIL_CYCLES, ORIGINAL_GOAL_MAX_CHARS,
+    STAGNATION_WARN_CYCLES,
 };
 use crate::learning_tools;
 use crate::local_tools;
@@ -24,9 +25,12 @@ use crate::self_tools;
 use crate::store::{AssistantMessageRecord, AssistantStore, ContextEdgeInput, NewAssistantMessage};
 use crate::system_tools;
 use crate::tool_dispatch::{ToolDispatchContext, ToolLoopState};
+use crate::tool_output_store::{
+    prune_expired_tool_outputs, save_dynamic_tool_output, SavedToolOutputRef,
+};
 use crate::types::{
     ActiveAssistantTurnSnapshot, ActiveTurnGuard, AssistantChatOptions, AssistantChatResult,
-    AssistantTurnEvent, ToolExecutionRecord,
+    AssistantRealtimeEvent, AssistantTurnEvent, ToolExecutionRecord,
 };
 use crate::workspace_env::{
     capture_workspace_git_snapshot, clip_chars, collect_git_context_summary,
@@ -41,7 +45,9 @@ use hub_core::{
 use hub_protocol::{
     CodexPayloadNormalizer, StepChecklistItem, StepChecklistStatus, StrictWebToolCall,
 };
-use hub_turn_engine::{TurnClientType, TurnExecutionOptions, TurnExecutionRequest, TurnOutcome};
+use hub_turn_engine::{
+    TurnClientType, TurnExecutionOptions, TurnExecutionRequest, TurnOutcome, TurnStatusEvent,
+};
 use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -1156,6 +1162,12 @@ impl AssistantService {
         let resume_last_tool_output = loaded_checkpoint
             .as_ref()
             .and_then(|cp| cp.last_tool_output.clone());
+        let initial_saved_tool_outputs: Vec<SavedToolOutputRef> = loaded_checkpoint
+            .as_ref()
+            .map(|cp| cp.saved_tool_outputs.clone())
+            .unwrap_or_default();
+        let base_handoff_context_summary = normalized.handoff_context_summary.clone();
+        prune_expired_tool_outputs(&self.hub_home, unix_now_ms());
         let is_complex_task = is_complex_task_prompt(&original_goal);
         let turn_started_wall_ms = unix_now_ms();
         let mut step_phase_started_ms = turn_started_wall_ms;
@@ -1245,6 +1257,7 @@ impl AssistantService {
             last_tool_output_raw: None,
             has_unverified_code_edits: false,
             ever_edited_code: false,
+            saved_tool_outputs: initial_saved_tool_outputs,
         };
         let is_async_job_turn = source_label.eq_ignore_ascii_case("async_job");
         let is_automated_cron = source_label.eq_ignore_ascii_case("cron")
@@ -1298,6 +1311,11 @@ impl AssistantService {
                     } else {
                         None
                     },
+                    resume_saved_tool_outputs: if step <= 1 {
+                        &tool_state.saved_tool_outputs
+                    } else {
+                        &[]
+                    },
                 }))
             } else {
                 None
@@ -1307,6 +1325,49 @@ impl AssistantService {
             let out = if is_pre_cancelled(&cancel_rx) {
                 Err(cancel_err())
             } else {
+                let (status_tx, mut status_rx) = tokio::sync::mpsc::channel::<TurnStatusEvent>(16);
+                let active_turns_c = self.active_turns.clone();
+                let realtime_tx_c = self.realtime_tx.clone();
+                let progress_tx_c = opts.progress_tx.clone();
+                let thread_id_c = scoped_thread_id.clone();
+                let turn_id_status_c = turn_id.clone();
+                let is_ephemeral_c = opts.ephemeral_subturn;
+                let status_listener = tokio::spawn(async move {
+                    while let Some(ev) = status_rx.recv().await {
+                        if let TurnStatusEvent::ProfileFailover { from, to, reason } = ev {
+                            let reason_label = match reason.as_str() {
+                                "canned_refusal" => "lỗi từ chối mẫu (CannedRefusal)",
+                                "bridge_refusal" => "lỗi từ chối cầu nối",
+                                "protocol_error" => "lỗi giao thức phản hồi",
+                                "browser_error" => "lỗi trình duyệt/timeout",
+                                "acquire_surface_error" => "lỗi mở phiên trình duyệt",
+                                "quota_exhausted" => "hết hạn mức (quota)",
+                                "auth_required" => "mất phiên đăng nhập",
+                                other => other,
+                            };
+                            let msg = format!(
+                                "Đang tự chuyển sang profile dự phòng ({to}) thay cho ({from}) do {reason_label}..."
+                            );
+                            if !is_ephemeral_c {
+                                if let Ok(mut guard) = active_turns_c.lock() {
+                                    if let Some(snap) = guard.get_mut(&thread_id_c) {
+                                        if snap.turn_id == turn_id_status_c {
+                                            snap.focus = Some(msg.clone());
+                                        }
+                                    }
+                                }
+                                let _ = realtime_tx_c.send(AssistantRealtimeEvent::FocusUpdated {
+                                    thread_id: thread_id_c.clone(),
+                                    turn_id: turn_id_status_c.clone(),
+                                    text: msg.clone(),
+                                });
+                            }
+                            if let Some(tx) = &progress_tx_c {
+                                let _ = tx.send(AssistantTurnEvent::FocusUpdated { text: msg });
+                            }
+                        }
+                    }
+                });
                 let cancel_watcher = cancel_rx.clone().map(|mut rx| {
                     let engine_c = self.engine.clone();
                     let turn_id_c = turn_id.clone();
@@ -1341,9 +1402,10 @@ impl AssistantService {
                             prefer_idle_profile: opts.ephemeral_subturn,
                             allowed_skills: active_agent.enabled_skills.clone(),
                         },
-                        None,
+                        Some(status_tx),
                     )
                     .await;
+                status_listener.abort();
                 if let Some(handle) = cancel_watcher {
                     handle.abort();
                 }
@@ -1512,14 +1574,53 @@ impl AssistantService {
                             .len()
                             .saturating_sub(batch.results.len());
                         let batch_records = &tool_state.tool_events[batch_start_idx..];
+
+                        // Tầng B: lưu tạm output động (`exec_command`, `mcp__*`, `web_*`, ...) ngoài SQLite/FTS5.
+                        for (ev, res) in batch_records.iter().zip(batch.results.iter()) {
+                            let seq_in_turn = tool_state.saved_tool_outputs.len();
+                            if let Some(saved_ref) = save_dynamic_tool_output(
+                                &self.hub_home,
+                                &turn_id,
+                                step,
+                                seq_in_turn,
+                                &ev.tool_name,
+                                &ev.summary,
+                                &res.output,
+                                ev.ok,
+                            ) {
+                                tool_state.saved_tool_outputs.push(saved_ref);
+                            }
+                        }
+
+                        // Tầng A: giữ lại ghi chú phân tích (`commentary`) ngắn để profile mới kế thừa ngữ cảnh.
+                        let assistant_history_content = match commentary
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            Some(note) => format!(
+                                "{}\n[Ghi chú bước vừa rồi]: {}",
+                                format_tool_batch_summary_for_history(batch_records),
+                                clip_chars(note, 600)
+                            ),
+                            None => format_tool_batch_summary_for_history(batch_records),
+                        };
                         current_normalized.prior_history.push(NormalizedTurn {
                             id: None,
                             role: NormalizedTurnRole::Assistant,
-                            content: format_tool_batch_summary_for_history(batch_records),
+                            content: assistant_history_content,
                             tool_name: None,
                             call_id: None,
                             is_user_text: false,
                         });
+                        if !opts.ephemeral_subturn {
+                            current_normalized.handoff_context_summary =
+                                merge_in_flight_handoff_summary(
+                                    base_handoff_context_summary.as_deref(),
+                                    &tool_state.tool_events,
+                                    &tool_state.saved_tool_outputs,
+                                );
+                        }
                         for r in batch.results.iter().take(4) {
                             current_normalized.prior_history.push(NormalizedTurn {
                                 id: None,
@@ -1764,6 +1865,7 @@ impl AssistantService {
                             interrupted: true,
                             original_goal: Some(meta.original_goal),
                             last_tool_output: tool_state.last_tool_output_raw.as_deref(),
+                            saved_tool_outputs: &tool_state.saved_tool_outputs,
                         }),
                     )
                 } else {
@@ -1785,6 +1887,7 @@ impl AssistantService {
                         interrupted: true,
                         original_goal: Some(meta.original_goal),
                         last_tool_output: tool_state.last_tool_output_raw.as_deref(),
+                        saved_tool_outputs: &tool_state.saved_tool_outputs,
                     }),
                 );
                 (
@@ -1983,6 +2086,7 @@ impl AssistantService {
                 interrupted: true,
                 original_goal: Some(meta.original_goal),
                 last_tool_output: tool_state.last_tool_output_raw.as_deref(),
+                saved_tool_outputs: &tool_state.saved_tool_outputs,
             }),
             (!async_meta.is_empty()).then_some(async_meta),
         );

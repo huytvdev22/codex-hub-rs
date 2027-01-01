@@ -114,6 +114,7 @@ fn collect_visible_deferred(deferred: &[String]) -> Vec<String> {
 
 #[derive(Debug, Clone, Default)]
 struct AssistantSessionSnapshot {
+    conv_key: Option<String>,
     env_digest: String,
     user_digest: String,
     available_skills_digest: String,
@@ -144,6 +145,17 @@ impl AssistantPromptSessionStore {
     pub fn reset(&self, key: &str) {
         if let Ok(mut map) = self.entries.lock() {
             map.remove(key);
+        }
+    }
+
+    /// Xóa toàn bộ snapshot gắn với `conv_key` trên mọi profile (dùng khi xóa `remote_conversation_id`).
+    pub fn reset_by_conv_key(&self, conv_key: &str) {
+        let trimmed = conv_key.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if let Ok(mut map) = self.entries.lock() {
+            map.retain(|_, snap| snap.conv_key.as_deref() != Some(trimmed));
         }
     }
 
@@ -303,6 +315,23 @@ impl AssistantPromptSessionStore {
         avail_skills_digest: &str,
         sel_skills_digest: &str,
     ) {
+        self.commit_turn_prompt_with_conv_key(
+            key,
+            None,
+            req,
+            avail_skills_digest,
+            sel_skills_digest,
+        );
+    }
+
+    pub fn commit_turn_prompt_with_conv_key(
+        &self,
+        key: &str,
+        conv_key: Option<&str>,
+        req: &NormalizedCodexRequest,
+        avail_skills_digest: &str,
+        sel_skills_digest: &str,
+    ) {
         let env_digest = req
             .environment_context
             .as_deref()
@@ -317,9 +346,16 @@ impl AssistantPromptSessionStore {
             .unwrap_or_default();
         let tool_digests = collect_visible_tool_digests(&req.tools);
         let deferred_namespaces = collect_visible_deferred(&req.deferred_namespaces);
+        let normalized_conv_key = conv_key
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
 
         if let Ok(mut map) = self.entries.lock() {
             let entry = map.entry(key.to_string()).or_default();
+            if normalized_conv_key.is_some() {
+                entry.conv_key = normalized_conv_key;
+            }
             entry.env_digest = env_digest;
             entry.user_digest = user_digest;
             if !avail_skills_digest.is_empty() {
@@ -430,5 +466,23 @@ mod tests {
             normalize_environment_for_digest("- cwd: /a\n- Thời gian: 10:00"),
             normalize_environment_for_digest("- cwd: /a\n- Thời gian: 11:00")
         );
+    }
+
+    #[test]
+    fn reset_by_conv_key_clears_all_profiles_for_same_thread() {
+        let store = AssistantPromptSessionStore::new();
+        let req = base_req();
+        store.commit_turn_prompt_with_conv_key("k_p1", Some("assistant:t1"), &req, "a", "s");
+        store.commit_turn_prompt_with_conv_key("k_p2", Some("assistant:t1"), &req, "a", "s");
+        store.commit_turn_prompt_with_conv_key("k_other", Some("assistant:t2"), &req, "a", "s");
+
+        assert!(store.has_snapshot("k_p1"));
+        assert!(store.has_snapshot("k_p2"));
+        assert!(store.has_snapshot("k_other"));
+
+        store.reset_by_conv_key("assistant:t1");
+        assert!(!store.has_snapshot("k_p1"));
+        assert!(!store.has_snapshot("k_p2"));
+        assert!(store.has_snapshot("k_other"));
     }
 }

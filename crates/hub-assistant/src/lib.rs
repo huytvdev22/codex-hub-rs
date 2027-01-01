@@ -18,6 +18,7 @@ pub mod skills;
 pub mod store;
 pub mod system_tools;
 mod tool_dispatch;
+mod tool_output_store;
 mod turn_loop;
 mod types;
 mod workspace_env;

@@ -866,10 +866,19 @@ impl AssistantPromptCompiler {
                         push_opt(&mut parts, available_skills_text.as_deref());
                     }
                     if tool_results_text.is_some() {
+                        if user_instruction_text.is_none() {
+                            parts.push(tool_result_header.to_string());
+                        }
                         if let Some(hint) = perm_recovery_hint {
                             parts.push(hint.to_string());
                         }
                         push_opt(&mut parts, tool_results_text.as_deref());
+                        if user_instruction_text.is_none() {
+                            parts.push(
+                                "(Lưu ý bàn giao giữa vòng lặp công cụ: Phiên vừa được chuyển tiếp tự động sang đoạn chat/tài khoản mới nên nội dung chi tiết của các tệp đã đọc ở các bước trước đó không còn trong cửa sổ chat này. Khối `[[RESULT]]` phía trên là kết quả lô công cụ vừa chạy xong. Nếu cần dẫn chứng chính xác `file:line` hoặc xem lại kết quả lệnh/MCP nặng đã lưu tạm ở phần bàn giao, hãy chủ động gọi `read_file` đọc lại nhanh thay vì đoán mò. Sau đó tiếp tục xuất `[[CALL]]` / `[[PATCH]]` hoặc báo cáo cuối cùng bên trong ĐÚNG 1 codeblock 4-backtick ````markdown chứa `[[RESP]]...[[/RESP]]`.)"
+                                    .to_string(),
+                            );
+                        }
                     }
                 }
                 AssistantPromptScenario::Conversation => {
@@ -2113,5 +2122,45 @@ mod tests {
         assert!(long_out
             .final_prompt
             .contains(ASSISTANT_LONG_CONVERSATION_FENCE_REMINDER));
+    }
+
+    #[test]
+    fn first_handshake_mid_tool_loop_includes_result_header_and_reread_note() {
+        let mut req = base_req();
+        req.latest_user_instruction = None;
+        req.tools
+            .push(fn_tool("read_file", "Read file", json!({"type": "object"})));
+        req.tools.push(fn_tool(
+            "apply_patch",
+            "Apply patch",
+            json!({"type": "object"}),
+        ));
+        req.prior_history.push(NormalizedTurn {
+            id: Some("1".into()),
+            role: NormalizedTurnRole::User,
+            content: "Rà soát dự án SyncPhoto".into(),
+            tool_name: None,
+            call_id: None,
+            is_user_text: true,
+        });
+        req.trailing_tool_results.push(NormalizedToolResult {
+            call_id: "c_5".into(),
+            tool_name: Some("read_file".into()),
+            call_summary: Some("src/SyncStore.h".into()),
+            kind: ToolResultKind::Function,
+            output: "1: @interface SyncStore".into(),
+        });
+
+        let mut input = AssistantPromptCompileInput::new(&req, true);
+        input.is_recovery_handoff = true;
+        let out = AssistantPromptCompiler::compile(&input);
+        assert_eq!(out.scenario, AssistantPromptScenario::FirstHandshake);
+        assert!(out.final_prompt.contains("[CÔNG CỤ KHẢ DỤNG]"));
+        assert!(out.final_prompt.contains(ASSISTANT_TOOL_RESULT_HEADER));
+        assert!(out.final_prompt.contains("[[RESULT"));
+        assert!(out
+            .final_prompt
+            .contains("Lưu ý bàn giao giữa vòng lặp công cụ"));
+        assert!(out.final_prompt.contains("file:line"));
     }
 }

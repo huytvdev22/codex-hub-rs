@@ -186,7 +186,7 @@ Có thể ghi đè qua biến môi trường `CODEX_HUB_HOME`. Quyền mặc đ�
 ├── tts/vieneu/                  # Sidecar VieNeu-TTS-Rust tải on-demand (binary, assets/, runtime/, models/)
 ├── browser/                     # Chrome for Testing portable (khi máy thiếu Chrome/Edge)
 ├── profiles/<provider>/<id>/    # meta.json + user-data/ cô lập
-└── logs/                        # hub.jsonl, performance.jsonl, response-parse.jsonl, turn-traces/
+└── logs/                        # hub.jsonl, performance.jsonl, response-parse.jsonl, turn-traces/, tool-outputs/ (TTL 7 ngày)
 ```
 
 ---
@@ -197,13 +197,13 @@ Có thể ghi đè qua biến môi trường `CODEX_HUB_HOME`. Quyền mặc đ�
 | :--- | :---: | :--- | :---: | :---: |
 | `AuthRequired` | `401` | `authentication_error` | `false` *(sau khi hết profile)* | ✅ |
 | `QuotaExhausted` | `429` | `insufficient_quota` | `false` *(sau khi hết profile)* | ✅ |
-| `SafeguardBlocked` | `400` | `content_policy_violation` | `false` | ❌ |
+| `SafeguardBlocked` | `400` | `content_policy_violation` | `false` | ❌ *(chặn bảo vệ IP)* |
 | `InvalidRequest` | `400` | `invalid_request_error` | `false` | ❌ |
-| `Protocol` | `502` | `protocol_error` | `true` *(tùy giới hạn lượt)* | ❌ |
-| `BrowserIdleTimeout` | `504` | `upstream_timeout` | `true` | ❌ |
-| `BrowserHardTimeout` | `504` | `upstream_timeout` | `false` | ❌ |
+| `Protocol` | `502` | `protocol_error` | `true` *(tùy giới hạn lượt)* | ✅ *(theo `autoSwitchProviders`, gồm `CannedRefusal`)* |
+| `BrowserIdleTimeout` | `504` | `upstream_timeout` | `true` | ✅ *(sau retry, theo `autoSwitchProviders`)* |
+| `BrowserHardTimeout` | `504` | `upstream_timeout` | `false` | ✅ *(theo `autoSwitchProviders`)* |
 | `BrowserNotFound` | `503` | `browser_unavailable` | `false` | ❌ |
-| `Upstream` | `502` | `upstream_error` | `true` | ❌ |
+| `Upstream` | `502` | `upstream_error` | `true` | ✅ *(sau retry / lỗi `acquire_surface`, theo `autoSwitchProviders`)* |
 | `Io` / `Internal` | `500` | `server_error` | `false` | ❌ |
 
 ---

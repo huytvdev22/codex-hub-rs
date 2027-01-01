@@ -6,6 +6,7 @@ use crate::learning_tools;
 use crate::local_tools;
 use crate::media_inbox::ChatAttachment;
 use crate::store::AssistantMessageRecord;
+use crate::tool_output_store::{format_saved_tool_outputs_section, SavedToolOutputRef};
 use crate::types::ToolExecutionRecord;
 use crate::workspace_env::clip_chars;
 use hub_protocol::{
@@ -30,6 +31,7 @@ pub(crate) struct CheckpointMeta<'a> {
     pub(crate) interrupted: bool,
     pub(crate) original_goal: Option<&'a str>,
     pub(crate) last_tool_output: Option<&'a str>,
+    pub(crate) saved_tool_outputs: &'a [SavedToolOutputRef],
 }
 
 #[derive(Default)]
@@ -55,6 +57,7 @@ pub(crate) struct LoadedCheckpoint {
     pub(crate) original_goal: Option<String>,
     pub(crate) steps: Vec<StepChecklistItem>,
     pub(crate) last_tool_output: Option<String>,
+    pub(crate) saved_tool_outputs: Vec<SavedToolOutputRef>,
 }
 
 pub(crate) fn build_fallback_steps_from_focus_trail(
@@ -513,10 +516,16 @@ pub(crate) fn extract_latest_interrupted_checkpoint(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned);
+    let saved_tool_outputs: Vec<SavedToolOutputRef> = obj
+        .get("savedToolOutputs")
+        .cloned()
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default();
     Some(LoadedCheckpoint {
         steps,
         original_goal,
         last_tool_output,
+        saved_tool_outputs,
     })
 }
 
@@ -529,6 +538,7 @@ pub(crate) struct TaskAnchorInput<'a> {
     pub(crate) last_edit_targets: &'a BTreeSet<String>,
     pub(crate) resume_git_ground_truth: Option<&'a str>,
     pub(crate) resume_last_tool_output: Option<&'a str>,
+    pub(crate) resume_saved_tool_outputs: &'a [SavedToolOutputRef],
 }
 
 pub(crate) fn build_dynamic_task_anchor(input: TaskAnchorInput<'_>) -> String {
@@ -594,7 +604,79 @@ pub(crate) fn build_dynamic_task_anchor(input: TaskAnchorInput<'_>) -> String {
             clip_chars(last_out, LAST_TOOL_OUTPUT_MAX_CHARS)
         ));
     }
+    if let Some(saved_sec) =
+        format_saved_tool_outputs_section(input.resume_saved_tool_outputs, 12, 1_200)
+    {
+        lines.push(format!("\n{saved_sec}"));
+    }
     lines.join("\n")
+}
+
+/// Bổ sung danh sách tệp vừa đọc/sửa trong lượt đang chạy và mục lục output động (Tầng B)
+/// vào `handoff_context_summary` để profile dự phòng biết chính xác tiến độ chưa ghi xuống SQLite.
+pub(crate) fn merge_in_flight_handoff_summary(
+    base_summary: Option<&str>,
+    tool_events: &[ToolExecutionRecord],
+    saved_outputs: &[SavedToolOutputRef],
+) -> Option<String> {
+    let mut sections: Vec<String> = Vec::new();
+    if let Some(base) = base_summary.map(str::trim).filter(|s| !s.is_empty()) {
+        sections.push(base.to_string());
+    }
+
+    let mut read_files: Vec<String> = Vec::new();
+    let mut modified_files: Vec<String> = Vec::new();
+    for ev in tool_events {
+        let lower = ev.tool_name.to_ascii_lowercase();
+        let Some(target) = ev
+            .target
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        if lower == "read_file" {
+            if !read_files.iter().any(|x| x == target) && read_files.len() < 24 {
+                read_files.push(target.to_string());
+            }
+        } else if is_code_edit_tool(&lower)
+            && !modified_files.iter().any(|x| x == target)
+            && modified_files.len() < 16
+        {
+            modified_files.push(target.to_string());
+        }
+    }
+
+    let mut in_flight_lines = Vec::new();
+    if !read_files.is_empty() {
+        in_flight_lines.push(format!(
+            "- File đã đọc trong lượt này ({} file): {}",
+            read_files.len(),
+            read_files.join(", ")
+        ));
+    }
+    if !modified_files.is_empty() {
+        in_flight_lines.push(format!(
+            "- File đã sửa trong lượt này: {}",
+            modified_files.join(", ")
+        ));
+    }
+    if let Some(saved_sec) = format_saved_tool_outputs_section(saved_outputs, 12, 800) {
+        in_flight_lines.push(saved_sec);
+    }
+    if !in_flight_lines.is_empty() {
+        sections.push(format!(
+            "[TIẾN ĐỘ TRONG LƯỢT HIỆN TẠI]\n{}",
+            in_flight_lines.join("\n")
+        ));
+    }
+
+    if sections.is_empty() {
+        None
+    } else {
+        Some(clip_chars(&sections.join("\n"), 1_600))
+    }
 }
 
 pub(crate) fn extract_context_edges_from_tool_events(
@@ -739,6 +821,9 @@ pub(crate) fn build_tool_summary_json_with_async_meta(
                     "lastToolOutput".to_string(),
                     json!(clip_chars(out, LAST_TOOL_OUTPUT_MAX_CHARS)),
                 );
+            }
+            if !cp.saved_tool_outputs.is_empty() {
+                obj.insert("savedToolOutputs".to_string(), json!(cp.saved_tool_outputs));
             }
         }
         if let Some(meta) = async_meta {

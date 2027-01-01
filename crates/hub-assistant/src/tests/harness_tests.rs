@@ -320,6 +320,7 @@ fn interrupted_checkpoint_roundtrip_and_fallback_focus_checklist() {
             interrupted: true,
             original_goal: Some("Triển khai SyncPhoto v1.3.0"),
             last_tool_output: Some("EXIT 0 ok"),
+            saved_tool_outputs: &[],
         }),
     )
     .expect("checkpoint json");
@@ -574,4 +575,78 @@ fn session_search_reads_tool_summary_artifact_graph_and_before_cursor() {
     assert!(by_before.contains("Kiểm tra engine.rs"));
 
     let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn checkpoint_saved_tool_outputs_roundtrip_and_in_flight_summary() {
+    use crate::harness::{
+        build_dynamic_task_anchor, merge_in_flight_handoff_summary, TaskAnchorInput,
+    };
+    use crate::tool_output_store::SavedToolOutputRef;
+
+    let saved = vec![SavedToolOutputRef {
+        step: 2,
+        tool_name: "exec_command".into(),
+        summary: "cargo test".into(),
+        path: "/tmp/tool-outputs/t1/step02_01_exec_command.txt".into(),
+        chars: 4_200,
+        ok: true,
+    }];
+    let tools = vec![ToolExecutionRecord {
+        step: 1,
+        tool_name: "read_file".into(),
+        ok: true,
+        summary: "ok".into(),
+        target: Some("src/SyncStore.h".into()),
+        checklist_step_index: Some(0),
+        duration_ms: Some(5),
+    }];
+    let json_str = build_tool_summary_json(
+        &[],
+        &tools,
+        None,
+        Some(CheckpointMeta {
+            interrupted: true,
+            original_goal: Some("Rà soát"),
+            last_tool_output: None,
+            saved_tool_outputs: &saved,
+        }),
+    )
+    .expect("json");
+    let msgs = vec![AssistantMessageRecord {
+        id: 1,
+        thread_id: "assistant:t".into(),
+        role: "assistant".into(),
+        source: "desktop".into(),
+        content: "err".into(),
+        tool_summary: Some(json_str),
+        attachments: Vec::new(),
+        model: None,
+        reasoning_effort: None,
+        worked_ms: None,
+        input_tokens: None,
+        output_tokens: None,
+        generation_ms: None,
+        created_at_ms: 1,
+    }];
+    let loaded = extract_latest_interrupted_checkpoint(&msgs).expect("loaded");
+    assert_eq!(loaded.saved_tool_outputs, saved);
+
+    let anchor = build_dynamic_task_anchor(TaskAnchorInput {
+        original_goal: "Rà soát",
+        active_steps: &[],
+        is_complex_without_checklist: false,
+        consecutive_failed_batches: 0,
+        stagnant_edit_fail_cycles: 0,
+        last_edit_targets: &Default::default(),
+        resume_git_ground_truth: None,
+        resume_last_tool_output: None,
+        resume_saved_tool_outputs: &loaded.saved_tool_outputs,
+    });
+    assert!(anchor.contains("step02_01_exec_command.txt"));
+
+    let merged = merge_in_flight_handoff_summary(Some("base"), &tools, &saved).expect("merged");
+    assert!(merged.contains("base"));
+    assert!(merged.contains("src/SyncStore.h"));
+    assert!(merged.contains("step02_01_exec_command.txt"));
 }

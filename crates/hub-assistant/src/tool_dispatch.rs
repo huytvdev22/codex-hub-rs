@@ -20,6 +20,7 @@ use crate::mcp_runtime::{
 use crate::media_inbox::{self, ChatAttachment};
 use crate::memory::MemoryFilesStore;
 use crate::system_tools::TOOL_HUB_CONTROL;
+use crate::tool_output_store::SavedToolOutputRef;
 use crate::types::{
     ActiveTurnGuard, AssistantChatOptions, AssistantConfig, AssistantTurnEvent, ToolExecutionRecord,
 };
@@ -69,6 +70,7 @@ pub(crate) struct ToolLoopState {
     pub(crate) last_tool_output_raw: Option<String>,
     pub(crate) has_unverified_code_edits: bool,
     pub(crate) ever_edited_code: bool,
+    pub(crate) saved_tool_outputs: Vec<SavedToolOutputRef>,
 }
 
 /// Kết quả trả về sau khi chạy xong toàn bộ batch lời gọi công cụ của 1 bước.

@@ -61,7 +61,11 @@ flowchart TD
     A2 -- Có --> R2["Retry 2 (cùng URL):<br/>Nhả surface -> Chờ 3.0s -> Acquire lại cùng conv_id"]
     R2 --> RUN2["Chạy lại round_prompt"]
 
-    A2 -- Không --> BKP{"BACKUP INV-07:<br/>!used_emergency_rollover && is_assistant<br/>&& active_conv_id.is_some()?"}
+    A2 -- Không --> FO{"Còn profile dự phòng khớp<br/>preferred_profiles & autoSwitchProviders?"}
+    FO -- Có --> SW["Ưu tiên Profile Failover:<br/>Soft-cooldown 90s trong RAM -> Reset conv + assistant_sessions<br/>Phát focus live ProfileFailover -> Hop mới (FirstHandshake + Tầng A/B)"]
+    SW --> RUN_FO["Chạy lại trên profile dự phòng"]
+
+    FO -- Không --> BKP{"BACKUP INV-07:<br/>!used_emergency_rollover && is_assistant<br/>&& active_conv_id.is_some()?"}
     BKP -- Có --> RO["Rollover khẩn cấp (chỉ 1 lần):<br/>Xoá remote conv_id + reset session snapshot<br/>Nhả & mở chat mới (existing_conversation_id: None)<br/>Chờ 1.5s -> Biên dịch lại FirstHandshake kèm ngữ cảnh cũ"]
     RO --> RUN3["Chạy lại trên chat mới"]
     BKP -- Không --> FAIL
@@ -77,7 +81,7 @@ flowchart TD
 | `INV-04` | Cấp ngân sách tool result chống `.zip` | `hub-protocol` | `format_budgeted_assistant_tool_results` dùng thuật toán water-filling giới hạn tổng `tool_results <= 23_500` ký tự; giữ nguyên 100% kết quả ngắn, cắt giữa (65% đầu / 35% cuối) kết quả quá dài kèm gợi ý `start_line`/`end_line`. |
 | `INV-05` | Gỡ kẹt nút Stop & retry cùng URL | `adapter-gemini`, `hub-turn-engine` | `wait_for_composer_idle` chủ động bấm Stop (`>= 6s`) rồi reload (`>= 10s`); `engine.rs` tự retry tối đa 2 lần trên cùng URL (`transient_retry_1`, `transient_retry_2`) trước khi bỏ cuộc. |
 | `INV-06` | Checkpoint không mất tiến độ | `hub-assistant`, `hub-desktop` | Khi bị gián đoạn hoặc chạm trần bước, lưu `toolSummary` kèm `interrupted: true`, `originalGoal`, `lastToolOutput` và chuyển `focus_trail` thành checklist dự phòng nếu `active_steps` rỗng; UI đồng bộ lại SQLite khi `onError` thay vì xoá tiến độ. |
-| `INV-07` | Context Rollover **dự phòng khẩn cấp** | `hub-turn-engine` | **CHỈ dùng làm backup** sau khi cả 2 lần retry cùng URL đều thất bại (tối đa 1 lần/turn, chỉ áp dụng cho assistant có `active_conv_id`). Không tự cắt chat lành mạnh theo số bước hay dung lượng. |
+| `INV-07` | Profile Failover ưu tiên & Rollover dự phòng | `hub-turn-engine`, `hub-browser-host` | Sau khi hết retry cùng URL (hoặc `CannedRefusal` reload 1 lần / `ProtocolError` / `BrowserHardTimeout` / `acquire_surface` lỗi), ưu tiên failover sang profile dự phòng khớp `preferred_profiles` (soft-cooldown 90s RAM, không phạt `limits-state.json`, giữ nguyên fail-fast với `SafeguardBlocked`/Cancel/`InvalidRequest`). CHỈ fallback rollover trên cùng profile khi không còn profile dự phòng nào khác. |
 | `INV-08` | Kiểm chứng trước khi xong & Resume Ground-Truth | `hub-assistant`, `hub-desktop` | Chặn `FinalAnswer` non (nhắc tối đa 1 lần) nếu có sửa code chưa chạy lệnh kiểm chứng pass hoặc còn `>= 2` bước pending; khi Resume tự nạp lại `active_steps`, `originalGoal`, `git status --short` + `git diff --stat` và `lastToolOutput`. Nút `Tiếp tục làm tiếp` hiển thị trên thanh `.chat-checkpoint-bar`. |
 | `INV-09` | Phát hiện dead-stream theo tiến triển DOM | `adapter-gemini` | Không reset `last_activity` vô điều kiện khi `effective_generating || is_thinking`; chỉ cập nhật khi có tiến triển DOM thật (`thought_signature` hoặc `candidate_text`). Ngưỡng stall: text `45s`, thinking `150s` → bấm Stop & trả `BrowserIdleTimeout`. |
 | `INV-10` | Cầu dao chống lặp (Stagnation Breaker) | `hub-assistant` | Theo dõi `consecutive_failed_batches` & `stagnant_edit_fail_cycles`; cảnh báo trong `task_anchor` từ 3 lô lỗi / 4 chu kỳ dậm chân tại chỗ, tự ngắt an toàn và lưu checkpoint (`interrupted: true`) khi chạm 6 lô lỗi liên tiếp hoặc 6 chu kỳ dậm chân tại chỗ. |
