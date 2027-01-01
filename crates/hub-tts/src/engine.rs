@@ -13,6 +13,7 @@ use hub_core::{
     TtsSynthesizeInput, TtsSynthesizeOutput,
 };
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 use tokio::process::Child;
@@ -22,6 +23,8 @@ use tracing::{info, warn};
 const LOW_RESOURCE_MAX_TTL_SECS: u64 = 90;
 const SIDECAR_READY_TIMEOUT: Duration = Duration::from_secs(25);
 const SIDECAR_POLL_INTERVAL: Duration = Duration::from_millis(150);
+const STREAM_HEADERS_TIMEOUT: Duration = Duration::from_secs(60);
+const STREAM_CHUNK_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const DEFAULT_SAMPLE_RATE_TURBO: u32 = 48_000;
 const DEFAULT_SAMPLE_RATE_NANO: u32 = 24_000;
 
@@ -58,6 +61,42 @@ struct RuntimeConfig {
     low_resource: bool,
 }
 
+/// Guard RAII giữ đếm số request TTS đang hoạt động và cập nhật mốc hoạt động gần nhất
+/// mà không cần giữ lock `sidecar` trong suốt vòng đời stream.
+struct ActiveRequestGuard {
+    active_requests: Arc<AtomicUsize>,
+    last_activity: Arc<std::sync::Mutex<Instant>>,
+}
+
+impl ActiveRequestGuard {
+    fn acquire(
+        active_requests: &Arc<AtomicUsize>,
+        last_activity: &Arc<std::sync::Mutex<Instant>>,
+    ) -> Self {
+        active_requests.fetch_add(1, Ordering::SeqCst);
+        if let Ok(mut g) = last_activity.lock() {
+            *g = Instant::now();
+        }
+        Self {
+            active_requests: Arc::clone(active_requests),
+            last_activity: Arc::clone(last_activity),
+        }
+    }
+
+    fn touch(&self) {
+        if let Ok(mut g) = self.last_activity.lock() {
+            *g = Instant::now();
+        }
+    }
+}
+
+impl Drop for ActiveRequestGuard {
+    fn drop(&mut self) {
+        self.touch();
+        self.active_requests.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// Implementation chính của `LocalTtsProvider` dùng sidecar `VieNeu-TTS-Rust`.
 pub struct VieNeuTtsProvider {
     hub_home: PathBuf,
@@ -67,6 +106,10 @@ pub struct VieNeuTtsProvider {
     install_lock: Mutex<()>,
     sidecar: Mutex<Option<SidecarRuntime>>,
     http: reqwest::Client,
+    stream_http: reqwest::Client,
+    stream_chunk_idle_timeout: Duration,
+    active_requests: Arc<AtomicUsize>,
+    last_activity: Arc<std::sync::Mutex<Instant>>,
     override_base_url: Option<String>,
 }
 
@@ -76,6 +119,12 @@ impl VieNeuTtsProvider {
         let tts_dir = tts_root_dir(&hub_home);
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(180))
+            .build()
+            .unwrap_or_default();
+        // Client riêng cho streaming: không đặt hard total timeout toàn phần,
+        // thay bằng timeout kết nối + headers + per-chunk idle timeout.
+        let stream_http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(15))
             .build()
             .unwrap_or_default();
         Self {
@@ -89,6 +138,10 @@ impl VieNeuTtsProvider {
             install_lock: Mutex::new(()),
             sidecar: Mutex::new(None),
             http,
+            stream_http,
+            stream_chunk_idle_timeout: STREAM_CHUNK_IDLE_TIMEOUT,
+            active_requests: Arc::new(AtomicUsize::new(0)),
+            last_activity: Arc::new(std::sync::Mutex::new(Instant::now())),
             override_base_url: None,
         }
     }
@@ -102,6 +155,18 @@ impl VieNeuTtsProvider {
         let mut p = Self::new(hub_home, cfg);
         p.override_base_url = Some(base_url);
         p
+    }
+
+    #[cfg(test)]
+    fn with_stream_chunk_idle_timeout(mut self, timeout: Duration) -> Self {
+        self.stream_chunk_idle_timeout = timeout;
+        self
+    }
+
+    fn touch_activity(&self) {
+        if let Ok(mut g) = self.last_activity.lock() {
+            *g = Instant::now();
+        }
     }
 
     fn current_config(&self) -> RuntimeConfig {
@@ -267,6 +332,7 @@ impl VieNeuTtsProvider {
             let alive = rt.child.try_wait().ok().flatten().is_none();
             if alive && rt.model == model && rt.device == desired_device {
                 rt.last_used_at = Instant::now();
+                self.touch_activity();
                 return Ok((format!("http://127.0.0.1:{}", rt.port), model, voice, speed));
             }
             Self::kill_sidecar(&mut guard).await;
@@ -281,6 +347,7 @@ impl VieNeuTtsProvider {
             Err(err) => return Err(err),
         };
         let base_url = format!("http://127.0.0.1:{}", rt.port);
+        self.touch_activity();
         *guard = Some(rt);
         Ok((base_url, model, voice, speed))
     }
@@ -444,6 +511,7 @@ impl LocalTtsProvider for VieNeuTtsProvider {
 
     async fn synthesize(&self, input: TtsSynthesizeInput) -> Result<TtsSynthesizeOutput, HubError> {
         let start = Instant::now();
+        let _req_guard = ActiveRequestGuard::acquire(&self.active_requests, &self.last_activity);
         let (base_url, model, def_voice, def_speed) = self.ensure_base_url().await?;
         let (cleaned_text, voice, speed, format, content_type) =
             Self::prepare_input(&input, &def_voice, def_speed)?;
@@ -480,6 +548,7 @@ impl LocalTtsProvider for VieNeuTtsProvider {
         if let Some(rt) = self.sidecar.lock().await.as_mut() {
             rt.last_used_at = Instant::now();
         }
+        self.touch_activity();
 
         Ok(TtsSynthesizeOutput {
             audio_bytes,
@@ -496,13 +565,14 @@ impl LocalTtsProvider for VieNeuTtsProvider {
         &self,
         input: TtsSynthesizeInput,
     ) -> Result<TtsAudioStream, HubError> {
+        let req_guard = ActiveRequestGuard::acquire(&self.active_requests, &self.last_activity);
         let (base_url, model, def_voice, def_speed) = self.ensure_base_url().await?;
         let (cleaned_text, voice, speed, format, content_type) =
             Self::prepare_input(&input, &def_voice, def_speed)?;
 
         let url = format!("{base_url}/v1/audio/speech");
-        let resp = self
-            .http
+        let send_fut = self
+            .stream_http
             .post(&url)
             .json(&serde_json::json!({
                 "input": cleaned_text,
@@ -511,8 +581,12 @@ impl LocalTtsProvider for VieNeuTtsProvider {
                 "speed": speed,
                 "stream": true,
             }))
-            .send()
+            .send();
+        let resp = tokio::time::timeout(STREAM_HEADERS_TIMEOUT, send_fut)
             .await
+            .map_err(|_| {
+                HubError::Upstream("Quá thời gian chờ phản hồi đầu tiên từ VieNeu TTS.".to_string())
+            })?
             .map_err(|e| HubError::Upstream(format!("Lỗi stream VieNeu /v1/audio/speech: {e}")))?;
 
         if !resp.status().is_success() {
@@ -525,20 +599,38 @@ impl LocalTtsProvider for VieNeuTtsProvider {
 
         let (tx, rx) = mpsc::channel::<Result<Vec<u8>, HubError>>(16);
         let mut byte_stream = resp.bytes_stream();
+        let chunk_idle_timeout = self.stream_chunk_idle_timeout;
+        req_guard.touch();
         tokio::spawn(async move {
-            while let Some(item) = byte_stream.next().await {
-                match item {
-                    Ok(chunk) if !chunk.is_empty() => {
-                        if tx.send(Ok(chunk.to_vec())).await.is_err() {
+            let _guard = req_guard;
+            loop {
+                // Thức dậy ngay khi client ngắt/Stop thay vì chờ chunk tiếp theo hoặc timeout.
+                let next_item = tokio::select! {
+                    _ = tx.closed() => break,
+                    item = tokio::time::timeout(chunk_idle_timeout, byte_stream.next()) => item,
+                };
+                match next_item {
+                    Ok(Some(Ok(chunk))) => {
+                        _guard.touch();
+                        if !chunk.is_empty() && tx.send(Ok(chunk.to_vec())).await.is_err() {
                             break;
                         }
                     }
-                    Ok(_) => {}
-                    Err(e) => {
+                    Ok(Some(Err(e))) => {
                         let _ = tx
                             .send(Err(HubError::Upstream(format!(
                                 "Lỗi luồng audio VieNeu: {e}"
                             ))))
+                            .await;
+                        break;
+                    }
+                    Ok(None) => break,
+                    Err(_) => {
+                        let _ = tx
+                            .send(Err(HubError::Upstream(
+                                "Quá thời gian chờ dữ liệu âm thanh tiếp theo từ VieNeu."
+                                    .to_string(),
+                            )))
                             .await;
                         break;
                     }
@@ -557,10 +649,23 @@ impl LocalTtsProvider for VieNeuTtsProvider {
     }
 
     async fn evict_idle(&self) -> bool {
+        if self.active_requests.load(Ordering::SeqCst) > 0 {
+            return false;
+        }
         let ttl = Duration::from_secs(self.effective_ttl_secs());
         let mut guard = self.sidecar.lock().await;
+        // Kiểm tra lại sau khi giữ lock để tránh TOCTOU race với request vừa vào.
+        if self.active_requests.load(Ordering::SeqCst) > 0 {
+            return false;
+        }
         if let Some(rt) = guard.as_ref() {
-            if rt.last_used_at.elapsed() >= ttl {
+            let last_activity = self
+                .last_activity
+                .lock()
+                .map(|g| *g)
+                .unwrap_or(rt.last_used_at);
+            let last_used = rt.last_used_at.max(last_activity);
+            if last_used.elapsed() >= ttl {
                 Self::kill_sidecar(&mut guard).await;
                 return true;
             }
@@ -643,6 +748,119 @@ mod tests {
             collected.extend_from_slice(&chunk.unwrap());
         }
         assert_eq!(collected, b"RIFFmockwavdata");
+
+        handle.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    async fn spawn_stall_mock_vieneu() -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            let mut buf = vec![0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            let resp = "HTTP/1.1 200 OK\r\nContent-Type: audio/pcm\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n4\r\nabcd\r\n";
+            let _ = sock.write_all(resp.as_bytes()).await;
+            let _ = sock.flush().await;
+            // Giữ kết nối mở nhưng không gửi thêm chunk để kiểm thử timeout & active guard.
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    #[tokio::test]
+    async fn active_request_guard_blocks_evict_idle_and_releases_on_stream_end() {
+        let (url, handle) = spawn_stall_mock_vieneu().await;
+        let tmp =
+            std::env::temp_dir().join(format!("codex-hub-tts-guard-test-{}", std::process::id()));
+        let provider = VieNeuTtsProvider::with_mock_server(&tmp, TtsConfig::default(), url)
+            .with_stream_chunk_idle_timeout(Duration::from_secs(2));
+
+        // Giả lập sidecar đã quá hạn idle TTL.
+        let mut dummy_cmd = if cfg!(target_os = "windows") {
+            let mut c = tokio::process::Command::new("cmd");
+            c.args(["/C", "timeout /t 10 /nobreak >nul"]);
+            c
+        } else {
+            let mut c = tokio::process::Command::new("sleep");
+            c.arg("10");
+            c
+        };
+        let child = dummy_cmd.kill_on_drop(true).spawn().unwrap();
+        {
+            let mut guard = provider.sidecar.lock().await;
+            *guard = Some(SidecarRuntime {
+                child,
+                port: 0,
+                model: "q8".to_string(),
+                device: "cpu".to_string(),
+                last_used_at: Instant::now() - Duration::from_secs(3600),
+            });
+        }
+
+        // Bắt đầu stream: active_requests > 0, evict_idle không được giết sidecar.
+        let mut stream = provider
+            .synthesize_stream(TtsSynthesizeInput {
+                text: "Giữ sidecar khi đang stream".into(),
+                voice: None,
+                speed: None,
+                format: "pcm".into(),
+                preprocess_markdown: false,
+                stream: true,
+            })
+            .await
+            .unwrap();
+        assert_eq!(provider.active_requests.load(Ordering::SeqCst), 1);
+        let first_chunk = stream.chunks.recv().await.unwrap().unwrap();
+        assert_eq!(first_chunk, b"abcd");
+
+        // Cố tình đẩy mốc last_activity lùi xa quá TTL để chắc chắn guard mới là thứ chặn evict.
+        if let Ok(mut g) = provider.last_activity.lock() {
+            *g = Instant::now() - Duration::from_secs(3600);
+        }
+        assert!(!provider.evict_idle().await);
+        assert!(provider.sidecar.lock().await.is_some());
+
+        // Drop receiver sớm → task stream phải tự thoát và trả active_requests về 0.
+        drop(stream);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(provider.active_requests.load(Ordering::SeqCst), 0);
+
+        handle.abort();
+        provider.shutdown().await;
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn synthesize_stream_errors_on_chunk_idle_timeout() {
+        let (url, handle) = spawn_stall_mock_vieneu().await;
+        let tmp =
+            std::env::temp_dir().join(format!("codex-hub-tts-timeout-test-{}", std::process::id()));
+        let provider = VieNeuTtsProvider::with_mock_server(&tmp, TtsConfig::default(), url)
+            .with_stream_chunk_idle_timeout(Duration::from_millis(120));
+
+        let mut stream = provider
+            .synthesize_stream(TtsSynthesizeInput {
+                text: "Kiểm thử timeout từng chunk".into(),
+                voice: None,
+                speed: None,
+                format: "pcm".into(),
+                preprocess_markdown: false,
+                stream: true,
+            })
+            .await
+            .unwrap();
+        let first = stream.chunks.recv().await.unwrap().unwrap();
+        assert_eq!(first, b"abcd");
+        let second = stream.chunks.recv().await.unwrap();
+        assert!(second.is_err(), "phải báo lỗi idle timeout thay vì treo");
+        assert!(stream.chunks.recv().await.is_none());
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(provider.active_requests.load(Ordering::SeqCst), 0);
 
         handle.abort();
         let _ = std::fs::remove_dir_all(&tmp);
