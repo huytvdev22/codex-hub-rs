@@ -536,7 +536,10 @@ textarea.input {
   padding: 6px;
   gap: 2px;
   border-radius: 14px;
-  overflow: hidden;
+  background: var(--bg-popover);
+  overflow: visible;
+  isolation: isolate;
+  transform: translateZ(0);
 }
 
 .picker-sleek-header {
@@ -604,6 +607,7 @@ textarea.input {
   flex-direction: column;
   gap: 1px;
   padding-right: 1px;
+  background: var(--bg-popover);
 }
 
 .picker-sleek-group {
@@ -689,6 +693,7 @@ textarea.input {
   margin: 4px -6px -6px;
   padding: 7px 12px 8px;
   border-top: 1px solid var(--border-light);
+  border-radius: 0 0 13px 13px;
   background: var(--bg-elevated);
   display: flex;
   flex-direction: column;
@@ -802,7 +807,14 @@ textarea.input {
   cursor: pointer;
   white-space: nowrap;
   line-height: 15px;
+  outline: none;
   transition: color 120ms ease;
+}
+
+.picker-slider-label:focus-visible {
+  outline: 1.5px solid var(--primary-ring);
+  outline-offset: 1px;
+  border-radius: 4px;
 }
 
 .picker-slider-label.align-start {
